@@ -1,0 +1,12 @@
+# Project-local Helix editor config, merged with ~/.config/helix/config.toml.
+# These are keys that are unbound in Helix's default Space mode, so none of the
+# built-in <space> mappings (buffer picker, rename, comments, ...) are shadowed.
+# Commands run in Helix's working directory, so launch `hx` from the repo root.
+
+[keys.normal.space]
+# Build the default target (also refreshes compile_commands.json).
+m = ":sh xmake -j"
+# Build and run the default target (currently `otter`).
+x = ":sh xmake run"
+# Regenerate compile_commands.json for clangd without building.
+M = ":sh xmake project -k compile_commands --lsp=clangd"

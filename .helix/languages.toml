@@ -9,5 +9,5 @@ name = "cpp"
 # so the index matches the real xmake build (including SDL3 include paths).
 # `--style=file` uses a .clang-format when present and falls back to LLVM.
 formatter = { command = "clang-format", args = ["--style=file"] }
-# Run `:format` manually; set to true to format on every save.
-auto-format = false
+# Format on every save (uses .clang-format at the repo root).
+auto-format = true

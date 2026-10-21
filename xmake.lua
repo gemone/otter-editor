@@ -4,25 +4,49 @@ add_rules("mode.debug", "mode.release")
 -- always sees the exact flags and package include paths xmake uses.
 add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
 
-add_requires("libsdl3")
+includes("xmake/font_jetbrains_mono.lua")
+
+add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304")
+
+local function font_asset_path(pkg)
+    return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
+end
 
 target("otter")
     set_kind("binary")
     set_languages("c++20")
     add_files("src/**.cpp")
     add_includedirs("src")
-    add_packages("libsdl3")
+    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono")
+
+    on_load(function (target)
+        local pkg = target:pkg("ttf-jetbrains-mono")
+        if not pkg then
+            raise("package(ttf-jetbrains-mono) not found")
+        end
+        -- Only the file name is compiled in; the font itself is copied next to
+        -- the executable in after_build and found via SDL_GetBasePath().
+        target:add("defines", string.format('OTTER_DEFAULT_FONT="%s"',
+            path.filename(font_asset_path(pkg))))
+    end)
 
     if is_plat("windows") then
         add_defines("SDL_MAIN_HANDLED")
     end
 
-    -- Windows loads SDL3.dll next to the executable. System-provided packages
-    -- have no install dir, so skip the copy when the DLL isn't there.
+    -- Ship assets next to the executable so the binary stays relocatable.
     after_build(function (target)
+        local font_pkg = target:pkgs()["ttf-jetbrains-mono"]
+        local font = font_pkg and font_asset_path(font_pkg)
+        if font and os.isfile(font) then
+            os.cp(font, target:targetdir())
+        end
+
+        -- Windows loads SDL3.dll next to the executable. System-provided
+        -- packages have no install dir, so skip the copy when it isn't there.
         if is_plat("windows") then
-            local pkg = target:pkgs()["libsdl3"]
-            local installdir = pkg and pkg:installdir()
+            local sdl_pkg = target:pkgs()["libsdl3"]
+            local installdir = sdl_pkg and sdl_pkg:installdir()
             local dll = installdir and path.join(installdir, "bin", "SDL3.dll")
             if dll and os.isfile(dll) then
                 os.cp(dll, target:targetdir())

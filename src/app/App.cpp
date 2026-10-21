@@ -1,11 +1,13 @@
 #include "app/App.h"
 
 #include "app/Window.h"
+#include "render/BackendFactory.h"
 
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_keycode.h>
 #include <SDL3/SDL_render.h>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -29,7 +31,8 @@ public:
 
 App::App()
     : sdl_(std::make_unique<SdlGuard>()),
-      window_(std::make_unique<Window>("Otter", 1280, 720)) {}
+      window_(std::make_unique<Window>("Otter", 1280, 720)),
+      backend_(render::BackendFactory::create(window_->sdl_renderer())) {}
 
 App::~App() = default;
 
@@ -41,17 +44,16 @@ int App::run() {
     while (SDL_PollEvent(&event)) {
       if (!handle_event(event)) {
         running_ = false;
-        break;
       }
     }
+
     if (!running_) {
       break;
     }
 
-    SDL_Renderer *renderer = window_->sdl_renderer();
-    SDL_SetRenderDrawColor(renderer, 30, 30, 30, 255);
-    SDL_RenderClear(renderer);
-    SDL_RenderPresent(renderer);
+    backend_->clear({30, 30, 30, 255});
+    backend_->draw_rect(100.0f, 100.0f, 200.0f, 120.f, {200, 80, 80, 255});
+    backend_->present();
   }
 
   return 0;

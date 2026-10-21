@@ -4,9 +4,10 @@
 #include "render/BackendFactory.h"
 
 #include <SDL3/SDL_error.h>
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_keycode.h>
-#include <SDL3/SDL_render.h>
+#include <SDL3_ttf/SDL_ttf.h>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -21,9 +22,18 @@ public:
       throw std::runtime_error(std::string("SDL_Init failed: ") +
                                SDL_GetError());
     }
+    if (!TTF_Init()) {
+      std::string err = SDL_GetError();
+      SDL_Quit();
+      throw std::runtime_error("TTF_Init failed: " + err);
+    }
   }
 
-  ~SdlGuard() { SDL_Quit(); }
+  // Tear down in reverse order of initialization.
+  ~SdlGuard() {
+    TTF_Quit();
+    SDL_Quit();
+  }
 
   SdlGuard(const SdlGuard &) = delete;
   SdlGuard &operator=(const SdlGuard &) = delete;
@@ -52,6 +62,7 @@ int App::run() {
     }
 
     backend_->clear({30, 30, 30, 255});
+    backend_->draw_text(40.0f, 40.0f, "Hello Otter", {220, 200, 200, 255});
     backend_->draw_rect(100.0f, 100.0f, 200.0f, 120.f, {200, 80, 80, 255});
     backend_->present();
   }

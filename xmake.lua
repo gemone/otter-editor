@@ -18,9 +18,6 @@ local function font_asset_path(pkg)
     return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
 end
 
--- clang -O1+ trips over libstdc++'s std.cc (fortify wrappers gain internal
--- linkage, breaking `export using std::printf`). The std BMI is precompile
--- only — runtime code comes from libstdc++.so — so build it at -O0.
 target("otter")
     set_kind("binary")
     set_languages("c++20")

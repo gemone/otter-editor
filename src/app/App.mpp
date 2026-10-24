@@ -11,11 +11,9 @@ namespace otter::app {
 
 export class App {
 public:
-  App() : sdl_() {}
+  App() = default;
 
-  // All setup and failure logging happens here so main stays include-free.
   int run() {
-    running_ = true;
     try {
       window_ = std::make_unique<sdl::Window>("Otter", 1280, 720);
       backend_ = render::BackendFactory::create(
@@ -25,15 +23,16 @@ public:
       return 1;
     }
 
-    while (running_) {
+    bool running = true;
+    while (running) {
       sdl::Event event;
       while (sdl::poll(event)) {
         if (!handle_event(event)) {
-          running_ = false;
+          running = false;
+          break;
         }
       }
-
-      if (!running_) {
+      if (!running) {
         break;
       }
 
@@ -47,19 +46,15 @@ public:
   }
 
 private:
-  bool handle_event(const sdl::Event &event) {
+  static bool handle_event(const sdl::Event &event) {
     switch (event.type) {
     case sdl::Event_type::quit:
       return false;
     case sdl::Event_type::key_down:
-      if (event.key == sdl::Key::escape) {
-        return false;
-      }
-      break;
+      return event.key != sdl::Key::escape;
     case sdl::Event_type::other:
-      break;
+      return true;
     }
-
     return true;
   }
 
@@ -69,7 +64,6 @@ private:
   // Declared after window_: the backend borrows the renderer owned by
   // Window and must be destroyed before it.
   std::unique_ptr<render::Backend> backend_;
-  bool running_ = false;
 };
 
 } // namespace otter::app

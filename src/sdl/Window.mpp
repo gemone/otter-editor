@@ -19,8 +19,7 @@ public:
     window_ = SDL_CreateWindow(std::string(title).c_str(), width, height,
                                SDL_WINDOW_RESIZABLE);
     if (!window_) {
-      throw std::runtime_error(std::string("SDL_CreateWindow failed: ") +
-                               SDL_GetError());
+      throw_sdl_error("SDL_CreateWindow failed");
     }
 
     renderer_ = SDL_CreateRenderer(window_, nullptr);

@@ -36,7 +36,6 @@ public:
 private:
   friend class Window;
   friend class Text_engine;
-  friend class Text;
   explicit Renderer(SDL_Renderer *renderer) : renderer_(renderer) {}
 
   SDL_Renderer *renderer_;

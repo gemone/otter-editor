@@ -11,11 +11,11 @@ namespace otter::sdl {
 
 export enum class Event_type { quit, key_down, other };
 
-export enum class Key : std::uint32_t { escape = 0x1b }; // SDLK_ESCAPE
+export enum class Key : std::uint32_t { escape = SDLK_ESCAPE };
 
 export struct Event {
   Event_type type = Event_type::other;
-  Key key = Key::escape; // valid only when type == key_down
+  Key key{}; // valid only when type == key_down
 };
 
 export bool poll(Event &out) {

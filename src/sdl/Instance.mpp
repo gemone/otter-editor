@@ -14,12 +14,16 @@ import std;
 
 namespace otter::sdl {
 
+// Throw a runtime_error carrying the current SDL error for `context`.
+export [[noreturn]] void throw_sdl_error(std::string_view context) {
+  throw std::runtime_error(std::string(context) + ": " + SDL_GetError());
+}
+
 export class Instance {
 public:
   Instance() {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-      throw std::runtime_error(std::string("SDL_Init failed: ") +
-                               SDL_GetError());
+      throw_sdl_error("SDL_Init failed");
     }
     if (!TTF_Init()) {
       std::string err = SDL_GetError();
@@ -47,8 +51,7 @@ export void log(std::string_view message) {
 export std::string base_path() {
   const char *base = SDL_GetBasePath();
   if (!base) {
-    throw std::runtime_error(std::string("SDL_GetBasePath failed: ") +
-                             SDL_GetError());
+    throw_sdl_error("SDL_GetBasePath failed");
   }
   return std::string(base);
 }

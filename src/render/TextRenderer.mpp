@@ -13,25 +13,34 @@ export class TextRenderer {
 public:
   TextRenderer(sdl::Renderer renderer, const std::string &font_path,
                float pixel_size)
-      : renderer_(renderer), font_(font_path, pixel_size), engine_(renderer_) {}
+      : font_(font_path, pixel_size), engine_(renderer) {}
 
-  void draw_text(float x, float y, std::string_view text, Color color) {
+  // Reuse the internal text object across frames; only the first call
+  // allocates. Returns false if drawing failed (logged once per failure).
+  bool draw_text(float x, float y, std::string_view text, Color color) {
     try {
-      sdl::Text text_obj(engine_, font_, text);
-      if (!text_obj.set_color({color.r, color.g, color.b, color.a})) {
-        sdl::log("TTF_SetTextColor failed");
-        return;
+      if (!text_) {
+        text_ = std::make_unique<sdl::Text>(engine_, font_, text);
+      } else {
+        text_->set_text(text);
       }
-      text_obj.draw(x, y);
+      if (!text_->set_color({color.r, color.g, color.b, color.a})) {
+        sdl::log("TTF_SetTextColor failed");
+        return false;
+      }
+      text_->draw(x, y);
+      return true;
     } catch (const std::exception &e) {
       sdl::log(e.what());
+      text_.reset();
+      return false;
     }
   }
 
 private:
-  sdl::Renderer renderer_;
   sdl::Font font_;
   sdl::Text_engine engine_;
+  std::unique_ptr<sdl::Text> text_;
 };
 
 } // namespace otter::render

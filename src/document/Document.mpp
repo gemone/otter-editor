@@ -1,10 +1,8 @@
 module;
 
-#include <cstddef>
-#include <string_view>
-#include <vector>
-
 export module otter.document:document;
+
+import std;
 
 import :rope;
 

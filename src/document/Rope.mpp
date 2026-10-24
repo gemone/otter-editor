@@ -1,11 +1,8 @@
 module;
 
-#include <cstddef>
-#include <string>
-#include <string_view>
-#include <utility>
-
 export module otter.document:rope;
+
+import std;
 
 namespace otter::document {
 

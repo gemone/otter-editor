@@ -2,9 +2,10 @@ module;
 
 #include <SDL3/SDL_rect.h>
 #include <SDL3/SDL_render.h>
-#include <cstdint>
 
 export module otter.sdl:renderer;
+
+import std;
 
 namespace otter::sdl {
 

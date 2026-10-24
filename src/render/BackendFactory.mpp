@@ -1,9 +1,8 @@
 module;
 
-#include <memory>
-#include <string>
-
 export module otter.render:backend_factory;
+
+import std;
 
 import :backend;
 import :fallback_backend;

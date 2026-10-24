@@ -1,11 +1,8 @@
 module;
 
-#include <memory>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-
 module otter.render:fallback_backend;
+
+import std;
 
 import :backend;
 import :text_renderer;

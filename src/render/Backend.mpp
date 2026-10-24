@@ -1,9 +1,8 @@
 module;
 
-#include <cstdint>
-#include <string_view>
-
 export module otter.render:backend;
+
+import std;
 
 namespace otter::render {
 

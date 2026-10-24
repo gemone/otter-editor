@@ -2,9 +2,10 @@ module;
 
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_keycode.h>
-#include <cstdint>
 
 export module otter.sdl:event;
+
+import std;
 
 namespace otter::sdl {
 

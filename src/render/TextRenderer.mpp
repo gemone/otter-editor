@@ -1,10 +1,8 @@
 module;
 
-#include <memory>
-#include <string>
-#include <string_view>
-
 export module otter.render:text_renderer;
+
+import std;
 
 import :backend;
 import otter.sdl;

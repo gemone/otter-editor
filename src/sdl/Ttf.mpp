@@ -2,11 +2,10 @@ module;
 
 #include <SDL3/SDL_error.h>
 #include <SDL3_ttf/SDL_ttf.h>
-#include <stdexcept>
-#include <string>
-#include <string_view>
 
 export module otter.sdl:ttf;
+
+import std;
 
 import :core;
 import :renderer;

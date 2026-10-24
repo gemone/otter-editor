@@ -2,6 +2,14 @@
 # Merged field-by-field on top of ~/.config/helix/languages.toml and the
 # built-in defaults, so only the overrides this repo needs are listed here.
 
+# clangd needs C++20-modules-aware settings. They live here (project scope)
+# because the module setup is xmake-specific: compile_commands.json carries
+# clang-style -fmodule-file= entries pointing at the .pcm BMIs that
+# `xmake --toolchain=clang` builds.
+[language-server.clangd]
+command = "clangd"
+args = ["--background-index", "--experimental-modules-support"]
+
 [[language]]
 name = "cpp"
 # Helix's built-in cpp list has "cppm" but not "mpp"; this project uses .mpp

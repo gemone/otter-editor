@@ -1,5 +1,11 @@
 add_rules("mode.debug", "mode.release")
 
+-- clang is required: C++20 modules build with clang-style BMIs (.pcm) that
+-- clangd can also consume, and `import std` needs the std module policy.
+-- Pinned here so it survives `xmake clean --all` (which wipes .xmake/config).
+set_toolchains("clang")
+set_policy("build.c++.modules.std", true)
+
 -- Regenerate compile_commands.json after each build so clangd (Helix/VS Code)
 -- always sees the exact flags and package include paths xmake uses.
 add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
@@ -12,6 +18,9 @@ local function font_asset_path(pkg)
     return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
 end
 
+-- clang -O1+ trips over libstdc++'s std.cc (fortify wrappers gain internal
+-- linkage, breaking `export using std::printf`). The std BMI is precompile
+-- only — runtime code comes from libstdc++.so — so build it at -O0.
 target("otter")
     set_kind("binary")
     set_languages("c++20")
@@ -27,6 +36,21 @@ target("otter")
         -- the executable in after_build and found via SDL_GetBasePath().
         target:add("defines", string.format('OTTER_DEFAULT_FONT="%s"',
             path.filename(font_asset_path(pkg))))
+    end)
+
+    on_config(function (target)
+        -- clang -O1+ trips over libstdc++'s std.cc (fortify wrappers gain
+        -- internal linkage, breaking `export using std::printf`). The std BMI
+        -- is a precompile only — runtime code comes from libstdc++.so — so
+        -- build it at -O0.
+        if target:policy("build.c++.modules.std") then
+            local support = import("rules.c++.modules.support",
+                                   {rootdir = os.programdir(),
+                                    anonymous = true})
+            for _, sourcefile in ipairs(support.get_stdmodules(target) or {}) do
+                target:fileconfig_set(sourcefile, {cxxflags = "-O0"})
+            end
+        end
     end)
 
     if is_plat("windows") then

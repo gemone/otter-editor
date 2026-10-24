@@ -1,10 +1,16 @@
-#pragma once
+module;
 
 #include <cstddef>
 #include <string_view>
 #include <vector>
+
+export module otter.document:document;
+
+import :rope;
+
 namespace otter::document {
-class Document {
+
+export class Document {
 public:
   // write
   void insert(std::size_t byte_offset, std::string_view text);
@@ -38,4 +44,5 @@ private:
   };
   std::vector<Marker> markers_;
 };
+
 } // namespace otter::document

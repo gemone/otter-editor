@@ -1,0 +1,4 @@
+export module otter.document;
+
+export import :rope;
+export import :document;

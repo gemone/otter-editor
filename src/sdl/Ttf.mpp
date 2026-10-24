@@ -1,0 +1,99 @@
+module;
+
+#include <SDL3/SDL_error.h>
+#include <SDL3_ttf/SDL_ttf.h>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+export module otter.sdl:ttf;
+
+import :core;
+import :renderer;
+
+namespace otter::sdl {
+
+export class Font {
+public:
+  Font(const std::string &path, float pixel_size) {
+    font_ = TTF_OpenFont(path.c_str(), pixel_size);
+    if (!font_) {
+      throw std::runtime_error("TTF_OpenFont failed for '" + path +
+                               "': " + SDL_GetError());
+    }
+  }
+
+  ~Font() {
+    if (font_) {
+      TTF_CloseFont(font_);
+      font_ = nullptr;
+    }
+  }
+
+  Font(const Font &) = delete;
+  Font &operator=(const Font &) = delete;
+
+private:
+  friend class Text_engine;
+  friend class Text;
+
+  TTF_Font *font_ = nullptr;
+};
+
+export class Text_engine {
+public:
+  explicit Text_engine(const Renderer &renderer) {
+    engine_ = TTF_CreateRendererTextEngine(renderer.renderer_);
+    if (!engine_) {
+      throw std::runtime_error("TTF_CreateRendererTextEngine failed: " +
+                               std::string(SDL_GetError()));
+    }
+  }
+
+  ~Text_engine() {
+    if (engine_) {
+      TTF_DestroyRendererTextEngine(engine_);
+      engine_ = nullptr;
+    }
+  }
+
+  Text_engine(const Text_engine &) = delete;
+  Text_engine &operator=(const Text_engine &) = delete;
+
+private:
+  friend class Text;
+
+  TTF_TextEngine *engine_ = nullptr;
+};
+
+// One Text per draw call; cheap enough for UI-scale text today.
+export class Text {
+public:
+  Text(const Text_engine &engine, const Font &font, std::string_view content) {
+    text_ = TTF_CreateText(engine.engine_, font.font_, content.data(),
+                           content.size());
+    if (!text_) {
+      throw std::runtime_error("TTF_CreateText failed: " +
+                               std::string(SDL_GetError()));
+    }
+  }
+
+  ~Text() {
+    if (text_) {
+      TTF_DestroyText(text_);
+      text_ = nullptr;
+    }
+  }
+
+  Text(const Text &) = delete;
+  Text &operator=(const Text &) = delete;
+
+  bool set_color(Rgba c) { return TTF_SetTextColor(text_, c.r, c.g, c.b, c.a); }
+
+  void draw(float x, float y) { TTF_DrawRendererText(text_, x, y); }
+
+private:
+  TTF_Text *text_ = nullptr;
+};
+
+} // namespace otter::sdl

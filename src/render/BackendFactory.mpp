@@ -1,21 +1,19 @@
 module;
 
 #include <memory>
-#include <stdexcept>
 #include <string>
-
-struct SDL_Renderer;
 
 export module otter.render:backend_factory;
 
 import :backend;
 import :fallback_backend;
+import otter.sdl;
 
 namespace otter::render {
 
 export class BackendFactory {
 public:
-  static std::unique_ptr<Backend> create(SDL_Renderer *renderer,
+  static std::unique_ptr<Backend> create(sdl::Renderer renderer,
                                          const std::string &font_path) {
     return std::make_unique<FallbackBackend>(renderer, font_path);
   }

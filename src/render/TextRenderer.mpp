@@ -1,93 +1,39 @@
 module;
 
-#include <SDL3/SDL_error.h>
-#include <SDL3/SDL_log.h>
-#include <SDL3_ttf/SDL_ttf.h>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-
-struct SDL_Renderer;
-struct TTF_Font;
-struct TTF_TextEngine;
 
 export module otter.render:text_renderer;
 
 import :backend;
+import otter.sdl;
 
 namespace otter::render {
 
 export class TextRenderer {
 public:
-  TextRenderer(SDL_Renderer *renderer, const std::string &font_path,
-               float pixel_size);
-  ~TextRenderer();
+  TextRenderer(sdl::Renderer renderer, const std::string &font_path,
+               float pixel_size)
+      : renderer_(renderer), font_(font_path, pixel_size), engine_(renderer_) {}
 
-  TextRenderer(const TextRenderer &) = delete;
-  TextRenderer &operator=(const TextRenderer &) = delete;
-
-  void draw_text(float x, float y, std::string_view text, Color color);
+  void draw_text(float x, float y, std::string_view text, Color color) {
+    try {
+      sdl::Text text_obj(engine_, font_, text);
+      if (!text_obj.set_color({color.r, color.g, color.b, color.a})) {
+        sdl::log("TTF_SetTextColor failed");
+        return;
+      }
+      text_obj.draw(x, y);
+    } catch (const std::exception &e) {
+      sdl::log(e.what());
+    }
+  }
 
 private:
-  SDL_Renderer *renderer_ = nullptr;
-  TTF_Font *font_ = nullptr;
-  TTF_TextEngine *engine_ = nullptr;
+  sdl::Renderer renderer_;
+  sdl::Font font_;
+  sdl::Text_engine engine_;
 };
-
-TextRenderer::TextRenderer(SDL_Renderer *renderer, const std::string &font_path,
-                           float pixel_size)
-    : renderer_(renderer) {
-  if (!renderer_) {
-    throw std::invalid_argument("TextRenderer: renderer is null");
-  }
-
-  font_ = TTF_OpenFont(font_path.c_str(), pixel_size);
-  if (!font_) {
-    throw std::runtime_error("TTF_OpenFont failed for '" + font_path +
-                             "': " + SDL_GetError());
-  }
-
-  engine_ = TTF_CreateRendererTextEngine(renderer_);
-  if (!engine_) {
-    std::string err = SDL_GetError();
-    TTF_CloseFont(font_);
-    font_ = nullptr;
-    throw std::runtime_error("TTF_CreateRendererTextEngine failed: " + err);
-  }
-}
-
-TextRenderer::~TextRenderer() {
-  if (engine_) {
-    TTF_DestroyRendererTextEngine(engine_);
-    engine_ = nullptr;
-  }
-
-  if (font_) {
-    TTF_CloseFont(font_);
-    font_ = nullptr;
-  }
-}
-
-void TextRenderer::draw_text(float x, float y, std::string_view text,
-                             Color color) {
-  TTF_Text *text_obj = TTF_CreateText(engine_, font_, text.data(), text.size());
-  if (!text_obj) {
-    SDL_Log("TTF_CreateText failed: %s", SDL_GetError());
-    return;
-  }
-
-  if (!TTF_SetTextColor(text_obj, color.r, color.g, color.b, color.a)) {
-    SDL_Log("TTF_SetTextColor failed: %s", SDL_GetError());
-    TTF_DestroyText(text_obj);
-    return;
-  }
-
-  if (!TTF_DrawRendererText(text_obj, x, y)) {
-    SDL_Log("TTF_DrawRendererText failed: %s", SDL_GetError());
-  }
-
-  TTF_DestroyText(text_obj);
-}
 
 } // namespace otter::render

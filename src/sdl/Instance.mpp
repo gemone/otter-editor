@@ -1,0 +1,57 @@
+module;
+
+// All SDL/SDL_ttf includes live in this module's global module fragments; no
+// other file in the repository may include SDL headers.
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_log.h>
+#include <SDL3_ttf/SDL_ttf.h>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+export module otter.sdl:core;
+
+namespace otter::sdl {
+
+export class Instance {
+public:
+  Instance() {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+      throw std::runtime_error(std::string("SDL_Init failed: ") +
+                               SDL_GetError());
+    }
+    if (!TTF_Init()) {
+      std::string err = SDL_GetError();
+      SDL_Quit();
+      throw std::runtime_error("TTF_Init failed: " + err);
+    }
+  }
+
+  // Tear down in reverse order of initialization.
+  ~Instance() {
+    TTF_Quit();
+    SDL_Quit();
+  }
+
+  Instance(const Instance &) = delete;
+  Instance &operator=(const Instance &) = delete;
+  Instance(Instance &&) = delete;
+  Instance &operator=(Instance &&) = delete;
+};
+
+export void log(std::string_view message) {
+  SDL_Log("%.*s", static_cast<int>(message.size()), message.data());
+}
+
+export std::string base_path() {
+  const char *base = SDL_GetBasePath();
+  if (!base) {
+    throw std::runtime_error(std::string("SDL_GetBasePath failed: ") +
+                             SDL_GetError());
+  }
+  return std::string(base);
+}
+
+} // namespace otter::sdl

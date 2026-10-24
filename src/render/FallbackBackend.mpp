@@ -1,25 +1,28 @@
 module;
 
-#include <SDL3/SDL_rect.h>
-#include <SDL3/SDL_render.h>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
-struct SDL_Renderer;
-
 module otter.render:fallback_backend;
 
 import :backend;
 import :text_renderer;
+import otter.sdl;
 
 namespace otter::render {
 
 class FallbackBackend final : public Backend {
 public:
-  explicit FallbackBackend(SDL_Renderer *renderer,
-                           const std::string &font_path);
+  FallbackBackend(sdl::Renderer renderer, const std::string &font_path)
+      : renderer_(renderer) {
+    // sdl::Renderer is only handed out by sdl::Window, which never wraps a
+    // null renderer, so the old null check is gone with the raw pointer.
+    text_renderer_ =
+        std::make_unique<TextRenderer>(renderer_, font_path, 16.0f);
+  }
+
   ~FallbackBackend() override = default;
 
   void clear(Color) override;
@@ -28,28 +31,18 @@ public:
   void present() override;
 
 private:
-  SDL_Renderer *renderer_ = nullptr;
+  sdl::Renderer renderer_;
   std::unique_ptr<TextRenderer> text_renderer_;
 };
 
-FallbackBackend::FallbackBackend(SDL_Renderer *renderer,
-                                 const std::string &font_path)
-    : renderer_(renderer) {
-  if (!renderer_) {
-    throw std::invalid_argument("FallbackBackend: renderer is null");
-  }
-  text_renderer_ = std::make_unique<TextRenderer>(renderer_, font_path, 16.0f);
-}
-
 void FallbackBackend::clear(Color c) {
-  SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
-  SDL_RenderClear(renderer_);
+  renderer_.set_draw_color({c.r, c.g, c.b, c.a});
+  renderer_.clear();
 }
 
 void FallbackBackend::draw_rect(float x, float y, float w, float h, Color c) {
-  SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
-  SDL_FRect rect{x, y, w, h};
-  SDL_RenderFillRect(renderer_, &rect);
+  renderer_.set_draw_color({c.r, c.g, c.b, c.a});
+  renderer_.fill_rect({x, y, w, h});
 }
 
 void FallbackBackend::draw_text(float x, float y, std::string_view text,
@@ -57,6 +50,6 @@ void FallbackBackend::draw_text(float x, float y, std::string_view text,
   text_renderer_->draw_text(x, y, text, c);
 }
 
-void FallbackBackend::present() { SDL_RenderPresent(renderer_); }
+void FallbackBackend::present() { renderer_.present(); }
 
 } // namespace otter::render

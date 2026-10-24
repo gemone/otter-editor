@@ -1,14 +1,17 @@
-#pragma once
+module;
 
 #include <cstdint>
 #include <string_view>
 
+export module otter.render:backend;
+
 namespace otter::render {
-struct Color {
+
+export struct Color {
   std::uint8_t r, g, b, a;
 };
 
-class Backend {
+export class Backend {
 public:
   virtual ~Backend() = default;
 

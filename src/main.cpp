@@ -1,7 +1,7 @@
-#include "app/App.h"
-
 #include <SDL3/SDL_log.h>
 #include <exception>
+
+import otter.app;
 
 int main() {
   try {

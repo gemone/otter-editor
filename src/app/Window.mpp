@@ -1,4 +1,4 @@
-#include "app/Window.h"
+module;
 
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_render.h>
@@ -6,7 +6,31 @@
 #include <stdexcept>
 #include <string>
 
+struct SDL_Window;
+struct SDL_Renderer;
+
+export module otter.app:window;
+
 namespace otter::app {
+
+export class Window {
+public:
+  Window(const char *title, int width, int height);
+  ~Window();
+
+  Window(const Window &) = delete;
+  Window &operator=(const Window &) = delete;
+  Window(Window &&) = delete;
+  Window &operator=(Window &&) = delete;
+
+  SDL_Window *sdl_window() const { return window_; }
+  SDL_Renderer *sdl_renderer() const { return renderer_; }
+
+private:
+  SDL_Window *window_ = nullptr;
+  SDL_Renderer *renderer_ = nullptr;
+};
+
 Window::Window(const char *title, int width, int height) {
   window_ = SDL_CreateWindow(title, width, height, SDL_WINDOW_RESIZABLE);
   if (!window_) {
@@ -22,6 +46,7 @@ Window::Window(const char *title, int width, int height) {
     throw std::runtime_error("SDL_CreateRenderer failed: " + err);
   }
 }
+
 Window::~Window() {
   if (renderer_) {
     SDL_DestroyRenderer(renderer_);
@@ -32,4 +57,5 @@ Window::~Window() {
     window_ = nullptr;
   }
 }
+
 } // namespace otter::app

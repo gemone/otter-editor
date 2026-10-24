@@ -1,23 +1,50 @@
-#include "render/TextRenderer.h"
-
-#include "render/Backend.h"
+module;
 
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_log.h>
 #include <SDL3_ttf/SDL_ttf.h>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+
+struct SDL_Renderer;
+struct TTF_Font;
+struct TTF_TextEngine;
+
+export module otter.render:text_renderer;
+
+import :backend;
 
 namespace otter::render {
-TextRenderer::TextRenderer(SDL_Renderer *renderer, const std::string &fontPath,
-                           float pixelSize)
+
+export class TextRenderer {
+public:
+  TextRenderer(SDL_Renderer *renderer, const std::string &font_path,
+               float pixel_size);
+  ~TextRenderer();
+
+  TextRenderer(const TextRenderer &) = delete;
+  TextRenderer &operator=(const TextRenderer &) = delete;
+
+  void draw_text(float x, float y, std::string_view text, Color color);
+
+private:
+  SDL_Renderer *renderer_ = nullptr;
+  TTF_Font *font_ = nullptr;
+  TTF_TextEngine *engine_ = nullptr;
+};
+
+TextRenderer::TextRenderer(SDL_Renderer *renderer, const std::string &font_path,
+                           float pixel_size)
     : renderer_(renderer) {
   if (!renderer_) {
     throw std::invalid_argument("TextRenderer: renderer is null");
   }
 
-  font_ = TTF_OpenFont(fontPath.c_str(), pixelSize);
+  font_ = TTF_OpenFont(font_path.c_str(), pixel_size);
   if (!font_) {
-    throw std::runtime_error("TTF_OpenFont failed for '" + fontPath +
+    throw std::runtime_error("TTF_OpenFont failed for '" + font_path +
                              "': " + SDL_GetError());
   }
 
@@ -62,4 +89,5 @@ void TextRenderer::draw_text(float x, float y, std::string_view text,
 
   TTF_DestroyText(text_obj);
 }
+
 } // namespace otter::render

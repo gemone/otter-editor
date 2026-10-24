@@ -1,0 +1,4 @@
+export module otter.app;
+
+export import :window;
+export import :app;

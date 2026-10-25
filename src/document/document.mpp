@@ -4,6 +4,11 @@ import std;
 
 namespace otter::document {
 
+// B-tree internals live in document.cpp; the interface only forward-declares
+// the node type (non-exported names of a primary are not visible to other
+// units of the same module, so the definition must live where it is used).
+struct RopeNode;
+
 export class Rope {
 public:
   Rope();
@@ -11,8 +16,8 @@ public:
 
   Rope(const Rope &) = delete;
   Rope &operator=(const Rope &) = delete;
-  Rope(Rope &&) noexcept;
-  Rope &operator=(Rope &&) noexcept;
+  Rope(Rope &&) noexcept = default;
+  Rope &operator=(Rope &&) noexcept = default;
 
   // For Write
   void insert(std::size_t byte_offset, std::string_view text);
@@ -40,14 +45,13 @@ public:
   std::string substring(std::size_t byte_start, std::size_t byte_end) const;
 
 private:
-  struct Summary;
-  struct Node;
+  static void recompute(RopeNode &node);
+  void insert_into(RopeNode &node, std::size_t byte_offset,
+                   std::string_view text);
+  void erase_from(RopeNode &node, std::size_t byte_offset,
+                  std::size_t byte_len);
 
-  static Summary summarize(std::string_view text);
-  static void recompute(Node &node);
-
-  void insert_into(Node &node, std::size_t byte_offset, std::string_view text);
-  void erase_from(Node &node, std::size_t byte_offset, std::size_t byte_len);
+  std::unique_ptr<RopeNode> root_;
 };
 
 export class Document {

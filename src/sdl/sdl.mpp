@@ -5,7 +5,3 @@ export import :window;
 export import :renderer;
 export import :event;
 export import :ttf;
-
-// Internal: SDL wrapper (the only unit that includes SDL headers). Not
-// exported — SDL symbols stop here and flow outward only through RAII.
-import :raw;

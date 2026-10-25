@@ -24,6 +24,8 @@ public:
       window_ = nullptr;
       throw std::runtime_error("SDL_CreateRenderer failed: " + err);
     }
+    // Note: SDL_GetError is snapshotted before the destroy calls above, since
+    // SDL_DestroyWindow may overwrite it.
   }
 
   ~Window() {

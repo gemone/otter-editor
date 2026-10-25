@@ -58,13 +58,15 @@ export using ::TTF_SetTextColor;
 export using ::TTF_SetTextString;
 
 // -- constants: macros cannot cross module boundaries, so re-declare the
-//    values we use as constexpr mirrors of the SDL definitions.
+//    values we use as constexpr mirrors of the SDL definitions. key_escape
+//    appears in an exported declaration (Event::Key), so it is exported too;
+//    names used only inside this module stay unexported.
 namespace otter::sdl::raw {
 
 inline constexpr auto window_resizable = SDL_WINDOW_RESIZABLE;
 inline constexpr auto init_video = SDL_INIT_VIDEO;
 inline constexpr auto event_quit = SDL_EVENT_QUIT;
 inline constexpr auto event_key_down = SDL_EVENT_KEY_DOWN;
-inline constexpr auto key_escape = SDLK_ESCAPE;
+export inline constexpr auto key_escape = SDLK_ESCAPE;
 
 } // namespace otter::sdl::raw

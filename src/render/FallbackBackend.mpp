@@ -1,5 +1,3 @@
-module;
-
 export module otter.render:fallback_backend;
 
 import std;

@@ -18,9 +18,8 @@ public:
       throw_sdl_error("SDL_Init failed");
     }
     if (!TTF_Init()) {
-      std::string err = SDL_GetError();
-      SDL_Quit();
-      throw std::runtime_error("TTF_Init failed: " + err);
+      SDL_Quit(); // roll back SDL_Init before reporting the TTF failure
+      throw_sdl_error("TTF_Init failed");
     }
   }
 

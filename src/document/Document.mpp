@@ -1,5 +1,3 @@
-module;
-
 export module otter.document:document;
 
 import std;

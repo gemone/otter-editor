@@ -1,5 +1,3 @@
-module;
-
 export module otter.document:rope;
 
 import std;

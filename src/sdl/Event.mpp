@@ -16,15 +16,15 @@ export struct Event {
 };
 
 export bool poll(Event &out) {
-  SDL_Event raw;
-  while (SDL_PollEvent(&raw)) {
-    switch (raw.type) {
+  SDL_Event event;
+  while (SDL_PollEvent(&event)) {
+    switch (event.type) {
     case raw::event_quit:
       out.type = Event_type::quit;
       return true;
     case raw::event_key_down:
       out.type = Event_type::key_down;
-      out.key = static_cast<Key>(raw.key.key);
+      out.key = static_cast<Key>(event.key.key);
       return true;
     default:
       continue; // drop events we do not model yet

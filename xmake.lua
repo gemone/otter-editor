@@ -12,7 +12,7 @@ add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
 
 includes("xmake/font_jetbrains_mono.lua")
 
-add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304")
+add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304", "doctest 2.5.3")
 
 local function font_asset_path(pkg)
     return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
@@ -48,6 +48,7 @@ target("test_rope")
     set_default(false)
     set_languages("c++23")
     add_deps("document")
+    add_packages("doctest")
     add_files("tests/rope_test.cpp")
     add_tests("rope")
     on_config(fix_std_module)

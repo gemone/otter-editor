@@ -2,7 +2,8 @@
 // The shadow string is the reference implementation: after every operation
 // the two must agree on bytes, chars, lines, line content and slices.
 
-#include "harness.h"
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
 
 import otter.document;
 import std;
@@ -37,19 +38,24 @@ std::string shadow_line_at(const std::string &s, std::size_t line) {
 // so both the byte and char accounting paths get exercised.
 const std::string kAlphabet[] = {"a", "b", "\n", "日", " 本", "x"};
 
-void compare(const Rope &rope, const std::string &shadow) {
+// Byte-level divergence aborts the case immediately (CHECKs inside keep the
+// per-line detail flowing when only lines diverge).
+bool compare(const Rope &rope, const std::string &shadow) {
   CHECK(rope.byte_length() == shadow.size());
-  CHECK(rope.char_length() == shadow_chars(shadow));
-  CHECK(rope.line_count() == shadow_lines(shadow));
   if (rope.byte_length() != shadow.size())
-    return;
+    return false;
+  CHECK(rope.char_length() == shadow_chars(shadow));
+  if (rope.char_length() != shadow_chars(shadow))
+    return false;
+  CHECK(rope.line_count() == shadow_lines(shadow));
   for (std::size_t line = 0; line < shadow_lines(shadow); ++line)
     CHECK(rope.line_at(line) == shadow_line_at(shadow, line));
+  return true;
 }
 
 } // namespace
 
-TEST(empty_rope) {
+TEST_CASE("empty rope") {
   Rope r;
   CHECK(r.byte_length() == 0);
   CHECK(r.char_length() == 0);
@@ -60,7 +66,7 @@ TEST(empty_rope) {
   CHECK(r.substring(0, 0) == "");
 }
 
-TEST(insert_single_leaf) {
+TEST_CASE("insert into single leaf") {
   Rope r;
   r.insert(0, "hello");
   CHECK(r.byte_length() == 5);
@@ -73,7 +79,7 @@ TEST(insert_single_leaf) {
   CHECK(r.substring(3, 8) == "hello");
 }
 
-TEST(multiline_semantics) {
+TEST_CASE("multiline semantics") {
   Rope r;
   r.insert(0, "first\nsecond\nthird");
   CHECK(r.line_count() == 3);
@@ -95,7 +101,7 @@ TEST(multiline_semantics) {
   CHECK(r.byte_to_char(2) == 2);
 }
 
-TEST(erase_and_merge) {
+TEST_CASE("erase and merge") {
   Rope r;
   r.insert(0, "hello world");
   r.erase(5, 6);
@@ -112,7 +118,7 @@ TEST(erase_and_merge) {
   CHECK(r.line_at(0) == "hellb");
 }
 
-TEST(utf8_accounting) {
+TEST_CASE("utf8 accounting") {
   Rope r;
   r.insert(0, "日本語"); // 9 bytes, 3 chars
   CHECK(r.byte_length() == 9);
@@ -130,22 +136,24 @@ TEST(utf8_accounting) {
   CHECK(r.byte_to_char(10) == 4);
 }
 
-TEST(out_of_range) {
+TEST_CASE("out of range") {
   Rope r;
   r.insert(0, "abc");
-  CHECK_THROW(r.insert(4, "x"), std::out_of_range);
-  CHECK_THROW(r.erase(4, 1), std::out_of_range);
-  CHECK_THROW(r.erase(1, 3), std::out_of_range);
-  CHECK_THROW(r.line_at(1), std::out_of_range);
-  CHECK_THROW(r.line_at(99), std::out_of_range);
-  CHECK(r.line_col_to_byte(0, 3) == 3); // col may point at end-of-line
-  CHECK_THROW(r.byte_to_line_col(4), std::out_of_range);
-  CHECK_THROW(r.char_to_byte(4), std::out_of_range);
-  CHECK_THROW(r.substring(2, 1), std::out_of_range);
-  CHECK_THROW(r.substring(2, 4), std::out_of_range);
+  CHECK_THROWS_AS(r.insert(4, "x"), std::out_of_range);
+  CHECK_THROWS_AS(r.erase(4, 1), std::out_of_range);
+  CHECK_THROWS_AS(r.erase(1, 3), std::out_of_range);
+  CHECK_THROWS_AS(r.line_at(1), std::out_of_range);
+  CHECK_THROWS_AS(r.line_at(99), std::out_of_range);
+  // col == line length is a valid end-of-line position
+  CHECK(r.line_col_to_byte(0, 3) == 3);
+  CHECK_THROWS_AS(r.line_col_to_byte(0, 4), std::out_of_range);
+  CHECK_THROWS_AS(r.byte_to_line_col(4), std::out_of_range);
+  CHECK_THROWS_AS(r.char_to_byte(4), std::out_of_range);
+  CHECK_THROWS_AS(r.substring(2, 1), std::out_of_range);
+  CHECK_THROWS_AS(r.substring(2, 4), std::out_of_range);
 }
 
-TEST(fuzzy_against_string) {
+TEST_CASE("fuzzy against string") {
   Rope rope;
   std::string shadow;
   std::mt19937 rng(20261025);
@@ -176,7 +184,9 @@ TEST(fuzzy_against_string) {
       shadow.erase(at, len);
     }
 
-    compare(rope, shadow);
+    if (!compare(rope, shadow)) {
+      FAIL("fuzzy diverged at step ", step);
+    }
 
     // spot-check position translation on a random byte offset
     const std::size_t off =
@@ -190,11 +200,7 @@ TEST(fuzzy_against_string) {
         (static_cast<unsigned char>(shadow[off]) & 0xC0) != 0x80;
     if (at_char_start)
       CHECK(rope.byte_to_char(off) == shadow_chars(shadow.substr(0, off)));
-    if (::test::failures() > 4)
-      break; // don't drown the output when something is broken
   }
 
   compare(rope, shadow);
 }
-
-int main() { return ::test::run_all(); }

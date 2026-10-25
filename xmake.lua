@@ -20,7 +20,7 @@ end
 
 target("otter")
     set_kind("binary")
-    set_languages("c++20")
+    set_languages("c++23")
     add_files("src/**.cpp", "src/**.mpp")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono")
 

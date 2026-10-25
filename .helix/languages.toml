@@ -8,7 +8,12 @@
 # `xmake --toolchain=clang` builds.
 [language-server.clangd]
 command = "clangd"
-args = ["--background-index", "--experimental-modules-support"]
+args = [
+  "--background-index",
+  "--experimental-modules-support",
+  # std is imported via `import std;` — never suggest redundant #include
+  "--header-insertion=never",
+]
 
 [[language]]
 name = "cpp"

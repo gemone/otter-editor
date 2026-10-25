@@ -38,6 +38,16 @@ public:
 
   // slice
   std::string substring(std::size_t byte_start, std::size_t byte_end) const;
+
+private:
+  struct Summary;
+  struct Node;
+
+  static Summary summarize(std::string_view text);
+  static void recompute(Node &node);
+
+  void insert_into(Node &node, std::size_t byte_offset, std::string_view text);
+  void erase_from(Node &node, std::size_t byte_offset, std::size_t byte_len);
 };
 
 export class Document {

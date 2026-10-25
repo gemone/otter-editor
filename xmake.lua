@@ -18,11 +18,48 @@ local function font_asset_path(pkg)
     return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
 end
 
+-- clang -O1+ trips over libstdc++'s std.cc (fortify wrappers gain internal
+-- linkage, breaking `export using std::printf`). The std BMI is a precompile
+-- only — runtime code comes from libstdc++.so — so build it at -O0. Applied
+-- to every target that participates in the std module.
+local function fix_std_module(target)
+    if not target:policy("build.c++.modules.std") then
+        return
+    end
+    local support = import("rules.c++.modules.support",
+                           {rootdir = os.programdir(), anonymous = true})
+    for _, sourcefile in ipairs(support.get_stdmodules(target) or {}) do
+        target:fileconfig_set(sourcefile, {cxxflags = "-O0"})
+    end
+end
+
+-- The document core is SDL-free, so it builds as its own library that both
+-- the editor binary and the tests link against. The .mpp units are marked
+-- public so dependent targets can `import otter.document`.
+target("document")
+    set_kind("static")
+    set_languages("c++23")
+    add_files("src/document/*.mpp", {public = true})
+    add_files("src/document/*.cpp")
+    on_config(fix_std_module)
+
+target("test_rope")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("document")
+    add_files("tests/rope_test.cpp")
+    add_tests("rope")
+    on_config(fix_std_module)
+
 target("otter")
     set_kind("binary")
     set_languages("c++23")
+    add_deps("document")
     add_files("src/**.cpp", "src/**.mpp")
+    remove_files("src/document/*.cpp", "src/document/*.mpp")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono")
+    on_config(fix_std_module)
 
     on_load(function (target)
         local pkg = target:pkg("ttf-jetbrains-mono")
@@ -35,20 +72,7 @@ target("otter")
             path.filename(font_asset_path(pkg))))
     end)
 
-    on_config(function (target)
-        -- clang -O1+ trips over libstdc++'s std.cc (fortify wrappers gain
-        -- internal linkage, breaking `export using std::printf`). The std BMI
-        -- is a precompile only — runtime code comes from libstdc++.so — so
-        -- build it at -O0.
-        if target:policy("build.c++.modules.std") then
-            local support = import("rules.c++.modules.support",
-                                   {rootdir = os.programdir(),
-                                    anonymous = true})
-            for _, sourcefile in ipairs(support.get_stdmodules(target) or {}) do
-                target:fileconfig_set(sourcefile, {cxxflags = "-O0"})
-            end
-        end
-    end)
+    on_config(fix_std_module)
 
     if is_plat("windows") then
         add_defines("SDL_MAIN_HANDLED")

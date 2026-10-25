@@ -1,0 +1,200 @@
+// Rope unit tests + randomized differential test against std::string.
+// The shadow string is the reference implementation: after every operation
+// the two must agree on bytes, chars, lines, line content and slices.
+
+#include "harness.h"
+
+import otter.document;
+import std;
+
+using otter::document::Rope;
+
+namespace {
+
+std::size_t shadow_chars(const std::string &s) {
+  std::size_t n = 0;
+  for (unsigned char c : s)
+    if ((c & 0xc0) != 0x80)
+      ++n;
+  return n;
+}
+
+std::size_t shadow_lines(const std::string &s) {
+  return static_cast<std::size_t>(std::count(s.begin(), s.end(), '\n')) + 1;
+}
+
+std::string shadow_line_at(const std::string &s, std::size_t line) {
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < line; ++i) {
+    const std::size_t pos = s.find('\n', start);
+    start = pos + 1;
+  }
+  const std::size_t end = s.find('\n', start);
+  return s.substr(start, (end == std::string::npos ? s.size() : end) - start);
+}
+
+// Small alphabet containing ASCII, a line feed and two multibyte characters,
+// so both the byte and char accounting paths get exercised.
+const std::string kAlphabet[] = {"a", "b", "\n", "日", " 本", "x"};
+
+void compare(const Rope &rope, const std::string &shadow) {
+  CHECK(rope.byte_length() == shadow.size());
+  CHECK(rope.char_length() == shadow_chars(shadow));
+  CHECK(rope.line_count() == shadow_lines(shadow));
+  if (rope.byte_length() != shadow.size())
+    return;
+  for (std::size_t line = 0; line < shadow_lines(shadow); ++line)
+    CHECK(rope.line_at(line) == shadow_line_at(shadow, line));
+}
+
+} // namespace
+
+TEST(empty_rope) {
+  Rope r;
+  CHECK(r.byte_length() == 0);
+  CHECK(r.char_length() == 0);
+  CHECK(r.line_count() == 1);
+  CHECK(r.line_at(0) == "");
+  CHECK(r.byte_offset_of_line(0) == 0);
+  CHECK(r.byte_offset_of_line(1) == 0);
+  CHECK(r.substring(0, 0) == "");
+}
+
+TEST(insert_single_leaf) {
+  Rope r;
+  r.insert(0, "hello");
+  CHECK(r.byte_length() == 5);
+  CHECK(r.char_length() == 5);
+  CHECK(r.line_count() == 1);
+  r.insert(5, " world");
+  CHECK(r.line_at(0) == "hello world");
+  r.insert(0, ">> ");
+  CHECK(r.line_at(0) == ">> hello world");
+  CHECK(r.substring(3, 8) == "hello");
+}
+
+TEST(multiline_semantics) {
+  Rope r;
+  r.insert(0, "first\nsecond\nthird");
+  CHECK(r.line_count() == 3);
+  CHECK(r.line_at(0) == "first");
+  CHECK(r.line_at(1) == "second");
+  CHECK(r.line_at(2) == "third");
+  CHECK(r.byte_offset_of_line(0) == 0);
+  CHECK(r.byte_offset_of_line(1) == 6);
+  CHECK(r.byte_offset_of_line(2) == 13);
+  CHECK(r.byte_offset_of_line(3) == r.byte_length());
+
+  auto [line, col] = r.byte_to_line_col(8);
+  CHECK(line == 1);
+  CHECK(col == 2);
+  CHECK(r.line_col_to_byte(1, 2) == 8);
+
+  CHECK(r.char_to_byte(0) == 0);
+  CHECK(r.byte_to_char(0) == 0);
+  CHECK(r.byte_to_char(2) == 2);
+}
+
+TEST(erase_and_merge) {
+  Rope r;
+  r.insert(0, "hello world");
+  r.erase(5, 6);
+  CHECK(r.line_at(0) == "hello");
+  CHECK(r.byte_length() == 5);
+
+  r.insert(5, "\nab");
+  CHECK(r.line_count() == 2);
+  CHECK(r.line_at(1) == "ab");
+
+  // erase across the newline: both lines collapse back into one
+  r.erase(4, 3);
+  CHECK(r.line_count() == 1);
+  CHECK(r.line_at(0) == "hellb");
+}
+
+TEST(utf8_accounting) {
+  Rope r;
+  r.insert(0, "日本語"); // 9 bytes, 3 chars
+  CHECK(r.byte_length() == 9);
+  CHECK(r.char_length() == 3);
+  CHECK(r.byte_to_char(0) == 0);
+  CHECK(r.byte_to_char(3) == 1);
+  // byte offset inside a multibyte character rounds down to the char start
+  CHECK(r.byte_to_char(4) == 1);
+  CHECK(r.char_to_byte(1) == 3);
+  CHECK(r.char_to_byte(3) == 9);
+
+  r.insert(9, "x");
+  CHECK(r.char_length() == 4);
+  CHECK(r.byte_to_char(9) == 3);
+  CHECK(r.byte_to_char(10) == 4);
+}
+
+TEST(out_of_range) {
+  Rope r;
+  r.insert(0, "abc");
+  CHECK_THROW(r.insert(4, "x"), std::out_of_range);
+  CHECK_THROW(r.erase(4, 1), std::out_of_range);
+  CHECK_THROW(r.erase(1, 3), std::out_of_range);
+  CHECK_THROW(r.line_at(1), std::out_of_range);
+  CHECK_THROW(r.line_at(99), std::out_of_range);
+  CHECK(r.line_col_to_byte(0, 3) == 3); // col may point at end-of-line
+  CHECK_THROW(r.byte_to_line_col(4), std::out_of_range);
+  CHECK_THROW(r.char_to_byte(4), std::out_of_range);
+  CHECK_THROW(r.substring(2, 1), std::out_of_range);
+  CHECK_THROW(r.substring(2, 4), std::out_of_range);
+}
+
+TEST(fuzzy_against_string) {
+  Rope rope;
+  std::string shadow;
+  std::mt19937 rng(20261025);
+
+  auto upick = std::uniform_int_distribution<std::size_t>(0, 5);
+  for (int step = 0; step < 2000; ++step) {
+    const bool do_insert =
+        shadow.empty() || std::uniform_int_distribution<int>(0, 1)(rng) == 0;
+
+    if (do_insert) {
+      // random slice of the shadow (or random alphabet chars) re-inserted
+      const std::size_t len = std::uniform_int_distribution<std::size_t>(
+          0, std::min<std::size_t>(shadow.size(), 12))(rng);
+      const std::size_t from = std::uniform_int_distribution<std::size_t>(
+          0, shadow.size() - len)(rng);
+      const std::size_t at =
+          std::uniform_int_distribution<std::size_t>(0, shadow.size())(rng);
+      const std::string piece =
+          shadow.substr(from, len) + kAlphabet[upick(rng)];
+      rope.insert(at, piece);
+      shadow.insert(at, piece);
+    } else {
+      const std::size_t len = std::uniform_int_distribution<std::size_t>(
+          1, std::min<std::size_t>(shadow.size(), 10))(rng);
+      const std::size_t at = std::uniform_int_distribution<std::size_t>(
+          0, shadow.size() - len)(rng);
+      rope.erase(at, len);
+      shadow.erase(at, len);
+    }
+
+    compare(rope, shadow);
+
+    // spot-check position translation on a random byte offset
+    const std::size_t off =
+        std::uniform_int_distribution<std::size_t>(0, shadow.size())(rng);
+    const auto [line, col] = rope.byte_to_line_col(off);
+    CHECK(rope.line_col_to_byte(line, col) == off);
+    // byte_to_char floors mid-character; the shadow count only matches at
+    // character boundaries
+    const bool at_char_start =
+        off == shadow.size() ||
+        (static_cast<unsigned char>(shadow[off]) & 0xC0) != 0x80;
+    if (at_char_start)
+      CHECK(rope.byte_to_char(off) == shadow_chars(shadow.substr(0, off)));
+    if (::test::failures() > 4)
+      break; // don't drown the output when something is broken
+  }
+
+  compare(rope, shadow);
+}
+
+int main() { return ::test::run_all(); }

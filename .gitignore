@@ -9,3 +9,9 @@ compile_commands.json
 .DS_Store
 
 
+
+# GCC module BMI cache (from g++ -fmodules probes)
+gcm.cache/
+
+# script(1) terminal recording files
+typescript

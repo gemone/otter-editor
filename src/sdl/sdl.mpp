@@ -1,13 +1,5 @@
-module;
-
-// Opaque declarations of the SDL types referenced by the RAII classes below.
-// No SDL header is included here — SDL includes live only in :raw
-// (wrapper.mpp); these forward declarations name the same global types.
-struct SDL_Window;
-struct SDL_Renderer;
-struct TTF_Font;
-struct TTF_TextEngine;
-struct TTF_Text;
+// The SDL types below (SDL_Window, TTF_Font, ...) are the global entities
+// bound by :raw (wrapper.mpp) — the primary needs no includes of its own.
 
 export module otter.sdl;
 

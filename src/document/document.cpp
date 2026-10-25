@@ -1,8 +1,12 @@
 module;
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 module otter.document;
 
 import std;
@@ -74,19 +78,109 @@ std::size_t Rope::line_count() const {
   return root_->sum.line_count + 1;
 }
 
+std::unique_ptr<RopeNode> Rope::split_node(RopeNode &node,
+                                           std::size_t byte_offset) {
+  auto right = std::make_unique<RopeNode>();
+  right->is_leaf = node.is_leaf;
+
+  if (node.is_leaf) {
+    right->text = node.text.substr(byte_offset);
+    node.text.resize(byte_offset);
+    recompute(node);
+    recompute(*right);
+    return right;
+  }
+
+  std::size_t acc = 0;
+  std::size_t idx = 0;
+  for (; idx < node.children.size(); ++idx) {
+    if (byte_offset < acc + node.children[idx]->sum.byte_count)
+      break;
+    acc += node.children[idx]->sum.byte_count;
+  }
+
+  std::size_t local = byte_offset - acc;
+  if (local == 0) {
+    for (std::size_t i = idx; i < node.children.size(); ++i)
+      right->children.push_back(std::move(node.children[i]));
+    node.children.resize(idx);
+  } else if (local == node.children[idx]->sum.byte_count) {
+    for (std::size_t i = idx + 1; i < node.children.size(); ++i)
+      right->children.push_back(std::move(node.children[i]));
+    node.children.resize(idx + 1);
+  } else {
+    auto child_right = split_node(*node.children[idx], local);
+    for (std::size_t i = idx + 1; i < node.children.size(); ++i)
+      right->children.push_back(std::move(node.children[i]));
+    node.children.resize(idx + 1);
+    right->children.insert(right->children.begin(), std::move(child_right));
+  }
+
+  recompute(node);
+  recompute(*right);
+  return right;
+}
+
 void Rope::insert(std::size_t byte_offset, std::string_view text) {
   if (text.empty())
     return;
   if (byte_offset > byte_length())
     throw std::out_of_range("Rope::insert");
-  insert_into(*root_, byte_offset, text);
+
+  auto overflow = insert_into(*root_, byte_offset, text);
+  if (overflow) {
+    auto new_root = std::make_unique<RopeNode>();
+    new_root->is_leaf = false;
+    new_root->children.push_back(std::move(root_));
+    new_root->children.push_back(std::move(overflow));
+    recompute(*new_root);
+    root_ = std::move(new_root);
+    return;
+  }
+
   recompute(*root_);
 }
 
-void Rope::insert_into(RopeNode &node, std::size_t byte_offset,
-                       std::string_view text) {
-  assert(node.is_leaf && "todo, and just support leaf");
-  node.text.insert(byte_offset, text.data(), text.size());
+std::unique_ptr<RopeNode> Rope::insert_into(RopeNode &node,
+                                            std::size_t byte_offset,
+                                            std::string_view text) {
+  if (node.is_leaf) {
+    node.text.insert(byte_offset, text.data(), text.size());
+    recompute(node);
+    if (node.text.size() <= kMaxLeafBytes)
+      return nullptr;
+    std::size_t mid = node.text.size() / 2;
+    return split_node(node, mid);
+  }
+
+  std::size_t acc = 0;
+  std::size_t idx = 0;
+  for (; idx < node.children.size(); ++idx) {
+    std::size_t child_end = acc + node.children[idx]->sum.byte_count;
+    if (byte_offset <= child_end)
+      break;
+    acc = child_end;
+  }
+  if (idx == node.children.size()) {
+    idx = node.children.size() - 1;
+    acc -= node.children[idx]->sum.byte_count;
+  }
+
+  std::size_t local = byte_offset - acc;
+  auto overflow = insert_into(*node.children[idx], local, text);
+  if (overflow)
+    node.children.insert(node.children.begin() + idx + 1, std::move(overflow));
+  recompute(node);
+
+  if (node.children.size() <= kMaxChildren)
+    return nullptr;
+
+  std::size_t mid = node.children.size() / 2;
+  std::size_t split_offset = 0;
+  for (std::size_t i = 0; i < mid; ++i)
+    split_offset += node.children[i]->sum.byte_count;
+
+  return split_node(node, split_offset);
 }
 
 void Rope::erase(std::size_t byte_offset, std::size_t byte_len) {
@@ -94,31 +188,73 @@ void Rope::erase(std::size_t byte_offset, std::size_t byte_len) {
     return;
   if (byte_offset + byte_len > byte_length())
     throw std::out_of_range("Rope::erase");
+
   erase_from(*root_, byte_offset, byte_len);
+
+  while (!root_->is_leaf && root_->children.size() == 1)
+    root_ = std::move(root_->children[0]);
+
+  if (!root_->is_leaf && root_->children.empty())
+    root_ = std::make_unique<RopeNode>();
+
   recompute(*root_);
 }
 
 void Rope::erase_from(RopeNode &node, std::size_t byte_offset,
                       std::size_t byte_len) {
-  assert(node.is_leaf && "todo, and just support leaf");
-  node.text.erase(byte_offset, byte_len);
+  if (byte_len == 0)
+    return;
+
+  if (node.is_leaf) {
+    node.text.erase(byte_offset, byte_len);
+    recompute(node);
+    return;
+  }
+
+  std::size_t acc = 0;
+  std::size_t erase_end = byte_offset + byte_len;
+  std::vector<std::unique_ptr<RopeNode>> new_children;
+
+  for (auto &child : node.children) {
+    std::size_t child_start = acc;
+    std::size_t child_end = acc + child->sum.byte_count;
+
+    if (child_end <= byte_offset || child_start >= erase_end) {
+      new_children.push_back(std::move(child));
+    } else if (child_start >= byte_offset && child_end <= erase_end) {
+      ;
+    } else {
+      std::size_t local_start =
+          (byte_offset > child_start) ? byte_offset - child_start : 0;
+      std::size_t local_end = (erase_end < child_end) ? erase_end - child_start
+                                                      : child->sum.byte_count;
+
+      erase_from(*child, local_start, local_end - local_start);
+      if (child->sum.byte_count > 0)
+        new_children.push_back(std::move(child));
+    }
+    acc = child_end;
+  }
+
+  node.children = std::move(new_children);
+  recompute(node);
 }
 
 std::string Rope::line_at(std::size_t line) const {
   if (line >= line_count())
     throw std::out_of_range("Rope::line_at");
-  const std::string &s = root_->text;
-  std::size_t start = 0;
-  for (std::size_t i = 0; i < line; ++i) {
-    std::size_t pos = s.find('\n', start);
-    if (pos == std::string::npos)
-      throw std::out_of_range("Rope::line_at");
-    start = pos + 1;
+
+  std::size_t start = byte_offset_of_line(line);
+  std::size_t end;
+
+  if (line + 1 < line_count()) {
+    end = byte_offset_of_line(line + 1);
+    if (end > start)
+      --end;
+  } else {
+    end = byte_length();
   }
-  std::size_t end = s.find('\n', start);
-  if (end == std::string::npos)
-    end = s.size();
-  return s.substr(start, end - start);
+  return substring(start, end);
 }
 
 std::size_t Rope::byte_offset_of_line(std::size_t line) const {
@@ -126,32 +262,74 @@ std::size_t Rope::byte_offset_of_line(std::size_t line) const {
     return byte_length();
   if (line > line_count())
     throw std::out_of_range("Rope::byte_offset_of_line");
-  const std::string &s = root_->text;
-  std::size_t start = 0;
-  for (std::size_t i = 0; i < line; ++i) {
-    std::size_t pos = s.find('\n', start);
-    if (pos == std::string::npos)
+  if (line == 0)
+    return 0;
+
+  const RopeNode *cur = root_.get();
+  std::size_t remaining = line;
+  std::size_t offset_acc = 0;
+
+  while (!cur->is_leaf) {
+    std::size_t idx = 0;
+    for (; idx < cur->children.size(); ++idx) {
+      if (remaining <= cur->children[idx]->sum.line_count)
+        break;
+      remaining -= cur->children[idx]->sum.line_count;
+      offset_acc += cur->children[idx]->sum.byte_count;
+    }
+
+    if (idx == cur->children.size())
       throw std::out_of_range("Rope::byte_offset_of_line");
-    start = pos + 1;
+    cur = cur->children[idx].get();
   }
-  return start;
+
+  const std::string &s = cur->text;
+  std::size_t pos = 0;
+  for (std::size_t i = 0; i < remaining; ++i) {
+    std::size_t p = s.find('\n', pos);
+    if (p == std::string::npos)
+      throw std::out_of_range("Rope::byte_offset_of_line");
+    pos = p + 1;
+  }
+
+  return offset_acc + pos;
 }
 
 std::pair<std::size_t, std::size_t>
 Rope::byte_to_line_col(std::size_t byte_offset) const {
   if (byte_offset > byte_length())
     throw std::out_of_range("Rope::byte_to_line_col");
-  const std::string &s = root_->text;
-  std::size_t line = 0;
-  std::size_t line_start = 0;
-  for (std::size_t i = 0; i < byte_offset && i < s.size(); ++i) {
-    if (s[i] == '\n') {
-      ++line;
-      line_start = i + 1;
+
+  const RopeNode *cur = root_.get();
+  std::size_t line_acc = 0;
+  std::size_t offset_acc = 0;
+
+  while (!cur->is_leaf) {
+    std::size_t idx = 0;
+    // `<=` so a boundary offset descends the LEFT child: the column must
+    // continue counting through it, not restart at 0 in the right sibling.
+    for (; idx < cur->children.size(); ++idx) {
+      if (byte_offset <= offset_acc + cur->children[idx]->sum.byte_count)
+        break;
+      offset_acc += cur->children[idx]->sum.byte_count;
+      line_acc += cur->children[idx]->sum.line_count;
     }
+    if (idx == cur->children.size())
+      return {line_acc, 0};
+    cur = cur->children[idx].get();
   }
 
-  return {line, byte_offset - line_start};
+  std::size_t local = byte_offset - offset_acc;
+  const std::string &s = cur->text;
+  for (std::size_t i = 0; i < local && i < s.size(); ++i) {
+    if (s[i] == '\n')
+      ++line_acc;
+  }
+
+  // The column must be measured from the global line start: a line can begin
+  // in an earlier leaf, so a leaf-local "last newline" scan would restart the
+  // column at the leaf boundary.
+  return {line_acc, byte_offset - byte_offset_of_line(line_acc)};
 }
 
 std::size_t Rope::line_col_to_byte(std::size_t line,
@@ -173,60 +351,149 @@ std::size_t Rope::line_col_to_byte(std::size_t line,
 std::size_t Rope::char_to_byte(std::size_t char_offset) const {
   if (char_offset > char_length())
     throw std::out_of_range("Rope::char_to_byte");
-  const std::string &s = root_->text;
+
+  const RopeNode *cur = root_.get();
+  std::size_t char_acc = 0;
+  std::size_t offset_acc = 0;
+
+  while (!cur->is_leaf) {
+    std::size_t idx = 0;
+    for (; idx < cur->children.size(); ++idx) {
+      if (char_offset < char_acc + cur->children[idx]->sum.char_count)
+        break;
+      char_acc += cur->children[idx]->sum.char_count;
+      offset_acc += cur->children[idx]->sum.byte_count;
+    }
+    if (idx == cur->children.size())
+      return offset_acc;
+    cur = cur->children[idx].get();
+  }
+
+  std::size_t local_chars = char_offset - char_acc;
+  const std::string &s = cur->text;
   std::size_t i = 0;
-  for (std::size_t count = 0; count < char_offset; ++count) {
+  for (std::size_t count = 0; count < local_chars; ++count) {
     ++i;
-    // skip the continuation bytes of the character we just stepped over
     while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
       ++i;
   }
 
-  return i;
+  return offset_acc + i;
 }
 
 std::size_t Rope::byte_to_char(std::size_t byte_offset) const {
   if (byte_offset > byte_length())
     throw std::out_of_range("Rope::byte_to_char");
-  const std::string &s = root_->text;
+
+  const RopeNode *cur = root_.get();
+  std::size_t char_acc = 0;
+  std::size_t offset_acc = 0;
+
+  while (!cur->is_leaf) {
+    std::size_t idx = 0;
+    for (; idx < cur->children.size(); ++idx) {
+      if (byte_offset < offset_acc + cur->children[idx]->sum.byte_count)
+        break;
+      offset_acc += cur->children[idx]->sum.byte_count;
+      char_acc += cur->children[idx]->sum.char_count;
+    }
+    if (idx == cur->children.size())
+      return char_acc;
+    cur = cur->children[idx].get();
+  }
+
+  std::size_t local = byte_offset - offset_acc;
+  const std::string &s = cur->text;
   std::size_t count = 0;
-  for (std::size_t i = 0; i < byte_offset; ++i) {
+  for (std::size_t i = 0; i < local; ++i) {
     if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80)
       ++count;
   }
-  // byte_offset inside a multibyte character: floor to that character
-  if (byte_offset > 0 && byte_offset < s.size() &&
-      (static_cast<unsigned char>(s[byte_offset]) & 0xC0) == 0x80)
+  if (local > 0 && local < s.size() &&
+      (static_cast<unsigned char>(s[local]) & 0xC0) == 0x80)
     --count;
 
-  return count;
+  return char_acc + count;
 }
 
 std::string Rope::substring(std::size_t byte_start,
                             std::size_t byte_end) const {
   if (byte_start > byte_end || byte_end > byte_length())
     throw std::out_of_range("Rope::substring");
-  return root_->text.substr(byte_start, byte_end - byte_start);
+
+  std::string result;
+  result.reserve(byte_end - byte_start);
+
+  std::function<void(const RopeNode &, std::size_t)> collect;
+  collect = [&](const RopeNode &node, std::size_t node_start) {
+    std::size_t node_end = node_start + node.sum.byte_count;
+    std::size_t is = std::max(node_start, byte_start);
+    std::size_t ie = std::min(node_end, byte_end);
+    if (is >= ie)
+      return;
+
+    if (node.is_leaf) {
+      result.append(node.text, is - node_start, ie - is);
+      return;
+    }
+
+    std::size_t acc = node_start;
+    for (auto &child : node.children) {
+      collect(*child, acc);
+      acc += child->sum.byte_count;
+    }
+  };
+
+  collect(*root_, 0);
+  return result;
 }
 
-void Document::insert(std::size_t, std::string_view) {}
-void Document::erase(std::size_t, std::size_t) {}
-std::size_t Document::byte_length() const { return 0; }
-std::size_t Document::char_length() const { return 0; }
-std::size_t Document::line_count() const { return 1; }
-std::string Document::line_at(std::size_t) const { return {}; }
-std::string Document::text_in_range(std::size_t, std::size_t) const {
-  return {};
+void Document::insert(std::size_t byte_offset, std::string_view text) {
+  std::size_t char_len = count_chars(text);
+  rope_.insert(byte_offset, text);
+  on_insert(byte_offset, text.size(), char_len);
 }
+
+void Document::erase(std::size_t byte_offset, std::size_t byte_len) {
+  std::size_t char_len =
+      count_chars(rope_.substring(byte_offset, byte_offset + byte_len));
+  rope_.erase(byte_offset, byte_len);
+  on_erase(byte_offset, byte_len, char_len);
+}
+
+std::size_t Document::byte_length() const { return rope_.byte_length(); }
+
+std::size_t Document::char_length() const { return rope_.char_length(); }
+
+std::size_t Document::line_count() const { return rope_.line_count(); }
+
+std::string Document::line_at(std::size_t line) const {
+  return rope_.line_at(line);
+}
+
+std::string Document::text_in_range(std::size_t byte_start,
+                                    std::size_t byte_end) const {
+  return rope_.substring(byte_start, byte_end);
+}
+
 std::pair<std::size_t, std::size_t>
-Document::offset_to_line_col(std::size_t) const {
-  return {0, 0};
+Document::offset_to_line_col(std::size_t byte_offset) const {
+  return rope_.byte_to_line_col(byte_offset);
 }
-std::size_t Document::line_col_to_offset(std::size_t, std::size_t) const {
-  return 0;
+
+std::size_t Document::line_col_to_offset(std::size_t line,
+                                         std::size_t byte_col) const {
+  return rope_.line_col_to_byte(line, byte_col);
 }
-std::size_t Document::byte_to_char(std::size_t) const { return 0; }
-std::size_t Document::char_to_byte(std::size_t) const { return 0; }
+
+std::size_t Document::byte_to_char(std::size_t byte_offset) const {
+  return rope_.byte_to_char(byte_offset);
+}
+
+std::size_t Document::char_to_byte(std::size_t char_offset) const {
+  return rope_.char_to_byte(char_offset);
+}
+
 void Document::on_insert(std::size_t, std::size_t, std::size_t) {}
 void Document::on_erase(std::size_t, std::size_t, std::size_t) {}
 

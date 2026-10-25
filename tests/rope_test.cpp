@@ -153,6 +153,56 @@ TEST_CASE("out of range") {
   CHECK_THROWS_AS(r.substring(2, 4), std::out_of_range);
 }
 
+TEST_CASE("position roundtrip under churn") {
+  // The main fuzzy test only spot-checks one random offset per step. Leaf
+  // boundaries sit at arbitrary byte offsets, so this case scans EVERY
+  // offset — that is what catches boundary-attribution bugs in the tree
+  // walks. Split-forcing insert first, then insert/erase churn (with
+  // newlines) over a multi-leaf rope.
+
+  Rope split_rope;
+  std::string big;
+  for (int i = 0; i < 900; ++i)
+    big += (i % 37 == 0) ? '\n' : (char)('a' + i % 26);
+  split_rope.insert(0, big);
+  for (std::size_t off = 0; off <= split_rope.byte_length(); ++off) {
+    const auto [line, col] = split_rope.byte_to_line_col(off);
+    CHECK_MESSAGE(split_rope.line_col_to_byte(line, col) == off,
+                  "big-insert roundtrip off=", off, " line=", line,
+                  " col=", col);
+  }
+
+  Rope rope;
+  std::string shadow;
+  std::mt19937 rng(99);
+  for (int step = 0; step < 600; ++step) {
+    const std::size_t at =
+        std::uniform_int_distribution<std::size_t>(0, shadow.size())(rng);
+    std::string piece(1 + step % 9, (char)('a' + step % 26));
+    if (step % 7 == 3)
+      piece[step % piece.size()] = '\n';
+    rope.insert(at, piece);
+    shadow.insert(at, piece);
+    if (step % 2 == 1 && !shadow.empty()) {
+      const std::size_t len = std::uniform_int_distribution<std::size_t>(
+          1, std::min<std::size_t>(shadow.size(), 6))(rng);
+      const std::size_t eat = std::uniform_int_distribution<std::size_t>(
+          0, shadow.size() - len)(rng);
+      rope.erase(eat, len);
+      shadow.erase(eat, len);
+    }
+    for (std::size_t off = 0; off <= shadow.size(); ++off) {
+      const auto [line, col] = rope.byte_to_line_col(off);
+      CHECK_MESSAGE(rope.line_col_to_byte(line, col) == off,
+                    "churn step=", step, " off=", off, " line=", line,
+                    " col=", col);
+    }
+    CHECK(rope.line_count() == shadow_lines(shadow));
+    for (std::size_t line = 0; line < shadow_lines(shadow); ++line)
+      CHECK(rope.line_at(line) == shadow_line_at(shadow, line));
+  }
+}
+
 TEST_CASE("fuzzy against string") {
   Rope rope;
   std::string shadow;

@@ -1,3 +1,6 @@
+module;
+#include <cstddef>
+#include <memory>
 export module otter.document;
 
 import std;
@@ -46,8 +49,11 @@ public:
 
 private:
   static void recompute(RopeNode &node);
-  void insert_into(RopeNode &node, std::size_t byte_offset,
-                   std::string_view text);
+  static std::unique_ptr<RopeNode> split_node(RopeNode &node,
+                                              std::size_t byte_offset);
+
+  std::unique_ptr<RopeNode> insert_into(RopeNode &node, std::size_t byte_offset,
+                                        std::string_view text);
   void erase_from(RopeNode &node, std::size_t byte_offset,
                   std::size_t byte_len);
 
@@ -81,6 +87,8 @@ private:
                  std::size_t char_len);
   void on_erase(std::size_t byte_offset, std::size_t byte_len,
                 std::size_t char_len);
+
+  Rope rope_;
 
   struct Marker {
     std::size_t byte_offset;

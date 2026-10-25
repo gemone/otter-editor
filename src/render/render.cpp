@@ -1,0 +1,69 @@
+module otter.render;
+
+import std;
+
+import otter.sdl;
+
+namespace otter::render {
+
+// Internal to the module: not declared in the primary, so nothing outside
+// otter.render can name it.
+class FallbackBackend final : public Backend {
+public:
+  FallbackBackend(sdl::Renderer renderer, const std::string &font_path)
+      : renderer_(renderer) {
+    text_renderer_ = std::make_unique<TextRenderer>(renderer, font_path, 16.0f);
+  }
+
+  void clear(Color c) override {
+    renderer_.set_draw_color({c.r, c.g, c.b, c.a});
+    renderer_.clear();
+  }
+
+  void draw_rect(float x, float y, float w, float h, Color c) override {
+    renderer_.set_draw_color({c.r, c.g, c.b, c.a});
+    renderer_.fill_rect({x, y, w, h});
+  }
+
+  void draw_text(float x, float y, std::string_view text, Color c) override {
+    text_renderer_->draw_text(x, y, text, c);
+  }
+
+  void present() override { renderer_.present(); }
+
+private:
+  sdl::Renderer renderer_;
+  std::unique_ptr<TextRenderer> text_renderer_;
+};
+
+std::unique_ptr<Backend> BackendFactory::create(sdl::Renderer renderer,
+                                                const std::string &font_path) {
+  return std::make_unique<FallbackBackend>(renderer, font_path);
+}
+
+TextRenderer::TextRenderer(sdl::Renderer renderer, const std::string &font_path,
+                           float pixel_size)
+    : font_(font_path, pixel_size), engine_(renderer) {}
+
+bool TextRenderer::draw_text(float x, float y, std::string_view text,
+                             Color color) {
+  try {
+    if (!text_) {
+      text_ = std::make_unique<sdl::Text>(engine_, font_, text);
+    } else {
+      text_->set_text(text);
+    }
+    if (!text_->set_color({color.r, color.g, color.b, color.a})) {
+      sdl::log("TTF_SetTextColor failed");
+      return false;
+    }
+    text_->draw(x, y);
+    return true;
+  } catch (const std::exception &e) {
+    sdl::log(e.what());
+    text_.reset();
+    return false;
+  }
+}
+
+} // namespace otter::render

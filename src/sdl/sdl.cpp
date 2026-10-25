@@ -1,0 +1,145 @@
+module otter.sdl;
+
+import std;
+
+import :raw;
+
+namespace otter::sdl {
+
+void throw_sdl_error(std::string_view context) {
+  throw std::runtime_error(std::string(context) + ": " + SDL_GetError());
+}
+
+Instance::Instance() {
+  if (!SDL_Init(raw::init_video)) {
+    throw_sdl_error("SDL_Init failed");
+  }
+  if (!TTF_Init()) {
+    SDL_Quit(); // roll back SDL_Init before reporting the TTF failure
+    throw_sdl_error("TTF_Init failed");
+  }
+}
+
+// Tear down in reverse order of initialization.
+Instance::~Instance() {
+  TTF_Quit();
+  SDL_Quit();
+}
+
+void log(std::string_view message) {
+  SDL_Log("%.*s", static_cast<int>(message.size()), message.data());
+}
+
+std::string base_path() {
+  const char *base = SDL_GetBasePath();
+  if (!base) {
+    throw_sdl_error("SDL_GetBasePath failed");
+  }
+  return std::string(base);
+}
+
+bool poll(Event &out) {
+  SDL_Event event;
+  while (SDL_PollEvent(&event)) {
+    switch (event.type) {
+    case raw::event_quit:
+      out.type = Event_type::quit;
+      return true;
+    case raw::event_key_down:
+      out.type = Event_type::key_down;
+      out.key = static_cast<Key>(event.key.key);
+      return true;
+    default:
+      continue; // drop events we do not model yet
+    }
+  }
+  return false;
+}
+
+void Renderer::set_draw_color(Rgba c) {
+  SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
+}
+
+void Renderer::clear() { SDL_RenderClear(renderer_); }
+
+void Renderer::fill_rect(const FRect &rect) {
+  SDL_FRect r{rect.x, rect.y, rect.w, rect.h};
+  SDL_RenderFillRect(renderer_, &r);
+}
+
+void Renderer::present() { SDL_RenderPresent(renderer_); }
+
+Renderer::Renderer(SDL_Renderer *renderer) : renderer_(renderer) {}
+
+Window::Window(std::string_view title, int width, int height) {
+  window_ = SDL_CreateWindow(std::string(title).c_str(), width, height,
+                             raw::window_resizable);
+  if (!window_) {
+    throw_sdl_error("SDL_CreateWindow failed");
+  }
+
+  renderer_ = SDL_CreateRenderer(window_, nullptr);
+  if (!renderer_) {
+    std::string err = SDL_GetError();
+    SDL_DestroyWindow(window_);
+    window_ = nullptr;
+    throw std::runtime_error("SDL_CreateRenderer failed: " + err);
+  }
+}
+
+Window::~Window() {
+  if (renderer_) {
+    SDL_DestroyRenderer(renderer_);
+    renderer_ = nullptr;
+  }
+  if (window_) {
+    SDL_DestroyWindow(window_);
+    window_ = nullptr;
+  }
+}
+
+Renderer Window::renderer() const { return Renderer(renderer_); }
+
+Font::Font(const std::string &path, float pixel_size) {
+  font_ = TTF_OpenFont(path.c_str(), pixel_size);
+  if (!font_) {
+    throw std::runtime_error("TTF_OpenFont failed for '" + path +
+                             "': " + SDL_GetError());
+  }
+}
+
+Font::~Font() { TTF_CloseFont(font_); }
+
+Text_engine::Text_engine(const Renderer &renderer) {
+  engine_ = TTF_CreateRendererTextEngine(renderer.renderer_);
+  if (!engine_) {
+    throw_sdl_error("TTF_CreateRendererTextEngine failed");
+  }
+}
+
+Text_engine::~Text_engine() { TTF_DestroyRendererTextEngine(engine_); }
+
+Text::Text(const Text_engine &engine, const Font &font,
+           std::string_view content) {
+  text_ = TTF_CreateText(engine.engine_, font.font_, content.data(),
+                         content.size());
+  if (!text_) {
+    throw_sdl_error("TTF_CreateText failed");
+  }
+}
+
+Text::~Text() { TTF_DestroyText(text_); }
+
+bool Text::set_color(Rgba c) {
+  return TTF_SetTextColor(text_, c.r, c.g, c.b, c.a);
+}
+
+void Text::set_text(std::string_view content) {
+  if (!TTF_SetTextString(text_, content.data(), content.size())) {
+    throw_sdl_error("TTF_SetTextString failed");
+  }
+}
+
+void Text::draw(float x, float y) { TTF_DrawRendererText(text_, x, y); }
+
+} // namespace otter::sdl

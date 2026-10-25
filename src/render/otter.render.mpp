@@ -1,5 +1,52 @@
 export module otter.render;
 
-export import :backend;
-export import :backend_factory;
-export import :text_renderer;
+import std;
+
+import otter.sdl;
+
+namespace otter::render {
+
+export struct Color {
+  std::uint8_t r, g, b, a;
+};
+
+export class Backend {
+public:
+  virtual ~Backend() = default;
+
+  Backend(const Backend &) = delete;
+  Backend &operator=(const Backend &) = delete;
+  Backend(Backend &&) = delete;
+  Backend &operator=(Backend &&) = delete;
+
+  virtual void clear(Color) = 0;
+  virtual void draw_rect(float x, float y, float w, float h, Color) = 0;
+  virtual void draw_text(float x, float y, std::string_view text, Color) = 0;
+  virtual void present() = 0;
+
+protected:
+  Backend() = default;
+};
+
+export class TextRenderer {
+public:
+  TextRenderer(sdl::Renderer renderer, const std::string &font_path,
+               float pixel_size);
+
+  // Reuse the internal text object across frames; only the first call
+  // allocates. Returns false if drawing failed (logged once per failure).
+  bool draw_text(float x, float y, std::string_view text, Color color);
+
+private:
+  sdl::Font font_;
+  sdl::Text_engine engine_;
+  std::unique_ptr<sdl::Text> text_;
+};
+
+export class BackendFactory {
+public:
+  static std::unique_ptr<Backend> create(sdl::Renderer renderer,
+                                         const std::string &font_path);
+};
+
+} // namespace otter::render

@@ -1,8 +1,9 @@
 module;
 
-// The ONLY place in the repository that includes SDL headers. Everything here
-// is non-exported: the wrapper binds SDL declarations into module scope so the
-// RAII partitions of this module can consume them, and nothing leaks further.
+// The ONLY place in the repository that includes SDL headers. The exported
+// using-declarations bind SDL into module scope for the RAII partitions of
+// this module; the primary never export-imports :raw, so nothing leaks
+// beyond otter.sdl.
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_filesystem.h>
@@ -17,44 +18,44 @@ module;
 export module otter.sdl:raw;
 
 // -- types --
-using ::SDL_Event;
-using ::SDL_FRect;
-using ::SDL_Renderer;
-using ::SDL_Window;
-using ::TTF_Font;
-using ::TTF_Text;
-using ::TTF_TextEngine;
+export using ::SDL_Event;
+export using ::SDL_FRect;
+export using ::SDL_Renderer;
+export using ::SDL_Window;
+export using ::TTF_Font;
+export using ::TTF_Text;
+export using ::TTF_TextEngine;
 
 // -- functions: core / instance --
-using ::SDL_GetBasePath;
-using ::SDL_GetError;
-using ::SDL_Init;
-using ::SDL_Log;
-using ::SDL_Quit;
-using ::TTF_Init;
-using ::TTF_Quit;
+export using ::SDL_GetBasePath;
+export using ::SDL_GetError;
+export using ::SDL_Init;
+export using ::SDL_Log;
+export using ::SDL_Quit;
+export using ::TTF_Init;
+export using ::TTF_Quit;
 
 // -- functions: window / renderer --
-using ::SDL_CreateRenderer;
-using ::SDL_CreateWindow;
-using ::SDL_DestroyRenderer;
-using ::SDL_DestroyWindow;
-using ::SDL_PollEvent;
-using ::SDL_RenderClear;
-using ::SDL_RenderFillRect;
-using ::SDL_RenderPresent;
-using ::SDL_SetRenderDrawColor;
+export using ::SDL_CreateRenderer;
+export using ::SDL_CreateWindow;
+export using ::SDL_DestroyRenderer;
+export using ::SDL_DestroyWindow;
+export using ::SDL_PollEvent;
+export using ::SDL_RenderClear;
+export using ::SDL_RenderFillRect;
+export using ::SDL_RenderPresent;
+export using ::SDL_SetRenderDrawColor;
 
 // -- functions: ttf --
-using ::TTF_CloseFont;
-using ::TTF_CreateRendererTextEngine;
-using ::TTF_CreateText;
-using ::TTF_DestroyRendererTextEngine;
-using ::TTF_DestroyText;
-using ::TTF_DrawRendererText;
-using ::TTF_OpenFont;
-using ::TTF_SetTextColor;
-using ::TTF_SetTextString;
+export using ::TTF_CloseFont;
+export using ::TTF_CreateRendererTextEngine;
+export using ::TTF_CreateText;
+export using ::TTF_DestroyRendererTextEngine;
+export using ::TTF_DestroyText;
+export using ::TTF_DrawRendererText;
+export using ::TTF_OpenFont;
+export using ::TTF_SetTextColor;
+export using ::TTF_SetTextString;
 
 // -- constants: macros cannot cross module boundaries, so re-declare the
 //    values we use as constexpr mirrors of the SDL definitions.

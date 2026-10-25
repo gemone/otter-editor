@@ -1,17 +1,14 @@
-module;
-
-#include <SDL3/SDL_events.h>
-#include <SDL3/SDL_keycode.h>
-
 export module otter.sdl:event;
 
 import std;
+
+import :raw;
 
 namespace otter::sdl {
 
 export enum class Event_type { quit, key_down, other };
 
-export enum class Key : std::uint32_t { escape = SDLK_ESCAPE };
+export enum class Key : std::uint32_t { escape = raw::key_escape };
 
 export struct Event {
   Event_type type = Event_type::other;
@@ -22,10 +19,10 @@ export bool poll(Event &out) {
   SDL_Event raw;
   while (SDL_PollEvent(&raw)) {
     switch (raw.type) {
-    case SDL_EVENT_QUIT:
+    case raw::event_quit:
       out.type = Event_type::quit;
       return true;
-    case SDL_EVENT_KEY_DOWN:
+    case raw::event_key_down:
       out.type = Event_type::key_down;
       out.key = static_cast<Key>(raw.key.key);
       return true;

@@ -1,14 +1,9 @@
-module;
-
-#include <SDL3/SDL_error.h>
-#include <SDL3/SDL_render.h>
-#include <SDL3/SDL_video.h>
-
 export module otter.sdl:window;
 
 import std;
 
 import :core;
+import :raw;
 import :renderer;
 
 namespace otter::sdl {
@@ -17,7 +12,7 @@ export class Window {
 public:
   Window(std::string_view title, int width, int height) {
     window_ = SDL_CreateWindow(std::string(title).c_str(), width, height,
-                               SDL_WINDOW_RESIZABLE);
+                               raw::window_resizable);
     if (!window_) {
       throw_sdl_error("SDL_CreateWindow failed");
     }

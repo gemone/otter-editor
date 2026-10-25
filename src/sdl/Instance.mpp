@@ -1,16 +1,8 @@
-module;
-
-// All SDL/SDL_ttf includes live in this module's global module fragments; no
-// other file in the repository may include SDL headers.
-#include <SDL3/SDL_error.h>
-#include <SDL3/SDL_filesystem.h>
-#include <SDL3/SDL_init.h>
-#include <SDL3/SDL_log.h>
-#include <SDL3_ttf/SDL_ttf.h>
-
 export module otter.sdl:core;
 
 import std;
+
+import :raw;
 
 namespace otter::sdl {
 
@@ -22,7 +14,7 @@ export [[noreturn]] void throw_sdl_error(std::string_view context) {
 export class Instance {
 public:
   Instance() {
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
+    if (!SDL_Init(raw::init_video)) {
       throw_sdl_error("SDL_Init failed");
     }
     if (!TTF_Init()) {

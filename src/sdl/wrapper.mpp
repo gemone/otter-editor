@@ -1,0 +1,69 @@
+module;
+
+// The ONLY place in the repository that includes SDL headers. Everything here
+// is non-exported: the wrapper binds SDL declarations into module scope so the
+// RAII partitions of this module can consume them, and nothing leaks further.
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_keycode.h>
+#include <SDL3/SDL_log.h>
+#include <SDL3/SDL_rect.h>
+#include <SDL3/SDL_render.h>
+#include <SDL3/SDL_video.h>
+#include <SDL3_ttf/SDL_ttf.h>
+
+module otter.sdl:raw;
+
+// -- types --
+using ::SDL_Event;
+using ::SDL_FRect;
+using ::SDL_Renderer;
+using ::SDL_Window;
+using ::TTF_Font;
+using ::TTF_Text;
+using ::TTF_TextEngine;
+
+// -- functions: core / instance --
+using ::SDL_GetBasePath;
+using ::SDL_GetError;
+using ::SDL_Init;
+using ::SDL_Log;
+using ::SDL_Quit;
+using ::TTF_Init;
+using ::TTF_Quit;
+
+// -- functions: window / renderer --
+using ::SDL_CreateRenderer;
+using ::SDL_CreateWindow;
+using ::SDL_DestroyRenderer;
+using ::SDL_DestroyWindow;
+using ::SDL_PollEvent;
+using ::SDL_RenderClear;
+using ::SDL_RenderFillRect;
+using ::SDL_RenderPresent;
+using ::SDL_SetRenderDrawColor;
+
+// -- functions: ttf --
+using ::TTF_CloseFont;
+using ::TTF_CreateRendererTextEngine;
+using ::TTF_CreateText;
+using ::TTF_DestroyRendererTextEngine;
+using ::TTF_DestroyText;
+using ::TTF_DrawRendererText;
+using ::TTF_OpenFont;
+using ::TTF_SetTextColor;
+using ::TTF_SetTextString;
+
+// -- constants: macros cannot cross module boundaries, so re-declare the
+//    values we use as constexpr mirrors of the SDL definitions.
+namespace otter::sdl::raw {
+
+inline constexpr auto window_resizable = SDL_WINDOW_RESIZABLE;
+inline constexpr auto init_video = SDL_INIT_VIDEO;
+inline constexpr auto event_quit = SDL_EVENT_QUIT;
+inline constexpr auto event_key_down = SDL_EVENT_KEY_DOWN;
+inline constexpr auto key_escape = SDLK_ESCAPE;
+
+} // namespace otter::sdl::raw

@@ -110,6 +110,17 @@ Font::Font(const std::string &path, float pixel_size) {
 
 Font::~Font() { TTF_CloseFont(font_); }
 
+float Font::line_height() const { return TTF_GetFontHeight(font_); }
+
+float Font::measure_text(std::string_view text) const {
+  if (text.empty())
+    return 0.0f;
+  int w = 0, h = 0;
+  TTF_GetStringSize(font_, text.data(), text.size(), &w, &h);
+
+  return static_cast<float>(w);
+}
+
 Text_engine::Text_engine(const Renderer &renderer) {
   engine_ = TTF_CreateRendererTextEngine(renderer.renderer_);
   if (!engine_) {

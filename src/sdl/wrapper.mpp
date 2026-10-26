@@ -56,6 +56,8 @@ export using ::TTF_DrawRendererText;
 export using ::TTF_OpenFont;
 export using ::TTF_SetTextColor;
 export using ::TTF_SetTextString;
+export using ::TTF_GetFontHeight;
+export using ::TTF_GetStringSize;
 
 // -- constants: macros cannot cross module boundaries, so re-declare the
 //    values we use as constexpr mirrors of the SDL definitions. key_escape

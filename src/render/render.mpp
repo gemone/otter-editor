@@ -23,6 +23,8 @@ public:
   virtual void draw_rect(float x, float y, float w, float h, Color) = 0;
   virtual void draw_text(float x, float y, std::string_view text, Color) = 0;
   virtual void present() = 0;
+  virtual float line_height() const = 0;
+  virtual float measure_text(std::string_view text) const = 0;
 
 protected:
   Backend() = default;
@@ -36,6 +38,9 @@ public:
   // Reuse the internal text object across frames; only the first call
   // allocates. Returns false if drawing failed (logged once per failure).
   bool draw_text(float x, float y, std::string_view text, Color color);
+
+  float line_height() const;
+  float measure_text(std::string_view text) const;
 
 private:
   sdl::Font font_;

@@ -1,0 +1,300 @@
+// Editor layer tests: Cursor movement semantics, editing actions, and a
+// randomized differential test. The shadow is a std::string plus a byte
+// cursor — every action is applied to both and the full content plus the
+// cursor position (line, char col, byte offset) must agree.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "string_shadow.h"
+
+import otter.document;
+import otter.editor;
+import std;
+
+using otter::document::Document;
+using otter::editor::Cursor;
+using otter::editor::Editor;
+using otter::editor::Key_action;
+
+namespace {
+
+// Full-state comparison against the shadow. Snapshot the content before
+// handing it to doctest so failures report actual runtime state.
+void compare(Editor &editor, const std::string &s, std::size_t cb) {
+  Document &doc = editor.document();
+  const std::string got = doc.text_in_range(0, doc.byte_length());
+  CHECK_MESSAGE(got == s, "content got=[", got, "] want=[", s, "]");
+  if (got != s)
+    return;
+  const Cursor &cur = editor.cursor();
+  CHECK(cur.line() == shadow::line_of(s, cb));
+  CHECK(cur.char_col() == shadow::col_of(s, cb));
+  CHECK(cur.byte_offset(doc) == cb);
+}
+
+} // namespace
+
+TEST_CASE("editor starts empty") {
+  Document doc;
+  Editor editor(doc);
+  CHECK(editor.cursor().line() == 0);
+  CHECK(editor.cursor().char_col() == 0);
+  CHECK(doc.line_count() == 1);
+  CHECK(doc.byte_length() == 0);
+}
+
+TEST_CASE("text input advances the cursor by characters") {
+  Document doc;
+  Editor editor(doc);
+  CHECK(editor.on_text_input("hello"));
+  compare(editor, "hello", 5);
+
+  CHECK(editor.on_text_input("日")); // 3 bytes, 1 char
+  compare(editor, "hello日", 8);
+  CHECK(editor.document().line_at(0) == "hello日");
+  CHECK(editor.cursor().char_col() == 6);
+  CHECK(editor.cursor().byte_offset(doc) == 8);
+
+  CHECK_FALSE(editor.on_text_input("")); // empty input is a no-op
+}
+
+TEST_CASE("mid line insert") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("hello world");
+  editor.on_key_action(Key_action::home);
+  for (int i = 0; i < 5; ++i)
+    editor.on_key_action(Key_action::right);
+  compare(editor, "hello world", 5);
+
+  editor.on_text_input("XX");
+  compare(editor, "helloXX world", 7);
+}
+
+TEST_CASE("byte offsets with multibyte line") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("日本語");
+  compare(editor, "日本語", 9);
+
+  editor.on_key_action(Key_action::left); // (0,2) -> byte 6
+  editor.on_key_action(Key_action::left); // (0,1) -> byte 3
+  compare(editor, "日本語", 3);
+  CHECK(editor.cursor().byte_offset(doc) == 3);
+
+  editor.on_key_action(Key_action::backspace); // remove 日
+  compare(editor, "本語", 0);
+}
+
+TEST_CASE("enter splits, backspace joins") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("ab");
+  editor.on_key_action(Key_action::enter);
+  compare(editor, "ab\n", 3);
+  CHECK(editor.document().line_count() == 2);
+  CHECK(editor.cursor().line() == 1);
+  CHECK(editor.cursor().char_col() == 0);
+
+  editor.on_text_input("cd");
+  compare(editor, "ab\ncd", 5);
+
+  // backspace at line start joins with the previous line, cursor at junction
+  editor.on_key_action(Key_action::home);
+  editor.on_key_action(Key_action::backspace);
+  compare(editor, "abcd", 2);
+  CHECK(editor.document().line_count() == 1);
+
+  // backspace mid line removes the character before the cursor ('b')
+  editor.on_key_action(Key_action::backspace);
+  compare(editor, "acd", 1);
+
+  // backspace at document start is a no-op
+  editor.on_key_action(Key_action::home);
+  editor.on_key_action(Key_action::backspace);
+  compare(editor, "acd", 0);
+}
+
+TEST_CASE("del removes under cursor or joins next line") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("abcd");
+  editor.on_key_action(Key_action::home);
+  editor.on_key_action(Key_action::del);
+  compare(editor, "bcd", 0);
+
+  // append at the end
+  editor.on_key_action(Key_action::end);
+  editor.on_text_input("efg"); // "bcdefg", cursor at (0,6)
+  compare(editor, "bcdefg", 6);
+
+  // del at end of line joins the next line, cursor stays at the junction
+  editor.on_key_action(Key_action::enter); // "bcdefg\n", cursor (1,0)
+  editor.on_text_input("h");
+  editor.on_key_action(Key_action::home); // (1,0)
+  editor.on_key_action(Key_action::up);   // (0,0)
+  editor.on_key_action(Key_action::end);  // (0,6) end of first line
+  compare(editor, "bcdefg\nh", 6);
+  editor.on_key_action(Key_action::del);
+  compare(editor, "bcdefgh", 6);
+  CHECK(editor.document().line_count() == 1);
+
+  // cursor sits before 'h': del removes it
+  editor.on_key_action(Key_action::del);
+  compare(editor, "bcdefg", 6);
+
+  // del at document end is a no-op
+  editor.on_key_action(Key_action::end);
+  editor.on_key_action(Key_action::del);
+  compare(editor, "bcdefg", 6);
+}
+
+TEST_CASE("movement wraps and clamps") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("0123456789"); // long first line
+  editor.on_key_action(Key_action::enter);
+  editor.on_text_input("ab"); // short second line, cursor at (1,2)
+  compare(editor, "0123456789\nab", 13);
+
+  // right at document end is a no-op
+  editor.on_key_action(Key_action::right);
+  compare(editor, "0123456789\nab", 13);
+
+  // left walks back, then wraps to the end of the previous line
+  editor.on_key_action(Key_action::left); // (1,1)
+  editor.on_key_action(Key_action::left); // (1,0)
+  compare(editor, "0123456789\nab", 11);
+  editor.on_key_action(Key_action::left); // wrap -> (0,10)
+  compare(editor, "0123456789\nab", 10);
+
+  // up at first line is a no-op
+  editor.on_key_action(Key_action::up);
+  compare(editor, "0123456789\nab", 10);
+
+  // down caps the column at the shorter line's end: (0,10) -> (1,2)
+  editor.on_key_action(Key_action::down);
+  compare(editor, "0123456789\nab", 13);
+
+  // up keeps the column: (1,2) -> (0,2)
+  editor.on_key_action(Key_action::up);
+  compare(editor, "0123456789\nab", 2);
+
+  // down restores the capped column: (0,2) -> (1,2)
+  editor.on_key_action(Key_action::down);
+  compare(editor, "0123456789\nab", 13);
+
+  // home/end
+  editor.on_key_action(Key_action::home);
+  compare(editor, "0123456789\nab", 11);
+  editor.on_key_action(Key_action::end);
+  compare(editor, "0123456789\nab", 13);
+}
+
+TEST_CASE("tab inserts spaces") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_key_action(Key_action::tab);
+  compare(editor, "    ", 4);
+  CHECK(editor.document().line_at(0) == "    ");
+}
+
+TEST_CASE("fuzzy against string shadow") {
+  Document doc;
+  Editor editor(doc);
+  std::string shadow;
+  std::size_t cursor = 0; // byte position in the shadow
+  std::mt19937 rng(20261027);
+
+  const std::string kInput[] = {"a", "b", "x", " ", "日", "本"};
+  const Key_action kKeys[] = {Key_action::left,      Key_action::right,
+                              Key_action::up,        Key_action::down,
+                              Key_action::home,      Key_action::end,
+                              Key_action::backspace, Key_action::del,
+                              Key_action::enter,     Key_action::tab};
+
+  for (int step = 0; step < 1500; ++step) {
+    if (std::uniform_int_distribution<int>(0, 9)(rng) < 4) {
+      // text input
+      const std::string_view text =
+          kInput[std::uniform_int_distribution<std::size_t>(0, 5)(rng)];
+      editor.on_text_input(text);
+      shadow.insert(cursor, text);
+      cursor += text.size();
+    } else {
+      // key action
+      const Key_action key =
+          kKeys[std::uniform_int_distribution<std::size_t>(0, 9)(rng)];
+      editor.on_key_action(key);
+      switch (key) {
+      case Key_action::left:
+        if (cursor > 0)
+          cursor = shadow::retreat(shadow, cursor);
+        break;
+      case Key_action::right: {
+        const std::size_t line = shadow::line_of(shadow, cursor);
+        if (shadow::col_of(shadow, cursor) < shadow::line_len(shadow, line))
+          cursor = shadow::advance(shadow, cursor);
+        else if (line + 1 < shadow::lines(shadow))
+          ++cursor; // cross the '\n'
+        break;
+      }
+      case Key_action::up:
+      case Key_action::down: {
+        const std::size_t line = shadow::line_of(shadow, cursor);
+        if (key == Key_action::up && line == 0)
+          break;
+        if (key == Key_action::down && line + 1 >= shadow::lines(shadow))
+          break;
+        const std::size_t target =
+            (key == Key_action::up) ? line - 1 : line + 1;
+        const std::size_t col = std::min(shadow::col_of(shadow, cursor),
+                                         shadow::line_len(shadow, target));
+        cursor = shadow::line_start(shadow, target) +
+                 shadow::bytes_of_cols(shadow, target, col);
+        break;
+      }
+      case Key_action::home:
+        cursor = shadow::line_start(shadow, shadow::line_of(shadow, cursor));
+        break;
+      case Key_action::end: {
+        const std::size_t line = shadow::line_of(shadow, cursor);
+        cursor =
+            shadow::line_start(shadow, line) +
+            shadow::bytes_of_cols(shadow, line, shadow::line_len(shadow, line));
+        break;
+      }
+      case Key_action::backspace:
+        if (cursor > 0) {
+          const std::size_t prev = shadow::retreat(shadow, cursor);
+          shadow.erase(prev, cursor - prev);
+          cursor = prev;
+        }
+        break;
+      case Key_action::del: {
+        const std::size_t line = shadow::line_of(shadow, cursor);
+        const bool at_eol =
+            shadow::col_of(shadow, cursor) == shadow::line_len(shadow, line);
+        if (at_eol && line + 1 < shadow::lines(shadow))
+          shadow.erase(cursor, 1); // the '\n'
+        else if (!at_eol)
+          shadow.erase(cursor, shadow::advance(shadow, cursor) - cursor);
+        break;
+      }
+      case Key_action::enter:
+        shadow.insert(cursor, "\n");
+        ++cursor;
+        break;
+      case Key_action::tab:
+        shadow.insert(cursor, "    ");
+        cursor += 4;
+        break;
+      }
+    }
+
+    compare(editor, shadow, cursor);
+  }
+
+  compare(editor, shadow, cursor);
+}

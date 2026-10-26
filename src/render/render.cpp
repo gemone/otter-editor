@@ -31,6 +31,12 @@ public:
 
   void present() override { renderer_.present(); }
 
+  float line_height() const override { return text_renderer_->line_height(); }
+
+  float measure_text(std::string_view text) const override {
+    return text_renderer_->measure_text(text);
+  }
+
 private:
   sdl::Renderer renderer_;
   std::unique_ptr<TextRenderer> text_renderer_;
@@ -64,6 +70,12 @@ bool TextRenderer::draw_text(float x, float y, std::string_view text,
     text_.reset();
     return false;
   }
+}
+
+float TextRenderer::line_height() const { return font_.line_height(); }
+
+float TextRenderer::measure_text(std::string_view text) const {
+  return font_.measure_text(text);
 }
 
 } // namespace otter::render

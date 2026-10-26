@@ -1,0 +1,151 @@
+// Document layer tests: delegation to the Rope through the public
+// byte-offset API, plus a randomized differential test against a plain
+// std::string shadow. Rope internals are covered in rope_test.cpp.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "string_shadow.h"
+
+import otter.document;
+import std;
+
+using otter::document::Document;
+
+namespace {
+
+const std::string kAlphabet[] = {"a", "b", "\n", "日", " 本", "x"};
+
+bool compare(Document &doc, const std::string &shadow) {
+  CHECK(doc.byte_length() == shadow.size());
+  if (doc.byte_length() != shadow.size())
+    return false;
+  CHECK(doc.char_length() == shadow::chars(shadow));
+  if (doc.char_length() != shadow::chars(shadow))
+    return false;
+  CHECK(doc.line_count() == shadow::lines(shadow));
+  for (std::size_t line = 0; line < shadow::lines(shadow); ++line)
+    CHECK(doc.line_at(line) == shadow::line_at(shadow, line));
+  return true;
+}
+
+} // namespace
+
+TEST_CASE("empty document") {
+  Document doc;
+  CHECK(doc.byte_length() == 0);
+  CHECK(doc.char_length() == 0);
+  CHECK(doc.line_count() == 1); // an empty document still has one line
+  CHECK(doc.line_at(0) == "");
+  CHECK(doc.text_in_range(0, 0) == "");
+  CHECK(doc.offset_to_line_col(0) == std::pair{std::size_t{0}, std::size_t{0}});
+  CHECK(doc.line_col_to_offset(0, 0) == 0);
+  CHECK(doc.byte_to_char(0) == 0);
+  CHECK(doc.char_to_byte(0) == 0);
+}
+
+TEST_CASE("insert and read back") {
+  Document doc;
+  doc.insert(0, "hello world");
+  CHECK(doc.byte_length() == 11);
+  CHECK(doc.char_length() == 11);
+  CHECK(doc.line_at(0) == "hello world");
+  CHECK(doc.text_in_range(0, 5) == "hello");
+  CHECK(doc.text_in_range(6, 11) == "world");
+
+  doc.insert(5, ",");
+  CHECK(doc.line_at(0) == "hello, world");
+  CHECK(doc.char_length() == 12);
+}
+
+TEST_CASE("multiline through document") {
+  Document doc;
+  doc.insert(0, "first\nsecond\nthird");
+  CHECK(doc.line_count() == 3);
+  CHECK(doc.line_at(0) == "first");
+  CHECK(doc.line_at(1) == "second");
+  CHECK(doc.line_at(2) == "third");
+
+  CHECK(doc.offset_to_line_col(8) == std::pair{std::size_t{1}, std::size_t{2}});
+  CHECK(doc.line_col_to_offset(1, 2) == 8);
+  // col == line length is the valid end-of-line position
+  CHECK(doc.line_col_to_offset(0, 5) == 5);
+
+  // erase across the newline merges the lines
+  doc.erase(3, 3); // remove "st\n" -> "fir" + "second\nthird"
+  CHECK(doc.line_count() == 2);
+  CHECK(doc.line_at(0) == "firsecond");
+  CHECK(doc.line_at(1) == "third");
+}
+
+TEST_CASE("utf8 through document") {
+  Document doc;
+  doc.insert(0, "日本語"); // 9 bytes, 3 chars
+  CHECK(doc.byte_length() == 9);
+  CHECK(doc.char_length() == 3);
+  CHECK(doc.byte_to_char(4) == 1); // floors mid-character
+  CHECK(doc.char_to_byte(2) == 6);
+
+  doc.erase(3, 6); // remove 本語
+  CHECK(doc.char_length() == 1);
+  CHECK(doc.line_at(0) == "日");
+  CHECK(doc.byte_length() == 3);
+}
+
+TEST_CASE("out of range") {
+  Document doc;
+  doc.insert(0, "abc");
+  CHECK_THROWS_AS(doc.insert(4, "x"), std::out_of_range);
+  CHECK_THROWS_AS(doc.erase(4, 1), std::out_of_range);
+  CHECK_THROWS_AS(doc.line_at(1), std::out_of_range);
+  CHECK_THROWS_AS(doc.text_in_range(2, 4), std::out_of_range);
+  CHECK_THROWS_AS(doc.text_in_range(2, 1), std::out_of_range);
+  CHECK_THROWS_AS(doc.offset_to_line_col(4), std::out_of_range);
+  CHECK_THROWS_AS(doc.line_col_to_offset(0, 4), std::out_of_range);
+  CHECK_THROWS_AS(doc.line_col_to_offset(1, 0), std::out_of_range);
+  CHECK_THROWS_AS(doc.byte_to_char(4), std::out_of_range);
+  CHECK_THROWS_AS(doc.char_to_byte(4), std::out_of_range);
+}
+
+TEST_CASE("fuzzy against string") {
+  Document doc;
+  std::string shadow;
+  std::mt19937 rng(20261026);
+
+  auto upick = std::uniform_int_distribution<std::size_t>(0, 5);
+  for (int step = 0; step < 2000; ++step) {
+    const bool do_insert =
+        shadow.empty() || std::uniform_int_distribution<int>(0, 1)(rng) == 0;
+
+    if (do_insert) {
+      const std::size_t len = std::uniform_int_distribution<std::size_t>(
+          0, std::min<std::size_t>(shadow.size(), 12))(rng);
+      const std::size_t from = std::uniform_int_distribution<std::size_t>(
+          0, shadow.size() - len)(rng);
+      const std::size_t at =
+          std::uniform_int_distribution<std::size_t>(0, shadow.size())(rng);
+      const std::string piece =
+          shadow.substr(from, len) + kAlphabet[upick(rng)];
+      doc.insert(at, piece);
+      shadow.insert(at, piece);
+    } else {
+      const std::size_t len = std::uniform_int_distribution<std::size_t>(
+          1, std::min<std::size_t>(shadow.size(), 10))(rng);
+      const std::size_t at = std::uniform_int_distribution<std::size_t>(
+          0, shadow.size() - len)(rng);
+      doc.erase(at, len);
+      shadow.erase(at, len);
+    }
+
+    if (!compare(doc, shadow))
+      FAIL("document fuzzy diverged at step ", step);
+
+    // spot-check the position translation roundtrip
+    const std::size_t off =
+        std::uniform_int_distribution<std::size_t>(0, shadow.size())(rng);
+    const auto [line, col] = doc.offset_to_line_col(off);
+    CHECK(doc.line_col_to_offset(line, col) == off);
+  }
+
+  compare(doc, shadow);
+}

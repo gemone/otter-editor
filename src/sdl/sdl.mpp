@@ -87,6 +87,10 @@ public:
   Font(const Font &) = delete;
   Font &operator=(const Font &) = delete;
 
+  float line_height() const;
+
+  float measure_text(std::string_view text) const;
+
 private:
   friend class Text;
 

@@ -223,6 +223,118 @@ TEST_CASE("click places the caret at a byte offset") {
   compare(editor, "alpha\n第二行\nxyz", 19);
 }
 
+TEST_CASE("selection: shift arrows and clicks extend, plain collapse") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\nbeta\ngamma");
+
+  editor.on_click(8); // (1,2)
+  CHECK_FALSE(editor.has_selection());
+  editor.on_key_action(Key_action::down, /*extend=*/true); // caret -> (2,2)
+  CHECK(editor.has_selection());
+  CHECK(editor.selection_range().first == 8);   // (1,2)
+  CHECK(editor.selection_range().second == 13); // (2,2)
+
+  editor.on_key_action(Key_action::down); // plain move collapses
+  CHECK_FALSE(editor.has_selection());
+
+  // shift+click extends from the anchor set by the plain click
+  editor.on_click(0);
+  editor.on_click(13, /*extend=*/true);
+  CHECK(editor.selection_range().first == 0);
+  CHECK(editor.selection_range().second == 13);
+  // extending back INSIDE the selection only moves the caret
+  editor.on_click(8, /*extend=*/true);
+  CHECK(editor.selection_range().first == 0);
+  CHECK(editor.selection_range().second == 8);
+}
+
+TEST_CASE("selection: edits replace or delete the range") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\n第二行\nxyz");
+
+  // typing replaces the selection (byte 9 = start of 二; a mid-character
+  // byte would snap to the character start by design)
+  editor.on_click(0);
+  editor.on_click(9, /*extend=*/true); // [0,9) = "alpha\n第"
+  editor.on_text_input("X");
+  compare(editor, "X二行\nxyz", 1);
+  CHECK_FALSE(editor.has_selection());
+
+  // backspace deletes the whole range in one stroke
+  editor.on_click(0);
+  editor.on_click(doc.byte_length(), /*extend=*/true);
+  editor.on_key_action(Key_action::backspace);
+  CHECK(doc.byte_length() == 0);
+  compare(editor, "", 0);
+
+  // del and enter behave the same on a selection
+  doc.insert(0, "abc");
+  editor.on_click(0);
+  editor.on_click(2, /*extend=*/true); // [0,2)
+  editor.on_key_action(Key_action::del);
+  compare(editor, "c", 0);
+  editor.on_click(0);
+  editor.on_click(1, /*extend=*/true); // the whole one-char doc
+  editor.on_key_action(Key_action::enter);
+  compare(editor, "\n", 1); // selection replaced by the newline
+}
+
+TEST_CASE("selection: double click picks word runs") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "foo bar_baz  第二行!!!");
+
+  editor.on_double_click(1); // inside "foo"
+  CHECK(editor.selection_range().first == 0);
+  CHECK(editor.selection_range().second == 3);
+  editor.on_double_click(3); // the single space
+  CHECK(editor.selection_range().first == 3);
+  CHECK(editor.selection_range().second == 4);
+  editor.on_double_click(5); // inside "bar_baz" (underscore is a word char)
+  CHECK(editor.selection_range().first == 4);
+  CHECK(editor.selection_range().second == 11);
+  editor.on_double_click(12); // inside the double space
+  CHECK(editor.selection_range().first == 11);
+  CHECK(editor.selection_range().second == 13);
+  editor.on_double_click(15); // inside 第二行 (one wide run)
+  CHECK(editor.selection_range().first == 13);
+  CHECK(editor.selection_range().second == 22);
+  editor.on_double_click(23); // inside "!!!"
+  CHECK(editor.selection_range().first == 22);
+  CHECK(editor.selection_range().second == 25);
+}
+
+TEST_CASE("selection: triple click grabs the whole line") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\nbeta\nomega");
+
+  editor.on_triple_click(7); // 'e' on line 1
+  CHECK(editor.selection_range().first == 6);
+  CHECK(editor.selection_range().second == 11); // includes the '\n'
+  editor.on_key_action(Key_action::backspace);
+  compare(editor, "alpha\nomega", 6);
+
+  // the last line has no trailing '\n': its selection ends at doc end
+  editor.on_triple_click(doc.byte_length());
+  CHECK(editor.selection_range().first == 6); // "omega" starts here
+  CHECK(editor.selection_range().second == 11);
+}
+
+TEST_CASE("selection: reset drops everything") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\nbeta");
+  editor.on_click(0);
+  editor.on_click(6, /*extend=*/true);
+  REQUIRE(editor.has_selection());
+  editor.reset();
+  CHECK_FALSE(editor.has_selection());
+  compare(editor, "alpha\nbeta", 0);
+}
+
 TEST_CASE("viewport caches lines and invalidates on edits") {
   using otter::editor::Viewport;
   otter::document::Document doc;
@@ -321,6 +433,19 @@ TEST_CASE("fuzzy against string shadow") {
   std::size_t cursor = 0; // byte position in the shadow
   std::mt19937 rng(20261027);
 
+  // selection mirror: anchor byte + flag, updated in lockstep with Editor
+  std::size_t anchor = 0;
+  bool selecting = false;
+  const auto sel_erase = [&] {
+    if (!selecting || anchor == cursor)
+      return false;
+    const std::size_t first = std::min(anchor, cursor);
+    shadow.erase(first, std::max(anchor, cursor) - first);
+    cursor = first;
+    selecting = false;
+    return true;
+  };
+
   const std::string kInput[] = {"a", "b", "x", " ", "日", "本"};
   const Key_action kKeys[] = {Key_action::left,      Key_action::right,
                               Key_action::up,        Key_action::down,
@@ -333,14 +458,31 @@ TEST_CASE("fuzzy against string shadow") {
       // text input
       const std::string_view text =
           kInput[std::uniform_int_distribution<std::size_t>(0, 5)(rng)];
+      sel_erase();
+      selecting = false; // mirror: edits collapse even an empty selection
       editor.on_text_input(text);
       shadow.insert(cursor, text);
       cursor += text.size();
     } else {
-      // key action
+      // key action (shift-held variants exercise selection extending)
       const Key_action key =
           kKeys[std::uniform_int_distribution<std::size_t>(0, 9)(rng)];
-      editor.on_key_action(key);
+      const bool extend = std::uniform_int_distribution<int>(0, 9)(rng) < 3;
+      editor.on_key_action(key, extend);
+      const bool is_move = key == Key_action::left ||
+                           key == Key_action::right || key == Key_action::up ||
+                           key == Key_action::down || key == Key_action::home ||
+                           key == Key_action::end;
+      if (is_move) {
+        if (extend) {
+          if (!selecting) {
+            selecting = true;
+            anchor = cursor;
+          }
+        } else {
+          selecting = false;
+        }
+      }
       switch (key) {
       case Key_action::left:
         if (cursor > 0)
@@ -380,13 +522,18 @@ TEST_CASE("fuzzy against string shadow") {
         break;
       }
       case Key_action::backspace:
-        if (cursor > 0) {
+        if (!sel_erase() && cursor > 0) {
           const std::size_t prev = shadow::retreat(shadow, cursor);
           shadow.erase(prev, cursor - prev);
           cursor = prev;
         }
+        selecting = false;
         break;
       case Key_action::del: {
+        if (sel_erase()) {
+          selecting = false;
+          break;
+        }
         const std::size_t line = shadow::line_of(shadow, cursor);
         const bool at_eol =
             shadow::col_of(shadow, cursor) == shadow::line_len(shadow, line);
@@ -397,10 +544,14 @@ TEST_CASE("fuzzy against string shadow") {
         break;
       }
       case Key_action::enter:
+        sel_erase();
+        selecting = false;
         shadow.insert(cursor, "\n");
         ++cursor;
         break;
       case Key_action::tab:
+        sel_erase();
+        selecting = false;
         shadow.insert(cursor, "    ");
         cursor += 4;
         break;
@@ -408,6 +559,9 @@ TEST_CASE("fuzzy against string shadow") {
     }
 
     compare(editor, shadow, cursor);
+    const auto range = editor.selection_range();
+    CHECK(range.first == (selecting ? std::min(anchor, cursor) : cursor));
+    CHECK(range.second == (selecting ? std::max(anchor, cursor) : cursor));
   }
 
   compare(editor, shadow, cursor);

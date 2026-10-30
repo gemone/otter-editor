@@ -1,7 +1,9 @@
 #include "editor/editor.h"
 
+#include <cctype>
 #include <cstddef>
 #include <string_view>
+#include <utility>
 
 namespace otter::editor {
 
@@ -14,6 +16,22 @@ std::size_t count_chars(std::string_view s) {
       ++n;
   }
   return n;
+}
+
+// Word classes for double-click selection: ASCII word characters run
+// together; UTF-8 lead AND continuation bytes form one "wide" run (CJK-ish
+// — true script segmentation can refine this later); spaces and symbols
+// each run with their own kind.
+enum class Char_class { word, wide, space, symbol };
+
+Char_class classify(unsigned char c) {
+  if ((c & 0x80) != 0)
+    return Char_class::wide;
+  if (c == '_' || std::isalnum(c) != 0)
+    return Char_class::word;
+  if (c == ' ' || c == '\t')
+    return Char_class::space;
+  return Char_class::symbol;
 }
 
 // Character length of a line. The cursor's column unit is characters while
@@ -99,44 +117,117 @@ std::size_t Cursor::byte_offset(const document::Document &doc) const {
 
 Editor::Editor(document::Document &doc) : doc_(doc) {}
 
-void Editor::reset() { cursor_.set(0, 0); }
-
 bool Editor::on_text_input(std::string_view text) {
   if (text.empty())
     return false;
+  erase_selection(); // no-op without a selection
   const std::size_t byte = cursor_.byte_offset(doc_);
   doc_.insert(byte, text);
   place_cursor(cursor_, doc_, byte + text.size());
+  collapse(); // the anchor must never outlive an edit
   return true;
 }
 
-bool Editor::on_click(std::size_t byte_offset) {
+bool Editor::on_click(std::size_t byte_offset, bool extend) {
+  const auto before = selection_range();
+  const std::size_t before_caret = cursor_.byte_offset(doc_);
+  if (extend) {
+    if (!selecting_) {
+      selecting_ = true;
+      anchor_ = cursor_; // start extending from where the caret is
+    }
+  } else {
+    selecting_ = false;
+  }
   place_cursor(cursor_, doc_, byte_offset);
+  if (!selecting_)
+    anchor_ = cursor_; // idle invariant: the anchor mirrors the caret
+  // dedupe: same byte and same selection state = nothing observable
+  return cursor_.byte_offset(doc_) != before_caret ||
+         selection_range() != before;
+}
+
+bool Editor::on_double_click(std::size_t byte_offset) {
+  const auto [line, col] = doc_.offset_to_line_col(byte_offset);
+  const std::string text = doc_.line_at(line);
+  if (text.empty())
+    return on_click(byte_offset, false); // nothing to form a run from
+  const std::size_t ls = doc_.byte_offset_of_line(line);
+  std::size_t i = std::min(col, text.size() - 1);
+  // start on a lead byte even if the offset fell mid-character
+  while (i > 0 && (static_cast<unsigned char>(text[i]) & 0xC0) == 0x80)
+    --i;
+  const Char_class cls = classify(static_cast<unsigned char>(text[i]));
+  std::size_t b = i;
+  std::size_t e = i + 1;
+  while (e < text.size() &&
+         classify(static_cast<unsigned char>(text[e])) == cls)
+    ++e;
+  while (b > 0 && classify(static_cast<unsigned char>(text[b - 1])) == cls)
+    --b;
+  const std::size_t line_char0 = doc_.byte_to_char(ls);
+  anchor_.set(line, doc_.byte_to_char(ls + b) - line_char0);
+  place_cursor(cursor_, doc_, ls + e);
+  selecting_ = true;
   return true;
 }
 
-bool Editor::on_key_action(Key_action key) {
+bool Editor::on_triple_click(std::size_t byte_offset) {
+  const auto [line, col] = doc_.offset_to_line_col(byte_offset);
+  const std::size_t start = doc_.byte_offset_of_line(line);
+  // include the trailing '\n' so deleting the selection removes the line
+  const std::size_t next = line + 1 < doc_.line_count()
+                               ? doc_.byte_offset_of_line(line + 1)
+                               : doc_.byte_length();
+  anchor_.set(line, 0);
+  place_cursor(cursor_, doc_, next);
+  selecting_ = true;
+  return true;
+}
+
+bool Editor::on_key_action(Key_action key, bool extend) {
+  // movements: shift extends (anchor fixed at the selection start), plain
+  // moves collapse; mutations route through erase_selection
+  const auto prepare_move = [&] {
+    if (extend) {
+      if (!selecting_) {
+        selecting_ = true;
+        anchor_ = cursor_;
+      }
+    } else {
+      selecting_ = false;
+    }
+  };
+
   switch (key) {
   case Key_action::left:
+    prepare_move();
     cursor_.move_left(doc_);
     return true;
   case Key_action::right:
+    prepare_move();
     cursor_.move_right(doc_);
     return true;
   case Key_action::up:
+    prepare_move();
     cursor_.move_up(doc_);
     return true;
   case Key_action::down:
+    prepare_move();
     cursor_.move_down(doc_);
     return true;
   case Key_action::home:
+    prepare_move();
     cursor_.move_home();
     return true;
   case Key_action::end:
+    prepare_move();
     cursor_.move_end(doc_);
     return true;
 
   case Key_action::backspace: {
+    if (erase_selection())
+      return true;
     if (cursor_.char_col() > 0) {
       // erase the character before the cursor
       const std::size_t byte_end = cursor_.byte_offset(doc_);
@@ -151,10 +242,13 @@ bool Editor::on_key_action(Key_action key) {
       doc_.erase(line_start - 1, 1);
       cursor_.set(cursor_.line() - 1, prev_len); // rest at the junction
     }
+    collapse();
     return true;
   }
 
   case Key_action::del: {
+    if (erase_selection())
+      return true;
     const std::size_t len = line_chars(doc_, cursor_.line());
     if (cursor_.char_col() < len) {
       // erase the character under the cursor
@@ -166,21 +260,68 @@ bool Editor::on_key_action(Key_action key) {
       // at end of line: join with the next line by erasing the '\n'
       doc_.erase(cursor_.byte_offset(doc_), 1);
     }
+    collapse();
     return true;
   }
 
-  case Key_action::enter: {
-    const std::size_t byte = cursor_.byte_offset(doc_);
-    doc_.insert(byte, "\n");
-    place_cursor(cursor_, doc_, byte + 1); // start of the new line
-    return true;
-  }
-
+  case Key_action::enter:
+    // a selection (if any) is replaced by the newline via the text path
+    return on_text_input("\n");
   case Key_action::tab:
     // spaces for now; configurable tab stops arrive with the settings layer
     return on_text_input("    ");
   }
   return false;
+}
+
+void Editor::reset() {
+  cursor_.set(0, 0);
+  collapse();
+}
+
+// -- selection ---------------------------------------------------------------
+
+bool Editor::has_selection() const {
+  return selecting_ && anchor_.byte_offset(doc_) != cursor_.byte_offset(doc_);
+}
+
+std::pair<std::size_t, std::size_t> Editor::selection_range() const {
+  const std::size_t a = anchor_.byte_offset(doc_);
+  const std::size_t c = cursor_.byte_offset(doc_);
+  if (!selecting_ || a == c)
+    return {c, c};
+  return a < c ? std::pair<std::size_t, std::size_t>{a, c}
+               : std::pair<std::size_t, std::size_t>{c, a};
+}
+
+bool Editor::erase_selection() {
+  if (!has_selection())
+    return false;
+  const auto [first, second] = selection_range();
+  doc_.erase(first, second - first);
+  place_cursor(cursor_, doc_, first);
+  collapse();
+  return true;
+}
+
+void Editor::collapse() {
+  selecting_ = false;
+  anchor_ = cursor_;
+}
+
+bool Editor::copy_selection(std::string &out) const {
+  if (!has_selection())
+    return false;
+  const auto [first, second] = selection_range();
+  out = doc_.text_in_range(first, second);
+  return true;
+}
+
+bool Editor::cut_selection(std::string &out) {
+  if (!copy_selection(out))
+    return false;
+  erase_selection();
+  return true;
 }
 
 } // namespace otter::editor

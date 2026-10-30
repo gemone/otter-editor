@@ -191,6 +191,66 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   CHECK(app3.editor().cursor().char_col() == 0);
 }
 
+TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_sel_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar baz\nsecond line\n";
+  }
+
+  // drag across line 0: press at column 0, drag to the far right, release
+  App app;
+  REQUIRE(app.load_file(path));
+  const std::size_t before = app.document().byte_length();
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_mouse_motion(2000.0f, 45.0f);
+  otter::sdl::push_mouse_button(35.0f, 45.0f, 1, false);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.editor().selection_range().first == 0);
+  CHECK(app.editor().selection_range().second == 11); // "foo bar baz"
+  CHECK(app.document().byte_length() == before);      // no edits
+
+  // triple click grabs line 0 including its newline
+  App app2;
+  REQUIRE(app2.load_file(path));
+  otter::sdl::push_mouse_button(2000.0f, 45.0f, 3);
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(app2.editor().selection_range().first == 0);
+  CHECK(app2.editor().selection_range().second == 12);
+
+  // double click at the far right picks the last word run
+  App app3;
+  REQUIRE(app3.load_file(path));
+  otter::sdl::push_mouse_button(2000.0f, 45.0f, 2);
+  otter::sdl::push_quit();
+  REQUIRE(app3.run() == 0);
+  CHECK(app3.editor().selection_range().first == 8); // "baz"
+  CHECK(app3.editor().selection_range().second == 11);
+
+  // shift+down extends from the click anchor, then typing replaces
+  App app4;
+  REQUIRE(app4.load_file(path));
+  otter::sdl::push_mouse_button(35.0f, 45.0f); // caret (0,0)
+  otter::sdl::push_key(Key::down, /*shift=*/true);
+  otter::sdl::push_quit();
+  REQUIRE(app4.run() == 0);
+  CHECK(app4.editor().selection_range().first == 0);
+  CHECK(app4.editor().selection_range().second == 12); // (1,0)
+
+  App app5;
+  REQUIRE(app5.load_file(path));
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_key(Key::down, /*shift=*/true);
+  otter::sdl::push_text_input("Z");
+  otter::sdl::push_quit();
+  REQUIRE(app5.run() == 0);
+  CHECK(app5.editor().has_selection() == false);
+  CHECK(full_text(app5.document()) == "Zsecond line\n");
+}
+
 TEST_CASE("load_file replaces the document and skips the demo seed") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_load_test.txt";

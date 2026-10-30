@@ -41,6 +41,9 @@ private:
   bool handle_event(const sdl::Event &event);
   void draw();
   void update_geometry();
+  // Pixel position -> byte offset of the caret position under it (the
+  // shared math behind clicks, double/triple picks and drag motion).
+  std::size_t byte_at(float x, float y);
 
   // Wheel accumulation: high-precision devices deliver fractional
   // wheel_y; whole lines scroll, the remainder persists across events

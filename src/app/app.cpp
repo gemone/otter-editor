@@ -181,6 +181,14 @@ void App::draw() {
   const auto spans = syntax_.highlight_spans(first_byte, last_byte);
 
   constexpr render::Color kDefaultText{208, 208, 208, 255};
+  // selection background, translucent (the renderer blend mode is set
+  // once at renderer creation)
+  constexpr render::Color kSelectionColor{64, 96, 200, 90};
+  // the caret may be scrolled out of view while the selection is not:
+  // the background renders independently of the caret block below
+  const auto sel = editor_.selection_range();
+  const bool selected = editor_.has_selection();
+
   backend_->clear({30, 30, 30, 255});
   std::size_t next_span = 0; // spans are sorted: advance, never rescan
   for (std::size_t i = 0; i < visible; ++i) {
@@ -188,6 +196,18 @@ void App::draw() {
     const std::string_view text = viewport_.line_text(first_line + i);
     const std::size_t ls = viewport_.line_offset(first_line + i);
     const std::size_t le = ls + text.size();
+
+    // selection background under the text; the trailing '\n' of a
+    // full-line selection is deliberately not painted
+    if (selected && sel.second > ls && sel.first < le) {
+      const std::size_t cs = std::max(sel.first, ls);
+      const std::size_t ce = std::min(sel.second, le);
+      const float x0 =
+          kMargin + backend_->measure_text(text.substr(0, cs - ls));
+      const float x1 =
+          x0 + backend_->measure_text(text.substr(cs - ls, ce - cs));
+      backend_->draw_rect(x0, y, x1 - x0, line_h, kSelectionColor);
+    }
 
     // draw the line as colored segments; uncovered gaps in default color
     float x = kMargin;
@@ -253,7 +273,7 @@ bool App::handle_event(const sdl::Event &event) {
     if (event.key == sdl::Key::escape)
       return false;
     if (const auto action = map_key(event.key)) {
-      editor_.on_key_action(*action);
+      editor_.on_key_action(*action, event.key_shift);
       // caret moved: pull it back into view (NOT after wheel scrolls —
       // browsing away from the caret is fine until it moves again)
       viewport_.ensure_cursor_visible(editor_.cursor().line());
@@ -277,50 +297,67 @@ bool App::handle_event(const sdl::Event &event) {
   }
   case sdl::Event_type::mouse_button: {
     if (!event.mouse_down)
-      return true; // release: selection state was set by the press/drag
-
-    // pixel -> line: rows are line_h tall under the top margin (truncation
-    // is fine: negative rows clamp to 0 anyway); rows past the content
-    // clamp onto the last line, so bottom-margin clicks land there
-    const float line_h = backend_->line_height();
-    const auto row =
-        static_cast<std::ptrdiff_t>((event.mouse_y - kMargin) / line_h);
-    const auto max_row = static_cast<std::ptrdiff_t>(doc_.line_count() - 1 -
-                                                     viewport_.first_line());
-    const std::size_t line =
-        viewport_.first_line() +
-        static_cast<std::size_t>(
-            std::clamp<std::ptrdiff_t>(row, 0, std::max(max_row, {})));
-
-    // pixel -> byte column: walk UTF-8 characters (continuation bytes stay
-    // with their lead byte); the caret goes on the left edge of the glyph
-    // whose left half was clicked, past the end it sits at end-of-line
-    const std::size_t ls = viewport_.line_offset(line);
-    const std::string_view text = viewport_.line_text(line);
-    float x = event.mouse_x - kMargin;
-    std::size_t byte = 0;
-    while (x > 0.0f && byte < text.size()) {
-      std::size_t next = byte + 1;
-      while (next < text.size() &&
-             (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80)
-        ++next;
-      const float w = backend_->measure_text(text.substr(byte, next - byte));
-      if (x < w / 2.0f)
-        break; // left half of the glyph: caret before it
-      x -= w;
-      byte = next;
+      return true; // release: the press/drag own the selection state
+    const std::size_t byte = byte_at(event.mouse_x, event.mouse_y);
+    switch (event.mouse_clicks) {
+    case 2: // double: the word run under the pointer
+      editor_.on_double_click(byte);
+      break;
+    case 3: // triple: the whole line (SDL keeps counting past 3)
+      editor_.on_triple_click(byte);
+      break;
+    default:
+      editor_.on_click(byte, event.key_shift); // shift+click extends
+      break;
     }
-    editor_.on_click(ls + byte);
     // a click is a cursor move: pull the view back if it jumped outside
     viewport_.ensure_cursor_visible(editor_.cursor().line());
     return true;
   }
-  case sdl::Event_type::mouse_motion: // wired with the selection work
+  case sdl::Event_type::mouse_motion:
+    // drag: the press set the anchor; the caret follows the pointer and
+    // extends the selection (the view follows the caret)
+    editor_.on_click(byte_at(event.mouse_x, event.mouse_y), /*extend=*/true);
+    viewport_.ensure_cursor_visible(editor_.cursor().line());
+    return true;
   case sdl::Event_type::window:
   case sdl::Event_type::other:
     return true;
   }
   return true;
+}
+
+std::size_t App::byte_at(float x, float y) {
+  // pixel -> line: rows are line_h tall under the top margin (truncation
+  // is fine: negative rows clamp to 0 anyway); rows past the content
+  // clamp onto the last line, so bottom-margin clicks land there
+  const float line_h = backend_->line_height();
+  const auto row = static_cast<std::ptrdiff_t>((y - kMargin) / line_h);
+  const auto max_row = static_cast<std::ptrdiff_t>(doc_.line_count() - 1 -
+                                                   viewport_.first_line());
+  const std::size_t line = viewport_.first_line() +
+                           static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(
+                               row, 0, std::max(max_row, {})));
+
+  // pixel -> byte column: walk UTF-8 characters (continuation bytes stay
+  // with their lead byte); the caret goes on the left edge of the glyph
+  // whose left half was clicked, past the end it sits at end-of-line
+  const std::size_t ls = viewport_.line_offset(line);
+  const std::string_view text = viewport_.line_text(line);
+  float px = x - kMargin;
+  std::size_t byte = 0;
+  while (px > 0.0f && byte < text.size()) {
+    std::size_t next = byte + 1;
+    while (next < text.size() &&
+           (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80)
+      ++next;
+    const float w = backend_->measure_text(text.substr(byte, next - byte));
+    if (px < w / 2.0f)
+      break; // left half of the glyph: caret before it
+    px -= w;
+    byte = next;
+  }
+  return ls + byte;
 }
 
 void App::update_geometry() {

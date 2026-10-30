@@ -304,7 +304,10 @@ void Renderer::fill_rect(const FRect &rect) {
 
 void Renderer::present() { SDL_RenderPresent(renderer_); }
 
-Renderer::Renderer(SDL_Renderer *renderer) : renderer_(renderer) {}
+Renderer::Renderer(SDL_Renderer *renderer) : renderer_(renderer) {
+  // translucent fills (selection background); opaque colors are unchanged
+  SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+}
 
 Window::Window(std::string_view title, int width, int height) {
   window_ = SDL_CreateWindow(std::string(title).c_str(), width, height,

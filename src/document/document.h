@@ -55,9 +55,12 @@ private:
   static void recompute(RopeNode &node);
   static std::unique_ptr<RopeNode> split_node(RopeNode &node,
                                               std::size_t byte_offset);
+  // Split an overweight node (leaf or internal) until the left remainder
+  // fits its size limit; returns the pieces that follow it, each also fit.
+  static std::vector<std::unique_ptr<RopeNode>> split_fits(RopeNode &node);
 
-  std::unique_ptr<RopeNode> insert_into(RopeNode &node, std::size_t byte_offset,
-                                        std::string_view text);
+  std::vector<std::unique_ptr<RopeNode>>
+  insert_into(RopeNode &node, std::size_t byte_offset, std::string_view text);
   void erase_from(RopeNode &node, std::size_t byte_offset,
                   std::size_t byte_len);
 

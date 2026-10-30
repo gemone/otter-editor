@@ -158,6 +158,30 @@ TEST_CASE("out of range") {
   CHECK_THROWS_AS(r.substring(2, 4), std::out_of_range);
 }
 
+TEST_CASE("single large insert stays queryable") {
+  // One oversized insert used to leave ~N/2-byte leaves in the tree (the
+  // split ran only once), degrading every leaf-scan query. Content stays
+  // correct either way; this case pins the query behavior after the fix.
+  Rope r;
+  std::string big;
+  for (std::size_t i = 0; i < 100'000; ++i)
+    big += (i % 41 == 0) ? '\n' : (char)('a' + i % 26);
+  r.insert(0, big);
+  compare(r, big);
+
+  for (std::size_t off = 0; off <= big.size(); off += 7) {
+    const auto [line, col] = r.byte_to_line_col(off);
+    CHECK(r.line_col_to_byte(line, col) == off);
+  }
+
+  // a second large insert in the middle, then full content check again
+  std::string mid(50'000, 'z');
+  r.insert(25'000, mid);
+  big.insert(25'000, mid);
+  compare(r, big);
+  CHECK(r.substring(24'990, 25'010) == big.substr(24'990, 20));
+}
+
 TEST_CASE("position roundtrip under churn") {
   // The main fuzzy test only spot-checks one random offset per step. Leaf
   // boundaries sit at arbitrary byte offsets, so this case scans EVERY

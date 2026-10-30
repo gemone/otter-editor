@@ -14,7 +14,13 @@ namespace otter::document {
 
 namespace {
 
+// Leaf size limit. Overridable at compile time (bench sweeps only; the
+// default is the product value): xmake add_defines("OTTER_MAX_LEAF_BYTES=256").
+#ifndef OTTER_MAX_LEAF_BYTES
 constexpr std::size_t kMaxLeafBytes = 1024;
+#else
+constexpr std::size_t kMaxLeafBytes = OTTER_MAX_LEAF_BYTES;
+#endif
 constexpr std::size_t kMaxChildren = 16;
 
 std::size_t count_chars(std::string_view s) {
@@ -120,6 +126,31 @@ std::unique_ptr<RopeNode> Rope::split_node(RopeNode &node,
   return right;
 }
 
+std::vector<std::unique_ptr<RopeNode>> Rope::split_fits(RopeNode &node) {
+  const bool leaf = node.is_leaf;
+  const std::size_t size = leaf ? node.text.size() : node.children.size();
+  if (size <= (leaf ? kMaxLeafBytes : kMaxChildren))
+    return {};
+
+  const std::size_t mid = leaf ? node.text.size() / 2 : [&] {
+    // byte offset that separates the first half of the children
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < node.children.size() / 2; ++i)
+      offset += node.children[i]->sum.byte_count;
+    return offset;
+  }();
+
+  auto right = split_node(node, mid);   // node keeps [0, mid)
+  auto right_rest = split_fits(*right); // pieces after `right`
+  auto head = split_fits(node);         // pieces between node and `right`
+
+  // positional order: node, head..., right, right_rest...
+  head.push_back(std::move(right));
+  head.insert(head.end(), std::make_move_iterator(right_rest.begin()),
+              std::make_move_iterator(right_rest.end()));
+  return head;
+}
+
 void Rope::insert(std::size_t byte_offset, std::string_view text) {
   if (text.empty())
     return;
@@ -127,11 +158,24 @@ void Rope::insert(std::size_t byte_offset, std::string_view text) {
     throw std::out_of_range("Rope::insert");
 
   auto overflow = insert_into(*root_, byte_offset, text);
-  if (overflow) {
+  if (!overflow.empty()) {
+    // Grow the root upward; wrapping can itself overflow when many pieces
+    // come back, so keep splitting until the new root fits.
     auto new_root = std::make_unique<RopeNode>();
     new_root->is_leaf = false;
     new_root->children.push_back(std::move(root_));
-    new_root->children.push_back(std::move(overflow));
+    for (auto &piece : overflow)
+      new_root->children.push_back(std::move(piece));
+    auto more = split_fits(*new_root);
+    while (!more.empty()) {
+      auto next = std::make_unique<RopeNode>();
+      next->is_leaf = false;
+      next->children.push_back(std::move(new_root));
+      for (auto &piece : more)
+        next->children.push_back(std::move(piece));
+      new_root = std::move(next);
+      more = split_fits(*new_root);
+    }
     recompute(*new_root);
     root_ = std::move(new_root);
     return;
@@ -140,16 +184,13 @@ void Rope::insert(std::size_t byte_offset, std::string_view text) {
   recompute(*root_);
 }
 
-std::unique_ptr<RopeNode> Rope::insert_into(RopeNode &node,
-                                            std::size_t byte_offset,
-                                            std::string_view text) {
+std::vector<std::unique_ptr<RopeNode>>
+Rope::insert_into(RopeNode &node, std::size_t byte_offset,
+                  std::string_view text) {
   if (node.is_leaf) {
     node.text.insert(byte_offset, text.data(), text.size());
     recompute(node);
-    if (node.text.size() <= kMaxLeafBytes)
-      return nullptr;
-    std::size_t mid = node.text.size() / 2;
-    return split_node(node, mid);
+    return split_fits(node);
   }
 
   std::size_t acc = 0;
@@ -167,19 +208,12 @@ std::unique_ptr<RopeNode> Rope::insert_into(RopeNode &node,
 
   std::size_t local = byte_offset - acc;
   auto overflow = insert_into(*node.children[idx], local, text);
-  if (overflow)
-    node.children.insert(node.children.begin() + idx + 1, std::move(overflow));
+  node.children.insert(node.children.begin() + idx + 1,
+                       std::make_move_iterator(overflow.begin()),
+                       std::make_move_iterator(overflow.end()));
   recompute(node);
 
-  if (node.children.size() <= kMaxChildren)
-    return nullptr;
-
-  std::size_t mid = node.children.size() / 2;
-  std::size_t split_offset = 0;
-  for (std::size_t i = 0; i < mid; ++i)
-    split_offset += node.children[i]->sum.byte_count;
-
-  return split_node(node, split_offset);
+  return split_fits(node);
 }
 
 void Rope::erase(std::size_t byte_offset, std::size_t byte_len) {
@@ -320,9 +354,13 @@ Rope::byte_to_line_col(std::size_t byte_offset) const {
 
   std::size_t local = byte_offset - offset_acc;
   const std::string &s = cur->text;
-  for (std::size_t i = 0; i < local && i < s.size(); ++i) {
-    if (s[i] == '\n')
-      ++line_acc;
+  // memchr-backed scan (string::find) instead of a per-byte loop
+  for (std::size_t pos = 0; pos < local;) {
+    pos = s.find('\n', pos);
+    if (pos == std::string::npos || pos >= local)
+      break;
+    ++line_acc;
+    ++pos;
   }
 
   // The column must be measured from the global line start: a line can begin

@@ -20,11 +20,24 @@ end
 -- (sources and tests alike), so expose src once, globally.
 add_includedirs("src")
 
+-- Byte-level primitives (bitmap index construction, rank/select). The SIMD
+-- TU below is the only place with compiler intrinsics; it alone gets the
+-- AVX2/BMI2 flags, everything else stays generic.
+target("core")
+    set_kind("static")
+    set_languages("c++23")
+    add_files("src/core/*.cpp")
+    on_config(function (target)
+        target:fileconfig_set("src/core/primitives.cpp",
+                              {cxflags = {"-mavx2", "-mbmi2"}})
+    end)
+
 -- The document core is SDL-free, so it builds as its own library that both
 -- the editor binary and the tests link against.
 target("document")
     set_kind("static")
     set_languages("c++23")
+    add_deps("core")
     add_files("src/document/*.cpp")
 
 -- Cursor/editing layer on top of otter::document, also SDL-free.
@@ -38,6 +51,7 @@ target("test_core")
     set_kind("binary")
     set_default(false)
     set_languages("c++23")
+    add_deps("core")
     add_packages("doctest")
     add_files("tests/core_test.cpp")
     add_tests("core")

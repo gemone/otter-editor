@@ -76,8 +76,7 @@ void Rope::recompute(RopeNode &node) {
     const std::size_t capacity = node.nl_bits.size() * 64;
     const std::string_view mapped = std::string_view(node.text).substr(
         0, std::min(node.text.size(), capacity));
-    core::map_newlines(mapped, node.nl_bits);
-    core::map_char_boundaries(mapped, node.cb_bits);
+    core::map_text_info(mapped, node.nl_bits, node.cb_bits);
 
     std::size_t newlines = 0;
     std::size_t chars = 0;

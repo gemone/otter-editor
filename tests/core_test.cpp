@@ -20,9 +20,12 @@ using otter::core::bit_npos;
 using otter::core::bit_prev;
 using otter::core::bit_rank;
 using otter::core::bit_select;
+using otter::core::bit_select_ref;
 using otter::core::bitmap_words;
 using otter::core::map_char_boundaries;
 using otter::core::map_newlines;
+using otter::core::map_text_info;
+using otter::core::map_text_info_ref;
 
 namespace {
 
@@ -41,11 +44,11 @@ static_assert(bit_rank(kBits, 65) == 2);
 static_assert(bit_rank(kBits, 129) == 3);
 static_assert(bit_rank(kBits, 192) == 4);
 
-static_assert(bit_select(kBits, 0) == 0);
-static_assert(bit_select(kBits, 1) == 63);
-static_assert(bit_select(kBits, 2) == 128);
-static_assert(bit_select(kBits, 3) == 130);
-static_assert(bit_select(kBits, 4) == bit_npos);
+static_assert(bit_select_ref(kBits, 0) == 0);
+static_assert(bit_select_ref(kBits, 1) == 63);
+static_assert(bit_select_ref(kBits, 2) == 128);
+static_assert(bit_select_ref(kBits, 3) == 130);
+static_assert(bit_select_ref(kBits, 4) == bit_npos);
 
 static_assert(bit_prev(kBits, 0) == 0);
 static_assert(bit_prev(kBits, 62) == 0);
@@ -181,6 +184,56 @@ TEST_CASE("map_char_boundaries marks non-continuation bytes") {
           ++want;
       CHECK(bit_rank(wb, pos) == want);
     }
+  }
+}
+
+TEST_CASE("deployed implementations match the references") {
+  // The SIMD map construction and pdep select must be bit-identical to the
+  // constexpr references. String lengths deliberately cross the 32/64-byte
+  // vector boundaries and exercise every tail length.
+  std::mt19937 rng(20261102);
+  for (int t = 0; t < 300; ++t) {
+    const std::size_t len = 1 + rng() % 400;
+    std::string s;
+    s.reserve(len);
+    while (s.size() < len) {
+      // mix: newline, ascii, a 3-byte CJK char, and raw continuation bytes
+      switch (rng() % 8) {
+      case 0:
+        s += '\n';
+        break;
+      case 1:
+        s += "\xe5\x81\x8f"; // 偏 (3-byte char)
+        break;
+      case 2:
+        s += static_cast<char>(0x80 + rng() % 64); // continuation byte
+        break;
+      default:
+        s += static_cast<char>('a' + rng() % 26);
+      }
+    }
+
+    std::vector<std::uint64_t> nl1(bitmap_words(s.size())),
+        cb1(bitmap_words(s.size()));
+    std::vector<std::uint64_t> nl2(bitmap_words(s.size())),
+        cb2(bitmap_words(s.size()));
+    map_text_info(s, nl1, cb1);
+    map_text_info_ref(s, nl2, cb2);
+    for (std::size_t w = 0; w < nl1.size(); ++w) {
+      CHECK(nl1[w] == nl2[w]);
+      CHECK(cb1[w] == cb2[w]);
+    }
+  }
+
+  // pdep select vs binary-partition select on random bit patterns
+  for (int t = 0; t < 300; ++t) {
+    const std::size_t n_words = 1 + rng() % 4;
+    std::vector<std::uint64_t> w(n_words);
+    for (auto &x : w)
+      x = (static_cast<std::uint64_t>(rng()) << 32) | rng();
+    const std::size_t total = bit_rank(w, n_words * 64);
+    for (std::size_t k = 0; k < total; ++k)
+      CHECK(bit_select(w, k) == bit_select_ref(w, k));
   }
 }
 

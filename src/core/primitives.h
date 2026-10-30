@@ -1,8 +1,12 @@
 // Byte-level text primitives for the editor's hot paths (rope leaf
-// queries; later search/highlight). Everything here is constexpr on plain
-// <bit> operations so tests can pin behavior with static_asserts — the
-// SIMD construction and BMI2 select variants live in a later step and must
-// match these reference implementations bit for bit.
+// queries; later search/highlight).
+//
+// Layering: the *_ref functions are constexpr reference implementations on
+// plain <bit> operations — tests pin them with static_asserts and use them
+// as differential oracles. The deployed implementations (map_text_info,
+// bit_select) live in primitives.cpp, the only translation unit with
+// compiler intrinsics (AVX2 map construction, BMI2 pdep select), and must
+// match the references bit for bit.
 
 #pragma once
 
@@ -20,6 +24,8 @@ constexpr std::size_t bit_npos = static_cast<std::size_t>(-1);
 constexpr std::size_t bitmap_words(std::size_t bytes) {
   return (bytes + 63) / 64;
 }
+
+// -- reference implementations (constexpr) ------------------------------------
 
 // Set bit i of `words` iff bytes[i] == '\n'. `words` must have at least
 // bitmap_words(bytes.size()) elements; every word is fully rewritten
@@ -44,27 +50,21 @@ constexpr void map_char_boundaries(std::string_view bytes,
       words[i / 64] |= 1ULL << (i % 64);
 }
 
-// Number of set bits at positions < pos. pos may span up to words.size()*64.
-constexpr std::size_t bit_rank(std::span<const std::uint64_t> words,
-                               std::size_t pos) {
-  const std::size_t full = pos / 64;
-  std::size_t count = 0;
-  for (std::size_t i = 0; i < full && i < words.size(); ++i)
-    count += std::popcount(words[i]);
-  const std::size_t rem = pos % 64;
-  if (full < words.size() && rem != 0)
-    count += std::popcount(words[full] & ((1ULL << rem) - 1));
-  return count;
+// Both maps in one pass (reference form of the deployed map_text_info).
+constexpr void map_text_info_ref(std::string_view bytes,
+                                 std::span<std::uint64_t> nl_words,
+                                 std::span<std::uint64_t> cb_words) {
+  map_newlines(bytes, nl_words);
+  map_char_boundaries(bytes, cb_words);
 }
 
 // Position of the k-th (0-based) set bit; bit_npos when k is out of range.
-constexpr std::size_t bit_select(std::span<const std::uint64_t> words,
-                                 std::size_t k) {
+// Word-internal search by binary partition (six popcounts).
+constexpr std::size_t bit_select_ref(std::span<const std::uint64_t> words,
+                                     std::size_t k) {
   for (std::size_t i = 0; i < words.size(); ++i) {
     const std::size_t c = std::popcount(words[i]);
     if (k < c) {
-      // Binary-search the bit index within the word (six popcounts; a
-      // BMI2 pdep variant replaces this on capable hosts later).
       std::size_t lo = 0, hi = 64;
       while (hi - lo > 1) {
         const std::size_t mid = (lo + hi) / 2;
@@ -79,6 +79,21 @@ constexpr std::size_t bit_select(std::span<const std::uint64_t> words,
     k -= c;
   }
   return bit_npos;
+}
+
+// -- shared implementations (constexpr, already optimal as scalars) -----------
+
+// Number of set bits at positions < pos. pos may span up to words.size()*64.
+constexpr std::size_t bit_rank(std::span<const std::uint64_t> words,
+                               std::size_t pos) {
+  const std::size_t full = pos / 64;
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < full && i < words.size(); ++i)
+    count += std::popcount(words[i]);
+  const std::size_t rem = pos % 64;
+  if (full < words.size() && rem != 0)
+    count += std::popcount(words[full] & ((1ULL << rem) - 1));
+  return count;
 }
 
 // Position of the last set bit <= pos; bit_npos when there is none.
@@ -103,5 +118,15 @@ constexpr std::size_t bit_prev(std::span<const std::uint64_t> words,
     --i;
   }
 }
+
+// -- deployed implementations (primitives.cpp; intrinsics live there) --------
+
+// Build both maps in one pass. Same contract as map_text_info_ref.
+void map_text_info(std::string_view bytes, std::span<std::uint64_t> nl_words,
+                   std::span<std::uint64_t> cb_words);
+
+// Position of the k-th (0-based) set bit; bit_npos when k is out of range.
+// Same contract as bit_select_ref (pdep-based on BMI2 hosts).
+std::size_t bit_select(std::span<const std::uint64_t> words, std::size_t k);
 
 } // namespace otter::core

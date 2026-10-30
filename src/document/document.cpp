@@ -520,8 +520,11 @@ void Document::erase(std::size_t byte_offset, std::size_t byte_len) {
       rope_.substring(byte_offset, byte_offset + byte_len);
   const std::size_t newlines = static_cast<std::size_t>(
       std::count(removed.begin(), removed.end(), '\n'));
+  // pre-edit position of the removed range's end (post-erase state cannot
+  // reconstruct it; tree-sitter's TSInputEdit needs it)
+  const auto old_end = rope_.byte_to_line_col(byte_offset + byte_len);
   rope_.erase(byte_offset, byte_len);
-  on_erase(byte_offset, byte_len, newlines);
+  on_erase(byte_offset, byte_len, newlines, old_end);
 }
 
 std::size_t Document::byte_length() const { return rope_.byte_length(); }
@@ -579,7 +582,8 @@ void Document::on_insert(std::size_t byte_offset, std::size_t byte_len,
 }
 
 void Document::on_erase(std::size_t byte_offset, std::size_t byte_len,
-                        std::size_t newlines) {
+                        std::size_t newlines,
+                        std::pair<std::size_t, std::size_t> old_end) {
   if (!listener_)
     return;
   if (in_listener_)
@@ -593,7 +597,8 @@ void Document::on_erase(std::size_t byte_offset, std::size_t byte_len,
   // start; delta negative by the removed newline count
   listener_(Change{Change::Kind::erase, byte_offset, byte_len, 0,
                    rope_.byte_to_line_col(byte_offset).first,
-                   -static_cast<std::ptrdiff_t>(newlines)});
+                   -static_cast<std::ptrdiff_t>(newlines), old_end.first,
+                   old_end.second});
 }
 
 } // namespace otter::document

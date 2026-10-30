@@ -132,6 +132,16 @@ TEST_CASE("change events describe edits") {
   CHECK(events[1].first_line == 0); // post-edit: offset 2 is on line 0
   CHECK(events[1].line_delta == -1);
 
+  // erase ending mid-line-2: pre-edit old_end must be reported
+  doc.insert(3, "AA\nBB\nCC"); // "abdAA\nBB\nCC" (3 lines)
+  doc.erase(3, 4);             // remove "AA\nB" -> old_end was line 1, col 1
+  REQUIRE(events.size() == 4); // insert, erase, insert, erase
+  CHECK(events[3].kind == Change::Kind::erase);
+  CHECK(events[3].old_len == 4);
+  CHECK(events[3].old_end_line == 1); // pre-erase: offset 7 was line 1, col 1
+  CHECK(events[3].old_end_col == 1);
+  CHECK(events[3].line_delta == -1);
+
   // no listener set: silent no-op
   Document quiet;
   quiet.insert(0, "x"); // must not throw

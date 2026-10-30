@@ -1,0 +1,75 @@
+-- Text engine layers: primitives, rope document, editor, tree-sitter.
+
+-- Byte-level primitives (bitmap index construction, rank/select). The SIMD
+-- TU below is the only place with compiler intrinsics; it alone gets the
+-- AVX2/BMI2 flags, everything else stays generic. Define OTTER_NO_SIMD to
+-- force the portable scalar path (the flags then simply go unused).
+target("core")
+    set_kind("static")
+    set_languages("c++23")
+    add_files("$(projectdir)/src/core/*.cpp")
+    on_config(function (target)
+        -- -mavx2/-mbmi2 are GCC/Clang flags for x86_64 only. Other
+        -- toolchains (MSVC needs /arch:AVX2 and never defines __BMI2__) or
+        -- architectures (aarch64/NEON, ...) build the scalar fallback in
+        -- primitives.cpp, so no flags are added for them.
+        local _, toolname = target:tool("cxx")
+        local gcc_like = toolname and (toolname:startswith("clang") or
+                                       toolname == "gcc" or toolname == "gxx")
+        if not gcc_like or not is_arch("x86_64", "x64") then
+            return
+        end
+        -- the target normalizes $(projectdir)/-anchored files to plain
+        -- project-relative keys: "src/core/primitives.cpp"
+        target:fileconfig_set("src/core/primitives.cpp",
+                              {cxflags = {"-mavx2", "-mbmi2"}})
+    end)
+
+-- The document core is SDL-free, so it builds as its own library that both
+-- the editor binary and the tests link against.
+target("document")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("core")
+    add_files("$(projectdir)/src/document/*.cpp")
+
+-- Cursor/editing layer on top of otter::document, also SDL-free.
+target("editor")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("document")
+    add_files("$(projectdir)/src/editor/*.cpp")
+
+-- Embedded grammars (default): the language sources compile into the
+-- binary and register directly; disable with --static-grammars=n to rely
+-- on the runtime-loaded shared libraries instead.
+option("static-grammars")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Compile the grammars into the binary (dynamic .so loading stays available as fallback)")
+    add_defines("OTTER_STATIC_GRAMMARS")
+option_end()
+
+target("grammars-static")
+    set_kind("static")
+    set_default(false)
+    set_languages("c++23")
+    add_packages("tree-sitter-c", "tree-sitter-cpp", "tree-sitter-lua")
+    add_files("$(projectdir)/src/syntax/grammar_registry.cpp")
+    add_options("static-grammars")
+
+-- tree-sitter incremental parsing (grammar shared libs load at runtime).
+target("syntax")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("document")
+    -- runtime lib header + the grammar libs (link info propagates to the
+    -- binaries that link syntax; the registry references their symbols)
+    add_packages("tree-sitter", "tree-sitter-c", "tree-sitter-cpp",
+                 "tree-sitter-lua")
+    add_files("$(projectdir)/src/syntax/*.cpp")
+    remove_files("$(projectdir)/src/syntax/grammar_registry.cpp")
+    if has_config("static-grammars") then
+        add_options("static-grammars")
+        add_deps("grammars-static")
+    end

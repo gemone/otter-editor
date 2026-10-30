@@ -109,7 +109,10 @@ target("otter")
     set_languages("c++23")
     add_deps("document", "editor")
     add_files("src/**.cpp")
-    remove_files("src/document/*.cpp", "src/editor/*.cpp")
+    -- document/editor/core come in as prebuilt static libs (core carries the
+    -- AVX2/BMI2 fileconfig); recompiling their sources here would silently
+    -- link the scalar primitives instead.
+    remove_files("src/document/*.cpp", "src/editor/*.cpp", "src/core/*.cpp")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono")
 
     on_load(function (target)

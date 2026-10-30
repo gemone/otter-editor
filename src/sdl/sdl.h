@@ -113,6 +113,9 @@ public:
   // Enable keyboard text input (incl. IME composition) for this window.
   void start_text_input();
 
+  // Tell the IME where the caret is so candidate windows follow it.
+  void set_text_input_area(int x, int y, int w, int h);
+
   std::pair<int, int> size() const; // client width, height
 
 private:

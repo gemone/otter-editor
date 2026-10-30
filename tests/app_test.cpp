@@ -16,6 +16,7 @@
 #include "sdl/sdl.h"
 
 #include <cstdlib>
+#include <fstream>
 #include <string>
 
 using otter::app::App;
@@ -81,4 +82,28 @@ TEST_CASE("backspace at column zero joins lines") {
   CHECK(doc.line_count() == 3); // 4 seed lines - 1 join
   CHECK(full_text(doc).find("making.编辑器") != std::string::npos);
   CHECK(app.editor().cursor().line() == 0); // caret at the junction
+}
+
+TEST_CASE("load_file replaces the document and skips the demo seed") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_load_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\n第二行\nomega\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const auto &doc = app.document();
+  CHECK(doc.line_count() == 4); // 3 lines + implied last
+  CHECK(full_text(doc).find("第二行") != std::string::npos);
+  CHECK(full_text(doc).find("Otter — an SDL3") ==
+        std::string::npos); // demo seed suppressed
+
+  // a missing file leaves the document untouched
+  App app2;
+  CHECK_FALSE(app2.load_file("/tmp/otter_no_such_file_zz.txt"));
 }

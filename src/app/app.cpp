@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 
 namespace otter::app {
@@ -70,10 +72,12 @@ int App::run() {
     return 1;
   }
 
-  doc_.insert(0, "Otter — an SDL3 code editor in the making.\n"
-                 "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
-                 "type to edit, arrows move, Esc quits.\n"
-                 "\n");
+  if (doc_.byte_length() == 0) {
+    doc_.insert(0, "Otter — an SDL3 code editor in the making.\n"
+                   "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
+                   "type to edit, arrows move, Esc quits.\n"
+                   "\n");
+  }
 
   // Event-driven loop: redraw only when something changed. While idle the
   // loop sleeps inside sdl::wait (a flat-out poll/present loop burned a
@@ -104,6 +108,20 @@ int App::run() {
   return 0;
 }
 
+bool App::load_file(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    sdl::log("cannot open '" + path + "'");
+    return false;
+  }
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  first_line_ = 0;
+  doc_.erase(0, doc_.byte_length());
+  doc_.insert(0, buffer.str());
+  return true;
+}
+
 void App::draw() {
   constexpr float kMargin = 40.0f;
 
@@ -111,22 +129,38 @@ void App::draw() {
   const int win_h = window_->size().second;
   const auto rows = static_cast<std::size_t>(
       std::max(0.0f, (static_cast<float>(win_h) - 2 * kMargin) / line_h));
-  const std::size_t visible = std::min(doc_.line_count(), rows);
+
+  // scroll follows the caret: keep the cursor's line inside the viewport
+  const editor::Cursor &cur = editor_.cursor();
+  if (cur.line() < first_line_)
+    first_line_ = cur.line();
+  if (cur.line() >= first_line_ + rows)
+    first_line_ = cur.line() + 1 - rows;
+  if (doc_.line_count() >= rows)
+    first_line_ = std::min(first_line_, doc_.line_count() - rows);
+  else
+    first_line_ = 0;
+
+  const std::size_t visible = std::min(doc_.line_count() - first_line_, rows);
 
   backend_->clear({30, 30, 30, 255});
   for (std::size_t i = 0; i < visible; ++i)
     backend_->draw_text(kMargin, kMargin + static_cast<float>(i) * line_h,
-                        doc_.line_at(i), {208, 208, 208, 255});
+                        doc_.line_at(first_line_ + i), {208, 208, 208, 255});
 
   // caret: 2px bar at the cursor's line and column
-  const editor::Cursor &cur = editor_.cursor();
   const std::size_t line_start = doc_.line_col_to_offset(cur.line(), 0);
   const std::string prefix =
       doc_.text_in_range(line_start, cur.byte_offset(doc_));
   const float caret_x = kMargin + backend_->measure_text(prefix);
-  backend_->draw_rect(caret_x,
-                      kMargin + static_cast<float>(cur.line()) * line_h, 2.0f,
-                      line_h, {235, 235, 120, 255});
+  const float caret_y =
+      kMargin + static_cast<float>(cur.line() - first_line_) * line_h;
+  backend_->draw_rect(caret_x, caret_y, 2.0f, line_h, {235, 235, 120, 255});
+
+  // keep the IME candidate window at the caret
+  window_->set_text_input_area(static_cast<int>(caret_x),
+                               static_cast<int>(caret_y), 2,
+                               static_cast<int>(line_h));
   backend_->present();
 }
 

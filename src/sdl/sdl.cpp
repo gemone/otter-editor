@@ -253,6 +253,11 @@ Renderer Window::renderer() const { return Renderer(renderer_); }
 
 void Window::start_text_input() { SDL_StartTextInput(window_); }
 
+void Window::set_text_input_area(int x, int y, int w, int h) {
+  const SDL_Rect rect{x, y, w, h};
+  SDL_SetTextInputArea(window_, &rect, 0);
+}
+
 std::pair<int, int> Window::size() const {
   int w = 0, h = 0;
   SDL_GetWindowSize(window_, &w, &h);

@@ -26,6 +26,10 @@ public:
 
   int run();
 
+  // Replace the document with a file's bytes (the demo seed is skipped
+  // when the document is non-empty). False + log when unreadable.
+  bool load_file(const std::string &path);
+
   // Text state (status display and tests read through these).
   document::Document &document() { return doc_; }
   editor::Editor &editor() { return editor_; }
@@ -33,6 +37,9 @@ public:
 private:
   bool handle_event(const sdl::Event &event);
   void draw();
+
+  // First line currently shown at the top (scroll follows the caret).
+  std::size_t first_line_ = 0;
 
   // Declared first so SDL outlives the window.
   sdl::Instance sdl_;

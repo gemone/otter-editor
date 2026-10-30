@@ -5,6 +5,7 @@
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_keycode.h>
 #include <SDL3/SDL_log.h>
 #include <SDL3/SDL_rect.h>
@@ -67,6 +68,12 @@ bool translate(const SDL_Event &in, Event &out) {
     return true;
   case SDL_EVENT_KEY_DOWN:
     out.type = Event_type::key_down;
+    out.key_shift = (in.key.mod & SDL_KMOD_SHIFT) != 0;
+    out.key_ctrl = (in.key.mod & SDL_KMOD_CTRL) != 0;
+    if (in.key.key >= 'a' && in.key.key <= 'z')
+      out.key_letter = static_cast<char>(in.key.key);
+    else if (in.key.key >= 'A' && in.key.key <= 'Z')
+      out.key_letter = static_cast<char>(in.key.key - 'A' + 'a');
     switch (in.key.key) {
     case SDLK_ESCAPE:
       out.key = Key::escape;
@@ -126,13 +133,28 @@ bool translate(const SDL_Event &in, Event &out) {
     return true;
   }
   case SDL_EVENT_MOUSE_BUTTON_DOWN:
-    // Left click places the caret; other buttons have no action yet.
-    // Multi-window setups should also check in.button.windowID.
+  case SDL_EVENT_MOUSE_BUTTON_UP:
+    // Left click places the caret / extends the selection; other buttons
+    // have no action yet. Multi-window setups should check windowID.
     if (in.button.button != SDL_BUTTON_LEFT)
       return false;
     out.type = Event_type::mouse_button;
+    out.mouse_down = in.button.down;
+    out.mouse_clicks = in.button.clicks;
     out.mouse_x = in.button.x;
     out.mouse_y = in.button.y;
+    // button events carry no modifiers: read the global state so
+    // shift+click works
+    out.key_shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+    return true;
+  case SDL_EVENT_MOUSE_MOTION:
+    // Dragging only: bare pointer movement must not wake the event loop
+    // (idle CPU stays near zero); the state mask carries the held buttons.
+    if (!(in.motion.state & SDL_BUTTON_LMASK))
+      return false;
+    out.type = Event_type::mouse_motion;
+    out.mouse_x = in.motion.x;
+    out.mouse_y = in.motion.y;
     return true;
   default:
     return false;
@@ -163,7 +185,7 @@ void push_text_input(std::string_view text) {
   SDL_PushEvent(&event);
 }
 
-void push_key(Key key) {
+void push_key(Key key, bool shift, bool ctrl) {
   SDL_Keycode code = 0;
   switch (key) {
   case Key::escape:
@@ -206,6 +228,17 @@ void push_key(Key key) {
   SDL_zero(event);
   event.type = SDL_EVENT_KEY_DOWN;
   event.key.key = code;
+  event.key.mod = static_cast<SDL_Keymod>((shift ? SDL_KMOD_SHIFT : 0) |
+                                          (ctrl ? SDL_KMOD_CTRL : 0));
+  SDL_PushEvent(&event);
+}
+
+void push_ctrl_key(char letter) {
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_KEY_DOWN;
+  event.key.key = static_cast<SDL_Keycode>(letter);
+  event.key.mod = SDL_KMOD_CTRL;
   SDL_PushEvent(&event);
 }
 
@@ -219,13 +252,25 @@ void push_wheel(float y, bool flipped) {
   SDL_PushEvent(&event);
 }
 
-void push_mouse_button(float x, float y) {
+void push_mouse_button(float x, float y, int clicks, bool down) {
   SDL_Event event;
   SDL_zero(event);
-  event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+  event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
   event.button.button = SDL_BUTTON_LEFT;
+  event.button.clicks = static_cast<Uint8>(clicks);
+  event.button.down = down;
   event.button.x = x;
   event.button.y = y;
+  SDL_PushEvent(&event);
+}
+
+void push_mouse_motion(float x, float y) {
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_MOUSE_MOTION;
+  event.motion.state = SDL_BUTTON_LMASK; // the drag seam: button held
+  event.motion.x = x;
+  event.motion.y = y;
   SDL_PushEvent(&event);
 }
 

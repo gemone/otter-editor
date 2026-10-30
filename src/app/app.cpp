@@ -276,6 +276,9 @@ bool App::handle_event(const sdl::Event &event) {
     return true;
   }
   case sdl::Event_type::mouse_button: {
+    if (!event.mouse_down)
+      return true; // release: selection state was set by the press/drag
+
     // pixel -> line: rows are line_h tall under the top margin (truncation
     // is fine: negative rows clamp to 0 anyway); rows past the content
     // clamp onto the last line, so bottom-margin clicks land there
@@ -312,6 +315,7 @@ bool App::handle_event(const sdl::Event &event) {
     viewport_.ensure_cursor_visible(editor_.cursor().line());
     return true;
   }
+  case sdl::Event_type::mouse_motion: // wired with the selection work
   case sdl::Event_type::window:
   case sdl::Event_type::other:
     return true;

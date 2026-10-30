@@ -43,6 +43,7 @@ enum class Event_type {
   window,
   mouse_wheel,
   mouse_button,
+  mouse_motion,
   other
 };
 
@@ -73,10 +74,22 @@ struct Event {
   // wait() — so consumers never see FLIPPED.
   float wheel_y = 0.0f;
   float wheel_x = 0.0f; // unused for now; reserved for horizontal scroll
-  // Click position in window pixels; valid only when type == mouse_button
-  // (left button only — other buttons are dropped).
+  // Click position in window pixels; valid for mouse_button and
+  // mouse_motion (left button only — other buttons are dropped).
   float mouse_x = 0.0f;
   float mouse_y = 0.0f;
+  // Left-button press state and click count; mouse_button only.
+  bool mouse_down = true;
+  int mouse_clicks = 1; // 1 single, 2 double, 3 triple, ...
+  // Keyboard modifiers. On key_down they come from the event itself; on
+  // mouse_button from the global modifier state (SDL button events do not
+  // carry modifiers) — shift+click works either way.
+  bool key_shift = false;
+  bool key_ctrl = false;
+  // Plain letter key (lowercase a-z) when one was pressed, else 0. Ctrl
+  // bindings (copy/cut/paste, ...) are judged from this in the app layer,
+  // keeping the Key enum free of per-binding entries.
+  char key_letter = 0;
 };
 
 bool poll(Event &out);
@@ -92,9 +105,15 @@ void push_text_input(std::string_view text);
 // Test seam: synthetic wheel event; flipped simulates a platform with
 // reversed natural scrolling (the value is normalized like the real path).
 void push_wheel(float y, bool flipped = false);
-// Test seam: synthetic left-button press at window coordinates (x, y).
-void push_mouse_button(float x, float y);
-void push_key(Key key);
+// Test seam: synthetic left-button press at window coordinates (x, y);
+// clicks simulates double/triple presses, down=false a release.
+void push_mouse_button(float x, float y, int clicks = 1, bool down = true);
+// Test seam: synthetic pointer motion while the left button is held (the
+// drag path; bare motion is dropped by translation).
+void push_mouse_motion(float x, float y);
+void push_key(Key key, bool shift = false, bool ctrl = false);
+// Test seam: synthetic ctrl+letter press (clipboard-style bindings).
+void push_ctrl_key(char letter);
 void push_quit();
 
 struct Rgba {

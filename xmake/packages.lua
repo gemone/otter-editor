@@ -1,7 +1,7 @@
 -- Local package definitions (fonts + tree-sitter grammars) and every
 -- external requirement in one place.
 
-includes("packages/font_jetbrains_mono.lua")
+includes("packages/ttf_jetbrains_mono.lua")
 includes("packages/ttf_unifont.lua")
 -- grammar manifest first: requires derive from it (xmake/grammars.lua;
 -- per-language package files carry url + hash)

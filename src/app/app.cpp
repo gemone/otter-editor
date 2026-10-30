@@ -272,6 +272,35 @@ bool App::handle_event(const sdl::Event &event) {
   case sdl::Event_type::key_down:
     if (event.key == sdl::Key::escape)
       return false;
+    // clipboard bindings, judged from modifier + letter here so the sdl
+    // layer stays pure translation
+    if (event.key_ctrl && event.key_letter) {
+      bool caret_moved = false;
+      switch (event.key_letter) {
+      case 'c': { // copy
+        std::string text;
+        if (editor_.copy_selection(text))
+          sdl::set_clipboard_text(text);
+        break;
+      }
+      case 'x': { // cut: copy, then remove (caret lands at the start)
+        std::string text;
+        if (editor_.cut_selection(text)) {
+          sdl::set_clipboard_text(text);
+          caret_moved = true;
+        }
+        break;
+      }
+      case 'v': // paste: the text-input path replaces any selection
+        caret_moved = editor_.on_text_input(sdl::clipboard_text());
+        break;
+      default:
+        break; // unbound ctrl combo: swallow, never insert junk
+      }
+      if (caret_moved)
+        viewport_.ensure_cursor_visible(editor_.cursor().line());
+      return true;
+    }
     if (const auto action = map_key(event.key)) {
       editor_.on_key_action(*action, event.key_shift);
       // caret moved: pull it back into view (NOT after wheel scrolls —

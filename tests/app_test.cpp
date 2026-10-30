@@ -251,6 +251,52 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   CHECK(full_text(app5.document()) == "Zsecond line\n");
 }
 
+TEST_CASE("clipboard: copy, cut and paste through the event loop") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_clip_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar baz\nsecond line\n";
+  }
+
+  // copy the dragged selection
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_mouse_motion(2000.0f, 45.0f);
+  otter::sdl::push_ctrl_key('c');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(otter::sdl::clipboard_text() == "foo bar baz");
+
+  // cut the double-clicked word run
+  App app2;
+  REQUIRE(app2.load_file(path));
+  otter::sdl::push_mouse_button(2000.0f, 45.0f, 2); // "baz"
+  otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(otter::sdl::clipboard_text() == "baz");
+  CHECK(full_text(app2.document()) == "foo bar \nsecond line\n");
+
+  // paste lands at the caret and replaces the selection
+  App app3;
+  REQUIRE(app3.load_file(path));
+  otter::sdl::push_ctrl_key('v'); // caret (0,0): pastes before "foo"
+  otter::sdl::push_quit();
+  REQUIRE(app3.run() == 0);
+  CHECK(full_text(app3.document()).find("bazfoo") == 0);
+
+  // an empty clipboard pastes nothing
+  REQUIRE(otter::sdl::set_clipboard_text(""));
+  App app4;
+  REQUIRE(app4.load_file(path));
+  otter::sdl::push_ctrl_key('v');
+  otter::sdl::push_quit();
+  REQUIRE(app4.run() == 0);
+  CHECK(full_text(app4.document()) == "foo bar baz\nsecond line\n");
+}
+
 TEST_CASE("load_file replaces the document and skips the demo seed") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_load_test.txt";

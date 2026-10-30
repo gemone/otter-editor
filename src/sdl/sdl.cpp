@@ -1,6 +1,7 @@
 // The ONLY place in the repository that includes SDL headers. Everything SDL
 // is confined to this translation unit; the public surface is sdl.h.
 
+#include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_filesystem.h>
@@ -52,6 +53,19 @@ std::string base_path() {
     throw_sdl_error("SDL_GetBasePath failed");
   }
   return std::string(base);
+}
+
+std::string clipboard_text() {
+  char *text = SDL_GetClipboardText();
+  if (!text)
+    return {};
+  std::string out = text; // copy out of the SDL-owned buffer
+  SDL_free(text);
+  return out;
+}
+
+bool set_clipboard_text(std::string_view text) {
+  return SDL_SetClipboardText(std::string(text).c_str());
 }
 
 namespace {

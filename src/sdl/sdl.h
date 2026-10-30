@@ -36,6 +36,11 @@ void log(std::string_view message);
 
 std::string base_path();
 
+// Clipboard exchange. Reading yields an empty string when the clipboard
+// is empty or unavailable.
+std::string clipboard_text();
+bool set_clipboard_text(std::string_view text);
+
 enum class Event_type {
   quit,
   key_down,

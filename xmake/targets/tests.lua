@@ -36,7 +36,11 @@ target("test_syntax")
     set_default(false)
     set_languages("c++23")
     add_deps("syntax")
-    add_packages("doctest", "tree-sitter-c")
+    add_packages("doctest")
+    -- grammar packages derive from the manifest (single source of truth)
+    for _, g in ipairs(grammar_manifest()) do
+        add_packages("tree-sitter-" .. g.name)
+    end
     if has_config("static-grammars") then
         add_options("static-grammars")
     end

@@ -1,15 +1,14 @@
 -- Grammar registry generation: renders the symbol table + extension map
--- from xmake/grammars.lua into build/.gens/syntax/grammar_registry.cpp.
--- Runs in module scope (full io/os APIs); the syntax target's on_config
--- just forwards here.
+-- from xmake/packages/grammar_manifest.lua into
+-- build/.gens/syntax/grammar_registry.cpp. Runs in module scope (full
+-- io/os APIs); the syntax target's on_config just forwards here.
 
-function manifest()
-    return import("grammar_manifest",
-                  {rootdir = path.join(os.projectdir(), "xmake", "packages")})
-               .grammar_manifest()
+local function manifest()
+    return import("grammars", {rootdir = path.join(os.projectdir(),
+                                                   "xmake", "modules")}).manifest()
 end
 
-function generate(target)
+function generate()
     local externs = {}
     local entries = {}
     local ext_pairs = {}
@@ -27,7 +26,7 @@ function generate(target)
                            "grammar_registry.cpp")
     os.mkdir(path.directory(file))
     io.writefile(file, table.concat({
-        "// GENERATED from xmake/grammars.lua — do not edit.",
+        "// GENERATED from xmake/packages/grammar_manifest.lua — do not edit.",
         '#include "syntax/syntax.h"',
         "",
         "#include <utility>",

@@ -3,8 +3,9 @@
 
 includes("packages/ttf_jetbrains_mono.lua")
 includes("packages/ttf_unifont.lua")
--- grammar manifest first: requires derive from it (xmake/grammars.lua;
--- per-language package files carry url + hash)
+-- grammar manifest first: requires derive from it
+-- (xmake/packages/grammar_manifest.lua; per-language package files carry
+-- url + hash)
 includes("packages/grammar_manifest.lua")
 includes("packages/tree_sitter_c.lua")
 includes("packages/tree_sitter_cpp.lua")

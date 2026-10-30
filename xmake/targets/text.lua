@@ -1,8 +1,6 @@
 -- Text engine layers: primitives, rope document, editor, tree-sitter.
-
--- Headers live under src/ and are included as "dir/name.h" from everywhere
--- (sources and tests alike), so expose src once, globally.
-add_includedirs("src")
+-- (The global add_includedirs("src") lives in the root xmake.lua: relative
+-- paths here resolve against xmake/targets/.)
 
 -- Byte-level primitives (bitmap index construction, rank/select). The SIMD
 -- TU below is the only place with compiler intrinsics; it alone gets the
@@ -70,10 +68,9 @@ target("syntax")
         add_packages("tree-sitter-" .. g.name)
     end
     add_files("$(projectdir)/src/syntax/*.cpp")
-    remove_files("$(projectdir)/src/syntax/grammar_registry.cpp")
     on_config(function (target)
         import("registry_gen", {rootdir = path.join(os.projectdir(),
-                                                    "xmake", "modules")}).generate(target)
+                                                    "xmake", "modules")}).generate()
         target:add("files", path.join(os.projectdir(), "build", ".gens",
                                      "syntax", "grammar_registry.cpp"))
     end)

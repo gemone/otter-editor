@@ -68,7 +68,8 @@ struct Event {
   std::string text; // valid only when type == text_input
   // Wheel motion, NORMALIZED: positive = scroll up (view earlier content),
   // negative = scroll down. SDL's platform "natural scrolling" flag is
-  // already folded in by poll(), so consumers never see FLIPPED.
+  // already folded in by translate() — the shared path behind poll() and
+  // wait() — so consumers never see FLIPPED.
   float wheel_y = 0.0f;
   float wheel_x = 0.0f; // unused for now; reserved for horizontal scroll
 };

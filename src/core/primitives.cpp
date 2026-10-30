@@ -1,12 +1,13 @@
 // The ONLY translation unit in the repository that touches compiler
-// intrinsics (mirrors sdl.cpp being the only SDL include point). This file
-// is compiled with -mavx2 -mbmi2 for an x86-64-v3-class host; every other
-// translation unit stays generic. Without those defines the deployed
-// implementations delegate to the constexpr references in primitives.h.
+// intrinsics (mirrors sdl.cpp being the only SDL include point). On
+// x86-64 with GCC/Clang this file is compiled with -mavx2 -mbmi2; every
+// other translation unit stays generic. OTTER_NO_SIMD (see primitives.h)
+// or any non-AVX2/BMI2 target selects the portable fallback, which simply
+// delegates to the constexpr references.
 
 #include "core/primitives.h"
 
-#if defined(__AVX2__) && defined(__BMI2__)
+#if OTTER_SIMD
 
 #include <bit>
 #include <cstddef>

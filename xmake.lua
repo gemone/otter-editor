@@ -22,12 +22,23 @@ add_includedirs("src")
 
 -- Byte-level primitives (bitmap index construction, rank/select). The SIMD
 -- TU below is the only place with compiler intrinsics; it alone gets the
--- AVX2/BMI2 flags, everything else stays generic.
+-- AVX2/BMI2 flags, everything else stays generic. Define OTTER_NO_SIMD to
+-- force the portable scalar path (the flags then simply go unused).
 target("core")
     set_kind("static")
     set_languages("c++23")
     add_files("src/core/*.cpp")
     on_config(function (target)
+        -- -mavx2/-mbmi2 are GCC/Clang flags for x86_64 only. Other
+        -- toolchains (MSVC needs /arch:AVX2 and never defines __BMI2__) or
+        -- architectures (aarch64/NEON, ...) build the scalar fallback in
+        -- primitives.cpp, so no flags are added for them.
+        local _, toolname = target:tool("cxx")
+        local gcc_like = toolname and (toolname:startswith("clang") or
+                                       toolname == "gcc" or toolname == "gxx")
+        if not gcc_like or not is_arch("x86_64", "x64") then
+            return
+        end
         target:fileconfig_set("src/core/primitives.cpp",
                               {cxflags = {"-mavx2", "-mbmi2"}})
     end)

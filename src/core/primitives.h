@@ -16,6 +16,19 @@
 #include <span>
 #include <string_view>
 
+// SIMD deployment control. The intrinsic implementations in primitives.cpp
+// are compiled in only when the compiler targets x86 AVX2 + BMI2. Define
+// OTTER_NO_SIMD in the build to force the portable scalar reference path
+// (debugging, differential runs, valgrind, hosts without the extensions).
+// Non-x86 architectures always take the scalar path; MSVC currently does
+// too (it does not define __BMI2__, and the flags below are GCC/Clang
+// syntax anyway).
+#if !defined(OTTER_NO_SIMD) && defined(__AVX2__) && defined(__BMI2__)
+#define OTTER_SIMD 1
+#else
+#define OTTER_SIMD 0
+#endif
+
 namespace otter::core {
 
 constexpr std::size_t bit_npos = static_cast<std::size_t>(-1);

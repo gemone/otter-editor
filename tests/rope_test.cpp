@@ -180,6 +180,25 @@ TEST_CASE("single large insert stays queryable") {
   big.insert(25'000, mid);
   compare(r, big);
   CHECK(r.substring(24'990, 25'010) == big.substr(24'990, 20));
+
+  // CJK variant: forces char-aligned splits across many multibyte leaves
+  Rope r2;
+  std::string big2;
+  const std::string kCjk[] = {"编", "辑", "器", "行", "号"};
+  for (std::size_t i = 0; i < 40'000; ++i) {
+    big2 += kCjk[i % 5];
+    if (i % 17 == 0)
+      big2 += '\n';
+  }
+  r2.insert(0, big2);
+  compare(r2, big2);
+  for (std::size_t off = 0; off <= big2.size(); off += 11) {
+    const auto [line, col] = r2.byte_to_line_col(off);
+    CHECK(r2.line_col_to_byte(line, col) == off);
+  }
+  // char boundaries round-trip through both directions
+  for (std::size_t c = 0; c <= r2.char_length(); ++c)
+    CHECK(r2.byte_to_char(r2.char_to_byte(c)) == c);
 }
 
 TEST_CASE("position roundtrip under churn") {

@@ -54,10 +54,11 @@ struct RopeNode {
   Summary sum;
   std::string text;
   std::vector<std::unique_ptr<RopeNode>> children;
-  // Leaf-only bitmap of '\n' positions (internal nodes keep it zeroed).
-  // Inline and fixed-size — it scales together with kMaxLeafBytes under
-  // the OTTER_MAX_LEAF_BYTES sweep define and never heap-allocates.
+  // Leaf-only bitmaps (internal nodes keep them zeroed). Inline and
+  // fixed-size — they scale together with kMaxLeafBytes under the
+  // OTTER_MAX_LEAF_BYTES sweep define and never heap-allocate.
   std::array<std::uint64_t, (kMaxLeafBytes + 63) / 64> nl_bits{};
+  std::array<std::uint64_t, (kMaxLeafBytes + 63) / 64> cb_bits{};
 };
 
 Rope::Rope() : root_(std::make_unique<RopeNode>()) {}
@@ -66,27 +67,31 @@ Rope::~Rope() = default;
 
 void Rope::recompute(RopeNode &node) {
   if (node.is_leaf) {
-    // Single maintenance point for the newline bitmap: every leaf mutation
+    // Single maintenance point for the leaf bitmaps: every leaf mutation
     // (insert/erase/split) funnels through here. A leaf can TRANSIENTLY
     // exceed kMaxLeafBytes (a large insert splits after the fact): the
-    // bitmap then maps only the first kMaxLeafBytes bytes — queries only
-    // ever run on fitted leaves — while the newline total still counts the
-    // whole text so summaries stay correct through the split.
+    // bitmaps then map only the first kMaxLeafBytes bytes — queries only
+    // ever run on fitted leaves — while the totals still count the whole
+    // text so summaries stay correct through the split.
     const std::size_t capacity = node.nl_bits.size() * 64;
-    const bool oversized = node.text.size() > capacity;
-    core::map_newlines(std::string_view(node.text).substr(
-                           0, std::min(node.text.size(), capacity)),
-                       node.nl_bits);
-    std::size_t newlines;
-    if (oversized) {
+    const std::string_view mapped = std::string_view(node.text).substr(
+        0, std::min(node.text.size(), capacity));
+    core::map_newlines(mapped, node.nl_bits);
+    core::map_char_boundaries(mapped, node.cb_bits);
+
+    std::size_t newlines = 0;
+    std::size_t chars = 0;
+    if (node.text.size() > capacity) {
       newlines = static_cast<std::size_t>(
           std::count(node.text.begin(), node.text.end(), '\n'));
+      chars = count_chars(node.text);
     } else {
-      newlines = 0;
       for (std::uint64_t w : node.nl_bits)
         newlines += std::popcount(w);
+      for (std::uint64_t w : node.cb_bits)
+        chars += std::popcount(w);
     }
-    node.sum = Summary{node.text.size(), count_chars(node.text), newlines};
+    node.sum = Summary{node.text.size(), chars, newlines};
     return;
   }
 
@@ -112,6 +117,18 @@ std::unique_ptr<RopeNode> Rope::split_node(RopeNode &node,
   right->is_leaf = node.is_leaf;
 
   if (node.is_leaf) {
+    // Never split inside a multibyte character: nudge the cut to the next
+    // character start (direct byte test — the bitmaps are not valid on a
+    // leaf this large). A >1KB leaf always has a boundary near the middle.
+    while (byte_offset < node.text.size() &&
+           (static_cast<unsigned char>(node.text[byte_offset]) & 0xC0) == 0x80)
+      ++byte_offset;
+    if (byte_offset == node.text.size())
+      while (byte_offset > 0 &&
+             (static_cast<unsigned char>(node.text[byte_offset - 1]) & 0xC0) ==
+                 0x80)
+        --byte_offset;
+
     right->text = node.text.substr(byte_offset);
     node.text.resize(byte_offset);
     recompute(node);
@@ -419,16 +436,12 @@ std::size_t Rope::char_to_byte(std::size_t char_offset) const {
     cur = cur->children[idx].get();
   }
 
-  std::size_t local_chars = char_offset - char_acc;
-  const std::string &s = cur->text;
-  std::size_t i = 0;
-  for (std::size_t count = 0; count < local_chars; ++count) {
-    ++i;
-    while (i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80)
-      ++i;
-  }
-
-  return offset_acc + i;
+  // Byte position of the local_chars-th character start = the
+  // local_chars-th boundary bit. Only the single-leaf end-of-rope case can
+  // overflow the select (the descent uses a strict <).
+  const std::size_t local_chars = char_offset - char_acc;
+  const std::size_t p = core::bit_select(cur->cb_bits, local_chars);
+  return offset_acc + (p == core::bit_npos ? cur->text.size() : p);
 }
 
 std::size_t Rope::byte_to_char(std::size_t byte_offset) const {
@@ -452,13 +465,11 @@ std::size_t Rope::byte_to_char(std::size_t byte_offset) const {
     cur = cur->children[idx].get();
   }
 
-  std::size_t local = byte_offset - offset_acc;
+  const std::size_t local = byte_offset - offset_acc;
   const std::string &s = cur->text;
-  std::size_t count = 0;
-  for (std::size_t i = 0; i < local; ++i) {
-    if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80)
-      ++count;
-  }
+  std::size_t count = core::bit_rank(cur->cb_bits, local);
+  // rank counts the boundary of the character CONTAINING local; a position
+  // inside a multibyte character floors to that character's index
   if (local > 0 && local < s.size() &&
       (static_cast<unsigned char>(s[local]) & 0xC0) == 0x80)
     --count;

@@ -21,6 +21,7 @@ using otter::core::bit_prev;
 using otter::core::bit_rank;
 using otter::core::bit_select;
 using otter::core::bitmap_words;
+using otter::core::map_char_boundaries;
 using otter::core::map_newlines;
 
 namespace {
@@ -144,6 +145,41 @@ TEST_CASE("newline bitmap matches a byte scan on random text") {
         if (p <= pos)
           want = p;
       CHECK(bit_prev(w, pos) == want);
+    }
+  }
+}
+
+TEST_CASE("map_char_boundaries marks non-continuation bytes") {
+  // "a" + é(2B) + "z": boundaries at 0, 1, 3
+  constexpr std::string_view kUtf8 = "a\xC3\xA9z";
+  constexpr std::size_t kW = bitmap_words(kUtf8.size());
+  std::vector<std::uint64_t> w(kW);
+  map_char_boundaries(kUtf8, w);
+  CHECK(bit_rank(w, kUtf8.size()) == 3);
+  CHECK(bit_select(w, 0) == 0);
+  CHECK(bit_select(w, 1) == 1);
+  CHECK(bit_select(w, 2) == 3);
+  // position 2 is inside é: floors to char index 1
+  CHECK(bit_rank(w, 2) == 2);
+
+  // random bytes: differential vs the naive continuation test
+  std::mt19937 rng(20261101);
+  for (int t = 0; t < 200; ++t) {
+    const std::size_t len = 1 + rng() % 500;
+    std::string s;
+    s.reserve(len);
+    for (std::size_t i = 0; i < len; ++i)
+      s += static_cast<char>(rng() & 0xFF);
+
+    std::vector<std::uint64_t> wb(bitmap_words(s.size()));
+    map_char_boundaries(s, wb);
+    for (std::size_t q = 0; q < 20; ++q) {
+      const std::size_t pos = rng() % (s.size() + 1);
+      std::size_t want = 0;
+      for (std::size_t i = 0; i < pos; ++i)
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80)
+          ++want;
+      CHECK(bit_rank(wb, pos) == want);
     }
   }
 }

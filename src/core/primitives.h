@@ -33,6 +33,17 @@ constexpr void map_newlines(std::string_view bytes,
       words[i / 64] |= 1ULL << (i % 64);
 }
 
+// Set bit i of `words` iff bytes[i] starts a UTF-8 character (i.e. is not
+// a continuation byte 0b10xxxxxx). Same sizing rules as map_newlines.
+constexpr void map_char_boundaries(std::string_view bytes,
+                                   std::span<std::uint64_t> words) {
+  for (std::uint64_t &w : words)
+    w = 0;
+  for (std::size_t i = 0; i < bytes.size(); ++i)
+    if ((static_cast<unsigned char>(bytes[i]) & 0xC0) != 0x80)
+      words[i / 64] |= 1ULL << (i % 64);
+}
+
 // Number of set bits at positions < pos. pos may span up to words.size()*64.
 constexpr std::size_t bit_rank(std::span<const std::uint64_t> words,
                                std::size_t pos) {

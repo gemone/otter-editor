@@ -1,10 +1,8 @@
 add_rules("mode.debug", "mode.release")
 
--- clang is required: C++20 modules build with clang-style BMIs (.pcm) that
--- clangd can also consume, and `import std` needs the std module policy.
--- Pinned here so it survives `xmake clean --all` (which wipes .xmake/config).
+-- clang is the toolchain used throughout development; pinned here so it
+-- survives `xmake clean --all` (which wipes .xmake/config).
 set_toolchains("clang")
-set_policy("build.c++.modules.std", true)
 
 -- Regenerate compile_commands.json after each build so clangd (Helix/VS Code)
 -- always sees the exact flags and package include paths xmake uses.
@@ -18,39 +16,23 @@ local function font_asset_path(pkg)
     return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
 end
 
--- clang -O1+ trips over libstdc++'s std.cc (fortify wrappers gain internal
--- linkage, breaking `export using std::printf`). The std BMI is a precompile
--- only — runtime code comes from libstdc++.so — so build it at -O0. Applied
--- to every target that participates in the std module.
-local function fix_std_module(target)
-    if not target:policy("build.c++.modules.std") then
-        return
-    end
-    local support = import("rules.c++.modules.support",
-                           {rootdir = os.programdir(), anonymous = true})
-    for _, sourcefile in ipairs(support.get_stdmodules(target) or {}) do
-        target:fileconfig_set(sourcefile, {cxxflags = "-O0"})
-    end
-end
+-- Headers live under src/ and are included as "dir/name.h" from everywhere
+-- (sources and tests alike), so expose src once, globally.
+add_includedirs("src")
 
 -- The document core is SDL-free, so it builds as its own library that both
--- the editor binary and the tests link against. The .mpp units are marked
--- public so dependent targets can `import otter.document`.
+-- the editor binary and the tests link against.
 target("document")
     set_kind("static")
     set_languages("c++23")
-    add_files("src/document/*.mpp", {public = true})
     add_files("src/document/*.cpp")
-    on_config(fix_std_module)
 
--- Cursor/editing layer on top of otter.document, also SDL-free.
+-- Cursor/editing layer on top of otter::document, also SDL-free.
 target("editor")
     set_kind("static")
     set_languages("c++23")
     add_deps("document")
-    add_files("src/editor/*.mpp", {public = true})
     add_files("src/editor/*.cpp")
-    on_config(fix_std_module)
 
 target("test_rope")
     set_kind("binary")
@@ -60,7 +42,6 @@ target("test_rope")
     add_packages("doctest")
     add_files("tests/rope_test.cpp")
     add_tests("rope")
-    on_config(fix_std_module)
 
 target("test_document")
     set_kind("binary")
@@ -70,7 +51,6 @@ target("test_document")
     add_packages("doctest")
     add_files("tests/document_test.cpp")
     add_tests("document")
-    on_config(fix_std_module)
 
 target("test_editor")
     set_kind("binary")
@@ -80,17 +60,14 @@ target("test_editor")
     add_packages("doctest")
     add_files("tests/editor_test.cpp")
     add_tests("editor")
-    on_config(fix_std_module)
 
 target("otter")
     set_kind("binary")
     set_languages("c++23")
     add_deps("document", "editor")
-    add_files("src/**.cpp", "src/**.mpp")
-    remove_files("src/document/*.cpp", "src/document/*.mpp",
-                 "src/editor/*.cpp", "src/editor/*.mpp")
+    add_files("src/**.cpp")
+    remove_files("src/document/*.cpp", "src/editor/*.cpp")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono")
-    on_config(fix_std_module)
 
     on_load(function (target)
         local pkg = target:pkg("ttf-jetbrains-mono")
@@ -102,8 +79,6 @@ target("otter")
         target:add("defines", string.format('OTTER_DEFAULT_FONT="%s"',
             path.filename(font_asset_path(pkg))))
     end)
-
-    on_config(fix_std_module)
 
     if is_plat("windows") then
         add_defines("SDL_MAIN_HANDLED")

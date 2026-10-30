@@ -1,8 +1,7 @@
-module otter.editor;
+#include "editor/editor.h"
 
-import std;
-
-import otter.document;
+#include <cstddef>
+#include <string_view>
 
 namespace otter::editor {
 

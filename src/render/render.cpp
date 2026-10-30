@@ -1,13 +1,13 @@
-module otter.render;
+#include "render/render.h"
 
-import std;
-
-import otter.sdl;
+#include <exception>
+#include <memory>
+#include <string>
+#include <string_view>
 
 namespace otter::render {
 
-// Internal to the module: not declared in the primary, so nothing outside
-// otter.render can name it.
+// Internal to this translation unit: nothing outside names it.
 class FallbackBackend final : public Backend {
 public:
   FallbackBackend(sdl::Renderer renderer, const std::string &font_path)

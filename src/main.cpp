@@ -1,6 +1,7 @@
-import otter.app;
-import otter.sdl;
-import std;
+#include "app/app.h"
+#include "sdl/sdl.h"
+
+#include <exception>
 
 int main() {
   try {

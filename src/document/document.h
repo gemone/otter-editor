@@ -1,18 +1,22 @@
-module;
+// Document core: a rope-backed text buffer with byte/char/line accounting.
+// All public positions are byte offsets; columns are character counts.
+
+#pragma once
+
 #include <cstddef>
 #include <memory>
-export module otter.document;
-
-import std;
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace otter::document {
 
 // B-tree internals live in document.cpp; the interface only forward-declares
-// the node type (non-exported names of a primary are not visible to other
-// units of the same module, so the definition must live where it is used).
+// the node type so the rope structure never leaks into this header.
 struct RopeNode;
 
-export class Rope {
+class Rope {
 public:
   Rope();
   ~Rope();
@@ -60,7 +64,7 @@ private:
   std::unique_ptr<RopeNode> root_;
 };
 
-export class Document {
+class Document {
 public:
   // write
   void insert(std::size_t byte_offset, std::string_view text);

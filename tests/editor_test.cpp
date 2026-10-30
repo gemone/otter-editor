@@ -6,11 +6,14 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "document/document.h"
+#include "editor/editor.h"
 #include "string_shadow.h"
 
-import otter.document;
-import otter.editor;
-import std;
+#include <algorithm>
+#include <cstddef>
+#include <random>
+#include <string>
 
 using otter::document::Document;
 using otter::editor::Cursor;

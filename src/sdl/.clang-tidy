@@ -1,3 +1,0 @@
-# clangd/clang-tidy: wrapper.mpp 的 using 声明是模块绑定机制，
-# 名字由同模块其他分区（import :raw）使用，单文件分析必然误报。
-Checks: "clang-diagnostic-*,-misc-unused-using-decls"

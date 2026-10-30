@@ -1,4 +1,5 @@
-module;
+#include "document/document.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -6,10 +7,8 @@ module;
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
-module otter.document;
-
-import std;
 
 namespace otter::document {
 
@@ -34,7 +33,7 @@ std::size_t count_newlines(std::string_view s) {
 
 } // namespace
 
-// B-tree node — defined here so the internals never leak into the interface.
+// B-tree node — defined here so the internals never leak into the header.
 struct Summary {
   std::size_t byte_count = 0;
   std::size_t char_count = 0;

@@ -1,13 +1,18 @@
-export module otter.app;
+// Application shell: owns the SDL lifetime, the window and the backend.
 
-import std;
+#pragma once
 
-import otter.sdl;
-import otter.render;
+#include <memory>
+
+#include "sdl/sdl.h"
+
+namespace otter::render {
+class Backend;
+}
 
 namespace otter::app {
 
-export class App {
+class App {
 public:
   App();
   ~App();

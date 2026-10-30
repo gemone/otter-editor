@@ -1,16 +1,23 @@
-export module otter.render;
+// Rendering abstraction: a Backend interface plus a TTF-based text renderer.
+// No SDL type appears in the public surface — the draw primitives are the
+// five Backend methods below.
 
-import std;
+#pragma once
 
-import otter.sdl;
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include "sdl/sdl.h"
 
 namespace otter::render {
 
-export struct Color {
+struct Color {
   std::uint8_t r, g, b, a;
 };
 
-export class Backend {
+class Backend {
 public:
   virtual ~Backend() = default;
 
@@ -30,7 +37,7 @@ protected:
   Backend() = default;
 };
 
-export class TextRenderer {
+class TextRenderer {
 public:
   TextRenderer(sdl::Renderer renderer, const std::string &font_path,
                float pixel_size);
@@ -48,7 +55,7 @@ private:
   std::unique_ptr<sdl::Text> text_;
 };
 
-export class BackendFactory {
+class BackendFactory {
 public:
   static std::unique_ptr<Backend> create(sdl::Renderer renderer,
                                          const std::string &font_path);

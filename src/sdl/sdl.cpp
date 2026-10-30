@@ -1,8 +1,22 @@
-module otter.sdl;
+// The ONLY place in the repository that includes SDL headers. Everything SDL
+// is confined to this translation unit; the public surface is sdl.h.
 
-import std;
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_keycode.h>
+#include <SDL3/SDL_log.h>
+#include <SDL3/SDL_rect.h>
+#include <SDL3/SDL_render.h>
+#include <SDL3/SDL_video.h>
+#include <SDL3_ttf/SDL_ttf.h>
 
-import :raw;
+#include "sdl/sdl.h"
+
+#include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace otter::sdl {
 
@@ -11,7 +25,7 @@ void throw_sdl_error(std::string_view context) {
 }
 
 Instance::Instance() {
-  if (!SDL_Init(raw::init_video)) {
+  if (!SDL_Init(SDL_INIT_VIDEO)) {
     throw_sdl_error("SDL_Init failed");
   }
   if (!TTF_Init()) {
@@ -42,10 +56,10 @@ bool poll(Event &out) {
   SDL_Event event;
   while (SDL_PollEvent(&event)) {
     switch (event.type) {
-    case raw::event_quit:
+    case SDL_EVENT_QUIT:
       out.type = Event_type::quit;
       return true;
-    case raw::event_key_down:
+    case SDL_EVENT_KEY_DOWN:
       out.type = Event_type::key_down;
       out.key = static_cast<Key>(event.key.key);
       return true;
@@ -73,7 +87,7 @@ Renderer::Renderer(SDL_Renderer *renderer) : renderer_(renderer) {}
 
 Window::Window(std::string_view title, int width, int height) {
   window_ = SDL_CreateWindow(std::string(title).c_str(), width, height,
-                             raw::window_resizable);
+                             SDL_WINDOW_RESIZABLE);
   if (!window_) {
     throw_sdl_error("SDL_CreateWindow failed");
   }

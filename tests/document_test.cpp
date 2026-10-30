@@ -5,10 +5,14 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "document/document.h"
 #include "string_shadow.h"
 
-import otter.document;
-import std;
+#include <cstddef>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 using otter::document::Document;
 

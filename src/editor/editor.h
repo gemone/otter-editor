@@ -1,10 +1,15 @@
-export module otter.editor;
+// Cursor/editing layer on top of otter::document.
 
-import std;
-import otter.document;
+#pragma once
+
+#include <cstddef>
+#include <string_view>
+
+#include "document/document.h"
 
 namespace otter::editor {
-export class Cursor {
+
+class Cursor {
 public:
   Cursor() = default;
 
@@ -31,7 +36,7 @@ private:
   std::size_t char_col_ = 0;
 };
 
-export enum class Key_action {
+enum class Key_action {
   left,
   right,
   up,
@@ -44,7 +49,7 @@ export enum class Key_action {
   tab,
 };
 
-export class Editor {
+class Editor {
 public:
   explicit Editor(document::Document &doc);
 
@@ -59,4 +64,5 @@ private:
   document::Document &doc_;
   Cursor cursor_;
 };
+
 } // namespace otter::editor

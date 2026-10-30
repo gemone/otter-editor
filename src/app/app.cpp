@@ -1,9 +1,9 @@
-module otter.app;
+#include "app/app.h"
+#include "render/render.h"
 
-import std;
-
-import otter.sdl;
-import otter.render;
+#include <memory>
+#include <stdexcept>
+#include <string>
 
 namespace otter::app {
 

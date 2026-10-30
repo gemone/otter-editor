@@ -1,18 +1,26 @@
-// The SDL types below (SDL_Window, TTF_Font, ...) are the global entities
-// bound by :raw (wrapper.mpp) — the primary needs no includes of its own.
+// Thin RAII layer over SDL3 + SDL3_ttf. sdl.cpp is the only translation
+// unit in the repository that includes SDL headers, so nothing SDL leaks
+// past this module's boundary.
 
-export module otter.sdl;
+#pragma once
 
-import std;
+#include <cstdint>
+#include <string>
+#include <string_view>
 
-import :raw;
+// Opaque SDL/TTF handles (defined by the SDL headers included in sdl.cpp).
+struct SDL_Window;
+struct SDL_Renderer;
+struct TTF_Font;
+struct TTF_TextEngine;
+struct TTF_Text;
 
 namespace otter::sdl {
 
 // Throw a runtime_error carrying the current SDL error for `context`.
-export [[noreturn]] void throw_sdl_error(std::string_view context);
+[[noreturn]] void throw_sdl_error(std::string_view context);
 
-export class Instance {
+class Instance {
 public:
   Instance();
   ~Instance();
@@ -23,31 +31,31 @@ public:
   Instance &operator=(Instance &&) = delete;
 };
 
-export void log(std::string_view message);
+void log(std::string_view message);
 
-export std::string base_path();
+std::string base_path();
 
-export enum class Event_type { quit, key_down, other };
+enum class Event_type { quit, key_down, other };
 
-export enum class Key : std::uint32_t { escape = raw::key_escape };
+enum class Key : std::uint32_t { escape = 0x1b /* SDLK_ESCAPE */ };
 
-export struct Event {
+struct Event {
   Event_type type = Event_type::other;
   Key key{}; // valid only when type == key_down
 };
 
-export bool poll(Event &out);
+bool poll(Event &out);
 
-export struct Rgba {
+struct Rgba {
   std::uint8_t r, g, b, a;
 };
 
-export struct FRect {
+struct FRect {
   float x, y, w, h;
 };
 
 // Non-owning handle to the renderer owned by Window.
-export class Renderer {
+class Renderer {
 public:
   void set_draw_color(Rgba c);
   void clear();
@@ -62,7 +70,7 @@ private:
   SDL_Renderer *renderer_;
 };
 
-export class Window {
+class Window {
 public:
   Window(std::string_view title, int width, int height);
   ~Window();
@@ -79,7 +87,7 @@ private:
   SDL_Renderer *renderer_ = nullptr;
 };
 
-export class Font {
+class Font {
 public:
   Font(const std::string &path, float pixel_size);
   ~Font();
@@ -97,7 +105,7 @@ private:
   TTF_Font *font_ = nullptr;
 };
 
-export class Text_engine {
+class Text_engine {
 public:
   explicit Text_engine(const Renderer &renderer);
   ~Text_engine();
@@ -113,7 +121,7 @@ private:
 
 // Wraps one drawable text object. Keep it alive while the string content is
 // drawn; use set_text to update content without reallocating.
-export class Text {
+class Text {
 public:
   Text(const Text_engine &engine, const Font &font, std::string_view content);
   ~Text();

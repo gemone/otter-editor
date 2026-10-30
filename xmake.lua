@@ -10,7 +10,7 @@ add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
 
 -- Project layout: this file only pins the toolchain and pulls in the parts.
 --   xmake/packages.lua   local package definitions + add_requires
---   xmake/modules/assets.lua  font/grammar shipping helpers (imported by callbacks)
+--   xmake/modules/{fonts,grammars}.lua  asset shipping helpers
 --   xmake/targets/*.lua  targets grouped by layer (text, ui, tests, otter)
 -- Headers live under src/ and are included as "dir/name.h" from everywhere
 -- (sources and tests alike), so expose src once, globally.

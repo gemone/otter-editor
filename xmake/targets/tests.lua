@@ -26,7 +26,7 @@ target("test_app")
     add_files("$(projectdir)/tests/app_test.cpp")
     add_tests("app")
     after_build(function (target)
-        import("assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
+        import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
     end)
 
 -- tree-sitter grammars + queries ship next to this binary so the dlopen
@@ -43,7 +43,7 @@ target("test_syntax")
     add_files("$(projectdir)/tests/syntax_test.cpp")
     add_tests("syntax")
     after_build(function (target)
-        import("assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_grammars(target)
+        import("grammars", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_grammars(target)
     end)
 
 -- Micro-benchmark for the rope (performance track baselines). Not a test:

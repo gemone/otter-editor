@@ -1,6 +1,10 @@
 #include "document/document.h"
 
+#include "core/primitives.h"
+
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <functional>
@@ -33,10 +37,6 @@ std::size_t count_chars(std::string_view s) {
   return n;
 }
 
-std::size_t count_newlines(std::string_view s) {
-  return static_cast<std::size_t>(std::count(s.begin(), s.end(), '\n'));
-}
-
 } // namespace
 
 // B-tree node — defined here so the internals never leak into the header.
@@ -54,6 +54,10 @@ struct RopeNode {
   Summary sum;
   std::string text;
   std::vector<std::unique_ptr<RopeNode>> children;
+  // Leaf-only bitmap of '\n' positions (internal nodes keep it zeroed).
+  // Inline and fixed-size — it scales together with kMaxLeafBytes under
+  // the OTTER_MAX_LEAF_BYTES sweep define and never heap-allocates.
+  std::array<std::uint64_t, (kMaxLeafBytes + 63) / 64> nl_bits{};
 };
 
 Rope::Rope() : root_(std::make_unique<RopeNode>()) {}
@@ -62,8 +66,27 @@ Rope::~Rope() = default;
 
 void Rope::recompute(RopeNode &node) {
   if (node.is_leaf) {
-    node.sum = Summary{node.text.size(), count_chars(node.text),
-                       count_newlines(node.text)};
+    // Single maintenance point for the newline bitmap: every leaf mutation
+    // (insert/erase/split) funnels through here. A leaf can TRANSIENTLY
+    // exceed kMaxLeafBytes (a large insert splits after the fact): the
+    // bitmap then maps only the first kMaxLeafBytes bytes — queries only
+    // ever run on fitted leaves — while the newline total still counts the
+    // whole text so summaries stay correct through the split.
+    const std::size_t capacity = node.nl_bits.size() * 64;
+    const bool oversized = node.text.size() > capacity;
+    core::map_newlines(std::string_view(node.text).substr(
+                           0, std::min(node.text.size(), capacity)),
+                       node.nl_bits);
+    std::size_t newlines;
+    if (oversized) {
+      newlines = static_cast<std::size_t>(
+          std::count(node.text.begin(), node.text.end(), '\n'));
+    } else {
+      newlines = 0;
+      for (std::uint64_t w : node.nl_bits)
+        newlines += std::popcount(w);
+    }
+    node.sum = Summary{node.text.size(), count_chars(node.text), newlines};
     return;
   }
 
@@ -316,16 +339,14 @@ std::size_t Rope::byte_offset_of_line(std::size_t line) const {
     cur = cur->children[idx].get();
   }
 
-  const std::string &s = cur->text;
-  std::size_t pos = 0;
-  for (std::size_t i = 0; i < remaining; ++i) {
-    std::size_t p = s.find('\n', pos);
-    if (p == std::string::npos)
-      throw std::out_of_range("Rope::byte_offset_of_line");
-    pos = p + 1;
-  }
-
-  return offset_acc + pos;
+  if (remaining == 0)
+    return offset_acc;
+  // The line starts right after the (remaining-1)-th newline of this leaf;
+  // the descent guarantees the leaf holds that many newlines.
+  const std::size_t p = core::bit_select(cur->nl_bits, remaining - 1);
+  if (p == core::bit_npos)
+    throw std::out_of_range("Rope::byte_offset_of_line");
+  return offset_acc + p + 1;
 }
 
 std::pair<std::size_t, std::size_t>
@@ -352,16 +373,8 @@ Rope::byte_to_line_col(std::size_t byte_offset) const {
     cur = cur->children[idx].get();
   }
 
-  std::size_t local = byte_offset - offset_acc;
-  const std::string &s = cur->text;
-  // memchr-backed scan (string::find) instead of a per-byte loop
-  for (std::size_t pos = 0; pos < local;) {
-    pos = s.find('\n', pos);
-    if (pos == std::string::npos || pos >= local)
-      break;
-    ++line_acc;
-    ++pos;
-  }
+  // Newlines before the offset, straight from the leaf's bitmap
+  line_acc += core::bit_rank(cur->nl_bits, byte_offset - offset_acc);
 
   // The column must be measured from the global line start: a line can begin
   // in an earlier leaf, so a leaf-local "last newline" scan would restart the

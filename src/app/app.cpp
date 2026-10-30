@@ -13,6 +13,9 @@ namespace otter::app {
 
 namespace {
 
+// Blank space around the text on all sides (draw + row-count math).
+constexpr float kMargin = 40.0f;
+
 std::string default_font_path() {
   return sdl::base_path() + OTTER_DEFAULT_FONT;
 }
@@ -148,6 +151,8 @@ bool App::load_file(const std::string &path) {
   buffer << in.rdbuf();
   pending_scroll_ = 0.0f;
   viewport_.drop_all();
+  editor_.reset();
+  caret_line_ = static_cast<std::size_t>(-1); // force a caret re-measure
   doc_.erase(0, doc_.byte_length());
   doc_.insert(0, buffer.str());
   // re-parse with the language selected by extension (no grammar -> off)
@@ -160,38 +165,40 @@ bool App::load_file(const std::string &path) {
 }
 
 void App::draw() {
-  constexpr float kMargin = 40.0f;
-
   const float line_h = backend_->line_height();
   const editor::Cursor &cur = editor_.cursor();
   const std::size_t first_line = viewport_.first_line();
   const std::size_t rows = viewport_.visible_rows();
   const std::size_t visible = std::min(doc_.line_count() - first_line, rows);
 
-  // highlight spans for the visible byte range (empty when inactive)
+  // highlight spans for the visible byte range (empty when the engine is
+  // inactive; memoized while the tree is unchanged)
   const std::size_t vis_last = first_line + visible;
-  const std::size_t first_byte = doc_.line_col_to_offset(first_line, 0);
+  const std::size_t first_byte = viewport_.line_offset(first_line);
   const std::size_t last_byte = vis_last < doc_.line_count()
-                                    ? doc_.line_col_to_offset(vis_last, 0)
+                                    ? doc_.byte_offset_of_line(vis_last)
                                     : doc_.byte_length();
-  const auto spans = syntax_.active()
-                         ? syntax_.highlight_spans(first_byte, last_byte)
-                         : std::vector<syntax::Span>{};
+  const auto spans = syntax_.highlight_spans(first_byte, last_byte);
 
   constexpr render::Color kDefaultText{208, 208, 208, 255};
   backend_->clear({30, 30, 30, 255});
+  std::size_t next_span = 0; // spans are sorted: advance, never rescan
   for (std::size_t i = 0; i < visible; ++i) {
     const float y = kMargin + static_cast<float>(i) * line_h;
     const std::string_view text = viewport_.line_text(first_line + i);
-    const std::size_t ls = doc_.line_col_to_offset(first_line + i, 0);
+    const std::size_t ls = viewport_.line_offset(first_line + i);
     const std::size_t le = ls + text.size();
 
     // draw the line as colored segments; uncovered gaps in default color
     float x = kMargin;
     std::size_t pos = ls;
-    for (const auto &sp : spans) {
-      if (sp.end_byte <= pos || sp.start_byte >= le)
-        continue;
+    while (next_span < spans.size() && spans[next_span].end_byte <= ls)
+      ++next_span;
+    for (std::size_t k = next_span;
+         k < spans.size() && spans[k].start_byte < le; ++k) {
+      const auto &sp = spans[k];
+      if (sp.end_byte <= pos)
+        continue; // a span left over from the previous line
       const std::size_t gs = std::max(sp.start_byte, pos);
       if (gs > pos) {
         const auto gap = text.substr(pos - ls, gs - pos);
@@ -209,27 +216,32 @@ void App::draw() {
     }
   }
 
-  // caret: 2px bar at the cursor's line and column
-  const std::size_t line_start = doc_.line_col_to_offset(cur.line(), 0);
-  // caret prefix width: cached while (line, byte) is unchanged
-  const std::size_t caret_byte = cur.byte_offset(doc_);
-  if (caret_line_ != cur.line() || caret_byte_ != caret_byte) {
-    caret_line_ = cur.line();
-    caret_byte_ = caret_byte;
-    caret_width_ =
-        backend_->measure_text(doc_.text_in_range(line_start, caret_byte));
-  }
-  const float caret_x = kMargin + caret_width_;
-  const float caret_y =
-      kMargin + static_cast<float>(cur.line() - first_line) * line_h;
-  backend_->draw_rect(caret_x, caret_y, 2.0f, line_h, {235, 235, 120, 255});
+  // caret: 2px bar at the cursor's line and column. Skipped while scrolled
+  // out of view (wheel browsing past the caret): the size_t row difference
+  // would wrap, and the float->int casts feeding the IME area would be UB.
+  if (cur.line() >= first_line && cur.line() - first_line < visible) {
+    const std::size_t line_start = viewport_.line_offset(cur.line());
+    // caret prefix width: cached while (line, byte) is unchanged
+    const std::size_t caret_byte = cur.byte_offset(doc_);
+    if (caret_line_ != cur.line() || caret_byte_ != caret_byte) {
+      caret_line_ = cur.line();
+      caret_byte_ = caret_byte;
+      const auto line = viewport_.line_text(cur.line());
+      caret_width_ =
+          backend_->measure_text(line.substr(0, caret_byte - line_start));
+    }
+    const float caret_x = kMargin + caret_width_;
+    const float caret_y =
+        kMargin + static_cast<float>(cur.line() - first_line) * line_h;
+    backend_->draw_rect(caret_x, caret_y, 2.0f, line_h, {235, 235, 120, 255});
 
-  // IME candidates anchor at the rect's bottom edge (SDL maps the area to
-  // the XIM spot at y + h); ending the rect at the text baseline removes
-  // the descent + line-gap offset.
-  window_->set_text_input_area(static_cast<int>(caret_x),
-                               static_cast<int>(caret_y), 2,
-                               static_cast<int>(backend_->text_ascent()));
+    // IME candidates anchor at the rect's bottom edge (SDL maps the area to
+    // the XIM spot at y + h); ending the rect at the text baseline removes
+    // the descent + line-gap offset.
+    window_->set_text_input_area(static_cast<int>(caret_x),
+                                 static_cast<int>(caret_y), 2,
+                                 static_cast<int>(backend_->text_ascent()));
+  }
   backend_->present();
 }
 
@@ -274,7 +286,7 @@ void App::update_geometry() {
   const float line_h = backend_->line_height();
   const int win_h = window_->size().second;
   const auto rows = static_cast<std::size_t>(
-      std::max(0.0f, (static_cast<float>(win_h) - 2 * 40.0f) / line_h));
+      std::max(0.0f, (static_cast<float>(win_h) - 2 * kMargin) / line_h));
   viewport_.set_geometry(rows);
 }
 

@@ -1,5 +1,7 @@
 #include "editor/viewport.h"
 
+#include <algorithm>
+
 namespace otter::editor {
 
 namespace {
@@ -7,32 +9,66 @@ constexpr std::size_t kWindow = 128; // cached lines around the viewport
 }
 
 Viewport::Viewport(const document::Document &doc) : doc_(doc) {
-  entries_.assign(kWindow, {});
+  entries_.resize(kWindow);
 }
 
 void Viewport::reset_window(std::size_t line) {
-  base_ = (line >= kWindow / 2) ? line - kWindow / 2 : 0;
-  entries_.assign(kWindow, {});
+  const std::size_t base = (line >= kWindow / 2) ? line - kWindow / 2 : 0;
+  if (base == base_)
+    return;
+
+  if (base > base_ && base < base_ + kWindow) {
+    // slide down: entries for lines >= base survive, shifted left; a small
+    // wheel scroll reuses ~125 of the 128 fetched lines instead of none
+    const std::size_t delta = base - base_;
+    std::shift_left(entries_.begin(), entries_.end(),
+                    static_cast<std::ptrdiff_t>(delta));
+    for (std::size_t i = kWindow - delta; i < kWindow; ++i)
+      entries_[i] = Entry{};
+  } else if (base < base_ && base + kWindow > base_) {
+    // slide up: entries for lines < base_ + kWindow survive, shifted right
+    const std::size_t delta = base_ - base;
+    std::shift_right(entries_.begin(), entries_.end(),
+                     static_cast<std::ptrdiff_t>(delta));
+    for (std::size_t i = 0; i < delta; ++i)
+      entries_[i] = Entry{};
+  } else {
+    entries_.assign(kWindow, {}); // far jump: nothing is worth keeping
+  }
+  base_ = base;
 }
 
 void Viewport::on_change(const document::Change &change) {
   if (change.first_line < base_) {
     // edit above the cached window shifted every line number: the whole
-    // cache is stale, not just the tail
-    drop_all();
-    return;
+    // cache is stale, not just the tail (the scroll position survives)
+    invalidate_all();
+  } else {
+    const std::size_t first = change.first_line - base_;
+    for (std::size_t i = first; i < entries_.size(); ++i) {
+      // clear without shrinking: refills reuse the buffer, so steady-state
+      // editing does not churn allocations
+      entries_[i].valid = false;
+      entries_[i].text.clear();
+      entries_[i].byte_start = 0;
+    }
   }
-  const std::size_t first = change.first_line - base_;
-  for (std::size_t i = first; i < entries_.size(); ++i) {
-    entries_[i].valid = false;
-    entries_[i].text.clear();
-    entries_[i].text.shrink_to_fit();
-    entries_[i].width = -1.0f;
+  // a shrinking edit may pull the last valid line under the view
+  if (first_line_ > max_first())
+    first_line_ = max_first();
+}
+
+void Viewport::invalidate_all() {
+  for (auto &e : entries_) {
+    e.valid = false;
+    e.text.clear();
+    e.byte_start = 0;
   }
+  base_ = 0;
 }
 
 void Viewport::drop_all() {
-  entries_.assign(kWindow, {});
+  invalidate_all();
   first_line_ = 0;
 }
 
@@ -67,24 +103,24 @@ void Viewport::ensure_cursor_visible(std::size_t line) {
     first_line_ = max_first();
 }
 
-std::string_view Viewport::line_text(std::size_t line) {
+Viewport::Entry &Viewport::fetch(std::size_t line) {
   if (line < base_ || line >= base_ + entries_.size())
     reset_window(line);
   Entry &e = entries_[line - base_];
   if (!e.valid) {
     e.text = doc_.line_at(line);
-    e.width = -1.0f;
+    e.byte_start = doc_.byte_offset_of_line(line);
     e.valid = true;
   }
-  return e.text;
+  return e;
 }
 
-float Viewport::line_width(std::size_t line, const Measure &measure) {
-  const std::string_view text = line_text(line);
-  Entry &e = entries_[line - base_];
-  if (e.width < 0.0f)
-    e.width = measure(text);
-  return e.width;
+std::string_view Viewport::line_text(std::size_t line) {
+  return fetch(line).text;
+}
+
+std::size_t Viewport::line_offset(std::size_t line) {
+  return fetch(line).byte_start;
 }
 
 } // namespace otter::editor

@@ -56,6 +56,9 @@ public:
   bool on_text_input(std::string_view text);
   bool on_key_action(Key_action key);
 
+  // Drop all cursor state (document replaced wholesale).
+  void reset();
+
   document::Document &document() { return doc_; }
   const document::Document &document() const { return doc_; }
   const Cursor &cursor() const { return cursor_; }

@@ -1,5 +1,5 @@
-// Window-level cache of the visible lines' text and measured widths.
-// line_at() allocates a std::string per call; the viewport stores a
+// Window-level cache of the visible lines' text and start byte offsets.
+// line_at()/byte_offset_of_line() walk the rope; the viewport stores a
 // sliding window of lines and invalidates from the first affected line on
 // edits (tail invalidation — the 50-line-chunk precision from the design
 // notes is a later step).
@@ -7,7 +7,6 @@
 #pragma once
 
 #include <cstddef>
-#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,16 +17,15 @@ namespace otter::editor {
 
 class Viewport {
 public:
-  // Measures a line's rendered width (injected: the editor layer stays
-  // render-free).
-  using Measure = std::function<float(std::string_view)>;
-
   explicit Viewport(const document::Document &doc);
 
   // Fold a document change into the cache: everything from the change's
-  // first line on is dropped (line shifts are handled by refetch).
+  // first line on is dropped (line shifts are handled by refetch). Never
+  // scrolls: the first line is only clamped into the valid range, never
+  // re-anchored.
   void on_change(const document::Change &change);
 
+  // Drop the cache AND reset the scroll position (document replaced).
   void drop_all();
 
   // -- scrolling -------------------------------------------------------------
@@ -51,18 +49,24 @@ public:
   // Cached text of a line (fetches from the document on miss).
   std::string_view line_text(std::size_t line);
 
-  // Cached rendered width; measured on first request per (line, text).
-  float line_width(std::size_t line, const Measure &measure);
+  // Cached start byte of a line (fetches on miss, like line_text).
+  std::size_t line_offset(std::size_t line);
 
 private:
   struct Entry {
     bool valid = false;
     std::string text;
-    float width = -1.0f; // < 0: not measured yet
+    std::size_t byte_start = 0;
   };
 
-  // Re-center the window so `line` is covered.
+  Entry &fetch(std::size_t line);
+
+  // Re-center the window so `line` is covered; slides (keeping the entry
+  // buffers) when the window moved by less than its size.
   void reset_window(std::size_t line);
+
+  // Mark every entry stale without touching the scroll position.
+  void invalidate_all();
 
   std::size_t max_first() const;
 

@@ -99,6 +99,8 @@ std::size_t Cursor::byte_offset(const document::Document &doc) const {
 
 Editor::Editor(document::Document &doc) : doc_(doc) {}
 
+void Editor::reset() { cursor_.set(0, 0); }
+
 bool Editor::on_text_input(std::string_view text) {
   if (text.empty())
     return false;

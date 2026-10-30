@@ -132,6 +132,17 @@ TEST_CASE("mouse wheel scrolls without editing") {
   REQUIRE(app3.run() == 0);
   const std::size_t rows = app3.viewport().visible_rows();
   CHECK(app3.viewport().first_line() == app3.document().line_count() - rows);
+  CHECK(app3.editor().cursor().line() == 0); // caret untouched by wheel
+
+  // after browsing past the caret, the next caret move snaps the view back
+  App app6;
+  REQUIRE(app6.load_file(path));
+  otter::sdl::push_wheel(-1000.0f);
+  otter::sdl::push_key(Key::down);
+  otter::sdl::push_quit();
+  REQUIRE(app6.run() == 0);
+  CHECK(app6.editor().cursor().line() == 1);
+  CHECK(app6.viewport().first_line() <= 1);
 }
 
 TEST_CASE("load_file replaces the document and skips the demo seed") {

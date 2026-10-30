@@ -213,30 +213,52 @@ TEST_CASE("viewport caches lines and invalidates on edits") {
   doc.set_change_listener(
       [&vp](const otter::document::Change &c) { vp.on_change(c); });
 
-  int measures = 0;
-  Viewport::Measure measure = [&](std::string_view t) {
-    ++measures;
-    return static_cast<float>(t.size()) * 10.0f;
-  };
-
   CHECK(vp.line_text(1) == "beta");
   CHECK(vp.line_text(1) == "beta"); // cached
-  CHECK(vp.line_width(1, measure) == 40.0f);
-  CHECK(vp.line_width(1, measure) == 40.0f); // width cached
-  CHECK(measures == 1);
+  CHECK(vp.line_offset(1) == 6);
+  CHECK(vp.line_offset(1) == 6); // cached
 
   // edit line 1: lines >= 1 invalidate, line 0 stays cached
-  doc.erase(6, 1); // "beta" -> "bta"
+  doc.erase(6, 1); // "beta" -> "eta"
   CHECK(vp.line_text(0) == "alpha");
-  CHECK(measures == 1);            // line 0 untouched
+  CHECK(vp.line_offset(0) == 0);
   CHECK(vp.line_text(1) == "eta"); // refetched
-  CHECK(vp.line_width(1, measure) == 30.0f);
-  CHECK(measures == 2);
+  CHECK(vp.line_offset(1) == 6);
 
   // window re-center on far access
   CHECK(vp.line_text(0) == "alpha"); // still inside window
   vp.drop_all();
   CHECK(vp.line_text(2) == "gamma");
+}
+
+TEST_CASE("viewport edits never move the scroll position") {
+  using otter::editor::Viewport;
+  otter::document::Document doc;
+  std::string text;
+  for (int i = 0; i < 200; ++i)
+    text += "line " + std::to_string(i) + "\n";
+  doc.insert(0, text);
+
+  Viewport vp(doc);
+  vp.set_geometry(10);
+  doc.set_change_listener(
+      [&vp](const otter::document::Change &c) { vp.on_change(c); });
+
+  // fetch deep lines so the cache window sits around line 150
+  CHECK(vp.line_text(150) == "line 150");
+  vp.scroll_by(140);
+  REQUIRE(vp.first_line() == 140);
+
+  // an edit far ABOVE the window invalidates the whole cache but must not
+  // scroll anywhere
+  doc.insert(5, "x");
+  CHECK(vp.first_line() == 140);
+  CHECK(vp.line_text(140) == "line 140"); // refetched, still correct
+
+  // a big shrink below the view clamps the scroll position
+  const std::size_t tail_start = doc.byte_offset_of_line(60);
+  doc.erase(tail_start, doc.byte_length() - tail_start);
+  CHECK(vp.first_line() == 51); // 61 lines left - 10 rows
 }
 
 TEST_CASE("viewport scroll clamps and follows the cursor") {

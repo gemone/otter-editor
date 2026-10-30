@@ -31,6 +31,7 @@ public:
   virtual void draw_text(float x, float y, std::string_view text, Color) = 0;
   virtual void present() = 0;
   virtual float line_height() const = 0;
+  virtual float text_ascent() const = 0;
   virtual float measure_text(std::string_view text) const = 0;
 
 protected:
@@ -49,6 +50,7 @@ public:
   bool draw_text(float x, float y, std::string_view text, Color color);
 
   float line_height() const;
+  float text_ascent() const;
   float measure_text(std::string_view text) const;
 
 private:

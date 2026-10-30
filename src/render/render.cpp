@@ -35,6 +35,8 @@ public:
 
   float line_height() const override { return text_renderer_->line_height(); }
 
+  float text_ascent() const override { return text_renderer_->text_ascent(); }
+
   float measure_text(std::string_view text) const override {
     return text_renderer_->measure_text(text);
   }
@@ -81,6 +83,8 @@ bool TextRenderer::draw_text(float x, float y, std::string_view text,
 }
 
 float TextRenderer::line_height() const { return font_.line_height(); }
+
+float TextRenderer::text_ascent() const { return font_.ascent(); }
 
 float TextRenderer::measure_text(std::string_view text) const {
   return font_.measure_text(text);

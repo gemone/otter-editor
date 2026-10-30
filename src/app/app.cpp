@@ -157,10 +157,12 @@ void App::draw() {
       kMargin + static_cast<float>(cur.line() - first_line_) * line_h;
   backend_->draw_rect(caret_x, caret_y, 2.0f, line_h, {235, 235, 120, 255});
 
-  // keep the IME candidate window at the caret
+  // IME candidates anchor at the rect's bottom edge (SDL maps the area to
+  // the XIM spot at y + h); ending the rect at the text baseline removes
+  // the descent + line-gap offset.
   window_->set_text_input_area(static_cast<int>(caret_x),
                                static_cast<int>(caret_y), 2,
-                               static_cast<int>(line_h));
+                               static_cast<int>(backend_->text_ascent()));
   backend_->present();
 }
 

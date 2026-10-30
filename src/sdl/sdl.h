@@ -137,6 +137,7 @@ public:
   void add_fallback(const std::string &path);
 
   float line_height() const;
+  float ascent() const;
 
   float measure_text(std::string_view text) const;
 

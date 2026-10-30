@@ -298,6 +298,8 @@ void Font::add_fallback(const std::string &path) {
 
 float Font::line_height() const { return TTF_GetFontHeight(font_); }
 
+float Font::ascent() const { return TTF_GetFontAscent(font_); }
+
 float Font::measure_text(std::string_view text) const {
   if (text.empty())
     return 0.0f;

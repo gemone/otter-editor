@@ -10,8 +10,11 @@ add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
 
 includes("xmake/font_jetbrains_mono.lua")
 includes("xmake/ttf_unifont.lua")
+includes("xmake/tree_sitter_c.lua")
+includes("xmake/tree_sitter_cpp.lua")
+includes("xmake/tree_sitter_lua.lua")
 
-add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304", "ttf-unifont 16.0.04", "doctest 2.5.3")
+add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304", "ttf-unifont 16.0.04", "doctest 2.5.3", "tree-sitter v0.26.13", "tree-sitter-c 0.23.4", "tree-sitter-cpp 0.23.4", "tree-sitter-lua 0.5.0")
 
 local function font_asset_path(pkg)
     return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
@@ -95,6 +98,40 @@ target("editor")
     add_deps("document")
     add_files("src/editor/*.cpp")
 
+-- Embedded grammars (default): the language sources compile into the
+-- binary and register directly; disable with --static-grammars=n to rely
+-- on the runtime-loaded shared libraries instead.
+option("static-grammars")
+    set_default(true)
+    set_showmenu(true)
+    set_description("Compile the grammars into the binary (dynamic .so loading stays available as fallback)")
+    add_defines("OTTER_STATIC_GRAMMARS")
+option_end()
+
+target("grammars-static")
+    set_kind("static")
+    set_default(false)
+    set_languages("c++23")
+    add_packages("tree-sitter-c", "tree-sitter-cpp", "tree-sitter-lua")
+    add_files("src/syntax/grammar_registry.cpp")
+    add_options("static-grammars")
+
+-- tree-sitter incremental parsing (grammar shared libs load at runtime).
+target("syntax")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("document")
+    -- runtime lib header + the grammar libs (link info propagates to the
+    -- binaries that link syntax; the registry references their symbols)
+    add_packages("tree-sitter", "tree-sitter-c", "tree-sitter-cpp",
+                 "tree-sitter-lua")
+    add_files("src/syntax/*.cpp")
+    remove_files("src/syntax/grammar_registry.cpp")
+    if has_config("static-grammars") then
+        add_options("static-grammars")
+        add_deps("grammars-static")
+    end
+
 target("test_core")
     set_kind("binary")
     set_default(false)
@@ -160,8 +197,9 @@ target("render")
 target("app")
     set_kind("static")
     set_languages("c++23")
-    add_deps("editor", "document", "sdl", "render")
-    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont")
+    add_deps("editor", "document", "sdl", "render", "syntax")
+    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont",
+                 "tree-sitter")
     add_files("src/app/*.cpp")
     on_load(define_default_font)
 
@@ -175,10 +213,51 @@ target("test_app")
     add_tests("app")
     after_build(ship_font)
 
+
+-- Grammars: statically linked by default (see grammars-static); the
+-- dynamic mode ships .so files under grammars/ and loads them via dlopen
+-- (Grammar::load falls back to it automatically).
+
+-- Copy grammars + highlight queries next to a binary (Helix runtime layout).
+local function ship_grammars(target)
+    local buildir = target:targetdir():match("^(.*)/[^/]+$") -- strip binary dir
+    local gramdir = path.join(buildir, "grammars")
+    if os.isdir(gramdir) then
+        os.cp(path.join(gramdir, "*.so"), target:targetdir())
+    end
+    -- queries go to runtime/queries/<lang>/ (cmake installs them under
+    -- share/tree-sitter/queries/<lang>/)
+    for _, lang in ipairs({"c", "cpp", "lua"}) do
+        local pkg = target:pkgs()["tree-sitter-" .. lang]
+        if pkg then
+            local q = path.join(pkg:installdir(), "share", "tree-sitter",
+                                "queries", lang, "highlights.scm")
+            if os.isfile(q) then
+                local dest = path.join(target:targetdir(), "runtime", "queries", lang)
+                os.mkdir(dest)
+                os.cp(q, dest)
+            end
+        end
+    end
+end
+
+target("test_syntax")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("syntax")
+    add_packages("doctest", "tree-sitter-c")
+    if has_config("static-grammars") then
+        add_options("static-grammars")
+    end
+    add_files("tests/syntax_test.cpp")
+    add_tests("syntax")
+    after_build(ship_grammars)
+
 target("otter")
     set_kind("binary")
     set_languages("c++23")
-    add_deps("app")
+    add_deps("app", "syntax")
     add_files("src/main.cpp")
     add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont")
 
@@ -189,6 +268,7 @@ target("otter")
     -- Ship assets next to the executable so the binary stays relocatable.
     after_build(function (target)
         ship_font(target)
+        ship_grammars(target)
 
         -- Windows loads SDL3.dll next to the executable. System-provided
         -- packages have no install dir, so skip the copy when it isn't there.

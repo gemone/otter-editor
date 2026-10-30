@@ -572,9 +572,10 @@ void Document::on_insert(std::size_t byte_offset, std::size_t byte_len,
     ~Guard() { flag = false; }
   } guard{in_listener_};
   in_listener_ = true;
-  listener_(Change{Change::Kind::insert, byte_offset, 0, byte_len,
-                   rope_.byte_to_line_col(byte_offset).first,
-                   static_cast<std::ptrdiff_t>(newlines)});
+  const auto start = rope_.byte_to_line_col(byte_offset);
+  listener_(Change{Change::Kind::insert, byte_offset, 0, byte_len, start.first,
+                   static_cast<std::ptrdiff_t>(newlines), start.first,
+                   start.second});
 }
 
 void Document::on_erase(std::size_t byte_offset, std::size_t byte_len,

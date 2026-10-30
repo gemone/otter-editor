@@ -1,0 +1,79 @@
+// tree-sitter integration (Helix's model): grammar shared libraries are
+// compiled per language at build time and loaded at runtime; parsing is
+// incremental — edits fold into the tree via ts_tree_edit plus a reparse
+// that reads the document through a callback (no full-text copy).
+
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "document/document.h"
+
+#include <tree_sitter/api.h>
+
+namespace otter::syntax {
+
+// Statically linked grammar registry (grammar_registry.cpp); nullptr when
+// the language is not compiled in.
+const TSLanguage *builtin_grammar(std::string_view name);
+
+// Runtime-loaded grammar: grammars/<name>.so exporting
+// const TSLanguage *tree_sitter_<name>(). Search order:
+// $OTTER_GRAMMAR_DIR, <exe dir>/grammars, ./grammars.
+class Grammar {
+public:
+  Grammar() = default;
+  ~Grammar();
+
+  Grammar(const Grammar &) = delete;
+  Grammar &operator=(const Grammar &) = delete;
+
+  // False when the library, the symbol, or a compatible ABI version is
+  // missing (Helix degrades to plain text in that case — so do we).
+  bool load(std::string_view name);
+
+  const TSLanguage *language() const { return language_; }
+
+private:
+  void *handle_ = nullptr;
+  const TSLanguage *language_ = nullptr;
+};
+
+// Incremental parse state for one document.
+class Syntax_engine {
+public:
+  Syntax_engine() = default;
+  ~Syntax_engine();
+
+  Syntax_engine(const Syntax_engine &) = delete;
+  Syntax_engine &operator=(const Syntax_engine &) = delete;
+
+  // Full parse; false when the grammar is unavailable (engine inactive).
+  bool open(std::string_view lang, const document::Document &doc);
+  void close();
+
+  bool active() const { return parser_ != nullptr && tree_ != nullptr; }
+
+  // Fold one document change into the tree: ts_tree_edit + reparse.
+  void consume(const document::Change &change, const document::Document &doc);
+
+  // Byte range of the root node (== document span while healthy).
+  std::pair<std::size_t, std::size_t> root_range() const;
+
+private:
+  TSTree *parse(const document::Document &doc, TSTree *old);
+
+  Grammar grammar_;
+  TSParser *parser_ = nullptr;
+  TSTree *tree_ = nullptr;
+  std::string chunk_; // read-callback buffer (no full-text copy)
+};
+
+// File extension -> language id ("" = no grammar). Built-in table for now;
+// the languages.toml equivalent comes with more languages.
+std::string_view language_for_path(std::string_view path);
+
+} // namespace otter::syntax

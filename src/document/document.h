@@ -25,6 +25,11 @@ struct Change {
   std::size_t new_len = 0; // bytes inserted (insert only)
   std::size_t first_line = 0;
   std::ptrdiff_t line_delta = 0;
+  // Pre-edit position of the replaced range's end (== the start for an
+  // insert; row + BYTE column). Consumers needing pre-edit geometry —
+  // tree-sitter's TSInputEdit — cannot reconstruct it after the fact.
+  std::size_t old_end_line = 0;
+  std::size_t old_end_col = 0;
 };
 
 // B-tree internals live in document.cpp; the interface only forward-declares

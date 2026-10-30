@@ -8,6 +8,7 @@
 #include "editor/editor.h"
 #include "editor/viewport.h"
 #include "sdl/sdl.h"
+#include "syntax/syntax.h"
 
 namespace otter::render {
 class Backend;
@@ -57,6 +58,7 @@ private:
   document::Document doc_;
   editor::Editor editor_{doc_};
   editor::Viewport viewport_{doc_};
+  syntax::Syntax_engine syntax_;
 };
 
 } // namespace otter::app

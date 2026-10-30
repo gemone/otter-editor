@@ -67,8 +67,10 @@ int App::run() {
     backend_ = render::BackendFactory::create(
         window_->renderer(), default_font_path(), fallback_font_path());
     window_->start_text_input();
-    doc_.set_change_listener(
-        [this](const document::Change &c) { viewport_.on_change(c); });
+    doc_.set_change_listener([this](const document::Change &c) {
+      viewport_.on_change(c);
+      syntax_.consume(c, doc_);
+    });
   } catch (const std::exception &e) {
     sdl::log(e.what());
     return 1;
@@ -119,8 +121,15 @@ bool App::load_file(const std::string &path) {
   std::ostringstream buffer;
   buffer << in.rdbuf();
   first_line_ = 0;
+  viewport_.drop_all();
   doc_.erase(0, doc_.byte_length());
   doc_.insert(0, buffer.str());
+  // re-parse with the language selected by extension (no grammar -> off)
+  const auto lang = syntax::language_for_path(path);
+  if (lang.empty())
+    syntax_.close();
+  else
+    syntax_.open(lang, doc_);
   return true;
 }
 

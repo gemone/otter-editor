@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -11,6 +12,20 @@
 #include <vector>
 
 namespace otter::document {
+
+// A single completed edit, delivered to the change listener AFTER the rope
+// has been updated. first_line/line_delta let caches invalidate without
+// re-scanning (first_line is in post-edit coordinates; line_delta is
+// line_count(after) - line_count(before)). Listeners must not edit the
+// document — re-entrant edits throw.
+struct Change {
+  enum class Kind { insert, erase } kind;
+  std::size_t byte_offset;
+  std::size_t old_len = 0; // bytes removed (erase only)
+  std::size_t new_len = 0; // bytes inserted (insert only)
+  std::size_t first_line = 0;
+  std::ptrdiff_t line_delta = 0;
+};
 
 // B-tree internals live in document.cpp; the interface only forward-declares
 // the node type so the rope structure never leaks into this header.
@@ -89,13 +104,20 @@ public:
   std::size_t byte_to_char(std::size_t byte_offset) const;
   std::size_t char_to_byte(std::size_t char_offset) const;
 
+  // Edit notifications: one Change per insert/erase, after the rope is
+  // updated. One listener slot (the app fans out internally).
+  using Change_listener = std::function<void(const Change &)>;
+  void set_change_listener(Change_listener listener);
+
 private:
   void on_insert(std::size_t byte_offset, std::size_t byte_len,
-                 std::size_t char_len);
+                 std::size_t newlines);
   void on_erase(std::size_t byte_offset, std::size_t byte_len,
-                std::size_t char_len);
+                std::size_t newlines);
 
   Rope rope_;
+  Change_listener listener_;
+  bool in_listener_ = false;
 
   struct Marker {
     std::size_t byte_offset;

@@ -509,16 +509,19 @@ std::string Rope::substring(std::size_t byte_start,
 }
 
 void Document::insert(std::size_t byte_offset, std::string_view text) {
-  std::size_t char_len = count_chars(text);
   rope_.insert(byte_offset, text);
-  on_insert(byte_offset, text.size(), char_len);
+  on_insert(
+      byte_offset, text.size(),
+      static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n')));
 }
 
 void Document::erase(std::size_t byte_offset, std::size_t byte_len) {
-  std::size_t char_len =
-      count_chars(rope_.substring(byte_offset, byte_offset + byte_len));
+  const std::string removed =
+      rope_.substring(byte_offset, byte_offset + byte_len);
+  const std::size_t newlines = static_cast<std::size_t>(
+      std::count(removed.begin(), removed.end(), '\n'));
   rope_.erase(byte_offset, byte_len);
-  on_erase(byte_offset, byte_len, char_len);
+  on_erase(byte_offset, byte_len, newlines);
 }
 
 std::size_t Document::byte_length() const { return rope_.byte_length(); }
@@ -554,7 +557,42 @@ std::size_t Document::char_to_byte(std::size_t char_offset) const {
   return rope_.char_to_byte(char_offset);
 }
 
-void Document::on_insert(std::size_t, std::size_t, std::size_t) {}
-void Document::on_erase(std::size_t, std::size_t, std::size_t) {}
+void Document::set_change_listener(Change_listener listener) {
+  listener_ = std::move(listener);
+}
+
+void Document::on_insert(std::size_t byte_offset, std::size_t byte_len,
+                         std::size_t newlines) {
+  if (!listener_)
+    return;
+  if (in_listener_)
+    throw std::logic_error("re-entrant edit inside the change listener");
+  struct Guard {
+    bool &flag;
+    ~Guard() { flag = false; }
+  } guard{in_listener_};
+  in_listener_ = true;
+  listener_(Change{Change::Kind::insert, byte_offset, 0, byte_len,
+                   rope_.byte_to_line_col(byte_offset).first,
+                   static_cast<std::ptrdiff_t>(newlines)});
+}
+
+void Document::on_erase(std::size_t byte_offset, std::size_t byte_len,
+                        std::size_t newlines) {
+  if (!listener_)
+    return;
+  if (in_listener_)
+    throw std::logic_error("re-entrant edit inside the change listener");
+  struct Guard {
+    bool &flag;
+    ~Guard() { flag = false; }
+  } guard{in_listener_};
+  in_listener_ = true;
+  // post-edit coordinates: first line still containing the erased range's
+  // start; delta negative by the removed newline count
+  listener_(Change{Change::Kind::erase, byte_offset, byte_len, 0,
+                   rope_.byte_to_line_col(byte_offset).first,
+                   -static_cast<std::ptrdiff_t>(newlines)});
+}
 
 } // namespace otter::document

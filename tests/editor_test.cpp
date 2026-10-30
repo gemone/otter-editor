@@ -8,6 +8,7 @@
 
 #include "document/document.h"
 #include "editor/editor.h"
+#include "editor/viewport.h"
 #include "string_shadow.h"
 
 #include <algorithm>
@@ -201,6 +202,41 @@ TEST_CASE("tab inserts spaces") {
   editor.on_key_action(Key_action::tab);
   compare(editor, "    ", 4);
   CHECK(editor.document().line_at(0) == "    ");
+}
+
+TEST_CASE("viewport caches lines and invalidates on edits") {
+  using otter::editor::Viewport;
+  otter::document::Document doc;
+  doc.insert(0, "alpha\nbeta\ngamma");
+
+  Viewport vp(doc);
+  doc.set_change_listener(
+      [&vp](const otter::document::Change &c) { vp.on_change(c); });
+
+  int measures = 0;
+  Viewport::Measure measure = [&](std::string_view t) {
+    ++measures;
+    return static_cast<float>(t.size()) * 10.0f;
+  };
+
+  CHECK(vp.line_text(1) == "beta");
+  CHECK(vp.line_text(1) == "beta"); // cached
+  CHECK(vp.line_width(1, measure) == 40.0f);
+  CHECK(vp.line_width(1, measure) == 40.0f); // width cached
+  CHECK(measures == 1);
+
+  // edit line 1: lines >= 1 invalidate, line 0 stays cached
+  doc.erase(6, 1); // "beta" -> "bta"
+  CHECK(vp.line_text(0) == "alpha");
+  CHECK(measures == 1);            // line 0 untouched
+  CHECK(vp.line_text(1) == "eta"); // refetched
+  CHECK(vp.line_width(1, measure) == 30.0f);
+  CHECK(measures == 2);
+
+  // window re-center on far access
+  CHECK(vp.line_text(0) == "alpha"); // still inside window
+  vp.drop_all();
+  CHECK(vp.line_text(2) == "gamma");
 }
 
 TEST_CASE("fuzzy against string shadow") {

@@ -14,6 +14,7 @@
 #include <string>
 #include <utility>
 
+using otter::document::Change;
 using otter::document::Document;
 
 namespace {
@@ -109,6 +110,40 @@ TEST_CASE("out of range") {
   CHECK_THROWS_AS(doc.line_col_to_offset(1, 0), std::out_of_range);
   CHECK_THROWS_AS(doc.byte_to_char(4), std::out_of_range);
   CHECK_THROWS_AS(doc.char_to_byte(4), std::out_of_range);
+}
+
+TEST_CASE("change events describe edits") {
+  Document doc;
+  std::vector<Change> events;
+  doc.set_change_listener([&](const Change &c) { events.push_back(c); });
+
+  doc.insert(0, "ab\ncd");
+  REQUIRE(events.size() == 1);
+  CHECK(events[0].kind == Change::Kind::insert);
+  CHECK(events[0].byte_offset == 0);
+  CHECK(events[0].new_len == 5);
+  CHECK(events[0].first_line == 0);
+  CHECK(events[0].line_delta == 1);
+
+  doc.erase(2, 2); // removes "\nc" -> "abcd"
+  REQUIRE(events.size() == 2);
+  CHECK(events[1].kind == Change::Kind::erase);
+  CHECK(events[1].old_len == 2);
+  CHECK(events[1].first_line == 0); // post-edit: offset 2 is on line 0
+  CHECK(events[1].line_delta == -1);
+
+  // no listener set: silent no-op
+  Document quiet;
+  quiet.insert(0, "x"); // must not throw
+
+  // re-entrant edits are rejected
+  Document guarded;
+  int depth = 0;
+  guarded.set_change_listener([&](const Change &) {
+    if (depth++ == 0)
+      guarded.insert(0, "x");
+  });
+  CHECK_THROWS_AS(guarded.insert(0, "y"), std::logic_error);
 }
 
 TEST_CASE("fuzzy against string") {

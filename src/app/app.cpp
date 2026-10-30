@@ -67,6 +67,8 @@ int App::run() {
     backend_ = render::BackendFactory::create(
         window_->renderer(), default_font_path(), fallback_font_path());
     window_->start_text_input();
+    doc_.set_change_listener(
+        [this](const document::Change &c) { viewport_.on_change(c); });
   } catch (const std::exception &e) {
     sdl::log(e.what());
     return 1;
@@ -146,13 +148,20 @@ void App::draw() {
   backend_->clear({30, 30, 30, 255});
   for (std::size_t i = 0; i < visible; ++i)
     backend_->draw_text(kMargin, kMargin + static_cast<float>(i) * line_h,
-                        doc_.line_at(first_line_ + i), {208, 208, 208, 255});
+                        viewport_.line_text(first_line_ + i),
+                        {208, 208, 208, 255});
 
   // caret: 2px bar at the cursor's line and column
   const std::size_t line_start = doc_.line_col_to_offset(cur.line(), 0);
-  const std::string prefix =
-      doc_.text_in_range(line_start, cur.byte_offset(doc_));
-  const float caret_x = kMargin + backend_->measure_text(prefix);
+  // caret prefix width: cached while (line, byte) is unchanged
+  const std::size_t caret_byte = cur.byte_offset(doc_);
+  if (caret_line_ != cur.line() || caret_byte_ != caret_byte) {
+    caret_line_ = cur.line();
+    caret_byte_ = caret_byte;
+    caret_width_ =
+        backend_->measure_text(doc_.text_in_range(line_start, caret_byte));
+  }
+  const float caret_x = kMargin + caret_width_;
   const float caret_y =
       kMargin + static_cast<float>(cur.line() - first_line_) * line_h;
   backend_->draw_rect(caret_x, caret_y, 2.0f, line_h, {235, 235, 120, 255});

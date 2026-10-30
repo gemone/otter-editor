@@ -6,6 +6,7 @@
 
 #include "document/document.h"
 #include "editor/editor.h"
+#include "editor/viewport.h"
 #include "sdl/sdl.h"
 
 namespace otter::render {
@@ -40,6 +41,11 @@ private:
 
   // First line currently shown at the top (scroll follows the caret).
   std::size_t first_line_ = 0;
+  // Caret prefix-width cache: valid while the caret sits at the same
+  // (line, byte) pair.
+  std::size_t caret_line_ = static_cast<std::size_t>(-1);
+  std::size_t caret_byte_ = 0;
+  float caret_width_ = 0.0f;
 
   // Declared first so SDL outlives the window.
   sdl::Instance sdl_;
@@ -50,6 +56,7 @@ private:
   // Text state; doc_ must outlive editor_ (which holds a reference to it).
   document::Document doc_;
   editor::Editor editor_{doc_};
+  editor::Viewport viewport_{doc_};
 };
 
 } // namespace otter::app

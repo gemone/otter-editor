@@ -55,6 +55,28 @@ std::optional<editor::Key_action> map_key(sdl::Key key) {
   return std::nullopt;
 }
 
+// scope (tree-sitter capture name) -> color; substring matching covers
+// variants like keyword.control / function.call.builtin
+render::Color scope_color(std::string_view scope) {
+  if (scope.find("keyword") != std::string_view::npos)
+    return {198, 120, 221, 255}; // purple
+  if (scope.find("string") != std::string_view::npos)
+    return {152, 195, 121, 255}; // green
+  if (scope.find("comment") != std::string_view::npos)
+    return {92, 110, 125, 255}; // gray
+  if (scope.find("number") != std::string_view::npos)
+    return {209, 154, 102, 255}; // orange
+  if (scope.find("function") != std::string_view::npos)
+    return {97, 175, 239, 255}; // blue
+  if (scope.find("type") != std::string_view::npos)
+    return {229, 192, 123, 255}; // yellow
+  if (scope.find("constant") != std::string_view::npos)
+    return {209, 154, 102, 255};
+  if (scope.find("operator") != std::string_view::npos)
+    return {86, 182, 194, 255}; // cyan
+  return {208, 208, 208, 255};
+}
+
 } // namespace
 
 App::App() = default;
@@ -154,11 +176,46 @@ void App::draw() {
 
   const std::size_t visible = std::min(doc_.line_count() - first_line_, rows);
 
+  // highlight spans for the visible byte range (empty when inactive)
+  const std::size_t vis_last = first_line_ + visible;
+  const std::size_t first_byte = doc_.line_col_to_offset(first_line_, 0);
+  const std::size_t last_byte = vis_last < doc_.line_count()
+                                    ? doc_.line_col_to_offset(vis_last, 0)
+                                    : doc_.byte_length();
+  const auto spans = syntax_.active()
+                         ? syntax_.highlight_spans(first_byte, last_byte)
+                         : std::vector<syntax::Span>{};
+
+  constexpr render::Color kDefaultText{208, 208, 208, 255};
   backend_->clear({30, 30, 30, 255});
-  for (std::size_t i = 0; i < visible; ++i)
-    backend_->draw_text(kMargin, kMargin + static_cast<float>(i) * line_h,
-                        viewport_.line_text(first_line_ + i),
-                        {208, 208, 208, 255});
+  for (std::size_t i = 0; i < visible; ++i) {
+    const float y = kMargin + static_cast<float>(i) * line_h;
+    const std::string_view text = viewport_.line_text(first_line_ + i);
+    const std::size_t ls = doc_.line_col_to_offset(first_line_ + i, 0);
+    const std::size_t le = ls + text.size();
+
+    // draw the line as colored segments; uncovered gaps in default color
+    float x = kMargin;
+    std::size_t pos = ls;
+    for (const auto &sp : spans) {
+      if (sp.end_byte <= pos || sp.start_byte >= le)
+        continue;
+      const std::size_t gs = std::max(sp.start_byte, pos);
+      if (gs > pos) {
+        const auto gap = text.substr(pos - ls, gs - pos);
+        backend_->draw_text(x, y, gap, kDefaultText);
+        x += backend_->measure_text(gap);
+      }
+      const auto seg = text.substr(gs - ls, std::min(sp.end_byte, le) - gs);
+      backend_->draw_text(x, y, seg, scope_color(sp.scope));
+      x += backend_->measure_text(seg);
+      pos = std::min(sp.end_byte, le);
+    }
+    if (pos < le) {
+      const auto tail = text.substr(pos - ls, le - pos);
+      backend_->draw_text(x, y, tail, kDefaultText);
+    }
+  }
 
   // caret: 2px bar at the cursor's line and column
   const std::size_t line_start = doc_.line_col_to_offset(cur.line(), 0);

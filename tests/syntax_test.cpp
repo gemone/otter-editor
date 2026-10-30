@@ -81,6 +81,58 @@ TEST_CASE("lua grammar parses") {
   CHECK(end == doc.byte_length());
 }
 
+TEST_CASE("highlight spans map captures to byte ranges") {
+  Document doc;
+  doc.insert(0, kCSource);
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+
+  const auto spans = engine.highlight_spans(0, doc.byte_length());
+  REQUIRE(!spans.empty());
+
+  // sorted and non-overlapping (the style-map compression guarantees it)
+  for (std::size_t i = 0; i + 1 < spans.size(); ++i)
+    CHECK(spans[i].end_byte <= spans[i + 1].start_byte);
+
+  const std::string text = kCSource;
+  bool saw_keyword = false, saw_number = false, saw_string = false,
+       saw_comment = false;
+  for (const auto &sp : spans) {
+    const std::string chunk =
+        text.substr(sp.start_byte, sp.end_byte - sp.start_byte);
+    const bool is_keyword_scope =
+        sp.scope.find("keyword") != std::string_view::npos;
+    const bool is_number_scope =
+        sp.scope.find("number") != std::string_view::npos;
+    const bool is_string_scope =
+        sp.scope.find("string") != std::string_view::npos;
+    const bool is_comment_scope =
+        sp.scope.find("comment") != std::string_view::npos;
+    if (is_keyword_scope) {
+      saw_keyword = true;
+      const bool known = chunk == "return" || chunk == "if" ||
+                         chunk == "const" || chunk == "#include";
+      CHECK(known);
+    } else if (is_number_scope) {
+      saw_number = true;
+      const bool known = chunk == "0" || chunk == "1";
+      CHECK(known);
+    } else if (is_string_scope) {
+      saw_string = true;
+      const bool quoted = chunk.front() == '"' || chunk.front() == '<';
+      CHECK(quoted);
+    } else if (is_comment_scope) {
+      saw_comment = true;
+      const bool exact = chunk == "/* greeting */";
+      CHECK(exact);
+    }
+  }
+  CHECK(saw_keyword);
+  CHECK(saw_number);
+  CHECK(saw_string);
+  CHECK(saw_comment);
+}
+
 TEST_CASE("missing grammar degrades gracefully") {
   Document doc;
   doc.insert(0, "plain text");

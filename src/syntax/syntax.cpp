@@ -5,10 +5,31 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 
 namespace otter::syntax {
 
 namespace {
+
+std::string find_runtime_query(std::string_view lang) {
+  std::vector<std::filesystem::path> roots;
+  if (const char *env = std::getenv("OTTER_RUNTIME_DIR"))
+    roots.emplace_back(env);
+  std::error_code ec;
+  const auto exe = std::filesystem::canonical("/proc/self/exe", ec);
+  if (!ec) {
+    roots.push_back(exe.parent_path());
+  }
+  roots.emplace_back(std::filesystem::current_path());
+
+  for (const auto &root : roots) {
+    const auto f = root / "runtime" / "queries" / lang / "highlights.scm";
+    if (std::filesystem::exists(f))
+      return f.string();
+  }
+  return {};
+}
 
 void *open_grammar_lib(std::string_view name) {
   const std::string rel = "grammars/lib" + std::string(name) + ".so";
@@ -82,6 +103,10 @@ bool Grammar::load(std::string_view name) {
 
 Syntax_engine::~Syntax_engine() {
   close();
+  if (cursor_)
+    ts_query_cursor_delete(cursor_);
+  if (query_)
+    ts_query_delete(query_);
   if (parser_)
     ts_parser_delete(parser_);
 }
@@ -98,6 +123,7 @@ bool Syntax_engine::open(std::string_view lang, const document::Document &doc) {
     return false;
   }
   tree_ = parse(doc, nullptr);
+  load_query(lang); // optional: highlighting degrades alone
   return active();
 }
 
@@ -105,6 +131,10 @@ void Syntax_engine::close() {
   if (tree_) {
     ts_tree_delete(tree_);
     tree_ = nullptr;
+  }
+  if (query_) {
+    ts_query_delete(query_);
+    query_ = nullptr;
   }
 }
 
@@ -173,6 +203,81 @@ std::pair<std::size_t, std::size_t> Syntax_engine::root_range() const {
     return {0, 0};
   const TSNode root = ts_tree_root_node(tree_);
   return {ts_node_start_byte(root), ts_node_end_byte(root)};
+}
+
+bool Syntax_engine::load_query(std::string_view lang) {
+  const std::string path = find_runtime_query(lang);
+  if (path.empty())
+    return false;
+  std::ifstream in(path);
+  if (!in)
+    return false;
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  query_source_ = buffer.str();
+
+  char err[256] = {0};
+  uint32_t err_offset = 0;
+  TSQueryError err_type = TSQueryErrorNone;
+  query_ = ts_query_new(grammar_.language(), query_source_.c_str(),
+                        static_cast<uint32_t>(query_source_.size()),
+                        &err_offset, &err_type);
+  if (!query_) {
+    (void)err_type;
+    return false;
+  }
+  return true;
+}
+
+std::vector<Span> Syntax_engine::highlight_spans(std::size_t from,
+                                                 std::size_t to) {
+  std::vector<Span> out;
+  if (!query_ || !tree_ || from >= to)
+    return out;
+  if (!cursor_)
+    cursor_ = ts_query_cursor_new();
+  ts_query_cursor_set_byte_range(cursor_, static_cast<uint32_t>(from),
+                                 static_cast<uint32_t>(to));
+  ts_query_cursor_exec(cursor_, query_, ts_tree_root_node(tree_));
+
+  // capture index -> name (query-owned, valid for the query's lifetime)
+  const uint32_t captures = ts_query_capture_count(query_);
+  std::vector<std::string_view> names;
+  names.reserve(captures);
+  for (uint32_t i = 0; i < captures; ++i) {
+    uint32_t len = 0;
+    const char *nm = ts_query_capture_name_for_id(query_, i, &len);
+    names.emplace_back(nm, len);
+  }
+
+  // last-write-wins style map over the range, then compress into spans
+  const std::size_t n = to - from;
+  std::vector<int32_t> style(n, -1);
+  TSQueryMatch match;
+  while (ts_query_cursor_next_match(cursor_, &match)) {
+    for (uint32_t c = 0; c < match.capture_count; ++c) {
+      const TSNode node = match.captures[c].node;
+      const auto s = std::max<uint32_t>(ts_node_start_byte(node),
+                                        static_cast<uint32_t>(from));
+      const auto e =
+          std::min<uint32_t>(ts_node_end_byte(node), static_cast<uint32_t>(to));
+      for (auto b = s; b < e; ++b)
+        style[b - from] = static_cast<int32_t>(match.captures[c].index);
+    }
+  }
+  for (std::size_t b = 0; b < n;) {
+    if (style[b] < 0) {
+      ++b;
+      continue;
+    }
+    std::size_t e = b;
+    while (e < n && style[e] == style[b])
+      ++e;
+    out.push_back(
+        {from + b, from + e, names[static_cast<std::size_t>(style[b])]});
+    b = e;
+  }
+  return out;
 }
 
 std::string_view language_for_path(std::string_view path) {

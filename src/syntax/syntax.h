@@ -6,9 +6,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "document/document.h"
 
@@ -42,6 +44,15 @@ private:
   const TSLanguage *language_ = nullptr;
 };
 
+// One colored byte range: scope is the query capture name ("keyword",
+// "string.fenced", ...). Spans from highlight_spans are sorted and
+// non-overlapping.
+struct Span {
+  std::size_t start_byte = 0;
+  std::size_t end_byte = 0;
+  std::string_view scope;
+};
+
 // Incremental parse state for one document.
 class Syntax_engine {
 public:
@@ -63,13 +74,21 @@ public:
   // Byte range of the root node (== document span while healthy).
   std::pair<std::size_t, std::size_t> root_range() const;
 
+  // Highlight spans for [from, to) from the tree + highlights.scm query.
+  // Empty when parsing or the query is inactive.
+  std::vector<Span> highlight_spans(std::size_t from, std::size_t to);
+
 private:
+  bool load_query(std::string_view lang);
   TSTree *parse(const document::Document &doc, TSTree *old);
 
   Grammar grammar_;
   TSParser *parser_ = nullptr;
   TSTree *tree_ = nullptr;
-  std::string chunk_; // read-callback buffer (no full-text copy)
+  TSQuery *query_ = nullptr;
+  TSQueryCursor *cursor_ = nullptr;
+  std::string query_source_; // must outlive the TSQuery
+  std::string chunk_;        // read-callback buffer (no full-text copy)
 };
 
 // File extension -> language id ("" = no grammar). Built-in table for now;

@@ -16,6 +16,26 @@ local function font_asset_path(pkg)
     return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
 end
 
+-- Compile the default font FILE NAME into a target (the font itself ships
+-- next to the executable; see ship_font).
+local function define_default_font(target)
+    local pkg = target:pkg("ttf-jetbrains-mono")
+    if not pkg then
+        raise("package(ttf-jetbrains-mono) not found")
+    end
+    target:add("defines", string.format('OTTER_DEFAULT_FONT="%s"',
+        path.filename(font_asset_path(pkg))))
+end
+
+-- Copy the font next to a binary so SDL_GetBasePath() finds it.
+local function ship_font(target)
+    local pkg = target:pkgs()["ttf-jetbrains-mono"]
+    local font = pkg and font_asset_path(pkg)
+    if font and os.isfile(font) then
+        os.cp(font, target:targetdir())
+    end
+end
+
 -- Headers live under src/ and are included as "dir/name.h" from everywhere
 -- (sources and tests alike), so expose src once, globally.
 add_includedirs("src")
@@ -104,27 +124,46 @@ target("bench_rope")
     add_deps("document")
     add_files("tests/bench_rope.cpp")
 
+-- Thin RAII wrapper over SDL3/SDL3_ttf (sdl.cpp is the only SDL include
+-- point in the repository).
+target("sdl")
+    set_kind("static")
+    set_languages("c++23")
+    add_packages("libsdl3", "libsdl3_ttf")
+    add_files("src/sdl/*.cpp")
+
+-- Rendering abstraction on top of the sdl wrapper.
+target("render")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("sdl")
+    add_files("src/render/*.cpp")
+
+-- Application shell: event loop, editor wiring, window/backend ownership.
+target("app")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("editor", "document", "sdl", "render")
+    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono")
+    add_files("src/app/*.cpp")
+    on_load(define_default_font)
+
+target("test_app")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("app")
+    add_packages("libsdl3", "ttf-jetbrains-mono", "doctest")
+    add_files("tests/app_test.cpp")
+    add_tests("app")
+    after_build(ship_font)
+
 target("otter")
     set_kind("binary")
     set_languages("c++23")
-    add_deps("document", "editor")
-    add_files("src/**.cpp")
-    -- document/editor/core come in as prebuilt static libs (core carries the
-    -- AVX2/BMI2 fileconfig); recompiling their sources here would silently
-    -- link the scalar primitives instead.
-    remove_files("src/document/*.cpp", "src/editor/*.cpp", "src/core/*.cpp")
-    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono")
-
-    on_load(function (target)
-        local pkg = target:pkg("ttf-jetbrains-mono")
-        if not pkg then
-            raise("package(ttf-jetbrains-mono) not found")
-        end
-        -- Only the file name is compiled in; the font itself is copied next to
-        -- the executable in after_build and found via SDL_GetBasePath().
-        target:add("defines", string.format('OTTER_DEFAULT_FONT="%s"',
-            path.filename(font_asset_path(pkg))))
-    end)
+    add_deps("app")
+    add_files("src/main.cpp")
+    add_packages("libsdl3", "ttf-jetbrains-mono")
 
     if is_plat("windows") then
         add_defines("SDL_MAIN_HANDLED")
@@ -132,11 +171,7 @@ target("otter")
 
     -- Ship assets next to the executable so the binary stays relocatable.
     after_build(function (target)
-        local font_pkg = target:pkgs()["ttf-jetbrains-mono"]
-        local font = font_pkg and font_asset_path(font_pkg)
-        if font and os.isfile(font) then
-            os.cp(font, target:targetdir())
-        end
+        ship_font(target)
 
         -- Windows loads SDL3.dll next to the executable. System-provided
         -- packages have no install dir, so skip the copy when it isn't there.

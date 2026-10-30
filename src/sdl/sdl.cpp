@@ -14,6 +14,7 @@
 
 #include "sdl/sdl.h"
 
+#include <deque>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -61,13 +62,121 @@ bool poll(Event &out) {
       return true;
     case SDL_EVENT_KEY_DOWN:
       out.type = Event_type::key_down;
-      out.key = static_cast<Key>(event.key.key);
+      switch (event.key.key) {
+      case SDLK_ESCAPE:
+        out.key = Key::escape;
+        break;
+      case SDLK_LEFT:
+        out.key = Key::left;
+        break;
+      case SDLK_RIGHT:
+        out.key = Key::right;
+        break;
+      case SDLK_UP:
+        out.key = Key::up;
+        break;
+      case SDLK_DOWN:
+        out.key = Key::down;
+        break;
+      case SDLK_HOME:
+        out.key = Key::home;
+        break;
+      case SDLK_END:
+        out.key = Key::end;
+        break;
+      case SDLK_BACKSPACE:
+        out.key = Key::backspace;
+        break;
+      case SDLK_DELETE:
+        out.key = Key::del;
+        break;
+      case SDLK_RETURN:
+      case SDLK_KP_ENTER:
+        out.key = Key::enter;
+        break;
+      case SDLK_TAB:
+        out.key = Key::tab;
+        break;
+      default:
+        out.key = Key::none;
+        break;
+      }
+      return true;
+    case SDL_EVENT_TEXT_INPUT:
+      out.type = Event_type::text_input;
+      out.text = event.text.text;
       return true;
     default:
       continue; // drop events we do not model yet
     }
   }
   return false;
+}
+
+void push_text_input(std::string_view text) {
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_TEXT_INPUT;
+  // SDL_PushEvent copies the event STRUCT, not what pointers reference, so
+  // every pushed string must outlive its event: retain them all (test-only
+  // seam, bounded by the number of pushes).
+  static std::deque<std::string> held;
+  held.emplace_back(text);
+  event.text.text = held.back().c_str();
+  SDL_PushEvent(&event);
+}
+
+void push_key(Key key) {
+  SDL_Keycode code = 0;
+  switch (key) {
+  case Key::escape:
+    code = SDLK_ESCAPE;
+    break;
+  case Key::left:
+    code = SDLK_LEFT;
+    break;
+  case Key::right:
+    code = SDLK_RIGHT;
+    break;
+  case Key::up:
+    code = SDLK_UP;
+    break;
+  case Key::down:
+    code = SDLK_DOWN;
+    break;
+  case Key::home:
+    code = SDLK_HOME;
+    break;
+  case Key::end:
+    code = SDLK_END;
+    break;
+  case Key::backspace:
+    code = SDLK_BACKSPACE;
+    break;
+  case Key::del:
+    code = SDLK_DELETE;
+    break;
+  case Key::enter:
+    code = SDLK_RETURN;
+    break;
+  case Key::tab:
+    code = SDLK_TAB;
+    break;
+  case Key::none:
+    return;
+  }
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_KEY_DOWN;
+  event.key.key = code;
+  SDL_PushEvent(&event);
+}
+
+void push_quit() {
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_QUIT;
+  SDL_PushEvent(&event);
 }
 
 void Renderer::set_draw_color(Rgba c) {
@@ -113,6 +222,14 @@ Window::~Window() {
 }
 
 Renderer Window::renderer() const { return Renderer(renderer_); }
+
+void Window::start_text_input() { SDL_StartTextInput(window_); }
+
+std::pair<int, int> Window::size() const {
+  int w = 0, h = 0;
+  SDL_GetWindowSize(window_, &w, &h);
+  return {w, h};
+}
 
 Font::Font(const std::string &path, float pixel_size) {
   font_ = TTF_OpenFont(path.c_str(), pixel_size);

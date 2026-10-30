@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 // Opaque SDL/TTF handles (defined by the SDL headers included in sdl.cpp).
 struct SDL_Window;
@@ -35,16 +36,38 @@ void log(std::string_view message);
 
 std::string base_path();
 
-enum class Event_type { quit, key_down, other };
+enum class Event_type { quit, key_down, text_input, other };
 
-enum class Key : std::uint32_t { escape = 0x1b /* SDLK_ESCAPE */ };
+// Abstract key codes. sdl.cpp translates SDL_Keycode into these so this
+// header stays free of SDL definitions.
+enum class Key {
+  none,
+  escape,
+  left,
+  right,
+  up,
+  down,
+  home,
+  end,
+  backspace,
+  del,
+  enter,
+  tab,
+};
 
 struct Event {
   Event_type type = Event_type::other;
-  Key key{}; // valid only when type == key_down
+  Key key{};        // valid only when type == key_down
+  std::string text; // valid only when type == text_input
 };
 
 bool poll(Event &out);
+
+// Test seams: enqueue synthetic events (SDL_PushEvent) so the event loop
+// can be driven headless (SDL_VIDEODRIVER=dummy) without a desktop.
+void push_text_input(std::string_view text);
+void push_key(Key key);
+void push_quit();
 
 struct Rgba {
   std::uint8_t r, g, b, a;
@@ -81,6 +104,11 @@ public:
   Window &operator=(Window &&) = delete;
 
   Renderer renderer() const;
+
+  // Enable keyboard text input (incl. IME composition) for this window.
+  void start_text_input();
+
+  std::pair<int, int> size() const; // client width, height
 
 private:
   SDL_Window *window_ = nullptr;

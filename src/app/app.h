@@ -4,6 +4,8 @@
 
 #include <memory>
 
+#include "document/document.h"
+#include "editor/editor.h"
 #include "sdl/sdl.h"
 
 namespace otter::render {
@@ -24,8 +26,12 @@ public:
 
   int run();
 
+  // Text state (status display and tests read through these).
+  document::Document &document() { return doc_; }
+  editor::Editor &editor() { return editor_; }
+
 private:
-  static bool handle_event(const sdl::Event &event);
+  bool handle_event(const sdl::Event &event);
 
   // Declared first so SDL outlives the window.
   sdl::Instance sdl_;
@@ -33,6 +39,9 @@ private:
   // Declared after window_: the backend borrows the renderer owned by
   // Window and must be destroyed before it.
   std::unique_ptr<render::Backend> backend_;
+  // Text state; doc_ must outlive editor_ (which holds a reference to it).
+  document::Document doc_;
+  editor::Editor editor_{doc_};
 };
 
 } // namespace otter::app

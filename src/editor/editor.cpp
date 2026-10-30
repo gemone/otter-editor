@@ -110,6 +110,11 @@ bool Editor::on_text_input(std::string_view text) {
   return true;
 }
 
+bool Editor::on_click(std::size_t byte_offset) {
+  place_cursor(cursor_, doc_, byte_offset);
+  return true;
+}
+
 bool Editor::on_key_action(Key_action key) {
   switch (key) {
   case Key_action::left:

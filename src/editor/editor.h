@@ -56,6 +56,11 @@ public:
   bool on_text_input(std::string_view text);
   bool on_key_action(Key_action key);
 
+  // Place the caret at a byte offset (mouse click). The offset derives
+  // from pixel geometry the app computed; the caller guarantees it is a
+  // valid position (<= byte_length()).
+  bool on_click(std::size_t byte_offset);
+
   // Drop all cursor state (document replaced wholesale).
   void reset();
 

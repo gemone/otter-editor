@@ -125,6 +125,15 @@ bool translate(const SDL_Event &in, Event &out) {
     out.wheel_x = in.wheel.x;
     return true;
   }
+  case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    // Left click places the caret; other buttons have no action yet.
+    // Multi-window setups should also check in.button.windowID.
+    if (in.button.button != SDL_BUTTON_LEFT)
+      return false;
+    out.type = Event_type::mouse_button;
+    out.mouse_x = in.button.x;
+    out.mouse_y = in.button.y;
+    return true;
   default:
     return false;
   }
@@ -207,6 +216,16 @@ void push_wheel(float y, bool flipped) {
   event.wheel.y = y;
   event.wheel.direction =
       flipped ? SDL_MOUSEWHEEL_FLIPPED : SDL_MOUSEWHEEL_NORMAL;
+  SDL_PushEvent(&event);
+}
+
+void push_mouse_button(float x, float y) {
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+  event.button.button = SDL_BUTTON_LEFT;
+  event.button.x = x;
+  event.button.y = y;
   SDL_PushEvent(&event);
 }
 

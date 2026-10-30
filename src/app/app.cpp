@@ -275,6 +275,43 @@ bool App::handle_event(const sdl::Event &event) {
     }
     return true;
   }
+  case sdl::Event_type::mouse_button: {
+    // pixel -> line: rows are line_h tall under the top margin (truncation
+    // is fine: negative rows clamp to 0 anyway); rows past the content
+    // clamp onto the last line, so bottom-margin clicks land there
+    const float line_h = backend_->line_height();
+    const auto row =
+        static_cast<std::ptrdiff_t>((event.mouse_y - kMargin) / line_h);
+    const auto max_row = static_cast<std::ptrdiff_t>(doc_.line_count() - 1 -
+                                                     viewport_.first_line());
+    const std::size_t line =
+        viewport_.first_line() +
+        static_cast<std::size_t>(
+            std::clamp<std::ptrdiff_t>(row, 0, std::max(max_row, {})));
+
+    // pixel -> byte column: walk UTF-8 characters (continuation bytes stay
+    // with their lead byte); the caret goes on the left edge of the glyph
+    // whose left half was clicked, past the end it sits at end-of-line
+    const std::size_t ls = viewport_.line_offset(line);
+    const std::string_view text = viewport_.line_text(line);
+    float x = event.mouse_x - kMargin;
+    std::size_t byte = 0;
+    while (x > 0.0f && byte < text.size()) {
+      std::size_t next = byte + 1;
+      while (next < text.size() &&
+             (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80)
+        ++next;
+      const float w = backend_->measure_text(text.substr(byte, next - byte));
+      if (x < w / 2.0f)
+        break; // left half of the glyph: caret before it
+      x -= w;
+      byte = next;
+    }
+    editor_.on_click(ls + byte);
+    // a click is a cursor move: pull the view back if it jumped outside
+    viewport_.ensure_cursor_visible(editor_.cursor().line());
+    return true;
+  }
   case sdl::Event_type::window:
   case sdl::Event_type::other:
     return true;

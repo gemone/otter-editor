@@ -204,6 +204,25 @@ TEST_CASE("tab inserts spaces") {
   CHECK(editor.document().line_at(0) == "    ");
 }
 
+TEST_CASE("click places the caret at a byte offset") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\n第二行\nxyz");
+
+  editor.on_click(0); // start of line 0
+  compare(editor, "alpha\n第二行\nxyz", 0);
+  editor.on_click(2); // mid "alpha"
+  compare(editor, "alpha\n第二行\nxyz", 2);
+  editor.on_click(6); // start of 第二行
+  compare(editor, "alpha\n第二行\nxyz", 6);
+  editor.on_click(9); // start of 二 (CJK lead byte)
+  compare(editor, "alpha\n第二行\nxyz", 9);
+  editor.on_click(15); // at the '\n': end of 第二行
+  compare(editor, "alpha\n第二行\nxyz", 15);
+  editor.on_click(doc.byte_length()); // document end
+  compare(editor, "alpha\n第二行\nxyz", 19);
+}
+
 TEST_CASE("viewport caches lines and invalidates on edits") {
   using otter::editor::Viewport;
   otter::document::Document doc;

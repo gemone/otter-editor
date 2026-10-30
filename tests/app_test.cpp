@@ -145,6 +145,52 @@ TEST_CASE("mouse wheel scrolls without editing") {
   CHECK(app6.viewport().first_line() <= 1);
 }
 
+TEST_CASE("mouse click places the caret in the scrolled view") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_click_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 400; ++i)
+      out << "wheel line " << i << "\n";
+  }
+
+  // scroll away, then click the first visible row in the left margin: the
+  // caret must land on first_line + 0, not absolute row 0
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_wheel(-10.5f); // 10.5 units * 3 lines = 31.5 -> 31 down
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.viewport().first_line() == 31);
+  CHECK(app.editor().cursor().line() == 31);
+  CHECK(app.editor().cursor().char_col() == 0);
+
+  // far right: the caret sits at end-of-line (13 chars)
+  App app2;
+  REQUIRE(app2.load_file(path));
+  otter::sdl::push_wheel(-10.5f);
+  otter::sdl::push_mouse_button(2000.0f, 45.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(app2.editor().cursor().line() == 31);
+  CHECK(app2.editor().cursor().char_col() == 13);
+
+  // bottom-margin click on a short doc clamps onto the last line
+  const std::string short_path = "/tmp/otter_click_short.txt";
+  {
+    std::ofstream out(short_path, std::ios::binary);
+    out << "alpha\n第二行\nomega\n";
+  }
+  App app3;
+  REQUIRE(app3.load_file(short_path));
+  otter::sdl::push_mouse_button(100.0f, 700.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app3.run() == 0);
+  CHECK(app3.editor().cursor().line() == 3); // implied empty last line
+  CHECK(app3.editor().cursor().char_col() == 0);
+}
+
 TEST_CASE("load_file replaces the document and skips the demo seed") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_load_test.txt";

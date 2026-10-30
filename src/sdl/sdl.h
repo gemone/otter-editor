@@ -42,6 +42,7 @@ enum class Event_type {
   text_input,
   window,
   mouse_wheel,
+  mouse_button,
   other
 };
 
@@ -72,6 +73,10 @@ struct Event {
   // wait() — so consumers never see FLIPPED.
   float wheel_y = 0.0f;
   float wheel_x = 0.0f; // unused for now; reserved for horizontal scroll
+  // Click position in window pixels; valid only when type == mouse_button
+  // (left button only — other buttons are dropped).
+  float mouse_x = 0.0f;
+  float mouse_y = 0.0f;
 };
 
 bool poll(Event &out);
@@ -87,6 +92,8 @@ void push_text_input(std::string_view text);
 // Test seam: synthetic wheel event; flipped simulates a platform with
 // reversed natural scrolling (the value is normalized like the real path).
 void push_wheel(float y, bool flipped = false);
+// Test seam: synthetic left-button press at window coordinates (x, y).
+void push_mouse_button(float x, float y);
 void push_key(Key key);
 void push_quit();
 

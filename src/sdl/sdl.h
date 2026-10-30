@@ -36,7 +36,14 @@ void log(std::string_view message);
 
 std::string base_path();
 
-enum class Event_type { quit, key_down, text_input, window, other };
+enum class Event_type {
+  quit,
+  key_down,
+  text_input,
+  window,
+  mouse_wheel,
+  other
+};
 
 // Abstract key codes. sdl.cpp translates SDL_Keycode into these so this
 // header stays free of SDL definitions.
@@ -59,6 +66,11 @@ struct Event {
   Event_type type = Event_type::other;
   Key key{};        // valid only when type == key_down
   std::string text; // valid only when type == text_input
+  // Wheel motion, NORMALIZED: positive = scroll up (view earlier content),
+  // negative = scroll down. SDL's platform "natural scrolling" flag is
+  // already folded in by poll(), so consumers never see FLIPPED.
+  float wheel_y = 0.0f;
+  float wheel_x = 0.0f; // unused for now; reserved for horizontal scroll
 };
 
 bool poll(Event &out);
@@ -71,6 +83,9 @@ bool wait(Event &out, std::uint32_t timeout_ms);
 // Test seams: enqueue synthetic events (SDL_PushEvent) so the event loop
 // can be driven headless (SDL_VIDEODRIVER=dummy) without a desktop.
 void push_text_input(std::string_view text);
+// Test seam: synthetic wheel event; flipped simulates a platform with
+// reversed natural scrolling (the value is normalized like the real path).
+void push_wheel(float y, bool flipped = false);
 void push_key(Key key);
 void push_quit();
 

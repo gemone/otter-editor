@@ -111,6 +111,20 @@ bool translate(const SDL_Event &in, Event &out) {
     out.type = Event_type::text_input;
     out.text = in.text.text;
     return true;
+  case SDL_EVENT_MOUSE_WHEEL: {
+    // Normalize direction here, once: FLIPPED means the platform's
+    // "natural scrolling" setting inverts the raw axis. Multi-window
+    // setups should also check in.wheel.windowID (single window for now).
+    float y = in.wheel.y;
+    if (in.wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
+      y = -y;
+    if (y == 0.0f)
+      return false; // horizontal-only motion: unused, drop
+    out.type = Event_type::mouse_wheel;
+    out.wheel_y = y;
+    out.wheel_x = in.wheel.x;
+    return true;
+  }
   default:
     return false;
   }
@@ -183,6 +197,16 @@ void push_key(Key key) {
   SDL_zero(event);
   event.type = SDL_EVENT_KEY_DOWN;
   event.key.key = code;
+  SDL_PushEvent(&event);
+}
+
+void push_wheel(float y, bool flipped) {
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_MOUSE_WHEEL;
+  event.wheel.y = y;
+  event.wheel.direction =
+      flipped ? SDL_MOUSEWHEEL_FLIPPED : SDL_MOUSEWHEEL_NORMAL;
   SDL_PushEvent(&event);
 }
 

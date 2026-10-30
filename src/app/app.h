@@ -35,13 +35,17 @@ public:
   // Text state (status display and tests read through these).
   document::Document &document() { return doc_; }
   editor::Editor &editor() { return editor_; }
+  editor::Viewport &viewport() { return viewport_; }
 
 private:
   bool handle_event(const sdl::Event &event);
   void draw();
+  void update_geometry();
 
-  // First line currently shown at the top (scroll follows the caret).
-  std::size_t first_line_ = 0;
+  // Wheel accumulation: high-precision devices deliver fractional
+  // wheel_y; whole lines scroll, the remainder persists across events
+  // (never clear it between events or slow trackpad scrolls stall).
+  float pending_scroll_ = 0.0f;
   // Caret prefix-width cache: valid while the caret sits at the same
   // (line, byte) pair.
   std::size_t caret_line_ = static_cast<std::size_t>(-1);

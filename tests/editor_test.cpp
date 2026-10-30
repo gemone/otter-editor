@@ -239,6 +239,40 @@ TEST_CASE("viewport caches lines and invalidates on edits") {
   CHECK(vp.line_text(2) == "gamma");
 }
 
+TEST_CASE("viewport scroll clamps and follows the cursor") {
+  using otter::editor::Viewport;
+  otter::document::Document doc;
+  std::string text;
+  for (int i = 0; i < 100; ++i)
+    text += "line " + std::to_string(i) + "\n";
+  doc.insert(0, text);
+
+  Viewport vp(doc);
+  vp.set_geometry(43);
+
+  // 101 lines (trailing newline implies one more), 43 visible: max = 58
+  vp.scroll_by(10);
+  CHECK(vp.first_line() == 10);
+  vp.scroll_by(100); // past the end clamps
+  CHECK(vp.first_line() == 58);
+  vp.scroll_by(-100); // before the start clamps
+  CHECK(vp.first_line() == 0);
+
+  // ensure_cursor_visible pulls the view only when the line is outside
+  vp.scroll_by(20);
+  vp.ensure_cursor_visible(0); // above: scroll up to it
+  CHECK(vp.first_line() == 0);
+  vp.scroll_by(10);
+  vp.ensure_cursor_visible(30); // already inside [10, 52]: no move
+  CHECK(vp.first_line() == 10);
+  vp.ensure_cursor_visible(90); // below: first = 90+1-43
+  CHECK(vp.first_line() == 48);
+
+  // scrolling past the end still clamps
+  vp.scroll_by(100);
+  CHECK(vp.first_line() == 58);
+}
+
 TEST_CASE("fuzzy against string shadow") {
   Document doc;
   Editor editor(doc);

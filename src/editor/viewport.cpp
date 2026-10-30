@@ -31,7 +31,41 @@ void Viewport::on_change(const document::Change &change) {
   }
 }
 
-void Viewport::drop_all() { entries_.assign(kWindow, {}); }
+void Viewport::drop_all() {
+  entries_.assign(kWindow, {});
+  first_line_ = 0;
+}
+
+void Viewport::set_geometry(std::size_t visible_rows) {
+  visible_rows_ = visible_rows == 0 ? 1 : visible_rows;
+}
+
+std::size_t Viewport::max_first() const {
+  const std::size_t total = doc_.line_count();
+  return total >= visible_rows_ ? total - visible_rows_ : 0;
+}
+
+void Viewport::scroll_by(int lines) {
+  const std::ptrdiff_t target =
+      static_cast<std::ptrdiff_t>(first_line_) + lines;
+  if (target <= 0) {
+    first_line_ = 0;
+  } else if (static_cast<std::size_t>(target) > max_first()) {
+    first_line_ = max_first();
+  } else {
+    first_line_ = static_cast<std::size_t>(target);
+  }
+}
+
+void Viewport::ensure_cursor_visible(std::size_t line) {
+  if (line < first_line_)
+    first_line_ = line;
+  const std::size_t last = first_line_ + visible_rows_ - 1;
+  if (line > last)
+    first_line_ = line + 1 - visible_rows_;
+  if (first_line_ > max_first())
+    first_line_ = max_first();
+}
 
 std::string_view Viewport::line_text(std::size_t line) {
   if (line < base_ || line >= base_ + entries_.size())

@@ -30,6 +30,24 @@ public:
 
   void drop_all();
 
+  // -- scrolling -------------------------------------------------------------
+
+  // Visible row count; must be current before scrolling (the app refreshes
+  // it each loop iteration, before events are processed).
+  void set_geometry(std::size_t visible_rows);
+
+  // Positive = view later content (first line increases). Clamped to
+  // [0, line_count - visible_rows].
+  void scroll_by(int lines);
+
+  // Pull the view back when a line falls outside it (caret moves, edits).
+  // Wheel scrolling must NOT call this: browsing away from the caret is a
+  // legitimate state until the next caret move or edit.
+  void ensure_cursor_visible(std::size_t line);
+
+  std::size_t first_line() const { return first_line_; }
+  std::size_t visible_rows() const { return visible_rows_; }
+
   // Cached text of a line (fetches from the document on miss).
   std::string_view line_text(std::size_t line);
 
@@ -46,9 +64,13 @@ private:
   // Re-center the window so `line` is covered.
   void reset_window(std::size_t line);
 
+  std::size_t max_first() const;
+
   const document::Document &doc_;
   std::size_t base_ = 0; // line number of entries_[0]
   std::vector<Entry> entries_;
+  std::size_t first_line_ = 0;
+  std::size_t visible_rows_ = 1;
 };
 
 } // namespace otter::editor

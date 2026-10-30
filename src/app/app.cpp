@@ -109,6 +109,7 @@ int App::run() {
   // loop sleeps inside sdl::wait (a flat-out poll/present loop burned a
   // full core, especially under software GL); the timeout is the hook for
   // a future caret blink.
+  update_geometry();
   draw();
   bool running = true;
   while (running) {
@@ -116,6 +117,9 @@ int App::run() {
     if (!sdl::wait(event, 250))
       continue; // idle tick
 
+    // geometry first: scroll clamping needs the current row count
+    // (resize events refresh it again below)
+    update_geometry();
     bool dirty = false;
     for (;;) {
       if (!handle_event(event)) {
@@ -142,7 +146,7 @@ bool App::load_file(const std::string &path) {
   }
   std::ostringstream buffer;
   buffer << in.rdbuf();
-  first_line_ = 0;
+  pending_scroll_ = 0.0f;
   viewport_.drop_all();
   doc_.erase(0, doc_.byte_length());
   doc_.insert(0, buffer.str());
@@ -159,26 +163,14 @@ void App::draw() {
   constexpr float kMargin = 40.0f;
 
   const float line_h = backend_->line_height();
-  const int win_h = window_->size().second;
-  const auto rows = static_cast<std::size_t>(
-      std::max(0.0f, (static_cast<float>(win_h) - 2 * kMargin) / line_h));
-
-  // scroll follows the caret: keep the cursor's line inside the viewport
   const editor::Cursor &cur = editor_.cursor();
-  if (cur.line() < first_line_)
-    first_line_ = cur.line();
-  if (cur.line() >= first_line_ + rows)
-    first_line_ = cur.line() + 1 - rows;
-  if (doc_.line_count() >= rows)
-    first_line_ = std::min(first_line_, doc_.line_count() - rows);
-  else
-    first_line_ = 0;
-
-  const std::size_t visible = std::min(doc_.line_count() - first_line_, rows);
+  const std::size_t first_line = viewport_.first_line();
+  const std::size_t rows = viewport_.visible_rows();
+  const std::size_t visible = std::min(doc_.line_count() - first_line, rows);
 
   // highlight spans for the visible byte range (empty when inactive)
-  const std::size_t vis_last = first_line_ + visible;
-  const std::size_t first_byte = doc_.line_col_to_offset(first_line_, 0);
+  const std::size_t vis_last = first_line + visible;
+  const std::size_t first_byte = doc_.line_col_to_offset(first_line, 0);
   const std::size_t last_byte = vis_last < doc_.line_count()
                                     ? doc_.line_col_to_offset(vis_last, 0)
                                     : doc_.byte_length();
@@ -190,8 +182,8 @@ void App::draw() {
   backend_->clear({30, 30, 30, 255});
   for (std::size_t i = 0; i < visible; ++i) {
     const float y = kMargin + static_cast<float>(i) * line_h;
-    const std::string_view text = viewport_.line_text(first_line_ + i);
-    const std::size_t ls = doc_.line_col_to_offset(first_line_ + i, 0);
+    const std::string_view text = viewport_.line_text(first_line + i);
+    const std::size_t ls = doc_.line_col_to_offset(first_line + i, 0);
     const std::size_t le = ls + text.size();
 
     // draw the line as colored segments; uncovered gaps in default color
@@ -229,7 +221,7 @@ void App::draw() {
   }
   const float caret_x = kMargin + caret_width_;
   const float caret_y =
-      kMargin + static_cast<float>(cur.line() - first_line_) * line_h;
+      kMargin + static_cast<float>(cur.line() - first_line) * line_h;
   backend_->draw_rect(caret_x, caret_y, 2.0f, line_h, {235, 235, 120, 255});
 
   // IME candidates anchor at the rect's bottom edge (SDL maps the area to
@@ -248,17 +240,42 @@ bool App::handle_event(const sdl::Event &event) {
   case sdl::Event_type::key_down:
     if (event.key == sdl::Key::escape)
       return false;
-    if (const auto action = map_key(event.key))
+    if (const auto action = map_key(event.key)) {
       editor_.on_key_action(*action);
+      // caret moved: pull it back into view (NOT after wheel scrolls —
+      // browsing away from the caret is fine until it moves again)
+      viewport_.ensure_cursor_visible(editor_.cursor().line());
+    }
     return true;
   case sdl::Event_type::text_input:
     editor_.on_text_input(event.text);
+    viewport_.ensure_cursor_visible(editor_.cursor().line());
     return true;
+  case sdl::Event_type::mouse_wheel: {
+    // accumulate fractional motion (trackpads); scroll whole lines only.
+    // wheel_y > 0 = view earlier content = first line decreases.
+    constexpr float kLinesPerUnit = 3.0f;
+    pending_scroll_ += event.wheel_y * kLinesPerUnit;
+    const int whole = static_cast<int>(pending_scroll_);
+    if (whole != 0) {
+      viewport_.scroll_by(-whole);
+      pending_scroll_ -= whole;
+    }
+    return true;
+  }
   case sdl::Event_type::window:
   case sdl::Event_type::other:
     return true;
   }
   return true;
+}
+
+void App::update_geometry() {
+  const float line_h = backend_->line_height();
+  const int win_h = window_->size().second;
+  const auto rows = static_cast<std::size_t>(
+      std::max(0.0f, (static_cast<float>(win_h) - 2 * 40.0f) / line_h));
+  viewport_.set_geometry(rows);
 }
 
 } // namespace otter::app

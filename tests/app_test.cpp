@@ -84,6 +84,56 @@ TEST_CASE("backspace at column zero joins lines") {
   CHECK(app.editor().cursor().line() == 0); // caret at the junction
 }
 
+TEST_CASE("mouse wheel scrolls without editing") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_wheel_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 400; ++i)
+      out << "wheel line " << i << "\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  const std::size_t before_bytes = app.document().byte_length();
+
+  // fractional trackpad motion: 0.4 * 3 lines/unit accumulates; after two
+  // events 2.4 -> 2 whole lines down (wheel_y<0 = view later content)
+  otter::sdl::push_wheel(-0.4f);
+  otter::sdl::push_wheel(-0.4f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.viewport().first_line() == 2);
+  CHECK(app.document().byte_length() == before_bytes); // no edits
+
+  // FLIPPED normalization: raw +1 flipped behaves like -1 normal
+  // (natural scrolling: flick "up" views later content) -> 3 lines down
+  App app2;
+  REQUIRE(app2.load_file(path));
+  otter::sdl::push_wheel(1.0f, true);
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(app2.viewport().first_line() == 3);
+
+  // ...and flipped -1 scrolls up, clamping at the top
+  App app4;
+  REQUIRE(app4.load_file(path));
+  otter::sdl::push_wheel(-1.0f, true);
+  otter::sdl::push_quit();
+  REQUIRE(app4.run() == 0);
+  CHECK(app4.viewport().first_line() == 0);
+
+  // huge single scroll clamps at line_count - rows
+  App app3;
+  REQUIRE(app3.load_file(path));
+  otter::sdl::push_wheel(-1000.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app3.run() == 0);
+  const std::size_t rows = app3.viewport().visible_rows();
+  CHECK(app3.viewport().first_line() == app3.document().line_count() - rows);
+}
+
 TEST_CASE("load_file replaces the document and skips the demo seed") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_load_test.txt";

@@ -2,13 +2,20 @@
 -- binary (Helix runtime layout: runtime/queries/<lang>/highlights.scm; the
 -- grammar packages install them under share/tree-sitter/queries/<lang>/).
 
+local function manifest()
+    return import("grammar_manifest",
+                  {rootdir = path.join(os.projectdir(), "xmake", "packages")})
+               .grammar_manifest()
+end
+
 function ship_grammars(target)
     local parent = target:targetdir():match("^(.*)/[^/]+$") -- strip binary dir
     local gramdir = path.join(parent, "grammars")
     if os.isdir(gramdir) then
         os.cp(path.join(gramdir, "*.so"), target:targetdir())
     end
-    for _, lang in ipairs({"c", "cpp", "lua"}) do
+    for _, g in ipairs(manifest()) do
+        local lang = g.name
         local pkg = target:pkgs()["tree-sitter-" .. lang]
         if pkg then
             local q = path.join(pkg:installdir(), "share", "tree-sitter",

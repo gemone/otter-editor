@@ -285,13 +285,9 @@ std::string_view language_for_path(std::string_view path) {
   if (dot == std::string_view::npos)
     return {};
   const std::string_view ext = path.substr(dot + 1);
-  if (ext == "c" || ext == "h")
-    return "c";
-  if (ext == "cpp" || ext == "cc" || ext == "cxx" || ext == "hpp" ||
-      ext == "hxx")
-    return "cpp";
-  if (ext == "lua")
-    return "lua";
+  for (const auto &[extension, language] : builtin_extension_map())
+    if (ext == extension)
+      return language;
   return {};
 }
 

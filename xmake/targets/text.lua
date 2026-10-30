@@ -1,5 +1,9 @@
 -- Text engine layers: primitives, rope document, editor, tree-sitter.
 
+-- Headers live under src/ and are included as "dir/name.h" from everywhere
+-- (sources and tests alike), so expose src once, globally.
+add_includedirs("src")
+
 -- Byte-level primitives (bitmap index construction, rank/select). The SIMD
 -- TU below is the only place with compiler intrinsics; it alone gets the
 -- AVX2/BMI2 flags, everything else stays generic. Define OTTER_NO_SIMD to
@@ -50,26 +54,26 @@ option("static-grammars")
     add_defines("OTTER_STATIC_GRAMMARS")
 option_end()
 
-target("grammars-static")
-    set_kind("static")
-    set_default(false)
-    set_languages("c++23")
-    add_packages("tree-sitter-c", "tree-sitter-cpp", "tree-sitter-lua")
-    add_files("$(projectdir)/src/syntax/grammar_registry.cpp")
-    add_options("static-grammars")
-
--- tree-sitter incremental parsing (grammar shared libs load at runtime).
+-- tree-sitter incremental parsing. The grammar registry (symbol table +
+-- extension map) is GENERATED from the grammar manifest at configure time
+-- by xmake/modules/registry_gen.lua and attached dynamically; adding a
+-- language = its package file + one manifest entry, no C++ changes.
 target("syntax")
     set_kind("static")
     set_languages("c++23")
     add_deps("document")
+    add_options("static-grammars")
     -- runtime lib header + the grammar libs (link info propagates to the
     -- binaries that link syntax; the registry references their symbols)
-    add_packages("tree-sitter", "tree-sitter-c", "tree-sitter-cpp",
-                 "tree-sitter-lua")
+    add_packages("tree-sitter")
+    for _, g in ipairs(grammar_manifest()) do
+        add_packages("tree-sitter-" .. g.name)
+    end
     add_files("$(projectdir)/src/syntax/*.cpp")
     remove_files("$(projectdir)/src/syntax/grammar_registry.cpp")
-    if has_config("static-grammars") then
-        add_options("static-grammars")
-        add_deps("grammars-static")
-    end
+    on_config(function (target)
+        import("registry_gen", {rootdir = path.join(os.projectdir(),
+                                                    "xmake", "modules")}).generate(target)
+        target:add("files", path.join(os.projectdir(), "build", ".gens",
+                                     "syntax", "grammar_registry.cpp"))
+    end)

@@ -18,9 +18,14 @@
 
 namespace otter::syntax {
 
-// Statically linked grammar registry (grammar_registry.cpp); nullptr when
-// the language is not compiled in.
+// Statically linked grammar registry (GENERATED from xmake/grammars.lua);
+// nullptr when the language is not compiled in.
 const TSLanguage *builtin_grammar(std::string_view name);
+
+// Extension -> language map from the same manifest (empty when the
+// grammars are not compiled in).
+const std::vector<std::pair<std::string_view, std::string_view>> &
+builtin_extension_map();
 
 // Runtime-loaded grammar: grammars/<name>.so exporting
 // const TSLanguage *tree_sitter_<name>(). Search order:

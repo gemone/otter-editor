@@ -61,6 +61,16 @@ target("test_editor")
     add_files("tests/editor_test.cpp")
     add_tests("editor")
 
+-- Micro-benchmark for the rope (performance track baselines). Not a test:
+-- run manually via `xmake run bench_rope [scale]`; chunk size can be swept
+-- with a temporary add_defines("OTTER_MAX_LEAF_BYTES=...").
+target("bench_rope")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("document")
+    add_files("tests/bench_rope.cpp")
+
 target("otter")
     set_kind("binary")
     set_languages("c++23")

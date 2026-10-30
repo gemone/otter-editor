@@ -53,62 +53,76 @@ std::string base_path() {
   return std::string(base);
 }
 
+namespace {
+
+// Translate one SDL event; false when it should be dropped.
+bool translate(const SDL_Event &in, Event &out) {
+  switch (in.type) {
+  case SDL_EVENT_QUIT:
+    out.type = Event_type::quit;
+    return true;
+  case SDL_EVENT_WINDOW_EXPOSED:
+  case SDL_EVENT_WINDOW_RESIZED:
+    out.type = Event_type::window;
+    return true;
+  case SDL_EVENT_KEY_DOWN:
+    out.type = Event_type::key_down;
+    switch (in.key.key) {
+    case SDLK_ESCAPE:
+      out.key = Key::escape;
+      break;
+    case SDLK_LEFT:
+      out.key = Key::left;
+      break;
+    case SDLK_RIGHT:
+      out.key = Key::right;
+      break;
+    case SDLK_UP:
+      out.key = Key::up;
+      break;
+    case SDLK_DOWN:
+      out.key = Key::down;
+      break;
+    case SDLK_HOME:
+      out.key = Key::home;
+      break;
+    case SDLK_END:
+      out.key = Key::end;
+      break;
+    case SDLK_BACKSPACE:
+      out.key = Key::backspace;
+      break;
+    case SDLK_DELETE:
+      out.key = Key::del;
+      break;
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:
+      out.key = Key::enter;
+      break;
+    case SDLK_TAB:
+      out.key = Key::tab;
+      break;
+    default:
+      out.key = Key::none;
+      break;
+    }
+    return true;
+  case SDL_EVENT_TEXT_INPUT:
+    out.type = Event_type::text_input;
+    out.text = in.text.text;
+    return true;
+  default:
+    return false;
+  }
+}
+
+} // namespace
+
 bool poll(Event &out) {
   SDL_Event event;
   while (SDL_PollEvent(&event)) {
-    switch (event.type) {
-    case SDL_EVENT_QUIT:
-      out.type = Event_type::quit;
+    if (translate(event, out))
       return true;
-    case SDL_EVENT_KEY_DOWN:
-      out.type = Event_type::key_down;
-      switch (event.key.key) {
-      case SDLK_ESCAPE:
-        out.key = Key::escape;
-        break;
-      case SDLK_LEFT:
-        out.key = Key::left;
-        break;
-      case SDLK_RIGHT:
-        out.key = Key::right;
-        break;
-      case SDLK_UP:
-        out.key = Key::up;
-        break;
-      case SDLK_DOWN:
-        out.key = Key::down;
-        break;
-      case SDLK_HOME:
-        out.key = Key::home;
-        break;
-      case SDLK_END:
-        out.key = Key::end;
-        break;
-      case SDLK_BACKSPACE:
-        out.key = Key::backspace;
-        break;
-      case SDLK_DELETE:
-        out.key = Key::del;
-        break;
-      case SDLK_RETURN:
-      case SDLK_KP_ENTER:
-        out.key = Key::enter;
-        break;
-      case SDLK_TAB:
-        out.key = Key::tab;
-        break;
-      default:
-        out.key = Key::none;
-        break;
-      }
-      return true;
-    case SDL_EVENT_TEXT_INPUT:
-      out.type = Event_type::text_input;
-      out.text = event.text.text;
-      return true;
-    default:
-      continue; // drop events we do not model yet
-    }
   }
   return false;
 }
@@ -179,6 +193,16 @@ void push_quit() {
   SDL_PushEvent(&event);
 }
 
+bool wait(Event &out, std::uint32_t timeout_ms) {
+  SDL_Event event;
+  while (SDL_WaitEventTimeout(&event, static_cast<Sint32>(timeout_ms))) {
+    if (translate(event, out))
+      return true;
+    // dropped events: keep waiting within the remaining timeout
+  }
+  return false;
+}
+
 void Renderer::set_draw_color(Rgba c) {
   SDL_SetRenderDrawColor(renderer_, c.r, c.g, c.b, c.a);
 }
@@ -201,7 +225,11 @@ Window::Window(std::string_view title, int width, int height) {
     throw_sdl_error("SDL_CreateWindow failed");
   }
 
-  renderer_ = SDL_CreateRenderer(window_, nullptr);
+  // "software" explicitly: the default GL path can wedge inside Mesa's
+  // DRI3 buffer allocation under XWayland/llvmpipe setups (first present
+  // never completes, full-core spin, black window). A GPU backend is a
+  // later, deliberate step.
+  renderer_ = SDL_CreateRenderer(window_, "software");
   if (!renderer_) {
     std::string err = SDL_GetError();
     SDL_DestroyWindow(window_);
@@ -231,7 +259,8 @@ std::pair<int, int> Window::size() const {
   return {w, h};
 }
 
-Font::Font(const std::string &path, float pixel_size) {
+Font::Font(const std::string &path, float pixel_size)
+    : pixel_size_(pixel_size) {
   font_ = TTF_OpenFont(path.c_str(), pixel_size);
   if (!font_) {
     throw std::runtime_error("TTF_OpenFont failed for '" + path +
@@ -239,7 +268,28 @@ Font::Font(const std::string &path, float pixel_size) {
   }
 }
 
-Font::~Font() { TTF_CloseFont(font_); }
+Font::~Font() {
+  if (fallback_) {
+    TTF_RemoveFallbackFont(font_, fallback_);
+    TTF_CloseFont(fallback_);
+  }
+  TTF_CloseFont(font_);
+}
+
+void Font::add_fallback(const std::string &path) {
+  TTF_Font *fb = TTF_OpenFont(path.c_str(), pixel_size_);
+  if (!fb) {
+    log("TTF_OpenFont failed for fallback '" + path +
+        "': " + std::string(SDL_GetError()));
+    return;
+  }
+  if (fallback_) {
+    TTF_RemoveFallbackFont(font_, fallback_);
+    TTF_CloseFont(fallback_);
+  }
+  fallback_ = fb;
+  TTF_AddFallbackFont(font_, fallback_);
+}
 
 float Font::line_height() const { return TTF_GetFontHeight(font_); }
 

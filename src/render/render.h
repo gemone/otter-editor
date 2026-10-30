@@ -39,8 +39,10 @@ protected:
 
 class TextRenderer {
 public:
+  // `fallback_font_path` (optional) covers glyphs the primary font lacks
+  // (e.g. CJK via Unifont next to JetBrains Mono).
   TextRenderer(sdl::Renderer renderer, const std::string &font_path,
-               float pixel_size);
+               float pixel_size, const std::string &fallback_font_path = "");
 
   // Reuse the internal text object across frames; only the first call
   // allocates. Returns false if drawing failed (logged once per failure).
@@ -57,8 +59,9 @@ private:
 
 class BackendFactory {
 public:
-  static std::unique_ptr<Backend> create(sdl::Renderer renderer,
-                                         const std::string &font_path);
+  static std::unique_ptr<Backend>
+  create(sdl::Renderer renderer, const std::string &font_path,
+         const std::string &fallback_font_path = "");
 };
 
 } // namespace otter::render

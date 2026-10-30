@@ -32,6 +32,7 @@ public:
 
 private:
   bool handle_event(const sdl::Event &event);
+  void draw();
 
   // Declared first so SDL outlives the window.
   sdl::Instance sdl_;

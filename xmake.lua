@@ -9,11 +9,17 @@ set_toolchains("clang")
 add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
 
 includes("xmake/font_jetbrains_mono.lua")
+includes("xmake/ttf_unifont.lua")
 
-add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304", "doctest 2.5.3")
+add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304", "ttf-unifont 16.0.04", "doctest 2.5.3")
 
 local function font_asset_path(pkg)
     return path.join(pkg:installdir(), "assets", "JetBrainsMono-Regular.ttf")
+end
+
+local function unifont_asset_path(pkg)
+    local files = os.files(path.join(pkg:installdir(), "assets", "*.otf"))
+    return files and files[1] or nil
 end
 
 -- Compile the default font FILE NAME into a target (the font itself ships
@@ -25,14 +31,25 @@ local function define_default_font(target)
     end
     target:add("defines", string.format('OTTER_DEFAULT_FONT="%s"',
         path.filename(font_asset_path(pkg))))
+    local uni = target:pkg("ttf-unifont")
+    local otf = uni and unifont_asset_path(uni)
+    if otf then
+        target:add("defines", string.format('OTTER_UNIFONT_FONT="%s"',
+            path.filename(otf)))
+    end
 end
 
--- Copy the font next to a binary so SDL_GetBasePath() finds it.
+-- Copy the fonts next to a binary so SDL_GetBasePath() finds them.
 local function ship_font(target)
     local pkg = target:pkgs()["ttf-jetbrains-mono"]
     local font = pkg and font_asset_path(pkg)
     if font and os.isfile(font) then
         os.cp(font, target:targetdir())
+    end
+    local uni = target:pkgs()["ttf-unifont"]
+    local otf = uni and unifont_asset_path(uni)
+    if otf and os.isfile(otf) then
+        os.cp(otf, target:targetdir())
     end
 end
 
@@ -144,7 +161,7 @@ target("app")
     set_kind("static")
     set_languages("c++23")
     add_deps("editor", "document", "sdl", "render")
-    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono")
+    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont")
     add_files("src/app/*.cpp")
     on_load(define_default_font)
 
@@ -153,7 +170,7 @@ target("test_app")
     set_default(false)
     set_languages("c++23")
     add_deps("app")
-    add_packages("libsdl3", "ttf-jetbrains-mono", "doctest")
+    add_packages("libsdl3", "ttf-jetbrains-mono", "unifont", "doctest")
     add_files("tests/app_test.cpp")
     add_tests("app")
     after_build(ship_font)
@@ -163,7 +180,7 @@ target("otter")
     set_languages("c++23")
     add_deps("app")
     add_files("src/main.cpp")
-    add_packages("libsdl3", "ttf-jetbrains-mono")
+    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont")
 
     if is_plat("windows") then
         add_defines("SDL_MAIN_HANDLED")

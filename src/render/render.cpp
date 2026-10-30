@@ -10,9 +10,11 @@ namespace otter::render {
 // Internal to this translation unit: nothing outside names it.
 class FallbackBackend final : public Backend {
 public:
-  FallbackBackend(sdl::Renderer renderer, const std::string &font_path)
+  FallbackBackend(sdl::Renderer renderer, const std::string &font_path,
+                  const std::string &fallback_font_path)
       : renderer_(renderer) {
-    text_renderer_ = std::make_unique<TextRenderer>(renderer, font_path, 16.0f);
+    text_renderer_ = std::make_unique<TextRenderer>(renderer, font_path, 16.0f,
+                                                    fallback_font_path);
   }
 
   void clear(Color c) override {
@@ -42,14 +44,20 @@ private:
   std::unique_ptr<TextRenderer> text_renderer_;
 };
 
-std::unique_ptr<Backend> BackendFactory::create(sdl::Renderer renderer,
-                                                const std::string &font_path) {
-  return std::make_unique<FallbackBackend>(renderer, font_path);
+std::unique_ptr<Backend>
+BackendFactory::create(sdl::Renderer renderer, const std::string &font_path,
+                       const std::string &fallback_font_path) {
+  return std::make_unique<FallbackBackend>(renderer, font_path,
+                                           fallback_font_path);
 }
 
 TextRenderer::TextRenderer(sdl::Renderer renderer, const std::string &font_path,
-                           float pixel_size)
-    : font_(font_path, pixel_size), engine_(renderer) {}
+                           float pixel_size,
+                           const std::string &fallback_font_path)
+    : font_(font_path, pixel_size), engine_(renderer) {
+  if (!fallback_font_path.empty())
+    font_.add_fallback(fallback_font_path);
+}
 
 bool TextRenderer::draw_text(float x, float y, std::string_view text,
                              Color color) {

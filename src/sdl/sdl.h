@@ -36,7 +36,7 @@ void log(std::string_view message);
 
 std::string base_path();
 
-enum class Event_type { quit, key_down, text_input, other };
+enum class Event_type { quit, key_down, text_input, window, other };
 
 // Abstract key codes. sdl.cpp translates SDL_Keycode into these so this
 // header stays free of SDL definitions.
@@ -62,6 +62,11 @@ struct Event {
 };
 
 bool poll(Event &out);
+
+// Block up to `timeout_ms` (0 = forever) for the next event; false on
+// timeout. The idle path of the render loop sleeps here instead of
+// spinning.
+bool wait(Event &out, std::uint32_t timeout_ms);
 
 // Test seams: enqueue synthetic events (SDL_PushEvent) so the event loop
 // can be driven headless (SDL_VIDEODRIVER=dummy) without a desktop.
@@ -123,6 +128,11 @@ public:
   Font(const Font &) = delete;
   Font &operator=(const Font &) = delete;
 
+  // Glyphs missing from this font fall back to `path` (opened at the same
+  // pixel size). Failure to open is logged and ignored — the fallback is
+  // an enhancement, not a requirement.
+  void add_fallback(const std::string &path);
+
   float line_height() const;
 
   float measure_text(std::string_view text) const;
@@ -131,6 +141,8 @@ private:
   friend class Text;
 
   TTF_Font *font_ = nullptr;
+  TTF_Font *fallback_ = nullptr;
+  float pixel_size_ = 0.0f;
 };
 
 class Text_engine {

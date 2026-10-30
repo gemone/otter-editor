@@ -6,7 +6,6 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,8 +17,9 @@
 
 namespace otter::syntax {
 
-// Statically linked grammar registry (GENERATED from xmake/grammars.lua);
-// nullptr when the language is not compiled in.
+// Statically linked grammar registry (GENERATED from the grammar manifest,
+// xmake/packages/grammar_manifest.lua); nullptr when the language is not
+// compiled in.
 const TSLanguage *builtin_grammar(std::string_view name);
 
 // Extension -> language map from the same manifest (empty when the
@@ -80,12 +80,15 @@ public:
   std::pair<std::size_t, std::size_t> root_range() const;
 
   // Highlight spans for [from, to) from the tree + highlights.scm query.
-  // Empty when parsing or the query is inactive.
+  // Empty when parsing or the query is inactive. Memoized: unchanged trees
+  // are served from a cached over-fetched range, so wheel scrolling does
+  // not re-run the query.
   std::vector<Span> highlight_spans(std::size_t from, std::size_t to);
 
 private:
   bool load_query(std::string_view lang);
   TSTree *parse(const document::Document &doc, TSTree *old);
+  void rebuild_span_cache(std::size_t from, std::size_t to);
 
   Grammar grammar_;
   TSParser *parser_ = nullptr;
@@ -94,6 +97,17 @@ private:
   TSQueryCursor *cursor_ = nullptr;
   std::string query_source_; // must outlive the TSQuery
   std::string chunk_;        // read-callback buffer (no full-text copy)
+  // Capture names are query-owned and live as long as query_; collected
+  // once per query instead of per frame.
+  std::vector<std::string_view> capture_names_;
+  // Span cache: valid while generation_ == span_gen_ and the requested
+  // range falls inside [span_from_, span_to_). generation_ bumps on every
+  // tree change (edit, close, reopen).
+  std::size_t generation_ = 1;
+  std::size_t span_gen_ = 0;
+  std::size_t span_from_ = 0;
+  std::size_t span_to_ = 0;
+  std::vector<Span> span_cache_;
 };
 
 // File extension -> language id ("" = no grammar). Built-in table for now;

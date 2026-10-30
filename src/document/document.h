@@ -97,7 +97,8 @@ public:
   std::size_t byte_length() const;
   std::size_t char_length() const;
   std::size_t line_count() const;
-  std::string line_at(std::size_t line) const; // exclude '\n'
+  std::string line_at(std::size_t line) const;             // exclude '\n'
+  std::size_t byte_offset_of_line(std::size_t line) const; // line start
   std::string text_in_range(std::size_t byte_start, std::size_t byte_end) const;
 
   // position translate
@@ -120,6 +121,8 @@ private:
   void on_erase(std::size_t byte_offset, std::size_t byte_len,
                 std::size_t newlines,
                 std::pair<std::size_t, std::size_t> old_end);
+  // Shared listener path: null check, re-entrancy guard, delivery.
+  void notify(const Change &change);
 
   Rope rope_;
   Change_listener listener_;

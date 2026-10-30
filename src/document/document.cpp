@@ -516,14 +516,13 @@ void Document::insert(std::size_t byte_offset, std::string_view text) {
 }
 
 void Document::erase(std::size_t byte_offset, std::size_t byte_len) {
-  const std::string removed =
-      rope_.substring(byte_offset, byte_offset + byte_len);
-  const std::size_t newlines = static_cast<std::size_t>(
-      std::count(removed.begin(), removed.end(), '\n'));
   // pre-edit position of the removed range's end (post-erase state cannot
   // reconstruct it; tree-sitter's TSInputEdit needs it)
   const auto old_end = rope_.byte_to_line_col(byte_offset + byte_len);
+  const std::size_t lines_before = rope_.line_count();
   rope_.erase(byte_offset, byte_len);
+  // removed newline count, without materializing the erased range
+  const std::size_t newlines = lines_before - rope_.line_count();
   on_erase(byte_offset, byte_len, newlines, old_end);
 }
 
@@ -535,6 +534,10 @@ std::size_t Document::line_count() const { return rope_.line_count(); }
 
 std::string Document::line_at(std::size_t line) const {
   return rope_.line_at(line);
+}
+
+std::size_t Document::byte_offset_of_line(std::size_t line) const {
+  return rope_.byte_offset_of_line(line);
 }
 
 std::string Document::text_in_range(std::size_t byte_start,
@@ -566,24 +569,23 @@ void Document::set_change_listener(Change_listener listener) {
 
 void Document::on_insert(std::size_t byte_offset, std::size_t byte_len,
                          std::size_t newlines) {
-  if (!listener_)
-    return;
-  if (in_listener_)
-    throw std::logic_error("re-entrant edit inside the change listener");
-  struct Guard {
-    bool &flag;
-    ~Guard() { flag = false; }
-  } guard{in_listener_};
-  in_listener_ = true;
   const auto start = rope_.byte_to_line_col(byte_offset);
-  listener_(Change{Change::Kind::insert, byte_offset, 0, byte_len, start.first,
-                   static_cast<std::ptrdiff_t>(newlines), start.first,
-                   start.second});
+  notify({Change::Kind::insert, byte_offset, 0, byte_len, start.first,
+          static_cast<std::ptrdiff_t>(newlines), start.first, start.second});
 }
 
 void Document::on_erase(std::size_t byte_offset, std::size_t byte_len,
                         std::size_t newlines,
                         std::pair<std::size_t, std::size_t> old_end) {
+  // post-edit coordinates: first line still containing the erased range's
+  // start; delta negative by the removed newline count
+  notify({Change::Kind::erase, byte_offset, byte_len, 0,
+          rope_.byte_to_line_col(byte_offset).first,
+          -static_cast<std::ptrdiff_t>(newlines), old_end.first,
+          old_end.second});
+}
+
+void Document::notify(const Change &change) {
   if (!listener_)
     return;
   if (in_listener_)
@@ -593,12 +595,7 @@ void Document::on_erase(std::size_t byte_offset, std::size_t byte_len,
     ~Guard() { flag = false; }
   } guard{in_listener_};
   in_listener_ = true;
-  // post-edit coordinates: first line still containing the erased range's
-  // start; delta negative by the removed newline count
-  listener_(Change{Change::Kind::erase, byte_offset, byte_len, 0,
-                   rope_.byte_to_line_col(byte_offset).first,
-                   -static_cast<std::ptrdiff_t>(newlines), old_end.first,
-                   old_end.second});
+  listener_(change);
 }
 
 } // namespace otter::document

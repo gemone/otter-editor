@@ -1,6 +1,10 @@
 #include "syntax/syntax.h"
 
+// The dynamic-loading path is POSIX-only; Windows builds compile but stay
+// embedded-grammar-only (the registry compiled into the binary).
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -12,18 +16,34 @@ namespace otter::syntax {
 
 namespace {
 
-std::string find_runtime_query(std::string_view lang) {
+#ifndef _WIN32
+void *lib_open(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+void *lib_sym(void *handle, const char *name) { return dlsym(handle, name); }
+void lib_close(void *handle) { dlclose(handle); }
+#else
+void *lib_open(const char *) { return nullptr; }
+void *lib_sym(void *, const char *) { return nullptr; }
+void lib_close(void *) {}
+#endif
+
+// Search roots shared by the query and grammar-library lookups: an env-var
+// override, the executable's directory, then the working directory.
+std::vector<std::filesystem::path> candidate_roots(const char *env_var) {
   std::vector<std::filesystem::path> roots;
-  if (const char *env = std::getenv("OTTER_RUNTIME_DIR"))
+  if (const char *env = std::getenv(env_var))
     roots.emplace_back(env);
+#ifndef _WIN32
   std::error_code ec;
   const auto exe = std::filesystem::canonical("/proc/self/exe", ec);
-  if (!ec) {
+  if (!ec)
     roots.push_back(exe.parent_path());
-  }
+#endif
   roots.emplace_back(std::filesystem::current_path());
+  return roots;
+}
 
-  for (const auto &root : roots) {
+std::string find_runtime_query(std::string_view lang) {
+  for (const auto &root : candidate_roots("OTTER_RUNTIME_DIR")) {
     const auto f = root / "runtime" / "queries" / lang / "highlights.scm";
     if (std::filesystem::exists(f))
       return f.string();
@@ -35,22 +55,11 @@ void *open_grammar_lib(std::string_view name) {
   const std::string rel = "grammars/lib" + std::string(name) + ".so";
   const std::string plain = "grammars/" + std::string(name) + ".so";
 
-  std::vector<std::filesystem::path> candidates;
-  if (const char *env = std::getenv("OTTER_GRAMMAR_DIR")) {
-    candidates.emplace_back(env);
-  }
-  std::error_code ec;
-  const auto exe = std::filesystem::canonical("/proc/self/exe", ec);
-  if (!ec) {
-    candidates.push_back(exe.parent_path());
-  }
-  candidates.emplace_back(std::filesystem::current_path());
-
-  for (const auto &dir : candidates) {
+  for (const auto &dir : candidate_roots("OTTER_GRAMMAR_DIR")) {
     for (const std::string &file : {rel, plain}) {
       const auto full = dir / file;
       if (std::filesystem::exists(full)) {
-        if (void *h = dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL))
+        if (void *h = lib_open(full.c_str()))
           return h;
       }
     }
@@ -58,20 +67,24 @@ void *open_grammar_lib(std::string_view name) {
   return nullptr;
 }
 
+bool compatible(const TSLanguage *language) {
+  const int version = ts_language_abi_version(language);
+  return version <= TREE_SITTER_LANGUAGE_VERSION &&
+         version >= TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION;
+}
+
 } // namespace
 
 Grammar::~Grammar() {
   if (handle_)
-    dlclose(handle_);
+    lib_close(handle_);
 }
 
 bool Grammar::load(std::string_view name) {
   // Embedded grammars win (default mode); the shared-library path below is
   // the fallback for languages not compiled in.
   if (const TSLanguage *builtin = builtin_grammar(name)) {
-    const int version = ts_language_abi_version(builtin);
-    if (version <= TREE_SITTER_LANGUAGE_VERSION &&
-        version >= TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION) {
+    if (compatible(builtin)) {
       language_ = builtin;
       return true;
     }
@@ -82,19 +95,17 @@ bool Grammar::load(std::string_view name) {
     return false;
 
   const std::string symbol = "tree_sitter_" + std::string(name);
-  void *sym = dlsym(handle_, symbol.c_str());
+  void *sym = lib_sym(handle_, symbol.c_str());
   if (!sym) {
-    dlclose(handle_);
+    lib_close(handle_);
     handle_ = nullptr;
     return false;
   }
   language_ = reinterpret_cast<const TSLanguage *(*)()>(sym)();
 
-  const int version = ts_language_abi_version(language_);
-  if (version > TREE_SITTER_LANGUAGE_VERSION ||
-      version < TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION) {
+  if (!compatible(language_)) {
     language_ = nullptr;
-    dlclose(handle_);
+    lib_close(handle_);
     handle_ = nullptr;
     return false;
   }
@@ -136,6 +147,8 @@ void Syntax_engine::close() {
     ts_query_delete(query_);
     query_ = nullptr;
   }
+  capture_names_.clear();
+  ++generation_; // cached spans belonged to the old tree/query
 }
 
 void Syntax_engine::consume(const document::Change &c,
@@ -170,6 +183,7 @@ void Syntax_engine::consume(const document::Change &c,
   TSTree *next = parse(doc, tree_);
   ts_tree_delete(tree_);
   tree_ = next;
+  ++generation_;
 }
 
 TSTree *Syntax_engine::parse(const document::Document &doc, TSTree *old) {
@@ -216,39 +230,66 @@ bool Syntax_engine::load_query(std::string_view lang) {
   buffer << in.rdbuf();
   query_source_ = buffer.str();
 
-  char err[256] = {0};
   uint32_t err_offset = 0;
   TSQueryError err_type = TSQueryErrorNone;
   query_ = ts_query_new(grammar_.language(), query_source_.c_str(),
                         static_cast<uint32_t>(query_source_.size()),
                         &err_offset, &err_type);
-  if (!query_) {
-    (void)err_type;
+  if (!query_)
     return false;
+
+  // capture names are query-owned; collect them once instead of per frame
+  const uint32_t captures = ts_query_capture_count(query_);
+  capture_names_.clear();
+  capture_names_.reserve(captures);
+  for (uint32_t i = 0; i < captures; ++i) {
+    uint32_t len = 0;
+    const char *nm = ts_query_capture_name_for_id(query_, i, &len);
+    capture_names_.emplace_back(nm, len);
   }
   return true;
 }
 
 std::vector<Span> Syntax_engine::highlight_spans(std::size_t from,
                                                  std::size_t to) {
-  std::vector<Span> out;
   if (!query_ || !tree_ || from >= to)
-    return out;
+    return {};
+
+  // memoized with over-fetch: while the tree is unchanged (wheel ticks,
+  // window events), a request inside the cached range is a slice, not a
+  // query re-run
+  if (generation_ != span_gen_ || from < span_from_ || to > span_to_) {
+    constexpr std::size_t kMargin = 4096; // bytes beyond the view
+    const std::size_t doc_end = ts_node_end_byte(ts_tree_root_node(tree_));
+    rebuild_span_cache(from > kMargin ? from - kMargin : 0,
+                       std::min(to + kMargin, doc_end));
+    span_gen_ = generation_;
+  }
+
+  // clip the cached spans to the requested range
+  std::vector<Span> out;
+  for (const auto &s : span_cache_) {
+    if (s.end_byte <= from)
+      continue;
+    if (s.start_byte >= to)
+      break;
+    out.push_back(
+        {std::max(s.start_byte, from), std::min(s.end_byte, to), s.scope});
+  }
+  return out;
+}
+
+void Syntax_engine::rebuild_span_cache(std::size_t from, std::size_t to) {
+  span_from_ = from;
+  span_to_ = to;
+  span_cache_.clear();
+  if (from >= to)
+    return;
   if (!cursor_)
     cursor_ = ts_query_cursor_new();
   ts_query_cursor_set_byte_range(cursor_, static_cast<uint32_t>(from),
                                  static_cast<uint32_t>(to));
   ts_query_cursor_exec(cursor_, query_, ts_tree_root_node(tree_));
-
-  // capture index -> name (query-owned, valid for the query's lifetime)
-  const uint32_t captures = ts_query_capture_count(query_);
-  std::vector<std::string_view> names;
-  names.reserve(captures);
-  for (uint32_t i = 0; i < captures; ++i) {
-    uint32_t len = 0;
-    const char *nm = ts_query_capture_name_for_id(query_, i, &len);
-    names.emplace_back(nm, len);
-  }
 
   // last-write-wins style map over the range, then compress into spans
   const std::size_t n = to - from;
@@ -273,11 +314,10 @@ std::vector<Span> Syntax_engine::highlight_spans(std::size_t from,
     std::size_t e = b;
     while (e < n && style[e] == style[b])
       ++e;
-    out.push_back(
-        {from + b, from + e, names[static_cast<std::size_t>(style[b])]});
+    span_cache_.push_back({from + b, from + e,
+                           capture_names_[static_cast<std::size_t>(style[b])]});
     b = e;
   }
-  return out;
 }
 
 std::string_view language_for_path(std::string_view path) {

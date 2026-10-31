@@ -141,6 +141,15 @@ int App::run() {
     // (resize events refresh it again below)
     update_geometry();
     bool dirty = false;
+    // file-dialog answers arrive here: async callback -> main loop
+    if (const auto chosen = dialog_.poll()) {
+      if (dialog_intent_ == Dialog_intent::open)
+        load_file(*chosen);
+      else if (dialog_intent_ == Dialog_intent::save_as)
+        save_file_as(*chosen);
+      dialog_intent_ = Dialog_intent::none;
+      dirty = true;
+    }
     for (;;) {
       if (!handle_event(event)) {
         running = false;
@@ -184,6 +193,12 @@ bool App::load_file(const std::string &path) {
 }
 
 void App::save_file() {
+  if (!session_.has_path()) {
+    // nothing to save over yet: route through save-as
+    dialog_intent_ = Dialog_intent::save_as;
+    dialog_.show_save(*window_);
+    return;
+  }
   try {
     session_.save(doc_.text_in_range(0, doc_.byte_length()));
   } catch (const std::exception &e) {
@@ -409,8 +424,17 @@ bool App::handle_event(const sdl::Event &event) {
       case 'v': // paste: the text-input path replaces any selection
         caret_moved = editor_.on_text_input(sdl::clipboard_text());
         break;
-      case 's': // save (ctrl+shift+s = save as, arrives with the dialog)
-        save_file();
+      case 's':
+        if (event.key_shift) { // save as: the dialog answers via the loop
+          dialog_intent_ = Dialog_intent::save_as;
+          dialog_.show_save(*window_);
+        } else {
+          save_file();
+        }
+        break;
+      case 'o': // open: same dialog path
+        dialog_intent_ = Dialog_intent::open;
+        dialog_.show_open(*window_);
         break;
       case 'z': // undo; ctrl+shift+z redoes
         caret_moved = event.key_shift ? editor_.redo() : editor_.undo();

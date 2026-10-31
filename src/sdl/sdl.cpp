@@ -2,6 +2,7 @@
 // is confined to this translation unit; the public surface is sdl.h.
 
 #include <SDL3/SDL_clipboard.h>
+#include <SDL3/SDL_dialog.h>
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_filesystem.h>
@@ -359,6 +360,40 @@ Renderer Window::renderer() const { return Renderer(renderer_); }
 
 void Window::set_title(std::string_view title) {
   SDL_SetWindowTitle(window_, std::string(title).c_str());
+}
+
+void File_dialog::callback(void *userdata, const char *const *filelist, int) {
+  // canceled -> an empty list; error -> a null list: both mean "no path"
+  std::string path;
+  if (filelist && filelist[0])
+    path = filelist[0];
+  static_cast<File_dialog *>(userdata)->deliver(std::move(path));
+}
+
+void File_dialog::deliver(std::string path) {
+  const std::lock_guard lock(mutex_);
+  pending_ = true;
+  path_ = std::move(path);
+}
+
+void File_dialog::show_open(const Window &window) {
+  SDL_ShowOpenFileDialog(callback, this, window.window_, nullptr, 0, nullptr,
+                         false);
+}
+
+void File_dialog::show_save(const Window &window) {
+  SDL_ShowSaveFileDialog(callback, this, window.window_, nullptr, 0, nullptr);
+}
+
+std::optional<std::string> File_dialog::poll() {
+  const std::lock_guard lock(mutex_);
+  if (!pending_)
+    return std::nullopt;
+  pending_ = false;
+  std::string path = std::move(path_);
+  if (path.empty()) // canceled or failed: consumed, nothing to do
+    return std::nullopt;
+  return path;
 }
 
 void Window::start_text_input() { SDL_StartTextInput(window_); }

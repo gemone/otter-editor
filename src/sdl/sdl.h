@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -169,8 +171,38 @@ public:
   std::pair<int, int> size() const; // client width, height
 
 private:
+  friend class File_dialog; // the dialog needs the raw window handle
   SDL_Window *window_ = nullptr;
   SDL_Renderer *renderer_ = nullptr;
+};
+
+// Asynchronous file dialog (SDL3 ships no blocking variant). The callback
+// may run on any thread; results are marshalled through a mutex and
+// delivered by poll() from the main loop — never touched from the callback
+// beyond the hand-off.
+class File_dialog {
+public:
+  File_dialog() = default;
+  ~File_dialog() = default;
+
+  File_dialog(const File_dialog &) = delete;
+  File_dialog &operator=(const File_dialog &) = delete;
+
+  void show_open(const Window &window);
+  void show_save(const Window &window);
+
+  // The chosen path, or nullopt when nothing is pending. A canceled or
+  // failed dialog (empty list / null list) is consumed and also yields
+  // nullopt.
+  std::optional<std::string> poll();
+
+private:
+  static void callback(void *userdata, const char *const *filelist, int filter);
+  void deliver(std::string path);
+
+  std::mutex mutex_;
+  bool pending_ = false;
+  std::string path_;
 };
 
 class Font {

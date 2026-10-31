@@ -69,6 +69,10 @@ private:
   std::size_t gutter_capacity_ = 9;
 
   file::File_session session_;
+  sdl::File_dialog dialog_;
+  // What a pending dialog answer means once it arrives.
+  enum class Dialog_intent { none, open, save_as };
+  Dialog_intent dialog_intent_ = Dialog_intent::none;
   // Title text tracks the modified flag's EDGES (SDL_SetWindowTitle on
   // every frame can flicker); true here means "title shows the dot".
   bool title_dirty_ = false;

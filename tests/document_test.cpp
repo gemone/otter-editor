@@ -198,3 +198,26 @@ TEST_CASE("fuzzy against string") {
 
   compare(doc, shadow);
 }
+
+TEST_CASE("set_text replaces content, fires events, resets modified") {
+  Document doc;
+  doc.insert(0, "old content\nsecond");
+
+  std::vector<Change> events;
+  doc.set_change_listener([&events](const Change &c) { events.push_back(c); });
+
+  doc.set_text("new\nlines\n");
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "new\nlines\n");
+  CHECK(doc.line_count() == 3);
+  REQUIRE(events.size() == 2); // erase-all then insert-all
+  CHECK(events[0].kind == Change::Kind::erase);
+  CHECK(events[0].old_len == 18);
+  CHECK(events[1].kind == Change::Kind::insert);
+  CHECK(events[1].new_len == 10);
+  CHECK(doc.modified() == false); // fresh content is clean
+
+  doc.insert(0, "x");
+  CHECK(doc.modified());
+  doc.mark_clean();
+  CHECK_FALSE(doc.modified());
+}

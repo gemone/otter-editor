@@ -92,6 +92,15 @@ public:
   // write
   void insert(std::size_t byte_offset, std::string_view text);
   void erase(std::size_t byte_offset, std::size_t byte_len);
+  // Replace the whole content. Fires the same change events as an
+  // erase-all plus insert-all, so caches and the syntax engine follow;
+  // the caller resets cursor and viewport around it.
+  void set_text(std::string_view text);
+
+  // Dirty-vs-disk flag: every edit sets it; set_text (freshly loaded
+  // content) and mark_clean after a successful save clear it.
+  bool modified() const { return modified_; }
+  void mark_clean() { modified_ = false; }
 
   // search
   std::size_t byte_length() const;
@@ -127,6 +136,7 @@ private:
   Rope rope_;
   Change_listener listener_;
   bool in_listener_ = false;
+  bool modified_ = false;
 
   struct Marker {
     std::size_t byte_offset;

@@ -510,6 +510,7 @@ std::string Rope::substring(std::size_t byte_start,
 
 void Document::insert(std::size_t byte_offset, std::string_view text) {
   rope_.insert(byte_offset, text);
+  modified_ = true;
   on_insert(
       byte_offset, text.size(),
       static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n')));
@@ -521,9 +522,19 @@ void Document::erase(std::size_t byte_offset, std::size_t byte_len) {
   const auto old_end = rope_.byte_to_line_col(byte_offset + byte_len);
   const std::size_t lines_before = rope_.line_count();
   rope_.erase(byte_offset, byte_len);
+  modified_ = true;
   // removed newline count, without materializing the erased range
   const std::size_t newlines = lines_before - rope_.line_count();
   on_erase(byte_offset, byte_len, newlines, old_end);
+}
+
+void Document::set_text(std::string_view text) {
+  const std::size_t old = rope_.byte_length();
+  if (old)
+    erase(0, old); // fires the change pipeline, invalidates caches
+  if (!text.empty())
+    insert(0, text);
+  modified_ = false; // freshly loaded content starts clean
 }
 
 std::size_t Document::byte_length() const { return rope_.byte_length(); }

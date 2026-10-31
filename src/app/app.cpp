@@ -206,6 +206,21 @@ void App::draw() {
   const bool selected = editor_.has_selection();
 
   backend_->clear({30, 30, 30, 255});
+
+  // chrome under the text: gutter panel + separator, then the current
+  // line's band (text area only — the gutter keeps its own background)
+  const float win_w = static_cast<float>(window_->size().first);
+  backend_->draw_rect(0.0f, 0.0f, layout_.gutter_width, layout_.status_top,
+                      kPanelBg);
+  backend_->draw_rect(layout_.gutter_width, 0.0f, 1.0f, layout_.status_top,
+                      kSeparator);
+  if (cur.line() >= first_line && cur.line() - first_line < visible) {
+    const float hl_y = layout_.content_top +
+                       static_cast<float>(cur.line() - first_line) * line_h;
+    backend_->draw_rect(layout_.text_left, hl_y, win_w - layout_.text_left,
+                        line_h, kCurrentLineBg);
+  }
+
   std::size_t next_span = 0; // spans are sorted: advance, never rescan
   for (std::size_t i = 0; i < visible; ++i) {
     const float y = kMargin + static_cast<float>(i) * line_h;
@@ -213,20 +228,28 @@ void App::draw() {
     const std::size_t ls = viewport_.line_offset(first_line + i);
     const std::size_t le = ls + text.size();
 
+    // line number, right-aligned in the gutter; the caret's line is
+    // brighter so the gutter and the current-line band echo each other
+    const std::string number = std::to_string(first_line + i + 1);
+    const float number_w = backend_->measure_text(number);
+    backend_->draw_text(layout_.gutter_width - kGutterPad - number_w, y, number,
+                        first_line + i == cur.line() ? kLineNoCurFg
+                                                     : kLineNoFg);
+
     // selection background under the text; the trailing '\n' of a
     // full-line selection is deliberately not painted
     if (selected && sel.second > ls && sel.first < le) {
       const std::size_t cs = std::max(sel.first, ls);
       const std::size_t ce = std::min(sel.second, le);
       const float x0 =
-          kMargin + backend_->measure_text(text.substr(0, cs - ls));
+          layout_.text_left + backend_->measure_text(text.substr(0, cs - ls));
       const float x1 =
           x0 + backend_->measure_text(text.substr(cs - ls, ce - cs));
       backend_->draw_rect(x0, y, x1 - x0, line_h, kSelectionColor);
     }
 
     // draw the line as colored segments; uncovered gaps in default color
-    float x = kMargin;
+    float x = layout_.text_left;
     std::size_t pos = ls;
     while (next_span < spans.size() && spans[next_span].end_byte <= ls)
       ++next_span;
@@ -266,7 +289,7 @@ void App::draw() {
       caret_width_ =
           backend_->measure_text(line.substr(0, caret_byte - line_start));
     }
-    const float caret_x = kMargin + caret_width_;
+    const float caret_x = layout_.text_left + caret_width_;
     const float caret_y =
         kMargin + static_cast<float>(cur.line() - first_line) * line_h;
     backend_->draw_rect(caret_x, caret_y, 2.0f, line_h, {235, 235, 120, 255});
@@ -398,7 +421,8 @@ std::size_t App::byte_at(float x, float y) {
   // is fine: negative rows clamp to 0 anyway); rows past the content
   // clamp onto the last line, so bottom-margin clicks land there
   const float line_h = backend_->line_height();
-  const auto row = static_cast<std::ptrdiff_t>((y - kMargin) / line_h);
+  const auto row =
+      static_cast<std::ptrdiff_t>((y - layout_.content_top) / line_h);
   const auto max_row = static_cast<std::ptrdiff_t>(doc_.line_count() - 1 -
                                                    viewport_.first_line());
   const std::size_t line = viewport_.first_line() +
@@ -410,7 +434,9 @@ std::size_t App::byte_at(float x, float y) {
   // whose left half was clicked, past the end it sits at end-of-line
   const std::size_t ls = viewport_.line_offset(line);
   const std::string_view text = viewport_.line_text(line);
-  float px = x - kMargin;
+  // clicks left of the text (gutter or the gap behind the text) clamp to
+  // column 0 naturally: a non-positive offset stops the walk immediately
+  float px = x - layout_.text_left;
   std::size_t byte = 0;
   while (px > 0.0f && byte < text.size()) {
     std::size_t next = byte + 1;
@@ -429,6 +455,17 @@ std::size_t App::byte_at(float x, float y) {
 void App::update_geometry() {
   const float line_h = backend_->line_height();
   const int win_h = window_->size().second;
+  // the gutter tracks the line count's digit count and only ever grows:
+  // crossing 9->10 or 99->100 widens it once, never back
+  while (doc_.line_count() > gutter_capacity_)
+    gutter_capacity_ *= 10;
+  std::size_t digits = 1;
+  for (std::size_t cap = gutter_capacity_; cap >= 10; cap /= 10)
+    ++digits;
+  // measure_text("0") + breathing room on both sides
+  layout_.gutter_width =
+      static_cast<float>(digits) * backend_->measure_text("0") + kGutterPad +
+      4.0f;
   layout_.content_top = kMargin;
   layout_.status_top = static_cast<float>(win_h) - kStatusHeight;
   layout_.content_bottom = layout_.status_top - kBottomPad;

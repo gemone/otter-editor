@@ -426,6 +426,70 @@ TEST_CASE("viewport scroll clamps and follows the cursor") {
   CHECK(vp.first_line() == 58);
 }
 
+TEST_CASE("undo: typing bursts merge, enter breaks groups") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("a");
+  editor.on_text_input("b");
+  editor.on_text_input("日");
+  compare(editor, "ab日", 5);
+  CHECK(editor.undo()); // the whole burst is one step
+  compare(editor, "", 0);
+  CHECK_FALSE(editor.undo()); // nothing left
+  CHECK(editor.redo());
+  compare(editor, "ab日", 5);
+
+  // enter is its own step: undo removes only the post-enter burst
+  editor.on_key_action(Key_action::enter);
+  editor.on_text_input("c");
+  editor.on_text_input("d");
+  compare(editor, "ab日\ncd", 8);
+  CHECK(editor.undo());
+  compare(editor, "ab日\n", 6);
+  CHECK(editor.undo());
+  compare(editor, "ab日", 5);
+}
+
+TEST_CASE("undo: line join and selection replace roll back in one step") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\nbeta");
+  editor.on_click(6);                          // (1,0)
+  editor.on_key_action(Key_action::backspace); // join the lines
+  compare(editor, "alphabeta", 5);
+  CHECK(editor.undo());
+  compare(editor, "alpha\nbeta", 6); // caret back at the junction
+  CHECK(editor.redo());
+  compare(editor, "alphabeta", 5);
+
+  // selection replace = erase + insert, undone together
+  editor.on_click(0);
+  editor.on_click(9, /*extend=*/true); // everything
+  editor.on_text_input("X");
+  compare(editor, "X", 1);
+  CHECK(editor.undo());
+  compare(editor, "alphabeta", 9); // pre-selection caret
+  CHECK(editor.redo());
+  compare(editor, "X", 1);
+}
+
+TEST_CASE("undo: a new edit clears the redo stack; reset clears history") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("a");
+  CHECK(editor.undo());
+  compare(editor, "", 0);
+  editor.on_text_input("b"); // invalidates the redo of "a"
+  CHECK_FALSE(editor.redo());
+  CHECK(editor.undo());
+  compare(editor, "", 0);
+
+  editor.on_text_input("z");
+  editor.reset();
+  CHECK_FALSE(editor.undo());
+  CHECK_FALSE(editor.redo());
+}
+
 TEST_CASE("fuzzy against string shadow") {
   Document doc;
   Editor editor(doc);
@@ -436,10 +500,75 @@ TEST_CASE("fuzzy against string shadow") {
   // selection mirror: anchor byte + flag, updated in lockstep with Editor
   std::size_t anchor = 0;
   bool selecting = false;
+  // undo mirror: same group rules as Editor (record/close/undo/redo)
+  struct FEdit {
+    bool inserted;
+    std::size_t byte;
+    std::string text;
+  };
+  struct FGroup {
+    std::vector<FEdit> edits;
+    std::size_t cbefore = 0;
+    std::size_t cafter = 0;
+    bool open = false;
+  };
+  std::vector<FGroup> ustack, rstack;
+  const auto srec = [&](bool inserted, std::size_t byte, std::string text) {
+    rstack.clear();
+    if (ustack.empty() || !ustack.back().open) {
+      FGroup g;
+      g.cbefore = cursor;
+      g.open = true;
+      ustack.push_back(std::move(g));
+    }
+    ustack.back().edits.push_back({inserted, byte, std::move(text)});
+  };
+  const auto sclose = [&] {
+    if (!ustack.empty() && ustack.back().open) {
+      ustack.back().open = false;
+      ustack.back().cafter = cursor;
+    }
+  };
+  const auto shadow_undo = [&]() -> bool {
+    sclose();
+    if (ustack.empty())
+      return false;
+    FGroup g = std::move(ustack.back());
+    ustack.pop_back();
+    for (auto it = g.edits.rbegin(); it != g.edits.rend(); ++it) {
+      if (it->inserted)
+        shadow.erase(it->byte, it->text.size());
+      else
+        shadow.insert(it->byte, it->text);
+    }
+    cursor = g.cbefore;
+    selecting = false;
+    g.open = false;
+    rstack.push_back(std::move(g));
+    return true;
+  };
+  const auto shadow_redo = [&]() -> bool {
+    sclose();
+    if (rstack.empty())
+      return false;
+    FGroup g = std::move(rstack.back());
+    rstack.pop_back();
+    for (const auto &e : g.edits) {
+      if (e.inserted)
+        shadow.insert(e.byte, e.text);
+      else
+        shadow.erase(e.byte, e.text.size());
+    }
+    cursor = g.cafter;
+    selecting = false;
+    ustack.push_back(std::move(g));
+    return true;
+  };
   const auto sel_erase = [&] {
     if (!selecting || anchor == cursor)
       return false;
     const std::size_t first = std::min(anchor, cursor);
+    srec(false, first, shadow.substr(first, std::max(anchor, cursor) - first));
     shadow.erase(first, std::max(anchor, cursor) - first);
     cursor = first;
     selecting = false;
@@ -454,16 +583,23 @@ TEST_CASE("fuzzy against string shadow") {
                               Key_action::enter,     Key_action::tab};
 
   for (int step = 0; step < 1500; ++step) {
-    if (std::uniform_int_distribution<int>(0, 9)(rng) < 4) {
+    const int what = std::uniform_int_distribution<int>(0, 9)(rng);
+    if (what < 4) {
       // text input
       const std::string_view text =
           kInput[std::uniform_int_distribution<std::size_t>(0, 5)(rng)];
+      const bool breaks = text.find('\n') != std::string_view::npos;
+      if (breaks)
+        sclose();
       sel_erase();
       selecting = false; // mirror: edits collapse even an empty selection
       editor.on_text_input(text);
+      srec(true, cursor, std::string(text));
       shadow.insert(cursor, text);
       cursor += text.size();
-    } else {
+      if (breaks)
+        sclose();
+    } else if (what < 7) {
       // key action (shift-held variants exercise selection extending)
       const Key_action key =
           kKeys[std::uniform_int_distribution<std::size_t>(0, 9)(rng)];
@@ -474,6 +610,7 @@ TEST_CASE("fuzzy against string shadow") {
                            key == Key_action::down || key == Key_action::home ||
                            key == Key_action::end;
       if (is_move) {
+        sclose(); // movements end the typing burst
         if (extend) {
           if (!selecting) {
             selecting = true;
@@ -522,40 +659,64 @@ TEST_CASE("fuzzy against string shadow") {
         break;
       }
       case Key_action::backspace:
+        sclose();
         if (!sel_erase() && cursor > 0) {
           const std::size_t prev = shadow::retreat(shadow, cursor);
+          srec(false, prev, shadow.substr(prev, cursor - prev));
           shadow.erase(prev, cursor - prev);
           cursor = prev;
         }
         selecting = false;
+        sclose();
         break;
       case Key_action::del: {
+        sclose();
         if (sel_erase()) {
           selecting = false;
+          sclose();
           break;
         }
         const std::size_t line = shadow::line_of(shadow, cursor);
         const bool at_eol =
             shadow::col_of(shadow, cursor) == shadow::line_len(shadow, line);
-        if (at_eol && line + 1 < shadow::lines(shadow))
+        if (at_eol && line + 1 < shadow::lines(shadow)) {
+          srec(false, cursor, "\n");
           shadow.erase(cursor, 1); // the '\n'
-        else if (!at_eol)
+        } else if (!at_eol) {
+          srec(false, cursor,
+               shadow.substr(cursor, shadow::advance(shadow, cursor) - cursor));
           shadow.erase(cursor, shadow::advance(shadow, cursor) - cursor);
+        }
+        selecting = false;
+        sclose();
         break;
       }
       case Key_action::enter:
+        sclose();
         sel_erase();
         selecting = false;
+        srec(true, cursor, "\n");
         shadow.insert(cursor, "\n");
         ++cursor;
+        sclose();
         break;
-      case Key_action::tab:
+      case Key_action::tab: // merges like typing: no close
         sel_erase();
         selecting = false;
+        srec(true, cursor, "    ");
         shadow.insert(cursor, "    ");
         cursor += 4;
         break;
       }
+    } else if (what < 9) {
+      // undo (return values must agree: stack depths stay in lockstep)
+      const bool e = editor.undo();
+      const bool s = shadow_undo();
+      CHECK(e == s);
+    } else {
+      const bool e = editor.redo();
+      const bool s = shadow_redo();
+      CHECK(e == s);
     }
 
     compare(editor, shadow, cursor);

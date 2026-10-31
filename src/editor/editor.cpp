@@ -120,15 +120,24 @@ Editor::Editor(document::Document &doc) : doc_(doc) {}
 bool Editor::on_text_input(std::string_view text) {
   if (text.empty())
     return false;
+  // a newline-carrying input (enter, multi-line paste) is its own undo
+  // step; plain typing merges into the open group
+  const bool breaks = text.find('\n') != std::string_view::npos;
+  if (breaks)
+    close_group();
   erase_selection(); // no-op without a selection
   const std::size_t byte = cursor_.byte_offset(doc_);
+  record(true, byte, std::string(text));
   doc_.insert(byte, text);
   place_cursor(cursor_, doc_, byte + text.size());
   collapse(); // the anchor must never outlive an edit
+  if (breaks)
+    close_group();
   return true;
 }
 
 bool Editor::on_click(std::size_t byte_offset, bool extend) {
+  close_group(); // pointer placements end the typing burst
   const auto before = selection_range();
   const std::size_t before_caret = cursor_.byte_offset(doc_);
   if (extend) {
@@ -148,6 +157,7 @@ bool Editor::on_click(std::size_t byte_offset, bool extend) {
 }
 
 bool Editor::on_double_click(std::size_t byte_offset) {
+  close_group(); // pointer placements end the typing burst
   const auto [line, col] = doc_.offset_to_line_col(byte_offset);
   const std::string text = doc_.line_at(line);
   if (text.empty())
@@ -173,6 +183,7 @@ bool Editor::on_double_click(std::size_t byte_offset) {
 }
 
 bool Editor::on_triple_click(std::size_t byte_offset) {
+  close_group();
   const auto [line, col] = doc_.offset_to_line_col(byte_offset);
   const std::size_t start = doc_.byte_offset_of_line(line);
   // include the trailing '\n' so deleting the selection removes the line
@@ -189,6 +200,7 @@ bool Editor::on_key_action(Key_action key, bool extend) {
   // movements: shift extends (anchor fixed at the selection start), plain
   // moves collapse; mutations route through erase_selection
   const auto prepare_move = [&] {
+    close_group(); // moving ends the typing burst
     if (extend) {
       if (!selecting_) {
         selecting_ = true;
@@ -226,41 +238,54 @@ bool Editor::on_key_action(Key_action key, bool extend) {
     return true;
 
   case Key_action::backspace: {
-    if (erase_selection())
+    close_group(); // deletions never merge with the typing burst
+    if (erase_selection()) {
+      close_group();
       return true;
+    }
     if (cursor_.char_col() > 0) {
       // erase the character before the cursor
       const std::size_t byte_end = cursor_.byte_offset(doc_);
       const std::size_t byte_start =
           doc_.char_to_byte(doc_.byte_to_char(byte_end) - 1);
+      record(false, byte_start, doc_.text_in_range(byte_start, byte_end));
       doc_.erase(byte_start, byte_end - byte_start);
       cursor_.move_left(doc_);
     } else if (cursor_.line() > 0) {
       // at line start: join with the previous line by erasing the '\n'
       const std::size_t line_start = doc_.line_col_to_offset(cursor_.line(), 0);
       const std::size_t prev_len = line_chars(doc_, cursor_.line() - 1);
+      record(false, line_start - 1, "\n");
       doc_.erase(line_start - 1, 1);
       cursor_.set(cursor_.line() - 1, prev_len); // rest at the junction
     }
     collapse();
+    close_group();
     return true;
   }
 
   case Key_action::del: {
-    if (erase_selection())
+    close_group();
+    if (erase_selection()) {
+      close_group();
       return true;
+    }
     const std::size_t len = line_chars(doc_, cursor_.line());
     if (cursor_.char_col() < len) {
       // erase the character under the cursor
       const std::size_t byte_start = cursor_.byte_offset(doc_);
       const std::size_t byte_end =
           doc_.char_to_byte(doc_.byte_to_char(byte_start) + 1);
+      record(false, byte_start, doc_.text_in_range(byte_start, byte_end));
       doc_.erase(byte_start, byte_end - byte_start);
     } else if (cursor_.line() + 1 < doc_.line_count()) {
       // at end of line: join with the next line by erasing the '\n'
-      doc_.erase(cursor_.byte_offset(doc_), 1);
+      const std::size_t byte = cursor_.byte_offset(doc_);
+      record(false, byte, "\n");
+      doc_.erase(byte, 1);
     }
     collapse();
+    close_group();
     return true;
   }
 
@@ -277,6 +302,8 @@ bool Editor::on_key_action(Key_action key, bool extend) {
 void Editor::reset() {
   cursor_.set(0, 0);
   collapse();
+  undo_.clear();
+  redo_.clear();
 }
 
 // -- selection ---------------------------------------------------------------
@@ -298,6 +325,8 @@ bool Editor::erase_selection() {
   if (!has_selection())
     return false;
   const auto [first, second] = selection_range();
+  // keep the removed text so undo can put it back
+  record(false, first, doc_.text_in_range(first, second));
   doc_.erase(first, second - first);
   place_cursor(cursor_, doc_, first);
   collapse();
@@ -320,7 +349,72 @@ bool Editor::copy_selection(std::string &out) const {
 bool Editor::cut_selection(std::string &out) {
   if (!copy_selection(out))
     return false;
+  close_group(); // a cut is one standalone undo step
   erase_selection();
+  close_group();
+  return true;
+}
+
+// -- undo/redo ----------------------------------------------------------------
+
+void Editor::record(bool inserted, std::size_t byte, std::string text) {
+  if (replaying_)
+    return;
+  redo_.clear(); // a new edit invalidates the redo stack
+  if (undo_.empty() || !undo_.back().open) {
+    Group group;
+    group.caret_before = cursor_.byte_offset(doc_); // pre-edit by contract
+    group.open = true;
+    undo_.push_back(std::move(group));
+  }
+  undo_.back().edits.push_back({inserted, byte, std::move(text)});
+}
+
+void Editor::close_group() {
+  if (!undo_.empty() && undo_.back().open) {
+    undo_.back().open = false;
+    undo_.back().caret_after = cursor_.byte_offset(doc_);
+  }
+}
+
+bool Editor::undo() {
+  close_group();
+  if (undo_.empty())
+    return false;
+  Group group = std::move(undo_.back());
+  undo_.pop_back();
+  replaying_ = true;
+  for (auto it = group.edits.rbegin(); it != group.edits.rend(); ++it) {
+    if (it->inserted)
+      doc_.erase(it->byte, it->text.size());
+    else
+      doc_.insert(it->byte, it->text);
+  }
+  replaying_ = false;
+  place_cursor(cursor_, doc_, group.caret_before);
+  collapse();
+  group.open = false;
+  redo_.push_back(std::move(group));
+  return true;
+}
+
+bool Editor::redo() {
+  close_group();
+  if (redo_.empty())
+    return false;
+  Group group = std::move(redo_.back());
+  redo_.pop_back();
+  replaying_ = true;
+  for (const auto &e : group.edits) {
+    if (e.inserted)
+      doc_.insert(e.byte, e.text);
+    else
+      doc_.erase(e.byte, e.text.size());
+  }
+  replaying_ = false;
+  place_cursor(cursor_, doc_, group.caret_after);
+  collapse();
+  undo_.push_back(std::move(group));
   return true;
 }
 

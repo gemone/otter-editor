@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "document/document.h"
 
@@ -87,6 +88,15 @@ public:
   // Copy, then remove the selection (the caret lands at its start).
   bool cut_selection(std::string &out);
 
+  // -- undo/redo ------------------------------------------------------------
+  // One undo step = one user action: consecutive typing merges into a
+  // single step (an IME/keyboard burst), while enter, backspace, del,
+  // cut and any cursor move start fresh steps. Undo/redo collapse the
+  // selection and restore the caret (selections do not survive undo).
+  // False when there is nothing to undo/redo.
+  bool undo();
+  bool redo();
+
   document::Document &document() { return doc_; }
   const document::Document &document() const { return doc_; }
   const Cursor &cursor() const { return cursor_; }
@@ -101,10 +111,36 @@ private:
   // counts too).
   void collapse();
 
+  // -- undo history ---------------------------------------------------------
+  // One primitive change: "inserted text at byte" (undo erases it) or
+  // "removed text from byte" (undo reinserts it).
+  struct Edit {
+    bool inserted;
+    std::size_t byte;
+    std::string text;
+  };
+  // One user action: a selection replace is an erase plus an insert that
+  // undo rolls back together, in reverse order.
+  struct Group {
+    std::vector<Edit> edits;
+    std::size_t caret_before = 0; // caret byte before the group's first edit
+    std::size_t caret_after = 0;  // captured when the group closes (redo spot)
+    bool open = false;            // further typing merges into this group
+  };
+  // Record one primitive change; call BEFORE the document mutation (the
+  // pre-edit caret anchors a fresh group). No-ops while undo/redo replay,
+  // and clears the redo stack (a new edit invalidates it).
+  void record(bool inserted, std::size_t byte, std::string text);
+  // Seal the open group (movements, clicks, backspace/del/cut, undo).
+  void close_group();
+
   document::Document &doc_;
   Cursor cursor_;
   Cursor anchor_ = cursor_; // selection start; mirrors the caret when idle
   bool selecting_ = false;
+  std::vector<Group> undo_;
+  std::vector<Group> redo_;
+  bool replaying_ = false; // undo/redo doc writes bypass the history
 };
 
 } // namespace otter::editor

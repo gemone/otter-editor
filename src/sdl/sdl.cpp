@@ -247,12 +247,13 @@ void push_key(Key key, bool shift, bool ctrl) {
   SDL_PushEvent(&event);
 }
 
-void push_ctrl_key(char letter) {
+void push_ctrl_key(char letter, bool shift) {
   SDL_Event event;
   SDL_zero(event);
   event.type = SDL_EVENT_KEY_DOWN;
   event.key.key = static_cast<SDL_Keycode>(letter);
-  event.key.mod = SDL_KMOD_CTRL;
+  event.key.mod =
+      static_cast<SDL_Keymod>(SDL_KMOD_CTRL | (shift ? SDL_KMOD_SHIFT : 0));
   SDL_PushEvent(&event);
 }
 

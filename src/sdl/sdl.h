@@ -117,8 +117,9 @@ void push_mouse_button(float x, float y, int clicks = 1, bool down = true);
 // drag path; bare motion is dropped by translation).
 void push_mouse_motion(float x, float y);
 void push_key(Key key, bool shift = false, bool ctrl = false);
-// Test seam: synthetic ctrl+letter press (clipboard-style bindings).
-void push_ctrl_key(char letter);
+// Test seam: synthetic ctrl+letter press (clipboard-style bindings);
+// shift covers ctrl+shift+z-style chords.
+void push_ctrl_key(char letter, bool shift = false);
 void push_quit();
 
 struct Rgba {

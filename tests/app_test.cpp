@@ -297,6 +297,46 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   CHECK(full_text(app4.document()) == "foo bar baz\nsecond line\n");
 }
 
+TEST_CASE("undo/redo through the event loop") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_undo_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar baz\nsecond line\n";
+  }
+
+  // cut the dragged line, then undo restores it
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_mouse_motion(2000.0f, 45.0f);
+  otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_ctrl_key('z');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "foo bar baz\nsecond line\n");
+
+  // ...and ctrl+shift+z (redo) removes it again
+  App app2;
+  REQUIRE(app2.load_file(path));
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_mouse_motion(2000.0f, 45.0f);
+  otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_ctrl_key('z');
+  otter::sdl::push_ctrl_key('z', /*shift=*/true); // redo
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(full_text(app2.document()) == "\nsecond line\n");
+
+  // redo on a fresh document is a no-op
+  App app3;
+  REQUIRE(app3.load_file(path));
+  otter::sdl::push_ctrl_key('y');
+  otter::sdl::push_quit();
+  REQUIRE(app3.run() == 0);
+  CHECK(full_text(app3.document()) == "foo bar baz\nsecond line\n");
+}
+
 TEST_CASE("load_file replaces the document and skips the demo seed") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_load_test.txt";

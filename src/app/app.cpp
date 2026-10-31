@@ -294,6 +294,12 @@ bool App::handle_event(const sdl::Event &event) {
       case 'v': // paste: the text-input path replaces any selection
         caret_moved = editor_.on_text_input(sdl::clipboard_text());
         break;
+      case 'z': // undo; ctrl+shift+z redoes
+        caret_moved = event.key_shift ? editor_.redo() : editor_.undo();
+        break;
+      case 'y':
+        caret_moved = editor_.redo();
+        break;
       default:
         break; // unbound ctrl combo: swallow, never insert junk
       }

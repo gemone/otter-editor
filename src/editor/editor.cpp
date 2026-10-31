@@ -117,6 +117,10 @@ std::size_t Cursor::byte_offset(const document::Document &doc) const {
 
 Editor::Editor(document::Document &doc) : doc_(doc) {}
 
+Editor_state Editor::state() const {
+  return {cursor_.line(), cursor_.char_col(), doc_.line_count()};
+}
+
 bool Editor::on_text_input(std::string_view text) {
   if (text.empty())
     return false;

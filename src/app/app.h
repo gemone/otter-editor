@@ -38,12 +38,28 @@ public:
   editor::Viewport &viewport() { return viewport_; }
 
 private:
+  // Window layout: the content area (gutter + text) between the top
+  // margin and the status bar. Recomputed each loop iteration, before
+  // events, so clicks and rendering share one geometry.
+  struct Layout {
+    float gutter_width = 0.0f; // line-number gutter, [0, gutter_width)
+    float content_top = 0.0f;  // first text row's y
+    float content_bottom = 0.0f;
+    float status_top = 0.0f; // status bar's top y
+    float text_left = 0.0f;  // first text column's x (gutter + margin)
+  };
+
   bool handle_event(const sdl::Event &event);
   void draw();
   void update_geometry();
   // Pixel position -> byte offset of the caret position under it (the
   // shared math behind clicks, double/triple picks and drag motion).
   std::size_t byte_at(float x, float y);
+
+  Layout layout_;
+  // Lines the gutter can number with its current digit count; grows only
+  // (crossing 9->10, 99->100 widens it once, it never narrows back).
+  std::size_t gutter_capacity_ = 9;
 
   // Wheel accumulation: high-precision devices deliver fractional
   // wheel_y; whole lines scroll, the remainder persists across events

@@ -52,6 +52,15 @@ enum class Key_action {
   tab,
 };
 
+// Editor snapshot for display surfaces (status bar now, the Lua facade
+// later): caret position plus the document shape. Extending this means
+// adding fields, not new accessors.
+struct Editor_state {
+  std::size_t cursor_line = 0;
+  std::size_t cursor_char_col = 0;
+  std::size_t line_count = 1;
+};
+
 class Editor {
 public:
   explicit Editor(document::Document &doc);
@@ -100,6 +109,10 @@ public:
   document::Document &document() { return doc_; }
   const document::Document &document() const { return doc_; }
   const Cursor &cursor() const { return cursor_; }
+
+  // Display snapshot (cursor line/col and line count; 1-based rendering
+  // is the caller's job).
+  Editor_state state() const;
 
 private:
   // Remove the selection and place the caret at its start; false when

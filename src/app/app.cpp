@@ -15,6 +15,12 @@ namespace {
 
 // Blank space around the text on all sides (draw + row-count math).
 constexpr float kMargin = 40.0f;
+// Status bar: a fixed-height strip at the bottom; the content area ends
+// a little above it so the last row does not touch it.
+constexpr float kStatusHeight = 24.0f;
+constexpr float kBottomPad = 10.0f;
+// Line-number gutter: digits right-align at gutter_width - kGutterPad.
+constexpr float kGutterPad = 8.0f;
 
 std::string default_font_path() {
   return sdl::base_path() + OTTER_DEFAULT_FONT;
@@ -79,6 +85,16 @@ render::Color scope_color(std::string_view scope) {
     return {86, 182, 194, 255}; // cyan
   return {208, 208, 208, 255};
 }
+
+// Chrome colors: panels (gutter, status bar) sit slightly darker than
+// the text background; the current line gets a solid, slightly brighter
+// band (no translucency needed).
+constexpr render::Color kPanelBg{24, 24, 24, 255};
+constexpr render::Color kCurrentLineBg{45, 45, 45, 255};
+constexpr render::Color kLineNoFg{120, 120, 120, 255};
+constexpr render::Color kLineNoCurFg{208, 208, 208, 255};
+constexpr render::Color kStatusFg{170, 170, 170, 255};
+constexpr render::Color kSeparator{52, 52, 52, 255};
 
 } // namespace
 
@@ -262,6 +278,21 @@ void App::draw() {
                                  static_cast<int>(caret_y), 2,
                                  static_cast<int>(backend_->text_ascent()));
   }
+
+  // status bar: cursor position on the left, line count on the right
+  backend_->draw_rect(0.0f, layout_.status_top,
+                      static_cast<float>(window_->size().first), kStatusHeight,
+                      kPanelBg);
+  const editor::Editor_state st = editor_.state();
+  const std::string pos = "Ln " + std::to_string(st.cursor_line + 1) +
+                          ", Col " + std::to_string(st.cursor_char_col + 1);
+  const std::string total = std::to_string(st.line_count) + " lines";
+  const float status_y = layout_.status_top + (kStatusHeight - line_h) / 2.0f;
+  backend_->draw_text(kMargin, status_y, pos, kStatusFg);
+  const float total_w = backend_->measure_text(total);
+  backend_->draw_text(static_cast<float>(window_->size().first) - kMargin -
+                          total_w,
+                      status_y, total, kStatusFg);
   backend_->present();
 }
 
@@ -398,8 +429,12 @@ std::size_t App::byte_at(float x, float y) {
 void App::update_geometry() {
   const float line_h = backend_->line_height();
   const int win_h = window_->size().second;
+  layout_.content_top = kMargin;
+  layout_.status_top = static_cast<float>(win_h) - kStatusHeight;
+  layout_.content_bottom = layout_.status_top - kBottomPad;
+  layout_.text_left = layout_.gutter_width + kMargin;
   const auto rows = static_cast<std::size_t>(
-      std::max(0.0f, (static_cast<float>(win_h) - 2 * kMargin) / line_h));
+      std::max(0.0f, (layout_.content_bottom - layout_.content_top) / line_h));
   viewport_.set_geometry(rows);
 }
 

@@ -335,6 +335,17 @@ TEST_CASE("selection: reset drops everything") {
   compare(editor, "alpha\nbeta", 0);
 }
 
+TEST_CASE("state() snapshots cursor and document shape") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\n第二行\nxyz");
+  editor.on_click(9); // (1,1)
+  const otter::editor::Editor_state st = editor.state();
+  CHECK(st.cursor_line == 1);
+  CHECK(st.cursor_char_col == 1);
+  CHECK(st.line_count == 3);
+}
+
 TEST_CASE("viewport caches lines and invalidates on edits") {
   using otter::editor::Viewport;
   otter::document::Document doc;

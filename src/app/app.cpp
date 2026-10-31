@@ -3,10 +3,8 @@
 
 #include <algorithm>
 #include <exception>
-#include <fstream>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string>
 
 namespace otter::app {
@@ -95,6 +93,7 @@ constexpr render::Color kLineNoFg{120, 120, 120, 255};
 constexpr render::Color kLineNoCurFg{208, 208, 208, 255};
 constexpr render::Color kStatusFg{170, 170, 170, 255};
 constexpr render::Color kSeparator{52, 52, 52, 255};
+constexpr render::Color kNoticeFg{230, 192, 100, 255}; // warnings, amber
 
 } // namespace
 
@@ -122,7 +121,9 @@ int App::run() {
                    "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
                    "type to edit, arrows move, Esc quits.\n"
                    "\n");
+    doc_.mark_clean(); // demo seed, not a user edit: start untitled-clean
   }
+  update_title();
 
   // Event-driven loop: redraw only when something changed. While idle the
   // loop sleeps inside sdl::wait (a flat-out poll/present loop burned a
@@ -158,26 +159,64 @@ int App::run() {
 }
 
 bool App::load_file(const std::string &path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    sdl::log("cannot open '" + path + "'");
+  std::string content;
+  try {
+    content = session_.load(path);
+  } catch (const std::exception &e) {
+    sdl::log(std::string("open failed: ") + e.what());
+    status_notice_ = "Open failed — see log";
     return false;
   }
-  std::ostringstream buffer;
-  buffer << in.rdbuf();
   pending_scroll_ = 0.0f;
   viewport_.drop_all();
   editor_.reset();
   caret_line_ = static_cast<std::size_t>(-1); // force a caret re-measure
-  doc_.erase(0, doc_.byte_length());
-  doc_.insert(0, buffer.str());
+  doc_.set_text(content);
   // re-parse with the language selected by extension (no grammar -> off)
   const auto lang = syntax::language_for_path(path);
   if (lang.empty())
     syntax_.close();
   else
     syntax_.open(lang, doc_);
+  status_notice_.clear();
+  update_title();
   return true;
+}
+
+void App::save_file() {
+  try {
+    session_.save(doc_.text_in_range(0, doc_.byte_length()));
+  } catch (const std::exception &e) {
+    sdl::log(std::string("save failed: ") + e.what());
+    status_notice_ = "Save failed — " + std::string(e.what());
+    return;
+  }
+  doc_.mark_clean();
+  status_notice_.clear();
+  update_title();
+}
+
+void App::save_file_as(const std::string &path) {
+  try {
+    session_.save_as(path, doc_.text_in_range(0, doc_.byte_length()));
+  } catch (const std::exception &e) {
+    sdl::log(std::string("save failed: ") + e.what());
+    status_notice_ = "Save failed — " + std::string(e.what());
+    return;
+  }
+  doc_.mark_clean();
+  status_notice_.clear();
+  update_title();
+}
+
+void App::update_title() {
+  if (!window_)
+    return; // pre-run loads: run() titles the window once it exists
+  std::string title = "Otter — " + session_.display_name();
+  if (doc_.modified())
+    title += " •";
+  window_->set_title(title);
+  title_dirty_ = doc_.modified();
 }
 
 void App::draw() {
@@ -316,14 +355,36 @@ void App::draw() {
   backend_->draw_text(static_cast<float>(window_->size().first) - kMargin -
                           total_w,
                       status_y, total, kStatusFg);
+  // transient warning (blocked close, I/O errors), centered
+  if (!status_notice_.empty()) {
+    const float notice_w = backend_->measure_text(status_notice_);
+    backend_->draw_text((static_cast<float>(window_->size().first) - notice_w) /
+                            2.0f,
+                        status_y, status_notice_, kNoticeFg);
+  }
+
+  // the title tracks the modified flag's edges only (setting it every
+  // frame can make the window system flicker)
+  if (doc_.modified() != title_dirty_)
+    update_title();
   backend_->present();
 }
 
 bool App::handle_event(const sdl::Event &event) {
   switch (event.type) {
   case sdl::Event_type::quit:
+    // data safety first: a modified document blocks closing until saved
+    // (a real Save/Discard/Cancel dialog is a later phase)
+    if (doc_.modified()) {
+      status_notice_ = "Unsaved changes — Ctrl+S to save, then close";
+      return true;
+    }
     return false;
   case sdl::Event_type::key_down:
+    if (event.key == sdl::Key::escape && doc_.modified()) {
+      status_notice_ = "Unsaved changes — Ctrl+S to save, then close";
+      return true;
+    }
     if (event.key == sdl::Key::escape)
       return false;
     // clipboard bindings, judged from modifier + letter here so the sdl
@@ -347,6 +408,9 @@ bool App::handle_event(const sdl::Event &event) {
       }
       case 'v': // paste: the text-input path replaces any selection
         caret_moved = editor_.on_text_input(sdl::clipboard_text());
+        break;
+      case 's': // save (ctrl+shift+s = save as, arrives with the dialog)
+        save_file();
         break;
       case 'z': // undo; ctrl+shift+z redoes
         caret_moved = event.key_shift ? editor_.redo() : editor_.undo();

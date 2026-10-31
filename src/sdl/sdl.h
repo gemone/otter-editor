@@ -158,6 +158,8 @@ public:
 
   Renderer renderer() const;
 
+  void set_title(std::string_view title);
+
   // Enable keyboard text input (incl. IME composition) for this window.
   void start_text_input();
 

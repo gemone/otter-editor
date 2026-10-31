@@ -40,7 +40,16 @@ std::string full_text(const otter::document::Document &doc) {
 
 TEST_CASE("typed input drives the document through the event loop") {
   REQUIRE(g_dummy_env);
+  // file-backed so the close guard's save-then-quit flow works headless
+  const std::string path = "/tmp/otter_typed_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "Otter — an SDL3 code editor in the making.\n"
+        << "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
+        << "type to edit, arrows move, Esc quits.\n\n";
+  }
   App app;
+  REQUIRE(app.load_file(path));
 
   // typing starts at the cursor's initial position (0,0): before "Otter"
   for (int i = 0; i < 3; ++i)
@@ -51,6 +60,8 @@ TEST_CASE("typed input drives the document through the event loop") {
   otter::sdl::push_key(Key::end);
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("tail");
+  otter::sdl::push_ctrl_key(
+      's'); // save: the close guard then lets quit through
   otter::sdl::push_quit();
 
   REQUIRE(app.run() == 0);
@@ -70,10 +81,20 @@ TEST_CASE("typed input drives the document through the event loop") {
 
 TEST_CASE("backspace at column zero joins lines") {
   REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_join_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "Otter — an SDL3 code editor in the making.\n"
+        << "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
+        << "type to edit, arrows move, Esc quits.\n\n";
+  }
   App app;
+  REQUIRE(app.load_file(path));
 
   otter::sdl::push_key(Key::down);      // (0,0) -> (1,0): column kept
   otter::sdl::push_key(Key::backspace); // join line 1 into line 0
+  otter::sdl::push_ctrl_key(
+      's'); // save: the close guard then lets quit through
   otter::sdl::push_quit();
 
   REQUIRE(app.run() == 0);
@@ -245,6 +266,8 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   otter::sdl::push_mouse_button(35.0f, 45.0f);
   otter::sdl::push_key(Key::down, /*shift=*/true);
   otter::sdl::push_text_input("Z");
+  otter::sdl::push_ctrl_key(
+      's'); // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app5.run() == 0);
   CHECK(app5.editor().has_selection() == false);
@@ -274,6 +297,8 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   REQUIRE(app2.load_file(path));
   otter::sdl::push_mouse_button(2000.0f, 45.0f, 2); // "baz"
   otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_ctrl_key(
+      's'); // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(otter::sdl::clipboard_text() == "baz");
@@ -283,12 +308,18 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   App app3;
   REQUIRE(app3.load_file(path));
   otter::sdl::push_ctrl_key('v'); // caret (0,0): pastes before "foo"
+  otter::sdl::push_ctrl_key(
+      's'); // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
   CHECK(full_text(app3.document()).find("bazfoo") == 0);
 
-  // an empty clipboard pastes nothing
+  // an empty clipboard pastes nothing (re-seed: app3 saved over the file)
   REQUIRE(otter::sdl::set_clipboard_text(""));
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar baz\nsecond line\n";
+  }
   App app4;
   REQUIRE(app4.load_file(path));
   otter::sdl::push_ctrl_key('v');
@@ -312,6 +343,8 @@ TEST_CASE("undo/redo through the event loop") {
   otter::sdl::push_mouse_motion(2000.0f, 45.0f);
   otter::sdl::push_ctrl_key('x');
   otter::sdl::push_ctrl_key('z');
+  otter::sdl::push_ctrl_key(
+      's'); // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(full_text(app.document()) == "foo bar baz\nsecond line\n");
@@ -324,11 +357,17 @@ TEST_CASE("undo/redo through the event loop") {
   otter::sdl::push_ctrl_key('x');
   otter::sdl::push_ctrl_key('z');
   otter::sdl::push_ctrl_key('z', /*shift=*/true); // redo
+  otter::sdl::push_ctrl_key(
+      's'); // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(full_text(app2.document()) == "\nsecond line\n");
 
-  // redo on a fresh document is a no-op
+  // redo on a fresh document is a no-op (re-seed: app2 saved over it)
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar baz\nsecond line\n";
+  }
   App app3;
   REQUIRE(app3.load_file(path));
   otter::sdl::push_ctrl_key('y');
@@ -359,4 +398,30 @@ TEST_CASE("load_file replaces the document and skips the demo seed") {
   // a missing file leaves the document untouched
   App app2;
   CHECK_FALSE(app2.load_file("/tmp/otter_no_such_file_zz.txt"));
+}
+
+TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_guard_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "original\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_text_input("X"); // dirty
+  otter::sdl::push_quit();          // refused by the close guard
+  otter::sdl::push_ctrl_key('s');   // saves to the session's path
+  otter::sdl::push_quit();          // clean now: exits
+  REQUIRE(app.run() == 0);
+  // if the guard were broken, the FIRST quit would exit before the save
+  // ran and the disk would still hold the original content
+  std::string on_disk;
+  {
+    std::ifstream in(path, std::ios::binary);
+    std::getline(in, on_disk);
+  }
+  CHECK(on_disk == "Xoriginal");
+  CHECK_FALSE(app.document().modified());
 }

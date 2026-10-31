@@ -357,6 +357,10 @@ Window::~Window() {
 
 Renderer Window::renderer() const { return Renderer(renderer_); }
 
+void Window::set_title(std::string_view title) {
+  SDL_SetWindowTitle(window_, std::string(title).c_str());
+}
+
 void Window::start_text_input() { SDL_StartTextInput(window_); }
 
 void Window::set_text_input_area(int x, int y, int w, int h) {

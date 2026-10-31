@@ -7,6 +7,7 @@
 #include "document/document.h"
 #include "editor/editor.h"
 #include "editor/viewport.h"
+#include "file/file.h"
 #include "sdl/sdl.h"
 #include "syntax/syntax.h"
 
@@ -56,10 +57,24 @@ private:
   // shared math behind clicks, double/triple picks and drag motion).
   std::size_t byte_at(float x, float y);
 
+  // File flows: open goes through the session, save writes the document
+  // back atomically. Failures land in the status bar, not dialogs.
+  void save_file();
+  void save_file_as(const std::string &path);
+  void update_title();
+
   Layout layout_;
   // Lines the gutter can number with its current digit count; grows only
   // (crossing 9->10, 99->100 widens it once, it never narrows back).
   std::size_t gutter_capacity_ = 9;
+
+  file::File_session session_;
+  // Title text tracks the modified flag's EDGES (SDL_SetWindowTitle on
+  // every frame can flicker); true here means "title shows the dot".
+  bool title_dirty_ = false;
+  // Transient status-bar warning (unsaved-changes close block, I/O
+  // errors); cleared by a successful open/save.
+  std::string status_notice_;
 
   // Wheel accumulation: high-precision devices deliver fractional
   // wheel_y; whole lines scroll, the remainder persists across events

@@ -1,0 +1,73 @@
+// FileSession: verbatim load, atomic save / save_as, display names.
+// No Document, no SDL — plain disk round trips under /tmp.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "file/file.h"
+
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+using otter::file::File_session;
+
+namespace {
+
+std::string read_back(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), {});
+}
+
+bool exists(const std::string &path) { return std::ifstream(path).good(); }
+
+} // namespace
+
+TEST_CASE("load reads bytes verbatim and tracks the path") {
+  const std::string path = "/tmp/otter_fs_load.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\r\n第二行\n"; // CRLF kept as-is: no newline translation
+  }
+
+  File_session s;
+  CHECK(s.load(path) == "alpha\r\n第二行\n");
+  CHECK(s.path() == path);
+  CHECK(s.has_path());
+  CHECK(s.display_name() == "otter_fs_load.txt");
+
+  // a failed load keeps the previous session state
+  CHECK_THROWS(s.load("/tmp/otter_fs_no_such_file.txt"));
+  CHECK(s.path() == path);
+}
+
+TEST_CASE("save and save_as write atomically and leave no temp behind") {
+  const std::string path = "/tmp/otter_fs_save.txt";
+  std::remove(path.c_str());
+
+  File_session s;
+  s.save_as(path, "one\n");
+  CHECK(read_back(path) == "one\n");
+  CHECK(s.path() == path);
+
+  s.save("two\n"); // overwrite through tmp + rename
+  CHECK(read_back(path) == "two\n");
+  CHECK_FALSE(exists(path + ".tmp"));
+
+  File_session fresh;
+  CHECK_THROWS(fresh.save("x")); // no path yet: save_as required
+}
+
+TEST_CASE("display_name: untitled and both separators") {
+  File_session s;
+  CHECK(s.display_name() == "Untitled");
+
+  // a backslash is a legal (if odd) posix filename character — enough to
+  // exercise the windows-separator branch without a windows filesystem
+  const std::string odd = "/tmp/otter_fs_bw\\name.txt";
+  std::remove(odd.c_str());
+  s.save_as(odd, "x");
+  CHECK(s.display_name() == "name.txt");
+  std::remove(odd.c_str());
+}

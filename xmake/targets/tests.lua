@@ -14,6 +14,7 @@ end
 otter_test("core", "core")
 otter_test("rope", "document")
 otter_test("document", "document")
+otter_test("file", "file")
 otter_test("editor", {"editor", "document"})
 
 -- Headless app loop (SDL dummy driver + pushed events).

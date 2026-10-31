@@ -42,6 +42,12 @@ target("editor")
     add_deps("document")
     add_files("$(projectdir)/src/editor/*.cpp")
 
+-- File session: metadata + disk I/O for the edited file (SDL-free).
+target("file")
+    set_kind("static")
+    set_languages("c++23")
+    add_files("$(projectdir)/src/file/*.cpp")
+
 -- Embedded grammars (default): the language sources compile into the
 -- binary and register directly; disable with --static-grammars=n to rely
 -- on the runtime-loaded shared libraries instead.

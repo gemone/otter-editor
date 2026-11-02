@@ -1,0 +1,126 @@
+#include "command/command.h"
+
+#include <algorithm>
+#include <cctype>
+#include <stdexcept>
+#include <utility>
+
+namespace otter::command {
+
+CommandId CommandRegistry::register_command(Command cmd, bool override) {
+  if (cmd.name.empty())
+    throw std::invalid_argument("command name must not be empty");
+
+  if (const auto it = by_name_.find(cmd.name); it != by_name_.end()) {
+    if (!override)
+      throw std::invalid_argument("duplicate command name: " + cmd.name);
+    // keep the id: bindings reference it and must follow the new handler
+    const CommandId id = it->second;
+    cmd.id = id;
+    *by_id_.at(id) = std::move(cmd);
+    return id;
+  }
+
+  cmd.id = next_id_++;
+  const CommandId id = cmd.id;
+  by_name_.emplace(cmd.name, id);
+  by_id_.emplace(id, std::make_unique<Command>(std::move(cmd)));
+  return id;
+}
+
+bool CommandRegistry::unregister_command(CommandId id) {
+  const auto it = by_id_.find(id);
+  if (it == by_id_.end())
+    return false;
+  by_name_.erase(it->second->name);
+  by_id_.erase(it);
+  return true;
+}
+
+Command *CommandRegistry::get(CommandId id) {
+  const auto it = by_id_.find(id);
+  return it == by_id_.end() ? nullptr : it->second.get();
+}
+
+const Command *CommandRegistry::get(CommandId id) const {
+  return const_cast<CommandRegistry *>(this)->get(id);
+}
+
+Command *CommandRegistry::find_by_name(std::string_view name) {
+  const auto it = by_name_.find(std::string(name));
+  return it == by_name_.end() ? nullptr : get(it->second);
+}
+
+const Command *CommandRegistry::find_by_name(std::string_view name) const {
+  return const_cast<CommandRegistry *>(this)->find_by_name(name);
+}
+
+bool CommandRegistry::execute(CommandId id) {
+  const Command *cmd = get(id);
+  if (!cmd || !cmd->handler)
+    return false;
+  try {
+    cmd->handler();
+  } catch (...) {
+    return false; // a broken command must not take the editor down
+  }
+  return true;
+}
+
+namespace {
+
+bool contains_case_insensitive(std::string_view haystack,
+                               std::string_view needle) {
+  if (needle.empty())
+    return true;
+  const auto lower = [](char c) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  };
+  const std::size_t n = needle.size();
+  for (std::size_t i = 0; i + n <= haystack.size(); ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < n; ++j) {
+      if (lower(haystack[i + j]) != lower(needle[j])) {
+        match = false;
+        break;
+      }
+    }
+    if (match)
+      return true;
+  }
+  return false;
+}
+
+} // namespace
+
+std::vector<const Command *> CommandRegistry::list_for_mx() const {
+  std::vector<const Command *> out;
+  out.reserve(by_id_.size());
+  for (const auto &[id, cmd] : by_id_) {
+    if (cmd->visible_in_mx)
+      out.push_back(cmd.get());
+  }
+  std::sort(out.begin(), out.end(), [](const Command *a, const Command *b) {
+    return a->name < b->name;
+  });
+  return out;
+}
+
+std::vector<const Command *>
+CommandRegistry::search(std::string_view query) const {
+  std::vector<const Command *> out;
+  for (const Command *cmd : list_for_mx()) {
+    if (contains_case_insensitive(cmd->name, query) ||
+        contains_case_insensitive(cmd->description, query))
+      out.push_back(cmd);
+  }
+  return out;
+}
+
+const std::string &CommandRegistry::description_of(CommandId id) const {
+  static const std::string kEmpty;
+  const Command *cmd = get(id);
+  return cmd ? cmd->description : kEmpty;
+}
+
+} // namespace otter::command

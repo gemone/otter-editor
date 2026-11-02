@@ -48,6 +48,19 @@ target("file")
     set_languages("c++23")
     add_files("$(projectdir)/src/file/*.cpp")
 
+-- Commands: the single entity behind bindings, M-x and which-key.
+-- SDL-free, dependency-free.
+target("command")
+    set_kind("static")
+    set_languages("c++23")
+    add_files("$(projectdir)/src/command/*.cpp")
+
+-- Key vocabulary: parsing/formatting, modifiers, leader, aliases.
+target("key")
+    set_kind("static")
+    set_languages("c++23")
+    add_files("$(projectdir)/src/key/*.cpp")
+
 -- Embedded grammars (default): the language sources compile into the
 -- binary and register directly; disable with --static-grammars=n to rely
 -- on the runtime-loaded shared libraries instead.

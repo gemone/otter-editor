@@ -15,6 +15,9 @@ otter_test("core", "core")
 otter_test("rope", "document")
 otter_test("document", "document")
 otter_test("file", "file")
+otter_test("command", "command")
+otter_test("key", "key")
+otter_test("alias", "key")
 otter_test("editor", {"editor", "document"})
 
 -- Headless app loop (SDL dummy driver + pushed events).

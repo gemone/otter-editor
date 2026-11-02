@@ -1,0 +1,65 @@
+// Commands: the single entity behind key bindings, M-x and which-key.
+// A command bundles a stable id, a unique name, a description and a
+// handler; keymaps store ids, never handlers, so rebinding and overriding
+// never dangle.
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace otter::command {
+
+using CommandId = std::uint64_t;
+
+struct Command {
+  CommandId id = 0;
+  std::string name;        // unique, the M-x / lookup key
+  std::string description; // which-key and M-x display text
+  std::string category;    // coarse grouping ("edit", "file", "app", ...)
+  std::function<void()> handler;
+  bool visible_in_mx = true;
+  bool visible_in_which_key = true;
+};
+
+class CommandRegistry {
+public:
+  // Register a command; returns its id. A duplicate name throws unless
+  // override is set — overriding KEEPS the original id so every keymap
+  // binding follows the new implementation.
+  CommandId register_command(Command cmd, bool override = false);
+  // Remove a command. Keymaps still holding the id are cleaned up by the
+  // caller (the registry knows nothing about keymaps — the dependency is
+  // one-way); do that before calling this or bindings dangle briefly.
+  bool unregister_command(CommandId id);
+
+  // Stable pointer (unique_ptr-backed, rehash-safe); null when unknown.
+  Command *get(CommandId id);
+  const Command *get(CommandId id) const;
+  Command *find_by_name(std::string_view name);
+  const Command *find_by_name(std::string_view name) const;
+
+  // Run a command; false when unknown or the handler threw (the exception
+  // is swallowed — callers log the false).
+  bool execute(CommandId id);
+
+  // M-x candidates: visible commands, ordered by name.
+  std::vector<const Command *> list_for_mx() const;
+  // Case-insensitive substring search over name and description.
+  std::vector<const Command *> search(std::string_view query) const;
+  const std::string &description_of(CommandId id) const;
+
+  std::size_t size() const { return by_id_.size(); }
+
+private:
+  std::unordered_map<CommandId, std::unique_ptr<Command>> by_id_;
+  std::unordered_map<std::string, CommandId> by_name_;
+  CommandId next_id_ = 1;
+};
+
+} // namespace otter::command

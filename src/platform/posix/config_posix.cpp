@@ -17,15 +17,6 @@ const char *env_set(const char *name) {
   return (v && *v) ? v : nullptr;
 }
 
-// Relative paths from the environment resolve against the process cwd;
-// on resolution failure (deleted cwd, permissions) return the input as
-// it is. Never throws.
-std::filesystem::path canon_or_same(const std::filesystem::path &in) {
-  std::error_code ec;
-  const std::filesystem::path out = std::filesystem::weakly_canonical(in, ec);
-  return ec ? in : out;
-}
-
 // One purpose: OTTER_<X>_DIR first, then the same-purpose XDG base,
 // then $HOME + the XDG default, then the "otter" leaf; nothing usable
 // means the empty path.

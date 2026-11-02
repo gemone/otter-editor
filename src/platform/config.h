@@ -26,6 +26,16 @@ std::filesystem::path config_dir();
 std::filesystem::path data_dir();
 std::filesystem::path cache_dir();
 
+// Shared implementation helper (both posix/ and win32/ use it):
+// weakly canonicalize so relative paths from the environment resolve
+// against the process cwd; on resolution failure (deleted cwd,
+// permissions) return the input as it is. Never throws.
+inline std::filesystem::path canon_or_same(const std::filesystem::path &in) {
+  std::error_code ec;
+  const std::filesystem::path out = std::filesystem::weakly_canonical(in, ec);
+  return ec ? in : out;
+}
+
 // Platform-independent (std::filesystem covers every OS): make sure the
 // directory exists, creating parents as needed. True when the directory
 // is usable afterwards (already existed counts). False on failure

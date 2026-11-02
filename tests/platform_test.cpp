@@ -1,8 +1,8 @@
-// The platform directory layer: OTTER_* override wins, XDG resolution
-// with empty-counts-as-unset, HOME fallback, the no-base empty path,
-// and ensure_dir's create/exist/file cases. Every case pins the whole
-// env first — the process environment is global and cases run in
-// declaration order.
+// The platform directory layer: OTTER_*_DIR override wins on every
+// platform, then the per-platform base (XDG on Linux/macOS shared by
+// one posix implementation; %APPDATA%/%LOCALAPPDATA% on Windows via
+// the W-API surface). Every case pins the whole env first — the process
+// environment is global and cases run in declaration order.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
@@ -19,16 +19,24 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Empty value means unset (matches the implementation's XDG semantics).
+// Empty value means unset (matches the implementations' semantics).
+#ifdef _WIN32
+// UCRT: an empty value in _putenv_s removes the variable; it also
+// mirrors into the process env block our W-API reads.
+void set_env(const char *name, const std::string &value) {
+  ::_putenv_s(name, value.c_str());
+}
+#else
 void set_env(const char *name, const std::string &value) {
   if (value.empty())
     ::unsetenv(name);
   else
     ::setenv(name, value.c_str(), 1);
 }
+#endif
 
-// Unset every variable the resolution reads, so cases cannot leak into
-// each other.
+// Unset every variable either implementation reads, so cases cannot
+// leak into each other.
 void reset_env() {
   set_env("OTTER_CONFIG_DIR", "");
   set_env("OTTER_DATA_DIR", "");
@@ -37,24 +45,71 @@ void reset_env() {
   set_env("XDG_DATA_HOME", "");
   set_env("XDG_CACHE_HOME", "");
   set_env("HOME", "");
+  set_env("APPDATA", "");
+  set_env("LOCALAPPDATA", "");
 }
 
 // The directory-resolution cases point at absolute, NON-EXISTENT paths:
-// weakly_canonical leaves those untouched, so expectations are exact
-// regardless of what exists on the test machine (no /tmp symlink risk).
+// canon_or_same leaves those untouched, so expectations are exact
+// regardless of what exists on the test machine.
 const char *kOverride = "/otter_plat_override";
+
+#ifndef _WIN32
 const char *kXdg = "/otter_plat_xdg";
 const char *kHome = "/otter_plat_home";
+#else
+const char *kBase = "C:/otter_plat_base";
+#endif
 
 } // namespace
 
-TEST_CASE("OTTER_CONFIG_DIR overrides XDG and HOME") {
+// -- shared shapes (every platform) -----------------------------------------
+
+TEST_CASE("OTTER_CONFIG_DIR overrides the platform base") {
   reset_env();
   set_env("OTTER_CONFIG_DIR", kOverride);
-  set_env("XDG_CONFIG_HOME", kXdg);
-  set_env("HOME", kHome);
+  set_env("APPDATA", "C:/junk_base");
+  set_env("XDG_CONFIG_HOME", "/junk_xdg");
   CHECK(otter::platform::config_dir() == fs::path{kOverride});
 }
+
+TEST_CASE("OTTER_DATA_DIR and OTTER_CACHE_DIR override too") {
+  reset_env();
+  set_env("OTTER_DATA_DIR", kOverride);
+  set_env("APPDATA", "C:/junk_base");
+  set_env("LOCALAPPDATA", "C:/junk_base");
+  CHECK(otter::platform::data_dir() == fs::path{kOverride});
+  set_env("OTTER_DATA_DIR", "");
+  set_env("OTTER_CACHE_DIR", kOverride);
+  CHECK(otter::platform::cache_dir() == fs::path{kOverride});
+}
+
+TEST_CASE("ensure_dir creates nested directories") {
+  const fs::path base = "/tmp/otter_platform_test";
+  fs::remove_all(base);
+  const fs::path nested = base / "a" / "b";
+  CHECK(otter::platform::ensure_dir(nested));
+  CHECK(fs::is_directory(nested));
+  fs::remove_all(base);
+}
+
+TEST_CASE("ensure_dir accepts an existing directory and rejects a file") {
+  const fs::path base = "/tmp/otter_platform_test";
+  fs::remove_all(base);
+  fs::create_directories(base);
+  CHECK(otter::platform::ensure_dir(base)); // already exists counts
+  CHECK(!otter::platform::ensure_dir({}));  // the empty path is not usable
+  {
+    std::ofstream f(base / "regular");
+    f << "x";
+  }
+  CHECK(!otter::platform::ensure_dir(base / "regular"));
+  fs::remove_all(base);
+}
+
+// -- posix shapes (Linux + macOS, one XDG implementation) -------------------
+
+#ifndef _WIN32
 
 TEST_CASE("XDG base decides, otter leaf appended") {
   reset_env();
@@ -91,35 +146,26 @@ TEST_CASE("no usable base returns the empty path") {
   CHECK(otter::platform::cache_dir().empty());
 }
 
-TEST_CASE("data_dir and cache_dir override/XDG shapes") {
+#else
+
+TEST_CASE("APPDATA decides the config base") {
   reset_env();
-  set_env("OTTER_DATA_DIR", kOverride);
-  set_env("XDG_DATA_HOME", kXdg);
-  CHECK(otter::platform::data_dir() == fs::path{kOverride});
-  set_env("OTTER_CACHE_DIR", kOverride);
-  set_env("XDG_CACHE_HOME", kXdg);
-  CHECK(otter::platform::cache_dir() == fs::path{kOverride});
+  set_env("APPDATA", kBase);
+  CHECK(otter::platform::config_dir() == fs::path{kBase} / "otter");
 }
 
-TEST_CASE("ensure_dir creates nested directories") {
-  const fs::path base = "/tmp/otter_platform_test";
-  fs::remove_all(base);
-  const fs::path nested = base / "a" / "b";
-  CHECK(otter::platform::ensure_dir(nested));
-  CHECK(fs::is_directory(nested));
-  fs::remove_all(base);
+TEST_CASE("LOCALAPPDATA decides data; cache nests under otter") {
+  reset_env();
+  set_env("LOCALAPPDATA", kBase);
+  CHECK(otter::platform::data_dir() == fs::path{kBase} / "otter");
+  CHECK(otter::platform::cache_dir() == fs::path{kBase} / "otter" / "cache");
 }
 
-TEST_CASE("ensure_dir accepts an existing directory and rejects a file") {
-  const fs::path base = "/tmp/otter_platform_test";
-  fs::remove_all(base);
-  fs::create_directories(base);
-  CHECK(otter::platform::ensure_dir(base)); // already exists counts
-  CHECK(!otter::platform::ensure_dir({}));  // the empty path is not usable
-  {
-    std::ofstream f(base / "regular");
-    f << "x";
-  }
-  CHECK(!otter::platform::ensure_dir(base / "regular"));
-  fs::remove_all(base);
+TEST_CASE("no usable base returns the empty path") {
+  reset_env();
+  CHECK(otter::platform::config_dir().empty());
+  CHECK(otter::platform::data_dir().empty());
+  CHECK(otter::platform::cache_dir().empty());
 }
+
+#endif

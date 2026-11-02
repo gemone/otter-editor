@@ -1,15 +1,7 @@
-# Cross-platform CI skeleton (2026-11-03 ruling: Linux runs for real;
-# Windows and macOS jobs stay placeholders until their platform code
-# lands, per the platform document's per-stage delivery table).
-#
-# The matrix grows per stage:
-#   - Windows joins when src/platform/win32/ gets its first consumers
-#     (DynamicLibrary / compiler probing at the grammar stage, LSP
-#     Transport).
-#   - macOS joins when macOS-specific files appear (config paths are
-#     already covered by the shared posix/XDG implementation).
-#
-# xmake version is pinned to match local development.
+# Cross-platform CI: three runners, enabled as each platform's code
+# landed. Windows joined with the win32 platform implementation; macOS
+# is covered by the shared posix/XDG implementation but builds on its
+# own runner. xmake is pinned to match local development.
 
 name: ci
 
@@ -27,8 +19,6 @@ jobs:
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: 3.1.2
-      # Package builds (SDL3, lua, tree-sitter, ...) dominate the wall
-      # clock; the xmake package store is safe to reuse across runs.
       - name: Cache xmake packages
         uses: actions/cache@v4
         with:
@@ -40,24 +30,46 @@ jobs:
           xmake -y
       - name: Test
         run: xmake test -y
-
-  # Placeholder shapes (ruling C: the matrix skeleton stands now; enable
-  # when each platform's implementation files appear):
-  #
-  # windows:
-  #   runs-on: windows-2022
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: xmake-io/github-action-setup-xmake@v1
-  #       with:
-  #         xmake-version: 3.1.2
-  #     - run: xmake f -y && xmake -y && xmake test -y
-  #
-  # macos:
-  #   runs-on: macos-14
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: xmake-io/github-action-setup-xmake@v1
-  #       with:
-  #         xmake-version: 3.1.2
-  #     - run: xmake f -y && xmake -y && xmake test -y
+  windows:
+    runs-on: windows-2022
+    env:
+      XMAKE_DOWNLOADER: curl
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: 3.1.2
+      - name: Cache xmake packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: xmake-pkg-${{ runner.os }}-v1
+      - name: Build
+        run: |
+          xmake f -y
+          xmake -y
+      - name: Test
+        run: xmake test -y
+  macos:
+    runs-on: macos-14
+    env:
+      XMAKE_DOWNLOADER: curl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: 3.1.2
+      - name: Cache xmake packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.xmake/packages
+          key: xmake-pkg-${{ runner.os }}-v1
+      - name: Build
+        run: |
+          xmake f -y
+          xmake -y
+      - name: Test
+        run: xmake test -y

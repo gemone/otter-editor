@@ -23,8 +23,14 @@ target("core")
         end
         -- the target normalizes $(projectdir)/-anchored files to plain
         -- project-relative keys: "src/core/primitives.cpp"
-        target:fileconfig_set("src/core/primitives.cpp",
-                              {cxflags = {"-mavx2", "-mbmi2"}})
+        if is_plat("windows") then
+            -- clang-cl / cl.exe style drivers take the MSVC flag form
+            target:fileconfig_set("src/core/primitives.cpp",
+                                  {cxflags = {"/arch:AVX2"}})
+        else
+            target:fileconfig_set("src/core/primitives.cpp",
+                                  {cxflags = {"-mavx2", "-mbmi2"}})
+        end
     end)
 
 -- The document core is SDL-free, so it builds as its own library that both

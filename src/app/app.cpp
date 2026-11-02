@@ -385,48 +385,67 @@ void App::draw() {
   if (echo_mode)
     backend_->draw_rect(0.0f, 0.0f, static_cast<float>(window_->size().first),
                         layout_.status_top, {0, 0, 0, 130});
-  // M-x echo line (its state owns the input), otherwise which-key hints
-  // for a half-typed sequence that has stalled past the delay.
+  // The palette rides on TOP (VSCode C-p style) while its state owns the
+  // input; which-key stays a bottom hint for half-typed sequences.
   if (states_.active() && states_.active()->name == "mx") {
+    const float win_w = static_cast<float>(window_->size().first);
+    const float panel_w = std::min(560.0f, win_w - 2.0f * kMargin);
+    const float panel_x = (win_w - panel_w) / 2.0f;
+    const float panel_y = 12.0f;
     const std::size_t rows =
-        std::min(mx_.filtered.size(), mx_max_visible_) + 1; // + query line
-    const float panel_h = static_cast<float>(rows) * line_h + 8.0f;
-    const float panel_y = layout_.status_top - panel_h - 4.0f;
-    backend_->draw_rect(kMargin - 8.0f, panel_y, 460.0f, panel_h, kPanelBg);
-    backend_->draw_rect(kMargin - 8.0f, panel_y, 460.0f, 1.0f, kSeparator);
+        std::min(mx_.filtered.size(), mx_max_visible_); // candidate rows
+    const float panel_h =
+        (static_cast<float>(rows) + 1.0f) * line_h + 10.0f; // + query line
+    const float text_x = panel_x + 12.0f;
+
+    backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, kPanelBg);
+    // 1px border all around
+    backend_->draw_rect(panel_x, panel_y, panel_w, 1.0f, kSeparator);
+    backend_->draw_rect(panel_x, panel_y + panel_h - 1.0f, panel_w, 1.0f,
+                        kSeparator);
+    backend_->draw_rect(panel_x, panel_y, 1.0f, panel_h, kSeparator);
+    backend_->draw_rect(panel_x + panel_w - 1.0f, panel_y, 1.0f, panel_h,
+                        kSeparator);
+
     const std::string query_line = "M-x " + mx_.query;
-    backend_->draw_text(kMargin, panel_y + 4.0f, query_line, kNoticeFg);
-    // the echo line owns the caret and the IME anchor while mx is up;
-    // the bar sits AT the caret's byte offset, not just at the end
+    const float query_y = panel_y + 6.0f;
+    backend_->draw_text(text_x, query_y, query_line, kNoticeFg);
+    // the palette owns the caret and the IME anchor while mx is up; the
+    // bar sits AT the caret's byte offset, not just at the end
     const float prefix_w =
         backend_->measure_text(query_line.substr(0, 4 + mx_.caret));
-    backend_->draw_rect(kMargin + prefix_w, panel_y + 4.0f, 2.0f, line_h,
+    backend_->draw_rect(text_x + prefix_w, query_y, 2.0f, line_h,
                         {235, 235, 120, 255});
-    window_->set_text_input_area(static_cast<int>(kMargin + prefix_w),
-                                 static_cast<int>(panel_y + 4.0f), 2,
+    window_->set_text_input_area(static_cast<int>(text_x + prefix_w),
+                                 static_cast<int>(query_y), 2,
                                  static_cast<int>(backend_->text_ascent()));
-    for (std::size_t i = 0; i < rows - 1; ++i) {
-      const float y = panel_y + 4.0f + static_cast<float>(i + 1) * line_h;
+    // a hairline under the query separates input from the candidates
+    backend_->draw_rect(panel_x + 1.0f, query_y + line_h + 1.0f, panel_w - 2.0f,
+                        1.0f, kSeparator);
+
+    for (std::size_t i = 0; i < rows; ++i) {
+      const float y = query_y + static_cast<float>(i + 1) * line_h + 2.0f;
       const command::Command *cmd = mx_.filtered[i];
       if (i == mx_.selected)
-        backend_->draw_rect(kMargin - 8.0f, y, 460.0f, line_h, kCurrentLineBg);
-      backend_->draw_text(kMargin, y, cmd->name,
+        backend_->draw_rect(panel_x + 1.0f, y, panel_w - 2.0f, line_h,
+                            kCurrentLineBg);
+      backend_->draw_text(text_x, y, cmd->name,
                           i == mx_.selected ? kLineNoCurFg : kStatusFg);
       const std::string desc =
           "  " + (cmd->description.empty() ? cmd->name : cmd->description);
       const float name_w = backend_->measure_text(cmd->name);
-      backend_->draw_text(kMargin + name_w + 16.0f, y, desc, kLineNoFg);
+      backend_->draw_text(text_x + name_w + 16.0f, y, desc, kLineNoFg);
     }
     if (mx_.filtered.empty()) {
-      backend_->draw_text(kMargin, panel_y + 4.0f + line_h, "no match",
+      backend_->draw_text(text_x, query_y + line_h + 2.0f, "no match",
                           kLineNoFg);
     } else if (mx_.filtered.size() > mx_max_visible_) {
       const std::string more =
           "+" + std::to_string(mx_.filtered.size() - mx_max_visible_) +
-          " more  (up/down)";
+          " more  (C-n/C-p)";
       const float more_w = backend_->measure_text(more);
-      backend_->draw_text(460.0f + kMargin - more_w - 8.0f, panel_y + 4.0f,
-                          more, kLineNoFg);
+      backend_->draw_text(panel_x + panel_w - more_w - 10.0f, query_y, more,
+                          kLineNoFg);
     }
   } else if (which_key_visible_) {
     if (const keymap::Keymap *km = pending_keymap(); km && km->has_pending()) {

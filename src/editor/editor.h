@@ -114,6 +114,9 @@ public:
   // Mark the current line (visual V): the anchor pins to the line start
   // and selection_range rounds to whole lines until select_charwise.
   bool select_line();
+  // Mark the character at the caret (no wrap at end of line; a no-op
+  // when there is nothing ahead on the line).
+  bool select_char_forward();
   // Back to character-wise rounding (visual v), keeping the endpoints.
   bool select_charwise();
 

@@ -50,8 +50,13 @@ std::string default_config_path() {
 // its key_down with a text_input of the same character. When the keymap
 // layer consumes such a key, that text must die with it or the character
 // leaks into the document on top of whatever the binding did.
-bool bare_printable(const key::Key &k) {
-  return k.mods == key::mod_none && k.code >= 0x20 && k.code < 0x7F;
+bool text_producing(const key::Key &k) {
+  if (k.code < 0x20 || k.code >= 0x7F)
+    return false;
+  // shift only changes the case SDL puts in text_input; ctrl/alt/super
+  // chords produce no character event at all
+  return (k.mods & (key::mod_ctrl | key::mod_alt | key::mod_super |
+                    key::mod_hyper)) == 0;
 }
 
 // scope (tree-sitter capture name) -> color; substring matching covers
@@ -739,6 +744,8 @@ void App::setup_keymap() {
               "edit", [this] { editor_.select_line(); });
   add_command("select_charwise", "Mark by characters (v)", "edit",
               [this] { editor_.select_charwise(); });
+  add_command("select_char_forward", "Mark the character at the caret", "edit",
+              [this] { editor_.select_char_forward(); });
   add_command("switch_back", "Return to the previous mode", "app",
               [this] { states_.switch_back(); });
   add_command("delete_to_line_end",
@@ -1021,7 +1028,7 @@ void App::dispatch_key(const key::Key &k) {
     if (r.status == keymap::Keymap::Status::matched) {
       // the key died with the sequence; its text dies too (set BEFORE
       // execute: the command may switch states and change the policy)
-      swallow_next_text_ = bare_printable(k);
+      swallow_next_text_ = text_producing(k);
       execute(r.command);
       return;
     }
@@ -1032,7 +1039,7 @@ void App::dispatch_key(const key::Key &k) {
     // not_found: the stray key dies with the sequence — and so does the
     // text it would have produced (covers the prefix_fired retry too:
     // its status is the retried key's outcome)
-    swallow_next_text_ = bare_printable(k);
+    swallow_next_text_ = text_producing(k);
     return;
   }
 
@@ -1042,9 +1049,12 @@ void App::dispatch_key(const key::Key &k) {
     if (r.prefix_fired)
       execute(r.prefix_fired);
     if (r.status == keymap::Keymap::Status::matched) {
-      // a consumed bare printable keeps its text as well — but only
-      // where the text path would insert (swallow/redirect own theirs)
-      swallow_next_text_ = bare_printable(k) && text_would_insert();
+      // the state's keymap consumed the key: its text dies, UNCONDITIONALLY
+      // — evaluating the policy here would read the OUTGOING state, while
+      // the command below may switch to insert and let the text through
+      // (the A/i/o bug). redirect states never reach this with a
+      // printable: their unbound keys die in the redirect branch below.
+      swallow_next_text_ = text_producing(k);
       execute(r.command);
       return;
     }
@@ -1065,7 +1075,9 @@ void App::dispatch_key(const key::Key &k) {
   if (r.prefix_fired)
     execute(r.prefix_fired);
   if (r.status == keymap::Keymap::Status::matched) {
-    swallow_next_text_ = bare_printable(k) && text_would_insert();
+    // consumed by base: same unconditional rule — base commands can
+    // switch states too (open_mx from a future bare binding)
+    swallow_next_text_ = text_producing(k);
     execute(r.command);
     return;
   }

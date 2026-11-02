@@ -517,6 +517,23 @@ bool Editor::select_line() {
   return true;
 }
 
+bool Editor::select_char_forward() {
+  close_group(); // marking ends the typing burst
+  linewise_ = false;
+  // mark [caret, next char) without crossing the newline
+  const std::size_t byte = cursor_.byte_offset(doc_);
+  const auto [line, col] = doc_.offset_to_line_col(byte);
+  const std::size_t line_end = line_end_of(doc_, line);
+  if (byte >= line_end)
+    return false; // nothing ahead on this line (Vim x at EOL)
+  const std::size_t next = doc_.char_to_byte(doc_.byte_to_char(byte) + 1);
+  anchor_.set(line, doc_.byte_to_char(byte) -
+                        doc_.byte_to_char(doc_.line_col_to_offset(line, 0)));
+  place_cursor(cursor_, doc_, std::min(next, line_end));
+  selecting_ = true;
+  return true;
+}
+
 bool Editor::select_charwise() {
   linewise_ = false; // endpoints stay where they are
   return selecting_;

@@ -15,6 +15,15 @@ local function change(cmd)
   end
 end
 
+-- mark + cut: every vim delete carries its text into the unnamed
+-- register (the clipboard), exactly like dd/x in real vim
+local function cut_with(mark)
+  return function()
+    otter.command.execute(mark)
+    otter.command.execute("cut_selection")
+  end
+end
+
 otter.state.define("normal", {
   display_name = "NORMAL",
   text_input = "swallow",
@@ -45,20 +54,40 @@ otter.state.define("normal", {
     otter.command.execute("move_line_up")
     enter_insert()
   end,
-  s = change("delete_char_fwd"),   -- substitute the character
-  S = change("delete_line"),       -- substitute the line
+  s = function()                   -- substitute: cut the char, then type
+    otter.command.execute("select_char_forward")
+    otter.command.execute("cut_selection")
+    enter_insert()
+  end,
+  S = function()                   -- substitute the line
+    otter.command.execute("select_line")
+    otter.command.execute("cut_selection")
+    enter_insert()
+  end,
   c = {
-    c = change("delete_line"),
-    w = change("delete_word_forward"),
+    c = function()
+      otter.command.execute("select_line")
+      otter.command.execute("cut_selection")
+      enter_insert()
+    end,
+    w = function()                 -- ce/cw: cut to the word end, then type
+      otter.command.execute("extend_word_forward")
+      otter.command.execute("cut_selection")
+      enter_insert()
+    end,
   },
-  C = change("delete_to_line_end"),
+  C = function()                   -- change to end of line
+    otter.command.execute("extend_line_end")
+    otter.command.execute("cut_selection")
+    enter_insert()
+  end,
 
-  x = "delete_char_fwd",
+  x = cut_with("select_char_forward"),
   d = {
-    d = "delete_line",
-    w = "delete_word_forward",
+    d = cut_with("select_line"),
+    w = cut_with("extend_word_forward"),
   },
-  D = "delete_to_line_end",
+  D = cut_with("extend_line_end"),
   y = { y = "yank_line" },
   Y = "yank_line",
   p = "paste_after",

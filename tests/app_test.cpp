@@ -505,11 +505,13 @@ TEST_CASE("modal plugin: hjkl move and swallow their letters") {
   REQUIRE(app.load_plugin(plugin_path()));
 
   otter::sdl::push_raw_key('l');
-  otter::sdl::push_text_input("l"); // swallowed in normal
+  otter::sdl::push_text_input("l"); // the key's own text: swallowed twice
   otter::sdl::push_raw_key('l');
   otter::sdl::push_text_input("l");
-  otter::sdl::push_raw_key('j'); // down to line 1
+  otter::sdl::push_raw_key('j');
+  otter::sdl::push_text_input("j");
   otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("i"); // i's own text dies with the switch
   otter::sdl::push_text_input("X");
   push_save();
   push_quit_cmd();
@@ -1051,6 +1053,7 @@ TEST_CASE("modal plugin: normal is the default state with the full vim face") {
   // typed letters are swallowed in normal; i enters insert; text lands
   otter::sdl::push_text_input("x"); // swallowed
   otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("i");  // dies with the switch
   otter::sdl::push_text_input("X");  // inserted
   otter::sdl::push_key(Key::escape); // back to normal
   push_save();
@@ -1072,13 +1075,15 @@ TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_raw_key('o'); // new line below, insert
+  otter::sdl::push_raw_key('o');    // new line below, insert
+  otter::sdl::push_text_input("o"); // o's own text dies with the switch
   otter::sdl::push_text_input("deep");
   otter::sdl::push_key(Key::escape);
   otter::sdl::push_raw_key('g'); // gg: doc start
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('$');       // end of "one"
   otter::sdl::push_raw_key('a', true); // A: append at line end
+  otter::sdl::push_text_input("A");    // A's own text dies
   otter::sdl::push_text_input("!");
   otter::sdl::push_key(Key::escape);
   push_save();
@@ -1124,12 +1129,15 @@ TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
 
   // esc, C-c, C-[ — three exits, one loop of i/type/exit rounds
   otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("i"); // dies with the switch
   otter::sdl::push_text_input("a");
   otter::sdl::push_key(Key::escape);
   otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("i");
   otter::sdl::push_text_input("b");
   otter::sdl::push_ctrl_key('c');
   otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("i");
   otter::sdl::push_text_input("c");
   otter::sdl::push_raw_key('[', false, /*ctrl=*/true);
   push_save();
@@ -1137,4 +1145,31 @@ TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
   REQUIRE(app.run() == 0);
 
   CHECK(full_text(app.document()) == "abcx\n");
+}
+
+TEST_CASE("modal plugin: a consumed modal key leaves its own letter out") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_modal_leak.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "tail\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  // A: the command enters insert; real SDL then delivers the key's own
+  // text_input, followed by genuine typing — only the latter may land
+  otter::sdl::push_raw_key('a', /*shift=*/true);
+  otter::sdl::push_text_input("A"); // the leak (used to appear in the doc)
+  otter::sdl::push_text_input("hi");
+  otter::sdl::push_key(Key::escape); // back to NORMAL first
+  otter::sdl::push_raw_key('o');     // o opens a line below (normal semantics)
+  otter::sdl::push_text_input("o"); // dies: the key was consumed by the command
+  otter::sdl::push_text_input("second");
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "tailhi\nsecond\n");
 }

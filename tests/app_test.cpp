@@ -1173,3 +1173,24 @@ TEST_CASE("modal plugin: a consumed modal key leaves its own letter out") {
 
   CHECK(full_text(app.document()) == "tailhi\nsecond\n");
 }
+
+TEST_CASE("holding ctrl mid-sequence never kills the pending") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_modkey.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "ok\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  // C-x starts a sequence; the user then HOLDS ctrl — SDL delivers a
+  // key_down for the modifier itself (the LCTRL scancode) — and only
+  // then presses c. The chord must survive the modifier press and run
+  // the quit command (saved first: the close guard would block it).
+  push_save();
+  otter::sdl::push_ctrl_key('x');       // C-x -> pending
+  otter::sdl::push_raw_key(0x400000E0); // holding ctrl (LCTRL key_down)
+  otter::sdl::push_ctrl_key('c');       // the real key: quit
+  REQUIRE(app.run() == 0);
+}

@@ -49,6 +49,31 @@ using KeySequence = std::vector<Key>;
 // sdl.cpp). Printable and control keys are their ASCII code points;
 // extended keys are 0x4000'0000 | usb-scancode.
 inline constexpr std::uint32_t kExtendedBit = 0x4000'0000u;
+// Modifier keys themselves: SDL delivers scancode key_downs while the
+// user is HOLDING them (starting a chord) — they are never chords, so
+// dispatch must filter them out before touching any keymap.
+inline constexpr std::uint32_t kLCtrl = kExtendedBit | 0xE0;
+inline constexpr std::uint32_t kRCtrl = kExtendedBit | 0xE4;
+inline constexpr std::uint32_t kLShift = kExtendedBit | 0xE1;
+inline constexpr std::uint32_t kRShift = kExtendedBit | 0xE5;
+inline constexpr std::uint32_t kLAlt = kExtendedBit | 0xE2;
+inline constexpr std::uint32_t kRAlt = kExtendedBit | 0xE6;
+inline constexpr std::uint32_t kLGui = kExtendedBit | 0xE3;
+inline constexpr std::uint32_t kRGui = kExtendedBit | 0xE7;
+inline constexpr bool is_modifier_key(std::uint32_t code) {
+  switch (code) {
+  case kLCtrl:
+  case kRCtrl:
+  case kLShift:
+  case kRShift:
+  case kLAlt:
+  case kRAlt:
+  case kLGui:
+  case kRGui:
+    return true;
+  }
+  return false;
+}
 inline constexpr std::uint32_t kEsc = 0x1B;  // '\033'
 inline constexpr std::uint32_t kRet = 0x0D;  // '\r' (SDL reports CR)
 inline constexpr std::uint32_t kBspc = 0x08; // '\b'

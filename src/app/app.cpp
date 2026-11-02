@@ -1025,6 +1025,12 @@ bool App::text_would_insert() const {
 }
 
 void App::dispatch_key(const key::Key &k) {
+  // Holding a modifier to start a chord delivers key_downs for the
+  // modifier ITSELF (scancodes) — those are never chords and must not
+  // kill a pending sequence or reach any keymap. The chord is judged
+  // when its real key arrives.
+  if (key::is_modifier_key(k.code))
+    return;
   // Esc cancels a half-typed sequence before anything else — the esc
   // bindings must not fire mid-sequence. Derived: a pending sequence
   // exists iff pending_keymap() is non-null.

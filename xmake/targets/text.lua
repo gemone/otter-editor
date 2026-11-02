@@ -61,6 +61,13 @@ target("key")
     set_languages("c++23")
     add_files("$(projectdir)/src/key/*.cpp")
 
+-- The prefix-tree keymap and modal states on top of key + command.
+target("keymap")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("key", "command")
+    add_files("$(projectdir)/src/keymap/*.cpp")
+
 -- Embedded grammars (default): the language sources compile into the
 -- binary and register directly; disable with --static-grammars=n to rely
 -- on the runtime-loaded shared libraries instead.

@@ -119,9 +119,12 @@ otter.state.define("normal", {
 otter.state.define("insert", {
   display_name = "INSERT",
   text_input = "insert",
-  ["<esc>"] = "switch_back",
-  ["ctrl-c"] = "switch_back",
-  ["ctrl-["] = "switch_back",
+  -- vim: every exit lands in normal, unconditionally. switch_back would
+  -- only pop one level, so a visual change (v c) could never escape the
+  -- visual<->insert ping-pong by esc
+  ["<esc>"] = function() otter.state.switch("normal") end,
+  ["ctrl-c"] = function() otter.state.switch("normal") end,
+  ["ctrl-["] = function() otter.state.switch("normal") end,
   -- readline-style in-insert editing; these state bindings win over the
   -- base fall-through (ctrl-w would otherwise hit cut_selection)
   ["ctrl-h"] = "delete_char_back",
@@ -156,11 +159,13 @@ otter.state.define("visual", {
   g = { g = "extend_doc_start" },
   G = "extend_doc_end",
 
-  -- operate-and-return: a finished visual action lands in normal
+  -- operate-and-return: a finished visual action lands in normal.
+  -- d/x/c carry into the register like every vim delete: the unnamed
+  -- register always holds the latest deleted-or-yanked text
   y = operate("copy_selection"),
-  x = operate("delete_selection"),
-  d = operate("delete_selection"),
-  c = change("delete_selection"), -- the exception: c lands in insert
+  x = operate("cut_selection"),
+  d = operate("cut_selection"),
+  c = change("cut_selection"), -- the exception: c lands in insert
 
   v = "select_charwise", -- back to character-wise marking
   V = "select_line",     -- line-wise marking

@@ -1093,7 +1093,7 @@ TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
   CHECK(full_text(app.document()) == "one!\ndeep\n");
 }
 
-TEST_CASE("modal plugin: V marks lines; visual d deletes them whole") {
+TEST_CASE("modal plugin: V marks lines; visual d cuts them whole") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_modal_visual.txt";
   {
@@ -1107,13 +1107,68 @@ TEST_CASE("modal plugin: V marks lines; visual d deletes them whole") {
   otter::sdl::push_raw_key('j');                 // line 1 (beta)
   otter::sdl::push_raw_key('v', /*shift=*/true); // V: mark beta
   otter::sdl::push_raw_key('j');                 // extend to gamma
-  otter::sdl::push_raw_key('d'); // visual d: delete both lines + newlines
+  otter::sdl::push_raw_key('d'); // visual d: cut both lines + newlines
+  otter::sdl::push_raw_key('p'); // the cut rides the register: paste it back
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "alpha\n");
+  CHECK(otter::sdl::clipboard_text() == "beta\ngamma\n"); // the cut carried
+  CHECK(full_text(app.document()) == "alpha\nbeta\ngamma\n");
   CHECK(app.states().active_name() == "normal"); // esc-less exit stays normal
+}
+
+TEST_CASE("modal plugin: visual d cuts charwise and p restores it") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_modal_visual_char.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  // v marks FROM the cursor (empty at first, like vim): ll covers "on"
+  otter::sdl::push_raw_key('v');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('d'); // cut "on" into the register
+  otter::sdl::push_raw_key('p'); // the cut rides the register: paste it back
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(otter::sdl::clipboard_text() == "on"); // the cut carried
+  CHECK(full_text(app.document()) == "one\ntwo\n"); // p restored the cut
+  CHECK(app.states().active_name() == "normal");
+}
+
+TEST_CASE("modal plugin: visual c cuts, types over, register keeps the cut") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_modal_visual_change.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('v');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('l');    // cover "on"
+  otter::sdl::push_raw_key('c');    // cut + insert
+  otter::sdl::push_text_input("c"); // c's own text dies with the switch
+  otter::sdl::push_text_input("X"); // typed over the cut
+  otter::sdl::push_key(Key::escape); // insert exits to normal, not visual
+  otter::sdl::push_raw_key('p');     // the register still holds "on"
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "Xone\ntwo\n");
+  CHECK(app.states().active_name() == "normal"); // esc lands in normal
 }
 
 TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {

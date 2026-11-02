@@ -42,6 +42,23 @@ std::size_t line_chars(const document::Document &doc, std::size_t line) {
   return count_chars(doc.line_at(line));
 }
 
+// Byte span of a whole line [start, next line's start or doc end) — the
+// shared geometry behind triple-click selection, dd and yy.
+std::pair<std::size_t, std::size_t> line_span(const document::Document &doc,
+                                              std::size_t line) {
+  const std::size_t first = doc.byte_offset_of_line(line);
+  const std::size_t last = line + 1 < doc.line_count()
+                               ? doc.byte_offset_of_line(line + 1)
+                               : doc.byte_length();
+  return {first, last};
+}
+
+// The line's last CONTENT byte (its '\n' excluded) as a byte offset.
+std::size_t line_end_of(const document::Document &doc, std::size_t line) {
+  const auto [first, last] = line_span(doc, line);
+  return line + 1 < doc.line_count() ? last - 1 : last;
+}
+
 // Place the cursor on the character at a global byte offset. Used after an
 // edit so the position derives from the document itself instead of local
 // bookkeeping (this also stays correct when inserted text contains '\n').
@@ -57,14 +74,6 @@ void place_cursor(Cursor &cursor, const document::Document &doc,
 // than forming a symbol run with its neighbors.
 Char_class motion_class(unsigned char c) {
   return c == '\n' ? Char_class::space : classify(c);
-}
-
-// Byte at a global offset ('\0' past the end) — small reads keep word
-// motions independent of line bookkeeping.
-char byte_at(const document::Document &doc, std::size_t byte) {
-  if (byte >= doc.byte_length())
-    return '\0';
-  return doc.text_in_range(byte, byte + 1)[0];
 }
 
 } // namespace
@@ -204,14 +213,10 @@ bool Editor::on_double_click(std::size_t byte_offset) {
 bool Editor::on_triple_click(std::size_t byte_offset) {
   close_group();
   const auto [line, col] = doc_.offset_to_line_col(byte_offset);
-  const std::size_t start = doc_.byte_offset_of_line(line);
-  // include the trailing '\n' so deleting the selection removes the line
-  const std::size_t next = line + 1 < doc_.line_count()
-                               ? doc_.byte_offset_of_line(line + 1)
-                               : doc_.byte_length();
-  anchor_.set(line, 0);
-  place_cursor(cursor_, doc_, next);
-  selecting_ = true;
+  const auto [start, next] = line_span(doc_, line); // '\n' included on
+  anchor_.set(line, 0);                             // purpose: deleting
+  place_cursor(cursor_, doc_, next);                // the selection kills
+  selecting_ = true;                                // the whole line
   return true;
 }
 
@@ -339,6 +344,15 @@ void Editor::begin_move(bool extend) {
   }
 }
 
+// Motion epilogue shared by every byte-targeted move: selection prep,
+// caret placement, and the idle anchor invariant in one place.
+void Editor::move_to(std::size_t byte, bool extend) {
+  begin_move(extend);
+  place_cursor(cursor_, doc_, byte);
+  if (!selecting_)
+    anchor_ = cursor_;
+}
+
 std::size_t Editor::word_forward_target(std::size_t from) const {
   const std::size_t len = doc_.byte_length();
   std::size_t b = from;
@@ -346,23 +360,20 @@ std::size_t Editor::word_forward_target(std::size_t from) const {
     return len;
   // skip the run we are inside (or on), then the separators behind it
   const Char_class start =
-      motion_class(static_cast<unsigned char>(byte_at(doc_, b)));
+      motion_class(static_cast<unsigned char>(doc_.byte_at(b)));
   if (start != Char_class::space) {
     while (b < len &&
-           motion_class(static_cast<unsigned char>(byte_at(doc_, b))) == start)
+           motion_class(static_cast<unsigned char>(doc_.byte_at(b))) == start)
       ++b;
   }
-  while (b < len && motion_class(static_cast<unsigned char>(
-                        byte_at(doc_, b))) == Char_class::space)
+  while (b < len && motion_class(static_cast<unsigned char>(doc_.byte_at(b))) ==
+                        Char_class::space)
     ++b;
   return b;
 }
 
 bool Editor::move_word_forward(bool extend) {
-  begin_move(extend);
-  place_cursor(cursor_, doc_, word_forward_target(cursor_.byte_offset(doc_)));
-  if (!selecting_)
-    anchor_ = cursor_;
+  move_to(word_forward_target(cursor_.byte_offset(doc_)), extend);
   return true;
 }
 
@@ -373,36 +384,28 @@ bool Editor::move_word_backward(bool extend) {
     return true;
   --b;
   // standing after separators: skip back over them, then over the run
-  if (motion_class(static_cast<unsigned char>(byte_at(doc_, b))) ==
+  if (motion_class(static_cast<unsigned char>(doc_.byte_at(b))) ==
       Char_class::space) {
-    while (b > 0 && motion_class(static_cast<unsigned char>(
-                        byte_at(doc_, b))) == Char_class::space)
+    while (b > 0 && motion_class(static_cast<unsigned char>(doc_.byte_at(b))) ==
+                        Char_class::space)
       --b;
   }
   const Char_class cls =
-      motion_class(static_cast<unsigned char>(byte_at(doc_, b)));
+      motion_class(static_cast<unsigned char>(doc_.byte_at(b)));
   while (b > 0 &&
-         motion_class(static_cast<unsigned char>(byte_at(doc_, b - 1))) == cls)
+         motion_class(static_cast<unsigned char>(doc_.byte_at(b - 1))) == cls)
     --b;
-  place_cursor(cursor_, doc_, b);
-  if (!selecting_)
-    anchor_ = cursor_;
+  move_to(b, extend);
   return true;
 }
 
 bool Editor::move_doc_start(bool extend) {
-  begin_move(extend);
-  place_cursor(cursor_, doc_, 0);
-  if (!selecting_)
-    anchor_ = cursor_;
+  move_to(0, extend);
   return true;
 }
 
 bool Editor::move_doc_end(bool extend) {
-  begin_move(extend);
-  place_cursor(cursor_, doc_, doc_.byte_length());
-  if (!selecting_)
-    anchor_ = cursor_;
+  move_to(doc_.byte_length(), extend);
   return true;
 }
 
@@ -413,9 +416,8 @@ bool Editor::delete_to_line_end() {
     return true;
   }
   const std::size_t byte = cursor_.byte_offset(doc_);
-  const auto [line, col] = doc_.offset_to_line_col(byte);
-  const std::size_t line_end =
-      doc_.byte_offset_of_line(line) + doc_.line_at(line).size();
+  const std::size_t line = doc_.offset_to_line_col(byte).first;
+  const std::size_t line_end = line_end_of(doc_, line);
   if (byte < line_end) {
     record(false, byte, doc_.text_in_range(byte, line_end));
     doc_.erase(byte, line_end - byte);
@@ -433,9 +435,7 @@ bool Editor::delete_line() {
   close_group();
   const std::size_t line = cursor_.line();
   const bool has_next = line + 1 < doc_.line_count();
-  std::size_t first = doc_.byte_offset_of_line(line);
-  const std::size_t last =
-      has_next ? doc_.byte_offset_of_line(line + 1) : doc_.byte_length();
+  auto [first, last] = line_span(doc_, line);
   if (!has_next && line > 0)
     --first; // removing the final line also eats the preceding newline
   record(false, first, doc_.text_in_range(first, last));
@@ -477,11 +477,7 @@ bool Editor::delete_word_forward() {
 
 bool Editor::yank_line(std::string &out) {
   close_group(); // a copy is a cursor-adjacent action, not a typing burst
-  const std::size_t line = cursor_.line();
-  const std::size_t first = doc_.byte_offset_of_line(line);
-  const std::size_t last = line + 1 < doc_.line_count()
-                               ? doc_.byte_offset_of_line(line + 1)
-                               : doc_.byte_length();
+  const auto [first, last] = line_span(doc_, cursor_.line());
   out = doc_.text_in_range(first, last);
   return true;
 }

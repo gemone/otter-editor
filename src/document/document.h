@@ -68,6 +68,10 @@ public:
   std::size_t byte_to_char(std::size_t byte_offset) const;
   std::size_t char_to_byte(std::size_t char_offset) const;
 
+  // Single byte ('\0' past the end) via one weighted descent — the
+  // per-byte path for word-motion scans.
+  char byte_at(std::size_t byte_offset) const;
+
   // slice
   std::string substring(std::size_t byte_start, std::size_t byte_end) const;
 
@@ -109,6 +113,10 @@ public:
   std::string line_at(std::size_t line) const;             // exclude '\n'
   std::size_t byte_offset_of_line(std::size_t line) const; // line start
   std::string text_in_range(std::size_t byte_start, std::size_t byte_end) const;
+  // Single byte ('\0' past the end) via one weighted descent.
+  char byte_at(std::size_t byte_offset) const {
+    return rope_.byte_at(byte_offset);
+  }
 
   // position translate
   std::pair<std::size_t, std::size_t>

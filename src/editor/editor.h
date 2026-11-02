@@ -157,6 +157,9 @@ private:
   // Shared motion prologue: end the typing burst, and either extend the
   // selection (anchor fixed) or collapse it.
   void begin_move(bool extend);
+  // Motion epilogue shared by byte-targeted moves: selection prep, caret
+  // placement, and the idle anchor invariant in one place.
+  void move_to(std::size_t byte, bool extend);
   // Byte of the next word start at or after `from` (move_word_forward's
   // target); never past byte_length().
   std::size_t word_forward_target(std::size_t from) const;

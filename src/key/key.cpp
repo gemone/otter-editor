@@ -52,7 +52,7 @@ std::uint32_t code_key(std::string_view name) {
       if (n > 24)
         return 0;
     }
-    if (n >= 1 && static_cast<std::size_t>(name.size()) >= 2)
+    if (n >= 1)
       return f_key(n);
   }
   return 0;

@@ -73,7 +73,6 @@ enum class Key {
 
 struct Event {
   Event_type type = Event_type::other;
-  Key key{};        // valid only when type == key_down
   std::string text; // valid only when type == text_input
   // Raw SDL keycode (letters always lowercase) plus the modifier mask in
   // otter::key::Modifier bit layout — the keymap layer's vocabulary. The

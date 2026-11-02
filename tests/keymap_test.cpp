@@ -8,24 +8,25 @@
 #include "keymap/keymap.h"
 #include "keymap/state.h"
 
-using namespace otter::keymap;
-using namespace otter::key;
 using otter::keymap::state::State;
 using otter::keymap::state::StateRegistry;
 
 namespace {
 
-KeySequence seq(std::string_view spec) { return parse_seq(spec); }
+otter::key::KeySequence seq(std::string_view spec) {
+  return otter::key::parse_seq(spec);
+}
 
 } // namespace
 
 TEST_CASE("single-key dispatch: bind, feed, rebind, unbind") {
-  Keymap km;
+  otter::keymap::Keymap km;
   CHECK(km.binding_count() == 0);
   CHECK_FALSE(km.bind(seq("ctrl-s"), 7).has_value());
 
-  const Key s{'s', mod_ctrl};
-  CHECK(km.feed(s) == Keymap::Result{Keymap::Status::matched, 7, 0});
+  const otter::key::Key s{'s', otter::key::mod_ctrl};
+  CHECK(km.feed(s) == otter::keymap::Keymap::Result{
+                          otter::keymap::Keymap::Status::matched, 7, 0});
   CHECK(km.binding_count() == 1);
 
   // rebinding replaces and reports the previous id
@@ -36,42 +37,48 @@ TEST_CASE("single-key dispatch: bind, feed, rebind, unbind") {
   CHECK(km.unbind(seq("ctrl-s")));
   CHECK_FALSE(km.unbind(seq("ctrl-s")));
   CHECK(km.binding_count() == 0);
-  CHECK(km.feed(s).status == Keymap::Status::not_found);
+  CHECK(km.feed(s).status == otter::keymap::Keymap::Status::not_found);
 }
 
 TEST_CASE("multi-key sequences go pending then match") {
-  Keymap km;
+  otter::keymap::Keymap km;
   km.bind(seq("ctrl-x ctrl-s"), 42);
 
-  CHECK(km.feed(Key{'x', mod_ctrl}).status == Keymap::Status::pending);
+  CHECK(km.feed(otter::key::Key{'x', otter::key::mod_ctrl}).status ==
+        otter::keymap::Keymap::Status::pending);
   CHECK(km.has_pending());
-  const Keymap::Result r = km.feed(Key{'s', mod_ctrl});
-  CHECK(r.status == Keymap::Status::matched);
+  const otter::keymap::Keymap::Result r =
+      km.feed(otter::key::Key{'s', otter::key::mod_ctrl});
+  CHECK(r.status == otter::keymap::Keymap::Status::matched);
   CHECK(r.command == 42);
   CHECK_FALSE(km.has_pending());
 
   // a broken continuation clears the pending state
-  km.feed(Key{'x', mod_ctrl});
-  CHECK(km.feed(Key{'q', mod_ctrl}).status == Keymap::Status::not_found);
+  km.feed(otter::key::Key{'x', otter::key::mod_ctrl});
+  CHECK(km.feed(otter::key::Key{'q', otter::key::mod_ctrl}).status ==
+        otter::keymap::Keymap::Status::not_found);
   CHECK_FALSE(km.has_pending());
 }
 
 TEST_CASE("distinct modifier sets are distinct bindings") {
-  Keymap km;
+  otter::keymap::Keymap km;
   km.bind(seq("ctrl-s"), 1);
   km.bind(seq("ctrl-shift-s"), 2);
   km.bind(seq("alt-s"), 3);
   km.bind(seq("s"), 4);
 
-  CHECK(km.feed(Key{'s', mod_ctrl}).command == 1);
-  CHECK(km.feed(Key{'s', mod_ctrl | mod_shift}).command == 2);
-  CHECK(km.feed(Key{'s', mod_alt}).command == 3);
-  CHECK(km.feed(Key{'s', mod_none}).command == 4);
-  CHECK(km.feed(Key{'s', mod_super}).status == Keymap::Status::not_found);
+  CHECK(km.feed(otter::key::Key{'s', otter::key::mod_ctrl}).command == 1);
+  CHECK(km.feed(otter::key::Key{'s',
+                                otter::key::mod_ctrl | otter::key::mod_shift})
+            .command == 2);
+  CHECK(km.feed(otter::key::Key{'s', otter::key::mod_alt}).command == 3);
+  CHECK(km.feed(otter::key::Key{'s', otter::key::mod_none}).command == 4);
+  CHECK(km.feed(otter::key::Key{'s', otter::key::mod_super}).status ==
+        otter::keymap::Keymap::Status::not_found);
 }
 
 TEST_CASE("prefix ambiguity: _self bindings, timeout, prefix-fire retry") {
-  Keymap km;
+  otter::keymap::Keymap km;
   km.bind(seq("g"), 1);   // goto-line on the bare prefix
   km.bind(seq("g g"), 2); // doc start
   km.bind(seq("g d"), 3); // definition
@@ -79,39 +86,40 @@ TEST_CASE("prefix ambiguity: _self bindings, timeout, prefix-fire retry") {
 
   // "g" stalls (children exist) -> pending; timeout resolves to the
   // node's own command
-  CHECK(km.feed(Key{'g'}).status == Keymap::Status::pending);
+  CHECK(km.feed(otter::key::Key{'g'}).status ==
+        otter::keymap::Keymap::Status::pending);
   CHECK(km.resolve_on_timeout().value() == 1);
   km.reset_pending();
 
   // g g completes the deeper binding
-  km.feed(Key{'g'});
-  const Keymap::Result gg = km.feed(Key{'g'});
-  CHECK(gg.status == Keymap::Status::matched);
+  km.feed(otter::key::Key{'g'});
+  const otter::keymap::Keymap::Result gg = km.feed(otter::key::Key{'g'});
+  CHECK(gg.status == otter::keymap::Keymap::Status::matched);
   CHECK(gg.command == 2);
 
   // g then x: the prefix command fires AND x dispatches from the root
-  km.feed(Key{'g'});
-  const Keymap::Result gx = km.feed(Key{'x'});
+  km.feed(otter::key::Key{'g'});
+  const otter::keymap::Keymap::Result gx = km.feed(otter::key::Key{'x'});
   CHECK(gx.prefix_fired == 1);
-  CHECK(gx.status == Keymap::Status::matched);
+  CHECK(gx.status == otter::keymap::Keymap::Status::matched);
   CHECK(gx.command == 4);
   CHECK_FALSE(km.has_pending());
 }
 
 TEST_CASE("resolve_on_timeout picks the deepest command on the path") {
-  Keymap km;
+  otter::keymap::Keymap km;
   km.bind(seq("d"), 10);
   km.bind(seq("d d"), 11);
   km.bind(seq("d d d"), 12);
-  km.feed(Key{'d'});
-  km.feed(Key{'d'});
+  km.feed(otter::key::Key{'d'});
+  km.feed(otter::key::Key{'d'});
   CHECK(km.resolve_on_timeout().value() == 11); // d d, not d
   km.reset_pending();
   CHECK_FALSE(km.resolve_on_timeout().has_value());
 }
 
 TEST_CASE("candidates list the keys continuing a prefix") {
-  Keymap km;
+  otter::keymap::Keymap km;
   km.bind(seq("g g"), 2);
   km.bind(seq("g d"), 3);
   km.bind(seq("g x y"), 4); // x leads deeper
@@ -128,13 +136,13 @@ TEST_CASE("candidates list the keys continuing a prefix") {
   CHECK(cands[2].deeper_count == 1); // g x y hangs below
 
   // the live pending path and an explicit prefix agree
-  km.feed(Key{'g'});
+  km.feed(otter::key::Key{'g'});
   CHECK(km.candidates(km.pending()).size() == 3);
   CHECK(km.candidates(seq("q")).empty()); // dead prefix
 }
 
 TEST_CASE("remove_command strips every node carrying the id") {
-  Keymap km;
+  otter::keymap::Keymap km;
   km.bind(seq("a"), 1);
   km.bind(seq("b"), 1); // same command, two homes
   km.bind(seq("b c"), 2);
@@ -142,23 +150,25 @@ TEST_CASE("remove_command strips every node carrying the id") {
 
   CHECK(km.remove_command(1) == 2);
   CHECK(km.binding_count() == 1);
-  CHECK(km.feed(Key{'a'}).status == Keymap::Status::not_found);
-  CHECK(km.feed(Key{'b'}).status == Keymap::Status::pending);
-  CHECK(km.feed(Key{'c'}).command == 2);
+  CHECK(km.feed(otter::key::Key{'a'}).status ==
+        otter::keymap::Keymap::Status::not_found);
+  CHECK(km.feed(otter::key::Key{'b'}).status ==
+        otter::keymap::Keymap::Status::pending);
+  CHECK(km.feed(otter::key::Key{'c'}).command == 2);
   CHECK(km.remove_command(99) == 0);
 }
 
 TEST_CASE("rebinding during a pending sequence restarts it") {
-  Keymap km;
+  otter::keymap::Keymap km;
   km.bind(seq("a b"), 1);
   km.bind(seq("a c"), 2);
-  km.feed(Key{'a'});      // pending [a]
-  km.bind(seq("a c"), 5); // tree mutates under the sequence
+  km.feed(otter::key::Key{'a'}); // pending [a]
+  km.bind(seq("a c"), 5);        // tree mutates under the sequence
   CHECK_FALSE(km.has_pending());
 }
 
 TEST_CASE("lookup and list_bindings inspect the tree") {
-  Keymap km;
+  otter::keymap::Keymap km;
   km.bind(seq("ctrl-s"), 7);
   km.bind(seq("g g"), 8);
   CHECK(km.lookup(seq("ctrl-s")).value() == 7);
@@ -219,7 +229,7 @@ TEST_CASE("switching states drops their half-typed sequences") {
   reg.register_state(std::move(normal));
 
   reg.switch_to("normal");
-  reg.active()->keymap.feed(Key{'d'});
+  reg.active()->keymap.feed(otter::key::Key{'d'});
   REQUIRE(reg.active()->keymap.has_pending());
   reg.switch_to_none();
   CHECK_FALSE(reg.active() != nullptr);
@@ -267,11 +277,13 @@ TEST_CASE("transfer_binding moves a binding with a modified first key") {
   normal.keymap.bind(seq("j j"), 2);
   reg.register_state(std::move(normal));
 
-  reg.transfer_binding("normal", "normal", seq("j"), mod_ctrl | mod_shift);
-  const Key jj{'j', mod_ctrl | mod_shift};
+  reg.transfer_binding("normal", "normal", seq("j"),
+                       otter::key::mod_ctrl | otter::key::mod_shift);
+  const otter::key::Key jj{'j', otter::key::mod_ctrl | otter::key::mod_shift};
   CHECK(reg.find("normal")->keymap.feed(jj).command == 1);
   CHECK(reg.find("normal")->keymap.lookup(seq("j j")).value() == 2);
   // plain j is gone: free for a new binding
   CHECK_FALSE(reg.find("normal")->keymap.lookup(seq("j")).has_value());
-  CHECK_THROWS(reg.transfer_binding("normal", "nope", seq("j j"), mod_ctrl));
+  CHECK_THROWS(
+      reg.transfer_binding("normal", "nope", seq("j j"), otter::key::mod_ctrl));
 }

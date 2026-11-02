@@ -10,6 +10,7 @@ namespace otter::command {
 CommandId CommandRegistry::register_command(Command cmd, bool override) {
   if (cmd.name.empty())
     throw std::invalid_argument("command name must not be empty");
+  mx_cache_.reset();
 
   if (const auto it = by_name_.find(cmd.name); it != by_name_.end()) {
     if (!override)
@@ -32,6 +33,7 @@ bool CommandRegistry::unregister_command(CommandId id) {
   const auto it = by_id_.find(id);
   if (it == by_id_.end())
     return false;
+  mx_cache_.reset();
   by_name_.erase(it->second->name);
   by_id_.erase(it);
   return true;
@@ -76,34 +78,27 @@ bool contains_case_insensitive(std::string_view haystack,
   const auto lower = [](char c) {
     return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   };
-  const std::size_t n = needle.size();
-  for (std::size_t i = 0; i + n <= haystack.size(); ++i) {
-    bool match = true;
-    for (std::size_t j = 0; j < n; ++j) {
-      if (lower(haystack[i + j]) != lower(needle[j])) {
-        match = false;
-        break;
-      }
-    }
-    if (match)
-      return true;
-  }
-  return false;
+  std::string lo{needle}; // lowered once — the loop-invariant part
+  for (char &c : lo)
+    c = lower(c);
+  return std::search(haystack.begin(), haystack.end(), lo.begin(), lo.end(),
+                     [&](char a, char b) { return lower(a) == b; }) !=
+         haystack.end();
 }
 
 } // namespace
 
 std::vector<const Command *> CommandRegistry::list_for_mx() const {
-  std::vector<const Command *> out;
-  out.reserve(by_id_.size());
-  for (const auto &[id, cmd] : by_id_) {
-    if (cmd->visible_in_mx)
-      out.push_back(cmd.get());
+  // cached: the sorted visible set only changes when the registry mutates,
+  // and M-x re-filters on every keystroke
+  if (!mx_cache_) {
+    std::vector<const Command *> sorted;
+    for (const Command *cmd : all())
+      if (cmd->visible_in_mx)
+        sorted.push_back(cmd);
+    mx_cache_ = std::move(sorted);
   }
-  std::sort(out.begin(), out.end(), [](const Command *a, const Command *b) {
-    return a->name < b->name;
-  });
-  return out;
+  return *mx_cache_;
 }
 
 std::vector<const Command *>
@@ -137,6 +132,7 @@ std::vector<const Command *> CommandRegistry::all() const {
 void CommandRegistry::restore(Command cmd) {
   if (by_id_.contains(cmd.id))
     return; // id still live: register_command(override) is the path
+  mx_cache_.reset();
   by_name_.erase(cmd.name); // drop whatever took the name, if anything
   const CommandId id = cmd.id;
   by_name_.emplace(cmd.name, id);

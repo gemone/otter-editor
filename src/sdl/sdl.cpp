@@ -125,46 +125,7 @@ bool translate(const SDL_Event &in, Event &out) {
     out.type = Event_type::key_down;
     out.key_code = in.key.key; // SDL reports letters lowercase already
     out.key_mods = mod_mask(in.key.mod);
-    out.key_shift = (in.key.mod & SDL_KMOD_SHIFT) != 0;
-    switch (in.key.key) {
-    case SDLK_ESCAPE:
-      out.key = Key::escape;
-      break;
-    case SDLK_LEFT:
-      out.key = Key::left;
-      break;
-    case SDLK_RIGHT:
-      out.key = Key::right;
-      break;
-    case SDLK_UP:
-      out.key = Key::up;
-      break;
-    case SDLK_DOWN:
-      out.key = Key::down;
-      break;
-    case SDLK_HOME:
-      out.key = Key::home;
-      break;
-    case SDLK_END:
-      out.key = Key::end;
-      break;
-    case SDLK_BACKSPACE:
-      out.key = Key::backspace;
-      break;
-    case SDLK_DELETE:
-      out.key = Key::del;
-      break;
-    case SDLK_RETURN:
-    case SDLK_KP_ENTER:
-      out.key = Key::enter;
-      break;
-    case SDLK_TAB:
-      out.key = Key::tab;
-      break;
-    default:
-      out.key = Key::none;
-      break;
-    }
+    out.key_shift = (out.key_mods & key::mod_shift) != 0;
     return true;
   case SDL_EVENT_TEXT_INPUT:
     out.type = Event_type::text_input;

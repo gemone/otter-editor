@@ -114,6 +114,9 @@ private:
   // modified flag AND the editor's undo save point (undoing back to the
   // on-disk content clears this, unlike the flag alone).
   bool doc_dirty();
+  // A redirect (echo-line) state owns the keyboard right now: input,
+  // wheel, clicks and the viewport all route around it.
+  bool echo_active() const;
 
   // -- command handlers ----------------------------------------------------
   // Bind name -> lambda over editor_/viewport_/dialog_ etc.
@@ -161,8 +164,6 @@ private:
   command::CommandRegistry commands_;
   keymap::Keymap base_keymap_;
   keymap::state::StateRegistry states_;
-  // Where a half-typed sequence lives: "" none, "base", or a state name.
-  std::string pending_source_;
   std::uint32_t pending_since_ = 0;
   std::uint32_t pending_timeout_ms_ = 500;
   // One-shot: the next text_input dies because its key_down was consumed
@@ -179,9 +180,19 @@ private:
   struct Mx {
     std::string query;
     std::size_t caret = 0;
-    std::vector<const command::Command *> filtered;
+    // filtered candidates with their name widths, measured ONCE at
+    // refilter (names are immutable; per-redraw shaping was the waste)
+    struct Hit {
+      const command::Command *cmd;
+      float name_width;
+    };
+    std::vector<Hit> filtered;
     std::size_t selected = 0;
   } mx_;
+  // wheel pager command ids, resolved at setup (get() re-checks liveness)
+  command::CommandId mx_pager_[2] = {0, 0};
+  void draw_mx_panel(float line_h);
+  void draw_which_key(float line_h);
   std::size_t mx_max_visible_ = 8;
   Mx_filter mx_filter_;
   void mx_refilter();

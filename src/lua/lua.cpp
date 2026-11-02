@@ -37,29 +37,14 @@ key::KeySequence expand_key_name(const std::string &name,
   return {key::parse_single_key(name)};
 }
 
-std::uint8_t parse_mod_string(const std::string &mods) {
-  std::uint8_t mask = key::mod_none;
-  std::size_t pos = 0;
-  for (;;) {
-    const auto dash = mods.find('-', pos);
-    const std::string tok = mods.substr(
-        pos, dash == std::string::npos ? mods.size() - pos : dash - pos);
-    if (tok == "ctrl")
-      mask |= key::mod_ctrl;
-    else if (tok == "shift")
-      mask |= key::mod_shift;
-    else if (tok == "alt" || tok == "meta")
-      mask |= key::mod_alt;
-    else if (tok == "super")
-      mask |= key::mod_super;
-    else if (tok == "hyper")
-      mask |= key::mod_hyper;
-    else if (!tok.empty())
-      throw std::invalid_argument("unknown modifier: " + tok);
-    if (dash == std::string::npos)
-      return mask;
-    pos = dash + 1;
-  }
+// The five settings a State spec carries; binding-table flattening must
+// skip exactly these (a single list — the lockstep duplicate died here).
+constexpr std::string_view k_state_settings[] = {
+    "display_name", "text_input", "on_text_input", "on_enter", "on_exit"};
+
+bool is_state_setting(std::string_view name) {
+  return std::find(std::begin(k_state_settings), std::end(k_state_settings),
+                   name) != std::end(k_state_settings);
 }
 
 keymap::state::Text_input_policy parse_policy(const std::string &s) {
@@ -74,13 +59,34 @@ keymap::state::Text_input_policy parse_policy(const std::string &s) {
 
 // A Lua callable wrapped so its errors surface as C++ exceptions (the
 // command registry's execute() catches them and the editor lives on).
-std::function<void()> guarded(sol::protected_function fn) {
-  return [fn]() {
-    const sol::protected_function_result r = fn();
-    if (!r.valid()) {
-      const sol::error e = r;
-      throw std::runtime_error(e.what());
-    }
+// One checked-call core serves every hook shape — command handlers,
+// text-input hooks (which take the text), mx filters (which return a
+// table) — so the error policy cannot drift between them.
+void guarded_call(const sol::protected_function &fn) {
+  const sol::protected_function_result r = fn();
+  if (!r.valid()) {
+    const sol::error e = r;
+    throw std::runtime_error(e.what());
+  }
+}
+
+template <typename... Args>
+void guarded_call(const sol::protected_function &fn, Args &&...args) {
+  const sol::protected_function_result r = fn(std::forward<Args>(args)...);
+  if (!r.valid()) {
+    const sol::error e = r;
+    throw std::runtime_error(e.what());
+  }
+}
+
+std::function<void()> guarded(sol::protected_function void_fn) {
+  return [void_fn] { guarded_call(void_fn); };
+}
+
+std::function<void(std::string_view)>
+guarded_text(sol::protected_function text_fn) {
+  return [text_fn](std::string_view text) {
+    guarded_call(text_fn, std::string(text));
   };
 }
 
@@ -108,8 +114,8 @@ struct Binder {
   // prefix, "_self" binds the prefix node itself, false unbinds.
   void flatten(sol::table table, key::KeySequence &prefix, Keymap &km);
 
-  // A state spec mixes settings (display_name, text_input, on_enter,
-  // on_exit, on_text_input) with bindings; strip the former, bind the rest.
+  // A state spec mixes settings (the k_state_settings list) with
+  // bindings; strip the former, bind the rest — one list, one classifier.
   void define_state(const std::string &name, sol::table spec);
   void bind_state_spec(const std::string &name, sol::table spec);
 
@@ -209,26 +215,12 @@ void Binder::bind_state_spec(const std::string &name, sol::table spec) {
   auto *st = states.find(name);
   if (!st)
     throw std::invalid_argument("unknown state '" + name + "'");
-  for (auto &[k, value] : spec) {
-    if (!k.is<std::string>())
-      throw std::invalid_argument("state spec keys must be strings");
-    const std::string key_name = k.as<std::string>();
-    if (key_name == "display_name" || key_name == "text_input" ||
-        key_name == "on_enter" || key_name == "on_exit" ||
-        key_name == "on_text_input")
-      continue;
-    const key::KeySequence expansion = expand_key_name(key_name, aliases);
-    key::KeySequence prefix = expansion;
-    if (value.is<bool>()) {
-      if (!value.as<bool>())
-        st->keymap.unbind(prefix);
-    } else if (value.is<sol::table>() &&
-               !value.as<sol::table>()["fn"].is<sol::function>()) {
-      flatten(value.as<sol::table>(), prefix, st->keymap);
-    } else {
-      st->keymap.bind(prefix, resolve_command(value, key_name));
-    }
-  }
+  // the settings list IS the reserved-name list: erase then flatten,
+  // so the classifier and the reserved knowledge live exactly once
+  for (const std::string_view setting : k_state_settings)
+    spec.set(std::string(setting), sol::nil);
+  key::KeySequence prefix;
+  flatten(spec, prefix, st->keymap);
 }
 
 // -- rollback -----------------------------------------------------------------
@@ -262,23 +254,14 @@ void take_snapshot(Binder &b, Snapshot &s) {
 void restore_snapshot(Binder &b, const Snapshot &s) {
   b.states.switch_to_none();
 
-  // commands first: keymap restore below references the original ids
+  // commands: whatever holds a snapshotted name now is dropped, the
+  // snapshot goes back under its ORIGINAL id — bindings keep working
   for (const command::Command &snap : s.commands) {
-    if (const command::Command *cur = b.commands.find_by_name(snap.name)) {
-      if (cur->id == snap.id) {
-        command::Command copy = snap;
-        b.commands.register_command(std::move(copy), /*override=*/true);
-      } else {
-        b.commands.unregister_command(cur->id); // re-registered under a new id
-        b.commands.restore(snap);               // original id back
-      }
-    } else {
-      b.commands.restore(snap); // deleted outright
-    }
+    if (const command::Command *cur = b.commands.find_by_name(snap.name))
+      b.commands.unregister_command(cur->id);
+    b.commands.restore(snap);
   }
-  // whatever is left and was not there before: script-added (and by now
-  // unbound — the keymap clears below happen before... they happen after
-  // this loop, so drop them from the registry directly)
+  // script-added commands (absent from the snapshot) go too
   for (const command::Command *cur : b.commands.all()) {
     const bool known =
         std::any_of(s.commands.begin(), s.commands.end(),
@@ -286,7 +269,6 @@ void restore_snapshot(Binder &b, const Snapshot &s) {
     if (!known)
       b.commands.unregister_command(cur->id);
   }
-
   // keymaps
   b.base.clear();
   for (const auto &[seq, id] : s.base)
@@ -457,12 +439,6 @@ void Binder::register_api() {
         if (!state)
           throw std::invalid_argument("unbind: unknown state '" + name + "'");
         state->keymap.unbind(parse_seq_str(s));
-      });
-  st.set_function(
-      "transfer", [this](const std::string &from, const std::string &to,
-                         const std::string &key, const std::string &mods) {
-        states.transfer_binding(from, to, expand_key_name(key, aliases),
-                                parse_mod_string(mods));
       });
 
   // otter.command

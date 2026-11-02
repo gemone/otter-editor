@@ -49,6 +49,13 @@ void StateRegistry::switch_to(const std::string &name) {
     it->second.on_enter();
 }
 
+void StateRegistry::switch_back() {
+  if (previous_name_.empty())
+    switch_to_none();
+  else
+    switch_to(previous_name_);
+}
+
 void StateRegistry::switch_to_none() {
   if (State *cur = active()) {
     if (cur->on_exit)

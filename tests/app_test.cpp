@@ -639,7 +639,7 @@ TEST_CASE("esc clears a selection before it could ever quit") {
   CHECK(full_text(app.document()) == "one two three\n"); // unedited
 }
 
-TEST_CASE("esc dismisses a status notice; quitting is ctrl+q, never esc") {
+TEST_CASE("esc dismisses a status notice; quitting is C-x C-c, never esc") {
   REQUIRE(g_dummy_env);
   App app;
   // a failed open leaves a clean document plus the warning notice
@@ -651,7 +651,7 @@ TEST_CASE("esc dismisses a status notice; quitting is ctrl+q, never esc") {
   REQUIRE(app.run() == 0);
 }
 
-TEST_CASE("ctrl+q runs the close guard like the window X") {
+TEST_CASE("C-x C-c runs the close guard like the window X") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_ctrlq_guard.txt";
   {
@@ -778,7 +778,7 @@ TEST_CASE("undoing back to the saved content unblocks quitting") {
   CHECK(on_disk == "original"); // never saved over
 }
 
-TEST_CASE("ctrl+shift+q discards unsaved changes and exits at once") {
+TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_forget_quit.txt";
   {

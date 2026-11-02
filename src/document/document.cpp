@@ -508,6 +508,25 @@ std::string Rope::substring(std::size_t byte_start,
   return result;
 }
 
+char Rope::byte_at(std::size_t byte_offset) const {
+  if (byte_offset >= byte_length())
+    return '\0';
+  // one weighted descent — the per-byte path for word-motion scans, far
+  // cheaper than substring's per-call string + std::function machinery
+  const RopeNode *node = root_.get();
+  std::size_t rel = byte_offset;
+  while (!node->is_leaf) {
+    for (const auto &child : node->children) {
+      if (rel < child->sum.byte_count) {
+        node = child.get();
+        break;
+      }
+      rel -= child->sum.byte_count;
+    }
+  }
+  return node->text[rel];
+}
+
 void Document::insert(std::size_t byte_offset, std::string_view text) {
   rope_.insert(byte_offset, text);
   modified_ = true;

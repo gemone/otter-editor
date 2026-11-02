@@ -118,11 +118,6 @@ int App::run() {
   }
   update_title();
 
-  // Event-driven loop: redraw only when something changed. While idle the
-  // loop sleeps inside sdl::wait (a flat-out poll/present loop burned a
-  // full core, especially under software GL); the timeout is the hook for
-  // a future caret blink. A half-typed key sequence shortens the sleep so
-  // its timeout and the which-key panel stay responsive.
   // the user's init.lua mutates the same keymaps the defaults loaded
   // into (failures roll back inside; OTTER_NO_CONFIG is the test escape)
   if (std::getenv("OTTER_NO_CONFIG") == nullptr) {
@@ -131,11 +126,16 @@ int App::run() {
       load_config(cfg);
   }
 
+  // Event-driven loop: redraw only when something changed. While idle the
+  // loop sleeps inside sdl::wait (a flat-out poll/present loop burned a
+  // full core, especially under software GL); the timeout is the hook for
+  // a future caret blink. A half-typed key sequence shortens the sleep so
+  // its timeout and the which-key panel stay responsive.
   update_geometry();
   draw();
   while (!quit_requested_) {
     sdl::Event event;
-    const bool got = sdl::wait(event, pending_source_.empty() ? 250u : 50u);
+    const bool got = sdl::wait(event, base_keymap_.has_pending() ? 50u : 250u);
 
     // geometry first: scroll clamping needs the current row count
     // (resize events refresh it again below)
@@ -393,95 +393,10 @@ void App::draw() {
   if (echo_mode)
     backend_->draw_rect(0.0f, 0.0f, static_cast<float>(window_->size().first),
                         layout_.status_top, {0, 0, 0, 130});
-  // The palette rides on TOP (VSCode C-p style) while its state owns the
-  // input; which-key stays a bottom hint for half-typed sequences.
-  if (states_.active() && states_.active()->name == "mx") {
-    const float win_w = static_cast<float>(window_->size().first);
-    const float panel_w = std::min(560.0f, win_w - 2.0f * kMargin);
-    const float panel_x = (win_w - panel_w) / 2.0f;
-    const float panel_y = 12.0f;
-    const std::size_t rows =
-        std::min(mx_.filtered.size(), mx_max_visible_); // candidate rows
-    const float panel_h =
-        (static_cast<float>(rows) + 1.0f) * line_h + 10.0f; // + query line
-    const float text_x = panel_x + 12.0f;
-
-    backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, kPanelBg);
-    // 1px border all around
-    backend_->draw_rect(panel_x, panel_y, panel_w, 1.0f, kSeparator);
-    backend_->draw_rect(panel_x, panel_y + panel_h - 1.0f, panel_w, 1.0f,
-                        kSeparator);
-    backend_->draw_rect(panel_x, panel_y, 1.0f, panel_h, kSeparator);
-    backend_->draw_rect(panel_x + panel_w - 1.0f, panel_y, 1.0f, panel_h,
-                        kSeparator);
-
-    const std::string query_line = "M-x " + mx_.query;
-    const float query_y = panel_y + 6.0f;
-    backend_->draw_text(text_x, query_y, query_line, kNoticeFg);
-    // the palette owns the caret and the IME anchor while mx is up; the
-    // bar sits AT the caret's byte offset, not just at the end
-    const float prefix_w =
-        backend_->measure_text(query_line.substr(0, 4 + mx_.caret));
-    backend_->draw_rect(text_x + prefix_w, query_y, 2.0f, line_h,
-                        {235, 235, 120, 255});
-    window_->set_text_input_area(static_cast<int>(text_x + prefix_w),
-                                 static_cast<int>(query_y), 2,
-                                 static_cast<int>(backend_->text_ascent()));
-    // a hairline under the query separates input from the candidates
-    backend_->draw_rect(panel_x + 1.0f, query_y + line_h + 1.0f, panel_w - 2.0f,
-                        1.0f, kSeparator);
-
-    for (std::size_t i = 0; i < rows; ++i) {
-      const float y = query_y + static_cast<float>(i + 1) * line_h + 2.0f;
-      const command::Command *cmd = mx_.filtered[i];
-      if (i == mx_.selected)
-        backend_->draw_rect(panel_x + 1.0f, y, panel_w - 2.0f, line_h,
-                            kCurrentLineBg);
-      backend_->draw_text(text_x, y, cmd->name,
-                          i == mx_.selected ? kLineNoCurFg : kStatusFg);
-      const std::string desc =
-          "  " + (cmd->description.empty() ? cmd->name : cmd->description);
-      const float name_w = backend_->measure_text(cmd->name);
-      backend_->draw_text(text_x + name_w + 16.0f, y, desc, kLineNoFg);
-    }
-    if (mx_.filtered.empty()) {
-      backend_->draw_text(text_x, query_y + line_h + 2.0f, "no match",
-                          kLineNoFg);
-    } else if (mx_.filtered.size() > mx_max_visible_) {
-      const std::string more =
-          "+" + std::to_string(mx_.filtered.size() - mx_max_visible_) +
-          " more  (C-n/C-p)";
-      const float more_w = backend_->measure_text(more);
-      backend_->draw_text(panel_x + panel_w - more_w - 10.0f, query_y, more,
-                          kLineNoFg);
-    }
-  } else if (which_key_visible_) {
-    if (const keymap::Keymap *km = pending_keymap(); km && km->has_pending()) {
-      const auto cands = km->candidates(km->pending());
-      if (!cands.empty()) {
-        const float panel_h = static_cast<float>(cands.size()) * line_h + 8.0f;
-        const float panel_y = layout_.status_top - panel_h - 4.0f;
-        backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, panel_h, kPanelBg);
-        backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, 1.0f, kSeparator);
-        for (std::size_t i = 0; i < cands.size(); ++i) {
-          const float y = panel_y + 4.0f + static_cast<float>(i) * line_h;
-          backend_->draw_text(kMargin, y, key::format_key(cands[i].next_key),
-                              kNoticeFg);
-          std::string label;
-          if (cands[i].command) {
-            const std::string &desc =
-                commands_.description_of(*cands[i].command);
-            label = desc.empty() ? "command" : desc;
-          } else {
-            label = "… (" + std::to_string(cands[i].deeper_count) + " more)";
-          }
-          const float key_w =
-              backend_->measure_text(key::format_key(cands[i].next_key));
-          backend_->draw_text(kMargin + key_w + 16.0f, y, label, kStatusFg);
-        }
-      }
-    }
-  }
+  if (echo_active())
+    draw_mx_panel(line_h);
+  else if (which_key_visible_)
+    draw_which_key(line_h);
 
   // the title tracks the modified flag's edges only (setting it every
   // frame can make the window system flicker)
@@ -491,6 +406,90 @@ void App::draw() {
     update_title();
   }
   backend_->present();
+}
+
+// -- floating panels ---------------------------------------------------------
+
+void App::draw_mx_panel(float line_h) {
+  const float win_w = static_cast<float>(window_->size().first);
+  const float panel_w = std::min(560.0f, win_w - 2.0f * kMargin);
+  const float panel_x = (win_w - panel_w) / 2.0f;
+  const float panel_y = 12.0f;
+  const std::size_t rows = std::min(mx_.filtered.size(), mx_max_visible_);
+  const float panel_h = (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
+  const float text_x = panel_x + 12.0f;
+
+  // 1px frame from two nested rects
+  backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, kSeparator);
+  backend_->draw_rect(panel_x + 1.0f, panel_y + 1.0f, panel_w - 2.0f,
+                      panel_h - 2.0f, kPanelBg);
+
+  const std::string query_line = "M-x " + mx_.query;
+  const float query_y = panel_y + 6.0f;
+  backend_->draw_text(text_x, query_y, query_line, kNoticeFg);
+  // the palette owns the caret and the IME anchor while mx is up; the
+  // bar sits AT the caret's byte offset, not just at the end
+  const float prefix_w =
+      backend_->measure_text(query_line.substr(0, 4 + mx_.caret));
+  backend_->draw_rect(text_x + prefix_w, query_y, 2.0f, line_h,
+                      {235, 235, 120, 255});
+  window_->set_text_input_area(static_cast<int>(text_x + prefix_w),
+                               static_cast<int>(query_y), 2,
+                               static_cast<int>(backend_->text_ascent()));
+  // a hairline under the query separates input from the candidates
+  backend_->draw_rect(panel_x + 1.0f, query_y + line_h + 1.0f, panel_w - 2.0f,
+                      1.0f, kSeparator);
+
+  for (std::size_t i = 0; i < rows; ++i) {
+    const float y = query_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    const auto &[cmd, name_w] = mx_.filtered[i]; // width measured at refilter
+    if (i == mx_.selected)
+      backend_->draw_rect(panel_x + 1.0f, y, panel_w - 2.0f, line_h,
+                          kCurrentLineBg);
+    backend_->draw_text(text_x, y, cmd->name,
+                        i == mx_.selected ? kLineNoCurFg : kStatusFg);
+    const std::string desc =
+        "  " + (cmd->description.empty() ? cmd->name : cmd->description);
+    backend_->draw_text(text_x + name_w + 16.0f, y, desc, kLineNoFg);
+  }
+  if (mx_.filtered.empty()) {
+    backend_->draw_text(text_x, query_y + line_h + 2.0f, "no match", kLineNoFg);
+  } else if (mx_.filtered.size() > mx_max_visible_) {
+    const std::string more =
+        "+" + std::to_string(mx_.filtered.size() - mx_max_visible_) +
+        " more  (C-n/C-p)";
+    const float more_w = backend_->measure_text(more);
+    backend_->draw_text(panel_x + panel_w - more_w - 10.0f, query_y, more,
+                        kLineNoFg);
+  }
+}
+
+void App::draw_which_key(float line_h) {
+  const keymap::Keymap *km = pending_keymap();
+  if (!km || !km->has_pending())
+    return;
+  const auto cands = km->candidates(km->pending());
+  if (cands.empty())
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  const float panel_h = static_cast<float>(cands.size()) * line_h + 8.0f;
+  const float panel_y = layout_.status_top - panel_h - 4.0f;
+  backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, panel_h, kPanelBg);
+  backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, 1.0f, kSeparator);
+  for (std::size_t i = 0; i < cands.size(); ++i) {
+    const float y = panel_y + 4.0f + static_cast<float>(i) * line_h;
+    const std::string key_str = key::format_key(cands[i].next_key); // once
+    backend_->draw_text(kMargin, y, key_str, kNoticeFg);
+    std::string label;
+    if (cands[i].command) {
+      const std::string &desc = commands_.description_of(*cands[i].command);
+      label = desc.empty() ? "command" : desc;
+    } else {
+      label = "… (" + std::to_string(cands[i].deeper_count) + " more)";
+    }
+    const float key_w = backend_->measure_text(key_str); // reuses key_str
+    backend_->draw_text(kMargin + key_w + 16.0f, y, label, kStatusFg);
+  }
 }
 
 void App::handle_event(const sdl::Event &event) {
@@ -504,8 +503,8 @@ void App::handle_event(const sdl::Event &event) {
     return;
   case sdl::Event_type::text_input: {
     // a half-typed sequence swallows the text its keys would produce
-    if (!pending_source_.empty())
-      return;
+    if (pending_keymap() != nullptr)
+      return; // a half-typed sequence swallows the text its keys would produce
     // ...and so does a key that just completed or died in one: the key
     // died with the sequence, its text dies too (one event, one clear)
     if (swallow_next_text_) {
@@ -531,9 +530,7 @@ void App::handle_event(const sdl::Event &event) {
   }
   case sdl::Event_type::mouse_wheel: {
     // under the echo line the wheel pages the candidates, not the body
-    if (const auto *st = states_.active();
-        st != nullptr &&
-        st->text_input_policy == keymap::state::Text_input_policy::redirect) {
+    if (echo_active()) {
       pending_scroll_ += event.wheel_y;
       const int whole = static_cast<int>(pending_scroll_);
       if (whole != 0) {
@@ -564,9 +561,7 @@ void App::handle_event(const sdl::Event &event) {
       return; // release: the press/drag own the selection state
     // a click in the document is focus moving back to the body: any
     // echo-line state (M-x) yields before the caret lands
-    if (const auto *st = states_.active();
-        st != nullptr &&
-        st->text_input_policy == keymap::state::Text_input_policy::redirect)
+    if (echo_active())
       states_.switch_to_none();
     const std::size_t byte = byte_at(event.mouse_x, event.mouse_y);
     switch (event.mouse_clicks) {
@@ -727,12 +722,13 @@ void App::setup_keymap() {
               [this] { editor_.delete_word_forward(); });
 
   // -- clipboard -------------------------------------------------------------
+  const auto copy_to_clipboard = [this] {
+    std::string text;
+    if (editor_.copy_selection(text))
+      sdl::set_clipboard_text(text);
+  };
   add_command("copy_selection", "Copy the selection to the clipboard",
-              "clipboard", [this] {
-                std::string text;
-                if (editor_.copy_selection(text))
-                  sdl::set_clipboard_text(text);
-              });
+              "clipboard", copy_to_clipboard);
   add_command("cut_selection", "Cut the selection to the clipboard",
               "clipboard", [this] {
                 std::string text;
@@ -742,11 +738,7 @@ void App::setup_keymap() {
   add_command("paste", "Paste the clipboard at the caret", "clipboard",
               [this] { editor_.on_text_input(sdl::clipboard_text()); });
   add_command("yank_selection", "Copy the selection to the clipboard",
-              "clipboard", [this] {
-                std::string text;
-                if (editor_.copy_selection(text))
-                  sdl::set_clipboard_text(text);
-              });
+              "clipboard", copy_to_clipboard);
   add_command("yank_line", "Copy the current line to the clipboard",
               "clipboard", [this] {
                 std::string text;
@@ -791,7 +783,7 @@ void App::setup_keymap() {
   add_command("quit_forget", "Quit now, discarding unsaved changes", "app",
               [this] { quit_requested_ = true; });
   // Esc's base rung: dismiss inward-out — selection, then a status
-  // notice. Esc never quits: quitting is ctrl-q / the window close.
+  // notice. Esc never quits; quitting is C-x C-c (or M-x quit).
   add_command("cancel", "Esc: clear the selection or notice", "app", [this] {
     if (editor_.clear_selection())
       return;
@@ -921,20 +913,13 @@ void App::setup_keymap() {
       states_.switch_to_none(); // nothing to run: just leave
       return;
     }
-    const command::CommandId id = mx_.filtered[mx_.selected]->id;
+    const command::CommandId id = mx_.filtered[mx_.selected].cmd->id;
     // exit BEFORE executing: the command may switch modes itself
-    if (states_.previous_mode().empty())
-      states_.switch_to_none();
-    else
-      states_.switch_to(states_.previous_mode());
+    states_.switch_back();
     execute(id);
   });
-  add_command("mx_cancel", "M-x: dismiss without running", "app", [this] {
-    if (states_.previous_mode().empty())
-      states_.switch_to_none();
-    else
-      states_.switch_to(states_.previous_mode());
-  });
+  add_command("mx_cancel", "M-x: dismiss without running", "app",
+              [this] { states_.switch_back(); });
 
   // -- state skeletons: normal, visual, mx — none active by default -----------
   keymap::state::State normal;
@@ -988,47 +973,53 @@ void App::setup_keymap() {
                e.what());
     }
   }
+
+  // the wheel pagers by id: no per-tick name lookups
+  if (const auto *prev = commands_.find_by_name("mx_prev"))
+    mx_pager_[0] = prev->id;
+  if (const auto *next = commands_.find_by_name("mx_next"))
+    mx_pager_[1] = next->id;
 }
 
 void App::mx_refilter() {
-  mx_.filtered = mx_filter_ ? mx_filter_(mx_.query, commands_.list_for_mx())
-                            : commands_.search(mx_.query);
+  std::vector<const command::Command *> hits =
+      mx_filter_ ? mx_filter_(mx_.query, commands_.list_for_mx())
+                 : commands_.search(mx_.query);
+  mx_.filtered.clear();
+  mx_.filtered.reserve(hits.size());
+  for (const command::Command *cmd : hits)
+    mx_.filtered.push_back({cmd, backend_->measure_text(cmd->name)});
   mx_.selected = 0;
 }
 
 keymap::Keymap *App::pending_keymap() {
-  if (pending_source_.empty())
-    return nullptr;
-  if (pending_source_ == "base")
-    return &base_keymap_;
-  auto *st = states_.find(pending_source_);
-  return st ? &st->keymap : nullptr;
+  // derived, never stored: dispatch order guarantees at most one live
+  // pending — the active state's keymap, else base
+  if (auto *st = states_.active(); st != nullptr && st->keymap.has_pending())
+    return &st->keymap;
+  return base_keymap_.has_pending() ? &base_keymap_ : nullptr;
 }
 
 void App::cancel_pending() {
   base_keymap_.reset_pending();
   if (auto *st = states_.active())
     st->keymap.reset_pending();
-  pending_source_.clear();
 }
 
 void App::execute(command::CommandId id) {
   if (!commands_.execute(id))
     sdl::log("command failed or unknown: id=" + std::to_string(id));
-  // commands switch states and rebind trees: a pending sequence whose
-  // home died with them is dropped
-  if (!pending_source_.empty()) {
-    const keymap::Keymap *km = pending_keymap();
-    if (!km || !km->has_pending())
-      pending_source_.clear();
-  }
   // motions and edits both end here; keeping the caret in view covers
   // both (a no-op when it never left). Echo-line commands never drag the
   // body viewport: the query is the focus, not the buffer.
-  if (states_.active() == nullptr ||
-      states_.active()->text_input_policy !=
-          keymap::state::Text_input_policy::redirect)
+  if (!echo_active())
     viewport_.ensure_cursor_visible(editor_.cursor().line());
+}
+
+bool App::echo_active() const {
+  const auto *st = states_.active();
+  return st != nullptr &&
+         st->text_input_policy == keymap::state::Text_input_policy::redirect;
 }
 
 bool App::text_would_insert() const {
@@ -1039,9 +1030,10 @@ bool App::text_would_insert() const {
 
 void App::dispatch_key(const key::Key &k) {
   // Esc cancels a half-typed sequence before anything else — the esc
-  // bindings (quit, exit_state) must not fire mid-sequence
+  // bindings must not fire mid-sequence. Derived: a pending sequence
+  // exists iff pending_keymap() is non-null.
   if (k.code == key::kEsc && k.mods == key::mod_none &&
-      !pending_source_.empty()) {
+      pending_keymap() != nullptr) {
     cancel_pending();
     return;
   }
@@ -1053,41 +1045,32 @@ void App::dispatch_key(const key::Key &k) {
       st != nullptr &&
       st->text_input_policy == keymap::state::Text_input_policy::redirect &&
       (k.code == key::kEsc || (k.code == 'g' && k.mods == key::mod_ctrl))) {
-    // same semantics as mx_cancel: back where the echo line came from
-    if (states_.previous_mode().empty())
-      states_.switch_to_none();
-    else
-      states_.switch_to(states_.previous_mode());
+    states_.switch_back(); // the mx_cancel dance lives in the registry
     return;
   }
 
   // 1. a pending sequence only continues in the keymap it started in
-  if (!pending_source_.empty()) {
-    keymap::Keymap *km = pending_keymap();
-    if (km && km->has_pending()) {
-      const auto r = km->feed(k);
-      if (r.prefix_fired)
-        execute(r.prefix_fired);
-      if (r.status == keymap::Keymap::Status::matched) {
-        pending_source_.clear();
-        // the key died with the sequence; its text dies too (set BEFORE
-        // execute: the command may switch states and change the policy)
-        swallow_next_text_ = bare_printable(k);
-        execute(r.command);
-        return;
-      }
-      if (r.status == keymap::Keymap::Status::pending) {
-        pending_since_ = sdl::ticks_ms(); // timeout restarts per key
-        return;
-      }
-      // not_found: the stray key dies with the sequence — and so does the
-      // text it would have produced (covers the prefix_fired retry too:
-      // its status is the retried key's outcome)
-      pending_source_.clear();
+  // (the owner is DERIVED — at most one keymap can hold a pending)
+  if (keymap::Keymap *km = pending_keymap()) {
+    const auto r = km->feed(k);
+    if (r.prefix_fired)
+      execute(r.prefix_fired);
+    if (r.status == keymap::Keymap::Status::matched) {
+      // the key died with the sequence; its text dies too (set BEFORE
+      // execute: the command may switch states and change the policy)
       swallow_next_text_ = bare_printable(k);
+      execute(r.command);
       return;
     }
-    pending_source_.clear(); // home vanished (state switch, rebind)
+    if (r.status == keymap::Keymap::Status::pending) {
+      pending_since_ = sdl::ticks_ms(); // timeout restarts per key
+      return;
+    }
+    // not_found: the stray key dies with the sequence — and so does the
+    // text it would have produced (covers the prefix_fired retry too:
+    // its status is the retried key's outcome)
+    swallow_next_text_ = bare_printable(k);
+    return;
   }
 
   // 2. the active state sees the key first
@@ -1096,26 +1079,22 @@ void App::dispatch_key(const key::Key &k) {
     if (r.prefix_fired)
       execute(r.prefix_fired);
     if (r.status == keymap::Keymap::Status::matched) {
-      // a binding that ate a bare printable keeps its text as well — but
-      // only where the text path would insert (swallow/redirect policies
-      // already own their text)
+      // a consumed bare printable keeps its text as well — but only
+      // where the text path would insert (swallow/redirect own theirs)
       swallow_next_text_ = bare_printable(k) && text_would_insert();
       execute(r.command);
       return;
     }
     if (r.status == keymap::Keymap::Status::pending) {
-      pending_source_ = st->name;
       pending_since_ = sdl::ticks_ms();
       return;
     }
-    // not found in the state: a redirect state OWNS the keyboard. The
-    // key path only ever SWALLOWS — real SDL delivers a key_down AND a
-    // text_input for one press, so feeding the query from both doubled
-    // every character. text_input events are the single source of text.
+    // not found in the state: a redirect state OWNS the keyboard — its
+    // key path only ever SWALLOWS (text_input is the single text source)
     if (st->text_input_policy == keymap::state::Text_input_policy::redirect)
       return;
-    // swallow/insert states fall through to base on purpose: ctrl-s and
-    // clipboard chords stay available inside normal/visual
+    // swallow/insert states fall through to base on purpose: the Emacs
+    // chords stay available inside normal/insert
   }
 
   // 3. base
@@ -1123,14 +1102,11 @@ void App::dispatch_key(const key::Key &k) {
   if (r.prefix_fired)
     execute(r.prefix_fired);
   if (r.status == keymap::Keymap::Status::matched) {
-    // same rule as the state layer: a consumed bare printable's text
-    // must not land in the document on top of the command it ran
     swallow_next_text_ = bare_printable(k) && text_would_insert();
     execute(r.command);
     return;
   }
   if (r.status == keymap::Keymap::Status::pending) {
-    pending_source_ = "base";
     pending_since_ = sdl::ticks_ms();
     return;
   }
@@ -1143,17 +1119,16 @@ bool App::service_timers() {
   const std::uint32_t now = sdl::ticks_ms();
   bool dirty = false;
 
-  if (!pending_source_.empty() && now - pending_since_ >= pending_timeout_ms_) {
-    if (keymap::Keymap *km = pending_keymap()) {
+  if (keymap::Keymap *km = pending_keymap()) {
+    if (now - pending_since_ >= pending_timeout_ms_) {
       if (const auto cmd = km->resolve_on_timeout())
         execute(*cmd);
       km->reset_pending();
+      dirty = true;
     }
-    pending_source_.clear();
-    dirty = true;
   }
 
-  const bool want_panel = which_key_enabled_ && !pending_source_.empty() &&
+  const bool want_panel = which_key_enabled_ && pending_keymap() != nullptr &&
                           now - pending_since_ >= which_key_delay_ms_;
   if (want_panel != which_key_visible_) {
     which_key_visible_ = want_panel;

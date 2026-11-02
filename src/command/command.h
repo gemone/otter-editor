@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -68,6 +69,8 @@ private:
   std::unordered_map<CommandId, std::unique_ptr<Command>> by_id_;
   std::unordered_map<std::string, CommandId> by_name_;
   CommandId next_id_ = 1;
+  // list_for_mx's sorted snapshot; invalidated by every mutation above
+  mutable std::optional<std::vector<const Command *>> mx_cache_;
 };
 
 } // namespace otter::command

@@ -46,6 +46,9 @@ public:
 
   void switch_to(const std::string &name); // throws when unknown
   void switch_to_none();
+  // Back to the state active before the current one (none when there
+  // wasn't one) — the echo-line exit dance lives here, once.
+  void switch_back();
 
   State *active();
   const State *active() const;

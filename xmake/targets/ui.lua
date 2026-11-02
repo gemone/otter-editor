@@ -19,7 +19,7 @@ target("render")
 target("app")
     set_kind("static")
     set_languages("c++23")
-    add_deps("editor", "document", "file", "sdl", "render", "syntax")
+    add_deps("editor", "document", "file", "keymap", "sdl", "render", "syntax")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont",
                  "tree-sitter")
     add_files("$(projectdir)/src/app/*.cpp")

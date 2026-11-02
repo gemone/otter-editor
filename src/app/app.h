@@ -2,12 +2,19 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
+#include "command/command.h"
 #include "document/document.h"
 #include "editor/editor.h"
 #include "editor/viewport.h"
 #include "file/file.h"
+#include "keymap/keymap.h"
+#include "keymap/state.h"
 #include "sdl/sdl.h"
 #include "syntax/syntax.h"
 
@@ -37,6 +44,10 @@ public:
   document::Document &document() { return doc_; }
   editor::Editor &editor() { return editor_; }
   editor::Viewport &viewport() { return viewport_; }
+  // Keymap state (tests bind/switch through these).
+  command::CommandRegistry &commands() { return commands_; }
+  keymap::Keymap &base_keymap() { return base_keymap_; }
+  keymap::state::StateRegistry &states() { return states_; }
 
 private:
   // Window layout: the content area (gutter + text) between the top
@@ -50,12 +61,36 @@ private:
     float text_left = 0.0f;  // first text column's x (gutter + margin)
   };
 
-  bool handle_event(const sdl::Event &event);
+  void handle_event(const sdl::Event &event);
   void draw();
   void update_geometry();
   // Pixel position -> byte offset of the caret position under it (the
   // shared math behind clicks, double/triple picks and drag motion).
   std::size_t byte_at(float x, float y);
+
+  // -- key dispatch --------------------------------------------------------
+  // Register every built-in command, then the state skeletons, then load
+  // the default bindings table. Invalid rows (unknown state/command)
+  // are skipped with a log line, never fatal.
+  void setup_keymap();
+  // The 6.2 dispatch: pending continuation first, then the active state,
+  // then base; unbound keys fall to the text-input policy.
+  void dispatch_key(const key::Key &k);
+  // Run a command: execute + post-hooks (pending consistency, view).
+  void execute(command::CommandId id);
+  // The keymap a pending sequence lives in (nullptr = stale source).
+  keymap::Keymap *pending_keymap();
+  void cancel_pending();
+  // Pending timeout + which-key visibility; true when something changed
+  // and a redraw is due.
+  bool service_timers();
+  // Quit with the unsaved-changes guard (window X and the quit command).
+  void request_quit();
+
+  // -- command handlers ----------------------------------------------------
+  // Bind name -> lambda over editor_/viewport_/dialog_ etc.
+  void add_command(std::string name, std::string description,
+                   std::string category, std::function<void()> handler);
 
   // File flows: open goes through the session, save writes the document
   // back atomically. Failures land in the status bar, not dialogs.
@@ -89,6 +124,24 @@ private:
   std::size_t caret_line_ = static_cast<std::size_t>(-1);
   std::size_t caret_byte_ = 0;
   float caret_width_ = 0.0f;
+
+  // -- keymap state --------------------------------------------------------
+  command::CommandRegistry commands_;
+  keymap::Keymap base_keymap_;
+  keymap::state::StateRegistry states_;
+  // Where a half-typed sequence lives: "" none, "base", or a state name.
+  std::string pending_source_;
+  std::uint32_t pending_since_ = 0;
+  bool which_key_visible_ = false;
+  bool quit_requested_ = false;
+  // M-x echo line: the mx state's data, owned here and wired into the
+  // state's hooks.
+  struct Mx {
+    std::string query;
+    std::vector<const command::Command *> filtered;
+    std::size_t selected = 0;
+  } mx_;
+  void mx_refilter();
 
   // Declared first so SDL outlives the window.
   sdl::Instance sdl_;

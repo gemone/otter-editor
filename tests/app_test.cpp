@@ -13,6 +13,7 @@
 
 #include "app/app.h"
 #include "document/document.h"
+#include "key/key.h"
 #include "sdl/sdl.h"
 
 #include <cstdlib>
@@ -424,4 +425,144 @@ TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
   }
   CHECK(on_disk == "Xoriginal");
   CHECK_FALSE(app.document().modified());
+}
+
+// -- keymap dispatch ---------------------------------------------------------
+
+TEST_CASE("default bindings load: base, states and id wiring") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const auto bound = [&](const char *seq) {
+    return app.base_keymap().lookup(otter::key::parse_seq(seq));
+  };
+  REQUIRE(app.commands().find_by_name("save_file") != nullptr);
+  CHECK(bound("ctrl-s").value() ==
+        app.commands().find_by_name("save_file")->id);
+  CHECK(bound("ctrl-c").value() ==
+        app.commands().find_by_name("copy_selection")->id);
+  CHECK(bound("ctrl-shift-s").value() ==
+        app.commands().find_by_name("save_file_as")->id);
+  CHECK(bound("<esc>").value() == app.commands().find_by_name("quit")->id);
+  CHECK(bound("shift-<left>").value() ==
+        app.commands().find_by_name("extend_char_left")->id);
+  CHECK(bound("alt-x").value() == app.commands().find_by_name("open_mx")->id);
+  CHECK(bound("ctrl-f").value() ==
+        app.commands().find_by_name("move_char_right")->id);
+
+  // modal overlays: nobody active by default
+  CHECK(app.states().active() == nullptr);
+  const auto *normal = app.states().find("normal");
+  REQUIRE(normal != nullptr);
+  CHECK(normal->keymap.lookup(otter::key::parse_seq("g g")).value() ==
+        app.commands().find_by_name("move_doc_start")->id);
+  const auto *visual = app.states().find("visual");
+  REQUIRE(visual != nullptr);
+  CHECK(visual->keymap.lookup(otter::key::parse_seq("y")).value() ==
+        app.commands().find_by_name("yank_selection")->id);
+}
+
+TEST_CASE("normal mode: letters move, typing is swallowed, i returns") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_normal_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  app.states().switch_to("normal");
+
+  // l/l move right; the text_input their keys would produce is swallowed
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_text_input("l");
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_text_input("l");
+  otter::sdl::push_raw_key('j'); // down to line 1
+  // i leaves the mode, then typing inserts again
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("X");
+  otter::sdl::push_ctrl_key('s'); // save (dirty) so quit passes the guard
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "one\ntwXo\nthree\n");
+  CHECK(app.editor().cursor().char_col() == 3);
+  CHECK(app.editor().cursor().line() == 1);
+}
+
+TEST_CASE("prefix sequences: G jumps to the end, g g back to the start") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_seq_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  app.states().switch_to("normal");
+
+  otter::sdl::push_raw_key('g', /*shift=*/true); // G -> doc end
+  otter::sdl::push_raw_key('g');                 // g -> pending
+  otter::sdl::push_raw_key('g');                 // g -> move_doc_start
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == 0);
+  CHECK(app.editor().cursor().char_col() == 0);
+}
+
+TEST_CASE("esc cancels a pending sequence without quitting") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_esc_pending.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  app.states().switch_to("normal");
+
+  otter::sdl::push_raw_key('g');     // pending [g]
+  otter::sdl::push_key(Key::escape); // cancels; must NOT quit
+  otter::sdl::push_raw_key('j');     // plain move again: (0,0) -> (1,0)
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0); // reached: esc did not exit
+
+  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(full_text(app.document()) == "one\ntwo\nthree\n"); // unedited
+}
+
+TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_mx_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  // open, type a non-matching query, dismiss with esc: still running
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("zzz_no_such");
+  otter::sdl::push_key(Key::escape); // mx_cancel -> back to no state
+  // insert must work again (redirect policy gone with the state)
+  otter::sdl::push_text_input("Z");
+  // and a real query that selects and runs "move_doc_end"
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("move_doc_end");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_ctrl_key('s');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "Zone\ntwo\nthree\n");
+  // "one\ntwo\nthree\n" has a trailing empty line 3 — doc end sits there
+  CHECK(app.editor().cursor().line() == 3);
+  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(app.states().active() == nullptr);
 }

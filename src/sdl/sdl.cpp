@@ -17,12 +17,50 @@
 
 #include "sdl/sdl.h"
 
+#include "key/key.h"
+
 #include <deque>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace otter::sdl {
+
+// The key module's constants mirror SDL keycodes by value; this is the one
+// translation unit that can prove it. If SDL ever changes, the build breaks
+// here instead of the keymap silently mismatching.
+static_assert(key::kEsc == SDLK_ESCAPE);
+static_assert(key::kRet == SDLK_RETURN);
+static_assert(key::kTab == SDLK_TAB);
+static_assert(key::kBspc == SDLK_BACKSPACE);
+static_assert(key::kSpace == SDLK_SPACE);
+static_assert(key::kDel == SDLK_DELETE);
+static_assert(key::kIns == SDLK_INSERT);
+static_assert(key::kHome == SDLK_HOME);
+static_assert(key::kEnd == SDLK_END);
+static_assert(key::kPgUp == SDLK_PAGEUP);
+static_assert(key::kPgDn == SDLK_PAGEDOWN);
+static_assert(key::kLeft == SDLK_LEFT);
+static_assert(key::kRight == SDLK_RIGHT);
+static_assert(key::kUp == SDLK_UP);
+static_assert(key::kDown == SDLK_DOWN);
+static_assert(key::f_key(1) == SDLK_F1);
+static_assert(key::f_key(12) == SDLK_F12);
+static_assert(key::f_key(13) == SDLK_F13);
+static_assert(key::f_key(24) == SDLK_F24);
+
+namespace {
+
+// SDL's KMOD_* bits into the key module's compact mask.
+std::uint8_t mod_mask(SDL_Keymod mod) {
+  return static_cast<std::uint8_t>(
+      ((mod & SDL_KMOD_CTRL) ? key::mod_ctrl : 0) |
+      ((mod & SDL_KMOD_SHIFT) ? key::mod_shift : 0) |
+      ((mod & SDL_KMOD_ALT) ? key::mod_alt : 0) |
+      ((mod & SDL_KMOD_GUI) ? key::mod_super : 0));
+}
+
+} // namespace
 
 void throw_sdl_error(std::string_view context) {
   throw std::runtime_error(std::string(context) + ": " + SDL_GetError());
@@ -65,6 +103,8 @@ std::string clipboard_text() {
   return out;
 }
 
+std::uint32_t ticks_ms() { return SDL_GetTicks(); }
+
 bool set_clipboard_text(std::string_view text) {
   return SDL_SetClipboardText(std::string(text).c_str());
 }
@@ -83,12 +123,9 @@ bool translate(const SDL_Event &in, Event &out) {
     return true;
   case SDL_EVENT_KEY_DOWN:
     out.type = Event_type::key_down;
+    out.key_code = in.key.key; // SDL reports letters lowercase already
+    out.key_mods = mod_mask(in.key.mod);
     out.key_shift = (in.key.mod & SDL_KMOD_SHIFT) != 0;
-    out.key_ctrl = (in.key.mod & SDL_KMOD_CTRL) != 0;
-    if (in.key.key >= 'a' && in.key.key <= 'z')
-      out.key_letter = static_cast<char>(in.key.key);
-    else if (in.key.key >= 'A' && in.key.key <= 'Z')
-      out.key_letter = static_cast<char>(in.key.key - 'A' + 'a');
     switch (in.key.key) {
     case SDLK_ESCAPE:
       out.key = Key::escape;
@@ -160,7 +197,8 @@ bool translate(const SDL_Event &in, Event &out) {
     out.mouse_y = in.button.y;
     // button events carry no modifiers: read the global state so
     // shift+click works
-    out.key_shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+    out.key_mods = mod_mask(SDL_GetModState());
+    out.key_shift = (out.key_mods & key::mod_shift) != 0;
     return true;
   case SDL_EVENT_MOUSE_MOTION:
     // Dragging only: bare pointer movement must not wake the event loop
@@ -249,12 +287,17 @@ void push_key(Key key, bool shift, bool ctrl) {
 }
 
 void push_ctrl_key(char letter, bool shift) {
+  push_raw_key(static_cast<std::uint32_t>(letter), shift, /*ctrl=*/true);
+}
+
+void push_raw_key(std::uint32_t keycode, bool shift, bool ctrl, bool alt) {
   SDL_Event event;
   SDL_zero(event);
   event.type = SDL_EVENT_KEY_DOWN;
-  event.key.key = static_cast<SDL_Keycode>(letter);
-  event.key.mod =
-      static_cast<SDL_Keymod>(SDL_KMOD_CTRL | (shift ? SDL_KMOD_SHIFT : 0));
+  event.key.key = static_cast<SDL_Keycode>(keycode);
+  event.key.mod = static_cast<SDL_Keymod>((shift ? SDL_KMOD_SHIFT : 0) |
+                                          (ctrl ? SDL_KMOD_CTRL : 0) |
+                                          (alt ? SDL_KMOD_ALT : 0));
   SDL_PushEvent(&event);
 }
 

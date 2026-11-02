@@ -75,6 +75,11 @@ struct Event {
   Event_type type = Event_type::other;
   Key key{};        // valid only when type == key_down
   std::string text; // valid only when type == text_input
+  // Raw SDL keycode (letters always lowercase) plus the modifier mask in
+  // otter::key::Modifier bit layout — the keymap layer's vocabulary. The
+  // legacy Key enum above stays for the editor's action seam.
+  std::uint32_t key_code = 0; // valid when type == key_down
+  std::uint8_t key_mods = 0;  // ditto
   // Wheel motion, NORMALIZED: positive = scroll up (view earlier content),
   // negative = scroll down. SDL's platform "natural scrolling" flag is
   // already folded in by translate() — the shared path behind poll() and
@@ -92,11 +97,6 @@ struct Event {
   // mouse_button from the global modifier state (SDL button events do not
   // carry modifiers) — shift+click works either way.
   bool key_shift = false;
-  bool key_ctrl = false;
-  // Plain letter key (lowercase a-z) when one was pressed, else 0. Ctrl
-  // bindings (copy/cut/paste, ...) are judged from this in the app layer,
-  // keeping the Key enum free of per-binding entries.
-  char key_letter = 0;
 };
 
 bool poll(Event &out);
@@ -122,7 +122,14 @@ void push_key(Key key, bool shift = false, bool ctrl = false);
 // Test seam: synthetic ctrl+letter press (clipboard-style bindings);
 // shift covers ctrl+shift+z-style chords.
 void push_ctrl_key(char letter, bool shift = false);
+// Test seam: arbitrary keycode with modifiers — the keymap dispatch path
+// (alt-x, G = shift+g, <f5>, ...).
+void push_raw_key(std::uint32_t keycode, bool shift = false, bool ctrl = false,
+                  bool alt = false);
 void push_quit();
+
+// Milliseconds since SDL init — pending-sequence timeouts, which-key delay.
+std::uint32_t ticks_ms();
 
 struct Rgba {
   std::uint8_t r, g, b, a;

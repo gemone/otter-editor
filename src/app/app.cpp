@@ -1,4 +1,5 @@
 #include "app/app.h"
+#include "keymap/default_bindings.h"
 #include "render/render.h"
 
 #include <algorithm>
@@ -32,35 +33,10 @@ std::string fallback_font_path() {
 std::string fallback_font_path() { return {}; }
 #endif
 
-// sdl::Key -> editor action; keys we do not model return nullopt.
-std::optional<editor::Key_action> map_key(sdl::Key key) {
-  switch (key) {
-  case sdl::Key::left:
-    return editor::Key_action::left;
-  case sdl::Key::right:
-    return editor::Key_action::right;
-  case sdl::Key::up:
-    return editor::Key_action::up;
-  case sdl::Key::down:
-    return editor::Key_action::down;
-  case sdl::Key::home:
-    return editor::Key_action::home;
-  case sdl::Key::end:
-    return editor::Key_action::end;
-  case sdl::Key::backspace:
-    return editor::Key_action::backspace;
-  case sdl::Key::del:
-    return editor::Key_action::del;
-  case sdl::Key::enter:
-    return editor::Key_action::enter;
-  case sdl::Key::tab:
-    return editor::Key_action::tab;
-  case sdl::Key::none:
-  case sdl::Key::escape:
-    break;
-  }
-  return std::nullopt;
-}
+// Pending-sequence timeout; which-key appears after this delay of the
+// sequence sitting half-typed.
+constexpr std::uint32_t kPendingTimeoutMs = 500;
+constexpr std::uint32_t kWhichKeyDelayMs = 300;
 
 // scope (tree-sitter capture name) -> color; substring matching covers
 // variants like keyword.control / function.call.builtin
@@ -97,7 +73,7 @@ constexpr render::Color kNoticeFg{230, 192, 100, 255}; // warnings, amber
 
 } // namespace
 
-App::App() = default;
+App::App() { setup_keymap(); }
 
 App::~App() = default;
 
@@ -128,14 +104,13 @@ int App::run() {
   // Event-driven loop: redraw only when something changed. While idle the
   // loop sleeps inside sdl::wait (a flat-out poll/present loop burned a
   // full core, especially under software GL); the timeout is the hook for
-  // a future caret blink.
+  // a future caret blink. A half-typed key sequence shortens the sleep so
+  // its timeout and the which-key panel stay responsive.
   update_geometry();
   draw();
-  bool running = true;
-  while (running) {
+  while (!quit_requested_) {
     sdl::Event event;
-    if (!sdl::wait(event, 250))
-      continue; // idle tick
+    const bool got = sdl::wait(event, pending_source_.empty() ? 250u : 50u);
 
     // geometry first: scroll clamping needs the current row count
     // (resize events refresh it again below)
@@ -150,17 +125,18 @@ int App::run() {
       dialog_intent_ = Dialog_intent::none;
       dirty = true;
     }
-    for (;;) {
-      if (!handle_event(event)) {
-        running = false;
-        break;
+    if (got) {
+      for (;;) {
+        handle_event(event);
+        if (event.type != sdl::Event_type::other)
+          dirty = true;
+        if (quit_requested_ || !sdl::poll(event))
+          break;
       }
-      if (event.type != sdl::Event_type::other)
-        dirty = true;
-      if (!sdl::poll(event))
-        break;
     }
-    if (running && dirty)
+    if (!quit_requested_ && service_timers())
+      dirty = true;
+    if (!quit_requested_ && dirty)
       draw();
   }
 
@@ -385,81 +361,36 @@ void App::draw() {
   backend_->present();
 }
 
-bool App::handle_event(const sdl::Event &event) {
+void App::handle_event(const sdl::Event &event) {
   switch (event.type) {
   case sdl::Event_type::quit:
-    // data safety first: a modified document blocks closing until saved
-    // (a real Save/Discard/Cancel dialog is a later phase)
-    if (doc_.modified()) {
-      status_notice_ = "Unsaved changes — Ctrl+S to save, then close";
-      return true;
-    }
-    return false;
+    // window X: same guarded path as the quit command
+    request_quit();
+    return;
   case sdl::Event_type::key_down:
-    if (event.key == sdl::Key::escape && doc_.modified()) {
-      status_notice_ = "Unsaved changes — Ctrl+S to save, then close";
-      return true;
-    }
-    if (event.key == sdl::Key::escape)
-      return false;
-    // clipboard bindings, judged from modifier + letter here so the sdl
-    // layer stays pure translation
-    if (event.key_ctrl && event.key_letter) {
-      bool caret_moved = false;
-      switch (event.key_letter) {
-      case 'c': { // copy
-        std::string text;
-        if (editor_.copy_selection(text))
-          sdl::set_clipboard_text(text);
-        break;
-      }
-      case 'x': { // cut: copy, then remove (caret lands at the start)
-        std::string text;
-        if (editor_.cut_selection(text)) {
-          sdl::set_clipboard_text(text);
-          caret_moved = true;
-        }
-        break;
-      }
-      case 'v': // paste: the text-input path replaces any selection
-        caret_moved = editor_.on_text_input(sdl::clipboard_text());
-        break;
-      case 's':
-        if (event.key_shift) { // save as: the dialog answers via the loop
-          dialog_intent_ = Dialog_intent::save_as;
-          dialog_.show_save(*window_);
-        } else {
-          save_file();
-        }
-        break;
-      case 'o': // open: same dialog path
-        dialog_intent_ = Dialog_intent::open;
-        dialog_.show_open(*window_);
-        break;
-      case 'z': // undo; ctrl+shift+z redoes
-        caret_moved = event.key_shift ? editor_.redo() : editor_.undo();
-        break;
-      case 'y':
-        caret_moved = editor_.redo();
-        break;
-      default:
-        break; // unbound ctrl combo: swallow, never insert junk
-      }
-      if (caret_moved)
-        viewport_.ensure_cursor_visible(editor_.cursor().line());
-      return true;
-    }
-    if (const auto action = map_key(event.key)) {
-      editor_.on_key_action(*action, event.key_shift);
-      // caret moved: pull it back into view (NOT after wheel scrolls —
-      // browsing away from the caret is fine until it moves again)
+    dispatch_key(key::Key{event.key_code, event.key_mods});
+    return;
+  case sdl::Event_type::text_input: {
+    // a half-typed sequence swallows the text its keys would produce
+    if (!pending_source_.empty())
+      return;
+    const auto *st = states_.active();
+    const auto policy =
+        st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
+    switch (policy) {
+    case keymap::state::Text_input_policy::insert:
+      editor_.on_text_input(event.text);
       viewport_.ensure_cursor_visible(editor_.cursor().line());
+      return;
+    case keymap::state::Text_input_policy::swallow:
+      return;
+    case keymap::state::Text_input_policy::redirect:
+      if (st->on_text_input)
+        st->on_text_input(event.text);
+      return;
     }
-    return true;
-  case sdl::Event_type::text_input:
-    editor_.on_text_input(event.text);
-    viewport_.ensure_cursor_visible(editor_.cursor().line());
-    return true;
+    return;
+  }
   case sdl::Event_type::mouse_wheel: {
     // accumulate fractional motion (trackpads); scroll whole lines only.
     // wheel_y > 0 = view earlier content = first line decreases.
@@ -470,11 +401,11 @@ bool App::handle_event(const sdl::Event &event) {
       viewport_.scroll_by(-whole);
       pending_scroll_ -= whole;
     }
-    return true;
+    return;
   }
   case sdl::Event_type::mouse_button: {
     if (!event.mouse_down)
-      return true; // release: the press/drag own the selection state
+      return; // release: the press/drag own the selection state
     const std::size_t byte = byte_at(event.mouse_x, event.mouse_y);
     switch (event.mouse_clicks) {
     case 2: // double: the word run under the pointer
@@ -489,19 +420,18 @@ bool App::handle_event(const sdl::Event &event) {
     }
     // a click is a cursor move: pull the view back if it jumped outside
     viewport_.ensure_cursor_visible(editor_.cursor().line());
-    return true;
+    return;
   }
   case sdl::Event_type::mouse_motion:
     // drag: the press set the anchor; the caret follows the pointer and
     // extends the selection (the view follows the caret)
     editor_.on_click(byte_at(event.mouse_x, event.mouse_y), /*extend=*/true);
     viewport_.ensure_cursor_visible(editor_.cursor().line());
-    return true;
+    return;
   case sdl::Event_type::window:
   case sdl::Event_type::other:
-    return true;
+    return;
   }
-  return true;
 }
 
 std::size_t App::byte_at(float x, float y) {
@@ -561,6 +491,377 @@ void App::update_geometry() {
   const auto rows = static_cast<std::size_t>(
       std::max(0.0f, (layout_.content_bottom - layout_.content_top) / line_h));
   viewport_.set_geometry(rows);
+}
+
+// -- key dispatch -----------------------------------------------------------
+
+void App::add_command(std::string name, std::string description,
+                      std::string category, std::function<void()> handler) {
+  command::Command cmd;
+  cmd.name = std::move(name);
+  cmd.description = std::move(description);
+  cmd.category = std::move(category);
+  cmd.handler = std::move(handler);
+  commands_.register_command(std::move(cmd));
+}
+
+void App::setup_keymap() {
+  // -- editor primitives ---------------------------------------------------
+  const auto motion = [&](const char *name, const char *desc,
+                          editor::Key_action action, bool extend) {
+    add_command(name, desc, "edit", [this, action, extend] {
+      editor_.on_key_action(action, extend);
+    });
+  };
+  motion("move_char_left", "Move left one character", editor::Key_action::left,
+         false);
+  motion("move_char_right", "Move right one character",
+         editor::Key_action::right, false);
+  motion("move_line_up", "Move up one line", editor::Key_action::up, false);
+  motion("move_line_down", "Move down one line", editor::Key_action::down,
+         false);
+  motion("move_line_start", "Move to start of line", editor::Key_action::home,
+         false);
+  motion("move_line_end", "Move to end of line", editor::Key_action::end,
+         false);
+  motion("extend_char_left", "Extend selection left", editor::Key_action::left,
+         true);
+  motion("extend_char_right", "Extend selection right",
+         editor::Key_action::right, true);
+  motion("extend_line_up", "Extend selection up", editor::Key_action::up, true);
+  motion("extend_line_down", "Extend selection down", editor::Key_action::down,
+         true);
+  motion("extend_line_start", "Extend selection to start of line",
+         editor::Key_action::home, true);
+  motion("extend_line_end", "Extend selection to end of line",
+         editor::Key_action::end, true);
+  motion("delete_char_back", "Delete the character before the caret",
+         editor::Key_action::backspace, false);
+  motion("delete_char_fwd", "Delete the character at the caret",
+         editor::Key_action::del, false);
+  motion("insert_newline", "Insert a newline", editor::Key_action::enter,
+         false);
+  motion("insert_tab", "Insert a tab (spaces)", editor::Key_action::tab, false);
+
+  add_command("move_word_forward", "Move to the next word start", "edit",
+              [this] { editor_.move_word_forward(); });
+  add_command("move_word_backward", "Move to the previous word start", "edit",
+              [this] { editor_.move_word_backward(); });
+  add_command("extend_word_forward", "Extend selection to the next word start",
+              "edit", [this] { editor_.move_word_forward(/*extend=*/true); });
+  add_command("extend_word_backward",
+              "Extend selection to the previous word start", "edit",
+              [this] { editor_.move_word_backward(/*extend=*/true); });
+  add_command("move_doc_start", "Move to the start of the document", "edit",
+              [this] { editor_.move_doc_start(); });
+  add_command("move_doc_end", "Move to the end of the document", "edit",
+              [this] { editor_.move_doc_end(); });
+  add_command("delete_to_line_end",
+              "Delete to end of line (join at end of line)", "edit",
+              [this] { editor_.delete_to_line_end(); });
+  add_command("delete_line", "Delete the current line", "edit",
+              [this] { editor_.delete_line(); });
+  add_command("delete_word_forward", "Delete to the next word start", "edit",
+              [this] { editor_.delete_word_forward(); });
+
+  // -- clipboard -------------------------------------------------------------
+  add_command("copy_selection", "Copy the selection to the clipboard",
+              "clipboard", [this] {
+                std::string text;
+                if (editor_.copy_selection(text))
+                  sdl::set_clipboard_text(text);
+              });
+  add_command("cut_selection", "Cut the selection to the clipboard",
+              "clipboard", [this] {
+                std::string text;
+                if (editor_.cut_selection(text))
+                  sdl::set_clipboard_text(text);
+              });
+  add_command("paste", "Paste the clipboard at the caret", "clipboard",
+              [this] { editor_.on_text_input(sdl::clipboard_text()); });
+  add_command("yank_selection", "Copy the selection to the clipboard",
+              "clipboard", [this] {
+                std::string text;
+                if (editor_.copy_selection(text))
+                  sdl::set_clipboard_text(text);
+              });
+  add_command("yank_line", "Copy the current line to the clipboard",
+              "clipboard", [this] {
+                std::string text;
+                editor_.yank_line(text);
+                sdl::set_clipboard_text(text);
+              });
+  add_command(
+      "paste_after", "Paste the clipboard at/after the caret (line-wise below)",
+      "clipboard", [this] { editor_.paste_after(sdl::clipboard_text()); });
+  add_command("delete_selection", "Delete the selection", "edit",
+              [this] { editor_.delete_selection(); });
+  add_command("change_selection", "Delete the selection and return to typing",
+              "edit", [this] {
+                editor_.delete_selection();
+                states_.switch_to_none();
+              });
+
+  // -- history ----------------------------------------------------------------
+  add_command("undo", "Undo the last edit", "history",
+              [this] { editor_.undo(); });
+  add_command("redo", "Redo the undone edit", "history",
+              [this] { editor_.redo(); });
+
+  // -- files ------------------------------------------------------------------
+  add_command("save_file", "Save the current file", "file",
+              [this] { save_file(); });
+  add_command("save_file_as", "Save to a chosen path", "file", [this] {
+    dialog_intent_ = Dialog_intent::save_as;
+    dialog_.show_save(*window_);
+  });
+  add_command("open_file", "Open a file", "file", [this] {
+    dialog_intent_ = Dialog_intent::open;
+    dialog_.show_open(*window_);
+  });
+
+  // -- app / modes
+  // --------------------------------------------------------------
+  add_command("quit", "Quit (unsaved changes block)", "app",
+              [this] { request_quit(); });
+  add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
+    if (states_.find("mx"))
+      states_.switch_to("mx");
+  });
+  add_command("exit_state", "Leave the active mode (back to typing)", "app",
+              [this] { states_.switch_to_none(); });
+  add_command("append_and_exit", "Move right and return to typing", "app",
+              [this] {
+                editor_.on_key_action(editor::Key_action::right);
+                states_.switch_to_none();
+              });
+  add_command("switch_to:normal", "Enter normal mode", "app",
+              [this] { states_.switch_to("normal"); });
+  add_command("switch_to:visual", "Enter visual mode", "app",
+              [this] { states_.switch_to("visual"); });
+
+  // -- M-x echo line
+  // --------------------------------------------------------------
+  add_command("mx_prev", "M-x: previous candidate", "app", [this] {
+    if (mx_.selected > 0)
+      --mx_.selected;
+    else if (!mx_.filtered.empty())
+      mx_.selected = mx_.filtered.size() - 1;
+  });
+  add_command("mx_next", "M-x: next candidate", "app", [this] {
+    if (!mx_.filtered.empty())
+      mx_.selected = (mx_.selected + 1) % mx_.filtered.size();
+  });
+  add_command("mx_confirm", "M-x: run the selected command", "app", [this] {
+    if (mx_.selected >= mx_.filtered.size()) {
+      states_.switch_to_none(); // nothing to run: just leave
+      return;
+    }
+    const command::CommandId id = mx_.filtered[mx_.selected]->id;
+    // exit BEFORE executing: the command may switch modes itself
+    if (states_.previous_mode().empty())
+      states_.switch_to_none();
+    else
+      states_.switch_to(states_.previous_mode());
+    execute(id);
+  });
+  add_command("mx_cancel", "M-x: dismiss without running", "app", [this] {
+    if (states_.previous_mode().empty())
+      states_.switch_to_none();
+    else
+      states_.switch_to(states_.previous_mode());
+  });
+
+  // -- state skeletons: normal, visual, mx — none active by default -----------
+  keymap::state::State normal;
+  normal.name = "normal";
+  normal.display_name = "NORMAL";
+  normal.text_input_policy = keymap::state::Text_input_policy::swallow;
+  states_.register_state(std::move(normal));
+
+  keymap::state::State visual;
+  visual.name = "visual";
+  visual.display_name = "VISUAL";
+  visual.text_input_policy = keymap::state::Text_input_policy::swallow;
+  states_.register_state(std::move(visual));
+
+  keymap::state::State mx;
+  mx.name = "mx";
+  mx.display_name = "M-x";
+  mx.text_input_policy = keymap::state::Text_input_policy::redirect;
+  mx.on_enter = [this] {
+    mx_.query.clear();
+    mx_refilter();
+  };
+  mx.on_exit = [this] { mx_.query.clear(); };
+  mx.on_text_input = [this](std::string_view text) {
+    mx_.query += text;
+    mx_refilter();
+  };
+  states_.register_state(std::move(mx));
+
+  // -- default bindings: data, loaded with validation -------------------------
+  for (const keymap::Default_binding &b : keymap::k_default_bindings) {
+    keymap::Keymap *km = nullptr;
+    if (b.layer == "base") {
+      km = &base_keymap_;
+    } else if (auto *st = states_.find(std::string(b.layer))) {
+      km = &st->keymap;
+    }
+    const command::Command *cmd = commands_.find_by_name(b.command);
+    if (!km || !cmd) {
+      sdl::log("default binding skipped: layer=" + std::string(b.layer) +
+               " seq=" + std::string(b.seq) +
+               " command=" + std::string(b.command));
+      continue;
+    }
+    try {
+      km->bind(key::parse_seq(b.seq), cmd->id);
+    } catch (const std::exception &e) {
+      sdl::log("default binding failed: " + std::string(b.seq) + ": " +
+               e.what());
+    }
+  }
+}
+
+void App::mx_refilter() {
+  mx_.filtered = commands_.search(mx_.query);
+  mx_.selected = 0;
+}
+
+keymap::Keymap *App::pending_keymap() {
+  if (pending_source_.empty())
+    return nullptr;
+  if (pending_source_ == "base")
+    return &base_keymap_;
+  auto *st = states_.find(pending_source_);
+  return st ? &st->keymap : nullptr;
+}
+
+void App::cancel_pending() {
+  base_keymap_.reset_pending();
+  if (auto *st = states_.active())
+    st->keymap.reset_pending();
+  pending_source_.clear();
+}
+
+void App::execute(command::CommandId id) {
+  if (!commands_.execute(id))
+    sdl::log("command failed or unknown: id=" + std::to_string(id));
+  // commands switch states and rebind trees: a pending sequence whose
+  // home died with them is dropped
+  if (!pending_source_.empty()) {
+    const keymap::Keymap *km = pending_keymap();
+    if (!km || !km->has_pending())
+      pending_source_.clear();
+  }
+  // motions and edits both end here; keeping the caret in view covers
+  // both (a no-op when it never left)
+  viewport_.ensure_cursor_visible(editor_.cursor().line());
+}
+
+void App::dispatch_key(const key::Key &k) {
+  // Esc cancels a half-typed sequence before anything else — the esc
+  // bindings (quit, exit_state) must not fire mid-sequence
+  if (k.code == key::kEsc && k.mods == key::mod_none &&
+      !pending_source_.empty()) {
+    cancel_pending();
+    return;
+  }
+
+  // 1. a pending sequence only continues in the keymap it started in
+  if (!pending_source_.empty()) {
+    keymap::Keymap *km = pending_keymap();
+    if (km && km->has_pending()) {
+      const auto r = km->feed(k);
+      if (r.prefix_fired)
+        execute(r.prefix_fired);
+      if (r.status == keymap::Keymap::Status::matched) {
+        pending_source_.clear();
+        execute(r.command);
+        return;
+      }
+      if (r.status == keymap::Keymap::Status::pending) {
+        pending_since_ = sdl::ticks_ms(); // timeout restarts per key
+        return;
+      }
+      pending_source_.clear(); // not_found: the stray key dies with it
+      return;
+    }
+    pending_source_.clear(); // home vanished (state switch, rebind)
+  }
+
+  // 2. the active state sees the key first
+  if (auto *st = states_.active()) {
+    const auto r = st->keymap.feed(k);
+    if (r.prefix_fired)
+      execute(r.prefix_fired);
+    if (r.status == keymap::Keymap::Status::matched) {
+      execute(r.command);
+      return;
+    }
+    if (r.status == keymap::Keymap::Status::pending) {
+      pending_source_ = st->name;
+      pending_since_ = sdl::ticks_ms();
+      return;
+    }
+  }
+
+  // 3. base
+  const auto r = base_keymap_.feed(k);
+  if (r.prefix_fired)
+    execute(r.prefix_fired);
+  if (r.status == keymap::Keymap::Status::matched) {
+    execute(r.command);
+    return;
+  }
+  if (r.status == keymap::Keymap::Status::pending) {
+    pending_source_ = "base";
+    pending_since_ = sdl::ticks_ms();
+    return;
+  }
+
+  // 4. unbound: the active policy decides (character production itself
+  // arrives as a text_input event, which applies the same policy)
+  const auto *st = states_.active();
+  if (st &&
+      st->text_input_policy == keymap::state::Text_input_policy::redirect &&
+      st->on_text_input && k.code >= 0x20 && k.code < 0x7F &&
+      k.mods == key::mod_none)
+    st->on_text_input(std::string(1, static_cast<char>(k.code)));
+}
+
+bool App::service_timers() {
+  const std::uint32_t now = sdl::ticks_ms();
+  bool dirty = false;
+
+  if (!pending_source_.empty() && now - pending_since_ >= kPendingTimeoutMs) {
+    if (keymap::Keymap *km = pending_keymap()) {
+      if (const auto cmd = km->resolve_on_timeout())
+        execute(*cmd);
+      km->reset_pending();
+    }
+    pending_source_.clear();
+    dirty = true;
+  }
+
+  const bool want_panel =
+      !pending_source_.empty() && now - pending_since_ >= kWhichKeyDelayMs;
+  if (want_panel != which_key_visible_) {
+    which_key_visible_ = want_panel;
+    dirty = true;
+  }
+  return dirty;
+}
+
+void App::request_quit() {
+  // data safety first: a modified document blocks closing until saved
+  // (a real Save/Discard/Cancel dialog is a later phase)
+  if (doc_.modified()) {
+    status_notice_ = "Unsaved changes — Ctrl+S to save, then close";
+    return;
+  }
+  quit_requested_ = true;
 }
 
 } // namespace otter::app

@@ -324,7 +324,14 @@ void App::draw() {
   // caret: 2px bar at the cursor's line and column. Skipped while scrolled
   // out of view (wheel browsing past the caret): the size_t row difference
   // would wrap, and the float->int casts feeding the IME area would be UB.
-  if (cur.line() >= first_line && cur.line() - first_line < visible) {
+  // Also skipped while a redirect state (M-x) owns the keyboard: the echo
+  // line draws its own caret and takes the IME anchor with it.
+  const bool echo_mode =
+      states_.active() != nullptr &&
+      states_.active()->text_input_policy ==
+          keymap::state::Text_input_policy::redirect;
+  if (!echo_mode &&
+      cur.line() >= first_line && cur.line() - first_line < visible) {
     const std::size_t line_start = viewport_.line_offset(cur.line());
     // caret prefix width: cached while (line, byte) is unchanged
     const std::size_t caret_byte = cur.byte_offset(doc_);
@@ -380,8 +387,15 @@ void App::draw() {
     const float panel_y = layout_.status_top - panel_h - 4.0f;
     backend_->draw_rect(kMargin - 8.0f, panel_y, 460.0f, panel_h, kPanelBg);
     backend_->draw_rect(kMargin - 8.0f, panel_y, 460.0f, 1.0f, kSeparator);
-    backend_->draw_text(kMargin, panel_y + 4.0f, "M-x " + mx_.query + "_",
-                        kNoticeFg);
+    const std::string query_line = "M-x " + mx_.query;
+    backend_->draw_text(kMargin, panel_y + 4.0f, query_line, kNoticeFg);
+    // the echo line owns the caret and the IME anchor while mx is up
+    const float query_w = backend_->measure_text(query_line);
+    backend_->draw_rect(kMargin + query_w, panel_y + 4.0f, 2.0f, line_h,
+                        {235, 235, 120, 255});
+    window_->set_text_input_area(static_cast<int>(kMargin + query_w),
+                                 static_cast<int>(panel_y + 4.0f), 2,
+                                 static_cast<int>(backend_->text_ascent()));
     for (std::size_t i = 0; i < rows - 1; ++i) {
       const float y = panel_y + 4.0f + static_cast<float>(i + 1) * line_h;
       const command::Command *cmd = mx_.filtered[i];
@@ -723,6 +737,17 @@ void App::setup_keymap() {
 
   // -- M-x echo line
   // --------------------------------------------------------------
+  add_command("mx_backspace", "M-x: erase the last query character", "app",
+              [this] {
+                // strip UTF-8 continuation bytes, then the lead byte
+                while (!mx_.query.empty() &&
+                       (static_cast<unsigned char>(mx_.query.back()) &
+                        0xC0) == 0x80)
+                  mx_.query.pop_back();
+                if (!mx_.query.empty())
+                  mx_.query.pop_back();
+                mx_refilter();
+              });
   add_command("mx_prev", "M-x: previous candidate", "app", [this] {
     if (mx_.selected > 0)
       --mx_.selected;
@@ -887,6 +912,18 @@ void App::dispatch_key(const key::Key &k) {
       pending_since_ = sdl::ticks_ms();
       return;
     }
+    // not found in the state: a redirect state OWNS the keyboard — its
+    // echo line swallows the key (printables feed the query). Base
+    // chords must never fire under it: backspace would delete document
+    // text, ctrl-s would save, arrows would move the body caret.
+    if (st->text_input_policy == keymap::state::Text_input_policy::redirect) {
+      if (st->on_text_input && k.code >= 0x20 && k.code < 0x7F &&
+          k.mods == key::mod_none)
+        st->on_text_input(std::string(1, static_cast<char>(k.code)));
+      return;
+    }
+    // swallow/insert states fall through to base on purpose: ctrl-s and
+    // clipboard chords stay available inside normal/visual
   }
 
   // 3. base
@@ -903,14 +940,8 @@ void App::dispatch_key(const key::Key &k) {
     return;
   }
 
-  // 4. unbound: the active policy decides (character production itself
-  // arrives as a text_input event, which applies the same policy)
-  const auto *st = states_.active();
-  if (st &&
-      st->text_input_policy == keymap::state::Text_input_policy::redirect &&
-      st->on_text_input && k.code >= 0x20 && k.code < 0x7F &&
-      k.mods == key::mod_none)
-    st->on_text_input(std::string(1, static_cast<char>(k.code)));
+  // 4. unbound with no owning state: character production itself arrives
+  // as a text_input event, which applies the policy — nothing to do here
 }
 
 bool App::service_timers() {

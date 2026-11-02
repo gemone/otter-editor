@@ -645,3 +645,69 @@ TEST_CASE("esc in normal mode never falls through to quit") {
   REQUIRE(app.run() == 0);
   CHECK(app.states().active_name() == "normal"); // mode untouched by esc
 }
+
+// -- M-x owns the keyboard (redirect states never fall through) ---------------
+
+TEST_CASE("mx: backspace edits the query, never the document") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_mx_own.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "hello\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  app.states().switch_to("normal"); // the demo config's shape
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // open M-x
+  otter::sdl::push_text_input("mo");
+  otter::sdl::push_key(Key::backspace); // erases the 'o', not the doc
+  otter::sdl::push_key(Key::escape);    // mx_cancel back to normal
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "hello\n"); // body untouched by bspc
+  CHECK(app.states().active_name() == "normal"); // esc returned to normal
+}
+
+TEST_CASE("mx: base chords do not fire under the echo line") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_mx_chords.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "body\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_text_input("X"); // dirty the document first
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_ctrl_key('s');  // must NOT save while mx is up
+  otter::sdl::push_key(Key::left); // must NOT move the body caret
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_quit(); // still dirty: refused by the guard
+  otter::sdl::push_ctrl_key('s');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.document().modified() == false); // only the last ctrl+s saved
+  CHECK(app.editor().cursor().char_col() == 1); // caret after the typed X
+}
+
+TEST_CASE("mx: backspace refilters, CJK query erases whole characters") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("mo\xc3\xb8"); // "mo" + a 2-byte char
+  // two backspaces: one drops the 2-byte char, one drops 'o' -> "m"
+  otter::sdl::push_key(Key::backspace);
+  otter::sdl::push_key(Key::backspace);
+  otter::sdl::push_text_input("ove");
+  otter::sdl::push_key(Key::enter); // "move..." matches plenty; runs #1
+  otter::sdl::push_key(Key::escape); // ensure any leftover mode clears
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  // the query never reached the document (no file: demo seed, still clean)
+  CHECK_FALSE(app.document().modified());
+  CHECK(app.states().active() == nullptr);
+}

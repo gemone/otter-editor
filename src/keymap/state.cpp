@@ -28,10 +28,14 @@ bool StateRegistry::unregister_state(const std::string &name) {
 }
 
 void StateRegistry::switch_to(const std::string &name) {
-  const auto it = states_.find(name);
+  // copy first: callers pass previous_mode(), which aliases the member
+  // this function reassigns (the reference would flip to the outgoing
+  // state's name mid-flight and reinstall it)
+  const std::string target = name;
+  const auto it = states_.find(target);
   if (it == states_.end())
-    throw std::invalid_argument("unknown state: " + name);
-  if (name == active_name_)
+    throw std::invalid_argument("unknown state: " + target);
+  if (target == active_name_)
     return; // idempotent: no exit/enter churn
 
   if (State *cur = active()) {
@@ -40,7 +44,7 @@ void StateRegistry::switch_to(const std::string &name) {
     cur->keymap.reset_pending(); // a half-typed sequence dies with the mode
   }
   previous_name_ = active_name_;
-  active_name_ = name;
+  active_name_ = target;
   if (it->second.on_enter)
     it->second.on_enter();
 }

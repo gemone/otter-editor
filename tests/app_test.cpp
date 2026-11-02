@@ -1194,3 +1194,28 @@ TEST_CASE("holding ctrl mid-sequence never kills the pending") {
   otter::sdl::push_ctrl_key('c');       // the real key: quit
   REQUIRE(app.run() == 0);
 }
+
+TEST_CASE("modal plugin: insert C-h and C-w edit before the caret") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_insert_rw.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('o');    // open a line, insert mode
+  otter::sdl::push_text_input("o"); // o's own text dies with the switch
+  otter::sdl::push_text_input("ne two");
+  otter::sdl::push_ctrl_key('w'); // kill "two"
+  otter::sdl::push_text_input("x");
+  otter::sdl::push_ctrl_key('h'); // kill the x
+  otter::sdl::push_text_input("!");
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "seed\nne !\n");
+}

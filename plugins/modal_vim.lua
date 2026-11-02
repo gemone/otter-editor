@@ -122,6 +122,13 @@ otter.state.define("insert", {
   ["<esc>"] = "switch_back",
   ["ctrl-c"] = "switch_back",
   ["ctrl-["] = "switch_back",
+  -- readline-style in-insert editing; these state bindings win over the
+  -- base fall-through (ctrl-w would otherwise hit cut_selection)
+  ["ctrl-h"] = "delete_char_back",
+  ["ctrl-w"] = function() -- delete the word before the caret
+    otter.command.execute("extend_word_backward")
+    otter.command.execute("cut_selection")
+  end,
 })
 
 -- operate and land back in normal (visual d/y/x semantics)

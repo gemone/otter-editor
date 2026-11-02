@@ -390,11 +390,13 @@ void App::draw() {
     backend_->draw_rect(kMargin - 8.0f, panel_y, 460.0f, 1.0f, kSeparator);
     const std::string query_line = "M-x " + mx_.query;
     backend_->draw_text(kMargin, panel_y + 4.0f, query_line, kNoticeFg);
-    // the echo line owns the caret and the IME anchor while mx is up
-    const float query_w = backend_->measure_text(query_line);
-    backend_->draw_rect(kMargin + query_w, panel_y + 4.0f, 2.0f, line_h,
+    // the echo line owns the caret and the IME anchor while mx is up;
+    // the bar sits AT the caret's byte offset, not just at the end
+    const float prefix_w =
+        backend_->measure_text(query_line.substr(0, 4 + mx_.caret));
+    backend_->draw_rect(kMargin + prefix_w, panel_y + 4.0f, 2.0f, line_h,
                         {235, 235, 120, 255});
-    window_->set_text_input_area(static_cast<int>(kMargin + query_w),
+    window_->set_text_input_area(static_cast<int>(kMargin + prefix_w),
                                  static_cast<int>(panel_y + 4.0f), 2,
                                  static_cast<int>(backend_->text_ascent()));
     for (std::size_t i = 0; i < rows - 1; ++i) {
@@ -442,8 +444,11 @@ void App::draw() {
 
   // the title tracks the modified flag's edges only (setting it every
   // frame can make the window system flicker)
-  if (doc_dirty() != title_dirty_)
+  if (doc_dirty() != title_dirty_) {
+    if (!doc_dirty())
+      status_notice_.clear(); // the warning dies with the dirty state
     update_title();
+  }
   backend_->present();
 }
 
@@ -492,6 +497,12 @@ void App::handle_event(const sdl::Event &event) {
   case sdl::Event_type::mouse_button: {
     if (!event.mouse_down)
       return; // release: the press/drag own the selection state
+    // a click in the document is focus moving back to the body: any
+    // echo-line state (M-x) yields before the caret lands
+    if (const auto *st = states_.active();
+        st != nullptr &&
+        st->text_input_policy == keymap::state::Text_input_policy::redirect)
+      states_.switch_to_none();
     const std::size_t byte = byte_at(event.mouse_x, event.mouse_y);
     switch (event.mouse_clicks) {
     case 2: // double: the word run under the pointer
@@ -740,16 +751,53 @@ void App::setup_keymap() {
 
   // -- M-x echo line
   // --------------------------------------------------------------
+  // UTF-8 continuation-byte test for the query caret math
+  const auto mx_cont = [](char c) {
+    return (static_cast<unsigned char>(c) & 0xC0) == 0x80;
+  };
+  add_command("mx_backspace", "M-x: erase the character before the caret",
+              "app", [this, mx_cont] {
+                if (mx_.caret == 0)
+                  return;
+                std::size_t b = mx_.caret;
+                while (b > 0 && mx_cont(mx_.query[b - 1]))
+                  --b;
+                if (b > 0)
+                  --b; // the lead byte
+                mx_.query.erase(b, mx_.caret - b);
+                mx_.caret = b;
+                mx_refilter();
+              });
+  add_command("mx_delete", "M-x: erase the character at the caret", "app",
+              [this, mx_cont] {
+                if (mx_.caret >= mx_.query.size())
+                  return;
+                std::size_t e = mx_.caret + 1;
+                while (e < mx_.query.size() && mx_cont(mx_.query[e]))
+                  ++e;
+                mx_.query.erase(mx_.caret, e - mx_.caret);
+                mx_refilter();
+              });
+  add_command("mx_left", "M-x: move the query caret left", "app",
+              [this, mx_cont] {
+                if (mx_.caret == 0)
+                  return;
+                --mx_.caret;
+                while (mx_.caret > 0 && mx_cont(mx_.query[mx_.caret]))
+                  --mx_.caret;
+              });
   add_command(
-      "mx_backspace", "M-x: erase the last query character", "app", [this] {
-        // strip UTF-8 continuation bytes, then the lead byte
-        while (!mx_.query.empty() &&
-               (static_cast<unsigned char>(mx_.query.back()) & 0xC0) == 0x80)
-          mx_.query.pop_back();
-        if (!mx_.query.empty())
-          mx_.query.pop_back();
-        mx_refilter();
+      "mx_right", "M-x: move the query caret right", "app", [this, mx_cont] {
+        if (mx_.caret >= mx_.query.size())
+          return;
+        ++mx_.caret;
+        while (mx_.caret < mx_.query.size() && mx_cont(mx_.query[mx_.caret]))
+          ++mx_.caret;
       });
+  add_command("mx_home", "M-x: query caret to start", "app",
+              [this] { mx_.caret = 0; });
+  add_command("mx_end", "M-x: query caret to end", "app",
+              [this] { mx_.caret = mx_.query.size(); });
   add_command("mx_prev", "M-x: previous candidate", "app", [this] {
     if (mx_.selected > 0)
       --mx_.selected;
@@ -799,11 +847,13 @@ void App::setup_keymap() {
   mx.text_input_policy = keymap::state::Text_input_policy::redirect;
   mx.on_enter = [this] {
     mx_.query.clear();
+    mx_.caret = 0;
     mx_refilter();
   };
   mx.on_exit = [this] { mx_.query.clear(); };
   mx.on_text_input = [this](std::string_view text) {
-    mx_.query += text;
+    mx_.query.insert(mx_.caret, text);
+    mx_.caret += text.size();
     mx_refilter();
   };
   states_.register_state(std::move(mx));
@@ -914,16 +964,12 @@ void App::dispatch_key(const key::Key &k) {
       pending_since_ = sdl::ticks_ms();
       return;
     }
-    // not found in the state: a redirect state OWNS the keyboard — its
-    // echo line swallows the key (printables feed the query). Base
-    // chords must never fire under it: backspace would delete document
-    // text, ctrl-s would save, arrows would move the body caret.
-    if (st->text_input_policy == keymap::state::Text_input_policy::redirect) {
-      if (st->on_text_input && k.code >= 0x20 && k.code < 0x7F &&
-          k.mods == key::mod_none)
-        st->on_text_input(std::string(1, static_cast<char>(k.code)));
+    // not found in the state: a redirect state OWNS the keyboard. The
+    // key path only ever SWALLOWS — real SDL delivers a key_down AND a
+    // text_input for one press, so feeding the query from both doubled
+    // every character. text_input events are the single source of text.
+    if (st->text_input_policy == keymap::state::Text_input_policy::redirect)
       return;
-    }
     // swallow/insert states fall through to base on purpose: ctrl-s and
     // clipboard chords stay available inside normal/visual
   }

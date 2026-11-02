@@ -107,6 +107,11 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"mx", "<ret>", "mx_confirm"},
     {"mx", "<esc>", "mx_cancel"},
     {"mx", "<bspc>", "mx_backspace"},
+    {"mx", "<del>", "mx_delete"},
+    {"mx", "<left>", "mx_left"},
+    {"mx", "<right>", "mx_right"},
+    {"mx", "<home>", "mx_home"},
+    {"mx", "<end>", "mx_end"},
 };
 
 } // namespace otter::keymap

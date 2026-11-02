@@ -166,9 +166,10 @@ private:
   bool which_key_visible_ = false;
   bool quit_requested_ = false;
   // M-x echo line: the mx state's data, owned here and wired into the
-  // state's hooks.
+  // state's hooks. caret is a byte offset into query (UTF-8 aware).
   struct Mx {
     std::string query;
+    std::size_t caret = 0;
     std::vector<const command::Command *> filtered;
     std::size_t selected = 0;
   } mx_;

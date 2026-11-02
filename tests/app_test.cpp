@@ -762,3 +762,84 @@ TEST_CASE("ctrl+shift+q discards unsaved changes and exits at once") {
   }
   CHECK(on_disk == "keep me");
 }
+
+// -- real-keyboard event patterns
+// ------------------------------------------------ Real SDL delivers a key_down
+// AND a text_input for every printable press; the seams above push text alone.
+// These cases push BOTH, like a desktop.
+
+TEST_CASE("real events: mx query takes each character exactly once") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_real_mx.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  // type "move_doc_end" the way a real keyboard does: key + text pairs
+  for (const char c : std::string("move_doc_end")) {
+    otter::sdl::push_raw_key(static_cast<unsigned char>(c));
+    otter::sdl::push_text_input(std::string(1, c));
+  }
+  otter::sdl::push_key(Key::enter); // run the filtered match
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // with the old double-feed the query read "mmoonnee..." and matched
+  // nothing; only a clean query runs move_doc_end
+  CHECK(app.editor().cursor().line() == 1); // doc end: past "one\n"
+  CHECK(full_text(app.document()) == "one\n");
+}
+
+TEST_CASE("real events: edit, save, re-edit, undo back — quit without saving") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_real_dirty.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "base\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  for (const char c : std::string("hi ")) { // first edit
+    otter::sdl::push_raw_key(static_cast<unsigned char>(c));
+    otter::sdl::push_text_input(std::string(1, c));
+  }
+  otter::sdl::push_ctrl_key('s');         // save: disk now "hi base\n"
+  for (const char c : std::string("X")) { // second edit
+    otter::sdl::push_raw_key('X');
+    otter::sdl::push_text_input("X");
+  }
+  otter::sdl::push_ctrl_key('z'); // undo the second edit only
+  otter::sdl::push_ctrl_key('q'); // content == disk: must exit, no save
+  REQUIRE(app.run() == 0);
+
+  std::string on_disk;
+  {
+    std::ifstream in(path, std::ios::binary);
+    std::getline(in, on_disk);
+  }
+  CHECK(on_disk == "hi base"); // neither the X nor a second save landed
+}
+
+TEST_CASE("a body click pulls focus out of the M-x line") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_click_defocus.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\nbeta\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // M-x up
+  otter::sdl::push_mouse_button(300.0f, 45.0f);              // click body
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.states().active() == nullptr); // the echo line yielded
+  CHECK(full_text(app.document()) == "alpha\nbeta\n");
+}

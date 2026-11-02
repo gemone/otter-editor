@@ -354,6 +354,62 @@ void App::draw() {
                         status_y, status_notice_, kNoticeFg);
   }
 
+  // -- floating panels above the status bar ---------------------------------
+  // M-x echo line (its state owns the input), otherwise which-key hints
+  // for a half-typed sequence that has stalled past the delay.
+  if (states_.active() && states_.active()->name == "mx") {
+    constexpr std::size_t kMxVisible = 8;
+    const std::size_t rows =
+        std::min(mx_.filtered.size(), kMxVisible) + 1; // + the query line
+    const float panel_h = static_cast<float>(rows) * line_h + 8.0f;
+    const float panel_y = layout_.status_top - panel_h - 4.0f;
+    backend_->draw_rect(kMargin - 8.0f, panel_y, 460.0f, panel_h, kPanelBg);
+    backend_->draw_rect(kMargin - 8.0f, panel_y, 460.0f, 1.0f, kSeparator);
+    backend_->draw_text(kMargin, panel_y + 4.0f, "M-x " + mx_.query + "_",
+                        kNoticeFg);
+    for (std::size_t i = 0; i < rows - 1; ++i) {
+      const float y = panel_y + 4.0f + static_cast<float>(i + 1) * line_h;
+      const command::Command *cmd = mx_.filtered[i];
+      if (i == mx_.selected)
+        backend_->draw_rect(kMargin - 8.0f, y, 460.0f, line_h, kCurrentLineBg);
+      backend_->draw_text(kMargin, y, cmd->name,
+                          i == mx_.selected ? kLineNoCurFg : kStatusFg);
+      const std::string desc =
+          "  " + (cmd->description.empty() ? cmd->name : cmd->description);
+      const float name_w = backend_->measure_text(cmd->name);
+      backend_->draw_text(kMargin + name_w + 16.0f, y, desc, kLineNoFg);
+    }
+    if (mx_.filtered.empty())
+      backend_->draw_text(kMargin, panel_y + 4.0f + line_h, "no match",
+                          kLineNoFg);
+  } else if (which_key_visible_) {
+    if (const keymap::Keymap *km = pending_keymap(); km && km->has_pending()) {
+      const auto cands = km->candidates(km->pending());
+      if (!cands.empty()) {
+        const float panel_h = static_cast<float>(cands.size()) * line_h + 8.0f;
+        const float panel_y = layout_.status_top - panel_h - 4.0f;
+        backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, panel_h, kPanelBg);
+        backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, 1.0f, kSeparator);
+        for (std::size_t i = 0; i < cands.size(); ++i) {
+          const float y = panel_y + 4.0f + static_cast<float>(i) * line_h;
+          backend_->draw_text(kMargin, y, key::format_key(cands[i].next_key),
+                              kNoticeFg);
+          std::string label;
+          if (cands[i].command) {
+            const std::string &desc =
+                commands_.description_of(*cands[i].command);
+            label = desc.empty() ? "command" : desc;
+          } else {
+            label = "… (" + std::to_string(cands[i].deeper_count) + " more)";
+          }
+          const float key_w =
+              backend_->measure_text(key::format_key(cands[i].next_key));
+          backend_->draw_text(kMargin + key_w + 16.0f, y, label, kStatusFg);
+        }
+      }
+    }
+  }
+
   // the title tracks the modified flag's edges only (setting it every
   // frame can make the window system flicker)
   if (doc_.modified() != title_dirty_)

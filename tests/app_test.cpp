@@ -448,6 +448,9 @@ TEST_CASE("default bindings load: base, states and id wiring") {
   CHECK(bound("ctrl-shift-s").value() ==
         app.commands().find_by_name("save_file_as")->id);
   CHECK(bound("<esc>").value() == app.commands().find_by_name("cancel")->id);
+  CHECK(bound("ctrl-q").value() == app.commands().find_by_name("quit")->id);
+  CHECK(bound("ctrl-shift-q").value() ==
+        app.commands().find_by_name("quit_forget")->id);
   // modal states own their esc: normal clears a selection, never quits
   CHECK(app.states()
             .find("normal")
@@ -690,7 +693,7 @@ TEST_CASE("mx: base chords do not fire under the echo line") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.document().modified() == false); // only the last ctrl+s saved
+  CHECK(app.document().modified() == false);    // only the last ctrl+s saved
   CHECK(app.editor().cursor().char_col() == 1); // caret after the typed X
 }
 
@@ -703,11 +706,59 @@ TEST_CASE("mx: backspace refilters, CJK query erases whole characters") {
   otter::sdl::push_key(Key::backspace);
   otter::sdl::push_key(Key::backspace);
   otter::sdl::push_text_input("ove");
-  otter::sdl::push_key(Key::enter); // "move..." matches plenty; runs #1
+  otter::sdl::push_key(Key::enter);  // "move..." matches plenty; runs #1
   otter::sdl::push_key(Key::escape); // ensure any leftover mode clears
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   // the query never reached the document (no file: demo seed, still clean)
   CHECK_FALSE(app.document().modified());
   CHECK(app.states().active() == nullptr);
+}
+
+// -- dirty tracking: undo restores the save point; discard quits --------
+
+TEST_CASE("undoing back to the saved content unblocks quitting") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_undo_quit.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "original\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_text_input("XXX"); // dirty
+  otter::sdl::push_ctrl_key('q');     // blocked by the guard (notice)
+  otter::sdl::push_ctrl_key('z');     // undo: content equals disk again
+  otter::sdl::push_ctrl_key('q');     // exits WITHOUT any save
+  REQUIRE(app.run() == 0);
+
+  std::string on_disk;
+  {
+    std::ifstream in(path, std::ios::binary);
+    std::getline(in, on_disk);
+  }
+  CHECK(on_disk == "original"); // never saved over
+}
+
+TEST_CASE("ctrl+shift+q discards unsaved changes and exits at once") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_forget_quit.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "keep me\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_text_input("junk");
+  otter::sdl::push_ctrl_key('q', /*shift=*/true); // quit_forget
+  REQUIRE(app.run() == 0);
+
+  std::string on_disk;
+  {
+    std::ifstream in(path, std::ios::binary);
+    std::getline(in, on_disk);
+  }
+  CHECK(on_disk == "keep me");
 }

@@ -311,6 +311,17 @@ void Editor::reset() {
   collapse();
   undo_.clear();
   redo_.clear();
+  saved_position_ = 0; // a fresh document starts at its save point
+}
+
+void Editor::mark_saved() {
+  close_group(); // a half-typed burst must not straddle the mark
+  saved_position_ = undo_.size();
+}
+
+bool Editor::at_saved_position() const {
+  return undo_.size() == saved_position_ &&
+         (undo_.empty() || !undo_.back().open);
 }
 
 // -- modal command surface

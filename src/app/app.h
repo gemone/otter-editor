@@ -106,6 +106,10 @@ private:
   bool service_timers();
   // Quit with the unsaved-changes guard (window X and the quit command).
   void request_quit();
+  // True when the buffer differs from what was last saved: the raw
+  // modified flag AND the editor's undo save point (undoing back to the
+  // on-disk content clears this, unlike the flag alone).
+  bool doc_dirty();
 
   // -- command handlers ----------------------------------------------------
   // Bind name -> lambda over editor_/viewport_/dialog_ etc.

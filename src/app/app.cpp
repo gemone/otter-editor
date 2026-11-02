@@ -199,6 +199,7 @@ void App::save_file() {
     return;
   }
   doc_.mark_clean();
+  editor_.mark_saved();
   status_notice_.clear();
   update_title();
 }
@@ -212,6 +213,7 @@ void App::save_file_as(const std::string &path) {
     return;
   }
   doc_.mark_clean();
+  editor_.mark_saved();
   status_notice_.clear();
   update_title();
 }
@@ -220,10 +222,10 @@ void App::update_title() {
   if (!window_)
     return; // pre-run loads: run() titles the window once it exists
   std::string title = "Otter — " + session_.display_name();
-  if (doc_.modified())
+  if (doc_dirty())
     title += " •";
   window_->set_title(title);
-  title_dirty_ = doc_.modified();
+  title_dirty_ = doc_dirty();
 }
 
 void App::draw() {
@@ -326,12 +328,11 @@ void App::draw() {
   // would wrap, and the float->int casts feeding the IME area would be UB.
   // Also skipped while a redirect state (M-x) owns the keyboard: the echo
   // line draws its own caret and takes the IME anchor with it.
-  const bool echo_mode =
-      states_.active() != nullptr &&
-      states_.active()->text_input_policy ==
-          keymap::state::Text_input_policy::redirect;
-  if (!echo_mode &&
-      cur.line() >= first_line && cur.line() - first_line < visible) {
+  const bool echo_mode = states_.active() != nullptr &&
+                         states_.active()->text_input_policy ==
+                             keymap::state::Text_input_policy::redirect;
+  if (!echo_mode && cur.line() >= first_line &&
+      cur.line() - first_line < visible) {
     const std::size_t line_start = viewport_.line_offset(cur.line());
     // caret prefix width: cached while (line, byte) is unchanged
     const std::size_t caret_byte = cur.byte_offset(doc_);
@@ -441,7 +442,7 @@ void App::draw() {
 
   // the title tracks the modified flag's edges only (setting it every
   // frame can make the window system flicker)
-  if (doc_.modified() != title_dirty_)
+  if (doc_dirty() != title_dirty_)
     update_title();
   backend_->present();
 }
@@ -711,6 +712,8 @@ void App::setup_keymap() {
   // --------------------------------------------------------------
   add_command("quit", "Quit (unsaved changes block)", "app",
               [this] { request_quit(); });
+  add_command("quit_forget", "Quit now, discarding unsaved changes", "app",
+              [this] { quit_requested_ = true; });
   // Esc's base rung: dismiss inward-out — selection, then a status
   // notice. Esc never quits: quitting is ctrl-q / the window close.
   add_command("cancel", "Esc: clear the selection or notice", "app", [this] {
@@ -737,17 +740,16 @@ void App::setup_keymap() {
 
   // -- M-x echo line
   // --------------------------------------------------------------
-  add_command("mx_backspace", "M-x: erase the last query character", "app",
-              [this] {
-                // strip UTF-8 continuation bytes, then the lead byte
-                while (!mx_.query.empty() &&
-                       (static_cast<unsigned char>(mx_.query.back()) &
-                        0xC0) == 0x80)
-                  mx_.query.pop_back();
-                if (!mx_.query.empty())
-                  mx_.query.pop_back();
-                mx_refilter();
-              });
+  add_command(
+      "mx_backspace", "M-x: erase the last query character", "app", [this] {
+        // strip UTF-8 continuation bytes, then the lead byte
+        while (!mx_.query.empty() &&
+               (static_cast<unsigned char>(mx_.query.back()) & 0xC0) == 0x80)
+          mx_.query.pop_back();
+        if (!mx_.query.empty())
+          mx_.query.pop_back();
+        mx_refilter();
+      });
   add_command("mx_prev", "M-x: previous candidate", "app", [this] {
     if (mx_.selected > 0)
       --mx_.selected;
@@ -977,13 +979,21 @@ bool App::load_config(const std::string &path) {
 }
 
 void App::request_quit() {
-  // data safety first: a modified document blocks closing until saved
-  // (a real Save/Discard/Cancel dialog is a later phase)
-  if (doc_.modified()) {
-    status_notice_ = "Unsaved changes — Ctrl+S to save, then close";
+  // data safety first: unsaved work blocks closing until saved (or
+  // explicitly discarded via quit_forget; a real Save/Discard/Cancel
+  // dialog is a later phase)
+  if (doc_dirty()) {
+    status_notice_ =
+        "Unsaved changes — Ctrl+S saves, Ctrl+Shift+Q quits anyway";
     return;
   }
   quit_requested_ = true;
+}
+
+bool App::doc_dirty() {
+  // the raw flag says "some edit happened"; the save point says whether
+  // undos walked the content back to what is on disk
+  return doc_.modified() && !editor_.at_saved_position();
 }
 
 } // namespace otter::app

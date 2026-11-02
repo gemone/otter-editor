@@ -134,6 +134,17 @@ public:
   bool undo();
   bool redo();
 
+  // -- save point -----------------------------------------------------------
+  // Undo/redo that walks back to where the file was saved leaves the
+  // content equal to disk; the raw modified flag cannot see that. The
+  // save point is the undo depth at mark_saved() time: at_saved_position
+  // is true when undos/redos returned the stacks to exactly it.
+  void mark_saved();
+  // Const on purpose: closing the open group here would fragment typing
+  // bursts (the title bar polls this every frame). An open group always
+  // counts as "away from the save point".
+  bool at_saved_position() const;
+
   document::Document &document() { return doc_; }
   const document::Document &document() const { return doc_; }
   const Cursor &cursor() const { return cursor_; }
@@ -187,7 +198,8 @@ private:
   bool selecting_ = false;
   std::vector<Group> undo_;
   std::vector<Group> redo_;
-  bool replaying_ = false; // undo/redo doc writes bypass the history
+  bool replaying_ = false;         // undo/redo doc writes bypass the history
+  std::size_t saved_position_ = 0; // undo depth at the last save
 };
 
 } // namespace otter::editor

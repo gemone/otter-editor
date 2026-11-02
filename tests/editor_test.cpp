@@ -696,6 +696,33 @@ TEST_CASE("clear_selection drops the selection, keeps the caret") {
   CHECK_FALSE(editor.clear_selection()); // nothing left to clear
 }
 
+TEST_CASE("save point: undo/redo walks back to and past the mark") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("a");
+  editor.mark_saved(); // disk has "a"
+  CHECK(editor.at_saved_position());
+
+  editor.on_text_input("b");
+  CHECK_FALSE(editor.at_saved_position()); // open burst past the mark
+  editor.undo();                           // drop "b"
+  CHECK(editor.at_saved_position());
+  editor.undo(); // also drop "a": older than disk
+  CHECK_FALSE(editor.at_saved_position());
+  editor.redo(); // forward to exactly the mark again
+  CHECK(editor.at_saved_position());
+  editor.redo(); // past it the other way
+  CHECK_FALSE(editor.at_saved_position());
+
+  // undo below the mark, then retype something else: same depth, open
+  // group, different content — must NOT read as saved
+  editor.undo();
+  editor.undo();
+  CHECK_FALSE(editor.at_saved_position());
+  editor.on_text_input("z");
+  CHECK_FALSE(editor.at_saved_position());
+}
+
 TEST_CASE("fuzzy against string shadow") {
   Document doc;
   Editor editor(doc);

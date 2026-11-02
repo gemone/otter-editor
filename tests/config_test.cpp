@@ -196,3 +196,37 @@ otter.mx.set_max_visible(3)
   // to end by the timeout/panel logic; here we only prove they bind
   CHECK(app.commands().find_by_name("save_file") != nullptr);
 }
+
+TEST_CASE("command.unregister scrubs the id from every keymap") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const std::string path = write_config("unreg", R"lua(
+otter.command.unregister("save_file")
+assert(otter.keymap.lookup("ctrl-x ctrl-s") == nil)
+otter.command.unregister(otter.command.find_by_name("mx_prev"))
+otter.command.unregister("no_such_command") -- unknown name: quiet no-op
+)lua");
+  REQUIRE(app.load_config(path));
+
+  // the registry lost them...
+  CHECK(app.commands().find_by_name("save_file") == nullptr);
+  CHECK(app.commands().find_by_name("mx_prev") == nullptr);
+  // ...and no binding outlives its command (spec 14.6 注销时自动清理):
+  // base and the mx state's pager rows went with the ids
+  CHECK_FALSE(app.base_keymap()
+                  .lookup(otter::key::parse_seq("ctrl-x ctrl-s"))
+                  .has_value());
+  CHECK_FALSE(app.states()
+                  .find("mx")
+                  ->keymap.lookup(otter::key::parse_seq("ctrl-p"))
+                  .has_value());
+  CHECK_FALSE(app.states()
+                  .find("mx")
+                  ->keymap.lookup(otter::key::parse_seq("<up>"))
+                  .has_value());
+  // untouched bindings stay: ctrl-n still pages mx_next
+  CHECK(app.states()
+            .find("mx")
+            ->keymap.lookup(otter::key::parse_seq("ctrl-n"))
+            .has_value());
+}

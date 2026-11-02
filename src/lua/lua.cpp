@@ -487,13 +487,26 @@ void Binder::register_api() {
     commands.register_command(std::move(cmd), override_existing);
   });
   c.set_function("unregister", [this](sol::object name_or_id) {
+    CommandId id = 0;
     if (name_or_id.is<std::string>()) {
-      if (const command::Command *cmd =
-              commands.find_by_name(name_or_id.as<std::string>()))
-        commands.unregister_command(cmd->id);
+      const command::Command *cmd =
+          commands.find_by_name(name_or_id.as<std::string>());
+      if (!cmd)
+        return; // unknown name: a quiet no-op
+      id = cmd->id;
     } else if (name_or_id.is<CommandId>()) {
-      commands.unregister_command(name_or_id.as<CommandId>());
+      id = name_or_id.as<CommandId>();
+    } else {
+      return;
     }
+    // spec 14.6 (注销时自动清理): the id leaves every keymap before it
+    // leaves the registry, so no binding outlives its command — base
+    // plus every registered state
+    base.remove_command(id);
+    for (const std::string &n : states.names())
+      if (auto *st = states.find(n))
+        st->keymap.remove_command(id);
+    commands.unregister_command(id);
   });
   c.set_function("find_by_name",
                  [this](const std::string &name) -> sol::object {

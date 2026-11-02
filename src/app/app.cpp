@@ -46,6 +46,14 @@ std::string default_config_path() {
   return base.empty() ? std::string() : base + "/otter/init.lua";
 }
 
+// A bare printable press (no modifiers, plain ASCII): real SDL follows
+// its key_down with a text_input of the same character. When the keymap
+// layer consumes such a key, that text must die with it or the character
+// leaks into the document on top of whatever the binding did.
+bool bare_printable(const key::Key &k) {
+  return k.mods == key::mod_none && k.code >= 0x20 && k.code < 0x7F;
+}
+
 // scope (tree-sitter capture name) -> color; substring matching covers
 // variants like keyword.control / function.call.builtin
 render::Color scope_color(std::string_view scope) {
@@ -498,6 +506,12 @@ void App::handle_event(const sdl::Event &event) {
     // a half-typed sequence swallows the text its keys would produce
     if (!pending_source_.empty())
       return;
+    // ...and so does a key that just completed or died in one: the key
+    // died with the sequence, its text dies too (one event, one clear)
+    if (swallow_next_text_) {
+      swallow_next_text_ = false;
+      return;
+    }
     const auto *st = states_.active();
     const auto policy =
         st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
@@ -523,8 +537,13 @@ void App::handle_event(const sdl::Event &event) {
       pending_scroll_ += event.wheel_y;
       const int whole = static_cast<int>(pending_scroll_);
       if (whole != 0) {
-        commands_.execute(
-            commands_.find_by_name(whole > 0 ? "mx_prev" : "mx_next")->id);
+        // a config may unregister or rename the pagers: skip the tick
+        // rather than dereference a dead lookup
+        if (const command::Command *cmd =
+                commands_.find_by_name(whole > 0 ? "mx_prev" : "mx_next"))
+          commands_.execute(cmd->id);
+        else
+          sdl::log("wheel under the echo line: mx_prev/mx_next missing");
         pending_scroll_ -= whole;
       }
       return;
@@ -1012,6 +1031,12 @@ void App::execute(command::CommandId id) {
     viewport_.ensure_cursor_visible(editor_.cursor().line());
 }
 
+bool App::text_would_insert() const {
+  const auto *st = states_.active();
+  return st == nullptr ||
+         st->text_input_policy == keymap::state::Text_input_policy::insert;
+}
+
 void App::dispatch_key(const key::Key &k) {
   // Esc cancels a half-typed sequence before anything else — the esc
   // bindings (quit, exit_state) must not fire mid-sequence
@@ -1045,6 +1070,9 @@ void App::dispatch_key(const key::Key &k) {
         execute(r.prefix_fired);
       if (r.status == keymap::Keymap::Status::matched) {
         pending_source_.clear();
+        // the key died with the sequence; its text dies too (set BEFORE
+        // execute: the command may switch states and change the policy)
+        swallow_next_text_ = bare_printable(k);
         execute(r.command);
         return;
       }
@@ -1052,7 +1080,11 @@ void App::dispatch_key(const key::Key &k) {
         pending_since_ = sdl::ticks_ms(); // timeout restarts per key
         return;
       }
-      pending_source_.clear(); // not_found: the stray key dies with it
+      // not_found: the stray key dies with the sequence — and so does the
+      // text it would have produced (covers the prefix_fired retry too:
+      // its status is the retried key's outcome)
+      pending_source_.clear();
+      swallow_next_text_ = bare_printable(k);
       return;
     }
     pending_source_.clear(); // home vanished (state switch, rebind)
@@ -1064,6 +1096,10 @@ void App::dispatch_key(const key::Key &k) {
     if (r.prefix_fired)
       execute(r.prefix_fired);
     if (r.status == keymap::Keymap::Status::matched) {
+      // a binding that ate a bare printable keeps its text as well — but
+      // only where the text path would insert (swallow/redirect policies
+      // already own their text)
+      swallow_next_text_ = bare_printable(k) && text_would_insert();
       execute(r.command);
       return;
     }
@@ -1087,6 +1123,9 @@ void App::dispatch_key(const key::Key &k) {
   if (r.prefix_fired)
     execute(r.prefix_fired);
   if (r.status == keymap::Keymap::Status::matched) {
+    // same rule as the state layer: a consumed bare printable's text
+    // must not land in the document on top of the command it ran
+    swallow_next_text_ = bare_printable(k) && text_would_insert();
     execute(r.command);
     return;
   }

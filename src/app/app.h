@@ -96,6 +96,10 @@ private:
   // The 6.2 dispatch: pending continuation first, then the active state,
   // then base; unbound keys fall to the text-input policy.
   void dispatch_key(const key::Key &k);
+  // True while an unmatched printable's text_input lands in the document
+  // (no state, or an insert-policy state); swallow and redirect policies
+  // already own their text.
+  bool text_would_insert() const;
   // Run a command: execute + post-hooks (pending consistency, view).
   void execute(command::CommandId id);
   // The keymap a pending sequence lives in (nullptr = stale source).
@@ -161,6 +165,11 @@ private:
   std::string pending_source_;
   std::uint32_t pending_since_ = 0;
   std::uint32_t pending_timeout_ms_ = 500;
+  // One-shot: the next text_input dies because its key_down was consumed
+  // by the keymap layer (a sequence that matched or died, or a bound bare
+  // printable). Real SDL pairs every printable press with a text_input —
+  // the key died with the sequence, its text dies too.
+  bool swallow_next_text_ = false;
   bool which_key_enabled_ = true;
   std::uint32_t which_key_delay_ms_ = 300;
   bool which_key_visible_ = false;

@@ -971,3 +971,119 @@ TEST_CASE("mx speaks the base vocabulary: C-n/C-p drive the candidates") {
   CHECK(full_text(app.document()) == "ab\n");
   CHECK(app.editor().cursor().char_col() == 2);
 }
+
+// -- a consumed key's text dies with it
+// ------------------------------------------------ Real SDL pairs every
+// printable key_down with a text_input. When the keymap layer consumes the
+// key (a sequence that matched or died, a bound bare printable), that text
+// must never reach the document on top of what the command did.
+
+TEST_CASE("real events: a matched base sequence types nothing after itself") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_seq_leak_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  // defaults keep their multi-key bindings on ctrl chords; bind a bare
+  // sequence in base the way a user config would
+  const auto *cmd = app.commands().find_by_name("move_doc_start");
+  REQUIRE(cmd != nullptr);
+  app.base_keymap().bind(otter::key::parse_seq("g g"), cmd->id);
+  // move the caret off the start so the command has a visible effect
+  otter::sdl::push_key(Key::down);
+  otter::sdl::push_key(Key::end);
+
+  // g, g as key+text pairs: the command runs, the trailing 'g' must not
+  for (int i = 0; i < 2; ++i) {
+    otter::sdl::push_raw_key('g');
+    otter::sdl::push_text_input("g");
+  }
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == 0); // move_doc_start ran
+  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(full_text(app.document()) == "one\ntwo\nthree\n"); // no 'g' typed
+}
+
+TEST_CASE("real events: a stray key ending a sequence types nothing") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_seq_stray_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  const auto *cmd = app.commands().find_by_name("move_doc_start");
+  REQUIRE(cmd != nullptr);
+  app.base_keymap().bind(otter::key::parse_seq("g g"), cmd->id);
+
+  // 'g' opens the sequence (its text swallowed by the pending rule), then
+  // a paired 'z' that continues nothing: both the key and its text die
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_text_input("g");
+  otter::sdl::push_raw_key('z');
+  otter::sdl::push_text_input("z");
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "one\ntwo\nthree\n"); // no 'z' typed
+  CHECK(app.editor().cursor().line() == 0); // nothing ran, nothing moved
+}
+
+TEST_CASE("real events: a bound bare key runs without typing its letter") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_bare_leak_test.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  const auto *cmd = app.commands().find_by_name("move_doc_end");
+  REQUIRE(cmd != nullptr);
+  app.base_keymap().bind(otter::key::parse_seq("q"), cmd->id);
+  otter::sdl::push_key(Key::down); // (0,0) -> (1,0): the effect is visible
+
+  otter::sdl::push_raw_key('q');
+  otter::sdl::push_text_input("q");
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == 3);                // move_doc_end ran
+  CHECK(full_text(app.document()) == "one\ntwo\nthree\n"); // no 'q' typed
+}
+
+TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_mx_unreg_wheel.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\n";
+  }
+  // a config that unregisters both wheel pagers used to null-deref on the
+  // next wheel tick under the echo line
+  const std::string cfg = "/tmp/otter_mx_unreg_wheel.lua";
+  {
+    std::ofstream out(cfg, std::ios::binary);
+    out << "otter.command.unregister(\"mx_prev\")\n"
+           "otter.command.unregister(\"mx_next\")\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_config(cfg));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // M-x up
+  otter::sdl::push_wheel(3.0f);      // up: mx_prev is gone — skipped
+  otter::sdl::push_wheel(-2.0f);     // down: mx_next is gone — skipped
+  otter::sdl::push_key(Key::escape); // leave the echo line
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0); // the old lookup->id deref crashed the process
+
+  CHECK(full_text(app.document()) == "one\ntwo\n");
+  CHECK(app.viewport().first_line() == 0); // the body never scrolled
+}

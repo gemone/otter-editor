@@ -21,9 +21,12 @@ otter_test("alias", "key")
 otter_test("keymap", "keymap")
 otter_test("editor", {"editor", "document"})
 
+-- Lua config layer: init.lua flattening + rollback (no window needed;
+-- the Lua/sol2 packages arrive through the app dependency).
+otter_test("config", "app")
+
 -- Headless app loop (SDL dummy driver + pushed events).
-target("test_app")
-    set_kind("binary")
+target("test_app")    set_kind("binary")
     set_default(false)
     set_languages("c++23")
     add_deps("app")

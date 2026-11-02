@@ -30,6 +30,8 @@ namespace {
 const bool g_dummy_env = [] {
   setenv("SDL_VIDEODRIVER", "dummy", 1);
   setenv("SDL_AUDIODRIVER", "dummy", 1);
+  // never pick up the developer's real init.lua in tests
+  setenv("OTTER_NO_CONFIG", "1", 1);
   return true;
 }();
 

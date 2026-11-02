@@ -1,8 +1,10 @@
 #include "app/app.h"
 #include "keymap/default_bindings.h"
+#include "lua/lua.h"
 #include "render/render.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -33,10 +35,16 @@ std::string fallback_font_path() {
 std::string fallback_font_path() { return {}; }
 #endif
 
-// Pending-sequence timeout; which-key appears after this delay of the
-// sequence sitting half-typed.
-constexpr std::uint32_t kPendingTimeoutMs = 500;
-constexpr std::uint32_t kWhichKeyDelayMs = 300;
+// The default user-config path ($OTTER_CONFIG overrides; OTTER_NO_CONFIG
+// disables auto-loading for tests).
+std::string default_config_path() {
+  if (const char *custom = std::getenv("OTTER_CONFIG"))
+    return custom;
+  const char *xdg = std::getenv("XDG_CONFIG_HOME");
+  const char *home = std::getenv("HOME");
+  std::string base = xdg ? xdg : (home ? std::string(home) + "/.config" : "");
+  return base.empty() ? std::string() : base + "/otter/init.lua";
+}
 
 // scope (tree-sitter capture name) -> color; substring matching covers
 // variants like keyword.control / function.call.builtin
@@ -106,6 +114,14 @@ int App::run() {
   // full core, especially under software GL); the timeout is the hook for
   // a future caret blink. A half-typed key sequence shortens the sleep so
   // its timeout and the which-key panel stay responsive.
+  // the user's init.lua mutates the same keymaps the defaults loaded
+  // into (failures roll back inside; OTTER_NO_CONFIG is the test escape)
+  if (std::getenv("OTTER_NO_CONFIG") == nullptr) {
+    const std::string cfg = default_config_path();
+    if (!cfg.empty())
+      load_config(cfg);
+  }
+
   update_geometry();
   draw();
   while (!quit_requested_) {
@@ -358,9 +374,8 @@ void App::draw() {
   // M-x echo line (its state owns the input), otherwise which-key hints
   // for a half-typed sequence that has stalled past the delay.
   if (states_.active() && states_.active()->name == "mx") {
-    constexpr std::size_t kMxVisible = 8;
     const std::size_t rows =
-        std::min(mx_.filtered.size(), kMxVisible) + 1; // + the query line
+        std::min(mx_.filtered.size(), mx_max_visible_) + 1; // + query line
     const float panel_h = static_cast<float>(rows) * line_h + 8.0f;
     const float panel_y = layout_.status_top - panel_h - 4.0f;
     backend_->draw_rect(kMargin - 8.0f, panel_y, 460.0f, panel_h, kPanelBg);
@@ -781,7 +796,8 @@ void App::setup_keymap() {
 }
 
 void App::mx_refilter() {
-  mx_.filtered = commands_.search(mx_.query);
+  mx_.filtered = mx_filter_ ? mx_filter_(mx_.query, commands_.list_for_mx())
+                            : commands_.search(mx_.query);
   mx_.selected = 0;
 }
 
@@ -891,7 +907,7 @@ bool App::service_timers() {
   const std::uint32_t now = sdl::ticks_ms();
   bool dirty = false;
 
-  if (!pending_source_.empty() && now - pending_since_ >= kPendingTimeoutMs) {
+  if (!pending_source_.empty() && now - pending_since_ >= pending_timeout_ms_) {
     if (keymap::Keymap *km = pending_keymap()) {
       if (const auto cmd = km->resolve_on_timeout())
         execute(*cmd);
@@ -901,13 +917,22 @@ bool App::service_timers() {
     dirty = true;
   }
 
-  const bool want_panel =
-      !pending_source_.empty() && now - pending_since_ >= kWhichKeyDelayMs;
+  const bool want_panel = which_key_enabled_ && !pending_source_.empty() &&
+                          now - pending_since_ >= which_key_delay_ms_;
   if (want_panel != which_key_visible_) {
     which_key_visible_ = want_panel;
     dirty = true;
   }
   return dirty;
+}
+
+bool App::load_config(const std::string &path) {
+  if (!config_)
+    config_ = std::make_unique<lua::Config>(*this);
+  if (config_->load(path))
+    return true;
+  sdl::log("config failed, defaults retained: " + config_->last_error());
+  return false;
 }
 
 void App::request_quit() {

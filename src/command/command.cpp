@@ -123,4 +123,26 @@ const std::string &CommandRegistry::description_of(CommandId id) const {
   return cmd ? cmd->description : kEmpty;
 }
 
+std::vector<const Command *> CommandRegistry::all() const {
+  std::vector<const Command *> out;
+  out.reserve(by_id_.size());
+  for (const auto &[id, cmd] : by_id_)
+    out.push_back(cmd.get());
+  std::sort(out.begin(), out.end(), [](const Command *a, const Command *b) {
+    return a->name < b->name;
+  });
+  return out;
+}
+
+void CommandRegistry::restore(Command cmd) {
+  if (by_id_.contains(cmd.id))
+    return; // id still live: register_command(override) is the path
+  by_name_.erase(cmd.name); // drop whatever took the name, if anything
+  const CommandId id = cmd.id;
+  by_name_.emplace(cmd.name, id);
+  by_id_.emplace(id, std::make_unique<Command>(std::move(cmd)));
+  if (next_id_ <= id)
+    next_id_ = id + 1; // monotonic ids must never collide with restores
+}
+
 } // namespace otter::command

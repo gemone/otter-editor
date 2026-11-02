@@ -16,13 +16,25 @@ target("render")
     add_files("$(projectdir)/src/render/*.cpp")
 
 -- Application shell: event loop, editor wiring, window/backend ownership.
+-- The Lua config bridge builds into the same library (it calls App-level
+-- accessors, so a separate target would need a dependency cycle).
 target("app")
     set_kind("static")
     set_languages("c++23")
     add_deps("editor", "document", "file", "keymap", "sdl", "render", "syntax")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont",
-                 "tree-sitter")
-    add_files("$(projectdir)/src/app/*.cpp")
+                 "tree-sitter", "lua", "sol2")
+    add_files("$(projectdir)/src/app/*.cpp", "$(projectdir)/src/lua/*.cpp")
+    on_config(function (target)
+        -- sol2's compat header includes <lua/lauxlib.h>; the lua package
+        -- installs headers under include/lua/, so expose the include ROOT
+        -- next to the package's own path.
+        for _, pkg in ipairs(target:orderpkgs()) do
+            if pkg:name() == "lua" then
+                target:add("sysincludedirs", path.join(pkg:installdir(), "include"))
+            end
+        end
+    end)
     on_load(function (target)
         import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).define_default_font(target)
     end)

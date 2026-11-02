@@ -22,6 +22,10 @@ namespace otter::render {
 class Backend;
 }
 
+namespace otter::lua {
+class Config;
+}
+
 namespace otter::app {
 
 class App {
@@ -48,6 +52,22 @@ public:
   command::CommandRegistry &commands() { return commands_; }
   keymap::Keymap &base_keymap() { return base_keymap_; }
   keymap::state::StateRegistry &states() { return states_; }
+
+  // Lua configuration: run an init.lua against the live keymaps. False
+  // (logged, keymaps rolled back) when the script was broken; a missing
+  // file is a quiet success.
+  bool load_config(const std::string &path);
+
+  // Config-facing knobs (also handy for tests).
+  void set_pending_timeout_ms(std::uint32_t ms) { pending_timeout_ms_ = ms; }
+  void set_which_key(bool enabled, std::uint32_t delay_ms) {
+    which_key_enabled_ = enabled;
+    which_key_delay_ms_ = delay_ms;
+  }
+  void set_mx_max_visible(std::size_t n) { mx_max_visible_ = n; }
+  using Mx_filter = std::function<std::vector<const command::Command *>(
+      const std::string &, std::vector<const command::Command *>)>;
+  void set_mx_filter(Mx_filter f) { mx_filter_ = std::move(f); }
 
 private:
   // Window layout: the content area (gutter + text) between the top
@@ -126,12 +146,19 @@ private:
   float caret_width_ = 0.0f;
 
   // -- keymap state --------------------------------------------------------
+  // The Lua runtime (null until load_config runs). Declared FIRST so it
+  // is destroyed LAST: command handlers and state hooks capture sol
+  // functions whose destructors still touch lua_State.
+  std::unique_ptr<lua::Config> config_;
   command::CommandRegistry commands_;
   keymap::Keymap base_keymap_;
   keymap::state::StateRegistry states_;
   // Where a half-typed sequence lives: "" none, "base", or a state name.
   std::string pending_source_;
   std::uint32_t pending_since_ = 0;
+  std::uint32_t pending_timeout_ms_ = 500;
+  bool which_key_enabled_ = true;
+  std::uint32_t which_key_delay_ms_ = 300;
   bool which_key_visible_ = false;
   bool quit_requested_ = false;
   // M-x echo line: the mx state's data, owned here and wired into the
@@ -141,6 +168,8 @@ private:
     std::vector<const command::Command *> filtered;
     std::size_t selected = 0;
   } mx_;
+  std::size_t mx_max_visible_ = 8;
+  Mx_filter mx_filter_;
   void mx_refilter();
 
   // Declared first so SDL outlives the window.

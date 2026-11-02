@@ -54,6 +54,14 @@ public:
   std::vector<const Command *> search(std::string_view query) const;
   const std::string &description_of(CommandId id) const;
 
+  // Every command, ordered by name (config rollback snapshots these).
+  std::vector<const Command *> all() const;
+  // Put a snapshotted command back under its ORIGINAL id (config
+  // rollback): bindings captured before the script keep working. Only
+  // for ids not currently registered — re-adding an existing name goes
+  // through register_command(override).
+  void restore(Command cmd);
+
   std::size_t size() const { return by_id_.size(); }
 
 private:

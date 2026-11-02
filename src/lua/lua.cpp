@@ -1,0 +1,584 @@
+#include "lua/lua.h"
+
+#include "app/app.h"
+#include "command/command.h"
+#include "key/alias.h"
+#include "keymap/keymap.h"
+#include "keymap/state.h"
+
+#include <sol/sol.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace otter::lua {
+
+using command::CommandId;
+using keymap::Keymap;
+
+namespace {
+
+// One key-name from a binding-table key ("ctrl-x", "G", "leader", "CS"):
+// aliases and <leader> expand, anything else is a plain key.
+key::KeySequence expand_key_name(const std::string &name,
+                                 const key::alias::Name_registry &aliases) {
+  if (name == "leader")
+    return {key::leader_key()};
+  if (const auto expansion = aliases.resolve(name))
+    return *expansion;
+  return {key::parse_single_key(name)};
+}
+
+std::uint8_t parse_mod_string(const std::string &mods) {
+  std::uint8_t mask = key::mod_none;
+  std::size_t pos = 0;
+  for (;;) {
+    const auto dash = mods.find('-', pos);
+    const std::string tok = mods.substr(
+        pos, dash == std::string::npos ? mods.size() - pos : dash - pos);
+    if (tok == "ctrl")
+      mask |= key::mod_ctrl;
+    else if (tok == "shift")
+      mask |= key::mod_shift;
+    else if (tok == "alt" || tok == "meta")
+      mask |= key::mod_alt;
+    else if (tok == "super")
+      mask |= key::mod_super;
+    else if (tok == "hyper")
+      mask |= key::mod_hyper;
+    else if (!tok.empty())
+      throw std::invalid_argument("unknown modifier: " + tok);
+    if (dash == std::string::npos)
+      return mask;
+    pos = dash + 1;
+  }
+}
+
+keymap::state::Text_input_policy parse_policy(const std::string &s) {
+  if (s == "insert")
+    return keymap::state::Text_input_policy::insert;
+  if (s == "redirect")
+    return keymap::state::Text_input_policy::redirect;
+  if (s == "swallow")
+    return keymap::state::Text_input_policy::swallow;
+  throw std::invalid_argument("text_input must be insert/swallow/redirect");
+}
+
+// A Lua callable wrapped so its errors surface as C++ exceptions (the
+// command registry's execute() catches them and the editor lives on).
+std::function<void()> guarded(sol::protected_function fn) {
+  return [fn]() {
+    const sol::protected_function_result r = fn();
+    if (!r.valid()) {
+      const sol::error e = r;
+      throw std::runtime_error(e.what());
+    }
+  };
+}
+
+// The otter.* API plus everything it works through. The Lua state owns
+// every function object captured into command handlers, so it must
+// outlive the registry entries — App owns the Config that owns this.
+struct Binder {
+  app::App &app;
+  command::CommandRegistry &commands;
+  Keymap &base;
+  keymap::state::StateRegistry &states;
+  key::alias::Name_registry aliases;
+  sol::state lua;
+  std::size_t anon_counter = 0; // generated command names
+
+  key::KeySequence parse_seq_str(const std::string &s) {
+    return key::parse_seq(s, &aliases);
+  }
+
+  // A binding-table VALUE: a command name, a bare function (anonymous
+  // command) or {fn=..., description=...}.
+  CommandId resolve_command(sol::object value, const std::string &where);
+
+  // Walk a binding table (design 11.1/11.2): nested tables continue the
+  // prefix, "_self" binds the prefix node itself, false unbinds.
+  void flatten(sol::table table, key::KeySequence &prefix, Keymap &km);
+
+  // A state spec mixes settings (display_name, text_input, on_enter,
+  // on_exit, on_text_input) with bindings; strip the former, bind the rest.
+  void define_state(const std::string &name, sol::table spec);
+  void bind_state_spec(const std::string &name, sol::table spec);
+
+  void register_api();
+};
+
+CommandId Binder::resolve_command(sol::object value, const std::string &where) {
+  if (value.is<std::string>()) {
+    const std::string name = value.as<std::string>();
+    const command::Command *cmd = commands.find_by_name(name);
+    if (!cmd)
+      throw std::invalid_argument(where + ": unknown command '" + name + "'");
+    return cmd->id;
+  }
+
+  command::Command cmd;
+  cmd.category = "lua";
+  cmd.name = "lua#" + std::to_string(++anon_counter);
+  cmd.description = "user command";
+  if (value.is<sol::function>()) {
+    cmd.handler = guarded(value.as<sol::protected_function>());
+  } else if (value.is<sol::table>()) {
+    sol::table t = value.as<sol::table>();
+    if (!t["fn"].is<sol::function>())
+      throw std::invalid_argument(
+          where + ": table values must carry fn = function (a table without "
+                  "fn is a key prefix)");
+    cmd.handler = guarded(t.get<sol::protected_function>("fn"));
+    if (t["description"].is<std::string>())
+      cmd.description = t.get<std::string>("description");
+    if (t["visible_in_mx"].is<bool>())
+      cmd.visible_in_mx = t.get<bool>("visible_in_mx");
+  } else {
+    throw std::invalid_argument(
+        where + ": value must be a command name, function or {fn=...}");
+  }
+  return commands.register_command(std::move(cmd));
+}
+
+void Binder::flatten(sol::table table, key::KeySequence &prefix, Keymap &km) {
+  for (auto &[k, value] : table) {
+    if (!k.is<std::string>())
+      throw std::invalid_argument(
+          "binding table keys must be strings (key names)");
+    const std::string name = k.as<std::string>();
+
+    if (name == "_self") {
+      km.bind(prefix, resolve_command(value, name));
+      continue;
+    }
+
+    const key::KeySequence expansion = expand_key_name(name, aliases);
+    prefix.insert(prefix.end(), expansion.begin(), expansion.end());
+
+    if (value.is<bool>()) {
+      if (!value.as<bool>())
+        km.unbind(prefix);
+    } else if (value.is<sol::table>() &&
+               !value.as<sol::table>()["fn"].is<sol::function>()) {
+      flatten(value.as<sol::table>(), prefix, km);
+    } else {
+      km.bind(prefix, resolve_command(value, name));
+    }
+
+    prefix.resize(prefix.size() - expansion.size());
+  }
+}
+
+void Binder::define_state(const std::string &name, sol::table spec) {
+  keymap::state::State st;
+  st.name = name;
+  st.display_name = name;
+  st.text_input_policy = keymap::state::Text_input_policy::swallow;
+
+  if (spec["display_name"].is<std::string>())
+    st.display_name = spec.get<std::string>("display_name");
+  if (spec["text_input"].is<std::string>())
+    st.text_input_policy = parse_policy(spec.get<std::string>("text_input"));
+  if (st.text_input_policy == keymap::state::Text_input_policy::redirect &&
+      !spec["on_text_input"].is<sol::function>())
+    throw std::invalid_argument("redirect states must provide on_text_input");
+  if (spec["on_text_input"].is<sol::function>())
+    st.on_text_input = [fn =
+                            spec.get<sol::protected_function>("on_text_input")](
+                           std::string_view text) { fn(std::string(text)); };
+  if (spec["on_enter"].is<sol::function>())
+    st.on_enter = guarded(spec.get<sol::protected_function>("on_enter"));
+  if (spec["on_exit"].is<sol::function>())
+    st.on_exit = guarded(spec.get<sol::protected_function>("on_exit"));
+
+  const bool exists = states.find(name) != nullptr;
+  states.register_state(std::move(st), exists);
+  bind_state_spec(name, spec);
+}
+
+void Binder::bind_state_spec(const std::string &name, sol::table spec) {
+  auto *st = states.find(name);
+  if (!st)
+    throw std::invalid_argument("unknown state '" + name + "'");
+  for (auto &[k, value] : spec) {
+    if (!k.is<std::string>())
+      throw std::invalid_argument("state spec keys must be strings");
+    const std::string key_name = k.as<std::string>();
+    if (key_name == "display_name" || key_name == "text_input" ||
+        key_name == "on_enter" || key_name == "on_exit" ||
+        key_name == "on_text_input")
+      continue;
+    const key::KeySequence expansion = expand_key_name(key_name, aliases);
+    key::KeySequence prefix = expansion;
+    if (value.is<bool>()) {
+      if (!value.as<bool>())
+        st->keymap.unbind(prefix);
+    } else if (value.is<sol::table>() &&
+               !value.as<sol::table>()["fn"].is<sol::function>()) {
+      flatten(value.as<sol::table>(), prefix, st->keymap);
+    } else {
+      st->keymap.bind(prefix, resolve_command(value, key_name));
+    }
+  }
+}
+
+// -- rollback -----------------------------------------------------------------
+// Everything a script could touch, snapshotted before it runs. On
+// failure the snapshot goes back exactly: bindings rebind under their
+// original command ids, overridden commands regain their handlers,
+// script-added commands and states disappear.
+struct Snapshot {
+  std::vector<std::pair<key::KeySequence, CommandId>> base;
+  std::vector<std::pair<std::string,
+                        std::vector<std::pair<key::KeySequence, CommandId>>>>
+      states;
+  std::vector<command::Command> commands; // full copies, ids included
+  std::vector<std::pair<std::string, key::KeySequence>> aliases;
+  key::Key leader;
+  std::string active_state;
+};
+
+void take_snapshot(Binder &b, Snapshot &s) {
+  s.base = b.base.list_bindings();
+  for (const std::string &n : b.states.names())
+    if (const auto *st = b.states.find(n))
+      s.states.emplace_back(n, st->keymap.list_bindings());
+  for (const command::Command *cmd : b.commands.all())
+    s.commands.push_back(*cmd);
+  s.aliases = b.aliases.list();
+  s.leader = key::leader_key();
+  s.active_state = b.states.active_name();
+}
+
+void restore_snapshot(Binder &b, const Snapshot &s) {
+  b.states.switch_to_none();
+
+  // commands first: keymap restore below references the original ids
+  for (const command::Command &snap : s.commands) {
+    if (const command::Command *cur = b.commands.find_by_name(snap.name)) {
+      if (cur->id == snap.id) {
+        command::Command copy = snap;
+        b.commands.register_command(std::move(copy), /*override=*/true);
+      } else {
+        b.commands.unregister_command(cur->id); // re-registered under a new id
+        b.commands.restore(snap);               // original id back
+      }
+    } else {
+      b.commands.restore(snap); // deleted outright
+    }
+  }
+  // whatever is left and was not there before: script-added (and by now
+  // unbound — the keymap clears below happen before... they happen after
+  // this loop, so drop them from the registry directly)
+  for (const command::Command *cur : b.commands.all()) {
+    const bool known =
+        std::any_of(s.commands.begin(), s.commands.end(),
+                    [&](const command::Command &c) { return c.id == cur->id; });
+    if (!known)
+      b.commands.unregister_command(cur->id);
+  }
+
+  // keymaps
+  b.base.clear();
+  for (const auto &[seq, id] : s.base)
+    b.base.bind(seq, id);
+  for (const std::string &n : b.states.names()) {
+    const bool known = std::any_of(s.states.begin(), s.states.end(),
+                                   [&](const auto &e) { return e.first == n; });
+    if (!known)
+      b.states.unregister_state(n); // script-added state
+  }
+  for (const auto &[name, bindings] : s.states) {
+    auto *st = b.states.find(name);
+    if (!st)
+      continue; // script deleted a state and nothing re-added it: stays
+    st->keymap.clear();
+    for (const auto &[seq, id] : bindings)
+      st->keymap.bind(seq, id);
+  }
+
+  // aliases + leader
+  for (const auto &[name, seq] : b.aliases.list())
+    b.aliases.unalias(name);
+  for (const auto &[name, seq] : s.aliases)
+    b.aliases.alias(name, key::format_seq(seq), /*override=*/true);
+  key::set_leader(s.leader);
+
+  if (!s.active_state.empty())
+    b.states.switch_to(s.active_state);
+}
+
+} // namespace
+
+struct Config::Impl {
+  Binder binder;
+
+  explicit Impl(app::App &a)
+      : binder{a, a.commands(), a.base_keymap(), a.states()} {
+    binder.lua.open_libraries(sol::lib::base, sol::lib::string,
+                              sol::lib::table);
+    binder.register_api();
+  }
+};
+
+// -- the otter.* API (design 10)
+// -----------------------------------------------
+
+void Binder::register_api() {
+  sol::table otter = lua["otter"].get_or_create<sol::table>();
+
+  // otter.key
+  sol::table k = otter["key"].get_or_create<sol::table>();
+  k.set_function("alias", [this](const std::string &name,
+                                 const std::string &expansion,
+                                 sol::object opts) {
+    const bool force = opts.is<sol::table>() &&
+                       opts.as<sol::table>().get_or("override", false);
+    aliases.alias(name, expansion, force);
+  });
+  k.set_function("unalias",
+                 [this](const std::string &name) { aliases.unalias(name); });
+  k.set_function("aliases", [this]() {
+    sol::table out = lua.create_table();
+    for (const auto &[name, seq] : aliases.list())
+      out[name] = key::format_seq(seq);
+    return out;
+  });
+  k.set_function("set_leader", [](const std::string &name) {
+    key::set_leader(key::parse_single_key(name));
+  });
+  k.set_function("leader", [] { return key::format_key(key::leader_key()); });
+  k.set_function("parse", [this](const std::string &s) {
+    sol::table out = lua.create_table();
+    for (const key::Key &key : parse_seq_str(s))
+      out.add(key::format_key(key));
+    return out;
+  });
+  k.set_function("format", [](const std::string &s) {
+    return key::format_key(key::parse_single_key(s));
+  });
+  k.set_function("format_seq", [](const std::string &s) {
+    return key::format_seq(key::parse_seq(s));
+  });
+
+  // otter.keymap (the always-on base layer)
+  sol::table km = otter["keymap"].get_or_create<sol::table>();
+  km.set_function("bind", [this](sol::object a, sol::object b) {
+    if (a.is<std::string>() && b.is<std::string>()) {
+      // string form: bind("ctrl-x ctrl-s", "save_file")
+      base.bind(parse_seq_str(a.as<std::string>()), resolve_command(b, "bind"));
+      return;
+    }
+    if (!a.is<sol::table>())
+      throw std::invalid_argument(
+          "bind takes ('seq', 'command') or a binding table");
+    sol::table t = a.as<sol::table>();
+    if (t["seq"].valid() && t["command"].valid()) {
+      base.bind(parse_seq_str(t.get<std::string>("seq")),
+                resolve_command(t["command"], "bind"));
+      return;
+    }
+    key::KeySequence prefix;
+    flatten(t, prefix, base);
+  });
+  km.set_function("unbind", [this](const std::string &s) {
+    try {
+      base.unbind(parse_seq_str(s));
+    } catch (const std::exception &) {
+      // unbinding something unparseable is a no-op, not an error
+    }
+  });
+  km.set_function("clear", [this] { base.clear(); });
+  km.set_function("lookup", [this](const std::string &s) -> sol::object {
+    try {
+      const auto id = base.lookup(parse_seq_str(s));
+      if (!id)
+        return sol::make_object(lua, sol::nil);
+      return sol::make_object(lua, *id);
+    } catch (const std::exception &) {
+      return sol::make_object(lua, sol::nil); // bad key spec = no binding
+    }
+  });
+  km.set_function("bindings", [this]() {
+    sol::table out = lua.create_table();
+    for (const auto &[seq, id] : base.list_bindings()) {
+      const command::Command *cmd = commands.get(id);
+      out[key::format_seq(seq)] = cmd ? cmd->name : "?";
+    }
+    return out;
+  });
+  km.set_function("set_which_key", [this](bool enabled, sol::object delay) {
+    app.set_which_key(
+        enabled, delay.is<std::uint32_t>() ? delay.as<std::uint32_t>() : 300);
+  });
+  km.set_function("set_timeout",
+                  [this](std::uint32_t ms) { app.set_pending_timeout_ms(ms); });
+
+  // otter.state
+  sol::table st = otter["state"].get_or_create<sol::table>();
+  st.set_function("define", [this](const std::string &name, sol::table spec) {
+    define_state(name, spec);
+  });
+  st.set_function("switch", [this](sol::object name) {
+    if (name.is<std::string>())
+      states.switch_to(name.as<std::string>());
+    else
+      states.switch_to_none();
+  });
+  st.set_function("remove", [this](const std::string &name) {
+    states.unregister_state(name);
+  });
+  st.set_function("current", [this]() -> sol::object {
+    const keymap::state::State *cur = states.active();
+    return cur ? sol::make_object(lua, cur->name)
+               : sol::make_object(lua, sol::nil);
+  });
+  st.set_function("list", [this]() {
+    sol::table out = lua.create_table();
+    for (const std::string &n : states.names())
+      out.add(n);
+    return out;
+  });
+  st.set_function("keys", [this](const std::string &name, sol::table spec) {
+    bind_state_spec(name, spec);
+  });
+  st.set_function(
+      "unbind", [this](const std::string &name, const std::string &s) {
+        auto *state = states.find(name);
+        if (!state)
+          throw std::invalid_argument("unbind: unknown state '" + name + "'");
+        state->keymap.unbind(parse_seq_str(s));
+      });
+  st.set_function(
+      "transfer", [this](const std::string &from, const std::string &to,
+                         const std::string &key, const std::string &mods) {
+        states.transfer_binding(from, to, expand_key_name(key, aliases),
+                                parse_mod_string(mods));
+      });
+
+  // otter.command
+  sol::table c = otter["command"].get_or_create<sol::table>();
+  c.set_function("register", [this](const std::string &name, sol::table t) {
+    if (!t["handler"].is<sol::function>())
+      throw std::invalid_argument("register: handler = function required");
+    command::Command cmd;
+    cmd.name = name;
+    cmd.category = "lua";
+    cmd.handler = guarded(t.get<sol::protected_function>("handler"));
+    if (t["description"].is<std::string>())
+      cmd.description = t.get<std::string>("description");
+    if (t["category"].is<std::string>())
+      cmd.category = t.get<std::string>("category");
+    if (t["visible_in_mx"].is<bool>())
+      cmd.visible_in_mx = t.get<bool>("visible_in_mx");
+    if (t["visible_in_which_key"].is<bool>())
+      cmd.visible_in_which_key = t.get<bool>("visible_in_which_key");
+    const bool override_existing =
+        t.get_or("override", false) && commands.find_by_name(name);
+    commands.register_command(std::move(cmd), override_existing);
+  });
+  c.set_function("unregister", [this](sol::object name_or_id) {
+    if (name_or_id.is<std::string>()) {
+      if (const command::Command *cmd =
+              commands.find_by_name(name_or_id.as<std::string>()))
+        commands.unregister_command(cmd->id);
+    } else if (name_or_id.is<CommandId>()) {
+      commands.unregister_command(name_or_id.as<CommandId>());
+    }
+  });
+  c.set_function("find_by_name",
+                 [this](const std::string &name) -> sol::object {
+                   const command::Command *cmd = commands.find_by_name(name);
+                   return cmd ? sol::make_object(lua, cmd->id)
+                              : sol::make_object(lua, sol::nil);
+                 });
+  c.set_function("execute", [this](sol::object name_or_id) {
+    CommandId id = 0;
+    if (name_or_id.is<std::string>()) {
+      const command::Command *cmd =
+          commands.find_by_name(name_or_id.as<std::string>());
+      if (!cmd)
+        return false;
+      id = cmd->id;
+    } else {
+      id = name_or_id.as<CommandId>();
+    }
+    return commands.execute(id);
+  });
+  c.set_function("list", [this]() {
+    sol::table out = lua.create_table();
+    for (const auto *cmd : commands.list_for_mx()) {
+      sol::table e = lua.create_table();
+      e["name"] = cmd->name;
+      e["description"] = cmd->description;
+      e["category"] = cmd->category;
+      out.add(e);
+    }
+    return out;
+  });
+
+  // otter.mx
+  sol::table mx = otter["mx"].get_or_create<sol::table>();
+  mx.set_function("set_filter", [this](sol::function fn) {
+    sol::protected_function f = fn;
+    app.set_mx_filter(
+        [f, &lua = this->lua](const std::string &query,
+                              std::vector<const command::Command *> all)
+            -> std::vector<const command::Command *> {
+          sol::table in = lua.create_table();
+          for (const command::Command *cmd : all)
+            in.add(cmd);
+          const sol::protected_function_result r = f(query, in);
+          if (!r.valid())
+            return all; // a broken filter falls back to the default search
+          sol::table out = r;
+          std::vector<const command::Command *> filtered;
+          for (std::size_t i = 1; i <= out.size(); ++i) {
+            const sol::object o = out.get<sol::object>(i);
+            if (o.is<const command::Command *>())
+              filtered.push_back(o.as<const command::Command *>());
+          }
+          return filtered.empty() ? all : filtered;
+        });
+  });
+  mx.set_function("set_max_visible",
+                  [this](std::size_t n) { app.set_mx_max_visible(n); });
+}
+
+// -- Config
+// --------------------------------------------------------------------
+
+Config::Config(app::App &app) : impl_(std::make_unique<Impl>(app)) {}
+
+Config::~Config() = default;
+
+bool Config::load(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.good())
+    return true; // no config file: nothing to do, defaults stand
+
+  Binder &b = impl_->binder;
+  Snapshot snap;
+  take_snapshot(b, snap);
+
+  const sol::protected_function_result result =
+      b.lua.safe_script_file(path, sol::script_pass_on_error);
+  if (result.valid())
+    return true;
+
+  const sol::error err = result;
+  last_error_ = err.what();
+  restore_snapshot(b, snap);
+  return false;
+}
+
+} // namespace otter::lua

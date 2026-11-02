@@ -551,6 +551,14 @@ bool Editor::cut_selection(std::string &out) {
   return true;
 }
 
+bool Editor::clear_selection() {
+  if (!has_selection())
+    return false;
+  close_group(); // a pointer-adjacent action, not part of a typing burst
+  collapse();
+  return true;
+}
+
 // -- undo/redo ----------------------------------------------------------------
 
 void Editor::record(bool inserted, std::size_t byte, std::string text) {

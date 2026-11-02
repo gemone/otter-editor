@@ -682,6 +682,20 @@ TEST_CASE("delete_selection removes an active selection only") {
   compare(editor, "keep this", 9);
 }
 
+TEST_CASE("clear_selection drops the selection, keeps the caret") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "hello world");
+  editor.on_click(6);
+  editor.on_click(11, /*extend=*/true);
+  REQUIRE(editor.has_selection());
+
+  CHECK(editor.clear_selection());
+  CHECK_FALSE(editor.has_selection());
+  compare(editor, "hello world", 11);    // caret stayed at the live end
+  CHECK_FALSE(editor.clear_selection()); // nothing left to clear
+}
+
 TEST_CASE("fuzzy against string shadow") {
   Document doc;
   Editor editor(doc);

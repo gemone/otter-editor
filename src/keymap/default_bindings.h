@@ -58,7 +58,7 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "ctrl-z", "undo"},
     {"base", "ctrl-shift-z", "redo"},
     {"base", "ctrl-y", "redo"},
-    {"base", "<esc>", "quit"},
+    {"base", "<esc>", "cancel"},
     {"base", "alt-x", "open_mx"},
 
     // ---- normal: modal motions (inactive until switched to) -------------
@@ -83,6 +83,9 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"normal", "u", "undo"},
     {"normal", "ctrl-r", "redo"},
     {"normal", ":", "open_mx"},
+    // never falls through to base's esc (a modal mode must not quit the
+    // editor by accident); it just drops any leftover selection
+    {"normal", "<esc>", "clear_selection"},
 
     // ---- visual: motions extend the selection ---------------------------
     {"visual", "<esc>", "exit_state"},

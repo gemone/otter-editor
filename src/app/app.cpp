@@ -667,6 +667,8 @@ void App::setup_keymap() {
       "clipboard", [this] { editor_.paste_after(sdl::clipboard_text()); });
   add_command("delete_selection", "Delete the selection", "edit",
               [this] { editor_.delete_selection(); });
+  add_command("clear_selection", "Drop the selection, keep the caret", "edit",
+              [this] { editor_.clear_selection(); });
   add_command("change_selection", "Delete the selection and return to typing",
               "edit", [this] {
                 editor_.delete_selection();
@@ -695,6 +697,18 @@ void App::setup_keymap() {
   // --------------------------------------------------------------
   add_command("quit", "Quit (unsaved changes block)", "app",
               [this] { request_quit(); });
+  // Esc's base rung: cancel inward-out — selection, then a status
+  // notice — and only a bare editor actually quits.
+  add_command("cancel", "Esc: clear selection/notice, else quit", "app",
+              [this] {
+                if (editor_.clear_selection())
+                  return;
+                if (!status_notice_.empty()) {
+                  status_notice_.clear();
+                  return;
+                }
+                request_quit();
+              });
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
     if (states_.find("mx"))
       states_.switch_to("mx");

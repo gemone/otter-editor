@@ -122,6 +122,8 @@ public:
   bool copy_selection(std::string &out) const;
   // Copy, then remove the selection (the caret lands at its start).
   bool cut_selection(std::string &out);
+  // Drop the selection, keep the caret where it is (Esc's clear action).
+  bool clear_selection();
 
   // -- undo/redo ------------------------------------------------------------
   // One undo step = one user action: consecutive typing merges into a

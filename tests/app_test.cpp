@@ -447,7 +447,12 @@ TEST_CASE("default bindings load: base, states and id wiring") {
         app.commands().find_by_name("copy_selection")->id);
   CHECK(bound("ctrl-shift-s").value() ==
         app.commands().find_by_name("save_file_as")->id);
-  CHECK(bound("<esc>").value() == app.commands().find_by_name("quit")->id);
+  CHECK(bound("<esc>").value() == app.commands().find_by_name("cancel")->id);
+  // modal states own their esc: normal clears a selection, never quits
+  CHECK(app.states()
+            .find("normal")
+            ->keymap.lookup(otter::key::parse_seq("<esc>"))
+            .value() == app.commands().find_by_name("clear_selection")->id);
   CHECK(bound("shift-<left>").value() ==
         app.commands().find_by_name("extend_char_left")->id);
   CHECK(bound("alt-x").value() == app.commands().find_by_name("open_mx")->id);
@@ -567,4 +572,58 @@ TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
   CHECK(app.editor().cursor().line() == 3);
   CHECK(app.editor().cursor().char_col() == 0);
   CHECK(app.states().active() == nullptr);
+}
+
+// -- the esc ladder
+// ------------------------------------------------------------
+
+TEST_CASE("esc clears a selection before it could ever quit") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_esc_selection.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one two three\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_key(Key::right, /*shift=*/true); // select "o"
+  otter::sdl::push_key(Key::right, /*shift=*/true); // .. "on"
+  otter::sdl::push_key(Key::escape);                // clears the selection
+  // the app must STILL be running here; the queued quit proves it ran on
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK_FALSE(app.editor().has_selection()); // dropped by esc, not by quit
+  CHECK(app.editor().cursor().char_col() == 2);
+  CHECK(full_text(app.document()) == "one two three\n"); // unedited
+}
+
+TEST_CASE("esc dismisses a status notice before quitting") {
+  REQUIRE(g_dummy_env);
+  App app;
+  // a failed open leaves a clean document plus the warning notice
+  REQUIRE_FALSE(app.load_file("/tmp/otter_no_such_file_esc.txt"));
+
+  otter::sdl::push_key(Key::escape); // dismisses the notice, must NOT quit
+  otter::sdl::push_key(Key::escape); // nothing left to cancel: quits
+  REQUIRE(app.run() == 0);
+}
+
+TEST_CASE("esc in normal mode never falls through to quit") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_esc_normal.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one two three\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  app.states().switch_to("normal");
+
+  otter::sdl::push_key(Key::escape); // no selection, no notice: a no-op
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_quit(); // the window X still exits
+  REQUIRE(app.run() == 0);
+  CHECK(app.states().active_name() == "normal"); // mode untouched by esc
 }

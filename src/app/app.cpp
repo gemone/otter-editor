@@ -1,11 +1,13 @@
 #include "app/app.h"
 #include "keymap/default_bindings.h"
 #include "lua/lua.h"
+#include "platform/config.h"
 #include "render/render.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,15 +37,14 @@ std::string fallback_font_path() {
 std::string fallback_font_path() { return {}; }
 #endif
 
-// The default user-config path ($OTTER_CONFIG overrides; OTTER_NO_CONFIG
-// disables auto-loading for tests).
+// The default user-config path: $OTTER_CONFIG (a file path) overrides
+// outright; otherwise the platform config dir + init.lua.
+// OTTER_NO_CONFIG disables auto-loading for tests.
 std::string default_config_path() {
   if (const char *custom = std::getenv("OTTER_CONFIG"))
     return custom;
-  const char *xdg = std::getenv("XDG_CONFIG_HOME");
-  const char *home = std::getenv("HOME");
-  std::string base = xdg ? xdg : (home ? std::string(home) + "/.config" : "");
-  return base.empty() ? std::string() : base + "/otter/init.lua";
+  const std::filesystem::path dir = platform::config_dir();
+  return dir.empty() ? std::string() : (dir / "init.lua").string();
 }
 
 // A bare printable press (no modifiers, plain ASCII): real SDL follows

@@ -1,0 +1,15 @@
+-- Platform layer: OS-level services behind platform-neutral interfaces.
+-- Directory resolution now (one posix implementation covers Linux and
+-- macOS per the 2026-11-03 XDG ruling); win32 lands with its consumers
+-- (DynamicLibrary/compiler with the grammar stage, Transport with LSP,
+-- watcher/PTY later). Zero #ifdef in business code: the file choice
+-- happens here, at build time.
+
+target("platform")
+    set_kind("static")
+    set_languages("c++23")
+    if is_plat("windows") then
+        add_files("$(projectdir)/src/platform/win32/*.cpp")
+    else
+        add_files("$(projectdir)/src/platform/posix/*.cpp")
+    end

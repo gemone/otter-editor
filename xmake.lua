@@ -17,6 +17,7 @@ add_rules("plugin.compile_commands.autoupdate", {lsp = "clangd"})
 add_includedirs("src")
 
 includes("xmake/packages.lua")
+includes("xmake/targets/platform.lua")
 includes("xmake/targets/text.lua")
 includes("xmake/targets/ui.lua")
 includes("xmake/targets/tests.lua")

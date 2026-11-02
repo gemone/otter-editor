@@ -918,3 +918,29 @@ TEST_CASE("normal state: the vim classics o/A/D work end to end") {
   CHECK(full_text(app.document()) == "one!\n\ntwo\n");
   CHECK(app.editor().cursor().line() == 1);
 }
+
+TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_mx_surface.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 200; ++i)
+      out << "line " << i << "\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  app.states().switch_to("normal");
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // M-x
+  // the wheel under the echo line pages candidates: the BODY must not
+  // scroll even though the caret sits on line 0
+  otter::sdl::push_wheel(3.0f);
+  otter::sdl::push_wheel(-2.0f);
+  // C-g leaves (Emacs minibuffer exit), back to where we came from
+  otter::sdl::push_ctrl_key('g');
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.states().active_name() == "normal");
+  CHECK(app.viewport().first_line() == 0); // the body never moved
+}

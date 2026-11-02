@@ -380,6 +380,11 @@ void App::draw() {
   }
 
   // -- floating panels above the status bar ---------------------------------
+  // While the echo line owns the keyboard the editor surface dims: the
+  // interface has switched, the body is out of focus.
+  if (echo_mode)
+    backend_->draw_rect(0.0f, 0.0f, static_cast<float>(window_->size().first),
+                        layout_.status_top, {0, 0, 0, 130});
   // M-x echo line (its state owns the input), otherwise which-key hints
   // for a half-typed sequence that has stalled past the delay.
   if (states_.active() && states_.active()->name == "mx") {
@@ -492,6 +497,19 @@ void App::handle_event(const sdl::Event &event) {
     return;
   }
   case sdl::Event_type::mouse_wheel: {
+    // under the echo line the wheel pages the candidates, not the body
+    if (const auto *st = states_.active();
+        st != nullptr &&
+        st->text_input_policy == keymap::state::Text_input_policy::redirect) {
+      pending_scroll_ += event.wheel_y;
+      const int whole = static_cast<int>(pending_scroll_);
+      if (whole != 0) {
+        commands_.execute(
+            commands_.find_by_name(whole > 0 ? "mx_prev" : "mx_next")->id);
+        pending_scroll_ -= whole;
+      }
+      return;
+    }
     // accumulate fractional motion (trackpads); scroll whole lines only.
     // wheel_y > 0 = view earlier content = first line decreases.
     constexpr float kLinesPerUnit = 3.0f;
@@ -962,8 +980,12 @@ void App::execute(command::CommandId id) {
       pending_source_.clear();
   }
   // motions and edits both end here; keeping the caret in view covers
-  // both (a no-op when it never left)
-  viewport_.ensure_cursor_visible(editor_.cursor().line());
+  // both (a no-op when it never left). Echo-line commands never drag the
+  // body viewport: the query is the focus, not the buffer.
+  if (states_.active() == nullptr ||
+      states_.active()->text_input_policy !=
+          keymap::state::Text_input_policy::redirect)
+    viewport_.ensure_cursor_visible(editor_.cursor().line());
 }
 
 void App::dispatch_key(const key::Key &k) {
@@ -972,6 +994,21 @@ void App::dispatch_key(const key::Key &k) {
   if (k.code == key::kEsc && k.mods == key::mod_none &&
       !pending_source_.empty()) {
     cancel_pending();
+    return;
+  }
+
+  // The echo line must ALWAYS be exitable: Esc (tolerating stray mods,
+  // some IMEs deliver them) and the Emacs C-g leave a redirect state
+  // before any keymap is consulted.
+  if (const auto *st = states_.active();
+      st != nullptr &&
+      st->text_input_policy == keymap::state::Text_input_policy::redirect &&
+      (k.code == key::kEsc || (k.code == 'g' && k.mods == key::mod_ctrl))) {
+    // same semantics as mx_cancel: back where the echo line came from
+    if (states_.previous_mode().empty())
+      states_.switch_to_none();
+    else
+      states_.switch_to(states_.previous_mode());
     return;
   }
 

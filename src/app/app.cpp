@@ -103,7 +103,7 @@ int App::run() {
   if (doc_.byte_length() == 0) {
     doc_.insert(0, "Otter — an SDL3 code editor in the making.\n"
                    "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
-                   "type to edit, arrows move, Esc quits.\n"
+                   "type to edit, arrows move, Esc cancels, Ctrl+Q quits.\n"
                    "\n");
     doc_.mark_clean(); // demo seed, not a user edit: start untitled-clean
   }
@@ -697,18 +697,14 @@ void App::setup_keymap() {
   // --------------------------------------------------------------
   add_command("quit", "Quit (unsaved changes block)", "app",
               [this] { request_quit(); });
-  // Esc's base rung: cancel inward-out — selection, then a status
-  // notice — and only a bare editor actually quits.
-  add_command("cancel", "Esc: clear selection/notice, else quit", "app",
-              [this] {
-                if (editor_.clear_selection())
-                  return;
-                if (!status_notice_.empty()) {
-                  status_notice_.clear();
-                  return;
-                }
-                request_quit();
-              });
+  // Esc's base rung: dismiss inward-out — selection, then a status
+  // notice. Esc never quits: quitting is ctrl-q / the window close.
+  add_command("cancel", "Esc: clear the selection or notice", "app", [this] {
+    if (editor_.clear_selection())
+      return;
+    if (!status_notice_.empty())
+      status_notice_.clear();
+  });
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
     if (states_.find("mx"))
       states_.switch_to("mx");

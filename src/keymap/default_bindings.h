@@ -59,6 +59,7 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "ctrl-shift-z", "redo"},
     {"base", "ctrl-y", "redo"},
     {"base", "<esc>", "cancel"},
+    {"base", "ctrl-q", "quit"},
     {"base", "alt-x", "open_mx"},
 
     // ---- normal: modal motions (inactive until switched to) -------------

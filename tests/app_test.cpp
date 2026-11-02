@@ -599,15 +599,33 @@ TEST_CASE("esc clears a selection before it could ever quit") {
   CHECK(full_text(app.document()) == "one two three\n"); // unedited
 }
 
-TEST_CASE("esc dismisses a status notice before quitting") {
+TEST_CASE("esc dismisses a status notice; quitting is ctrl+q, never esc") {
   REQUIRE(g_dummy_env);
   App app;
   // a failed open leaves a clean document plus the warning notice
   REQUIRE_FALSE(app.load_file("/tmp/otter_no_such_file_esc.txt"));
 
   otter::sdl::push_key(Key::escape); // dismisses the notice, must NOT quit
-  otter::sdl::push_key(Key::escape); // nothing left to cancel: quits
+  otter::sdl::push_key(Key::escape); // nothing left to cancel: a no-op
+  otter::sdl::push_ctrl_key('q');    // the keyboard quit path
   REQUIRE(app.run() == 0);
+}
+
+TEST_CASE("ctrl+q runs the close guard like the window X") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_ctrlq_guard.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "original\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_text_input("X"); // dirty
+  otter::sdl::push_ctrl_key('q');   // blocked: notice, still running
+  otter::sdl::push_ctrl_key('s');   // save
+  otter::sdl::push_ctrl_key('q');   // clean: exits
+  REQUIRE(app.run() == 0);
+  CHECK_FALSE(app.document().modified());
 }
 
 TEST_CASE("esc in normal mode never falls through to quit") {

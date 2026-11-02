@@ -68,7 +68,7 @@ otter.keymap.bind({
   CHECK(bound_command(app, "<f5>") == "save_file");
   CHECK(bound_command(app, "ctrl-c") == ""); // unbound
   // defaults not touched by the config stay
-  CHECK(bound_command(app, "ctrl-v") == "paste");
+  CHECK(bound_command(app, "ctrl-y") == "paste");
 }
 
 TEST_CASE("string-form bind and lookup round-trip") {
@@ -151,7 +151,7 @@ otter.keymap.bind({
 assert(otter.key.leader() == "<space>")
 )lua");
   REQUIRE(app.load_config(path));
-  CHECK(bound_command(app, "ctrl-s") == "save_file");
+  CHECK(bound_command(app, "ctrl-x ctrl-s") == "save_file");
   CHECK(bound_command(app, "<space> f s") == "save_file_as");
 }
 
@@ -172,8 +172,8 @@ error("intentional failure")
   CHECK_FALSE(app.load_config(path));
 
   // the default base keymap is intact, script bindings gone
-  CHECK(bound_command(app, "ctrl-s") == "save_file");
-  CHECK(bound_command(app, "ctrl-z") == "undo");
+  CHECK(bound_command(app, "ctrl-x ctrl-s") == "save_file");
+  CHECK(bound_command(app, "ctrl-/") == "undo");
   CHECK(bound_command(app, "x") == "");
   CHECK(app.commands().find_by_name("boom_a") == nullptr);
   CHECK(app.states().find("extra") == nullptr);

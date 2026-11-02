@@ -101,10 +101,11 @@ int App::run() {
   }
 
   if (doc_.byte_length() == 0) {
-    doc_.insert(0, "Otter — an SDL3 code editor in the making.\n"
-                   "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
-                   "type to edit, arrows move, Esc cancels, Ctrl+Q quits.\n"
-                   "\n");
+    doc_.insert(0,
+                "Otter — an SDL3 code editor in the making.\n"
+                "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
+                "type to edit, arrows move, M-x runs commands, C-x C-c quits.\n"
+                "\n");
     doc_.mark_clean(); // demo seed, not a user edit: start untitled-clean
   }
   update_title();
@@ -411,9 +412,17 @@ void App::draw() {
       const float name_w = backend_->measure_text(cmd->name);
       backend_->draw_text(kMargin + name_w + 16.0f, y, desc, kLineNoFg);
     }
-    if (mx_.filtered.empty())
+    if (mx_.filtered.empty()) {
       backend_->draw_text(kMargin, panel_y + 4.0f + line_h, "no match",
                           kLineNoFg);
+    } else if (mx_.filtered.size() > mx_max_visible_) {
+      const std::string more =
+          "+" + std::to_string(mx_.filtered.size() - mx_max_visible_) +
+          " more  (up/down)";
+      const float more_w = backend_->measure_text(more);
+      backend_->draw_text(460.0f + kMargin - more_w - 8.0f, panel_y + 4.0f,
+                          more, kLineNoFg);
+    }
   } else if (which_key_visible_) {
     if (const keymap::Keymap *km = pending_keymap(); km && km->has_pending()) {
       const auto cands = km->candidates(km->pending());
@@ -746,6 +755,44 @@ void App::setup_keymap() {
               });
   add_command("switch_to:normal", "Enter normal mode", "app",
               [this] { states_.switch_to("normal"); });
+
+  // -- vim state helpers: leave for typing as part of the motion ---------
+  add_command("append_line_end_and_exit", "A: append at end of line", "app",
+              [this] {
+                editor_.on_key_action(editor::Key_action::end);
+                states_.switch_to_none();
+              });
+  add_command("insert_line_start_and_exit", "I: insert at start of line", "app",
+              [this] {
+                editor_.on_key_action(editor::Key_action::home);
+                states_.switch_to_none();
+              });
+  add_command("open_line_below", "o: open a line below and type", "app",
+              [this] {
+                editor_.on_key_action(editor::Key_action::end);
+                editor_.on_text_input("\n");
+                states_.switch_to_none();
+              });
+  add_command("open_line_above", "O: open a line above and type", "app",
+              [this] {
+                editor_.on_key_action(editor::Key_action::home);
+                editor_.on_text_input("\n");
+                editor_.on_key_action(editor::Key_action::up);
+                states_.switch_to_none();
+              });
+  add_command("change_line", "cc: delete the line and type", "app", [this] {
+    editor_.delete_line();
+    states_.switch_to_none();
+  });
+  add_command("change_word", "cw: delete to next word and type", "app", [this] {
+    editor_.delete_word_forward();
+    states_.switch_to_none();
+  });
+  add_command("change_to_line_end", "C: delete to end of line and type", "app",
+              [this] {
+                editor_.delete_to_line_end();
+                states_.switch_to_none();
+              });
   add_command("switch_to:visual", "Enter visual mode", "app",
               [this] { states_.switch_to("visual"); });
 
@@ -1030,7 +1077,7 @@ void App::request_quit() {
   // dialog is a later phase)
   if (doc_dirty()) {
     status_notice_ =
-        "Unsaved changes — Ctrl+S saves, Ctrl+Shift+Q quits anyway";
+        "Unsaved changes — C-x C-s saves; M-x quit_forget discards";
     return;
   }
   quit_requested_ = true;

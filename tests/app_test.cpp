@@ -35,6 +35,26 @@ const bool g_dummy_env = [] {
   return true;
 }();
 
+// Emacs-chord seams: each helper pushes the events of one binding.
+void push_save() {
+  otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_ctrl_key('s');
+}
+void push_quit_cmd() {
+  otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_ctrl_key('c');
+}
+void push_forget() {
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("quit_forget");
+  otter::sdl::push_key(Key::enter);
+}
+void push_undo() { otter::sdl::push_ctrl_key('/'); }
+void push_redo() { otter::sdl::push_raw_key('/', true, true); }
+void push_copy() { otter::sdl::push_raw_key('w', false, false, /*alt=*/true); }
+void push_cut() { otter::sdl::push_ctrl_key('w'); }
+void push_paste() { otter::sdl::push_ctrl_key('y'); }
+
 std::string full_text(const otter::document::Document &doc) {
   return doc.text_in_range(0, doc.byte_length());
 }
@@ -63,8 +83,7 @@ TEST_CASE("typed input drives the document through the event loop") {
   otter::sdl::push_key(Key::end);
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("tail");
-  otter::sdl::push_ctrl_key(
-      's'); // save: the close guard then lets quit through
+  push_save(); // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
 
   REQUIRE(app.run() == 0);
@@ -96,8 +115,7 @@ TEST_CASE("backspace at column zero joins lines") {
 
   otter::sdl::push_key(Key::down);      // (0,0) -> (1,0): column kept
   otter::sdl::push_key(Key::backspace); // join line 1 into line 0
-  otter::sdl::push_ctrl_key(
-      's'); // save: the close guard then lets quit through
+  push_save(); // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
 
   REQUIRE(app.run() == 0);
@@ -269,8 +287,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   otter::sdl::push_mouse_button(35.0f, 45.0f);
   otter::sdl::push_key(Key::down, /*shift=*/true);
   otter::sdl::push_text_input("Z");
-  otter::sdl::push_ctrl_key(
-      's'); // save: the close guard then lets quit through
+  push_save(); // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app5.run() == 0);
   CHECK(app5.editor().has_selection() == false);
@@ -290,7 +307,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   REQUIRE(app.load_file(path));
   otter::sdl::push_mouse_button(35.0f, 45.0f);
   otter::sdl::push_mouse_motion(2000.0f, 45.0f);
-  otter::sdl::push_ctrl_key('c');
+  push_copy();
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(otter::sdl::clipboard_text() == "foo bar baz");
@@ -299,9 +316,8 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   App app2;
   REQUIRE(app2.load_file(path));
   otter::sdl::push_mouse_button(2000.0f, 45.0f, 2); // "baz"
-  otter::sdl::push_ctrl_key('x');
-  otter::sdl::push_ctrl_key(
-      's'); // save: the close guard then lets quit through
+  push_cut();
+  push_save(); // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(otter::sdl::clipboard_text() == "baz");
@@ -310,9 +326,8 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   // paste lands at the caret and replaces the selection
   App app3;
   REQUIRE(app3.load_file(path));
-  otter::sdl::push_ctrl_key('v'); // caret (0,0): pastes before "foo"
-  otter::sdl::push_ctrl_key(
-      's'); // save: the close guard then lets quit through
+  push_paste(); // caret (0,0): pastes before "foo"
+  push_save();  // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
   CHECK(full_text(app3.document()).find("bazfoo") == 0);
@@ -325,7 +340,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   }
   App app4;
   REQUIRE(app4.load_file(path));
-  otter::sdl::push_ctrl_key('v');
+  push_paste();
   otter::sdl::push_quit();
   REQUIRE(app4.run() == 0);
   CHECK(full_text(app4.document()) == "foo bar baz\nsecond line\n");
@@ -344,10 +359,9 @@ TEST_CASE("undo/redo through the event loop") {
   REQUIRE(app.load_file(path));
   otter::sdl::push_mouse_button(35.0f, 45.0f);
   otter::sdl::push_mouse_motion(2000.0f, 45.0f);
-  otter::sdl::push_ctrl_key('x');
-  otter::sdl::push_ctrl_key('z');
-  otter::sdl::push_ctrl_key(
-      's'); // save: the close guard then lets quit through
+  push_cut();
+  push_undo();
+  push_save(); // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(full_text(app.document()) == "foo bar baz\nsecond line\n");
@@ -357,11 +371,10 @@ TEST_CASE("undo/redo through the event loop") {
   REQUIRE(app2.load_file(path));
   otter::sdl::push_mouse_button(35.0f, 45.0f);
   otter::sdl::push_mouse_motion(2000.0f, 45.0f);
-  otter::sdl::push_ctrl_key('x');
-  otter::sdl::push_ctrl_key('z');
-  otter::sdl::push_ctrl_key('z', /*shift=*/true); // redo
-  otter::sdl::push_ctrl_key(
-      's'); // save: the close guard then lets quit through
+  push_cut();
+  push_undo();
+  push_redo();
+  push_save(); // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(full_text(app2.document()) == "\nsecond line\n");
@@ -373,7 +386,7 @@ TEST_CASE("undo/redo through the event loop") {
   }
   App app3;
   REQUIRE(app3.load_file(path));
-  otter::sdl::push_ctrl_key('y');
+  push_redo();
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
   CHECK(full_text(app3.document()) == "foo bar baz\nsecond line\n");
@@ -415,7 +428,7 @@ TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("X"); // dirty
   otter::sdl::push_quit();          // refused by the close guard
-  otter::sdl::push_ctrl_key('s');   // saves to the session's path
+  push_save();                      // saves to the session's path
   otter::sdl::push_quit();          // clean now: exits
   REQUIRE(app.run() == 0);
   // if the guard were broken, the FIRST quit would exit before the save
@@ -440,22 +453,46 @@ TEST_CASE("default bindings load: base, states and id wiring") {
   const auto bound = [&](const char *seq) {
     return app.base_keymap().lookup(otter::key::parse_seq(seq));
   };
+  const auto named = [&](const char *n) {
+    return app.commands().find_by_name(n)->id;
+  };
+  // Emacs-first base (the user's ruling): C-x prefix + M-w/C-w/C-y + C-/
   REQUIRE(app.commands().find_by_name("save_file") != nullptr);
-  CHECK(bound("ctrl-s").value() ==
-        app.commands().find_by_name("save_file")->id);
-  CHECK(bound("ctrl-c").value() ==
-        app.commands().find_by_name("copy_selection")->id);
-  CHECK(bound("ctrl-shift-s").value() ==
-        app.commands().find_by_name("save_file_as")->id);
-  CHECK(bound("<esc>").value() == app.commands().find_by_name("cancel")->id);
-  CHECK(bound("ctrl-q").value() == app.commands().find_by_name("quit")->id);
-  CHECK(bound("ctrl-shift-q").value() ==
-        app.commands().find_by_name("quit_forget")->id);
+  CHECK(bound("ctrl-x ctrl-s").value() == named("save_file"));
+  CHECK(bound("ctrl-x ctrl-f").value() == named("open_file"));
+  CHECK(bound("ctrl-x ctrl-w").value() == named("save_file_as"));
+  CHECK(bound("ctrl-x ctrl-c").value() == named("quit"));
+  CHECK(bound("alt-w").value() == named("copy_selection"));
+  CHECK(bound("ctrl-w").value() == named("cut_selection"));
+  CHECK(bound("ctrl-y").value() == named("paste"));
+  CHECK(bound("ctrl-/").value() == named("undo"));
+  CHECK(bound("ctrl-shift-/").value() == named("redo"));
+  CHECK(bound("ctrl-g").value() == named("cancel"));
+  CHECK(bound("<esc>").value() == named("cancel"));
+  // the CUA chords are gone: no private inventions like ctrl-q either
+  CHECK_FALSE(bound("ctrl-s").has_value());
+  CHECK_FALSE(bound("ctrl-c").has_value());
+  CHECK_FALSE(bound("ctrl-v").has_value());
+  CHECK_FALSE(bound("ctrl-q").has_value());
+  CHECK_FALSE(bound("ctrl-shift-q").has_value());
   // modal states own their esc: normal clears a selection, never quits
   CHECK(app.states()
             .find("normal")
             ->keymap.lookup(otter::key::parse_seq("<esc>"))
             .value() == app.commands().find_by_name("clear_selection")->id);
+  // the vim classics ride in the state, not in base
+  CHECK(app.states()
+            .find("normal")
+            ->keymap.lookup(otter::key::parse_seq("o"))
+            .value() == named("open_line_below"));
+  CHECK(app.states()
+            .find("normal")
+            ->keymap.lookup(otter::key::parse_seq("A"))
+            .value() == named("append_line_end_and_exit"));
+  CHECK(app.states()
+            .find("normal")
+            ->keymap.lookup(otter::key::parse_seq("D"))
+            .value() == named("delete_to_line_end"));
   CHECK(bound("shift-<left>").value() ==
         app.commands().find_by_name("extend_char_left")->id);
   CHECK(bound("alt-x").value() == app.commands().find_by_name("open_mx")->id);
@@ -494,7 +531,7 @@ TEST_CASE("normal mode: letters move, typing is swallowed, i returns") {
   // i leaves the mode, then typing inserts again
   otter::sdl::push_raw_key('i');
   otter::sdl::push_text_input("X");
-  otter::sdl::push_ctrl_key('s'); // save (dirty) so quit passes the guard
+  push_save(); // save (dirty) so quit passes the guard
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
@@ -566,7 +603,7 @@ TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
   otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
   otter::sdl::push_text_input("move_doc_end");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_ctrl_key('s');
+  push_save();
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
@@ -610,7 +647,7 @@ TEST_CASE("esc dismisses a status notice; quitting is ctrl+q, never esc") {
 
   otter::sdl::push_key(Key::escape); // dismisses the notice, must NOT quit
   otter::sdl::push_key(Key::escape); // nothing left to cancel: a no-op
-  otter::sdl::push_ctrl_key('q');    // the keyboard quit path
+  push_quit_cmd();                   // the keyboard quit path
   REQUIRE(app.run() == 0);
 }
 
@@ -624,9 +661,9 @@ TEST_CASE("ctrl+q runs the close guard like the window X") {
   App app;
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("X"); // dirty
-  otter::sdl::push_ctrl_key('q');   // blocked: notice, still running
-  otter::sdl::push_ctrl_key('s');   // save
-  otter::sdl::push_ctrl_key('q');   // clean: exits
+  push_quit_cmd();                  // blocked: notice, still running
+  push_save();                      // save
+  push_quit_cmd();                  // clean: exits
   REQUIRE(app.run() == 0);
   CHECK_FALSE(app.document().modified());
 }
@@ -685,11 +722,11 @@ TEST_CASE("mx: base chords do not fire under the echo line") {
   otter::sdl::push_text_input("X"); // dirty the document first
 
   otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
-  otter::sdl::push_ctrl_key('s');  // must NOT save while mx is up
+  push_save();                     // must NOT save while mx is up
   otter::sdl::push_key(Key::left); // must NOT move the body caret
   otter::sdl::push_key(Key::escape);
   otter::sdl::push_quit(); // still dirty: refused by the guard
-  otter::sdl::push_ctrl_key('s');
+  push_save();
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
@@ -728,9 +765,9 @@ TEST_CASE("undoing back to the saved content unblocks quitting") {
   REQUIRE(app.load_file(path));
 
   otter::sdl::push_text_input("XXX"); // dirty
-  otter::sdl::push_ctrl_key('q');     // blocked by the guard (notice)
-  otter::sdl::push_ctrl_key('z');     // undo: content equals disk again
-  otter::sdl::push_ctrl_key('q');     // exits WITHOUT any save
+  push_quit_cmd();                    // blocked by the guard (notice)
+  push_undo();                        // undo: content equals disk again
+  push_quit_cmd();                    // exits WITHOUT any save
   REQUIRE(app.run() == 0);
 
   std::string on_disk;
@@ -752,7 +789,7 @@ TEST_CASE("ctrl+shift+q discards unsaved changes and exits at once") {
   REQUIRE(app.load_file(path));
 
   otter::sdl::push_text_input("junk");
-  otter::sdl::push_ctrl_key('q', /*shift=*/true); // quit_forget
+  push_forget(); // M-x quit_forget
   REQUIRE(app.run() == 0);
 
   std::string on_disk;
@@ -808,13 +845,13 @@ TEST_CASE("real events: edit, save, re-edit, undo back — quit without saving")
     otter::sdl::push_raw_key(static_cast<unsigned char>(c));
     otter::sdl::push_text_input(std::string(1, c));
   }
-  otter::sdl::push_ctrl_key('s');         // save: disk now "hi base\n"
+  push_save();                            // save: disk now "hi base\n"
   for (const char c : std::string("X")) { // second edit
     otter::sdl::push_raw_key('X');
     otter::sdl::push_text_input("X");
   }
-  otter::sdl::push_ctrl_key('z'); // undo the second edit only
-  otter::sdl::push_ctrl_key('q'); // content == disk: must exit, no save
+  push_undo();     // undo the second edit only
+  push_quit_cmd(); // content == disk: must exit, no save
   REQUIRE(app.run() == 0);
 
   std::string on_disk;
@@ -842,4 +879,42 @@ TEST_CASE("a body click pulls focus out of the M-x line") {
 
   CHECK(app.states().active() == nullptr); // the echo line yielded
   CHECK(full_text(app.document()) == "alpha\nbeta\n");
+}
+
+TEST_CASE("normal state: the vim classics o/A/D work end to end") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_vim_classics.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  app.states().switch_to("normal");
+
+  otter::sdl::push_raw_key('l');                 // caret (0,1)
+  otter::sdl::push_raw_key('a', /*shift=*/true); // A
+  otter::sdl::push_text_input("!");              // "one!"
+
+  // queued re-entry into normal via M-x (the events must order!)
+  const auto back_to_normal = [&] {
+    otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+    otter::sdl::push_text_input("switch_to:normal");
+    otter::sdl::push_key(Key::enter);
+  };
+
+  back_to_normal();
+  otter::sdl::push_raw_key('o');      // open a line below "one!"
+  otter::sdl::push_text_input("mid"); // ...and type on it
+
+  back_to_normal();
+  otter::sdl::push_raw_key('0');                 // line start
+  otter::sdl::push_raw_key('d', /*shift=*/true); // D
+
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "one!\n\ntwo\n");
+  CHECK(app.editor().cursor().line() == 1);
 }

@@ -1,9 +1,10 @@
 // The built-in default bindings: plain data the App loads at startup.
-// Base is always active and covers everything the editor could do before
-// the keymap existed (clipboard, file flows, Esc-quit) plus the Emacs
-// motions from the design; normal/visual/mx are optional overlays nobody
-// activates by default. Every entry is overridable at runtime — the
-// defaults are not special.
+// Base is Emacs-first (the user's ruling): C-x is a PREFIX (C-x C-s save,
+// C-x C-f open, C-x C-w write, C-x C-c quit), clipboard is the Emacs
+// triple M-w / C-w / C-y, undo is C-/. Vim lives in the normal state
+// (plus its visual companion); mx is the echo line. Unbound printable
+// characters type into the document. Every entry is overridable at
+// runtime — the defaults are not special.
 
 #pragma once
 
@@ -13,12 +14,12 @@ namespace otter::keymap {
 
 struct Default_binding {
   std::string_view layer;   // "base" or a state name
-  std::string_view seq;     // "ctrl-s", "ctrl-x ctrl-s", "g g", ...
+  std::string_view seq;     // "ctrl-f", "ctrl-x ctrl-s", "g g", ...
   std::string_view command; // command name, or "switch_to:<state>"
 };
 
 inline constexpr Default_binding k_default_bindings[] = {
-    // ---- base: editing ------------------------------------------------
+    // ---- base: plain keys ------------------------------------------------
     {"base", "<bspc>", "delete_char_back"},
     {"base", "<del>", "delete_char_fwd"},
     {"base", "<ret>", "insert_newline"},
@@ -36,7 +37,7 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "shift-<home>", "extend_line_start"},
     {"base", "shift-<end>", "extend_line_end"},
 
-    // ---- base: Emacs-style chords --------------------------------------
+    // ---- base: Emacs chords -----------------------------------------------
     {"base", "ctrl-f", "move_char_right"},
     {"base", "ctrl-b", "move_char_left"},
     {"base", "ctrl-n", "move_line_down"},
@@ -47,23 +48,23 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "alt-b", "move_word_backward"},
     {"base", "ctrl-d", "delete_char_fwd"},
     {"base", "ctrl-k", "delete_to_line_end"},
+    {"base", "alt-w", "copy_selection"},
+    {"base", "ctrl-w", "cut_selection"},
+    {"base", "ctrl-y", "paste"},
+    {"base", "ctrl-/", "undo"},
+    {"base", "ctrl-shift-/", "redo"},
+    {"base", "ctrl-g", "cancel"},
 
-    // ---- base: clipboard, files, history --------------------------------
-    {"base", "ctrl-c", "copy_selection"},
-    {"base", "ctrl-x", "cut_selection"},
-    {"base", "ctrl-v", "paste"},
-    {"base", "ctrl-s", "save_file"},
-    {"base", "ctrl-shift-s", "save_file_as"},
-    {"base", "ctrl-o", "open_file"},
-    {"base", "ctrl-z", "undo"},
-    {"base", "ctrl-shift-z", "redo"},
-    {"base", "ctrl-y", "redo"},
+    // ---- base: the C-x prefix (which-key hints after 300ms) -------------
+    {"base", "ctrl-x ctrl-s", "save_file"},
+    {"base", "ctrl-x ctrl-f", "open_file"},
+    {"base", "ctrl-x ctrl-w", "save_file_as"},
+    {"base", "ctrl-x ctrl-c", "quit"},
+
     {"base", "<esc>", "cancel"},
-    {"base", "ctrl-q", "quit"},
-    {"base", "ctrl-shift-q", "quit_forget"},
     {"base", "alt-x", "open_mx"},
 
-    // ---- normal: modal motions (inactive until switched to) -------------
+    // ---- normal: the Vim state (inactive until switched to) -------------
     {"normal", "h", "move_char_left"},
     {"normal", "j", "move_line_down"},
     {"normal", "k", "move_line_up"},
@@ -76,11 +77,20 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"normal", "G", "move_doc_end"},
     {"normal", "i", "exit_state"},
     {"normal", "a", "append_and_exit"},
+    {"normal", "A", "append_line_end_and_exit"},
+    {"normal", "I", "insert_line_start_and_exit"},
+    {"normal", "o", "open_line_below"},
+    {"normal", "O", "open_line_above"},
     {"normal", "v", "switch_to:visual"},
     {"normal", "x", "delete_char_fwd"},
     {"normal", "d d", "delete_line"},
     {"normal", "d w", "delete_word_forward"},
+    {"normal", "D", "delete_to_line_end"},
+    {"normal", "c c", "change_line"},
+    {"normal", "c w", "change_word"},
+    {"normal", "C", "change_to_line_end"},
     {"normal", "y y", "yank_line"},
+    {"normal", "Y", "yank_line"},
     {"normal", "p", "paste_after"},
     {"normal", "u", "undo"},
     {"normal", "ctrl-r", "redo"},
@@ -98,6 +108,7 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"visual", "w", "extend_word_forward"},
     {"visual", "b", "extend_word_backward"},
     {"visual", "y", "yank_selection"},
+    {"visual", "x", "delete_selection"},
     {"visual", "d", "delete_selection"},
     {"visual", "c", "change_selection"},
 

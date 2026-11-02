@@ -26,14 +26,28 @@ using keymap::Keymap;
 
 namespace {
 
-// One key-name from a binding-table key ("ctrl-x", "G", "leader", "CS"):
-// aliases and <leader> expand, anything else is a plain key.
+// One key-name from a binding-table key. The table KEY carries the same
+// expressive power as the string form: "ctrl-x" is one chord (the dash
+// only means modifiers), while bare multi-key names split — ["g g"] and
+// [gg] and nested g={g=...} all preprocess to the same sequence.
 key::KeySequence expand_key_name(const std::string &name,
                                  const key::alias::Name_registry &aliases) {
   if (name == "leader")
     return {key::leader_key()};
   if (const auto expansion = aliases.resolve(name))
     return *expansion;
+  if (name.find(' ') != std::string::npos)
+    return key::parse_seq(name, &aliases);
+  // bare consecutive keys ("gg", "dj"): every char is one key — a dash
+  // would mean a modifier and <...> a special name, both handled below
+  if (name.size() > 1 && name.find('-') == std::string::npos &&
+      name.front() != '<') {
+    key::KeySequence seq;
+    seq.reserve(name.size());
+    for (char c : name)
+      seq.push_back(key::parse_single_key(std::string(1, c)));
+    return seq;
+  }
   return {key::parse_single_key(name)};
 }
 

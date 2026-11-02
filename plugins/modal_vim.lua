@@ -1,0 +1,124 @@
+-- Otter modal editing: the built-in Vim-style plugin. Pure composition
+-- over the engine's mode-agnostic commands — no editor API, no special
+-- C++ support. States defined here are ordinary states: a user config
+-- can override, extend or delete any of them.
+
+local function enter_insert()
+  otter.state.switch("insert")
+end
+
+-- motion + enter insert (the vim "operator takes you to typing" family)
+local function change(cmd)
+  return function()
+    otter.command.execute(cmd)
+    enter_insert()
+  end
+end
+
+otter.state.define("normal", {
+  display_name = "NORMAL",
+  text_input = "swallow",
+
+  h = "move_char_left",
+  j = "move_line_down",
+  k = "move_line_up",
+  l = "move_char_right",
+  w = "move_word_forward",
+  b = "move_word_backward",
+  ["0"] = "move_line_start",
+  ["$"] = "move_line_end",
+  g = { g = "move_doc_start" },
+  G = "move_doc_end",
+
+  i = enter_insert,
+  I = change("move_line_start"),   -- insert at first non-blank (v1: col 0)
+  a = change("move_char_right"),   -- append after the cursor
+  A = change("move_line_end"),     -- append at end of line
+  o = function()                   -- open a line below
+    otter.command.execute("move_line_end")
+    otter.command.execute("insert_newline")
+    enter_insert()
+  end,
+  O = function()                   -- open a line above
+    otter.command.execute("move_line_start")
+    otter.command.execute("insert_newline")
+    otter.command.execute("move_line_up")
+    enter_insert()
+  end,
+  s = change("delete_char_fwd"),   -- substitute the character
+  S = change("delete_line"),       -- substitute the line
+  c = {
+    c = change("delete_line"),
+    w = change("delete_word_forward"),
+  },
+  C = change("delete_to_line_end"),
+
+  x = "delete_char_fwd",
+  d = {
+    d = "delete_line",
+    w = "delete_word_forward",
+  },
+  D = "delete_to_line_end",
+  y = { y = "yank_line" },
+  Y = "yank_line",
+  p = "paste_after",
+  u = "undo",
+  ["ctrl-r"] = "redo",
+
+  -- v/V mark AND enter visual (char-wise / line-wise)
+  v = function()
+    otter.command.execute("select_charwise")
+    otter.state.switch("visual")
+  end,
+  V = function()
+    otter.command.execute("select_line")
+    otter.state.switch("visual")
+  end,
+  [":"] = "open_mx",
+  ["<esc>"] = "clear_selection",
+})
+
+otter.state.define("insert", {
+  display_name = "INSERT",
+  text_input = "insert",
+  ["<esc>"] = "switch_back",
+  ["ctrl-c"] = "switch_back",
+  ["ctrl-["] = "switch_back",
+})
+
+-- operate and land back in normal (visual d/y/x semantics)
+local function operate(cmd)
+  return function()
+    otter.command.execute(cmd)
+    otter.state.switch("normal")
+  end
+end
+
+otter.state.define("visual", {
+  display_name = "VISUAL",
+  text_input = "swallow",
+
+  h = "extend_char_left",
+  j = "extend_line_down",
+  k = "extend_line_up",
+  l = "extend_char_right",
+  w = "extend_word_forward",
+  b = "extend_word_backward",
+  ["0"] = "move_line_start",
+  ["$"] = "move_line_end",
+  g = { g = "extend_doc_start" },
+  G = "extend_doc_end",
+
+  -- operate-and-return: a finished visual action lands in normal
+  y = operate("copy_selection"),
+  x = operate("delete_selection"),
+  d = operate("delete_selection"),
+  c = change("delete_selection"), -- the exception: c lands in insert
+
+  v = "select_charwise", -- back to character-wise marking
+  V = "select_line",     -- line-wise marking
+  ["<esc>"] = "switch_back",
+})
+
+-- modal editing is the default shape; a user init.lua can switch away
+otter.state.switch("normal")

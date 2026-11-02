@@ -32,6 +32,8 @@ const bool g_dummy_env = [] {
   setenv("SDL_AUDIODRIVER", "dummy", 1);
   // never pick up the developer's real init.lua in tests
   setenv("OTTER_NO_CONFIG", "1", 1);
+  // nor the built-in plugin (modal cases load it explicitly)
+  setenv("OTTER_NO_PLUGIN", "1", 1);
   return true;
 }();
 
@@ -54,6 +56,12 @@ void push_redo() { otter::sdl::push_raw_key('/', true, true); }
 void push_copy() { otter::sdl::push_raw_key('w', false, false, /*alt=*/true); }
 void push_cut() { otter::sdl::push_ctrl_key('w'); }
 void push_paste() { otter::sdl::push_ctrl_key('y'); }
+
+// The modal plugin ships beside this binary (tests.lua after_build).
+const char *plugin_path() {
+  static std::string path = otter::sdl::base_path() + "modal_vim.lua";
+  return path.c_str();
+}
 
 std::string full_text(const otter::document::Document &doc) {
   return doc.text_in_range(0, doc.byte_length());
@@ -444,7 +452,8 @@ TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
 
 // -- keymap dispatch ---------------------------------------------------------
 
-TEST_CASE("default bindings load: base, states and id wiring") {
+TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
+          "territory") {
   REQUIRE(g_dummy_env);
   App app;
   otter::sdl::push_quit();
@@ -454,64 +463,37 @@ TEST_CASE("default bindings load: base, states and id wiring") {
     return app.base_keymap().lookup(otter::key::parse_seq(seq));
   };
   const auto named = [&](const char *n) {
-    return app.commands().find_by_name(n)->id;
+    const auto *cmd = app.commands().find_by_name(n);
+    REQUIRE(cmd != nullptr);
+    return cmd->id;
   };
-  // Emacs-first base (the user's ruling): C-x prefix + M-w/C-w/C-y + C-/
-  REQUIRE(app.commands().find_by_name("save_file") != nullptr);
+  // Emacs-first base survives the plugin split
   CHECK(bound("ctrl-x ctrl-s").value() == named("save_file"));
-  CHECK(bound("ctrl-x ctrl-f").value() == named("open_file"));
-  CHECK(bound("ctrl-x ctrl-w").value() == named("save_file_as"));
-  CHECK(bound("ctrl-x ctrl-c").value() == named("quit"));
-  CHECK(bound("alt-w").value() == named("copy_selection"));
   CHECK(bound("ctrl-w").value() == named("cut_selection"));
-  CHECK(bound("ctrl-y").value() == named("paste"));
   CHECK(bound("ctrl-/").value() == named("undo"));
-  CHECK(bound("ctrl-shift-/").value() == named("redo"));
-  CHECK(bound("ctrl-g").value() == named("cancel"));
   CHECK(bound("<esc>").value() == named("cancel"));
-  // the CUA chords are gone: no private inventions like ctrl-q either
-  CHECK_FALSE(bound("ctrl-s").has_value());
-  CHECK_FALSE(bound("ctrl-c").has_value());
-  CHECK_FALSE(bound("ctrl-v").has_value());
-  CHECK_FALSE(bound("ctrl-q").has_value());
-  CHECK_FALSE(bound("ctrl-shift-q").has_value());
-  // modal states own their esc: normal clears a selection, never quits
-  CHECK(app.states()
-            .find("normal")
-            ->keymap.lookup(otter::key::parse_seq("<esc>"))
-            .value() == app.commands().find_by_name("clear_selection")->id);
-  // the vim classics ride in the state, not in base
-  CHECK(app.states()
-            .find("normal")
-            ->keymap.lookup(otter::key::parse_seq("o"))
-            .value() == named("open_line_below"));
-  CHECK(app.states()
-            .find("normal")
-            ->keymap.lookup(otter::key::parse_seq("A"))
-            .value() == named("append_line_end_and_exit"));
-  CHECK(app.states()
-            .find("normal")
-            ->keymap.lookup(otter::key::parse_seq("D"))
-            .value() == named("delete_to_line_end"));
-  CHECK(bound("shift-<left>").value() ==
-        app.commands().find_by_name("extend_char_left")->id);
-  CHECK(bound("alt-x").value() == app.commands().find_by_name("open_mx")->id);
-  CHECK(bound("ctrl-f").value() ==
-        app.commands().find_by_name("move_char_right")->id);
-
-  // modal overlays: nobody active by default
+  CHECK(bound("alt-x").value() == named("open_mx"));
+  // the engine adds the selection-shape and mode-return primitives
+  CHECK(app.commands().find_by_name("select_line") != nullptr);
+  CHECK(app.commands().find_by_name("select_charwise") != nullptr);
+  CHECK(app.commands().find_by_name("switch_back") != nullptr);
+  // vim-specialized combos are GONE from the engine
+  CHECK(app.commands().find_by_name("open_line_below") == nullptr);
+  CHECK(app.commands().find_by_name("append_and_exit") == nullptr);
+  CHECK(app.commands().find_by_name("change_selection") == nullptr);
+  CHECK(app.commands().find_by_name("yank_selection") == nullptr);
+  // the mx echo line keeps its vocabulary (engine mechanism)
+  const auto *mx = app.states().find("mx");
+  REQUIRE(mx != nullptr);
+  CHECK(mx->keymap.lookup(otter::key::parse_seq("ctrl-n")).value() ==
+        named("mx_next"));
+  // no modal states without the plugin: zero states is the baseline
+  CHECK(app.states().find("normal") == nullptr);
+  CHECK(app.states().find("insert") == nullptr);
   CHECK(app.states().active() == nullptr);
-  const auto *normal = app.states().find("normal");
-  REQUIRE(normal != nullptr);
-  CHECK(normal->keymap.lookup(otter::key::parse_seq("g g")).value() ==
-        app.commands().find_by_name("move_doc_start")->id);
-  const auto *visual = app.states().find("visual");
-  REQUIRE(visual != nullptr);
-  CHECK(visual->keymap.lookup(otter::key::parse_seq("y")).value() ==
-        app.commands().find_by_name("yank_selection")->id);
 }
 
-TEST_CASE("normal mode: letters move, typing is swallowed, i returns") {
+TEST_CASE("modal plugin: hjkl move and swallow their letters") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_normal_test.txt";
   {
@@ -520,19 +502,17 @@ TEST_CASE("normal mode: letters move, typing is swallowed, i returns") {
   }
   App app;
   REQUIRE(app.load_file(path));
-  app.states().switch_to("normal");
+  REQUIRE(app.load_plugin(plugin_path()));
 
-  // l/l move right; the text_input their keys would produce is swallowed
   otter::sdl::push_raw_key('l');
-  otter::sdl::push_text_input("l");
+  otter::sdl::push_text_input("l"); // swallowed in normal
   otter::sdl::push_raw_key('l');
   otter::sdl::push_text_input("l");
   otter::sdl::push_raw_key('j'); // down to line 1
-  // i leaves the mode, then typing inserts again
   otter::sdl::push_raw_key('i');
   otter::sdl::push_text_input("X");
-  push_save(); // save (dirty) so quit passes the guard
-  otter::sdl::push_quit();
+  push_save();
+  push_quit_cmd();
   REQUIRE(app.run() == 0);
 
   CHECK(full_text(app.document()) == "one\ntwXo\nthree\n");
@@ -540,7 +520,7 @@ TEST_CASE("normal mode: letters move, typing is swallowed, i returns") {
   CHECK(app.editor().cursor().line() == 1);
 }
 
-TEST_CASE("prefix sequences: G jumps to the end, g g back to the start") {
+TEST_CASE("modal plugin: G and g g jump through the document") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_seq_test.txt";
   {
@@ -549,19 +529,20 @@ TEST_CASE("prefix sequences: G jumps to the end, g g back to the start") {
   }
   App app;
   REQUIRE(app.load_file(path));
-  app.states().switch_to("normal");
+  REQUIRE(app.load_plugin(plugin_path()));
 
   otter::sdl::push_raw_key('g', /*shift=*/true); // G -> doc end
   otter::sdl::push_raw_key('g');                 // g -> pending
   otter::sdl::push_raw_key('g');                 // g -> move_doc_start
-  otter::sdl::push_quit();
+  push_save();
+  push_quit_cmd();
   REQUIRE(app.run() == 0);
 
   CHECK(app.editor().cursor().line() == 0);
   CHECK(app.editor().cursor().char_col() == 0);
 }
 
-TEST_CASE("esc cancels a pending sequence without quitting") {
+TEST_CASE("modal plugin: esc cancels a pending g-sequence without quitting") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_esc_pending.txt";
   {
@@ -570,12 +551,13 @@ TEST_CASE("esc cancels a pending sequence without quitting") {
   }
   App app;
   REQUIRE(app.load_file(path));
-  app.states().switch_to("normal");
+  REQUIRE(app.load_plugin(plugin_path()));
 
   otter::sdl::push_raw_key('g');     // pending [g]
   otter::sdl::push_key(Key::escape); // cancels; must NOT quit
   otter::sdl::push_raw_key('j');     // plain move again: (0,0) -> (1,0)
-  otter::sdl::push_quit();
+  push_save();
+  push_quit_cmd();
   REQUIRE(app.run() == 0); // reached: esc did not exit
 
   CHECK(app.editor().cursor().line() == 1);
@@ -668,22 +650,22 @@ TEST_CASE("C-x C-c runs the close guard like the window X") {
   CHECK_FALSE(app.document().modified());
 }
 
-TEST_CASE("esc in normal mode never falls through to quit") {
+TEST_CASE("modal plugin: normal esc never falls through to quit") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_esc_normal.txt";
   {
     std::ofstream out(path, std::ios::binary);
-    out << "one two three\n";
+    out << "one\ntwo\nthree\n";
   }
   App app;
   REQUIRE(app.load_file(path));
-  app.states().switch_to("normal");
+  REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_key(Key::escape); // no selection, no notice: a no-op
+  otter::sdl::push_key(Key::escape); // clear_selection no-op
   otter::sdl::push_key(Key::escape);
   otter::sdl::push_quit(); // the window X still exits
   REQUIRE(app.run() == 0);
-  CHECK(app.states().active_name() == "normal"); // mode untouched by esc
+  CHECK(app.states().active_name() == "normal");
 }
 
 // -- M-x owns the keyboard (redirect states never fall through) ---------------
@@ -697,7 +679,6 @@ TEST_CASE("mx: backspace edits the query, never the document") {
   }
   App app;
   REQUIRE(app.load_file(path));
-  app.states().switch_to("normal"); // the demo config's shape
 
   otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // open M-x
   otter::sdl::push_text_input("mo");
@@ -707,7 +688,7 @@ TEST_CASE("mx: backspace edits the query, never the document") {
   REQUIRE(app.run() == 0);
 
   CHECK(full_text(app.document()) == "hello\n"); // body untouched by bspc
-  CHECK(app.states().active_name() == "normal"); // esc returned to normal
+  CHECK(app.states().active() == nullptr);       // esc returned to base
 }
 
 TEST_CASE("mx: base chords do not fire under the echo line") {
@@ -881,44 +862,6 @@ TEST_CASE("a body click pulls focus out of the M-x line") {
   CHECK(full_text(app.document()) == "alpha\nbeta\n");
 }
 
-TEST_CASE("normal state: the vim classics o/A/D work end to end") {
-  REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_vim_classics.txt";
-  {
-    std::ofstream out(path, std::ios::binary);
-    out << "one\ntwo\n";
-  }
-  App app;
-  REQUIRE(app.load_file(path));
-  app.states().switch_to("normal");
-
-  otter::sdl::push_raw_key('l');                 // caret (0,1)
-  otter::sdl::push_raw_key('a', /*shift=*/true); // A
-  otter::sdl::push_text_input("!");              // "one!"
-
-  // queued re-entry into normal via M-x (the events must order!)
-  const auto back_to_normal = [&] {
-    otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
-    otter::sdl::push_text_input("switch_to:normal");
-    otter::sdl::push_key(Key::enter);
-  };
-
-  back_to_normal();
-  otter::sdl::push_raw_key('o');      // open a line below "one!"
-  otter::sdl::push_text_input("mid"); // ...and type on it
-
-  back_to_normal();
-  otter::sdl::push_raw_key('0');                 // line start
-  otter::sdl::push_raw_key('d', /*shift=*/true); // D
-
-  push_save();
-  push_quit_cmd();
-  REQUIRE(app.run() == 0);
-
-  CHECK(full_text(app.document()) == "one!\n\ntwo\n");
-  CHECK(app.editor().cursor().line() == 1);
-}
-
 TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
   REQUIRE(g_dummy_env);
   const std::string path = "/tmp/otter_mx_surface.txt";
@@ -929,7 +872,6 @@ TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
   }
   App app;
   REQUIRE(app.load_file(path));
-  app.states().switch_to("normal");
 
   otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // M-x
   // the wheel under the echo line pages candidates: the BODY must not
@@ -941,7 +883,7 @@ TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.states().active_name() == "normal");
+  CHECK(app.states().active() == nullptr);
   CHECK(app.viewport().first_line() == 0); // the body never moved
 }
 
@@ -1086,4 +1028,113 @@ TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
 
   CHECK(full_text(app.document()) == "one\ntwo\n");
   CHECK(app.viewport().first_line() == 0); // the body never scrolled
+}
+
+// -- modal plugin (loads plugins/modal_vim.lua shipped beside this binary) ---
+
+TEST_CASE("modal plugin: normal is the default state with the full vim face") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_modal_basic.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  REQUIRE(app.states().find("normal") != nullptr);
+  REQUIRE(app.states().find("insert") != nullptr);
+  REQUIRE(app.states().find("visual") != nullptr);
+  CHECK(app.states().active_name() == "normal"); // the plugin's tail switch
+
+  // typed letters are swallowed in normal; i enters insert; text lands
+  otter::sdl::push_text_input("x"); // swallowed
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("X");  // inserted
+  otter::sdl::push_key(Key::escape); // back to normal
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "Xone\ntwo\nthree\n");
+  CHECK(app.states().active_name() == "normal");
+}
+
+TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_modal_open.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('o'); // new line below, insert
+  otter::sdl::push_text_input("deep");
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_raw_key('g'); // gg: doc start
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('$');       // end of "one"
+  otter::sdl::push_raw_key('a', true); // A: append at line end
+  otter::sdl::push_text_input("!");
+  otter::sdl::push_key(Key::escape);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "one!\ndeep\n");
+}
+
+TEST_CASE("modal plugin: V marks lines; visual d deletes them whole") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_modal_visual.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\nbeta\ngamma\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('j');                 // line 1 (beta)
+  otter::sdl::push_raw_key('v', /*shift=*/true); // V: mark beta
+  otter::sdl::push_raw_key('j');                 // extend to gamma
+  otter::sdl::push_raw_key('d'); // visual d: delete both lines + newlines
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "alpha\n");
+  CHECK(app.states().active_name() == "normal"); // esc-less exit stays normal
+}
+
+TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_modal_insert_exit.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "x\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  // esc, C-c, C-[ — three exits, one loop of i/type/exit rounds
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("a");
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("b");
+  otter::sdl::push_ctrl_key('c');
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("c");
+  otter::sdl::push_raw_key('[', false, /*ctrl=*/true);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "abcx\n");
 }

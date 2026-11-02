@@ -57,6 +57,10 @@ public:
   // (logged, keymaps rolled back) when the script was broken; a missing
   // file is a quiet success.
   bool load_config(const std::string &path);
+  // A plugin .lua (same contract as load_config). Plugins ship next to
+  // the executable and load BEFORE the user config, so init.lua can
+  // override anything they define.
+  bool load_plugin(const std::string &path);
 
   // Config-facing knobs (also handy for tests).
   void set_pending_timeout_ms(std::uint32_t ms) { pending_timeout_ms_ = ms; }

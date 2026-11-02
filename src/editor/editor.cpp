@@ -509,17 +509,39 @@ bool Editor::delete_selection() {
   return true;
 }
 
+bool Editor::select_line() {
+  close_group(); // marking ends the typing burst
+  selecting_ = true;
+  linewise_ = true;
+  anchor_.set(cursor_.line(), 0); // the current line is marked whole
+  return true;
+}
+
+bool Editor::select_charwise() {
+  linewise_ = false; // endpoints stay where they are
+  return selecting_;
+}
+
 // -- selection ---------------------------------------------------------------
 
 bool Editor::has_selection() const {
-  return selecting_ && anchor_.byte_offset(doc_) != cursor_.byte_offset(doc_);
+  if (!selecting_)
+    return false;
+  // a line mark always spans its line, even before the caret moves
+  return linewise_ || anchor_.byte_offset(doc_) != cursor_.byte_offset(doc_);
 }
 
 std::pair<std::size_t, std::size_t> Editor::selection_range() const {
+  if (!selecting_)
+    return {cursor_.byte_offset(doc_), cursor_.byte_offset(doc_)};
+  if (linewise_) {
+    // whole lines from the anchor's line through the caret's line,
+    // trailing newline included (Vd deletes the lines, Vy copies them)
+    const auto [lo, hi] = std::minmax(anchor_.line(), cursor_.line());
+    return {line_span(doc_, lo).first, line_span(doc_, hi).second};
+  }
   const std::size_t a = anchor_.byte_offset(doc_);
   const std::size_t c = cursor_.byte_offset(doc_);
-  if (!selecting_ || a == c)
-    return {c, c};
   return a < c ? std::pair<std::size_t, std::size_t>{a, c}
                : std::pair<std::size_t, std::size_t>{c, a};
 }
@@ -538,6 +560,7 @@ bool Editor::erase_selection() {
 
 void Editor::collapse() {
   selecting_ = false;
+  linewise_ = false;
   anchor_ = cursor_;
 }
 

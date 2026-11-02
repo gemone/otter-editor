@@ -110,6 +110,13 @@ public:
   // d/c on a selection: remove it (the mode exit is the command's job).
   bool delete_selection();
 
+  // -- selection shape -------------------------------------------------------
+  // Mark the current line (visual V): the anchor pins to the line start
+  // and selection_range rounds to whole lines until select_charwise.
+  bool select_line();
+  // Back to character-wise rounding (visual v), keeping the endpoints.
+  bool select_charwise();
+
   // -- selection ------------------------------------------------------------
 
   bool has_selection() const;
@@ -202,6 +209,7 @@ private:
   std::vector<Group> undo_;
   std::vector<Group> redo_;
   bool replaying_ = false;         // undo/redo doc writes bypass the history
+  bool linewise_ = false;          // selection rounds to whole lines (visual V)
   std::size_t saved_position_ = 0; // undo depth at the last save
 };
 

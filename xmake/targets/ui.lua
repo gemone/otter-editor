@@ -25,6 +25,9 @@ target("app")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont",
                  "tree-sitter", "lua", "sol2")
     add_files("$(projectdir)/src/app/*.cpp", "$(projectdir)/src/lua/*.cpp")
+    after_build(function (target)
+        os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
+    end)
     on_config(function (target)
         -- sol2's compat header includes <lua/lauxlib.h>; the lua package
         -- installs headers under include/lua/, so expose the include ROOT

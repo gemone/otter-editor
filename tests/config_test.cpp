@@ -108,7 +108,7 @@ assert(otter.command.find_by_name("bump_ten") ~= nil)
   CHECK(app.commands().execute(otter::command::CommandId(99999)) == false);
 }
 
-TEST_CASE("states: define, switch, keys increment, transfer") {
+TEST_CASE("states: define, switch, keys increment on any state") {
   REQUIRE(g_dummy_env);
   App app;
   const std::string path = write_config("states", R"lua(
@@ -117,10 +117,9 @@ otter.state.define("paren", {
     text_input = "swallow",
     h = "move_char_left",
     ["<esc>"] = "exit_state",
-    s = { p = "switch_to:visual" },
 })
-assert(#otter.state.list() >= 4) -- 3 skeletons + paren
-otter.state.keys("normal", { z = "move_doc_end" })
+assert(#otter.state.list() >= 2) -- the engine mx skeleton + paren
+otter.state.keys("mx", { ["ctrl-z"] = "mx_cancel" })
 otter.state.switch("paren")
 assert(otter.state.current() == "paren")
 otter.state.switch(nil)
@@ -132,9 +131,9 @@ assert(otter.state.current() == nil)
   REQUIRE(paren != nullptr);
   CHECK(paren->display_name == "PAREN");
   CHECK(paren->keymap.lookup(otter::key::parse_seq("h")).has_value());
-  const auto *normal = app.states().find("normal");
-  REQUIRE(normal != nullptr);
-  CHECK(normal->keymap.lookup(otter::key::parse_seq("z")).has_value());
+  const auto *mx = app.states().find("mx");
+  REQUIRE(mx != nullptr); // the engine skeleton accepts user keys too
+  CHECK(mx->keymap.lookup(otter::key::parse_seq("ctrl-z")).has_value());
 }
 
 TEST_CASE("aliases and the leader key") {

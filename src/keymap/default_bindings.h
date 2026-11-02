@@ -64,54 +64,6 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "<esc>", "cancel"},
     {"base", "alt-x", "open_mx"},
 
-    // ---- normal: the Vim state (inactive until switched to) -------------
-    {"normal", "h", "move_char_left"},
-    {"normal", "j", "move_line_down"},
-    {"normal", "k", "move_line_up"},
-    {"normal", "l", "move_char_right"},
-    {"normal", "w", "move_word_forward"},
-    {"normal", "b", "move_word_backward"},
-    {"normal", "0", "move_line_start"},
-    {"normal", "$", "move_line_end"},
-    {"normal", "g g", "move_doc_start"},
-    {"normal", "G", "move_doc_end"},
-    {"normal", "i", "exit_state"},
-    {"normal", "a", "append_and_exit"},
-    {"normal", "A", "append_line_end_and_exit"},
-    {"normal", "I", "insert_line_start_and_exit"},
-    {"normal", "o", "open_line_below"},
-    {"normal", "O", "open_line_above"},
-    {"normal", "v", "switch_to:visual"},
-    {"normal", "x", "delete_char_fwd"},
-    {"normal", "d d", "delete_line"},
-    {"normal", "d w", "delete_word_forward"},
-    {"normal", "D", "delete_to_line_end"},
-    {"normal", "c c", "change_line"},
-    {"normal", "c w", "change_word"},
-    {"normal", "C", "change_to_line_end"},
-    {"normal", "y y", "yank_line"},
-    {"normal", "Y", "yank_line"},
-    {"normal", "p", "paste_after"},
-    {"normal", "u", "undo"},
-    {"normal", "ctrl-r", "redo"},
-    {"normal", ":", "open_mx"},
-    // never falls through to base's esc (a modal mode must not quit the
-    // editor by accident); it just drops any leftover selection
-    {"normal", "<esc>", "clear_selection"},
-
-    // ---- visual: motions extend the selection ---------------------------
-    {"visual", "<esc>", "exit_state"},
-    {"visual", "h", "extend_char_left"},
-    {"visual", "j", "extend_line_down"},
-    {"visual", "k", "extend_line_up"},
-    {"visual", "l", "extend_char_right"},
-    {"visual", "w", "extend_word_forward"},
-    {"visual", "b", "extend_word_backward"},
-    {"visual", "y", "yank_selection"},
-    {"visual", "x", "delete_selection"},
-    {"visual", "d", "delete_selection"},
-    {"visual", "c", "change_selection"},
-
     // ---- mx: the echo line speaks the SAME vocabulary as base ------------
     // C-n/C-p pick candidates, C-f/b/a/e ride the query caret, C-d and
     // C-k edit it — the Emacs chords an echo line must answer to, with

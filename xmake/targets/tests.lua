@@ -26,7 +26,8 @@ otter_test("editor", {"editor", "document"})
 otter_test("config", "app")
 
 -- Headless app loop (SDL dummy driver + pushed events).
-target("test_app")    set_kind("binary")
+target("test_app")
+    set_kind("binary")
     set_default(false)
     set_languages("c++23")
     add_deps("app")
@@ -34,6 +35,7 @@ target("test_app")    set_kind("binary")
     add_files("$(projectdir)/tests/app_test.cpp")
     add_tests("app")
     after_build(function (target)
+        os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
         import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
     end)
 

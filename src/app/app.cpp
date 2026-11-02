@@ -118,6 +118,16 @@ int App::run() {
   }
   update_title();
 
+  // built-in plugins ship next to the executable and load FIRST, so the
+  // user's init.lua overrides anything they define (OTTER_NO_PLUGIN is
+  // the test escape; a missing file means the pure-Emacs baseline)
+  if (std::getenv("OTTER_NO_PLUGIN") == nullptr) {
+    const std::string plugin = sdl::base_path() + "modal_vim.lua";
+    if (std::FILE *probe = std::fopen(plugin.c_str(), "rb")) {
+      std::fclose(probe);
+      load_plugin(plugin);
+    }
+  }
   // the user's init.lua mutates the same keymaps the defaults loaded
   // into (failures roll back inside; OTTER_NO_CONFIG is the test escape)
   if (std::getenv("OTTER_NO_CONFIG") == nullptr) {
@@ -375,6 +385,14 @@ void App::draw() {
   const std::string total = std::to_string(st.line_count) + " lines";
   const float status_y = layout_.status_top + (kStatusHeight - line_h) / 2.0f;
   backend_->draw_text(kMargin, status_y, pos, kStatusFg);
+  // mode indicator: whatever state is active names itself here — plugin
+  // modes get the badge for free (nothing shows in the pure-Emacs shape)
+  if (const auto *active = states_.active();
+      active != nullptr && !active->display_name.empty()) {
+    const float pos_w = backend_->measure_text(pos);
+    backend_->draw_text(kMargin + pos_w + 24.0f, status_y, active->display_name,
+                        kLineNoCurFg);
+  }
   const float total_w = backend_->measure_text(total);
   backend_->draw_text(static_cast<float>(window_->size().first) - kMargin -
                           total_w,
@@ -713,6 +731,16 @@ void App::setup_keymap() {
               [this] { editor_.move_doc_start(); });
   add_command("move_doc_end", "Move to the end of the document", "edit",
               [this] { editor_.move_doc_end(); });
+  add_command("extend_doc_start", "Extend selection to the document start",
+              "edit", [this] { editor_.move_doc_start(/*extend=*/true); });
+  add_command("extend_doc_end", "Extend selection to the document end", "edit",
+              [this] { editor_.move_doc_end(/*extend=*/true); });
+  add_command("select_line", "Mark whole lines from the cursor line (V)",
+              "edit", [this] { editor_.select_line(); });
+  add_command("select_charwise", "Mark by characters (v)", "edit",
+              [this] { editor_.select_charwise(); });
+  add_command("switch_back", "Return to the previous mode", "app",
+              [this] { states_.switch_back(); });
   add_command("delete_to_line_end",
               "Delete to end of line (join at end of line)", "edit",
               [this] { editor_.delete_to_line_end(); });
@@ -737,8 +765,6 @@ void App::setup_keymap() {
               });
   add_command("paste", "Paste the clipboard at the caret", "clipboard",
               [this] { editor_.on_text_input(sdl::clipboard_text()); });
-  add_command("yank_selection", "Copy the selection to the clipboard",
-              "clipboard", copy_to_clipboard);
   add_command("yank_line", "Copy the current line to the clipboard",
               "clipboard", [this] {
                 std::string text;
@@ -752,11 +778,6 @@ void App::setup_keymap() {
               [this] { editor_.delete_selection(); });
   add_command("clear_selection", "Drop the selection, keep the caret", "edit",
               [this] { editor_.clear_selection(); });
-  add_command("change_selection", "Delete the selection and return to typing",
-              "edit", [this] {
-                editor_.delete_selection();
-                states_.switch_to_none();
-              });
 
   // -- history ----------------------------------------------------------------
   add_command("undo", "Undo the last edit", "history",
@@ -796,54 +817,6 @@ void App::setup_keymap() {
   });
   add_command("exit_state", "Leave the active mode (back to typing)", "app",
               [this] { states_.switch_to_none(); });
-  add_command("append_and_exit", "Move right and return to typing", "app",
-              [this] {
-                editor_.on_key_action(editor::Key_action::right);
-                states_.switch_to_none();
-              });
-  add_command("switch_to:normal", "Enter normal mode", "app",
-              [this] { states_.switch_to("normal"); });
-
-  // -- vim state helpers: leave for typing as part of the motion ---------
-  add_command("append_line_end_and_exit", "A: append at end of line", "app",
-              [this] {
-                editor_.on_key_action(editor::Key_action::end);
-                states_.switch_to_none();
-              });
-  add_command("insert_line_start_and_exit", "I: insert at start of line", "app",
-              [this] {
-                editor_.on_key_action(editor::Key_action::home);
-                states_.switch_to_none();
-              });
-  add_command("open_line_below", "o: open a line below and type", "app",
-              [this] {
-                editor_.on_key_action(editor::Key_action::end);
-                editor_.on_text_input("\n");
-                states_.switch_to_none();
-              });
-  add_command("open_line_above", "O: open a line above and type", "app",
-              [this] {
-                editor_.on_key_action(editor::Key_action::home);
-                editor_.on_text_input("\n");
-                editor_.on_key_action(editor::Key_action::up);
-                states_.switch_to_none();
-              });
-  add_command("change_line", "cc: delete the line and type", "app", [this] {
-    editor_.delete_line();
-    states_.switch_to_none();
-  });
-  add_command("change_word", "cw: delete to next word and type", "app", [this] {
-    editor_.delete_word_forward();
-    states_.switch_to_none();
-  });
-  add_command("change_to_line_end", "C: delete to end of line and type", "app",
-              [this] {
-                editor_.delete_to_line_end();
-                states_.switch_to_none();
-              });
-  add_command("switch_to:visual", "Enter visual mode", "app",
-              [this] { states_.switch_to("visual"); });
-
   // -- M-x echo line
   // --------------------------------------------------------------
   // UTF-8 continuation-byte test for the query caret math
@@ -921,19 +894,9 @@ void App::setup_keymap() {
   add_command("mx_cancel", "M-x: dismiss without running", "app",
               [this] { states_.switch_back(); });
 
-  // -- state skeletons: normal, visual, mx — none active by default -----------
-  keymap::state::State normal;
-  normal.name = "normal";
-  normal.display_name = "NORMAL";
-  normal.text_input_policy = keymap::state::Text_input_policy::swallow;
-  states_.register_state(std::move(normal));
-
-  keymap::state::State visual;
-  visual.name = "visual";
-  visual.display_name = "VISUAL";
-  visual.text_input_policy = keymap::state::Text_input_policy::swallow;
-  states_.register_state(std::move(visual));
-
+  // -- state skeleton: only mx is engine-owned (the echo line mechanism).
+  // normal/insert/visual are PLUGIN territory — see plugins/modal_vim.lua.
+  // None is active by default: zero states is the pure-Emacs baseline.
   keymap::state::State mx;
   mx.name = "mx";
   mx.display_name = "M-x";
@@ -1135,6 +1098,10 @@ bool App::service_timers() {
     dirty = true;
   }
   return dirty;
+}
+
+bool App::load_plugin(const std::string &path) {
+  return load_config(path); // the same snapshot/rollback contract
 }
 
 bool App::load_config(const std::string &path) {

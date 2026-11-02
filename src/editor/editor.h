@@ -84,6 +84,32 @@ public:
   // Drop all cursor state (document replaced wholesale).
   void reset();
 
+  // -- modal command surface -------------------------------------------------
+  // The primitives behind the keymap's default bindings (w/b, gg/G, dd,
+  // ctrl-k, ...). Motions take extend like on_key_action; mutations are
+  // standalone undo groups.
+
+  // Vim w/b: to the next/previous word start. Word runs follow the
+  // double-click classifier; newlines count as separators.
+  bool move_word_forward(bool extend = false);
+  bool move_word_backward(bool extend = false);
+  bool move_doc_start(bool extend = false);
+  bool move_doc_end(bool extend = false);
+
+  // Ctrl-k: delete to end of line; at end of line, join the next line.
+  bool delete_to_line_end();
+  // dd: remove the whole line including its newline.
+  bool delete_line();
+  // dw: delete to the next word start, stopping at end of line.
+  bool delete_word_forward();
+  // yy: copy the whole line (with its newline unless it is the last).
+  bool yank_line(std::string &out);
+  // p: paste at the caret, or below the current line for line-wise text
+  // (anything ending in '\n'); the caret lands at the paste's start.
+  bool paste_after(std::string_view text);
+  // d/c on a selection: remove it (the mode exit is the command's job).
+  bool delete_selection();
+
   // -- selection ------------------------------------------------------------
 
   bool has_selection() const;
@@ -115,6 +141,12 @@ public:
   Editor_state state() const;
 
 private:
+  // Shared motion prologue: end the typing burst, and either extend the
+  // selection (anchor fixed) or collapse it.
+  void begin_move(bool extend);
+  // Byte of the next word start at or after `from` (move_word_forward's
+  // target); never past byte_length().
+  std::size_t word_forward_target(std::size_t from) const;
   // Remove the selection and place the caret at its start; false when
   // nothing is selected. Every mutating action funnels through here.
   bool erase_selection();

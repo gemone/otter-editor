@@ -1,5 +1,6 @@
 #include "editor/editor.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <string_view>
@@ -50,6 +51,20 @@ void place_cursor(Cursor &cursor, const document::Document &doc,
   const std::size_t line_start_char =
       doc.byte_to_char(doc.line_col_to_offset(line, 0));
   cursor.set(line, doc.byte_to_char(byte) - line_start_char);
+}
+
+// Word-motion variant of the classifier: a newline separates words rather
+// than forming a symbol run with its neighbors.
+Char_class motion_class(unsigned char c) {
+  return c == '\n' ? Char_class::space : classify(c);
+}
+
+// Byte at a global offset ('\0' past the end) — small reads keep word
+// motions independent of line bookkeeping.
+char byte_at(const document::Document &doc, std::size_t byte) {
+  if (byte >= doc.byte_length())
+    return '\0';
+  return doc.text_in_range(byte, byte + 1)[0];
 }
 
 } // namespace
@@ -203,41 +218,29 @@ bool Editor::on_triple_click(std::size_t byte_offset) {
 bool Editor::on_key_action(Key_action key, bool extend) {
   // movements: shift extends (anchor fixed at the selection start), plain
   // moves collapse; mutations route through erase_selection
-  const auto prepare_move = [&] {
-    close_group(); // moving ends the typing burst
-    if (extend) {
-      if (!selecting_) {
-        selecting_ = true;
-        anchor_ = cursor_;
-      }
-    } else {
-      selecting_ = false;
-    }
-  };
-
   switch (key) {
   case Key_action::left:
-    prepare_move();
+    begin_move(extend);
     cursor_.move_left(doc_);
     return true;
   case Key_action::right:
-    prepare_move();
+    begin_move(extend);
     cursor_.move_right(doc_);
     return true;
   case Key_action::up:
-    prepare_move();
+    begin_move(extend);
     cursor_.move_up(doc_);
     return true;
   case Key_action::down:
-    prepare_move();
+    begin_move(extend);
     cursor_.move_down(doc_);
     return true;
   case Key_action::home:
-    prepare_move();
+    begin_move(extend);
     cursor_.move_home();
     return true;
   case Key_action::end:
-    prepare_move();
+    begin_move(extend);
     cursor_.move_end(doc_);
     return true;
 
@@ -308,6 +311,195 @@ void Editor::reset() {
   collapse();
   undo_.clear();
   redo_.clear();
+}
+
+// -- modal command surface
+// -----------------------------------------------------
+
+void Editor::begin_move(bool extend) {
+  close_group(); // moving ends the typing burst
+  if (extend) {
+    if (!selecting_) {
+      selecting_ = true;
+      anchor_ = cursor_;
+    }
+  } else {
+    selecting_ = false;
+  }
+}
+
+std::size_t Editor::word_forward_target(std::size_t from) const {
+  const std::size_t len = doc_.byte_length();
+  std::size_t b = from;
+  if (b >= len)
+    return len;
+  // skip the run we are inside (or on), then the separators behind it
+  const Char_class start =
+      motion_class(static_cast<unsigned char>(byte_at(doc_, b)));
+  if (start != Char_class::space) {
+    while (b < len &&
+           motion_class(static_cast<unsigned char>(byte_at(doc_, b))) == start)
+      ++b;
+  }
+  while (b < len && motion_class(static_cast<unsigned char>(
+                        byte_at(doc_, b))) == Char_class::space)
+    ++b;
+  return b;
+}
+
+bool Editor::move_word_forward(bool extend) {
+  begin_move(extend);
+  place_cursor(cursor_, doc_, word_forward_target(cursor_.byte_offset(doc_)));
+  if (!selecting_)
+    anchor_ = cursor_;
+  return true;
+}
+
+bool Editor::move_word_backward(bool extend) {
+  begin_move(extend);
+  std::size_t b = cursor_.byte_offset(doc_);
+  if (b == 0)
+    return true;
+  --b;
+  // standing after separators: skip back over them, then over the run
+  if (motion_class(static_cast<unsigned char>(byte_at(doc_, b))) ==
+      Char_class::space) {
+    while (b > 0 && motion_class(static_cast<unsigned char>(
+                        byte_at(doc_, b))) == Char_class::space)
+      --b;
+  }
+  const Char_class cls =
+      motion_class(static_cast<unsigned char>(byte_at(doc_, b)));
+  while (b > 0 &&
+         motion_class(static_cast<unsigned char>(byte_at(doc_, b - 1))) == cls)
+    --b;
+  place_cursor(cursor_, doc_, b);
+  if (!selecting_)
+    anchor_ = cursor_;
+  return true;
+}
+
+bool Editor::move_doc_start(bool extend) {
+  begin_move(extend);
+  place_cursor(cursor_, doc_, 0);
+  if (!selecting_)
+    anchor_ = cursor_;
+  return true;
+}
+
+bool Editor::move_doc_end(bool extend) {
+  begin_move(extend);
+  place_cursor(cursor_, doc_, doc_.byte_length());
+  if (!selecting_)
+    anchor_ = cursor_;
+  return true;
+}
+
+bool Editor::delete_to_line_end() {
+  close_group();
+  if (erase_selection()) {
+    close_group();
+    return true;
+  }
+  const std::size_t byte = cursor_.byte_offset(doc_);
+  const auto [line, col] = doc_.offset_to_line_col(byte);
+  const std::size_t line_end =
+      doc_.byte_offset_of_line(line) + doc_.line_at(line).size();
+  if (byte < line_end) {
+    record(false, byte, doc_.text_in_range(byte, line_end));
+    doc_.erase(byte, line_end - byte);
+  } else if (line + 1 < doc_.line_count()) {
+    // at end of line: kill the newline, joining the next line
+    record(false, byte, "\n");
+    doc_.erase(byte, 1);
+  }
+  collapse();
+  close_group();
+  return true;
+}
+
+bool Editor::delete_line() {
+  close_group();
+  const std::size_t line = cursor_.line();
+  const bool has_next = line + 1 < doc_.line_count();
+  std::size_t first = doc_.byte_offset_of_line(line);
+  const std::size_t last =
+      has_next ? doc_.byte_offset_of_line(line + 1) : doc_.byte_length();
+  if (!has_next && line > 0)
+    --first; // removing the final line also eats the preceding newline
+  record(false, first, doc_.text_in_range(first, last));
+  doc_.erase(first, last - first);
+  if (has_next)
+    place_cursor(cursor_, doc_, first); // the line below took its place
+  else
+    cursor_.clamp(doc_); // keep the column on the new last line
+  collapse();
+  close_group();
+  return true;
+}
+
+bool Editor::delete_word_forward() {
+  close_group();
+  if (erase_selection()) {
+    close_group();
+    return true;
+  }
+  const std::size_t from = cursor_.byte_offset(doc_);
+  const auto [line, col] = doc_.offset_to_line_col(from);
+  const std::size_t line_end =
+      doc_.byte_offset_of_line(line) + doc_.line_at(line).size();
+  // dw stays on the line (Vim): clamp the word target to end-of-line
+  const std::size_t to = std::min(word_forward_target(from), line_end);
+  if (to > from) {
+    record(false, from, doc_.text_in_range(from, to));
+    doc_.erase(from, to - from);
+  } else if (from == line_end && line + 1 < doc_.line_count()) {
+    // nothing left on the line: join the next one
+    record(false, from, "\n");
+    doc_.erase(from, 1);
+  }
+  place_cursor(cursor_, doc_, from); // a join may have shifted the column
+  collapse();
+  close_group();
+  return true;
+}
+
+bool Editor::yank_line(std::string &out) {
+  close_group(); // a copy is a cursor-adjacent action, not a typing burst
+  const std::size_t line = cursor_.line();
+  const std::size_t first = doc_.byte_offset_of_line(line);
+  const std::size_t last = line + 1 < doc_.line_count()
+                               ? doc_.byte_offset_of_line(line + 1)
+                               : doc_.byte_length();
+  out = doc_.text_in_range(first, last);
+  return true;
+}
+
+bool Editor::paste_after(std::string_view text) {
+  if (text.empty())
+    return false;
+  close_group();
+  if (text.back() != '\n')
+    return on_text_input(text); // char-wise: replace selection at the caret
+  // line-wise: open a line below and paste; the caret rides its start
+  const std::size_t line = cursor_.line();
+  const std::size_t at = line + 1 < doc_.line_count()
+                             ? doc_.byte_offset_of_line(line + 1)
+                             : doc_.byte_length();
+  record(true, at, std::string(text));
+  doc_.insert(at, text);
+  place_cursor(cursor_, doc_, at);
+  collapse();
+  close_group();
+  return true;
+}
+
+bool Editor::delete_selection() {
+  close_group();
+  if (!erase_selection())
+    return false;
+  close_group();
+  return true;
 }
 
 // -- selection ---------------------------------------------------------------

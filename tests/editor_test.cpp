@@ -501,6 +501,187 @@ TEST_CASE("undo: a new edit clears the redo stack; reset clears history") {
   CHECK_FALSE(editor.redo());
 }
 
+TEST_CASE("word motions: w/b hop word, symbol and separator runs") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "foo bar_baz; 第二行");
+  editor.on_click(0);
+  editor.move_word_forward();
+  compare(editor, "foo bar_baz; 第二行", 4); // -> bar_baz
+  editor.move_word_forward();
+  compare(editor, "foo bar_baz; 第二行", 11); // -> ';'
+  editor.move_word_forward();
+  compare(editor, "foo bar_baz; 第二行", 13); // -> 第二行 (wide run)
+  editor.move_word_forward();
+  compare(editor, "foo bar_baz; 第二行", 22); // doc end
+
+  editor.move_word_backward();
+  compare(editor, "foo bar_baz; 第二行", 13); // back to 第二行
+  editor.move_word_backward();
+  compare(editor, "foo bar_baz; 第二行", 11); // back to ';'
+  editor.move_word_backward();
+  compare(editor, "foo bar_baz; 第二行", 4);
+  editor.move_word_backward();
+  compare(editor, "foo bar_baz; 第二行", 0);
+  editor.move_word_backward(); // clamped at doc start
+  compare(editor, "foo bar_baz; 第二行", 0);
+}
+
+TEST_CASE("word motions treat newlines as separators") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "one\ntwo");
+  editor.on_click(0);
+  editor.move_word_forward();
+  compare(editor, "one\ntwo", 4); // start of "two", not stuck on '\n'
+  editor.move_word_backward();
+  compare(editor, "one\ntwo", 0);
+
+  // blank lines between words are skipped entirely
+  doc.erase(3, 1);
+  doc.insert(3, "\n\n\n");
+  editor.on_click(0);
+  editor.move_word_forward();
+  compare(editor, "one\n\n\ntwo", 6);
+}
+
+TEST_CASE("word motions extend the selection when asked") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha beta");
+  editor.on_click(0);
+  editor.move_word_forward(/*extend=*/true);
+  CHECK(editor.has_selection());
+  CHECK(editor.selection_range() == std::pair<std::size_t, std::size_t>(0, 6));
+  editor.move_word_forward(); // plain move collapses
+  CHECK_FALSE(editor.has_selection());
+}
+
+TEST_CASE("doc motions: gg/G, with extend anchoring") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "a\nb\nc");
+  editor.on_click(4); // (2,0) "c"
+  editor.move_doc_start();
+  compare(editor, "a\nb\nc", 0);
+  editor.move_doc_end();
+  compare(editor, "a\nb\nc", 5);
+  editor.move_doc_start(/*extend=*/true);
+  CHECK(editor.selection_range() == std::pair<std::size_t, std::size_t>(0, 5));
+}
+
+TEST_CASE("delete_to_line_end: kills the tail, joins at end of line") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\nbeta");
+  editor.on_click(2); // after "al"
+  CHECK(editor.delete_to_line_end());
+  compare(editor, "al\nbeta", 2);
+
+  CHECK(editor.delete_to_line_end()); // at EOL: join the next line
+  compare(editor, "albeta", 2);
+
+  CHECK(editor.undo()); // join rolled back
+  compare(editor, "al\nbeta", 2);
+  CHECK(editor.undo()); // tail kill rolled back
+  compare(editor, "alpha\nbeta", 2);
+
+  // a selection is consumed wholesale
+  editor.on_click(0);
+  editor.on_click(5, /*extend=*/true);
+  CHECK(editor.delete_to_line_end());
+  compare(editor, "\nbeta", 0);
+}
+
+TEST_CASE("delete_line removes the line with its newline, from anywhere") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "one\ntwo\nthree");
+  editor.on_click(5); // middle of "two"
+  CHECK(editor.delete_line());
+  compare(editor, "one\nthree", 4); // caret at the merged line's start
+
+  CHECK(editor.delete_line()); // now the LAST line: no trailing newline
+  compare(editor, "one", 0);
+
+  CHECK(editor.undo());
+  compare(editor, "one\nthree", 4);
+  CHECK(editor.undo());
+  // back to the original, caret restored to where dd started (the click)
+  compare(editor, "one\ntwo\nthree", 5);
+
+  // peel all three lines away, ending with the only line in the doc
+  CHECK(editor.delete_line()); // "two"
+  compare(editor, "one\nthree", 4);
+  CHECK(editor.delete_line()); // "three" (last line, no trailing newline)
+  compare(editor, "one", 0);
+  CHECK(editor.delete_line()); // the only line
+  compare(editor, "", 0);
+  CHECK(doc.line_count() == 1);
+}
+
+TEST_CASE("delete_word_forward stays on the line, joins at end of line") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "foo bar\nbaz");
+  editor.on_click(4); // start of "bar"
+  CHECK(editor.delete_word_forward());
+  compare(editor, "foo \nbaz", 4); // Vim dw: trailing space stays
+
+  CHECK(editor.delete_word_forward()); // nothing left: join next line
+  compare(editor, "foo baz", 4);
+  CHECK(editor.undo());
+  compare(editor, "foo \nbaz", 4);
+}
+
+TEST_CASE("yank_line copies with the newline, paste_after is line-wise") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "one\ntwo");
+  editor.on_click(0);
+  std::string line;
+  CHECK(editor.yank_line(line));
+  CHECK(line == "one\n");
+
+  // line-wise paste opens a line BELOW the current one (line 0)
+  CHECK(editor.paste_after(line));
+  compare(editor, "one\none\ntwo", 4); // caret at the pasted line's start
+  CHECK(doc.line_count() == 3);
+
+  // the last line has no trailing newline, so its yank is bare
+  editor.on_click(8); // line 2, "two"
+  std::string tail;
+  CHECK(editor.yank_line(tail));
+  CHECK(tail == "two");
+}
+
+TEST_CASE("char-wise paste replaces the selection at the caret") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "hello world");
+  editor.on_click(6);
+  editor.on_click(11, /*extend=*/true); // "world"
+  CHECK(editor.paste_after("there"));
+  compare(editor, "hello there", 11);
+  CHECK(editor.undo());
+  // undo restores the caret where it stood when the edit began (the
+  // selection's live end), matching the established group convention
+  compare(editor, "hello world", 11);
+}
+
+TEST_CASE("delete_selection removes an active selection only") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "keep this");
+  editor.on_click(5);
+  editor.on_click(9, /*extend=*/true);
+  CHECK(editor.delete_selection());
+  compare(editor, "keep ", 5);
+  CHECK_FALSE(editor.delete_selection()); // nothing left to delete
+  CHECK(editor.undo());
+  compare(editor, "keep this", 9);
+}
+
 TEST_CASE("fuzzy against string shadow") {
   Document doc;
   Editor editor(doc);

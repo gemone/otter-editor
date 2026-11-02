@@ -89,12 +89,26 @@ public:
   // ctrl-k, ...). Motions take extend like on_key_action; mutations are
   // standalone undo groups.
 
-  // Vim w/b: to the next/previous word start. Word runs follow the
-  // double-click classifier; newlines count as separators.
+  // Vim w/b/e: word starts, and word ends (the char BEFORE the next
+  // separator run). Word runs follow the double-click classifier;
+  // newlines count as separators.
   bool move_word_forward(bool extend = false);
   bool move_word_backward(bool extend = false);
+  bool move_word_end(bool extend = false);
   bool move_doc_start(bool extend = false);
   bool move_doc_end(bool extend = false);
+
+  // ^: first non-blank of the line (col 0 on an all-blank line).
+  bool move_line_smart_start(bool extend = false);
+  // P: paste char-wise before the caret / line-wise a line above
+  // (the mirror of paste_after; line-wise text still rides its start).
+  bool paste_before(std::string_view text);
+  // J: join the next line into this one (the newline and its leading
+  // blanks go; one space separates the halves unless one side ends/starts
+  // with blank). A final-line join is a no-op.
+  bool join_lines();
+  // X's mark: the char before the caret, no wrap past column 0.
+  bool select_char_backward();
 
   // Ctrl-k: delete to end of line; at end of line, join the next line.
   bool delete_to_line_end();

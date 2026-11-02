@@ -43,6 +43,10 @@ public:
   // legitimate state until the next caret move or edit.
   void ensure_cursor_visible(std::size_t line);
 
+  // Keep the caret line in the middle band of the view (vim zz); clamps
+  // like everything else, so short documents stay at 0.
+  void center_on(std::size_t line);
+
   std::size_t first_line() const { return first_line_; }
   std::size_t visible_rows() const { return visible_rows_; }
 

@@ -34,6 +34,9 @@ otter.state.define("normal", {
   l = "move_char_right",
   w = "move_word_forward",
   b = "move_word_backward",
+  e = "move_word_end",
+  E = "move_word_end", -- v1: same run classification (no punct-split)
+  ["^"] = "move_line_smart_start",
   ["0"] = "move_line_start",
   ["$"] = "move_line_end",
   g = { g = "move_doc_start" },
@@ -83,6 +86,7 @@ otter.state.define("normal", {
   end,
 
   x = cut_with("select_char_forward"),
+  X = cut_with("select_char_backward"),
   d = {
     d = cut_with("select_line"),
     w = cut_with("extend_word_forward"),
@@ -91,6 +95,11 @@ otter.state.define("normal", {
   y = { y = "yank_line" },
   Y = "yank_line",
   p = "paste_after",
+  P = "paste_before",
+  J = "join_lines",
+  ["ctrl-d"] = "scroll_half_down",
+  ["ctrl-u"] = "scroll_half_up",
+  z = { z = "view_center" },
   u = "undo",
   ["ctrl-r"] = "redo",
 
@@ -133,6 +142,8 @@ otter.state.define("visual", {
   l = "extend_char_right",
   w = "extend_word_forward",
   b = "extend_word_backward",
+  e = "extend_word_end",
+  ["^"] = "extend_line_smart_start",
   ["0"] = "move_line_start",
   ["$"] = "move_line_end",
   g = { g = "extend_doc_start" },

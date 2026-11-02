@@ -63,7 +63,6 @@ public:
   bool load_plugin(const std::string &path);
 
   // Config-facing knobs (also handy for tests).
-  void set_pending_timeout_ms(std::uint32_t ms) { pending_timeout_ms_ = ms; }
   void set_which_key(bool enabled, std::uint32_t delay_ms) {
     which_key_enabled_ = enabled;
     which_key_delay_ms_ = delay_ms;
@@ -169,7 +168,6 @@ private:
   keymap::Keymap base_keymap_;
   keymap::state::StateRegistry states_;
   std::uint32_t pending_since_ = 0;
-  std::uint32_t pending_timeout_ms_ = 500;
   // One-shot: the next text_input dies because its key_down was consumed
   // by the keymap layer (a sequence that matched or died, or a bound bare
   // printable). Real SDL pairs every printable press with a text_input —

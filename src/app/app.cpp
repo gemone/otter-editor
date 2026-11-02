@@ -732,6 +732,22 @@ void App::setup_keymap() {
   add_command("extend_word_backward",
               "Extend selection to the previous word start", "edit",
               [this] { editor_.move_word_backward(/*extend=*/true); });
+  add_command("move_word_end", "Move to the end of the word", "edit",
+              [this] { editor_.move_word_end(); });
+  add_command("extend_word_end", "Extend selection to the word end", "edit",
+              [this] { editor_.move_word_end(/*extend=*/true); });
+  add_command("move_line_smart_start", "Move to the line's first non-blank",
+              "edit", [this] { editor_.move_line_smart_start(); });
+  add_command("extend_line_smart_start",
+              "Extend selection to the line's first non-blank", "edit",
+              [this] { editor_.move_line_smart_start(/*extend=*/true); });
+  add_command("paste_before", "Paste before the caret / a line above",
+              "clipboard",
+              [this] { editor_.paste_before(sdl::clipboard_text()); });
+  add_command("join_lines", "Join the next line into this one", "edit",
+              [this] { editor_.join_lines(); });
+  add_command("select_char_backward", "Mark the character before the caret",
+              "edit", [this] { editor_.select_char_backward(); });
   add_command("move_doc_start", "Move to the start of the document", "edit",
               [this] { editor_.move_doc_start(); });
   add_command("move_doc_end", "Move to the end of the document", "edit",
@@ -748,6 +764,16 @@ void App::setup_keymap() {
               [this] { editor_.select_char_forward(); });
   add_command("switch_back", "Return to the previous mode", "app",
               [this] { states_.switch_back(); });
+  add_command(
+      "scroll_half_up", "Scroll the view half a page up", "view", [this] {
+        viewport_.scroll_by(-static_cast<int>(viewport_.visible_rows() / 2));
+      });
+  add_command(
+      "scroll_half_down", "Scroll the view half a page down", "view", [this] {
+        viewport_.scroll_by(static_cast<int>(viewport_.visible_rows() / 2));
+      });
+  add_command("view_center", "Keep the cursor line centered in the view",
+              "view", [this] { viewport_.center_on(editor_.cursor().line()); });
   add_command("delete_to_line_end",
               "Delete to end of line (join at end of line)", "edit",
               [this] { editor_.delete_to_line_end(); });
@@ -1094,14 +1120,11 @@ bool App::service_timers() {
   const std::uint32_t now = sdl::ticks_ms();
   bool dirty = false;
 
-  if (keymap::Keymap *km = pending_keymap()) {
-    if (now - pending_since_ >= pending_timeout_ms_) {
-      if (const auto cmd = km->resolve_on_timeout())
-        execute(*cmd);
-      km->reset_pending();
-      dirty = true;
-    }
-  }
+  // No timers kill a pending sequence any more: a prefix key has exactly
+  // one meaning (binding OR prefix, never both — ruling 4), so there is
+  // no ambiguity to resolve by timeout. A pending lives until its next
+  // key, an escape, or a mode switch; which-key stays up the whole time.
+  (void)now;
 
   const bool want_panel = which_key_enabled_ && pending_keymap() != nullptr &&
                           now - pending_since_ >= which_key_delay_ms_;

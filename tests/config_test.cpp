@@ -182,17 +182,16 @@ error("intentional failure")
   CHECK(bound_command(app, "ctrl-a") == "move_line_start");
 }
 
-TEST_CASE("config knobs: timeouts and mx settings take effect") {
+TEST_CASE("config knobs: which-key settings take effect") {
   REQUIRE(g_dummy_env);
   App app;
   const std::string path = write_config("knobs", R"lua(
-otter.keymap.set_timeout(250)
 otter.keymap.set_which_key(false, 100)
 otter.mx.set_max_visible(3)
 )lua");
   REQUIRE(app.load_config(path));
-  // no crash, no visible state change — these setters are exercised end
-  // to end by the timeout/panel logic; here we only prove they bind
+  // no crash, no visible state change — the setters are exercised end
+  // to end by the panel logic; here we only prove they bind
   CHECK(app.commands().find_by_name("save_file") != nullptr);
 }
 

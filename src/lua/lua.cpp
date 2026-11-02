@@ -416,8 +416,6 @@ void Binder::register_api() {
     app.set_which_key(
         enabled, delay.is<std::uint32_t>() ? delay.as<std::uint32_t>() : 300);
   });
-  km.set_function("set_timeout",
-                  [this](std::uint32_t ms) { app.set_pending_timeout_ms(ms); });
 
   // otter.state
   sol::table st = otter["state"].get_or_create<sol::table>();

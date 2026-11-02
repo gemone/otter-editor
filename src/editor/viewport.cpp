@@ -93,6 +93,16 @@ void Viewport::scroll_by(int lines) {
   }
 }
 
+void Viewport::center_on(std::size_t line) {
+  // clamp inside [0, max_first] like everything else; a short document
+  // naturally clamps to 0
+  const std::size_t rows = visible_rows_;
+  const std::size_t max_first =
+      doc_.line_count() > rows ? doc_.line_count() - rows : 0;
+  const std::size_t want = line > rows / 2 ? line - rows / 2 : 0;
+  first_line_ = std::min(want, max_first);
+}
+
 void Viewport::ensure_cursor_visible(std::size_t line) {
   if (line < first_line_)
     first_line_ = line;

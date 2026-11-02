@@ -76,6 +76,37 @@ Char_class motion_class(unsigned char c) {
   return c == '\n' ? Char_class::space : classify(c);
 }
 
+// Byte of the last char of the word run ending at or before `from`
+// (vim e). Bytes past the doc end clamp to the last char.
+std::size_t word_end_target(const document::Document &doc, std::size_t from) {
+  const std::size_t len = doc.byte_length();
+  if (len == 0)
+    return 0;
+  std::size_t b = std::min(from + 1, len); // e moves off the current char
+  b = std::min(b, len);
+  // skip separators ahead, then ride the word run to its last byte
+  while (b < len && motion_class(static_cast<unsigned char>(doc.byte_at(b))) ==
+                        Char_class::space)
+    ++b;
+  while (b + 1 < len &&
+         motion_class(static_cast<unsigned char>(doc.byte_at(b + 1))) ==
+             motion_class(static_cast<unsigned char>(doc.byte_at(b))))
+    ++b;
+  return std::min(b, len - 1);
+}
+
+// Byte of the line's first non-blank char (vim ^); col 0 when the line
+// is all blank.
+std::size_t line_smart_start_of(const document::Document &doc,
+                                std::size_t line) {
+  const std::size_t first = doc.byte_offset_of_line(line);
+  const std::string text = doc.line_at(line);
+  std::size_t col = 0;
+  while (col < text.size() && (text[col] == ' ' || text[col] == '\t'))
+    ++col;
+  return first + col;
+}
+
 } // namespace
 
 // -- Cursor -----------------------------------------------------------------
@@ -396,6 +427,80 @@ bool Editor::move_word_backward(bool extend) {
          motion_class(static_cast<unsigned char>(doc_.byte_at(b - 1))) == cls)
     --b;
   move_to(b, extend);
+  return true;
+}
+
+bool Editor::move_word_end(bool extend) {
+  move_to(word_end_target(doc_, cursor_.byte_offset(doc_)), extend);
+  return true;
+}
+
+bool Editor::move_line_smart_start(bool extend) {
+  move_to(line_smart_start_of(doc_, cursor_.line()), extend);
+  return true;
+}
+
+bool Editor::paste_before(std::string_view text) {
+  if (text.empty())
+    return false;
+  close_group();
+  if (text.back() != '\n')
+    return on_text_input(text); // char-wise: at the caret (before it)
+  // line-wise: open a line ABOVE and paste; the caret rides its start
+  const std::size_t at = doc_.byte_offset_of_line(cursor_.line());
+  record(true, at, std::string(text));
+  doc_.insert(at, text);
+  place_cursor(cursor_, doc_, at);
+  collapse();
+  close_group();
+  return true;
+}
+
+bool Editor::join_lines() {
+  close_group();
+  const std::size_t line = cursor_.line();
+  if (line + 1 >= doc_.line_count())
+    return false; // nothing below to join
+  const std::size_t this_end = line_end_of(doc_, line);
+  const std::size_t next_start = doc_.byte_offset_of_line(line + 1);
+  const std::string next = doc_.line_at(line + 1);
+  std::size_t blanks = 0;
+  while (blanks < next.size() && (next[blanks] == ' ' || next[blanks] == '\t'))
+    ++blanks;
+  // one separating space unless this side already ends in blank or the
+  // next line is blank (its indentation dies with the newline either way)
+  std::string seam;
+  const std::string this_line = doc_.line_at(line);
+  const std::string next_body = next.substr(blanks);
+  if (!next_body.empty() && !this_line.empty() && this_line.back() != ' ' &&
+      this_line.back() != '\t')
+    seam = " ";
+  const std::size_t erase_from = this_end;
+  const std::size_t erase_to = next_start + blanks;
+  record(false, erase_from, doc_.text_in_range(erase_from, erase_to));
+  doc_.erase(erase_from, erase_to - erase_from);
+  if (!seam.empty()) {
+    record(true, erase_from, seam);
+    doc_.insert(erase_from, seam);
+  }
+  place_cursor(cursor_, doc_, erase_from + seam.size());
+  collapse();
+  close_group();
+  return true;
+}
+
+bool Editor::select_char_backward() {
+  close_group();
+  linewise_ = false;
+  const std::size_t byte = cursor_.byte_offset(doc_);
+  const auto [line, col] = doc_.offset_to_line_col(byte);
+  if (byte <= doc_.byte_offset_of_line(line))
+    return false; // nothing behind on this line (Vim X at BOL)
+  const std::size_t prev = doc_.char_to_byte(doc_.byte_to_char(byte) - 1);
+  anchor_.set(line, doc_.byte_to_char(prev) -
+                        doc_.byte_to_char(doc_.line_col_to_offset(line, 0)));
+  place_cursor(cursor_, doc_, byte); // caret stays; anchor moves back
+  selecting_ = true;
   return true;
 }
 

@@ -723,6 +723,42 @@ TEST_CASE("save point: undo/redo walks back to and past the mark") {
   CHECK_FALSE(editor.at_saved_position());
 }
 
+TEST_CASE("word end, smart start, P paste, J join, X mark") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "  alpha beta  \n  gamma\n");
+  editor.on_click(2); // inside "alpha"
+
+  editor.move_word_end();
+  compare(editor, "  alpha beta  \n  gamma\n", 6); // end of "alpha"
+  editor.move_word_end();
+  compare(editor, "  alpha beta  \n  gamma\n", 11); // end of "beta"
+
+  editor.move_line_smart_start();
+  compare(editor, "  alpha beta  \n  gamma\n", 2); // ^ of line 0
+
+  doc.erase(0, doc.byte_length());
+  doc.insert(0, "one\n  two\nthree");
+  editor.on_click(3); // end of "one"
+  editor.join_lines();
+  compare(editor, "one two\nthree", 4); // caret at the seam
+
+  editor.paste_before("pre"); // char-wise: before the caret
+  compare(editor, "one pretwo\nthree", 7);
+
+  editor.on_click(12);        // start of "three"
+  editor.paste_before("L\n"); // line-wise: opens ABOVE, caret at start
+  compare(editor, "one pretwo\nL\nthree", 11);
+
+  editor.on_click(18); // after the final 'e'
+  editor.select_char_backward();
+  CHECK(editor.selection_range() ==
+        std::pair<std::size_t, std::size_t>(17, 18)); // that 'e'
+  std::string cut;
+  editor.cut_selection(cut);
+  CHECK(cut == "e");
+}
+
 TEST_CASE("fuzzy against string shadow") {
   Document doc;
   Editor editor(doc);

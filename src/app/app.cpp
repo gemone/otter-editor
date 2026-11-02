@@ -863,6 +863,11 @@ void App::setup_keymap() {
               [this] { mx_.caret = 0; });
   add_command("mx_end", "M-x: query caret to end", "app",
               [this] { mx_.caret = mx_.query.size(); });
+  add_command("mx_kill_to_end", "M-x: erase from the caret to the end", "app",
+              [this] {
+                mx_.query.erase(mx_.caret);
+                mx_refilter();
+              });
   add_command("mx_prev", "M-x: previous candidate", "app", [this] {
     if (mx_.selected > 0)
       --mx_.selected;

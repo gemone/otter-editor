@@ -944,3 +944,30 @@ TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
   CHECK(app.states().active_name() == "normal");
   CHECK(app.viewport().first_line() == 0); // the body never moved
 }
+
+TEST_CASE("mx speaks the base vocabulary: C-n/C-p drive the candidates") {
+  REQUIRE(g_dummy_env);
+  const std::string path = "/tmp/otter_mx_vocab.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abc\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  // caret to (0,2): C-f twice, then open the palette
+  otter::sdl::push_ctrl_key('f');
+  otter::sdl::push_ctrl_key('f');
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("delete_char"); // [delete_char_back, _fwd]
+  otter::sdl::push_ctrl_key('n');             // select _FWD (index 1)
+  otter::sdl::push_key(Key::enter);           // run it (dirties the doc)
+  push_save(); // the close guard then lets quit through
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // _fwd removes the 'c' UNDER the caret; the list's first entry
+  // (delete_char_back) would have removed 'b' leaving "ac"
+  CHECK(full_text(app.document()) == "ab\n");
+  CHECK(app.editor().cursor().char_col() == 2);
+}

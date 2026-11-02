@@ -112,18 +112,29 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"visual", "d", "delete_selection"},
     {"visual", "c", "change_selection"},
 
-    // ---- mx: the echo-line keymap ----------------------------------------
+    // ---- mx: the echo line speaks the SAME vocabulary as base ------------
+    // C-n/C-p pick candidates, C-f/b/a/e ride the query caret, C-d and
+    // C-k edit it — the Emacs chords an echo line must answer to, with
+    // the arrows as their plain-key aliases.
     {"mx", "<up>", "mx_prev"},
     {"mx", "<down>", "mx_next"},
+    {"mx", "ctrl-n", "mx_next"},
+    {"mx", "ctrl-p", "mx_prev"},
     {"mx", "<ret>", "mx_confirm"},
     {"mx", "<esc>", "mx_cancel"},
     {"mx", "ctrl-g", "mx_cancel"},
     {"mx", "<bspc>", "mx_backspace"},
     {"mx", "<del>", "mx_delete"},
+    {"mx", "ctrl-d", "mx_delete"},
+    {"mx", "ctrl-k", "mx_kill_to_end"},
     {"mx", "<left>", "mx_left"},
     {"mx", "<right>", "mx_right"},
+    {"mx", "ctrl-f", "mx_right"},
+    {"mx", "ctrl-b", "mx_left"},
     {"mx", "<home>", "mx_home"},
     {"mx", "<end>", "mx_end"},
+    {"mx", "ctrl-a", "mx_home"},
+    {"mx", "ctrl-e", "mx_end"},
 };
 
 } // namespace otter::keymap

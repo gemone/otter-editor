@@ -1,5 +1,7 @@
 #include "syntax/syntax.h"
 
+#include "platform/config.h"
+
 // The dynamic-loading path is POSIX-only; Windows builds compile but stay
 // embedded-grammar-only (the registry compiled into the binary).
 #ifndef _WIN32
@@ -7,7 +9,6 @@
 #endif
 
 #include <algorithm>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -32,10 +33,10 @@ void lib_close(void *) {}
 
 // Search roots shared by the query and grammar-library lookups: an env-var
 // override, the executable's directory, then the working directory.
-std::vector<std::filesystem::path> candidate_roots(const char *env_var) {
+std::vector<std::filesystem::path> candidate_roots(const char *env_name) {
   std::vector<std::filesystem::path> roots;
-  if (const char *env = std::getenv(env_var))
-    roots.emplace_back(env);
+  if (auto env = platform::env_var(env_name))
+    roots.emplace_back(*env);
 #ifndef _WIN32
   std::error_code ec;
   const auto exe = std::filesystem::canonical("/proc/self/exe", ec);

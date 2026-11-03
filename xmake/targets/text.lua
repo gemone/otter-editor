@@ -91,7 +91,7 @@ option_end()
 target("syntax")
     set_kind("static")
     set_languages("c++23")
-    add_deps("document")
+    add_deps("document", "platform")
     add_options("static-grammars")
     -- runtime lib header + the grammar libs (link info propagates to the
     -- binaries that link syntax; the registry references their symbols)

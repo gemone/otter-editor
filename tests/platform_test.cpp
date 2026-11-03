@@ -14,6 +14,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -83,6 +84,23 @@ TEST_CASE("OTTER_DATA_DIR and OTTER_CACHE_DIR override too") {
   set_env("OTTER_DATA_DIR", "");
   set_env("OTTER_CACHE_DIR", kOverride);
   CHECK(otter::platform::cache_dir() == fs::path{kOverride});
+}
+
+TEST_CASE("env_var: set, empty and unset") {
+  reset_env();
+  CHECK_FALSE(otter::platform::env_var("OTTER_TEST_ENV").has_value());
+  set_env("OTTER_TEST_ENV", "value");
+  CHECK(otter::platform::env_var("OTTER_TEST_ENV") ==
+        std::optional<std::string>("value"));
+#ifndef _WIN32
+  // POSIX keeps an explicitly empty value; the Windows API reports it as
+  // unset (and _putenv_s removes it), so this shape is POSIX-only. The
+  // helper's "" means unset, hence the raw setenv here.
+  ::setenv("OTTER_TEST_ENV", "", 1);
+  CHECK(otter::platform::env_var("OTTER_TEST_ENV") ==
+        std::optional<std::string>(""));
+#endif
+  set_env("OTTER_TEST_ENV", "");
 }
 
 TEST_CASE("ensure_dir creates nested directories") {

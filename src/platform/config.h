@@ -11,6 +11,8 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
+#include <string>
 #include <system_error>
 
 namespace otter::platform {
@@ -25,6 +27,13 @@ namespace otter::platform {
 std::filesystem::path config_dir();
 std::filesystem::path data_dir();
 std::filesystem::path cache_dir();
+
+// An environment variable's value as UTF-8; nullopt when unset. Uses the
+// W-API on Windows so non-ASCII values survive, getenv on POSIX. On POSIX
+// an explicitly empty value is still a value (""); the Windows API cannot
+// represent that and reports it as unset, so callers must treat "" and
+// nullopt alike.
+std::optional<std::string> env_var(const char *name);
 
 // Shared implementation helper (both posix/ and win32/ use it):
 // weakly canonicalize so relative paths from the environment resolve

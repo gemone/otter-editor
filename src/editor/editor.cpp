@@ -659,7 +659,12 @@ std::pair<std::size_t, std::size_t> Editor::selection_range() const {
   if (linewise_) {
     // whole lines from the anchor's line through the caret's line,
     // trailing newline included (Vd deletes the lines, Vy copies them)
-    const auto [lo, hi] = std::minmax(anchor_.line(), cursor_.line());
+    // minmax would return references to the temporaries anchor_.line()
+    // and cursor_.line() hand back; materialize before ordering.
+    const std::size_t a = anchor_.line();
+    const std::size_t c = cursor_.line();
+    const std::size_t lo = std::min(a, c);
+    const std::size_t hi = std::max(a, c);
     return {line_span(doc_, lo).first, line_span(doc_, hi).second};
   }
   const std::size_t a = anchor_.byte_offset(doc_);

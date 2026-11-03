@@ -36,6 +36,11 @@ std::filesystem::path resolve_dir(const char *otter_env, const char *xdg_env,
 
 } // namespace
 
+std::optional<std::string> env_var(const char *name) {
+  const char *v = std::getenv(name);
+  return v ? std::optional<std::string>(v) : std::nullopt;
+}
+
 std::filesystem::path config_dir() {
   return resolve_dir("OTTER_CONFIG_DIR", "XDG_CONFIG_HOME", ".config", "otter");
 }

@@ -5,9 +5,9 @@
 #include "render/render.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,8 +41,8 @@ std::string fallback_font_path() { return {}; }
 // outright; otherwise the platform config dir + init.lua.
 // OTTER_NO_CONFIG disables auto-loading for tests.
 std::string default_config_path() {
-  if (const char *custom = std::getenv("OTTER_CONFIG"))
-    return custom;
+  if (auto custom = platform::env_var("OTTER_CONFIG"))
+    return *custom;
   const std::filesystem::path dir = platform::config_dir();
   return dir.empty() ? std::string() : (dir / "init.lua").string();
 }
@@ -127,16 +127,14 @@ int App::run() {
   // built-in plugins ship next to the executable and load FIRST, so the
   // user's init.lua overrides anything they define (OTTER_NO_PLUGIN is
   // the test escape; a missing file means the pure-Emacs baseline)
-  if (std::getenv("OTTER_NO_PLUGIN") == nullptr) {
+  if (!platform::env_var("OTTER_NO_PLUGIN")) {
     const std::string plugin = sdl::base_path() + "modal_vim.lua";
-    if (std::FILE *probe = std::fopen(plugin.c_str(), "rb")) {
-      std::fclose(probe);
+    if (std::ifstream probe(plugin, std::ios::binary); probe)
       load_plugin(plugin);
-    }
   }
   // the user's init.lua mutates the same keymaps the defaults loaded
   // into (failures roll back inside; OTTER_NO_CONFIG is the test escape)
-  if (std::getenv("OTTER_NO_CONFIG") == nullptr) {
+  if (!platform::env_var("OTTER_NO_CONFIG")) {
     const std::string cfg = default_config_path();
     if (!cfg.empty())
       load_config(cfg);

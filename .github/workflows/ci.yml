@@ -24,6 +24,10 @@ jobs:
         with:
           path: ~/.xmake/packages
           key: xmake-pkg-${{ runner.os }}-v1
+      # The tree-sitter grammar packages regenerate their parser from
+      # grammar.json when built from source, which needs the CLI.
+      - name: Install tree-sitter CLI
+        run: npm install -g tree-sitter-cli
       - name: Build
         run: |
           xmake f -y
@@ -34,9 +38,9 @@ jobs:
     runs-on: windows-2022
     env:
       XMAKE_DOWNLOADER: curl
-    defaults:
-      run:
-        shell: bash
+    # Default pwsh on purpose: a bash/MSYS shell makes xmake detect the
+    # msys platform, which then compiles packages with -fPIC against the
+    # MSVC target and fails.
     steps:
       - uses: actions/checkout@v4
       - uses: xmake-io/github-action-setup-xmake@v1
@@ -47,6 +51,10 @@ jobs:
         with:
           path: ~/.xmake/packages
           key: xmake-pkg-${{ runner.os }}-v1
+      # The tree-sitter grammar packages regenerate their parser from
+      # grammar.json when built from source, which needs the CLI.
+      - name: Install tree-sitter CLI
+        run: npm install -g tree-sitter-cli
       - name: Build
         run: |
           xmake f -y
@@ -67,6 +75,10 @@ jobs:
         with:
           path: ~/.xmake/packages
           key: xmake-pkg-${{ runner.os }}-v1
+      # The tree-sitter grammar packages regenerate their parser from
+      # grammar.json when built from source, which needs the CLI.
+      - name: Install tree-sitter CLI
+        run: npm install -g tree-sitter-cli
       - name: Build
         run: |
           xmake f -y

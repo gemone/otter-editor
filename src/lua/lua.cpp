@@ -232,7 +232,7 @@ void Binder::bind_state_spec(const std::string &name, sol::table spec) {
   // the settings list IS the reserved-name list: erase then flatten,
   // so the classifier and the reserved knowledge live exactly once
   for (const std::string_view setting : k_state_settings)
-    spec.set(std::string(setting), sol::nil);
+    spec.set(std::string(setting), sol::lua_nil);
   key::KeySequence prefix;
   flatten(spec, prefix, st->keymap);
 }
@@ -398,10 +398,10 @@ void Binder::register_api() {
     try {
       const auto id = base.lookup(parse_seq_str(s));
       if (!id)
-        return sol::make_object(lua, sol::nil);
+        return sol::make_object(lua, sol::lua_nil);
       return sol::make_object(lua, *id);
     } catch (const std::exception &) {
-      return sol::make_object(lua, sol::nil); // bad key spec = no binding
+      return sol::make_object(lua, sol::lua_nil); // bad key spec = no binding
     }
   });
   km.set_function("bindings", [this]() {
@@ -434,7 +434,7 @@ void Binder::register_api() {
   st.set_function("current", [this]() -> sol::object {
     const keymap::state::State *cur = states.active();
     return cur ? sol::make_object(lua, cur->name)
-               : sol::make_object(lua, sol::nil);
+               : sol::make_object(lua, sol::lua_nil);
   });
   st.set_function("list", [this]() {
     sol::table out = lua.create_table();
@@ -500,7 +500,7 @@ void Binder::register_api() {
                  [this](const std::string &name) -> sol::object {
                    const command::Command *cmd = commands.find_by_name(name);
                    return cmd ? sol::make_object(lua, cmd->id)
-                              : sol::make_object(lua, sol::nil);
+                              : sol::make_object(lua, sol::lua_nil);
                  });
   c.set_function("execute", [this](sol::object name_or_id) {
     CommandId id = 0;

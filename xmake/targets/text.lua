@@ -95,7 +95,8 @@ target("syntax")
     add_options("static-grammars")
     -- runtime lib header + the grammar libs (link info propagates to the
     -- binaries that link syntax; the registry references their symbols)
-    add_packages("tree-sitter")
+    -- syntax.h includes <tree_sitter/api.h>; dependents need the include dirs
+    add_packages("tree-sitter", {public = true})
     for _, g in ipairs(grammar_manifest()) do
         add_packages("tree-sitter-" .. g.name)
     end

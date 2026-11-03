@@ -7,6 +7,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "env_helper.h"
 #include "platform/config.h"
 
 #include <stdlib.h>
@@ -85,7 +86,7 @@ TEST_CASE("OTTER_DATA_DIR and OTTER_CACHE_DIR override too") {
 }
 
 TEST_CASE("ensure_dir creates nested directories") {
-  const fs::path base = "/tmp/otter_platform_test";
+  const fs::path base = otter::test::temp_path("otter_platform_test");
   fs::remove_all(base);
   const fs::path nested = base / "a" / "b";
   CHECK(otter::platform::ensure_dir(nested));
@@ -94,7 +95,7 @@ TEST_CASE("ensure_dir creates nested directories") {
 }
 
 TEST_CASE("ensure_dir accepts an existing directory and rejects a file") {
-  const fs::path base = "/tmp/otter_platform_test";
+  const fs::path base = otter::test::temp_path("otter_platform_test");
   fs::remove_all(base);
   fs::create_directories(base);
   CHECK(otter::platform::ensure_dir(base)); // already exists counts

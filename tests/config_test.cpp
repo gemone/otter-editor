@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include "app/app.h"
+#include "env_helper.h"
 #include "key/key.h"
 #include "sdl/sdl.h"
 
@@ -18,14 +19,14 @@ using otter::app::App;
 namespace {
 
 const bool g_dummy_env = [] {
-  setenv("SDL_VIDEODRIVER", "dummy", 1);
-  setenv("SDL_AUDIODRIVER", "dummy", 1);
-  setenv("OTTER_NO_CONFIG", "1", 1);
+  otter::test::set_env_var("SDL_VIDEODRIVER", "dummy");
+  otter::test::set_env_var("SDL_AUDIODRIVER", "dummy");
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
   return true;
 }();
 
 std::string write_config(const std::string &name, const std::string &body) {
-  const std::string path = "/tmp/otter_" + name + ".lua";
+  const std::string path = otter::test::temp_path("otter_" + name + ".lua");
   std::ofstream out(path, std::ios::binary);
   out << body;
   return path;

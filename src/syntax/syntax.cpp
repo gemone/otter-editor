@@ -17,11 +17,15 @@ namespace otter::syntax {
 namespace {
 
 #ifndef _WIN32
-void *lib_open(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+void *lib_open(const std::filesystem::path &path) {
+  return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+}
 void *lib_sym(void *handle, const char *name) { return dlsym(handle, name); }
 void lib_close(void *handle) { dlclose(handle); }
 #else
-void *lib_open(const char *) { return nullptr; }
+// Windows stays embedded-grammar-only for now; the path type keeps the
+// call site platform-neutral (wchar_t on Windows, char elsewhere).
+void *lib_open(const std::filesystem::path &) { return nullptr; }
 void *lib_sym(void *, const char *) { return nullptr; }
 void lib_close(void *) {}
 #endif
@@ -59,7 +63,7 @@ void *open_grammar_lib(std::string_view name) {
     for (const std::string &file : {rel, plain}) {
       const auto full = dir / file;
       if (std::filesystem::exists(full)) {
-        if (void *h = lib_open(full.c_str()))
+        if (void *h = lib_open(full))
           return h;
       }
     }

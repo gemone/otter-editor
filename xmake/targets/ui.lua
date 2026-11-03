@@ -23,7 +23,10 @@ target("app")
     set_languages("c++23")
     add_deps("platform", "editor", "document", "file", "keymap", "sdl", "render", "syntax")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont",
-                 "tree-sitter", "lua", "sol2")
+                 "lua", "sol2")
+    -- app.h includes syntax/syntax.h, which includes <tree_sitter/api.h>:
+    -- the include dirs must reach every dependent target.
+    add_packages("tree-sitter", {public = true})
     add_files("$(projectdir)/src/app/*.cpp", "$(projectdir)/src/lua/*.cpp")
     after_build(function (target)
         os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())

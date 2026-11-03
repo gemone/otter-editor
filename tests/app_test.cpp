@@ -13,6 +13,7 @@
 
 #include "app/app.h"
 #include "document/document.h"
+#include "env_helper.h"
 #include "key/key.h"
 #include "sdl/sdl.h"
 
@@ -28,12 +29,12 @@ namespace {
 // SDL is initialized once (App owns the Instance); doctest runs cases
 // sequentially in one process, so set the dummy drivers before any of it.
 const bool g_dummy_env = [] {
-  setenv("SDL_VIDEODRIVER", "dummy", 1);
-  setenv("SDL_AUDIODRIVER", "dummy", 1);
+  otter::test::set_env_var("SDL_VIDEODRIVER", "dummy");
+  otter::test::set_env_var("SDL_AUDIODRIVER", "dummy");
   // never pick up the developer's real init.lua in tests
-  setenv("OTTER_NO_CONFIG", "1", 1);
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
   // nor the built-in plugin (modal cases load it explicitly)
-  setenv("OTTER_NO_PLUGIN", "1", 1);
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
   return true;
 }();
 
@@ -72,7 +73,7 @@ std::string full_text(const otter::document::Document &doc) {
 TEST_CASE("typed input drives the document through the event loop") {
   REQUIRE(g_dummy_env);
   // file-backed so the close guard's save-then-quit flow works headless
-  const std::string path = "/tmp/otter_typed_test.txt";
+  const std::string path = otter::test::temp_path("otter_typed_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "Otter — an SDL3 code editor in the making.\n"
@@ -111,7 +112,7 @@ TEST_CASE("typed input drives the document through the event loop") {
 
 TEST_CASE("backspace at column zero joins lines") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_join_test.txt";
+  const std::string path = otter::test::temp_path("otter_join_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "Otter — an SDL3 code editor in the making.\n"
@@ -136,7 +137,7 @@ TEST_CASE("backspace at column zero joins lines") {
 
 TEST_CASE("mouse wheel scrolls without editing") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_wheel_test.txt";
+  const std::string path = otter::test::temp_path("otter_wheel_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     for (int i = 0; i < 400; ++i)
@@ -197,7 +198,7 @@ TEST_CASE("mouse wheel scrolls without editing") {
 
 TEST_CASE("mouse click places the caret in the scrolled view") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_click_test.txt";
+  const std::string path = otter::test::temp_path("otter_click_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     for (int i = 0; i < 400; ++i)
@@ -227,7 +228,8 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   CHECK(app2.editor().cursor().char_col() == 13);
 
   // bottom-margin click on a short doc clamps onto the last line
-  const std::string short_path = "/tmp/otter_click_short.txt";
+  const std::string short_path =
+      otter::test::temp_path("otter_click_short.txt");
   {
     std::ofstream out(short_path, std::ios::binary);
     out << "alpha\n第二行\nomega\n";
@@ -243,7 +245,7 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
 
 TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_sel_test.txt";
+  const std::string path = otter::test::temp_path("otter_sel_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "foo bar baz\nsecond line\n";
@@ -304,7 +306,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
 
 TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_clip_test.txt";
+  const std::string path = otter::test::temp_path("otter_clip_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "foo bar baz\nsecond line\n";
@@ -356,7 +358,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
 
 TEST_CASE("undo/redo through the event loop") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_undo_test.txt";
+  const std::string path = otter::test::temp_path("otter_undo_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "foo bar baz\nsecond line\n";
@@ -402,7 +404,7 @@ TEST_CASE("undo/redo through the event loop") {
 
 TEST_CASE("load_file replaces the document and skips the demo seed") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_load_test.txt";
+  const std::string path = otter::test::temp_path("otter_load_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "alpha\n第二行\nomega\n";
@@ -421,12 +423,13 @@ TEST_CASE("load_file replaces the document and skips the demo seed") {
 
   // a missing file leaves the document untouched
   App app2;
-  CHECK_FALSE(app2.load_file("/tmp/otter_no_such_file_zz.txt"));
+  CHECK_FALSE(
+      app2.load_file(otter::test::temp_path("otter_no_such_file_zz.txt")));
 }
 
 TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_guard_test.txt";
+  const std::string path = otter::test::temp_path("otter_guard_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "original\n";
@@ -495,7 +498,7 @@ TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
 
 TEST_CASE("modal plugin: hjkl move and swallow their letters") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_normal_test.txt";
+  const std::string path = otter::test::temp_path("otter_normal_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -524,7 +527,7 @@ TEST_CASE("modal plugin: hjkl move and swallow their letters") {
 
 TEST_CASE("modal plugin: G and g g jump through the document") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_seq_test.txt";
+  const std::string path = otter::test::temp_path("otter_seq_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -546,7 +549,7 @@ TEST_CASE("modal plugin: G and g g jump through the document") {
 
 TEST_CASE("modal plugin: esc cancels a pending g-sequence without quitting") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_esc_pending.txt";
+  const std::string path = otter::test::temp_path("otter_esc_pending.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -569,7 +572,7 @@ TEST_CASE("modal plugin: esc cancels a pending g-sequence without quitting") {
 
 TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_mx_test.txt";
+  const std::string path = otter::test::temp_path("otter_mx_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -603,7 +606,7 @@ TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
 
 TEST_CASE("esc clears a selection before it could ever quit") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_esc_selection.txt";
+  const std::string path = otter::test::temp_path("otter_esc_selection.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one two three\n";
@@ -627,7 +630,8 @@ TEST_CASE("esc dismisses a status notice; quitting is C-x C-c, never esc") {
   REQUIRE(g_dummy_env);
   App app;
   // a failed open leaves a clean document plus the warning notice
-  REQUIRE_FALSE(app.load_file("/tmp/otter_no_such_file_esc.txt"));
+  REQUIRE_FALSE(
+      app.load_file(otter::test::temp_path("otter_no_such_file_esc.txt")));
 
   otter::sdl::push_key(Key::escape); // dismisses the notice, must NOT quit
   otter::sdl::push_key(Key::escape); // nothing left to cancel: a no-op
@@ -637,7 +641,7 @@ TEST_CASE("esc dismisses a status notice; quitting is C-x C-c, never esc") {
 
 TEST_CASE("C-x C-c runs the close guard like the window X") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_ctrlq_guard.txt";
+  const std::string path = otter::test::temp_path("otter_ctrlq_guard.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "original\n";
@@ -654,7 +658,7 @@ TEST_CASE("C-x C-c runs the close guard like the window X") {
 
 TEST_CASE("modal plugin: normal esc never falls through to quit") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_esc_normal.txt";
+  const std::string path = otter::test::temp_path("otter_esc_normal.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -674,7 +678,7 @@ TEST_CASE("modal plugin: normal esc never falls through to quit") {
 
 TEST_CASE("mx: backspace edits the query, never the document") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_mx_own.txt";
+  const std::string path = otter::test::temp_path("otter_mx_own.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "hello\n";
@@ -695,7 +699,7 @@ TEST_CASE("mx: backspace edits the query, never the document") {
 
 TEST_CASE("mx: base chords do not fire under the echo line") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_mx_chords.txt";
+  const std::string path = otter::test::temp_path("otter_mx_chords.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "body\n";
@@ -739,7 +743,7 @@ TEST_CASE("mx: backspace refilters, CJK query erases whole characters") {
 
 TEST_CASE("undoing back to the saved content unblocks quitting") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_undo_quit.txt";
+  const std::string path = otter::test::temp_path("otter_undo_quit.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "original\n";
@@ -763,7 +767,7 @@ TEST_CASE("undoing back to the saved content unblocks quitting") {
 
 TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_forget_quit.txt";
+  const std::string path = otter::test::temp_path("otter_forget_quit.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "keep me\n";
@@ -790,7 +794,7 @@ TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
 
 TEST_CASE("real events: mx query takes each character exactly once") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_real_mx.txt";
+  const std::string path = otter::test::temp_path("otter_real_mx.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\n";
@@ -816,7 +820,7 @@ TEST_CASE("real events: mx query takes each character exactly once") {
 
 TEST_CASE("real events: edit, save, re-edit, undo back — quit without saving") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_real_dirty.txt";
+  const std::string path = otter::test::temp_path("otter_real_dirty.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "base\n";
@@ -847,7 +851,7 @@ TEST_CASE("real events: edit, save, re-edit, undo back — quit without saving")
 
 TEST_CASE("a body click pulls focus out of the M-x line") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_click_defocus.txt";
+  const std::string path = otter::test::temp_path("otter_click_defocus.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "alpha\nbeta\n";
@@ -866,7 +870,7 @@ TEST_CASE("a body click pulls focus out of the M-x line") {
 
 TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_mx_surface.txt";
+  const std::string path = otter::test::temp_path("otter_mx_surface.txt");
   {
     std::ofstream out(path, std::ios::binary);
     for (int i = 0; i < 200; ++i)
@@ -891,7 +895,7 @@ TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
 
 TEST_CASE("mx speaks the base vocabulary: C-n/C-p drive the candidates") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_mx_vocab.txt";
+  const std::string path = otter::test::temp_path("otter_mx_vocab.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "abc\n";
@@ -924,7 +928,7 @@ TEST_CASE("mx speaks the base vocabulary: C-n/C-p drive the candidates") {
 
 TEST_CASE("real events: a matched base sequence types nothing after itself") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_seq_leak_test.txt";
+  const std::string path = otter::test::temp_path("otter_seq_leak_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -955,7 +959,7 @@ TEST_CASE("real events: a matched base sequence types nothing after itself") {
 
 TEST_CASE("real events: a stray key ending a sequence types nothing") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_seq_stray_test.txt";
+  const std::string path = otter::test::temp_path("otter_seq_stray_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -981,7 +985,7 @@ TEST_CASE("real events: a stray key ending a sequence types nothing") {
 
 TEST_CASE("real events: a bound bare key runs without typing its letter") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_bare_leak_test.txt";
+  const std::string path = otter::test::temp_path("otter_bare_leak_test.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -1004,14 +1008,14 @@ TEST_CASE("real events: a bound bare key runs without typing its letter") {
 
 TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_mx_unreg_wheel.txt";
+  const std::string path = otter::test::temp_path("otter_mx_unreg_wheel.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\n";
   }
   // a config that unregisters both wheel pagers used to null-deref on the
   // next wheel tick under the echo line
-  const std::string cfg = "/tmp/otter_mx_unreg_wheel.lua";
+  const std::string cfg = otter::test::temp_path("otter_mx_unreg_wheel.lua");
   {
     std::ofstream out(cfg, std::ios::binary);
     out << "otter.command.unregister(\"mx_prev\")\n"
@@ -1036,7 +1040,7 @@ TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
 
 TEST_CASE("modal plugin: normal is the default state with the full vim face") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_modal_basic.txt";
+  const std::string path = otter::test::temp_path("otter_modal_basic.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\nthree\n";
@@ -1066,7 +1070,7 @@ TEST_CASE("modal plugin: normal is the default state with the full vim face") {
 
 TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_modal_open.txt";
+  const std::string path = otter::test::temp_path("otter_modal_open.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\n";
@@ -1095,7 +1099,7 @@ TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
 
 TEST_CASE("modal plugin: V marks lines; visual d cuts them whole") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_modal_visual.txt";
+  const std::string path = otter::test::temp_path("otter_modal_visual.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "alpha\nbeta\ngamma\n";
@@ -1120,7 +1124,8 @@ TEST_CASE("modal plugin: V marks lines; visual d cuts them whole") {
 
 TEST_CASE("modal plugin: visual d cuts charwise and p restores it") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_modal_visual_char.txt";
+  const std::string path =
+      otter::test::temp_path("otter_modal_visual_char.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\n";
@@ -1139,14 +1144,15 @@ TEST_CASE("modal plugin: visual d cuts charwise and p restores it") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(otter::sdl::clipboard_text() == "on"); // the cut carried
+  CHECK(otter::sdl::clipboard_text() == "on");      // the cut carried
   CHECK(full_text(app.document()) == "one\ntwo\n"); // p restored the cut
   CHECK(app.states().active_name() == "normal");
 }
 
 TEST_CASE("modal plugin: visual c cuts, types over, register keeps the cut") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_modal_visual_change.txt";
+  const std::string path =
+      otter::test::temp_path("otter_modal_visual_change.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "one\ntwo\n";
@@ -1157,10 +1163,10 @@ TEST_CASE("modal plugin: visual c cuts, types over, register keeps the cut") {
 
   otter::sdl::push_raw_key('v');
   otter::sdl::push_raw_key('l');
-  otter::sdl::push_raw_key('l');    // cover "on"
-  otter::sdl::push_raw_key('c');    // cut + insert
-  otter::sdl::push_text_input("c"); // c's own text dies with the switch
-  otter::sdl::push_text_input("X"); // typed over the cut
+  otter::sdl::push_raw_key('l');     // cover "on"
+  otter::sdl::push_raw_key('c');     // cut + insert
+  otter::sdl::push_text_input("c");  // c's own text dies with the switch
+  otter::sdl::push_text_input("X");  // typed over the cut
   otter::sdl::push_key(Key::escape); // insert exits to normal, not visual
   otter::sdl::push_raw_key('p');     // the register still holds "on"
   push_save();
@@ -1173,7 +1179,8 @@ TEST_CASE("modal plugin: visual c cuts, types over, register keeps the cut") {
 
 TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_modal_insert_exit.txt";
+  const std::string path =
+      otter::test::temp_path("otter_modal_insert_exit.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "x\n";
@@ -1204,7 +1211,7 @@ TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
 
 TEST_CASE("modal plugin: a consumed modal key leaves its own letter out") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_modal_leak.txt";
+  const std::string path = otter::test::temp_path("otter_modal_leak.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "tail\n";
@@ -1231,7 +1238,7 @@ TEST_CASE("modal plugin: a consumed modal key leaves its own letter out") {
 
 TEST_CASE("holding ctrl mid-sequence never kills the pending") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_modkey.txt";
+  const std::string path = otter::test::temp_path("otter_modkey.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "ok\n";
@@ -1252,7 +1259,7 @@ TEST_CASE("holding ctrl mid-sequence never kills the pending") {
 
 TEST_CASE("modal plugin: insert C-h and C-w edit before the caret") {
   REQUIRE(g_dummy_env);
-  const std::string path = "/tmp/otter_insert_rw.txt";
+  const std::string path = otter::test::temp_path("otter_insert_rw.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "seed\n";

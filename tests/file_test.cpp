@@ -4,9 +4,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "env_helper.h"
 #include "file/file.h"
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -25,7 +27,7 @@ bool exists(const std::string &path) { return std::ifstream(path).good(); }
 } // namespace
 
 TEST_CASE("load reads bytes verbatim and tracks the path") {
-  const std::string path = "/tmp/otter_fs_load.txt";
+  const std::string path = otter::test::temp_path("otter_fs_load.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "alpha\r\n第二行\n"; // CRLF kept as-is: no newline translation
@@ -38,12 +40,12 @@ TEST_CASE("load reads bytes verbatim and tracks the path") {
   CHECK(s.display_name() == "otter_fs_load.txt");
 
   // a failed load keeps the previous session state
-  CHECK_THROWS(s.load("/tmp/otter_fs_no_such_file.txt"));
+  CHECK_THROWS(s.load(otter::test::temp_path("otter_fs_no_such_file.txt")));
   CHECK(s.path() == path);
 }
 
 TEST_CASE("save and save_as write atomically and leave no temp behind") {
-  const std::string path = "/tmp/otter_fs_save.txt";
+  const std::string path = otter::test::temp_path("otter_fs_save.txt");
   std::remove(path.c_str());
 
   File_session s;
@@ -63,9 +65,22 @@ TEST_CASE("display_name: untitled and both separators") {
   File_session s;
   CHECK(s.display_name() == "Untitled");
 
+  // '/' is a separator on every platform
+  std::filesystem::create_directories(otter::test::temp_path("otter_fs_slash"));
+  const std::string slashy =
+      otter::test::temp_path("otter_fs_slash") + "/name.txt";
+  s.save_as(slashy, "x");
+  CHECK(s.display_name() == "name.txt");
+
+#ifndef _WIN32
   // a backslash is a legal (if odd) posix filename character — enough to
   // exercise the windows-separator branch without a windows filesystem
-  const std::string odd = "/tmp/otter_fs_bw\\name.txt";
+  const std::string odd = otter::test::temp_path("otter_fs_bw\\name.txt");
+#else
+  // on windows '\' is the native separator: use a real subdirectory
+  std::filesystem::create_directories(otter::test::temp_path("otter_fs_bw"));
+  const std::string odd = otter::test::temp_path("otter_fs_bw") + "\\name.txt";
+#endif
   std::remove(odd.c_str());
   s.save_as(odd, "x");
   CHECK(s.display_name() == "name.txt");

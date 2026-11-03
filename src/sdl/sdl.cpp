@@ -10,6 +10,7 @@
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_keycode.h>
 #include <SDL3/SDL_log.h>
+#include <SDL3/SDL_platform.h>
 #include <SDL3/SDL_rect.h>
 #include <SDL3/SDL_render.h>
 #include <SDL3/SDL_video.h>
@@ -18,7 +19,10 @@
 #include "sdl/sdl.h"
 
 #include "key/key.h"
+#include "platform/config.h"
 
+#include <cstdio>
+#include <cstring>
 #include <deque>
 #include <stdexcept>
 #include <string>
@@ -105,11 +109,43 @@ std::string clipboard_text() {
 
 std::uint32_t ticks_ms() { return SDL_GetTicks(); }
 
+bool composes_alt() {
+  static const bool macos = [] {
+    const char *p = SDL_GetPlatform();
+    return p != nullptr && std::strcmp(p, "macOS") == 0;
+  }();
+  return macos;
+}
+
 bool set_clipboard_text(std::string_view text) {
   return SDL_SetClipboardText(std::string(text).c_str());
 }
 
 namespace {
+
+// OTTER_DEBUG_KEYS=1 logs every key event to stderr. Input debugging on
+// platforms whose key delivery differs (macOS modifiers, IME quirks).
+bool debug_keys() {
+  static const bool on = platform::env_var("OTTER_DEBUG_KEYS").has_value();
+  return on;
+}
+
+// macOS: Command stands in for Control in the chord vocabulary. Field
+// report (2026-11-04): a Mac whose modifier mapping turns the physical
+// Ctrl key into Command delivered every chord as super — the Emacs
+// C-x/C-c bindings never matched. With no Ctrl held, fold super into
+// ctrl (bindings see ctrl; explicit super bindings would need ctrl+super
+// pressed, which stays untouched).
+void fold_super_into_ctrl(Event &e) {
+  static const bool macos = [] {
+    const char *p = SDL_GetPlatform();
+    return p != nullptr && std::strcmp(p, "macOS") == 0;
+  }();
+  if (!macos || !(e.key_mods & key::mod_super) || (e.key_mods & key::mod_ctrl))
+    return;
+  e.key_mods =
+      static_cast<std::uint8_t>((e.key_mods & ~key::mod_super) | key::mod_ctrl);
+}
 
 // Translate one SDL event; false when it should be dropped.
 bool translate(const SDL_Event &in, Event &out) {
@@ -125,11 +161,17 @@ bool translate(const SDL_Event &in, Event &out) {
     out.type = Event_type::key_down;
     out.key_code = in.key.key; // SDL reports letters lowercase already
     out.key_mods = mod_mask(in.key.mod);
+    fold_super_into_ctrl(out);
     out.key_shift = (out.key_mods & key::mod_shift) != 0;
+    if (debug_keys())
+      std::fprintf(stderr, "[key_down] code=0x%08X mods=0x%02X\n", out.key_code,
+                   out.key_mods);
     return true;
   case SDL_EVENT_TEXT_INPUT:
     out.type = Event_type::text_input;
     out.text = in.text.text;
+    if (debug_keys())
+      std::fprintf(stderr, "[text_input] \"%s\"\n", out.text.c_str());
     return true;
   case SDL_EVENT_MOUSE_WHEEL: {
     // Normalize direction here, once: FLIPPED means the platform's

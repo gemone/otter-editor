@@ -130,6 +130,11 @@ void push_quit();
 // Milliseconds since SDL init — pending-sequence timeouts, which-key delay.
 std::uint32_t ticks_ms();
 
+// True on macOS: Option (alt) is a composing modifier there — Option+x
+// emits a text_input ("≈") that a matched alt chord must swallow. Elsewhere
+// alt chords produce no character event.
+bool composes_alt();
+
 struct Rgba {
   std::uint8_t r, g, b, a;
 };

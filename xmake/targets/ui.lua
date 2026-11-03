@@ -5,6 +5,7 @@
 target("sdl")
     set_kind("static")
     set_languages("c++23")
+    add_deps("platform")
     add_packages("libsdl3", "libsdl3_ttf")
     add_files("$(projectdir)/src/sdl/*.cpp")
 

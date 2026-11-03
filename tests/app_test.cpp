@@ -47,14 +47,23 @@ void push_quit_cmd() {
   otter::sdl::push_ctrl_key('x');
   otter::sdl::push_ctrl_key('c');
 }
+// macOS composes Option chords into text (Option+x emits "≈"): the app
+// swallows that text at the chord, so tests must mirror the platform or
+// the swallow flag eats the next pushed text instead.
+void push_alt(char c, const char *composed) {
+  otter::sdl::push_raw_key(c, false, false, /*alt=*/true);
+  if (otter::sdl::composes_alt())
+    otter::sdl::push_text_input(composed);
+}
+void push_alt_x() { push_alt('x', "≈"); }
 void push_forget() {
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("quit_forget");
   otter::sdl::push_key(Key::enter);
 }
 void push_undo() { otter::sdl::push_ctrl_key('/'); }
 void push_redo() { otter::sdl::push_raw_key('/', true, true); }
-void push_copy() { otter::sdl::push_raw_key('w', false, false, /*alt=*/true); }
+void push_copy() { push_alt('w', "∑"); }
 void push_cut() { otter::sdl::push_ctrl_key('w'); }
 void push_paste() { otter::sdl::push_ctrl_key('y'); }
 
@@ -581,13 +590,13 @@ TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
   REQUIRE(app.load_file(path));
 
   // open, type a non-matching query, dismiss with esc: still running
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("zzz_no_such");
   otter::sdl::push_key(Key::escape); // mx_cancel -> back to no state
   // insert must work again (redirect policy gone with the state)
   otter::sdl::push_text_input("Z");
   // and a real query that selects and runs "move_doc_end"
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("move_doc_end");
   otter::sdl::push_key(Key::enter);
   push_save();
@@ -686,7 +695,7 @@ TEST_CASE("mx: backspace edits the query, never the document") {
   App app;
   REQUIRE(app.load_file(path));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // open M-x
+  push_alt_x(); // open M-x
   otter::sdl::push_text_input("mo");
   otter::sdl::push_key(Key::backspace); // erases the 'o', not the doc
   otter::sdl::push_key(Key::escape);    // mx_cancel back to normal
@@ -708,7 +717,7 @@ TEST_CASE("mx: base chords do not fire under the echo line") {
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("X"); // dirty the document first
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   push_save();                     // must NOT save while mx is up
   otter::sdl::push_key(Key::left); // must NOT move the body caret
   otter::sdl::push_key(Key::escape);
@@ -724,7 +733,7 @@ TEST_CASE("mx: base chords do not fire under the echo line") {
 TEST_CASE("mx: backspace refilters, CJK query erases whole characters") {
   REQUIRE(g_dummy_env);
   App app;
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("mo\xc3\xb8"); // "mo" + a 2-byte char
   // two backspaces: one drops the 2-byte char, one drops 'o' -> "m"
   otter::sdl::push_key(Key::backspace);
@@ -802,7 +811,7 @@ TEST_CASE("real events: mx query takes each character exactly once") {
   App app;
   REQUIRE(app.load_file(path));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   // type "move_doc_end" the way a real keyboard does: key + text pairs
   for (const char c : std::string("move_doc_end")) {
     otter::sdl::push_raw_key(static_cast<unsigned char>(c));
@@ -859,8 +868,8 @@ TEST_CASE("a body click pulls focus out of the M-x line") {
   App app;
   REQUIRE(app.load_file(path));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // M-x up
-  otter::sdl::push_mouse_button(300.0f, 45.0f);              // click body
+  push_alt_x();                                 // M-x up
+  otter::sdl::push_mouse_button(300.0f, 45.0f); // click body
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
@@ -879,7 +888,7 @@ TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
   App app;
   REQUIRE(app.load_file(path));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // M-x
+  push_alt_x(); // M-x
   // the wheel under the echo line pages candidates: the BODY must not
   // scroll even though the caret sits on line 0
   otter::sdl::push_wheel(3.0f);
@@ -906,7 +915,7 @@ TEST_CASE("mx speaks the base vocabulary: C-n/C-p drive the candidates") {
   // caret to (0,2): C-f twice, then open the palette
   otter::sdl::push_ctrl_key('f');
   otter::sdl::push_ctrl_key('f');
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("delete_char"); // [delete_char_back, _fwd]
   otter::sdl::push_ctrl_key('n');             // select _FWD (index 1)
   otter::sdl::push_key(Key::enter);           // run it (dirties the doc)
@@ -1025,7 +1034,7 @@ TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_config(cfg));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true); // M-x up
+  push_alt_x();                      // M-x up
   otter::sdl::push_wheel(3.0f);      // up: mx_prev is gone — skipped
   otter::sdl::push_wheel(-2.0f);     // down: mx_next is gone — skipped
   otter::sdl::push_key(Key::escape); // leave the echo line

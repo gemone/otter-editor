@@ -54,10 +54,13 @@ std::string default_config_path() {
 bool text_producing(const key::Key &k) {
   if (k.code < 0x20 || k.code >= 0x7F)
     return false;
-  // shift only changes the case SDL puts in text_input; ctrl/alt/super
-  // chords produce no character event at all
-  return (k.mods & (key::mod_ctrl | key::mod_alt | key::mod_super |
-                    key::mod_hyper)) == 0;
+  // shift only changes the case SDL puts in text_input; ctrl/super/hyper
+  // chords produce no character event. Alt is platform-dependent: macOS
+  // Option composes (Option+x emits a text_input "≈", which must die
+  // with the M-x chord); Linux/Windows alt chords emit nothing.
+  const std::uint8_t no_text = key::mod_ctrl | key::mod_super | key::mod_hyper |
+                               (sdl::composes_alt() ? 0 : key::mod_alt);
+  return (k.mods & no_text) == 0;
 }
 
 // scope (tree-sitter capture name) -> color; substring matching covers
@@ -1030,6 +1033,11 @@ void App::dispatch_key(const key::Key &k) {
   // when its real key arrives.
   if (key::is_modifier_key(k.code))
     return;
+  // A swallow flag only ever guards the text of THIS key: that text, if
+  // any, arrives before the next real key_down. Clearing here bounds a
+  // platform that produced no text for the matched key (Linux alt chords
+  // emit none) — the flag must never eat a later keystroke's character.
+  swallow_next_text_ = false;
   // Esc cancels a half-typed sequence before anything else — the esc
   // bindings must not fire mid-sequence. Derived: a pending sequence
   // exists iff pending_keymap() is non-null.

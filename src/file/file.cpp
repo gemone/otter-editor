@@ -65,30 +65,43 @@ void write_atomic(const std::string &path, std::string_view content) {
     throw;
   }
 #else
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out)
-      throw std::runtime_error("cannot write '" + tmp + "'");
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.flush();
-    if (!out)
-      throw std::runtime_error("write error '" + tmp + "'");
-  }
+  // Windows: write the temp through a CRT stream so _commit can push the
+  // bytes to stable storage before the rename. Without it a power cut can
+  // keep the rename and lose the file data. Unicode paths need _wfopen.
+  std::FILE *out = ::_wfopen(std::filesystem::path(tmp).c_str(), L"wb");
+  if (out == nullptr)
+    throw std::runtime_error("cannot write '" + tmp + "'");
+  bool ok = std::fwrite(content.data(), 1, content.size(), out) ==
+            content.size();
+  ok = std::fflush(out) == 0 && ok;
+  ok = ::_commit(::_fileno(out)) == 0 && ok;
+  ok = std::fclose(out) == 0 && ok;
   std::error_code ec;
+  if (!ok) {
+    std::filesystem::remove(tmp, ec);
+    throw std::runtime_error("write error '" + tmp + "'");
+  }
   std::filesystem::rename(tmp, path, ec);
-  if (ec)
+  if (ec) {
+    std::filesystem::remove(tmp, ec);
     throw std::runtime_error("cannot rename '" + tmp + "' to '" + path +
                              "': " + ec.message());
+  }
 #endif
 }
 
 std::optional<std::string> read_all(const std::string &path) {
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec)
+    return std::nullopt;
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return std::nullopt;
-  std::string content((std::istreambuf_iterator<char>(in)),
-                      std::istreambuf_iterator<char>());
-  if (in.bad())
+  std::string content(static_cast<std::size_t>(size), '\0');
+  if (!content.empty())
+    in.read(content.data(), static_cast<std::streamsize>(content.size()));
+  if (in.bad() || static_cast<std::size_t>(in.gcount()) != content.size())
     return std::nullopt;
   return content;
 }

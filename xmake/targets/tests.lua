@@ -36,6 +36,16 @@ target("test_history_soak")
     add_packages("doctest")
     add_files("$(projectdir)/tests/history_soak_test.cpp")
 
+-- Power-loss harness (manual): an external watcher hard-resets the VM when
+-- the marker file appears, then the saved file must be all-old or all-new.
+-- See tests/file_power_loss.cpp for the protocol.
+target("test_file_power_loss")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("file")
+    add_files("$(projectdir)/tests/file_power_loss.cpp")
+
 -- Lua config layer: init.lua flattening + rollback (no window needed;
 -- the Lua/sol2 packages arrive through the app dependency).
 otter_test("config", "app")

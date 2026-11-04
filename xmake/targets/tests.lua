@@ -21,6 +21,20 @@ otter_test("key", "key")
 otter_test("alias", "key")
 otter_test("keymap", "keymap")
 otter_test("editor", {"editor", "document"})
+otter_test("history", "history")
+otter_test("history_integration", "editor")
+otter_test("history_power_loss", "history")
+
+-- Million-action soak (manual, not part of `xmake test`): it writes >1M
+-- WAL records and checks every timeline state. Run with
+--   OTTER_SOAK_ACTIONS=1000000 xmake run test_history_soak
+target("test_history_soak")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("history")
+    add_packages("doctest")
+    add_files("$(projectdir)/tests/history_soak_test.cpp")
 
 -- Lua config layer: init.lua flattening + rollback (no window needed;
 -- the Lua/sol2 packages arrive through the app dependency).

@@ -4,7 +4,9 @@
 #include <fstream>
 #include <stdexcept>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h> // _commit
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -12,13 +14,11 @@
 
 namespace otter::file {
 
-namespace {
-
 // Atomic write: content lands in `path + ".tmp"` first, then renames
 // over `path`. A crash mid-write leaves either the whole old file or the
 // whole new one — never a truncated mix (same directory, so rename never
 // crosses a filesystem boundary).
-void write_file(const std::string &path, std::string_view content) {
+void write_atomic(const std::string &path, std::string_view content) {
   const std::string tmp = path + ".tmp";
 #ifndef _WIN32
   // POSIX: fd-based so the tmp file can be fsync'd before the rename and
@@ -82,28 +82,43 @@ void write_file(const std::string &path, std::string_view content) {
 #endif
 }
 
-} // namespace
-
-std::string File_session::load(const std::string &path) {
+std::optional<std::string> read_all(const std::string &path) {
   std::ifstream in(path, std::ios::binary);
   if (!in)
-    throw std::runtime_error("cannot open '" + path + "'");
+    return std::nullopt;
   std::string content((std::istreambuf_iterator<char>(in)),
                       std::istreambuf_iterator<char>());
   if (in.bad())
-    throw std::runtime_error("read error '" + path + "'");
-  path_ = path;
+    return std::nullopt;
   return content;
+}
+
+bool sync_stream(std::FILE *stream) {
+  if (stream == nullptr || std::fflush(stream) != 0)
+    return false;
+#ifdef _WIN32
+  return ::_commit(::_fileno(stream)) == 0;
+#else
+  return ::fsync(::fileno(stream)) == 0;
+#endif
+}
+
+std::string File_session::load(const std::string &path) {
+  auto content = read_all(path);
+  if (!content)
+    throw std::runtime_error("cannot open '" + path + "'");
+  path_ = path;
+  return std::move(*content);
 }
 
 void File_session::save(std::string_view content) {
   if (path_.empty())
     throw std::runtime_error("no file path; use save_as");
-  write_file(path_, content);
+  write_atomic(path_, content);
 }
 
 void File_session::save_as(const std::string &path, std::string_view content) {
-  write_file(path, content);
+  write_atomic(path, content);
   path_ = path; // adopted only after a successful write
 }
 

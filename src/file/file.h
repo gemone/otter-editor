@@ -5,10 +5,24 @@
 
 #pragma once
 
+#include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace otter::file {
+
+// Atomic replace: content lands in `path + ".tmp"`, is flushed (and, on
+// POSIX, fsync'd), then renamed over `path`. A crash leaves either the
+// whole old file or the whole new one. Throws std::runtime_error on
+// failure and never leaves the tmp file behind.
+void write_atomic(const std::string &path, std::string_view content);
+
+// Read a whole file verbatim. Nullopt when it cannot be opened or read.
+std::optional<std::string> read_all(const std::string &path);
+
+// Flush and fsync an open stdio stream (fsync/_commit by platform).
+bool sync_stream(std::FILE *stream);
 
 class File_session {
 public:

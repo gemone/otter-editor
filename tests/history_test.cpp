@@ -9,12 +9,11 @@
 #include "env_helper.h"
 #include "history/crc32.h"
 #include "history/manifest.h"
-#include "history/navigable_timeline.h"
-#include "history/recency_log.h"
 #include "history/record.h"
 #include "history/sha256.h"
 #include "history/transaction.h"
 #include "history/undo_journal.h"
+#include "history_helpers.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -26,48 +25,10 @@
 #include <vector>
 
 using namespace otter::history;
+using namespace otter::test;
 using otter::document::Document;
 
 namespace {
-
-std::string fresh_dir(const std::string &name) {
-  return otter::test::fresh_temp_dir(name);
-}
-
-std::string text_of(const Document &doc) {
-  return doc.text_in_range(0, doc.byte_length());
-}
-
-std::uint64_t insert_into(UndoJournal &journal, Document &doc, std::size_t at,
-                          std::string_view text,
-                          std::string_view tag = "typing") {
-  Transaction txn;
-  Change change;
-  change.offset = at;
-  change.ins_text = std::string(text);
-  txn.changes.push_back(std::move(change));
-  txn.cursor_before = at;
-  txn.cursor_after = at + text.size();
-  txn.tag = std::string(tag);
-  const std::uint64_t seq = journal.record(std::move(txn));
-  doc.insert(at, text);
-  return seq;
-}
-
-std::uint64_t erase_from(UndoJournal &journal, Document &doc, std::size_t at,
-                         std::size_t len) {
-  Transaction txn;
-  Change change;
-  change.offset = at;
-  change.del_text = doc.text_in_range(at, at + len);
-  txn.changes.push_back(std::move(change));
-  txn.cursor_before = at;
-  txn.cursor_after = at;
-  txn.tag = "delete";
-  const std::uint64_t seq = journal.record(std::move(txn));
-  doc.erase(at, len);
-  return seq;
-}
 
 std::vector<std::string> list_files(const std::string &dir) {
   std::vector<std::string> names;
@@ -92,56 +53,6 @@ TEST_CASE("crc32 and sha256: known vectors") {
                           "27ae41e4649b934ca495991b7852b855");
   CHECK(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223"
                              "b00361a396177a9cb410ff61f20015ad");
-}
-
-TEST_CASE("navigable timeline: back/forward, branch truncation, cap") {
-  NavigableTimeline<int> timeline(3);
-  CHECK(timeline.current() == nullptr);
-  CHECK_FALSE(timeline.can_back());
-  CHECK(timeline.push(1));
-  CHECK(timeline.push(2));
-  CHECK(timeline.push(3));
-  CHECK(*timeline.current() == 3);
-  CHECK(timeline.back() != nullptr);
-  CHECK(*timeline.current() == 2);
-  CHECK(timeline.can_forward());
-  CHECK(timeline.forward() != nullptr);
-  CHECK(*timeline.current() == 3);
-  CHECK(timeline.forward() == nullptr);
-  CHECK_FALSE(timeline.push(3)); // duplicate at cursor: no-op
-  CHECK(timeline.back() != nullptr);
-  CHECK(timeline.push(9)); // truncates the old forward branch
-  CHECK(timeline.size() == 3);
-  CHECK(*timeline.current() == 9);
-  CHECK(timeline.push(10));
-  CHECK(timeline.size() == 3);
-  CHECK(*timeline.current() == 10);
-
-  NavigableTimeline<int> restored;
-  restored.restore({4, 5, 6}, 1);
-  CHECK(*restored.current() == 5);
-  restored.restore({}, 7);
-  CHECK(restored.current() == nullptr);
-}
-
-TEST_CASE("recency log: move-to-end, dedupe, cap, newest first") {
-  RecencyLog<std::string> log(3);
-  log.touch("a");
-  log.touch("b");
-  log.touch("a");
-  REQUIRE(log.size() == 2);
-  CHECK(*log.from_end(0) == "a");
-  CHECK(*log.from_end(1) == "b");
-  log.touch("c");
-  log.touch("d");
-  CHECK(log.size() == 3);
-  CHECK(*log.from_end(0) == "d");
-  CHECK(*log.from_end(2) == "a");
-  const auto recent = log.recent(2);
-  REQUIRE(recent.size() == 2);
-  CHECK(*recent[0] == "d");
-  CHECK(*recent[1] == "c");
-  CHECK(log.from_end(3) == nullptr);
 }
 
 TEST_CASE("record codec: round trip, CRC rejection, head moves") {
@@ -229,8 +140,8 @@ TEST_CASE("journal: memory-mode undo/redo, branches, jump") {
   CHECK_FALSE(journal->can_undo());
   CHECK_FALSE(journal->can_redo());
 
-  const auto a = insert_into(*journal, doc, 0, "abc");
-  const auto b = insert_into(*journal, doc, 3, "def");
+  const auto a = insert_at(*journal, doc, 0, "abc");
+  const auto b = insert_at(*journal, doc, 3, "def");
   CHECK(a == 1);
   CHECK(b == 2);
   CHECK(text_of(doc) == "abcdef");
@@ -250,7 +161,7 @@ TEST_CASE("journal: memory-mode undo/redo, branches, jump") {
   // undo, then branch: the redo path dies, old states stay reachable
   CHECK(journal->undo(doc));
   CHECK(journal->undo(doc));
-  const auto c = insert_into(*journal, doc, 0, "x");
+  const auto c = insert_at(*journal, doc, 0, "x");
   CHECK(text_of(doc) == "x");
   CHECK_FALSE(journal->redo(doc));
   CHECK(journal->jump_to(b, doc));
@@ -266,7 +177,7 @@ TEST_CASE("journal: delete transactions replay in both directions") {
   Document doc;
   auto journal = UndoJournal::open("", "");
   REQUIRE(journal);
-  insert_into(*journal, doc, 0, "hello world");
+  insert_at(*journal, doc, 0, "hello world");
   REQUIRE(text_of(doc) == "hello world");
 
   // replace "world" with "there" as one action (erase + insert)
@@ -291,7 +202,7 @@ TEST_CASE("journal: delete transactions replay in both directions") {
 }
 
 TEST_CASE("journal: disk save anchors the content, reopen undoes") {
-  const auto dir = fresh_dir("otter_journal_disk");
+  const auto dir = fresh_temp_dir("otter_journal_disk");
   Document doc;
   doc.insert(0, "hello");
   const std::string h0 = sha256_hex("hello");
@@ -300,7 +211,7 @@ TEST_CASE("journal: disk save anchors the content, reopen undoes") {
     auto journal = UndoJournal::open(dir, h0);
     REQUIRE(journal);
     CHECK(journal->persistent());
-    insert_into(*journal, doc, 5, "!");
+    insert_at(*journal, doc, 5, "!");
     REQUIRE(text_of(doc) == "hello!");
     journal->mark_saved(sha256_hex(text_of(doc)));
     CHECK(journal->base_seq() == 1);
@@ -329,13 +240,13 @@ TEST_CASE("journal: disk save anchors the content, reopen undoes") {
 }
 
 TEST_CASE("journal: unsaved edits replay on reopen") {
-  const auto dir = fresh_dir("otter_journal_unsaved");
+  const auto dir = fresh_temp_dir("otter_journal_unsaved");
   {
     auto journal = UndoJournal::open(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_into(*journal, doc, 0, "abc");
-    insert_into(*journal, doc, 3, "def");
+    insert_at(*journal, doc, 0, "abc");
+    insert_at(*journal, doc, 3, "def");
     // no mark_saved: the WAL is the only home of these edits
   }
 
@@ -354,12 +265,12 @@ TEST_CASE("journal: unsaved edits replay on reopen") {
 }
 
 TEST_CASE("journal: a different content hash starts the directory over") {
-  const auto dir = fresh_dir("otter_journal_mismatch");
+  const auto dir = fresh_temp_dir("otter_journal_mismatch");
   {
     auto journal = UndoJournal::open(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_into(*journal, doc, 0, "a");
+    insert_at(*journal, doc, 0, "a");
     journal->flush();
   }
   {
@@ -375,14 +286,14 @@ TEST_CASE("journal: a different content hash starts the directory over") {
 }
 
 TEST_CASE("journal: a torn WAL tail is truncated, the prefix survives") {
-  const auto dir = fresh_dir("otter_journal_torn");
+  const auto dir = fresh_temp_dir("otter_journal_torn");
   std::uint64_t valid_size = 0;
   {
     auto journal = UndoJournal::open(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_into(*journal, doc, 0, "a");
-    insert_into(*journal, doc, 1, "b");
+    insert_at(*journal, doc, 0, "a");
+    insert_at(*journal, doc, 1, "b");
     journal->flush();
     valid_size = file_size(dir + "/wal-000001.log");
     REQUIRE(valid_size > 0);
@@ -405,13 +316,13 @@ TEST_CASE("journal: a torn WAL tail is truncated, the prefix survives") {
 }
 
 TEST_CASE("journal: HEAD_MOVE restores the undo position") {
-  const auto dir = fresh_dir("otter_journal_headmove");
+  const auto dir = fresh_temp_dir("otter_journal_headmove");
   {
     auto journal = UndoJournal::open(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_into(*journal, doc, 0, "a");
-    insert_into(*journal, doc, 1, "b");
+    insert_at(*journal, doc, 0, "a");
+    insert_at(*journal, doc, 1, "b");
     CHECK(journal->undo(doc)); // head 2 -> 1, logged as HEAD_MOVE
     CHECK(text_of(doc) == "a");
     journal->flush();
@@ -429,14 +340,14 @@ TEST_CASE("journal: HEAD_MOVE restores the undo position") {
 }
 
 TEST_CASE("journal: discard_unsaved returns head to the save anchor") {
-  const auto dir = fresh_dir("otter_journal_discard");
+  const auto dir = fresh_temp_dir("otter_journal_discard");
   {
     auto journal = UndoJournal::open(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_into(*journal, doc, 0, "a");   // seq 1
+    insert_at(*journal, doc, 0, "a");     // seq 1
     journal->mark_saved(sha256_hex("a")); // base = 1, the file holds "a"
-    insert_into(*journal, doc, 1, "b");   // seq 2, unsaved
+    insert_at(*journal, doc, 1, "b");     // seq 2, unsaved
     CHECK(journal->head_seq() == 2);
     REQUIRE(journal->discard_unsaved());
     CHECK(journal->head_seq() == 1);
@@ -463,12 +374,12 @@ TEST_CASE("journal: discard_unsaved returns head to the save anchor") {
   }
 
   // base 0: a never-saved buffer, discard returns to the loaded bytes
-  const auto dir0 = fresh_dir("otter_journal_discard_base0");
+  const auto dir0 = fresh_temp_dir("otter_journal_discard_base0");
   {
     auto journal = UndoJournal::open(dir0, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_into(*journal, doc, 0, "x");
+    insert_at(*journal, doc, 0, "x");
     REQUIRE(journal->discard_unsaved());
     CHECK(journal->head_seq() == 0);
     CHECK(journal->base_seq() == 0);
@@ -490,13 +401,13 @@ TEST_CASE("journal: discard_unsaved returns head to the save anchor") {
 }
 
 TEST_CASE("journal: undoing past the save point survives a reopen") {
-  const auto dir = fresh_dir("otter_journal_undo_past_save");
+  const auto dir = fresh_temp_dir("otter_journal_undo_past_save");
   {
     auto journal = UndoJournal::open(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_into(*journal, doc, 0, "a");
-    insert_into(*journal, doc, 1, "b");
+    insert_at(*journal, doc, 0, "a");
+    insert_at(*journal, doc, 1, "b");
     journal->mark_saved(
         sha256_hex(text_of(doc))); // base = 2, file content "ab"
     CHECK(journal->undo(doc));     // head = 1, a HEAD_MOVE on disk
@@ -516,13 +427,13 @@ TEST_CASE("journal: undoing past the save point survives a reopen") {
 }
 
 TEST_CASE("journal: saving after undo moves the base backwards") {
-  const auto dir = fresh_dir("otter_journal_save_after_undo");
+  const auto dir = fresh_temp_dir("otter_journal_save_after_undo");
   {
     auto journal = UndoJournal::open(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_into(*journal, doc, 0, "a");
-    insert_into(*journal, doc, 1, "b");
+    insert_at(*journal, doc, 0, "a");
+    insert_at(*journal, doc, 1, "b");
     journal->mark_saved(sha256_hex(text_of(doc))); // base = 2
     CHECK(journal->undo(doc));
     REQUIRE(text_of(doc) == "a");
@@ -546,7 +457,7 @@ TEST_CASE("journal: saving after undo moves the base backwards") {
 }
 
 TEST_CASE("journal: frequent checkpoints compact cold segments") {
-  const auto dir = fresh_dir("otter_journal_compact");
+  const auto dir = fresh_temp_dir("otter_journal_compact");
   const std::string h0 = sha256_hex("");
   {
     auto journal = UndoJournal::open(dir, h0);
@@ -554,7 +465,7 @@ TEST_CASE("journal: frequent checkpoints compact cold segments") {
     journal->set_checkpoint_threshold(1);
     Document doc;
     for (int i = 0; i < 10; ++i)
-      insert_into(*journal, doc, doc.byte_length(), "x");
+      insert_at(*journal, doc, doc.byte_length(), "x");
     REQUIRE(text_of(doc) == "xxxxxxxxxx");
     journal->mark_saved(sha256_hex(text_of(doc)));
     CHECK(journal->base_seq() == 10);
@@ -639,13 +550,13 @@ TEST_CASE("journal: randomized navigation always lands on the recorded state") {
 }
 
 TEST_CASE("journal: an untitled buffer migrates its history to disk") {
-  const auto dir = fresh_dir("otter_journal_migrate");
+  const auto dir = fresh_temp_dir("otter_journal_migrate");
   Document doc;
   {
     auto journal = UndoJournal::open("", "");
     REQUIRE(journal);
     CHECK_FALSE(journal->persistent());
-    insert_into(*journal, doc, 0, "hi");
+    insert_at(*journal, doc, 0, "hi");
     REQUIRE(journal->move_to(dir, sha256_hex("hi")));
     CHECK(journal->persistent());
     CHECK(journal->head_seq() == 1);

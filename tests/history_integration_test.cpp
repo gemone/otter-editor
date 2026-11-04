@@ -13,6 +13,7 @@
 #include "history/sha256.h"
 #include "history/transaction.h"
 #include "history/undo_journal.h"
+#include "history_helpers.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -25,92 +26,12 @@
 #include <vector>
 
 using namespace otter::history;
+using namespace otter::test;
 using otter::document::Document;
 using otter::editor::Editor;
 using otter::editor::Key_action;
 
 namespace {
-
-std::string text_of(const Document &doc) {
-  return doc.text_in_range(0, doc.byte_length());
-}
-
-// Copy the journal's files only: a crash image as it sits on disk, with
-// no destructor, checkpoint or manifest refresh behind it.
-void copy_journal(const std::string &from, const std::string &to) {
-  std::error_code ec;
-  std::filesystem::remove_all(to, ec);
-  std::filesystem::create_directories(to, ec);
-  REQUIRE_FALSE(ec);
-  for (const auto &entry : std::filesystem::directory_iterator(from, ec))
-    if (entry.is_regular_file())
-      std::filesystem::copy_file(
-          entry.path(), std::filesystem::path(to) / entry.path().filename(),
-          std::filesystem::copy_options::overwrite_existing, ec);
-  REQUIRE_FALSE(ec);
-}
-
-std::string wal_file(const std::string &dir) {
-  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-    const std::string name = entry.path().filename().string();
-    if (name.starts_with("wal-"))
-      return entry.path().string();
-  }
-  return {};
-}
-
-// The editor's journal primitives, spelled out so the test owns the exact
-// offsets and cursors of every action.
-std::uint64_t insert_at(UndoJournal &journal, Document &doc, std::size_t at,
-                        std::string_view text) {
-  Transaction txn;
-  Change change;
-  change.offset = at;
-  change.ins_text = std::string(text);
-  txn.changes.push_back(std::move(change));
-  txn.cursor_before = at;
-  txn.cursor_after = at + text.size();
-  txn.tag = "typing";
-  const std::uint64_t seq = journal.record(std::move(txn));
-  doc.insert(at, text);
-  return seq;
-}
-
-std::uint64_t erase_at(UndoJournal &journal, Document &doc, std::size_t at,
-                       std::size_t len) {
-  Transaction txn;
-  Change change;
-  change.offset = at;
-  change.del_text = doc.text_in_range(at, at + len);
-  txn.changes.push_back(std::move(change));
-  txn.cursor_before = at;
-  txn.cursor_after = at;
-  txn.tag = "delete";
-  const std::uint64_t seq = journal.record(std::move(txn));
-  doc.erase(at, len);
-  return seq;
-}
-
-// One action, two changes: the editor's selection-replacement shape.
-std::uint64_t replace_at(UndoJournal &journal, Document &doc, std::size_t at,
-                         std::size_t len, std::string_view text) {
-  Transaction txn;
-  Change removed;
-  removed.offset = at;
-  removed.del_text = doc.text_in_range(at, at + len);
-  txn.changes.push_back(std::move(removed));
-  Change added;
-  added.offset = at;
-  added.ins_text = std::string(text);
-  txn.changes.push_back(std::move(added));
-  txn.cursor_before = at;
-  txn.cursor_after = at + text.size();
-  txn.tag = "typing";
-  const std::uint64_t seq = journal.record(std::move(txn));
-  doc.erase(at, len);
-  doc.insert(at, text);
-  return seq;
-}
 
 // Exactly 1 MiB of 64-byte lines: varied ASCII plus multi-byte words, so
 // the rope and the offsets meet UTF-8 at scale.
@@ -633,7 +554,7 @@ TEST_CASE("integration: a torn WAL tail loses only the torn record") {
   journal.reset();
 
   const std::string torn = (std::filesystem::path(snaps) / "torn").string();
-  const std::string wal = wal_file(torn);
+  const std::string wal = file_named(torn, "wal-");
   REQUIRE_FALSE(wal.empty());
   const auto size = std::filesystem::file_size(wal);
   REQUIRE(size > 3);

@@ -19,6 +19,7 @@
 #include "history/sha256.h"
 #include "history/transaction.h"
 #include "history/undo_journal.h"
+#include "history_helpers.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -33,73 +34,10 @@
 #include <vector>
 
 using namespace otter::history;
+using namespace otter::test;
 using otter::document::Document;
 
 namespace {
-
-std::string text_of(const Document &doc) {
-  return doc.text_in_range(0, doc.byte_length());
-}
-
-std::string make_base(std::size_t bytes) {
-  std::mt19937_64 rng(20261105);
-  std::string text(bytes, 'a');
-  for (char &c : text)
-    c = static_cast<char>('a' + rng() % 26);
-  for (std::size_t i = 31; i < text.size(); i += 32)
-    text[i] = '\n';
-  return text;
-}
-
-void copy_journal(const std::string &from, const std::string &to) {
-  std::error_code ec;
-  std::filesystem::remove_all(to, ec);
-  std::filesystem::create_directories(to, ec);
-  REQUIRE_FALSE(ec);
-  for (const auto &entry : std::filesystem::directory_iterator(from, ec))
-    if (entry.is_regular_file())
-      std::filesystem::copy_file(
-          entry.path(), std::filesystem::path(to) / entry.path().filename(),
-          std::filesystem::copy_options::overwrite_existing, ec);
-  REQUIRE_FALSE(ec);
-}
-
-std::string file_named(const std::string &dir, std::string_view prefix) {
-  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-    const std::string name = entry.path().filename().string();
-    if (name.starts_with(prefix))
-      return entry.path().string();
-  }
-  return {};
-}
-
-std::uint64_t insert_at(UndoJournal &journal, Document &doc, std::size_t at,
-                        std::string_view text) {
-  Transaction txn;
-  Change change;
-  change.offset = at;
-  change.ins_text = std::string(text);
-  txn.changes.push_back(std::move(change));
-  txn.cursor_before = at;
-  txn.cursor_after = at + text.size();
-  const std::uint64_t seq = journal.record(std::move(txn));
-  doc.insert(at, text);
-  return seq;
-}
-
-std::uint64_t erase_at(UndoJournal &journal, Document &doc, std::size_t at,
-                       std::size_t len) {
-  Transaction txn;
-  Change change;
-  change.offset = at;
-  change.del_text = doc.text_in_range(at, at + len);
-  txn.changes.push_back(std::move(change));
-  txn.cursor_before = at;
-  txn.cursor_after = at;
-  const std::uint64_t seq = journal.record(std::move(txn));
-  doc.erase(at, len);
-  return seq;
-}
 
 // One small action on both the document and the shadow; keeps the length
 // near the base so the offsets stay in the middle.
@@ -153,7 +91,7 @@ TEST_CASE("power loss: the last fsync defines the durable prefix") {
       otter::test::fresh_temp_dir("otter_pl_durable_snaps");
   std::filesystem::create_directories(snaps);
 
-  const std::string base = make_base(2048);
+  const std::string base = make_base(2048, 20261105);
   std::string shadow = base;
   std::mt19937_64 rng(11);
   std::unordered_map<std::uint64_t, std::string> state;
@@ -222,7 +160,7 @@ TEST_CASE("power loss: any WAL cut trims to a complete-record prefix") {
   const std::string snaps = otter::test::fresh_temp_dir("otter_pl_cut_snaps");
   std::filesystem::create_directories(snaps);
 
-  const std::string base = make_base(1024);
+  const std::string base = make_base(1024, 20261105);
   std::string shadow = base;
   std::mt19937_64 rng(22);
   std::unordered_map<std::uint64_t, std::string> state;
@@ -303,7 +241,7 @@ TEST_CASE("power loss: a broken checkpoint image never replays wrong bytes") {
       otter::test::fresh_temp_dir("otter_pl_broken_snaps");
   std::filesystem::create_directories(snaps);
 
-  const std::string base = make_base(1024);
+  const std::string base = make_base(1024, 20261105);
   std::string shadow = base;
   std::mt19937_64 rng(44);
   std::unordered_map<std::uint64_t, std::string> state;

@@ -11,12 +11,8 @@ std::string undo_dir_for(std::string_view file_path) {
   const std::filesystem::path base = platform::data_dir();
   if (base.empty())
     return {};
-  std::error_code ec;
-  std::filesystem::path absolute =
-      std::filesystem::absolute(std::filesystem::path(file_path), ec);
-  if (ec)
-    absolute = std::filesystem::path(file_path);
-  const auto canonical = platform::canon_or_same(absolute);
+  const auto canonical =
+      platform::canon_or_same(std::filesystem::path(file_path));
   return (base / "undo" / sha256_hex(canonical.string())).string();
 }
 

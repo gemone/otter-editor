@@ -3,12 +3,18 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "document/document.h"
+#include "history/transaction.h"
+
+namespace otter::history {
+class UndoJournal;
+}
 
 namespace otter::editor {
 
@@ -64,6 +70,7 @@ struct Editor_state {
 class Editor {
 public:
   explicit Editor(document::Document &doc);
+  ~Editor();
 
   bool on_text_input(std::string_view text);
   // extend = shift held: the caret moves but the anchor stays (or becomes
@@ -165,13 +172,40 @@ public:
   // -- save point -----------------------------------------------------------
   // Undo/redo that walks back to where the file was saved leaves the
   // content equal to disk; the raw modified flag cannot see that. The
-  // save point is the undo depth at mark_saved() time: at_saved_position
-  // is true when undos/redos returned the stacks to exactly it.
-  void mark_saved();
+  // journal remembers the node whose state was saved: at_saved_position
+  // is true when the current node is exactly it.
+  // content_hash is the SHA-256 of the bytes just written; empty means
+  // compute it from the document (tests and non-save paths).
+  void mark_saved(std::string_view content_hash = {});
   // Const on purpose: closing the open group here would fragment typing
   // bursts (the title bar polls this every frame). An open group always
   // counts as "away from the save point".
   bool at_saved_position() const;
+
+  // quit_forget: drop the uncommitted burst and move the journal head back
+  // to the save point so a reopen does not replay the abandoned edits. The
+  // document bytes are left untouched — call only when discarding them.
+  bool discard_unsaved_history();
+
+  // -- persistent history ---------------------------------------------------
+  // Attach the on-disk journal for a file (after reset() + loading its
+  // content). The content hash validates that the stored history belongs
+  // to exactly these bytes; a valid journal then replays its head state
+  // over the loaded base (unsaved edits from the last session). False
+  // keeps the in-memory journal.
+  bool open_history(const std::string &dir, std::string_view content_hash);
+  // Save-as moved the buffer to a new path: move the journal with it.
+  // A memory journal (untitled buffer) migrates its history to disk.
+  bool relocate_history(const std::string &new_dir,
+                        std::string_view content_hash);
+  // Typing bursts older than this become separate undo steps (0 keeps
+  // each burst whole). The Lua history knob wires here.
+  void set_merge_window_ms(std::uint64_t ms) { merge_window_ms_ = ms; }
+  // The frame loop's durability tick: seal an open burst once the merge
+  // window has passed. The same split record() applies on the next edit,
+  // just not waiting for that edit, so a process crash cannot outrun the
+  // WAL record. A window of 0 (whole-burst mode) opts out.
+  void flush_idle_history(std::uint64_t now = history::now_ms());
 
   document::Document &document() { return doc_; }
   const document::Document &document() const { return doc_; }
@@ -201,37 +235,29 @@ private:
   void collapse();
 
   // -- undo history ---------------------------------------------------------
-  // One primitive change: "inserted text at byte" (undo erases it) or
-  // "removed text from byte" (undo reinserts it).
-  struct Edit {
-    bool inserted;
-    std::size_t byte;
-    std::string text;
-  };
-  // One user action: a selection replace is an erase plus an insert that
-  // undo rolls back together, in reverse order.
+  // One user action, accumulated in RAM and handed to the journal as ONE
+  // record at close: the WAL itself stays append-only.
   struct Group {
-    std::vector<Edit> edits;
-    std::size_t caret_before = 0; // caret byte before the group's first edit
-    std::size_t caret_after = 0;  // captured when the group closes (redo spot)
-    bool open = false;            // further typing merges into this group
+    history::Transaction txn;
+    bool open = false;
   };
-  // Record one primitive change; call BEFORE the document mutation (the
-  // pre-edit caret anchors a fresh group). No-ops while undo/redo replay,
-  // and clears the redo stack (a new edit invalidates it).
   void record(bool inserted, std::size_t byte, std::string text);
-  // Seal the open group (movements, clicks, backspace/del/cut, undo).
+  // The merge-window predicate shared by record() and the idle tick, so
+  // the two close points can never drift apart.
+  bool group_expired(std::uint64_t now) const;
+  // Seal the open group (movements, clicks, undo, save) and write it to
+  // the journal as one undo step.
   void close_group();
 
   document::Document &doc_;
   Cursor cursor_;
   Cursor anchor_ = cursor_; // selection start; mirrors the caret when idle
   bool selecting_ = false;
-  std::vector<Group> undo_;
-  std::vector<Group> redo_;
-  bool replaying_ = false;         // undo/redo doc writes bypass the history
-  bool linewise_ = false;          // selection rounds to whole lines (visual V)
-  std::size_t saved_position_ = 0; // undo depth at the last save
+  bool linewise_ = false; // selection rounds to whole lines (visual V)
+  std::unique_ptr<history::UndoJournal> journal_;
+  Group group_;
+  std::uint64_t merge_window_ms_ = 500;
+  std::string pending_tag_; // "paste": the next group opens under it
 };
 
 } // namespace otter::editor

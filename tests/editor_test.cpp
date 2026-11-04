@@ -9,10 +9,13 @@
 #include "document/document.h"
 #include "editor/editor.h"
 #include "editor/viewport.h"
+#include "env_helper.h"
+#include "history/sha256.h"
 #include "string_shadow.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <filesystem>
 #include <random>
 #include <string>
 
@@ -483,6 +486,75 @@ TEST_CASE("undo: typing bursts merge, enter breaks groups") {
   compare(editor, "ab日", 5);
 }
 
+TEST_CASE("undo: idle flush seals an aged burst, live ones merge") {
+  {
+    Document doc;
+    Editor editor(doc);
+    editor.on_text_input("ab");
+    editor.flush_idle_history(otter::history::now_ms() + 1000); // aged: seal
+    editor.set_merge_window_ms(1'000'000); // keep record() from splitting
+    editor.on_text_input("c");
+    editor.on_text_input("d");
+    compare(editor, "abcd", 4);
+    CHECK(editor.undo()); // only "cd"
+    compare(editor, "ab", 2);
+    CHECK(editor.undo()); // the sealed "ab" burst
+    compare(editor, "", 0);
+    CHECK_FALSE(editor.undo());
+  }
+  {
+    Document doc;
+    Editor editor(doc);
+    editor.set_merge_window_ms(1'000'000);
+    editor.on_text_input("x");
+    editor.on_text_input("y");
+    editor.flush_idle_history(); // not aged: the burst stays open
+    editor.on_text_input("z");
+    compare(editor, "xyz", 3);
+    CHECK(editor.undo()); // one step: the flush did not split it
+    compare(editor, "", 0);
+  }
+  {
+    Document doc;
+    Editor editor(doc);
+    editor.set_merge_window_ms(0); // whole-burst mode opts out
+    editor.on_text_input("p");
+    editor.on_text_input("q");
+    editor.flush_idle_history(otter::history::now_ms() + 1'000'000);
+    editor.on_text_input("r");
+    compare(editor, "pqr", 3);
+    CHECK(editor.undo());
+    compare(editor, "", 0);
+  }
+}
+
+TEST_CASE("discard_unsaved_history drops the burst and clears redo") {
+  { // an open burst was never recorded
+    Document doc;
+    Editor editor(doc);
+    editor.on_text_input("ghost");
+    CHECK(editor.discard_unsaved_history());
+    CHECK_FALSE(editor.undo());
+  }
+  { // a recorded group is discarded with it
+    Document doc;
+    Editor editor(doc);
+    editor.on_text_input("kept");
+    editor.on_key_action(Key_action::end); // closes the typing group
+    CHECK(editor.discard_unsaved_history());
+    CHECK_FALSE(editor.undo());
+  }
+  { // head == base, but a redo path is still live
+    Document doc;
+    Editor editor(doc);
+    editor.on_text_input("a");
+    editor.on_key_action(Key_action::end);
+    REQUIRE(editor.undo());
+    CHECK(editor.discard_unsaved_history());
+    CHECK_FALSE(editor.redo());
+  }
+}
+
 TEST_CASE("undo: line join and selection replace roll back in one step") {
   Document doc;
   Editor editor(doc);
@@ -816,6 +888,77 @@ TEST_CASE("word end, smart start, P paste, J join, X mark") {
   std::string cut;
   editor.cut_selection(cut);
   CHECK(cut == "e");
+}
+
+TEST_CASE("persistent history: save, reopen, undo across sessions") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_editor_history");
+
+  Document doc;
+  doc.insert(0, "hello");
+  {
+    Editor editor(doc);
+    CHECK(editor.open_history(dir, otter::history::sha256_hex("hello")));
+    CHECK(editor.at_saved_position());
+    editor.on_click(doc.byte_length(), false);
+    editor.on_text_input("!");
+    REQUIRE(doc.text_in_range(0, doc.byte_length()) == "hello!");
+    editor.mark_saved();
+    CHECK(editor.at_saved_position());
+  }
+
+  {
+    Document reopened;
+    reopened.insert(0, "hello!");
+    Editor editor(reopened);
+    CHECK(editor.open_history(dir, otter::history::sha256_hex("hello!")));
+    CHECK(editor.at_saved_position());
+    CHECK(editor.undo());
+    CHECK(reopened.text_in_range(0, reopened.byte_length()) == "hello");
+    CHECK_FALSE(editor.at_saved_position());
+    CHECK(editor.redo());
+    CHECK(reopened.text_in_range(0, reopened.byte_length()) == "hello!");
+    CHECK(editor.at_saved_position());
+  }
+  std::filesystem::remove_all(dir); // the journal's handles are closed now
+}
+
+TEST_CASE("save-as migrates the history to the new path") {
+  const std::string dir_a =
+      otter::test::fresh_temp_dir("otter_editor_history_a");
+  const std::string dir_b =
+      otter::test::fresh_temp_dir("otter_editor_history_b");
+
+  Document doc;
+  doc.insert(0, "hello");
+  {
+    Editor editor(doc); // memory journal for the untitled buffer
+    editor.on_click(doc.byte_length(), false);
+    editor.on_text_input("!");
+    REQUIRE(doc.text_in_range(0, doc.byte_length()) == "hello!");
+    // saving an untitled buffer: the RAM history moves to disk
+    CHECK(editor.relocate_history(dir_b, otter::history::sha256_hex("hello!")));
+    CHECK(editor.at_saved_position());
+
+    // a second save-as with a disk journal moves the directory
+    editor.on_click(0, false);
+    editor.on_text_input(">");
+    REQUIRE(doc.text_in_range(0, doc.byte_length()) == ">hello!");
+    editor.mark_saved();
+    CHECK(
+        editor.relocate_history(dir_a, otter::history::sha256_hex(">hello!")));
+    CHECK_FALSE(std::filesystem::exists(dir_b));
+    CHECK(std::filesystem::exists(dir_a));
+  }
+
+  {
+    Document reopened;
+    reopened.insert(0, ">hello!");
+    Editor editor(reopened);
+    CHECK(editor.open_history(dir_a, otter::history::sha256_hex(">hello!")));
+    CHECK(editor.undo()); // the whole history survived the move
+    CHECK(reopened.text_in_range(0, reopened.byte_length()) == "hello!");
+  }
+  std::filesystem::remove_all(dir_a);
 }
 
 TEST_CASE("fuzzy against string shadow") {

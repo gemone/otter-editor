@@ -6,6 +6,9 @@
 #include <string_view>
 #include <utility>
 
+#include "history/sha256.h"
+#include "history/undo_journal.h"
+
 namespace otter::editor {
 
 namespace {
@@ -170,7 +173,11 @@ std::size_t Cursor::byte_offset(const document::Document &doc) const {
 
 // -- Editor -----------------------------------------------------------------
 
-Editor::Editor(document::Document &doc) : doc_(doc) {}
+Editor::Editor(document::Document &doc) : doc_(doc) {
+  journal_ = history::UndoJournal::open("", "");
+}
+
+Editor::~Editor() = default;
 
 Editor_state Editor::state() const {
   return {cursor_.line(), cursor_.char_col(), doc_.line_count()};
@@ -350,19 +357,69 @@ bool Editor::on_key_action(Key_action key, bool extend) {
 void Editor::reset() {
   cursor_.set(0, 0);
   collapse();
-  undo_.clear();
-  redo_.clear();
-  saved_position_ = 0; // a fresh document starts at its save point
+  // the old document's history must never apply to the new content; a
+  // caller attaching a file journal does so after the load
+  journal_ = history::UndoJournal::open("", "");
+  group_ = Group{};
+  pending_tag_.clear();
 }
 
-void Editor::mark_saved() {
+void Editor::mark_saved(std::string_view content_hash) {
   close_group(); // a half-typed burst must not straddle the mark
-  saved_position_ = undo_.size();
+  if (!journal_)
+    return;
+  std::string computed;
+  if (content_hash.empty()) {
+    computed = history::sha256_hex(doc_.text_in_range(0, doc_.byte_length()));
+    content_hash = computed;
+  }
+  journal_->mark_saved(content_hash);
 }
 
 bool Editor::at_saved_position() const {
-  return undo_.size() == saved_position_ &&
-         (undo_.empty() || !undo_.back().open);
+  return journal_ && !group_.open &&
+         journal_->head_seq() == journal_->base_seq();
+}
+
+bool Editor::discard_unsaved_history() {
+  group_ = Group{}; // an uncommitted burst was never in the journal
+  pending_tag_.clear();
+  if (!journal_)
+    return false;
+  const bool ok = journal_->discard_unsaved();
+  journal_->flush_buffers(); // the discard must survive an immediate crash
+  return ok;
+}
+
+bool Editor::open_history(const std::string &dir,
+                          std::string_view content_hash) {
+  if (dir.empty())
+    return false;
+  auto journal = history::UndoJournal::open(dir, content_hash);
+  if (!journal)
+    return false;
+  journal_ = std::move(journal);
+  group_ = Group{};
+  // the file content is the base state; replay the tree forward to the
+  // session head (unsaved edits and the undo position survive a crash).
+  // A clean head (== base) leaves the caret at the load position.
+  const bool moved = journal_->head_seq() != journal_->base_seq();
+  if (journal_->restore_to_head(doc_) && moved) {
+    const auto info = journal_->entry(journal_->head_seq());
+    if (info) {
+      place_cursor(cursor_, doc_, info->cursor_after);
+      collapse();
+    }
+  }
+  return true;
+}
+
+bool Editor::relocate_history(const std::string &new_dir,
+                              std::string_view content_hash) {
+  close_group(); // a save boundary ends the typing burst
+  if (!journal_ || new_dir.empty())
+    return false;
+  return journal_->move_to(new_dir, content_hash);
 }
 
 // -- modal command surface
@@ -597,7 +654,9 @@ bool Editor::paste(std::string_view text) {
   if (text.empty())
     return false; // nothing pasted: the typing burst keeps running
   close_group();  // the paste is its own undo step, never a typing merge
+  pending_tag_ = "paste";
   const bool ok = on_text_input(text);
+  pending_tag_.clear();
   close_group(); // ...and typing after it starts a fresh group
   return ok;
 }
@@ -739,63 +798,81 @@ bool Editor::clear_selection() {
 // -- undo/redo ----------------------------------------------------------------
 
 void Editor::record(bool inserted, std::size_t byte, std::string text) {
-  if (replaying_)
+  if (!journal_)
     return;
-  redo_.clear(); // a new edit invalidates the redo stack
-  if (undo_.empty() || !undo_.back().open) {
-    Group group;
-    group.caret_before = cursor_.byte_offset(doc_); // pre-edit by contract
-    group.open = true;
-    undo_.push_back(std::move(group));
+  const std::uint64_t now = history::now_ms();
+  // a long pause inside a burst starts a new undo step (the configured
+  // merge window; 0 keeps the whole burst together)
+  if (group_expired(now))
+    close_group();
+  if (!group_.open) {
+    group_ = Group{};
+    group_.txn.cursor_before =
+        cursor_.byte_offset(doc_); // pre-edit by contract
+    group_.txn.timestamp = now;
+    group_.txn.tag =
+        pending_tag_.empty() ? (inserted ? "typing" : "delete") : pending_tag_;
+    pending_tag_.clear();
+    group_.open = true;
   }
-  undo_.back().edits.push_back({inserted, byte, std::move(text)});
+  history::Change change;
+  change.offset = byte;
+  if (inserted)
+    change.ins_text = std::move(text);
+  else
+    change.del_text = std::move(text);
+  group_.txn.changes.push_back(std::move(change));
+}
+
+bool Editor::group_expired(std::uint64_t now) const {
+  return group_.open && merge_window_ms_ != 0 &&
+         now - group_.txn.timestamp > merge_window_ms_;
+}
+
+void Editor::flush_idle_history(std::uint64_t now) {
+  if (group_expired(now))
+    close_group();
 }
 
 void Editor::close_group() {
-  if (!undo_.empty() && undo_.back().open) {
-    undo_.back().open = false;
-    undo_.back().caret_after = cursor_.byte_offset(doc_);
+  if (!group_.open)
+    return;
+  group_.open = false; // an open burst counts as away from the save point
+  if (!journal_ || group_.txn.changes.empty()) {
+    group_ = Group{};
+    return;
   }
+  group_.txn.cursor_after = cursor_.byte_offset(doc_);
+  journal_->record(std::move(group_.txn)); // one WAL record per user action
+  // the journal batches appends; a closed user action must still reach
+  // the OS now (process-crash durability), without the cost of an fsync
+  journal_->flush_buffers();
+  group_ = Group{};
 }
 
 bool Editor::undo() {
   close_group();
-  if (undo_.empty())
+  if (!journal_ || !journal_->can_undo())
     return false;
-  Group group = std::move(undo_.back());
-  undo_.pop_back();
-  replaying_ = true;
-  for (auto it = group.edits.rbegin(); it != group.edits.rend(); ++it) {
-    if (it->inserted)
-      doc_.erase(it->byte, it->text.size());
-    else
-      doc_.insert(it->byte, it->text);
-  }
-  replaying_ = false;
-  place_cursor(cursor_, doc_, group.caret_before);
+  const auto info = journal_->entry(journal_->head_seq());
+  if (!journal_->undo(doc_))
+    return false;
+  journal_->flush_buffers(); // the head move is a user-visible state
+  place_cursor(cursor_, doc_, info ? info->cursor_before : 0);
   collapse();
-  group.open = false;
-  redo_.push_back(std::move(group));
   return true;
 }
 
 bool Editor::redo() {
   close_group();
-  if (redo_.empty())
+  if (!journal_ || !journal_->can_redo())
     return false;
-  Group group = std::move(redo_.back());
-  redo_.pop_back();
-  replaying_ = true;
-  for (const auto &e : group.edits) {
-    if (e.inserted)
-      doc_.insert(e.byte, e.text);
-    else
-      doc_.erase(e.byte, e.text.size());
-  }
-  replaying_ = false;
-  place_cursor(cursor_, doc_, group.caret_after);
+  if (!journal_->redo(doc_))
+    return false;
+  journal_->flush_buffers();
+  const auto info = journal_->entry(journal_->head_seq());
+  place_cursor(cursor_, doc_, info ? info->cursor_after : doc_.byte_length());
   collapse();
-  undo_.push_back(std::move(group));
   return true;
 }
 

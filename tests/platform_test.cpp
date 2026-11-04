@@ -100,7 +100,7 @@ TEST_CASE("ensure_dir creates nested directories") {
   const fs::path base = otter::test::temp_path("otter_platform_test");
   fs::remove_all(base);
   const fs::path nested = base / "a" / "b";
-  CHECK(otter::platform::ensure_dir(nested));
+  CHECK(otter::platform::ensure_dir(nested).has_value());
   CHECK(fs::is_directory(nested));
   fs::remove_all(base);
 }
@@ -109,13 +109,13 @@ TEST_CASE("ensure_dir accepts an existing directory and rejects a file") {
   const fs::path base = otter::test::temp_path("otter_platform_test");
   fs::remove_all(base);
   fs::create_directories(base);
-  CHECK(otter::platform::ensure_dir(base)); // already exists counts
-  CHECK(!otter::platform::ensure_dir({}));  // the empty path is not usable
+  CHECK(otter::platform::ensure_dir(base).has_value()); // existing counts
+  CHECK_FALSE(otter::platform::ensure_dir({})); // empty path is not usable
   {
     std::ofstream f(base / "regular");
     f << "x";
   }
-  CHECK(!otter::platform::ensure_dir(base / "regular"));
+  CHECK_FALSE(otter::platform::ensure_dir(base / "regular"));
   fs::remove_all(base);
 }
 

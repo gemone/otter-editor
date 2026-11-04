@@ -3,6 +3,7 @@
 
 #include "platform/file_lock.h"
 
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -24,17 +25,20 @@ File_lock &File_lock::operator=(File_lock &&other) noexcept {
   return *this;
 }
 
-bool File_lock::try_acquire(const std::filesystem::path &path) {
+Result<void> File_lock::try_acquire(const std::filesystem::path &path) {
   release();
   const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (fd < 0)
-    return false;
+    return std::unexpected(Error{Error_code::lock_unavailable, path, errno});
   if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    const int err = errno;
     ::close(fd);
-    return false;
+    if (err == EWOULDBLOCK || err == EAGAIN)
+      return std::unexpected(Error{Error_code::lock_busy, path, 0, "held"});
+    return std::unexpected(Error{Error_code::lock_unavailable, path, err});
   }
   handle_ = fd;
-  return true;
+  return {};
 }
 
 void File_lock::release() {

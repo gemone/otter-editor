@@ -135,7 +135,7 @@ TEST_CASE("manifest: JSON round trip and version rejection") {
 
 TEST_CASE("journal: memory-mode undo/redo, branches, jump") {
   Document doc;
-  auto journal = UndoJournal::open("", "");
+  auto journal = otter::test::open_journal("", "");
   REQUIRE(journal);
   CHECK_FALSE(journal->can_undo());
   CHECK_FALSE(journal->can_redo());
@@ -175,7 +175,7 @@ TEST_CASE("journal: memory-mode undo/redo, branches, jump") {
 
 TEST_CASE("journal: delete transactions replay in both directions") {
   Document doc;
-  auto journal = UndoJournal::open("", "");
+  auto journal = otter::test::open_journal("", "");
   REQUIRE(journal);
   insert_at(*journal, doc, 0, "hello world");
   REQUIRE(text_of(doc) == "hello world");
@@ -208,24 +208,24 @@ TEST_CASE("journal: disk save anchors the content, reopen undoes") {
   const std::string h0 = sha256_hex("hello");
 
   {
-    auto journal = UndoJournal::open(dir, h0);
+    auto journal = otter::test::open_journal(dir, h0);
     REQUIRE(journal);
     CHECK(journal->persistent());
     insert_at(*journal, doc, 5, "!");
     REQUIRE(text_of(doc) == "hello!");
-    journal->mark_saved(sha256_hex(text_of(doc)));
+    (void)journal->mark_saved(sha256_hex(text_of(doc)));
     CHECK(journal->base_seq() == 1);
     CHECK(journal->head_seq() == 1);
     CHECK(std::filesystem::exists(dir + "/manifest.json"));
     CHECK(std::filesystem::exists(dir + "/seg-000002.undo"));
     CHECK(std::filesystem::exists(dir + "/wal-000002.log"));
-    journal->flush();
+    (void)journal->flush();
   }
 
   Document reopened;
   reopened.insert(0, "hello!");
   {
-    auto journal = UndoJournal::open(dir, sha256_hex("hello!"));
+    auto journal = otter::test::open_journal(dir, sha256_hex("hello!"));
     REQUIRE(journal);
     CHECK(journal->head_seq() == 1);
     CHECK(journal->base_seq() == 1);
@@ -242,7 +242,7 @@ TEST_CASE("journal: disk save anchors the content, reopen undoes") {
 TEST_CASE("journal: unsaved edits replay on reopen") {
   const auto dir = fresh_temp_dir("otter_journal_unsaved");
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
     insert_at(*journal, doc, 0, "abc");
@@ -252,7 +252,7 @@ TEST_CASE("journal: unsaved edits replay on reopen") {
 
   {
     Document doc;
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     CHECK(journal->base_seq() == 0);
     CHECK(journal->head_seq() == 2);
@@ -267,20 +267,20 @@ TEST_CASE("journal: unsaved edits replay on reopen") {
 TEST_CASE("journal: a different content hash starts the directory over") {
   const auto dir = fresh_temp_dir("otter_journal_mismatch");
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
     insert_at(*journal, doc, 0, "a");
-    journal->flush();
+    (void)journal->flush();
   }
   {
-    auto journal = UndoJournal::open(dir, sha256_hex("other"));
+    auto journal = otter::test::open_journal(dir, sha256_hex("other"));
     REQUIRE(journal);
     CHECK(journal->entry_count() == 0);
     CHECK_FALSE(journal->can_undo());
-    Manifest manifest;
-    REQUIRE(read_manifest(dir + "/manifest.json", manifest));
-    CHECK(manifest.base_doc_hash == sha256_hex("other"));
+    auto manifest = read_manifest(dir + "/manifest.json");
+    REQUIRE(manifest);
+    CHECK(manifest->base_doc_hash == sha256_hex("other"));
   }
   std::filesystem::remove_all(dir);
 }
@@ -289,12 +289,12 @@ TEST_CASE("journal: a torn WAL tail is truncated, the prefix survives") {
   const auto dir = fresh_temp_dir("otter_journal_torn");
   std::uint64_t valid_size = 0;
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
     insert_at(*journal, doc, 0, "a");
     insert_at(*journal, doc, 1, "b");
-    journal->flush();
+    (void)journal->flush();
     valid_size = file_size(dir + "/wal-000001.log");
     REQUIRE(valid_size > 0);
   }
@@ -305,7 +305,7 @@ TEST_CASE("journal: a torn WAL tail is truncated, the prefix survives") {
   }
   {
     Document doc;
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     CHECK(journal->entry_count() == 2);
     CHECK(journal->restore_to_head(doc));
@@ -318,18 +318,18 @@ TEST_CASE("journal: a torn WAL tail is truncated, the prefix survives") {
 TEST_CASE("journal: HEAD_MOVE restores the undo position") {
   const auto dir = fresh_temp_dir("otter_journal_headmove");
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
     insert_at(*journal, doc, 0, "a");
     insert_at(*journal, doc, 1, "b");
     CHECK(journal->undo(doc)); // head 2 -> 1, logged as HEAD_MOVE
     CHECK(text_of(doc) == "a");
-    journal->flush();
+    (void)journal->flush();
   }
   {
     Document doc;
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     CHECK(journal->head_seq() == 1);
     CHECK(journal->restore_to_head(doc));
@@ -342,24 +342,24 @@ TEST_CASE("journal: HEAD_MOVE restores the undo position") {
 TEST_CASE("journal: discard_unsaved returns head to the save anchor") {
   const auto dir = fresh_temp_dir("otter_journal_discard");
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
-    insert_at(*journal, doc, 0, "a");     // seq 1
-    journal->mark_saved(sha256_hex("a")); // base = 1, the file holds "a"
-    insert_at(*journal, doc, 1, "b");     // seq 2, unsaved
+    insert_at(*journal, doc, 0, "a");           // seq 1
+    (void)journal->mark_saved(sha256_hex("a")); // base = 1, the file holds "a"
+    insert_at(*journal, doc, 1, "b");           // seq 2, unsaved
     CHECK(journal->head_seq() == 2);
     REQUIRE(journal->discard_unsaved());
     CHECK(journal->head_seq() == 1);
     CHECK(journal->base_seq() == 1);
     CHECK_FALSE(journal->can_redo());
     CHECK(journal->entry_count() == 2); // the branch stays, unreachable
-    journal->flush();
+    (void)journal->flush();
   }
   {
     Document doc; // the file on disk still holds the saved bytes
     doc.insert(0, "a");
-    auto journal = UndoJournal::open(dir, sha256_hex("a"));
+    auto journal = otter::test::open_journal(dir, sha256_hex("a"));
     REQUIRE(journal);
     CHECK(journal->base_seq() == 1);
     CHECK(journal->head_seq() == 1);
@@ -376,18 +376,18 @@ TEST_CASE("journal: discard_unsaved returns head to the save anchor") {
   // base 0: a never-saved buffer, discard returns to the loaded bytes
   const auto dir0 = fresh_temp_dir("otter_journal_discard_base0");
   {
-    auto journal = UndoJournal::open(dir0, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir0, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
     insert_at(*journal, doc, 0, "x");
     REQUIRE(journal->discard_unsaved());
     CHECK(journal->head_seq() == 0);
     CHECK(journal->base_seq() == 0);
-    journal->flush();
+    (void)journal->flush();
   }
   {
     Document doc;
-    auto journal = UndoJournal::open(dir0, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir0, sha256_hex(""));
     REQUIRE(journal);
     CHECK(journal->head_seq() == 0);
     CHECK(journal->entry_count() == 1);
@@ -403,20 +403,20 @@ TEST_CASE("journal: discard_unsaved returns head to the save anchor") {
 TEST_CASE("journal: undoing past the save point survives a reopen") {
   const auto dir = fresh_temp_dir("otter_journal_undo_past_save");
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
     insert_at(*journal, doc, 0, "a");
     insert_at(*journal, doc, 1, "b");
-    journal->mark_saved(
+    (void)journal->mark_saved(
         sha256_hex(text_of(doc))); // base = 2, file content "ab"
     CHECK(journal->undo(doc));     // head = 1, a HEAD_MOVE on disk
-    journal->flush();
+    (void)journal->flush();
   }
   {
     Document doc; // the saved file content is the base state
     doc.insert(0, "ab");
-    auto journal = UndoJournal::open(dir, sha256_hex("ab"));
+    auto journal = otter::test::open_journal(dir, sha256_hex("ab"));
     REQUIRE(journal);
     CHECK(journal->base_seq() == 2);
     CHECK(journal->head_seq() == 1);
@@ -429,23 +429,23 @@ TEST_CASE("journal: undoing past the save point survives a reopen") {
 TEST_CASE("journal: saving after undo moves the base backwards") {
   const auto dir = fresh_temp_dir("otter_journal_save_after_undo");
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(""));
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(journal);
     Document doc;
     insert_at(*journal, doc, 0, "a");
     insert_at(*journal, doc, 1, "b");
-    journal->mark_saved(sha256_hex(text_of(doc))); // base = 2
+    (void)journal->mark_saved(sha256_hex(text_of(doc))); // base = 2
     CHECK(journal->undo(doc));
     REQUIRE(text_of(doc) == "a");
-    journal->mark_saved(
+    (void)journal->mark_saved(
         sha256_hex(text_of(doc))); // save the earlier state: base = 1
     CHECK(journal->base_seq() == 1);
-    journal->flush();
+    (void)journal->flush();
   }
   {
     Document doc;
     doc.insert(0, "a");
-    auto journal = UndoJournal::open(dir, sha256_hex("a"));
+    auto journal = otter::test::open_journal(dir, sha256_hex("a"));
     REQUIRE(journal);
     CHECK(journal->base_seq() == 1);
     CHECK(journal->head_seq() == 1);
@@ -460,14 +460,14 @@ TEST_CASE("journal: frequent checkpoints compact cold segments") {
   const auto dir = fresh_temp_dir("otter_journal_compact");
   const std::string h0 = sha256_hex("");
   {
-    auto journal = UndoJournal::open(dir, h0);
+    auto journal = otter::test::open_journal(dir, h0);
     REQUIRE(journal);
     journal->set_checkpoint_threshold(1);
     Document doc;
     for (int i = 0; i < 10; ++i)
       insert_at(*journal, doc, doc.byte_length(), "x");
     REQUIRE(text_of(doc) == "xxxxxxxxxx");
-    journal->mark_saved(sha256_hex(text_of(doc)));
+    (void)journal->mark_saved(sha256_hex(text_of(doc)));
     CHECK(journal->base_seq() == 10);
 
     std::size_t segments = 0;
@@ -475,13 +475,13 @@ TEST_CASE("journal: frequent checkpoints compact cold segments") {
       if (name.starts_with("seg-") && name.ends_with(".undo"))
         ++segments;
     CHECK(segments <= 8);
-    journal->flush();
+    (void)journal->flush();
   }
 
   {
     Document doc;
     doc.insert(0, "xxxxxxxxxx");
-    auto journal = UndoJournal::open(dir, sha256_hex("xxxxxxxxxx"));
+    auto journal = otter::test::open_journal(dir, sha256_hex("xxxxxxxxxx"));
     REQUIRE(journal);
     CHECK(journal->base_seq() == 10);
     CHECK(journal->head_seq() == 10);
@@ -495,7 +495,7 @@ TEST_CASE("journal: frequent checkpoints compact cold segments") {
 TEST_CASE("journal: randomized navigation always lands on the recorded state") {
   std::mt19937 rng(12345);
   Document doc;
-  auto journal = UndoJournal::open("", "");
+  auto journal = otter::test::open_journal("", "");
   REQUIRE(journal);
 
   // seq -> document text after that seq; seq 0 is the empty base
@@ -553,7 +553,7 @@ TEST_CASE("journal: an untitled buffer migrates its history to disk") {
   const auto dir = fresh_temp_dir("otter_journal_migrate");
   Document doc;
   {
-    auto journal = UndoJournal::open("", "");
+    auto journal = otter::test::open_journal("", "");
     REQUIRE(journal);
     CHECK_FALSE(journal->persistent());
     insert_at(*journal, doc, 0, "hi");
@@ -561,12 +561,12 @@ TEST_CASE("journal: an untitled buffer migrates its history to disk") {
     CHECK(journal->persistent());
     CHECK(journal->head_seq() == 1);
     CHECK(journal->base_seq() == 1);
-    journal->flush();
+    (void)journal->flush();
   }
   {
     Document reopened;
     reopened.insert(0, "hi");
-    auto journal = UndoJournal::open(dir, sha256_hex("hi"));
+    auto journal = otter::test::open_journal(dir, sha256_hex("hi"));
     REQUIRE(journal);
     CHECK(journal->head_seq() == 1);
     CHECK(journal->can_undo());
@@ -580,15 +580,17 @@ TEST_CASE("journal: one process owns a directory at a time") {
   const auto dir = fresh_temp_dir("otter_journal_lock");
   Document doc;
   {
-    auto first = UndoJournal::open(dir, sha256_hex(""));
+    auto first = otter::test::open_journal(dir, sha256_hex(""));
     REQUIRE(first);
     insert_at(*first, doc, 0, "a");
-    first->flush();
+    (void)first->flush();
     // the live journal holds the lock: a second instance gets no journal
     // (the Editor falls back to its in-memory one) instead of sharing WAL
-    CHECK_FALSE(UndoJournal::open(dir, sha256_hex("")));
+    const auto second = UndoJournal::open(dir, sha256_hex(""));
+    REQUIRE_FALSE(second);
+    CHECK(second.error().code == Error_code::locked);
   }
-  auto reopened = UndoJournal::open(dir, sha256_hex(""));
+  auto reopened = otter::test::open_journal(dir, sha256_hex(""));
   REQUIRE(reopened);
   CHECK(reopened->head_seq() == 1);
   CHECK(reopened->can_undo()); // the lock file did not break recovery
@@ -603,13 +605,13 @@ TEST_CASE("journal: save-as replaces a stale target journal") {
   {
     // the target path already has a journal for the content save-as
     // overwrites: after the save it can never match the file again
-    auto stale = UndoJournal::open(to, sha256_hex("old"));
+    auto stale = otter::test::open_journal(to, sha256_hex("old"));
     REQUIRE(stale);
     insert_at(*stale, doc, 0, "old");
-    stale->flush();
+    (void)stale->flush();
   }
   {
-    auto journal = UndoJournal::open(from, sha256_hex(""));
+    auto journal = otter::test::open_journal(from, sha256_hex(""));
     REQUIRE(journal);
     insert_at(*journal, doc, 0, "hi");
     REQUIRE(journal->move_to(to, sha256_hex("hi")));
@@ -620,7 +622,7 @@ TEST_CASE("journal: save-as replaces a stale target journal") {
   {
     Document reopened;
     reopened.insert(0, "hi");
-    auto journal = UndoJournal::open(to, sha256_hex("hi"));
+    auto journal = otter::test::open_journal(to, sha256_hex("hi"));
     REQUIRE(journal);
     CHECK(journal->base_seq() == 1);
     CHECK(journal->entry_count() == 1); // the stale "old" record is gone
@@ -634,11 +636,11 @@ TEST_CASE("journal: save-as replaces a stale target journal") {
 TEST_CASE("journal: a refused save-as move leaves the anchor untouched") {
   const auto from = fresh_temp_dir("otter_journal_move_refused");
   const auto to = fresh_temp_dir("otter_journal_move_held");
-  auto held = UndoJournal::open(to, sha256_hex(""));
+  auto held = otter::test::open_journal(to, sha256_hex(""));
   REQUIRE(held);
   Document doc;
   {
-    auto journal = UndoJournal::open(from, sha256_hex(""));
+    auto journal = otter::test::open_journal(from, sha256_hex(""));
     REQUIRE(journal);
     insert_at(*journal, doc, 0, "a");
     const auto base_before = journal->base_seq();

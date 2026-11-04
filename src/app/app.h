@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "file/file.h"
 #include "keymap/keymap.h"
 #include "keymap/state.h"
+#include "lua/lua.h"
 #include "sdl/sdl.h"
 #include "syntax/syntax.h"
 
@@ -54,14 +56,15 @@ public:
   keymap::Keymap &base_keymap() { return base_keymap_; }
   keymap::state::StateRegistry &states() { return states_; }
 
-  // Lua configuration: run an init.lua against the live keymaps. False
-  // (logged, keymaps rolled back) when the script was broken; a missing
-  // file is a quiet success.
-  bool load_config(const std::string &path);
+  // Lua configuration: run an init.lua against the live keymaps. A broken
+  // script is an error (logged, keymaps rolled back); a missing file is a
+  // quiet success. The result is for callers that need it — failure is
+  // already logged and rolled back here.
+  lua::Result<void> load_config(const std::string &path);
   // A plugin .lua (same contract as load_config). Plugins ship next to
   // the executable and load BEFORE the user config, so init.lua can
   // override anything they define.
-  bool load_plugin(const std::string &path);
+  lua::Result<void> load_plugin(const std::string &path);
 
   // Config-facing knobs (also handy for tests).
   void set_which_key(bool enabled, std::uint32_t delay_ms) {
@@ -123,9 +126,18 @@ private:
   bool echo_active() const;
 
   // -- command handlers ----------------------------------------------------
-  // Bind name -> lambda over editor_/viewport_/dialog_ etc.
+  // Bind name -> lambda over editor_/viewport_/dialog_ etc. The void
+  // overload wraps the common "cannot fail" handler; the Handler overload
+  // carries a failure value up to execute().
   void add_command(std::string name, std::string description,
                    std::string category, std::function<void()> handler);
+  void add_command(std::string name, std::string description,
+                   std::string category, command::Handler handler);
+  // Return to the previous modal state / leave the active one; a vanished
+  // state or a failing hook is logged, never fatal (a broken script can
+  // remove it).
+  void switch_state_back();
+  void switch_state_off();
 
   // File flows: open goes through the session, save writes the document
   // back atomically. Failures land in the status bar, not dialogs.
@@ -203,8 +215,12 @@ private:
   Mx_filter mx_filter_;
   void mx_refilter();
 
-  // Declared first so SDL outlives the window.
-  sdl::Instance sdl_;
+  // SDL starts with the App (the event queue exists before run() so tests
+  // can push synthetic events ahead of it); the window and backend are
+  // created in run(). A failed SDL init is kept here and reported by run(),
+  // so construction itself never throws.
+  std::unique_ptr<sdl::Instance> sdl_;
+  std::optional<sdl::Error> sdl_startup_error_;
   std::unique_ptr<sdl::Window> window_;
   // Declared after window_: the backend borrows the renderer owned by
   // Window and must be destroyed before it.

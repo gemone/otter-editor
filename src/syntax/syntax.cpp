@@ -51,13 +51,13 @@ std::vector<std::filesystem::path> candidate_roots(const char *env_name) {
   return roots;
 }
 
-std::string find_runtime_query(std::string_view lang) {
+std::optional<std::filesystem::path> find_runtime_query(std::string_view lang) {
   for (const auto &root : candidate_roots("OTTER_RUNTIME_DIR")) {
     const auto f = root / "runtime" / "queries" / lang / "highlights.scm";
     if (std::filesystem::exists(f))
-      return f.string();
+      return f;
   }
-  return {};
+  return std::nullopt;
 }
 
 void *open_grammar_lib(std::string_view name) {
@@ -89,7 +89,29 @@ Grammar::~Grammar() {
     lib_close(handle_);
 }
 
-bool Grammar::load(std::string_view name) {
+std::string message(const Error &error) {
+  std::string out;
+  switch (error.code) {
+  case Error_code::grammar_not_found:
+    out = "no grammar for '" + error.language + "'";
+    break;
+  case Error_code::symbol_missing:
+    out = "grammar library for '" + error.language +
+          "' lacks the tree_sitter entry point";
+    break;
+  case Error_code::abi_incompatible:
+    out = "grammar for '" + error.language + "' has an incompatible ABI";
+    break;
+  case Error_code::parser_failed:
+    out = "parser setup failed for '" + error.language + "'";
+    break;
+  }
+  if (!error.detail.empty())
+    out += ": " + error.detail;
+  return out;
+}
+
+Result<void> Grammar::load(std::string_view name) {
   // a reload replaces the previous grammar: drop its dlopen handle (and
   // stale language) before anything else can fail and leave it dangling
   if (handle_) {
@@ -97,26 +119,33 @@ bool Grammar::load(std::string_view name) {
     handle_ = nullptr;
   }
   language_ = nullptr;
+  const std::string lang(name);
 
   // Embedded grammars win (default mode); the shared-library path below is
   // the fallback for languages not compiled in.
+  bool builtin_incompatible = false;
   if (const TSLanguage *builtin = builtin_grammar(name)) {
     if (compatible(builtin)) {
       language_ = builtin;
-      return true;
+      return {};
     }
+    builtin_incompatible = true;
   }
 
   handle_ = open_grammar_lib(name);
-  if (!handle_)
-    return false;
+  if (!handle_) {
+    if (builtin_incompatible)
+      return std::unexpected(
+          Error{Error_code::abi_incompatible, lang, "built-in grammar"});
+    return std::unexpected(Error{Error_code::grammar_not_found, lang, {}});
+  }
 
-  const std::string symbol = "tree_sitter_" + std::string(name);
+  const std::string symbol = "tree_sitter_" + lang;
   void *sym = lib_sym(handle_, symbol.c_str());
   if (!sym) {
     lib_close(handle_);
     handle_ = nullptr;
-    return false;
+    return std::unexpected(Error{Error_code::symbol_missing, lang, symbol});
   }
   language_ = reinterpret_cast<const TSLanguage *(*)()>(sym)();
 
@@ -124,9 +153,9 @@ bool Grammar::load(std::string_view name) {
     language_ = nullptr;
     lib_close(handle_);
     handle_ = nullptr;
-    return false;
+    return std::unexpected(Error{Error_code::abi_incompatible, lang, {}});
   }
-  return true;
+  return {};
 }
 
 Syntax_engine::~Syntax_engine() {
@@ -139,7 +168,8 @@ Syntax_engine::~Syntax_engine() {
     ts_parser_delete(parser_);
 }
 
-bool Syntax_engine::open(std::string_view lang, const document::Document &doc) {
+Result<void> Syntax_engine::open(std::string_view lang,
+                                 const document::Document &doc) {
   close();
   // close() drops the tree and query but keeps the parser for reuse; a new
   // language needs its own parser, so the old one must go first
@@ -147,18 +177,25 @@ bool Syntax_engine::open(std::string_view lang, const document::Document &doc) {
     ts_parser_delete(parser_);
     parser_ = nullptr;
   }
-  if (!grammar_.load(lang))
-    return false;
+  if (auto loaded = grammar_.load(lang); !loaded)
+    return loaded;
 
   parser_ = ts_parser_new();
+  if (parser_ == nullptr)
+    return std::unexpected(
+        Error{Error_code::parser_failed, std::string(lang), "ts_parser_new"});
   if (!ts_parser_set_language(parser_, grammar_.language())) {
     ts_parser_delete(parser_);
     parser_ = nullptr;
-    return false;
+    return std::unexpected(Error{Error_code::parser_failed, std::string(lang),
+                                 "ts_parser_set_language"});
   }
   tree_ = parse(doc, nullptr);
   load_query(lang); // optional: highlighting degrades alone
-  return active();
+  if (!active())
+    return std::unexpected(
+        Error{Error_code::parser_failed, std::string(lang), "parse"});
+  return {};
 }
 
 void Syntax_engine::close() {
@@ -243,10 +280,10 @@ std::pair<std::size_t, std::size_t> Syntax_engine::root_range() const {
 }
 
 bool Syntax_engine::load_query(std::string_view lang) {
-  const std::string path = find_runtime_query(lang);
-  if (path.empty())
+  const auto path = find_runtime_query(lang);
+  if (!path)
     return false;
-  std::ifstream in(path);
+  std::ifstream in(*path);
   if (!in)
     return false;
   std::ostringstream buffer;

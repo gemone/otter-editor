@@ -174,7 +174,8 @@ std::size_t Cursor::byte_offset(const document::Document &doc) const {
 // -- Editor -----------------------------------------------------------------
 
 Editor::Editor(document::Document &doc) : doc_(doc) {
-  journal_ = history::UndoJournal::open("", "");
+  // the memory journal cannot fail (no directory, no I/O)
+  journal_ = std::move(*history::UndoJournal::open("", ""));
 }
 
 Editor::~Editor() = default;
@@ -359,7 +360,7 @@ void Editor::reset() {
   collapse();
   // the old document's history must never apply to the new content; a
   // caller attaching a file journal does so after the load
-  journal_ = history::UndoJournal::open("", "");
+  journal_ = std::move(*history::UndoJournal::open("", ""));
   group_ = Group{};
   pending_tag_.clear();
 }
@@ -373,7 +374,7 @@ void Editor::mark_saved(std::string_view content_hash) {
     computed = history::sha256_hex(doc_.text_in_range(0, doc_.byte_length()));
     content_hash = computed;
   }
-  journal_->mark_saved(content_hash);
+  (void)journal_->mark_saved(content_hash); // failures latch write_failed
 }
 
 bool Editor::at_saved_position() const {
@@ -385,44 +386,49 @@ bool Editor::history_write_failed() const {
   return journal_ && journal_->write_failed();
 }
 
-bool Editor::discard_unsaved_history() {
+history::Result<void> Editor::discard_unsaved_history() {
   group_ = Group{}; // an uncommitted burst was never in the journal
   pending_tag_.clear();
   if (!journal_)
-    return false;
-  const bool ok = journal_->discard_unsaved();
+    return std::unexpected(
+        history::Error{history::Error_code::no_path, {}, "no journal"});
+  auto discarded = journal_->discard_unsaved();
   journal_->flush_buffers(); // the discard must survive an immediate crash
-  return ok;
+  return discarded;
 }
 
-bool Editor::open_history(const std::string &dir,
-                          std::string_view content_hash) {
+history::Result<void> Editor::open_history(const std::string &dir,
+                                           std::string_view content_hash) {
   if (dir.empty())
-    return false;
+    return std::unexpected(
+        history::Error{history::Error_code::directory, dir, "empty path"});
   auto journal = history::UndoJournal::open(dir, content_hash);
   if (!journal)
-    return false;
-  journal_ = std::move(journal);
+    return std::unexpected(journal.error());
+  journal_ = std::move(*journal);
   group_ = Group{};
   // the file content is the base state; replay the tree forward to the
   // session head (unsaved edits and the undo position survive a crash).
   // A clean head (== base) leaves the caret at the load position.
   const bool moved = journal_->head_seq() != journal_->base_seq();
-  if (journal_->restore_to_head(doc_) && moved) {
+  if (auto restored = journal_->restore_to_head(doc_); !restored)
+    return restored;
+  if (moved) {
     const auto info = journal_->entry(journal_->head_seq());
     if (info) {
       place_cursor(cursor_, doc_, info->cursor_after);
       collapse();
     }
   }
-  return true;
+  return {};
 }
 
-bool Editor::relocate_history(const std::string &new_dir,
-                              std::string_view content_hash) {
+history::Result<void> Editor::relocate_history(const std::string &new_dir,
+                                               std::string_view content_hash) {
   close_group(); // a save boundary ends the typing burst
-  if (!journal_ || new_dir.empty())
-    return false;
+  if (!journal_)
+    return std::unexpected(
+        history::Error{history::Error_code::no_path, new_dir, "no journal"});
   return journal_->move_to(new_dir, content_hash);
 }
 
@@ -647,11 +653,10 @@ bool Editor::delete_word_forward() {
   return true;
 }
 
-bool Editor::yank_line(std::string &out) {
+std::string Editor::yank_line() {
   close_group(); // a copy is a cursor-adjacent action, not a typing burst
   const auto [first, last] = line_span(doc_, cursor_.line());
-  out = doc_.text_in_range(first, last);
-  return true;
+  return doc_.text_in_range(first, last);
 }
 
 bool Editor::paste(std::string_view text) {
@@ -774,21 +779,21 @@ void Editor::collapse() {
   anchor_ = cursor_;
 }
 
-bool Editor::copy_selection(std::string &out) const {
+std::optional<std::string> Editor::copy_selection() const {
   if (!has_selection())
-    return false;
+    return std::nullopt;
   const auto [first, second] = selection_range();
-  out = doc_.text_in_range(first, second);
-  return true;
+  return doc_.text_in_range(first, second);
 }
 
-bool Editor::cut_selection(std::string &out) {
-  if (!copy_selection(out))
-    return false;
+std::optional<std::string> Editor::cut_selection() {
+  auto text = copy_selection();
+  if (!text)
+    return std::nullopt;
   close_group(); // a cut is one standalone undo step
   erase_selection();
   close_group();
-  return true;
+  return text;
 }
 
 bool Editor::clear_selection() {

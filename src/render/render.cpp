@@ -1,21 +1,18 @@
 #include "render/render.h"
 
-#include <exception>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace otter::render {
 
 // Internal to this translation unit: nothing outside names it.
 class FallbackBackend final : public Backend {
 public:
-  FallbackBackend(sdl::Renderer renderer, const std::string &font_path,
-                  const std::string &fallback_font_path)
-      : renderer_(renderer) {
-    text_renderer_ = std::make_unique<TextRenderer>(renderer, font_path, 16.0f,
-                                                    fallback_font_path);
-  }
+  FallbackBackend(sdl::Renderer renderer,
+                  std::unique_ptr<TextRenderer> text_renderer)
+      : renderer_(renderer), text_renderer_(std::move(text_renderer)) {}
 
   void clear(Color c) override {
     renderer_.set_draw_color({c.r, c.g, c.b, c.a});
@@ -46,40 +43,57 @@ private:
   std::unique_ptr<TextRenderer> text_renderer_;
 };
 
-std::unique_ptr<Backend>
+Result<std::unique_ptr<Backend>>
 BackendFactory::create(sdl::Renderer renderer, const std::string &font_path,
                        const std::string &fallback_font_path) {
-  return std::make_unique<FallbackBackend>(renderer, font_path,
-                                           fallback_font_path);
+  auto text =
+      TextRenderer::create(renderer, font_path, 16.0f, fallback_font_path);
+  if (!text)
+    return std::unexpected(text.error());
+  return std::unique_ptr<Backend>(
+      new FallbackBackend(renderer, std::move(*text)));
 }
 
-TextRenderer::TextRenderer(sdl::Renderer renderer, const std::string &font_path,
-                           float pixel_size,
-                           const std::string &fallback_font_path)
-    : font_(font_path, pixel_size), engine_(renderer) {
+TextRenderer::TextRenderer(sdl::Font font, sdl::Text_engine engine)
+    : font_(std::move(font)), engine_(std::move(engine)) {}
+
+Result<std::unique_ptr<TextRenderer>>
+TextRenderer::create(sdl::Renderer renderer, const std::string &font_path,
+                     float pixel_size, const std::string &fallback_font_path) {
+  auto font = sdl::Font::create(font_path, pixel_size);
+  if (!font)
+    return std::unexpected(font.error());
+  auto engine = sdl::Text_engine::create(renderer);
+  if (!engine)
+    return std::unexpected(engine.error());
+  auto text_renderer = std::unique_ptr<TextRenderer>(
+      new TextRenderer(std::move(*font), std::move(*engine)));
   if (!fallback_font_path.empty())
-    font_.add_fallback(fallback_font_path);
+    text_renderer->font_.add_fallback(fallback_font_path);
+  return text_renderer;
 }
 
 bool TextRenderer::draw_text(float x, float y, std::string_view text,
                              Color color) {
-  try {
-    if (!text_) {
-      text_ = std::make_unique<sdl::Text>(engine_, font_, text);
-    } else {
-      text_->set_text(text);
-    }
-    if (!text_->set_color({color.r, color.g, color.b, color.a})) {
-      sdl::log("TTF_SetTextColor failed");
+  if (!text_) {
+    auto created = sdl::Text::create(engine_, font_, text);
+    if (!created) {
+      sdl::log(sdl::message(created.error()));
       return false;
     }
-    text_->draw(x, y);
-    return true;
-  } catch (const std::exception &e) {
-    sdl::log(e.what());
-    text_.reset();
+    text_ = std::move(*created);
+  } else if (auto updated = text_->set_text(text); !updated) {
+    sdl::log(sdl::message(updated.error()));
+    text_.reset(); // recreate on the next frame
     return false;
   }
+  if (auto colored = text_->set_color({color.r, color.g, color.b, color.a});
+      !colored) {
+    sdl::log(sdl::message(colored.error()));
+    return false;
+  }
+  text_->draw(x, y);
+  return true;
 }
 
 float TextRenderer::line_height() const { return font_.line_height(); }

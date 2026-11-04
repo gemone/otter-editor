@@ -137,7 +137,11 @@ TEST_CASE("missing grammar degrades gracefully") {
   Document doc;
   doc.insert(0, "plain text");
   Syntax_engine engine;
-  CHECK_FALSE(engine.open("nosuchlang", doc));
+  const auto opened = engine.open("nosuchlang", doc);
+  REQUIRE_FALSE(opened);
+  CHECK(opened.error().code == otter::syntax::Error_code::grammar_not_found);
+  CHECK(otter::syntax::message(opened.error()).find("nosuchlang") !=
+        std::string::npos);
   CHECK_FALSE(engine.active());
   // consuming while inactive is a no-op, not a crash
   otter::document::Change c{};

@@ -7,9 +7,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -19,23 +21,37 @@
 
 namespace otter::keymap {
 
+enum class Bind_error_code {
+  empty_sequence,
+  invalid_command,
+};
+
+struct Bind_error {
+  Bind_error_code code = Bind_error_code::empty_sequence;
+};
+
+template <class T> using Result = std::expected<T, Bind_error>;
+
+std::string message(const Bind_error &error);
+
 class Keymap {
 public:
   enum class Status { pending, matched, not_found };
-  struct Result {
+  struct Feed_result {
     Status status = Status::not_found;
     command::CommandId command = 0;
     // Set when an ambiguous prefix fired its own binding before the key
     // was retried from the root (the _self case): the dispatcher runs
     // this command first, then handles `status`/`command`.
     command::CommandId prefix_fired = 0;
-    bool operator==(const Result &) const = default;
+    bool operator==(const Feed_result &) const = default;
   };
 
   // Bind seq -> id; returns the binding the node held before, if any.
   // Rebinding clears any pending sequence (the tree changed under it).
-  std::optional<command::CommandId> bind(std::span<const key::Key> seq,
-                                         command::CommandId id);
+  // An empty sequence or a zero id is rejected as a value.
+  [[nodiscard]] Result<std::optional<command::CommandId>>
+  bind(std::span<const key::Key> seq, command::CommandId id);
   bool unbind(std::span<const key::Key> seq);
   std::optional<command::CommandId> lookup(std::span<const key::Key> seq) const;
   void clear();
@@ -44,7 +60,7 @@ public:
   // Feed one key of a sequence. matched: the sequence is complete and
   // pending is cleared. pending: awaiting more keys. not_found: the key
   // fits no binding; pending is cleared.
-  Result feed(const key::Key &k);
+  Feed_result feed(const key::Key &k);
   void reset_pending() { pending_.clear(); }
   bool has_pending() const { return !pending_.empty(); }
   const key::KeySequence &pending() const { return pending_; }

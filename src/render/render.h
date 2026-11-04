@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -12,6 +13,11 @@
 #include "sdl/sdl.h"
 
 namespace otter::render {
+
+// Construction failures are the SDL boundary's errors, passed through
+// unchanged; callers log with sdl::message.
+using Error = sdl::Error;
+template <class T> using Result = std::expected<T, Error>;
 
 struct Color {
   std::uint8_t r, g, b, a;
@@ -42,8 +48,9 @@ class TextRenderer {
 public:
   // `fallback_font_path` (optional) covers glyphs the primary font lacks
   // (e.g. CJK via Unifont next to JetBrains Mono).
-  TextRenderer(sdl::Renderer renderer, const std::string &font_path,
-               float pixel_size, const std::string &fallback_font_path = "");
+  [[nodiscard]] static Result<std::unique_ptr<TextRenderer>>
+  create(sdl::Renderer renderer, const std::string &font_path, float pixel_size,
+         const std::string &fallback_font_path = "");
 
   // Reuse the internal text object across frames; only the first call
   // allocates. Returns false if drawing failed (logged once per failure).
@@ -54,6 +61,8 @@ public:
   float measure_text(std::string_view text) const;
 
 private:
+  TextRenderer(sdl::Font font, sdl::Text_engine engine);
+
   sdl::Font font_;
   sdl::Text_engine engine_;
   std::unique_ptr<sdl::Text> text_;
@@ -61,7 +70,7 @@ private:
 
 class BackendFactory {
 public:
-  static std::unique_ptr<Backend>
+  [[nodiscard]] static Result<std::unique_ptr<Backend>>
   create(sdl::Renderer renderer, const std::string &font_path,
          const std::string &fallback_font_path = "");
 };

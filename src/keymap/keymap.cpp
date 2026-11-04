@@ -1,9 +1,18 @@
 #include "keymap/keymap.h"
 
 #include <algorithm>
-#include <stdexcept>
 
 namespace otter::keymap {
+
+std::string message(const Bind_error &error) {
+  switch (error.code) {
+  case Bind_error_code::empty_sequence:
+    return "empty key sequence";
+  case Bind_error_code::invalid_command:
+    return "command id must be nonzero";
+  }
+  return "invalid binding";
+}
 
 const Keymap::Node *Keymap::descend(std::span<const key::Key> seq) const {
   const Node *node = &root_;
@@ -16,12 +25,12 @@ const Keymap::Node *Keymap::descend(std::span<const key::Key> seq) const {
   return node;
 }
 
-std::optional<command::CommandId> Keymap::bind(std::span<const key::Key> seq,
-                                               command::CommandId id) {
+Result<std::optional<command::CommandId>>
+Keymap::bind(std::span<const key::Key> seq, command::CommandId id) {
   if (seq.empty())
-    throw std::invalid_argument("empty key sequence");
+    return std::unexpected(Bind_error{Bind_error_code::empty_sequence});
   if (id == 0)
-    throw std::invalid_argument("command id must be nonzero");
+    return std::unexpected(Bind_error{Bind_error_code::invalid_command});
 
   std::vector<Node *> path;
   path.reserve(seq.size() + 1);
@@ -89,7 +98,7 @@ void Keymap::clear() {
   pending_.clear();
 }
 
-Keymap::Result Keymap::feed(const key::Key &k) {
+Keymap::Feed_result Keymap::feed(const key::Key &k) {
   const Node *node = &root_;
   for (const key::Key &p : pending_) {
     node = node->children.at(key_hash(p)).get(); // pending walks live edges
@@ -101,7 +110,7 @@ Keymap::Result Keymap::feed(const key::Key &k) {
     pending_.push_back(k);
     if (child.children.empty()) {
       // a leaf is necessarily a binding's terminal node
-      Result r;
+      Feed_result r;
       if (child.command) {
         r.status = Status::matched;
         r.command = *child.command;
@@ -120,7 +129,7 @@ Keymap::Result Keymap::feed(const key::Key &k) {
   if (node->command && !pending_.empty()) {
     const command::CommandId prefix_cmd = *node->command;
     pending_.clear();
-    Result retry = feed(k); // pending_ is empty: plain root dispatch
+    Feed_result retry = feed(k); // pending_ is empty: plain root dispatch
     retry.prefix_fired = prefix_cmd;
     return retry;
   }

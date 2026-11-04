@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstddef>
+#include <expected>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +17,23 @@
 #include <tree_sitter/api.h>
 
 namespace otter::syntax {
+
+enum class Error_code {
+  grammar_not_found, // no built-in grammar and no loadable shared library
+  symbol_missing,    // the library lacks tree_sitter_<lang>
+  abi_incompatible,  // tree-sitter language ABI does not match
+  parser_failed,     // ts_parser_new / set_language / parse failed
+};
+
+struct Error {
+  Error_code code = Error_code::grammar_not_found;
+  std::string language;
+  std::string detail;
+};
+
+template <class T> using Result = std::expected<T, Error>;
+
+std::string message(const Error &error);
 
 // Statically linked grammar registry (GENERATED from the grammar manifest,
 // xmake/packages/grammar_manifest.lua); nullptr when the language is not
@@ -38,9 +56,9 @@ public:
   Grammar(const Grammar &) = delete;
   Grammar &operator=(const Grammar &) = delete;
 
-  // False when the library, the symbol, or a compatible ABI version is
+  // An error when the library, the symbol, or a compatible ABI version is
   // missing (Helix degrades to plain text in that case — so do we).
-  bool load(std::string_view name);
+  [[nodiscard]] Result<void> load(std::string_view name);
 
   const TSLanguage *language() const { return language_; }
 
@@ -67,8 +85,10 @@ public:
   Syntax_engine(const Syntax_engine &) = delete;
   Syntax_engine &operator=(const Syntax_engine &) = delete;
 
-  // Full parse; false when the grammar is unavailable (engine inactive).
-  bool open(std::string_view lang, const document::Document &doc);
+  // Full parse; an error when the grammar is unavailable (engine
+  // inactive) or the parser cannot be created.
+  [[nodiscard]] Result<void> open(std::string_view lang,
+                                  const document::Document &doc);
   void close();
 
   bool active() const { return parser_ != nullptr && tree_ != nullptr; }

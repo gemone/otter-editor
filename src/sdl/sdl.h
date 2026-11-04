@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,28 +22,51 @@ struct TTF_Text;
 
 namespace otter::sdl {
 
-// Throw a runtime_error carrying the current SDL error for `context`.
-[[noreturn]] void throw_sdl_error(std::string_view context);
+// The SDL boundary reports failures as values: constructors are private,
+// construction goes through `create`, and the error carries SDL's own
+// message text.
+enum class Error_code {
+  init,        // SDL_Init / TTF_Init
+  base_path,   // SDL_GetBasePath
+  window,      // SDL_CreateWindow / SDL_CreateRenderer
+  font,        // TTF_OpenFont
+  text_engine, // TTF_CreateRendererTextEngine
+  text,        // TTF_CreateText / TTF_SetTextString / TTF_SetTextColor
+  clipboard,   // SDL_SetClipboardText
+};
+
+struct Error {
+  Error_code code = Error_code::init;
+  std::string detail; // SDL_GetError text (or the path that failed)
+};
+
+template <class T> using Result = std::expected<T, Error>;
+
+std::string message(const Error &error);
 
 class Instance {
 public:
-  Instance();
+  // SDL_Init(VIDEO) + TTF_Init; a TTF failure rolls SDL back first.
+  [[nodiscard]] static Result<std::unique_ptr<Instance>> create();
   ~Instance();
 
   Instance(const Instance &) = delete;
   Instance &operator=(const Instance &) = delete;
   Instance(Instance &&) = delete;
   Instance &operator=(Instance &&) = delete;
+
+private:
+  Instance() = default;
 };
 
 void log(std::string_view message);
 
-std::string base_path();
+[[nodiscard]] Result<std::string> base_path();
 
 // Clipboard exchange. Reading yields an empty string when the clipboard
-// is empty or unavailable.
+// is empty or unavailable (pasting nothing is the same no-op either way).
 std::string clipboard_text();
-bool set_clipboard_text(std::string_view text);
+[[nodiscard]] Result<void> set_clipboard_text(std::string_view text);
 
 enum class Event_type {
   quit,
@@ -98,12 +123,13 @@ struct Event {
   bool key_shift = false;
 };
 
-bool poll(Event &out);
+// Next translated event, or nullopt when the queue is empty.
+std::optional<Event> poll();
 
-// Block up to `timeout_ms` (0 = forever) for the next event; false on
+// Block up to `timeout_ms` (0 = forever) for the next event; nullopt on
 // timeout. The idle path of the render loop sleeps here instead of
 // spinning.
-bool wait(Event &out, std::uint32_t timeout_ms);
+std::optional<Event> wait(std::uint32_t timeout_ms);
 
 // Test seams: enqueue synthetic events (SDL_PushEvent) so the event loop
 // can be driven headless (SDL_VIDEODRIVER=dummy) without a desktop.
@@ -161,7 +187,8 @@ private:
 
 class Window {
 public:
-  Window(std::string_view title, int width, int height);
+  [[nodiscard]] static Result<std::unique_ptr<Window>>
+  create(std::string_view title, int width, int height);
   ~Window();
 
   Window(const Window &) = delete;
@@ -183,6 +210,7 @@ public:
 
 private:
   friend class File_dialog; // the dialog needs the raw window handle
+  Window() = default;
   SDL_Window *window_ = nullptr;
   SDL_Renderer *renderer_ = nullptr;
 };
@@ -199,6 +227,8 @@ public:
   File_dialog(const File_dialog &) = delete;
   File_dialog &operator=(const File_dialog &) = delete;
 
+  // SDL3's dialog entry points return void; a failure arrives as a null
+  // file list in the callback and surfaces as poll() == nullopt.
   void show_open(const Window &window);
   void show_save(const Window &window);
 
@@ -218,7 +248,10 @@ private:
 
 class Font {
 public:
-  Font(const std::string &path, float pixel_size);
+  [[nodiscard]] static Result<Font> create(const std::string &path,
+                                           float pixel_size);
+  Font(Font &&other) noexcept;
+  Font &operator=(Font &&other) noexcept;
   ~Font();
 
   Font(const Font &) = delete;
@@ -236,6 +269,8 @@ public:
 
 private:
   friend class Text;
+  Font() = default;
+  void release() noexcept;
 
   TTF_Font *font_ = nullptr;
   TTF_Font *fallback_ = nullptr;
@@ -244,7 +279,9 @@ private:
 
 class Text_engine {
 public:
-  explicit Text_engine(const Renderer &renderer);
+  [[nodiscard]] static Result<Text_engine> create(const Renderer &renderer);
+  Text_engine(Text_engine &&other) noexcept;
+  Text_engine &operator=(Text_engine &&other) noexcept;
   ~Text_engine();
 
   Text_engine(const Text_engine &) = delete;
@@ -252,6 +289,7 @@ public:
 
 private:
   friend class Text;
+  Text_engine() = default;
 
   TTF_TextEngine *engine_ = nullptr;
 };
@@ -260,17 +298,19 @@ private:
 // drawn; use set_text to update content without reallocating.
 class Text {
 public:
-  Text(const Text_engine &engine, const Font &font, std::string_view content);
+  [[nodiscard]] static Result<std::unique_ptr<Text>>
+  create(const Text_engine &engine, const Font &font, std::string_view content);
   ~Text();
 
   Text(const Text &) = delete;
   Text &operator=(const Text &) = delete;
 
-  void set_text(std::string_view content);
-  bool set_color(Rgba c);
+  [[nodiscard]] Result<void> set_text(std::string_view content);
+  [[nodiscard]] Result<void> set_color(Rgba c);
   void draw(float x, float y);
 
 private:
+  Text() = default;
   TTF_Text *text_ = nullptr;
 };
 

@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "history/error.h"
 #include "history/transaction.h"
 
 namespace otter::history {
@@ -49,7 +50,8 @@ struct Decoded_record {
 std::optional<Decoded_record> decode_record(std::span<const std::byte> buf);
 
 // Segment file: a 32-byte header plus records, written atomically.
-bool write_segment(const std::string &path, const std::vector<Record> &records);
-bool read_segment(const std::string &path, std::vector<Record> &out);
+[[nodiscard]] Result<void> write_segment(const std::string &path,
+                                         const std::vector<Record> &records);
+[[nodiscard]] Result<std::vector<Record>> read_segment(const std::string &path);
 
 } // namespace otter::history

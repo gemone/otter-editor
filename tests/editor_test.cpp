@@ -733,8 +733,7 @@ TEST_CASE("yank_line copies with the newline, paste_after is line-wise") {
   Editor editor(doc);
   doc.insert(0, "one\ntwo");
   editor.on_click(0);
-  std::string line;
-  CHECK(editor.yank_line(line));
+  const std::string line = editor.yank_line();
   CHECK(line == "one\n");
 
   // line-wise paste opens a line BELOW the current one (line 0)
@@ -744,9 +743,7 @@ TEST_CASE("yank_line copies with the newline, paste_after is line-wise") {
 
   // the last line has no trailing newline, so its yank is bare
   editor.on_click(8); // line 2, "two"
-  std::string tail;
-  CHECK(editor.yank_line(tail));
-  CHECK(tail == "two");
+  CHECK(editor.yank_line() == "two");
 }
 
 TEST_CASE("line-wise paste after a final line without newline opens it") {
@@ -754,8 +751,7 @@ TEST_CASE("line-wise paste after a final line without newline opens it") {
   Editor editor(doc);
   doc.insert(0, "a\nb");
   editor.on_click(0);
-  std::string line;
-  REQUIRE(editor.yank_line(line));
+  const std::string line = editor.yank_line();
   REQUIRE(line == "a\n");
   editor.on_click(2); // line 1, the final line without its newline
   CHECK(editor.paste_after(line));
@@ -885,9 +881,9 @@ TEST_CASE("word end, smart start, P paste, J join, X mark") {
   editor.select_char_backward();
   CHECK(editor.selection_range() ==
         std::pair<std::size_t, std::size_t>(17, 18)); // that 'e'
-  std::string cut;
-  editor.cut_selection(cut);
-  CHECK(cut == "e");
+  const auto cut = editor.cut_selection();
+  REQUIRE(cut);
+  CHECK(*cut == "e");
 }
 
 TEST_CASE("persistent history: save, reopen, undo across sessions") {

@@ -2,19 +2,35 @@
 
 #include <algorithm>
 #include <cctype>
-#include <stdexcept>
 #include <utility>
 
 namespace otter::command {
 
-CommandId CommandRegistry::register_command(Command cmd, bool override) {
+std::string message(const Error &error) {
+  switch (error.code) {
+  case Error_code::empty_name:
+    return "command name must not be empty";
+  case Error_code::duplicate_name:
+    return "duplicate command name: '" + error.name + "'";
+  case Error_code::unknown_command:
+    return "unknown command: '" + error.name + "'";
+  case Error_code::no_handler:
+    return "command has no handler: '" + error.name + "'";
+  case Error_code::handler_failed:
+    return "command '" + error.name + "' failed: " + error.detail;
+  }
+  return "command error";
+}
+
+Result<CommandId> CommandRegistry::register_command(Command cmd,
+                                                    bool override) {
   if (cmd.name.empty())
-    throw std::invalid_argument("command name must not be empty");
+    return std::unexpected(Error{Error_code::empty_name, ""});
   mx_cache_.reset();
 
   if (const auto it = by_name_.find(cmd.name); it != by_name_.end()) {
     if (!override)
-      throw std::invalid_argument("duplicate command name: " + cmd.name);
+      return std::unexpected(Error{Error_code::duplicate_name, cmd.name});
     // keep the id: bindings reference it and must follow the new handler
     const CommandId id = it->second;
     cmd.id = id;
@@ -57,16 +73,13 @@ const Command *CommandRegistry::find_by_name(std::string_view name) const {
   return const_cast<CommandRegistry *>(this)->find_by_name(name);
 }
 
-bool CommandRegistry::execute(CommandId id) {
+Result<void> CommandRegistry::execute(CommandId id) {
   const Command *cmd = get(id);
-  if (!cmd || !cmd->handler)
-    return false;
-  try {
-    cmd->handler();
-  } catch (...) {
-    return false; // a broken command must not take the editor down
-  }
-  return true;
+  if (!cmd)
+    return std::unexpected(Error{Error_code::unknown_command, "", ""});
+  if (!cmd->handler)
+    return std::unexpected(Error{Error_code::no_handler, cmd->name});
+  return cmd->handler();
 }
 
 namespace {

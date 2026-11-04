@@ -46,11 +46,17 @@ int main(int argc, char **argv) {
   // a power cut the size alone tells old from new; the sampled bytes catch
   // a tail that never left the guest cache.
   const std::string old_content(std::size_t{8} << 20, 'O');
-  otter::file::write_atomic(target, old_content);
+  if (auto r = otter::file::write_atomic(target, old_content); !r) {
+    std::fprintf(stderr, "%s\n", otter::file::message(r.error()).c_str());
+    return 1;
+  }
   std::fprintf(stderr, "old written\n");
 
   const std::string new_content(mb << 20, 'N');
-  otter::file::write_atomic(target, new_content);
+  if (auto r = otter::file::write_atomic(target, new_content); !r) {
+    std::fprintf(stderr, "%s\n", otter::file::message(r.error()).c_str());
+    return 1;
+  }
 
   if (std::FILE *m = std::fopen(marker.c_str(), "wb")) {
     std::fprintf(m, "%zu\n", new_content.size());

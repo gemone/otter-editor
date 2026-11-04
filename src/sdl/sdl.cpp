@@ -24,9 +24,9 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace otter::sdl {
 
@@ -74,20 +74,49 @@ std::uint8_t mod_mask(SDL_Keymod mod) {
       ((mod & SDL_KMOD_GUI) ? key::mod_super : 0));
 }
 
-} // namespace
-
-void throw_sdl_error(std::string_view context) {
-  throw std::runtime_error(std::string(context) + ": " + SDL_GetError());
+// SDL's thread-local error string plus the operation that failed.
+Error sdl_error(Error_code code, std::string_view context) {
+  std::string detail(context);
+  const char *err = SDL_GetError();
+  if (err && *err) {
+    detail += ": ";
+    detail += err;
+  }
+  return {code, std::move(detail)};
 }
 
-Instance::Instance() {
-  if (!SDL_Init(SDL_INIT_VIDEO)) {
-    throw_sdl_error("SDL_Init failed");
+} // namespace
+
+std::string message(const Error &error) {
+  switch (error.code) {
+  case Error_code::init:
+    return "SDL init failed: " + error.detail;
+  case Error_code::base_path:
+    return "base path unavailable: " + error.detail;
+  case Error_code::window:
+    return "window creation failed: " + error.detail;
+  case Error_code::font:
+    return "font unavailable: " + error.detail;
+  case Error_code::text_engine:
+    return "text engine creation failed: " + error.detail;
+  case Error_code::text:
+    return "text update failed: " + error.detail;
+  case Error_code::clipboard:
+    return "clipboard write failed: " + error.detail;
   }
+  return error.detail;
+}
+
+Result<std::unique_ptr<Instance>> Instance::create() {
+  if (!SDL_Init(SDL_INIT_VIDEO))
+    return std::unexpected(sdl_error(Error_code::init, "SDL_Init"));
   if (!TTF_Init()) {
-    SDL_Quit(); // roll back SDL_Init before reporting the TTF failure
-    throw_sdl_error("TTF_Init failed");
+    // roll back SDL_Init before reporting the TTF failure
+    const Error error = sdl_error(Error_code::init, "TTF_Init");
+    SDL_Quit();
+    return std::unexpected(error);
   }
+  return std::unique_ptr<Instance>(new Instance());
 }
 
 // Tear down in reverse order of initialization.
@@ -100,11 +129,10 @@ void log(std::string_view message) {
   SDL_Log("%.*s", static_cast<int>(message.size()), message.data());
 }
 
-std::string base_path() {
+Result<std::string> base_path() {
   const char *base = SDL_GetBasePath();
-  if (!base) {
-    throw_sdl_error("SDL_GetBasePath failed");
-  }
+  if (!base)
+    return std::unexpected(sdl_error(Error_code::base_path, "SDL_GetBasePath"));
   return std::string(base);
 }
 
@@ -121,8 +149,11 @@ std::uint32_t ticks_ms() { return SDL_GetTicks(); }
 
 bool composes_alt() { return is_macos(); }
 
-bool set_clipboard_text(std::string_view text) {
-  return SDL_SetClipboardText(std::string(text).c_str());
+Result<void> set_clipboard_text(std::string_view text) {
+  if (!SDL_SetClipboardText(std::string(text).c_str()))
+    return std::unexpected(
+        sdl_error(Error_code::clipboard, "SDL_SetClipboardText"));
+  return {};
 }
 
 namespace {
@@ -220,13 +251,14 @@ bool translate(const SDL_Event &in, Event &out) {
 
 } // namespace
 
-bool poll(Event &out) {
+std::optional<Event> poll() {
   SDL_Event event;
   while (SDL_PollEvent(&event)) {
+    Event out;
     if (translate(event, out))
-      return true;
+      return out;
   }
-  return false;
+  return std::nullopt;
 }
 
 void push_text_input(std::string_view text) {
@@ -344,14 +376,15 @@ void push_quit() {
   SDL_PushEvent(&event);
 }
 
-bool wait(Event &out, std::uint32_t timeout_ms) {
+std::optional<Event> wait(std::uint32_t timeout_ms) {
   SDL_Event event;
   while (SDL_WaitEventTimeout(&event, static_cast<Sint32>(timeout_ms))) {
+    Event out;
     if (translate(event, out))
-      return true;
+      return out;
     // dropped events: keep waiting within the remaining timeout
   }
-  return false;
+  return std::nullopt;
 }
 
 void Renderer::set_draw_color(Rgba c) {
@@ -372,24 +405,22 @@ Renderer::Renderer(SDL_Renderer *renderer) : renderer_(renderer) {
   SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
 }
 
-Window::Window(std::string_view title, int width, int height) {
-  window_ = SDL_CreateWindow(std::string(title).c_str(), width, height,
-                             SDL_WINDOW_RESIZABLE);
-  if (!window_) {
-    throw_sdl_error("SDL_CreateWindow failed");
-  }
+Result<std::unique_ptr<Window>> Window::create(std::string_view title,
+                                               int width, int height) {
+  auto window = std::unique_ptr<Window>(new Window());
+  window->window_ = SDL_CreateWindow(std::string(title).c_str(), width, height,
+                                     SDL_WINDOW_RESIZABLE);
+  if (!window->window_)
+    return std::unexpected(sdl_error(Error_code::window, "SDL_CreateWindow"));
 
   // "software" explicitly: the default GL path can wedge inside Mesa's
   // DRI3 buffer allocation under XWayland/llvmpipe setups (first present
   // never completes, full-core spin, black window). A GPU backend is a
   // later, deliberate step.
-  renderer_ = SDL_CreateRenderer(window_, "software");
-  if (!renderer_) {
-    std::string err = SDL_GetError();
-    SDL_DestroyWindow(window_);
-    window_ = nullptr;
-    throw std::runtime_error("SDL_CreateRenderer failed: " + err);
-  }
+  window->renderer_ = SDL_CreateRenderer(window->window_, "software");
+  if (!window->renderer_)
+    return std::unexpected(sdl_error(Error_code::window, "SDL_CreateRenderer"));
+  return window;
 }
 
 Window::~Window() {
@@ -456,22 +487,49 @@ std::pair<int, int> Window::size() const {
   return {w, h};
 }
 
-Font::Font(const std::string &path, float pixel_size)
-    : pixel_size_(pixel_size) {
-  font_ = TTF_OpenFont(path.c_str(), pixel_size);
-  if (!font_) {
-    throw std::runtime_error("TTF_OpenFont failed for '" + path +
-                             "': " + SDL_GetError());
+Result<Font> Font::create(const std::string &path, float pixel_size) {
+  Font font;
+  font.pixel_size_ = pixel_size;
+  font.font_ = TTF_OpenFont(path.c_str(), pixel_size);
+  if (!font.font_)
+    return std::unexpected(
+        sdl_error(Error_code::font, "TTF_OpenFont '" + path + "'"));
+  return font;
+}
+
+Font::Font(Font &&other) noexcept
+    : font_(other.font_), fallback_(other.fallback_),
+      pixel_size_(other.pixel_size_) {
+  other.font_ = nullptr;
+  other.fallback_ = nullptr;
+}
+
+Font &Font::operator=(Font &&other) noexcept {
+  if (this != &other) {
+    release();
+    font_ = other.font_;
+    fallback_ = other.fallback_;
+    pixel_size_ = other.pixel_size_;
+    other.font_ = nullptr;
+    other.fallback_ = nullptr;
+  }
+  return *this;
+}
+
+void Font::release() noexcept {
+  if (fallback_) {
+    if (font_)
+      TTF_RemoveFallbackFont(font_, fallback_);
+    TTF_CloseFont(fallback_);
+    fallback_ = nullptr;
+  }
+  if (font_) {
+    TTF_CloseFont(font_);
+    font_ = nullptr;
   }
 }
 
-Font::~Font() {
-  if (fallback_) {
-    TTF_RemoveFallbackFont(font_, fallback_);
-    TTF_CloseFont(fallback_);
-  }
-  TTF_CloseFont(font_);
-}
+Font::~Font() { release(); }
 
 void Font::add_fallback(const std::string &path) {
   TTF_Font *fb = TTF_OpenFont(path.c_str(), pixel_size_);
@@ -501,34 +559,61 @@ float Font::measure_text(std::string_view text) const {
   return static_cast<float>(w);
 }
 
-Text_engine::Text_engine(const Renderer &renderer) {
-  engine_ = TTF_CreateRendererTextEngine(renderer.renderer_);
-  if (!engine_) {
-    throw_sdl_error("TTF_CreateRendererTextEngine failed");
-  }
+Result<Text_engine> Text_engine::create(const Renderer &renderer) {
+  Text_engine engine;
+  engine.engine_ = TTF_CreateRendererTextEngine(renderer.renderer_);
+  if (!engine.engine_)
+    return std::unexpected(
+        sdl_error(Error_code::text_engine, "TTF_CreateRendererTextEngine"));
+  return engine;
 }
 
-Text_engine::~Text_engine() { TTF_DestroyRendererTextEngine(engine_); }
-
-Text::Text(const Text_engine &engine, const Font &font,
-           std::string_view content) {
-  text_ = TTF_CreateText(engine.engine_, font.font_, content.data(),
-                         content.size());
-  if (!text_) {
-    throw_sdl_error("TTF_CreateText failed");
-  }
+Text_engine::Text_engine(Text_engine &&other) noexcept
+    : engine_(other.engine_) {
+  other.engine_ = nullptr;
 }
 
-Text::~Text() { TTF_DestroyText(text_); }
-
-bool Text::set_color(Rgba c) {
-  return TTF_SetTextColor(text_, c.r, c.g, c.b, c.a);
+Text_engine &Text_engine::operator=(Text_engine &&other) noexcept {
+  if (this != &other) {
+    if (engine_)
+      TTF_DestroyRendererTextEngine(engine_);
+    engine_ = other.engine_;
+    other.engine_ = nullptr;
+  }
+  return *this;
 }
 
-void Text::set_text(std::string_view content) {
-  if (!TTF_SetTextString(text_, content.data(), content.size())) {
-    throw_sdl_error("TTF_SetTextString failed");
-  }
+Text_engine::~Text_engine() {
+  if (engine_)
+    TTF_DestroyRendererTextEngine(engine_);
+}
+
+Result<std::unique_ptr<Text>> Text::create(const Text_engine &engine,
+                                           const Font &font,
+                                           std::string_view content) {
+  auto text = std::unique_ptr<Text>(new Text());
+  text->text_ = TTF_CreateText(engine.engine_, font.font_, content.data(),
+                               content.size());
+  if (!text->text_)
+    return std::unexpected(sdl_error(Error_code::text, "TTF_CreateText"));
+  return text;
+}
+
+Text::~Text() {
+  if (text_)
+    TTF_DestroyText(text_);
+}
+
+Result<void> Text::set_color(Rgba c) {
+  if (!TTF_SetTextColor(text_, c.r, c.g, c.b, c.a))
+    return std::unexpected(sdl_error(Error_code::text, "TTF_SetTextColor"));
+  return {};
+}
+
+Result<void> Text::set_text(std::string_view content) {
+  if (!TTF_SetTextString(text_, content.data(), content.size()))
+    return std::unexpected(sdl_error(Error_code::text, "TTF_SetTextString"));
+  return {};
 }
 
 void Text::draw(float x, float y) { TTF_DrawRendererText(text_, x, y); }

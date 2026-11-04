@@ -7,7 +7,6 @@
 #include "render/render.h"
 
 #include <algorithm>
-#include <exception>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -26,16 +25,22 @@ constexpr float kBottomPad = 10.0f;
 // Line-number gutter: digits right-align at gutter_width - kGutterPad.
 constexpr float kGutterPad = 8.0f;
 
-std::string default_font_path() {
-  return sdl::base_path() + OTTER_DEFAULT_FONT;
+sdl::Result<std::string> default_font_path() {
+  auto base = sdl::base_path();
+  if (!base)
+    return std::unexpected(base.error());
+  return *base + OTTER_DEFAULT_FONT;
 }
 
 #ifdef OTTER_UNIFONT_FONT
-std::string fallback_font_path() {
-  return sdl::base_path() + OTTER_UNIFONT_FONT;
+sdl::Result<std::string> fallback_font_path() {
+  auto base = sdl::base_path();
+  if (!base)
+    return std::unexpected(base.error());
+  return *base + OTTER_UNIFONT_FONT;
 }
 #else
-std::string fallback_font_path() { return {}; }
+sdl::Result<std::string> fallback_font_path() { return std::string(); }
 #endif
 
 // The default user-config path: $OTTER_CONFIG (a file path) overrides
@@ -99,24 +104,53 @@ constexpr render::Color kNoticeFg{230, 192, 100, 255}; // warnings, amber
 
 } // namespace
 
-App::App() { setup_keymap(); }
+App::App() {
+  if (auto instance = sdl::Instance::create())
+    sdl_ = std::move(*instance);
+  else
+    sdl_startup_error_ = instance.error();
+  setup_keymap();
+}
 
 App::~App() = default;
 
+namespace {
+
+// Log and report a startup step's failure; the message already names the
+// failing operation.
+int startup_failed(const sdl::Error &error) {
+  sdl::log("startup failed: " + sdl::message(error));
+  return 1;
+}
+
+} // namespace
+
 int App::run() {
-  try {
-    window_ = std::make_unique<sdl::Window>("Otter", 1280, 720);
-    backend_ = render::BackendFactory::create(
-        window_->renderer(), default_font_path(), fallback_font_path());
-    window_->start_text_input();
-    doc_.set_change_listener([this](const document::Change &c) {
-      viewport_.on_change(c);
-      syntax_.consume(c, doc_);
-    });
-  } catch (const std::exception &e) {
-    sdl::log(e.what());
-    return 1;
-  }
+  if (sdl_startup_error_)
+    return startup_failed(*sdl_startup_error_);
+
+  auto window = sdl::Window::create("Otter", 1280, 720);
+  if (!window)
+    return startup_failed(window.error());
+  window_ = std::move(*window);
+
+  auto font_path = default_font_path();
+  if (!font_path)
+    return startup_failed(font_path.error());
+  auto fallback = fallback_font_path();
+  if (!fallback)
+    return startup_failed(fallback.error());
+  auto backend = render::BackendFactory::create(window_->renderer(), *font_path,
+                                                *fallback);
+  if (!backend)
+    return startup_failed(backend.error());
+  backend_ = std::move(*backend);
+
+  window_->start_text_input();
+  doc_.set_change_listener([this](const document::Change &c) {
+    viewport_.on_change(c);
+    syntax_.consume(c, doc_);
+  });
 
   if (doc_.byte_length() == 0) {
     doc_.insert(0,
@@ -131,8 +165,12 @@ int App::run() {
   // built-in plugins ship next to the executable and load FIRST, so the
   // user's init.lua overrides anything they define (OTTER_NO_PLUGIN is
   // the test escape; a missing file means the pure-Emacs baseline)
-  if (!platform::env_var("OTTER_NO_PLUGIN"))
-    load_plugin(sdl::base_path() + "modal_vim.lua");
+  if (!platform::env_var("OTTER_NO_PLUGIN")) {
+    if (auto base = sdl::base_path())
+      load_plugin(*base + "modal_vim.lua");
+    else
+      sdl::log(sdl::message(base.error()));
+  }
   // the user's init.lua mutates the same keymaps the defaults loaded
   // into (failures roll back inside; OTTER_NO_CONFIG is the test escape)
   if (!platform::env_var("OTTER_NO_CONFIG")) {
@@ -149,8 +187,8 @@ int App::run() {
   update_geometry();
   draw();
   while (!quit_requested_) {
-    sdl::Event event;
-    const bool got = sdl::wait(event, base_keymap_.has_pending() ? 50u : 250u);
+    std::optional<sdl::Event> waiting =
+        sdl::wait(base_keymap_.has_pending() ? 50u : 250u);
 
     // geometry first: scroll clamping needs the current row count
     // (resize events refresh it again below)
@@ -165,14 +203,13 @@ int App::run() {
       dialog_intent_ = Dialog_intent::none;
       dirty = true;
     }
-    if (got) {
-      for (;;) {
-        handle_event(event);
-        if (event.type != sdl::Event_type::other)
-          dirty = true;
-        if (quit_requested_ || !sdl::poll(event))
-          break;
-      }
+    while (waiting) {
+      handle_event(*waiting);
+      if (waiting->type != sdl::Event_type::other)
+        dirty = true;
+      if (quit_requested_)
+        break;
+      waiting = sdl::poll();
     }
     if (!quit_requested_ && service_timers())
       dirty = true;
@@ -189,14 +226,14 @@ bool App::load_file(const std::string &path) {
     status_notice_ = "Unsaved changes — save or M-x quit_forget first";
     return false;
   }
-  std::string content;
-  try {
-    content = session_.load(path);
-  } catch (const std::exception &e) {
-    sdl::log(std::string("open failed: ") + e.what());
-    status_notice_ = "Open failed — see log";
+  auto loaded = session_.load(path);
+  if (!loaded) {
+    const std::string why = file::message(loaded.error());
+    sdl::log("open failed: " + why);
+    status_notice_ = "Open failed — " + why;
     return false;
   }
+  const std::string content = std::move(*loaded);
   pending_scroll_ = 0.0f;
   viewport_.drop_all();
   editor_.reset();
@@ -210,19 +247,27 @@ bool App::load_file(const std::string &path) {
   // than replaying offsets that belong to another state. A valid history
   // may replay unsaved edits, so the grammar opens over the final text.
   const std::string undo_dir = history::undo_dir_for(path);
-  const bool history_ok =
-      undo_dir.empty() ||
-      editor_.open_history(undo_dir, history::sha256_hex(content));
+  std::optional<history::Error> history_error;
+  if (!undo_dir.empty()) {
+    if (auto opened =
+            editor_.open_history(undo_dir, history::sha256_hex(content));
+        !opened)
+      history_error = opened.error();
+  }
   const auto lang = syntax::language_for_path(path);
-  if (!lang.empty())
-    syntax_.open(lang, doc_);
+  if (!lang.empty()) {
+    if (auto opened = syntax_.open(lang, doc_); !opened)
+      sdl::log("syntax highlighting unavailable: " +
+               syntax::message(opened.error()));
+  }
   status_notice_.clear();
   history_error_noted_ = false; // a new buffer, a new journal
-  if (!history_ok) {
-    // another instance holds the journal's lock (or the directory is
-    // unusable): editing still works, only persistence is lost
-    sdl::log("undo history unavailable: " + undo_dir);
-    status_notice_ = "Undo history unavailable — another instance may hold it";
+  if (history_error) {
+    // editing still works, only persistence is lost
+    sdl::log("undo history unavailable: " + history::message(*history_error));
+    status_notice_ = history_error->code == history::Error_code::locked
+                         ? "Undo history in use by another instance"
+                         : "Undo history unavailable — see log";
   }
   update_title();
   return true;
@@ -236,11 +281,10 @@ void App::save_file() {
     return;
   }
   const std::string content = doc_.text_in_range(0, doc_.byte_length());
-  try {
-    session_.save(content);
-  } catch (const std::exception &e) {
-    sdl::log(std::string("save failed: ") + e.what());
-    status_notice_ = "Save failed — " + std::string(e.what());
+  if (auto saved = session_.save(content); !saved) {
+    const std::string why = file::message(saved.error());
+    sdl::log("save failed: " + why);
+    status_notice_ = "Save failed — " + why;
     return;
   }
   doc_.mark_clean();
@@ -251,11 +295,10 @@ void App::save_file() {
 
 void App::save_file_as(const std::string &path) {
   const std::string content = doc_.text_in_range(0, doc_.byte_length());
-  try {
-    session_.save_as(path, content);
-  } catch (const std::exception &e) {
-    sdl::log(std::string("save failed: ") + e.what());
-    status_notice_ = "Save failed — " + std::string(e.what());
+  if (auto saved = session_.save_as(path, content); !saved) {
+    const std::string why = file::message(saved.error());
+    sdl::log("save failed: " + why);
+    status_notice_ = "Save failed — " + why;
     return;
   }
   doc_.mark_clean();
@@ -266,10 +309,10 @@ void App::save_file_as(const std::string &path) {
   const std::string undo_dir = history::undo_dir_for(path);
   status_notice_.clear();
   if (!undo_dir.empty()) {
-    if (!editor_.relocate_history(undo_dir, content_hash)) {
+    if (auto moved = editor_.relocate_history(undo_dir, content_hash); !moved) {
       // the bytes are saved; the old path's history stays behind (a live
       // instance owns the target, or the target cannot be written)
-      sdl::log("save-as: undo history did not move to " + undo_dir);
+      sdl::log("save-as: " + history::message(moved.error()));
       status_notice_ = "Saved — undo history did not move to the new path";
     }
   } else {
@@ -589,8 +632,10 @@ void App::handle_event(const sdl::Event &event) {
     case keymap::state::Text_input_policy::swallow:
       return;
     case keymap::state::Text_input_policy::redirect:
-      if (st->on_text_input)
-        st->on_text_input(event.text);
+      if (st->on_text_input) {
+        if (auto fed = st->on_text_input(event.text); !fed)
+          sdl::log("text input hook failed: " + command::message(fed.error()));
+      }
       return;
     }
     return;
@@ -605,7 +650,7 @@ void App::handle_event(const sdl::Event &event) {
         // rather than dereference a dead lookup
         if (const command::Command *cmd =
                 commands_.find_by_name(whole > 0 ? "mx_prev" : "mx_next"))
-          commands_.execute(cmd->id);
+          execute(cmd->id);
         else
           sdl::log("wheel under the echo line: mx_prev/mx_next missing");
         pending_scroll_ -= whole;
@@ -629,7 +674,7 @@ void App::handle_event(const sdl::Event &event) {
     // a click in the document is focus moving back to the body: any
     // echo-line state (M-x) yields before the caret lands
     if (echo_active())
-      states_.switch_to_none();
+      switch_state_off();
     const std::size_t byte = byte_at(event.mouse_x, event.mouse_y);
     switch (event.mouse_clicks) {
     case 2: // double: the word run under the pointer
@@ -721,12 +766,35 @@ void App::update_geometry() {
 
 void App::add_command(std::string name, std::string description,
                       std::string category, std::function<void()> handler) {
+  // the common C++ case: a handler that cannot fail
+  add_command(std::move(name), std::move(description), std::move(category),
+              command::Handler(
+                  [handler = std::move(handler)]() -> command::Result<void> {
+                    handler();
+                    return {};
+                  }));
+}
+
+void App::add_command(std::string name, std::string description,
+                      std::string category, command::Handler handler) {
   command::Command cmd;
   cmd.name = std::move(name);
   cmd.description = std::move(description);
   cmd.category = std::move(category);
   cmd.handler = std::move(handler);
-  commands_.register_command(std::move(cmd));
+  if (auto added = commands_.register_command(std::move(cmd)); !added)
+    sdl::log("command registration failed: " + command::message(added.error()));
+}
+
+void App::switch_state_back() {
+  if (auto switched = states_.switch_back(); !switched)
+    sdl::log("state switch failed: " +
+             keymap::state::message(switched.error()));
+}
+
+void App::switch_state_off() {
+  if (auto left = states_.switch_to_none(); !left)
+    sdl::log("state exit failed: " + keymap::state::message(left.error()));
 }
 
 void App::setup_keymap() {
@@ -807,7 +875,7 @@ void App::setup_keymap() {
   add_command("select_char_forward", "Mark the character at the caret", "edit",
               [this] { editor_.select_char_forward(); });
   add_command("switch_back", "Return to the previous mode", "app",
-              [this] { states_.switch_back(); });
+              [this] { switch_state_back(); });
   add_command(
       "scroll_half_up", "Scroll the view half a page up", "view", [this] {
         viewport_.scroll_by(-static_cast<int>(viewport_.visible_rows() / 2));
@@ -827,27 +895,25 @@ void App::setup_keymap() {
               [this] { editor_.delete_word_forward(); });
 
   // -- clipboard -------------------------------------------------------------
-  const auto copy_to_clipboard = [this] {
-    std::string text;
-    if (editor_.copy_selection(text))
-      sdl::set_clipboard_text(text);
+  const auto copy_to_clipboard = [this](const std::string &text) {
+    if (auto copied = sdl::set_clipboard_text(text); !copied)
+      sdl::log(sdl::message(copied.error()));
   };
   add_command("copy_selection", "Copy the selection to the clipboard",
-              "clipboard", copy_to_clipboard);
+              "clipboard", [this, copy_to_clipboard] {
+                if (const auto text = editor_.copy_selection())
+                  copy_to_clipboard(*text);
+              });
   add_command("cut_selection", "Cut the selection to the clipboard",
-              "clipboard", [this] {
-                std::string text;
-                if (editor_.cut_selection(text))
-                  sdl::set_clipboard_text(text);
+              "clipboard", [this, copy_to_clipboard] {
+                if (const auto text = editor_.cut_selection())
+                  copy_to_clipboard(*text);
               });
   add_command("paste", "Paste the clipboard at the caret", "clipboard",
               [this] { editor_.paste(sdl::clipboard_text()); });
-  add_command("yank_line", "Copy the current line to the clipboard",
-              "clipboard", [this] {
-                std::string text;
-                editor_.yank_line(text);
-                sdl::set_clipboard_text(text);
-              });
+  add_command(
+      "yank_line", "Copy the current line to the clipboard", "clipboard",
+      [this, copy_to_clipboard] { copy_to_clipboard(editor_.yank_line()); });
   add_command(
       "paste_after", "Paste the clipboard at/after the caret (line-wise below)",
       "clipboard", [this] { editor_.paste_after(sdl::clipboard_text()); });
@@ -878,12 +944,12 @@ void App::setup_keymap() {
   // --------------------------------------------------------------
   add_command("quit", "Quit (unsaved changes block)", "app",
               [this] { request_quit(); });
-  add_command("quit_forget", "Quit now, discarding unsaved changes", "app",
-              [this] {
-                if (!editor_.discard_unsaved_history())
-                  sdl::log("quit_forget: discard was not persisted");
-                quit_requested_ = true;
-              });
+  add_command(
+      "quit_forget", "Quit now, discarding unsaved changes", "app", [this] {
+        if (auto discarded = editor_.discard_unsaved_history(); !discarded)
+          sdl::log("quit_forget: " + history::message(discarded.error()));
+        quit_requested_ = true;
+      });
   // Esc's base rung: dismiss inward-out — selection, then a status
   // notice. Esc never quits; quitting is C-x C-c (or M-x quit).
   add_command("cancel", "Esc: clear the selection or notice", "app", [this] {
@@ -893,11 +959,14 @@ void App::setup_keymap() {
       status_notice_.clear();
   });
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
-    if (states_.find("mx"))
-      states_.switch_to("mx");
+    if (states_.find("mx")) {
+      if (auto switched = states_.switch_to("mx"); !switched)
+        sdl::log("mx switch failed: " +
+                 keymap::state::message(switched.error()));
+    }
   });
   add_command("exit_state", "Leave the active mode (back to typing)", "app",
-              [this] { states_.switch_to_none(); });
+              [this] { switch_state_off(); });
   // -- M-x echo line
   // --------------------------------------------------------------
   // UTF-8 continuation-byte test for the query caret math
@@ -964,16 +1033,16 @@ void App::setup_keymap() {
   });
   add_command("mx_confirm", "M-x: run the selected command", "app", [this] {
     if (mx_.selected >= mx_.filtered.size()) {
-      states_.switch_to_none(); // nothing to run: just leave
+      switch_state_off(); // nothing to run: just leave
       return;
     }
     const command::CommandId id = mx_.filtered[mx_.selected].cmd->id;
     // exit BEFORE executing: the command may switch modes itself
-    states_.switch_back();
+    switch_state_back();
     execute(id);
   });
   add_command("mx_cancel", "M-x: dismiss without running", "app",
-              [this] { states_.switch_back(); });
+              [this] { switch_state_back(); });
 
   // -- state skeleton: only mx is engine-owned (the echo line mechanism).
   // normal/insert/visual are PLUGIN territory — see plugins/modal_vim.lua.
@@ -982,18 +1051,20 @@ void App::setup_keymap() {
   mx.name = "mx";
   mx.display_name = "M-x";
   mx.text_input_policy = keymap::state::Text_input_policy::redirect;
-  mx.on_enter = [this] {
+  mx.on_enter = keymap::state::as_hook([this] {
     mx_.query.clear();
     mx_.caret = 0;
     mx_refilter();
-  };
-  mx.on_exit = [this] { mx_.query.clear(); };
-  mx.on_text_input = [this](std::string_view text) {
+  });
+  mx.on_exit = keymap::state::as_hook([this] { mx_.query.clear(); });
+  mx.on_text_input = keymap::state::as_text_hook([this](std::string_view text) {
     mx_.query.insert(mx_.caret, text);
     mx_.caret += text.size();
     mx_refilter();
-  };
-  states_.register_state(std::move(mx));
+  });
+  if (auto added = states_.register_state(std::move(mx)); !added)
+    sdl::log("mx state registration failed: " +
+             keymap::state::message(added.error()));
 
   // -- default bindings: data, loaded with validation -------------------------
   for (const keymap::Default_binding &b : keymap::k_default_bindings) {
@@ -1010,12 +1081,15 @@ void App::setup_keymap() {
                " command=" + std::string(b.command));
       continue;
     }
-    try {
-      km->bind(key::parse_seq(b.seq), cmd->id);
-    } catch (const std::exception &e) {
+    auto seq = key::parse_seq(b.seq);
+    if (!seq) {
       sdl::log("default binding failed: " + std::string(b.seq) + ": " +
-               e.what());
+               key::message(seq.error()));
+      continue;
     }
+    if (auto bound = km->bind(*seq, cmd->id); !bound)
+      sdl::log("default binding failed: " + std::string(b.seq) + ": " +
+               keymap::message(bound.error()));
   }
 
   // the wheel pagers by id: no per-tick name lookups
@@ -1051,8 +1125,8 @@ void App::cancel_pending() {
 }
 
 void App::execute(command::CommandId id) {
-  if (!commands_.execute(id))
-    sdl::log("command failed or unknown: id=" + std::to_string(id));
+  if (auto ran = commands_.execute(id); !ran)
+    sdl::log("command failed: " + command::message(ran.error()));
   // motions and edits both end here; keeping the caret in view covers
   // both (a no-op when it never left). Echo-line commands never drag the
   // body viewport: the query is the focus, not the buffer.
@@ -1100,7 +1174,7 @@ void App::dispatch_key(const key::Key &k) {
       st != nullptr &&
       st->text_input_policy == keymap::state::Text_input_policy::redirect &&
       (k.code == key::kEsc || (k.code == 'g' && k.mods == key::mod_ctrl))) {
-    states_.switch_back(); // the mx_cancel dance lives in the registry
+    switch_state_back(); // the mx_cancel dance lives in the registry
     return;
   }
 
@@ -1204,17 +1278,18 @@ bool App::service_timers() {
   return dirty;
 }
 
-bool App::load_plugin(const std::string &path) {
+lua::Result<void> App::load_plugin(const std::string &path) {
   return load_config(path); // the same snapshot/rollback contract
 }
 
-bool App::load_config(const std::string &path) {
+lua::Result<void> App::load_config(const std::string &path) {
   if (!config_)
     config_ = std::make_unique<lua::Config>(*this);
-  if (config_->load(path))
-    return true;
-  sdl::log("config failed, defaults retained: " + config_->last_error());
-  return false;
+  auto loaded = config_->load(path);
+  if (!loaded)
+    sdl::log("config failed, defaults retained: " +
+             lua::message(loaded.error()));
+  return loaded;
 }
 
 void App::request_quit() {

@@ -30,22 +30,27 @@ File_lock &File_lock::operator=(File_lock &&other) noexcept {
   return *this;
 }
 
-bool File_lock::try_acquire(const std::filesystem::path &path) {
+Result<void> File_lock::try_acquire(const std::filesystem::path &path) {
   release();
   const HANDLE handle =
       ::CreateFileW(path.c_str(), GENERIC_READ,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                     nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE)
-    return false;
+    return std::unexpected(Error{Error_code::lock_unavailable, path,
+                                 static_cast<int>(::GetLastError())});
   OVERLAPPED overlapped{};
   if (::LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
                    0, 1, 0, &overlapped) == 0) {
+    const DWORD err = ::GetLastError();
     ::CloseHandle(handle);
-    return false;
+    return std::unexpected(Error{err == ERROR_LOCK_VIOLATION
+                                     ? Error_code::lock_busy
+                                     : Error_code::lock_unavailable,
+                                 path, static_cast<int>(err)});
   }
   handle_ = reinterpret_cast<std::intptr_t>(handle);
-  return true;
+  return {};
 }
 
 void File_lock::release() {

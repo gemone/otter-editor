@@ -336,24 +336,24 @@ std::optional<Manifest> parse_manifest(std::string_view text) {
   return m;
 }
 
-bool read_manifest(const std::string &path, Manifest &out) {
+Result<Manifest> read_manifest(const std::string &path) {
   auto text = file::read_all(path);
   if (!text)
-    return false;
-  const auto parsed = parse_manifest(*text);
+    return std::unexpected(
+        Error{Error_code::io, path, file::message(text.error())});
+  auto parsed = parse_manifest(*text);
   if (!parsed)
-    return false;
-  out = *parsed;
-  return true;
+    return std::unexpected(
+        Error{Error_code::corrupt, path, "invalid manifest"});
+  return std::move(*parsed);
 }
 
-bool save_manifest(const std::string &path, const Manifest &m) {
-  try {
-    file::write_atomic(path, serialize_manifest(m));
-    return true;
-  } catch (...) {
-    return false;
-  }
+Result<void> save_manifest(const std::string &path, const Manifest &m) {
+  auto saved = file::write_atomic(path, serialize_manifest(m));
+  if (!saved)
+    return std::unexpected(
+        Error{Error_code::io, path, file::message(saved.error())});
+  return {};
 }
 
 } // namespace otter::history

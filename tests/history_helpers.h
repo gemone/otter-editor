@@ -19,6 +19,15 @@
 
 namespace otter::test {
 
+// Open a journal the test expects to succeed; failure fails the case with
+// the history error attached by REQUIRE.
+inline std::unique_ptr<history::UndoJournal>
+open_journal(const std::string &dir, std::string_view doc_hash) {
+  auto opened = history::UndoJournal::open(dir, doc_hash);
+  REQUIRE(opened);
+  return std::move(*opened);
+}
+
 inline std::string text_of(const document::Document &doc) {
   return doc.text_in_range(0, doc.byte_length());
 }

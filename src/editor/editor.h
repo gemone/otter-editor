@@ -5,11 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "document/document.h"
+#include "history/error.h"
 #include "history/transaction.h"
 
 namespace otter::history {
@@ -127,8 +129,9 @@ public:
   bool delete_line();
   // dw: delete to the next word start, stopping at end of line.
   bool delete_word_forward();
-  // yy: copy the whole line (with its newline unless it is the last).
-  bool yank_line(std::string &out);
+  // yy: the whole line (with its newline unless it is the last). Always
+  // yields text: every line, including an empty one, is yankable.
+  std::string yank_line();
   // p: paste at the caret, or below the current line for line-wise text
   // (anything ending in '\n'); the caret lands at the paste's start.
   bool paste_after(std::string_view text);
@@ -153,10 +156,11 @@ public:
   // position twice when nothing is selected.
   std::pair<std::size_t, std::size_t> selection_range() const;
 
-  // Copy the selected text into out; false when nothing is selected.
-  bool copy_selection(std::string &out) const;
-  // Copy, then remove the selection (the caret lands at its start).
-  bool cut_selection(std::string &out);
+  // The selected text; nullopt when nothing is selected.
+  std::optional<std::string> copy_selection() const;
+  // Copy, then remove the selection (the caret lands at its start);
+  // nullopt when nothing is selected.
+  std::optional<std::string> cut_selection();
   // Drop the selection, keep the caret where it is (Esc's clear action).
   bool clear_selection();
 
@@ -188,19 +192,20 @@ public:
   // quit_forget: drop the uncommitted burst and move the journal head back
   // to the save point so a reopen does not replay the abandoned edits. The
   // document bytes are left untouched — call only when discarding them.
-  bool discard_unsaved_history();
+  history::Result<void> discard_unsaved_history();
 
   // -- persistent history ---------------------------------------------------
   // Attach the on-disk journal for a file (after reset() + loading its
   // content). The content hash validates that the stored history belongs
   // to exactly these bytes; a valid journal then replays its head state
-  // over the loaded base (unsaved edits from the last session). False
-  // keeps the in-memory journal.
-  bool open_history(const std::string &dir, std::string_view content_hash);
+  // over the loaded base (unsaved edits from the last session). An error
+  // keeps the in-memory journal (locked / unusable directory).
+  history::Result<void> open_history(const std::string &dir,
+                                     std::string_view content_hash);
   // Save-as moved the buffer to a new path: move the journal with it.
   // A memory journal (untitled buffer) migrates its history to disk.
-  bool relocate_history(const std::string &new_dir,
-                        std::string_view content_hash);
+  history::Result<void> relocate_history(const std::string &new_dir,
+                                         std::string_view content_hash);
   // Typing bursts older than this become separate undo steps (0 keeps
   // each burst whole). The Lua history knob wires here.
   void set_merge_window_ms(std::uint64_t ms) { merge_window_ms_ = ms; }

@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+#include "history/error.h"
+
 namespace otter::history {
 
 struct Manifest {
@@ -27,7 +29,8 @@ struct Manifest {
 std::string serialize_manifest(const Manifest &m);
 std::optional<Manifest> parse_manifest(std::string_view text);
 
-bool read_manifest(const std::string &path, Manifest &out);
-bool save_manifest(const std::string &path, const Manifest &m);
+[[nodiscard]] Result<Manifest> read_manifest(const std::string &path);
+[[nodiscard]] Result<void> save_manifest(const std::string &path,
+                                         const Manifest &m);
 
 } // namespace otter::history

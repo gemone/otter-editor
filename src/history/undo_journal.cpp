@@ -65,6 +65,21 @@ Journal_file classify(std::string_view name) {
   return Journal_file::foreign;
 }
 
+Error io_error(std::string path, std::string detail) {
+  return Error{Error_code::io, std::move(path), std::move(detail)};
+}
+
+Error corrupt_error(std::string path, std::string detail) {
+  return Error{Error_code::corrupt, std::move(path), std::move(detail)};
+}
+
+Error platform_error(const platform::Error &error, std::string dir) {
+  return Error{error.code == platform::Error_code::lock_busy
+                   ? Error_code::locked
+                   : Error_code::directory,
+               std::move(dir), platform::message(error)};
+}
+
 // Replay one WAL file, stopping at the first torn/corrupt record and
 // truncating the file back to the last complete record.
 std::vector<Record> read_wal(const std::string &path) {
@@ -99,30 +114,30 @@ std::string UndoJournal::path_of(std::string_view name) const {
   return (std::filesystem::path(dir_) / std::string(name)).string();
 }
 
-std::unique_ptr<UndoJournal> UndoJournal::open(const std::string &dir,
-                                               std::string_view doc_hash) {
+Result<std::unique_ptr<UndoJournal>>
+UndoJournal::open(const std::string &dir, std::string_view doc_hash) {
   auto journal = std::unique_ptr<UndoJournal>(new UndoJournal());
   journal->dir_ = dir;
   journal->doc_id_ = std::filesystem::path(dir).filename().string();
   journal->base_doc_hash_ = std::string(doc_hash);
 
-  if (dir.empty()) {
-    // untitled buffer: the same tree without files
-    return journal;
-  }
-  if (!platform::ensure_dir(dir))
-    return nullptr;
+  if (dir.empty())
+    return journal; // untitled buffer: the same tree without files
+
+  if (auto made = platform::ensure_dir(dir); !made)
+    return std::unexpected(platform_error(made.error(), dir));
   // One writer per journal directory: a second instance would interleave
   // WAL appends and manifest swaps with the first. It falls back to
   // in-memory history instead (the Editor keeps its RAM journal).
-  if (!journal->lock_.try_acquire(std::filesystem::path(dir) / "lock"))
-    return nullptr;
+  if (auto locked =
+          journal->lock_.try_acquire(std::filesystem::path(dir) / "lock");
+      !locked)
+    return std::unexpected(platform_error(locked.error(), dir));
 
-  Manifest manifest;
-  bool valid = read_manifest(journal->path_of("manifest.json"), manifest) &&
-               manifest.version == 2 && manifest.base_doc_hash == doc_hash;
-  if (valid && !journal->load_existing(manifest))
-    valid = false;
+  bool valid = false;
+  if (auto manifest = read_manifest(journal->path_of("manifest.json"));
+      manifest && manifest->version == 2 && manifest->base_doc_hash == doc_hash)
+    valid = journal->load_existing(*manifest).has_value();
 
   if (!valid) {
     // the history belongs to another document state (or is corrupt):
@@ -133,47 +148,46 @@ std::unique_ptr<UndoJournal> UndoJournal::open(const std::string &dir,
     fresh->doc_id_ = journal->doc_id_;
     fresh->lock_ = std::move(journal->lock_); // the directory stays ours
     fresh->remove_stale_files(); // empty keep-lists: every journal file goes
-    if (!fresh->initialize_fresh(doc_hash))
-      return nullptr;
+    if (auto initialized = fresh->initialize_fresh(doc_hash); !initialized)
+      return std::unexpected(initialized.error());
     return fresh;
-  } else {
-    journal->remove_stale_files();
-    if (!journal->open_active_wal())
-      return nullptr;
   }
+  journal->remove_stale_files();
+  if (auto active = journal->open_active_wal(); !active)
+    return std::unexpected(active.error());
   return journal;
 }
 
-bool UndoJournal::initialize_fresh(std::string_view doc_hash) {
+Result<void> UndoJournal::initialize_fresh(std::string_view doc_hash) {
   base_doc_hash_ = std::string(doc_hash);
   generation_ = 1;
   const auto wal_name = numbered("wal-", ".log", generation_);
-  if (!open_wal(wal_name))
-    return false;
+  if (auto opened = open_wal(wal_name); !opened)
+    return opened;
   wal_files_ = {wal_name};
   return write_manifest_now();
 }
 
-bool UndoJournal::open_active_wal() {
+Result<void> UndoJournal::open_active_wal() {
   if (!wal_files_.empty() &&
       std::filesystem::exists(path_of(wal_files_.back())))
     return open_wal(wal_files_.back());
   // no usable WAL: start one and make the manifest authoritative
   const auto name = numbered("wal-", ".log", generation_ + 1);
-  if (!open_wal(name))
-    return false;
+  if (auto opened = open_wal(name); !opened)
+    return opened;
   ++generation_;
   wal_files_.push_back(name);
   return write_manifest_now();
 }
 
-bool UndoJournal::load_existing(const Manifest &manifest) {
+Result<void> UndoJournal::load_existing(const Manifest &manifest) {
   for (const auto &name : manifest.segments)
     if (classify(name) != Journal_file::segment)
-      return false;
+      return std::unexpected(corrupt_error(path_of(name), "bad segment name"));
   for (const auto &name : manifest.wals)
     if (classify(name) != Journal_file::wal)
-      return false;
+      return std::unexpected(corrupt_error(path_of(name), "bad WAL name"));
   generation_ = manifest.generation;
   base_seq_ = manifest.base_seq;
   head_seq_ = manifest.head_seq;
@@ -182,12 +196,13 @@ bool UndoJournal::load_existing(const Manifest &manifest) {
   wal_files_ = manifest.wals;
 
   for (const auto &name : segment_files_) {
-    std::vector<Record> records;
-    if (!read_segment(path_of(name), records))
-      return false; // a cold segment is not optional: the base may live there
-    for (Record &record : records) {
+    auto segment = read_segment(path_of(name));
+    if (!segment)
+      return std::unexpected(segment.error()); // the base may live there
+    for (Record &record : *segment) {
       if (record.type != Record_type::changeset || record.seq == 0)
-        return false;
+        return std::unexpected(
+            corrupt_error(path_of(name), "non-changeset record"));
       tree_.try_emplace(record.seq,
                         Entry{record.parent_seq, std::move(record.txn)});
       segment_seq_max_ = std::max(segment_seq_max_, record.seq);
@@ -195,7 +210,8 @@ bool UndoJournal::load_existing(const Manifest &manifest) {
   }
   if (base_seq_ != 0 &&
       (base_seq_ > segment_seq_max_ || !tree_.contains(base_seq_)))
-    return false;
+    return std::unexpected(
+        corrupt_error(dir_, "base sequence is not in the segments"));
 
   std::uint64_t max_seq = segment_seq_max_;
   for (const auto &name : wal_files_) {
@@ -218,8 +234,9 @@ bool UndoJournal::load_existing(const Manifest &manifest) {
   if (head_seq_ != 0 && !tree_.contains(head_seq_))
     head_seq_ = 0;
   if (base_seq_ != 0 && !tree_.contains(base_seq_))
-    return false;
-  return true;
+    return std::unexpected(
+        corrupt_error(dir_, "base sequence is not in the tree"));
+  return {};
 }
 
 void UndoJournal::remove_stale_files() {
@@ -249,17 +266,17 @@ void UndoJournal::remove_stale_files() {
   }
 }
 
-bool UndoJournal::open_wal(const std::string &name) {
+Result<void> UndoJournal::open_wal(const std::string &name) {
   const auto path = path_of(name);
   std::FILE *file = open_append(path);
   if (file == nullptr)
-    return false;
+    return std::unexpected(io_error(path, "cannot open WAL"));
   close_wal();
   wal_ = file;
   wal_name_ = name;
   unflushed_bytes_ = 0;
   last_flush_ms_ = now_ms();
-  return true;
+  return {};
 }
 
 void UndoJournal::close_wal() {
@@ -269,24 +286,28 @@ void UndoJournal::close_wal() {
   }
 }
 
-bool UndoJournal::append(const Record &record) {
+Result<void> UndoJournal::append(const Record &record) {
   if (wal_ == nullptr || write_failed_) {
     write_failed_ = true;
-    return false; // a failed tail must not grow unreachable records behind it
+    return std::unexpected(
+        io_error(path_of(wal_name_),
+                 "WAL is not writable; a failed tail must not grow"));
   }
   const std::string bytes = encode_record(record);
   if (std::fwrite(bytes.data(), 1, bytes.size(), wal_) != bytes.size()) {
     write_failed_ = true;
-    return false;
+    return std::unexpected(io_error(path_of(wal_name_), "short WAL write"));
   }
   // One write syscall per record is the hot path of a bulk history. Batch
   // by size or age; interactive callers force visibility at group close.
   unflushed_bytes_ += bytes.size();
   if (unflushed_bytes_ >= 64 * 1024 || now_ms() - last_flush_ms_ >= 100)
     flush_buffers();
+  if (write_failed_)
+    return std::unexpected(io_error(path_of(wal_name_), "WAL flush failed"));
   last_appended_seq_ = std::max(last_appended_seq_, record.seq);
   ++records_since_checkpoint_;
-  return true;
+  return {};
 }
 
 void UndoJournal::flush_buffers() {
@@ -300,17 +321,19 @@ void UndoJournal::flush_buffers() {
   last_flush_ms_ = now_ms();
 }
 
-bool UndoJournal::sync_wal() {
+Result<void> UndoJournal::sync_wal() {
   if (!persistent())
-    return true;
-  if (!file::sync_stream(wal_)) {
+    return {};
+  auto synced = file::sync_stream(wal_);
+  if (!synced) {
     write_failed_ = true;
-    return false;
+    return std::unexpected(
+        io_error(path_of(wal_name_), file::message(synced.error())));
   }
   unflushed_bytes_ = 0;
   last_flush_ms_ = now_ms();
   durable_seq_ = std::max(durable_seq_, last_appended_seq_);
-  return true;
+  return {};
 }
 
 std::uint64_t UndoJournal::record(Transaction txn) {
@@ -330,14 +353,14 @@ std::uint64_t UndoJournal::record(Transaction txn) {
     record.seq = seq;
     record.parent_seq = entry.parent_seq;
     record.txn = std::move(txn);
-    append(record);
+    (void)append(record); // a failure latches write_failed_
     entry.txn = std::move(record.txn);
   } else {
     entry.txn = std::move(txn); // nothing to persist
   }
 
   if (persistent() && records_since_checkpoint_ >= checkpoint_threshold_)
-    checkpoint(next_seq_ - 1);
+    (void)checkpoint(next_seq_ - 1); // failures latch write_failed_
   return seq;
 }
 
@@ -359,7 +382,8 @@ bool UndoJournal::can_redo() const {
   return it != tree_.end() && it->second.parent_seq == head_seq_;
 }
 
-bool UndoJournal::append_head_move(std::uint64_t from, std::uint64_t to) {
+Result<void> UndoJournal::append_head_move(std::uint64_t from,
+                                           std::uint64_t to) {
   Record record;
   record.type = Record_type::head_move;
   record.seq = 0; // meta records do not own a tree node
@@ -377,7 +401,7 @@ bool UndoJournal::undo(document::Document &doc) {
   apply(doc, it->second.txn, true);
   redo_path_.push_back(from);
   head_seq_ = it->second.parent_seq;
-  append_head_move(from, head_seq_);
+  (void)append_head_move(from, head_seq_); // persistence latches write_failed_
   return true;
 }
 
@@ -390,54 +414,59 @@ bool UndoJournal::redo(document::Document &doc) {
   apply(doc, it->second.txn, false);
   head_seq_ = target;
   redo_path_.pop_back();
-  append_head_move(from, target);
+  (void)append_head_move(from, target);
   return true;
 }
 
-bool UndoJournal::jump_to(std::uint64_t target, document::Document &doc) {
+Result<void> UndoJournal::jump_to(std::uint64_t target,
+                                  document::Document &doc) {
   if (target == head_seq_)
-    return true;
+    return {};
   if (target != 0 && !tree_.contains(target))
-    return false;
+    return std::unexpected(Error{Error_code::not_found, dir_,
+                                 "sequence " + std::to_string(target)});
   const std::uint64_t from = head_seq_;
-  if (!apply_path(from, target, doc))
-    return false;
+  if (auto applied = apply_path(from, target, doc); !applied)
+    return applied;
   head_seq_ = target;
   redo_path_.clear();
-  append_head_move(from, target);
-  return true;
+  (void)append_head_move(from, target);
+  return {};
 }
 
-bool UndoJournal::restore_to_head(document::Document &doc) {
+Result<void> UndoJournal::restore_to_head(document::Document &doc) {
   if (head_seq_ == base_seq_)
-    return true;
+    return {};
   const std::uint64_t target = head_seq_;
-  if (!apply_path(base_seq_, target, doc)) {
+  if (auto applied = apply_path(base_seq_, target, doc); !applied) {
     // the document is at base; leave the journal consistent with it
     head_seq_ = base_seq_;
     redo_path_.clear();
-    return false;
+    return applied;
   }
-  return true;
+  return {};
 }
 
-bool UndoJournal::apply_path(std::uint64_t from, std::uint64_t to,
-                             document::Document &doc) {
+Result<void> UndoJournal::apply_path(std::uint64_t from, std::uint64_t to,
+                                     document::Document &doc) {
   if (from == to)
-    return true;
+    return {};
   const std::size_t limit = tree_.size() + 2;
+  const auto corrupt = [&](std::string detail) {
+    return std::unexpected(corrupt_error(dir_, std::move(detail)));
+  };
 
   // ancestor chain of `from` (0 is the document base and always present)
   std::unordered_set<std::uint64_t> from_path;
   for (std::uint64_t id = from, steps = 0;; ++steps) {
     if (steps > limit)
-      return false;
+      return corrupt("undo tree cycle");
     from_path.insert(id);
     if (id == 0)
       break;
     const auto it = tree_.find(id);
     if (it == tree_.end())
-      return false;
+      return corrupt("missing ancestor");
     id = it->second.parent_seq;
   }
 
@@ -445,7 +474,7 @@ bool UndoJournal::apply_path(std::uint64_t from, std::uint64_t to,
   bool connected = false;
   for (std::uint64_t id = to, steps = 0;; ++steps) {
     if (steps > limit)
-      return false;
+      return corrupt("target tree cycle");
     if (from_path.contains(id)) {
       lca = id;
       connected = true;
@@ -455,11 +484,11 @@ bool UndoJournal::apply_path(std::uint64_t from, std::uint64_t to,
       break;
     const auto it = tree_.find(id);
     if (it == tree_.end())
-      return false;
+      return corrupt("missing target ancestor");
     id = it->second.parent_seq;
   }
   if (!connected)
-    return false;
+    return corrupt("disconnected tree branches");
 
   // Validate both legs before mutating anything: a half-applied path
   // would desynchronize the document from head.
@@ -467,19 +496,19 @@ bool UndoJournal::apply_path(std::uint64_t from, std::uint64_t to,
   std::vector<const Transaction *> down;
   for (std::uint64_t id = from, steps = 0; id != lca; ++steps) {
     if (steps > limit)
-      return false;
+      return corrupt("undo leg too long");
     const auto it = tree_.find(id);
     if (it == tree_.end())
-      return false;
+      return corrupt("missing undo leg node");
     up.push_back(&it->second.txn);
     id = it->second.parent_seq;
   }
   for (std::uint64_t id = to, steps = 0; id != lca; ++steps) {
     if (steps > limit)
-      return false;
+      return corrupt("redo leg too long");
     const auto it = tree_.find(id);
     if (it == tree_.end())
-      return false;
+      return corrupt("missing redo leg node");
     down.push_back(&it->second.txn);
     id = it->second.parent_seq;
   }
@@ -489,7 +518,7 @@ bool UndoJournal::apply_path(std::uint64_t from, std::uint64_t to,
   std::reverse(down.begin(), down.end());
   for (const Transaction *txn : down)
     apply(doc, *txn, false);
-  return true;
+  return {};
 }
 
 void UndoJournal::apply(document::Document &doc, const Transaction &txn,
@@ -513,7 +542,7 @@ void UndoJournal::apply(document::Document &doc, const Transaction &txn,
   }
 }
 
-bool UndoJournal::write_manifest_now() {
+Result<void> UndoJournal::write_manifest_now() {
   Manifest manifest;
   manifest.version = 2;
   manifest.doc_id = doc_id_;
@@ -524,11 +553,12 @@ bool UndoJournal::write_manifest_now() {
   manifest.durable_seq = durable_seq_;
   manifest.segments = segment_files_;
   manifest.wals = wal_files_;
-  if (!save_manifest(path_of("manifest.json"), manifest)) {
+  auto saved = save_manifest(path_of("manifest.json"), manifest);
+  if (!saved) {
     write_failed_ = true;
-    return false;
+    return saved;
   }
-  return true;
+  return {};
 }
 
 std::vector<Record> UndoJournal::collect_records(std::uint64_t from,
@@ -551,27 +581,29 @@ std::vector<Record> UndoJournal::collect_records(std::uint64_t from,
   return records;
 }
 
-bool UndoJournal::write_segment_for(std::uint64_t from, std::uint64_t upto,
-                                    std::string &name) {
+Result<void> UndoJournal::write_segment_for(std::uint64_t from,
+                                            std::uint64_t upto,
+                                            std::string &name) {
   auto records = collect_records(from, upto);
   if (records.empty())
-    return false;
+    return std::unexpected(corrupt_error(dir_, "no records to fold"));
   name = numbered("seg-", ".undo", generation_ + 1);
   return write_segment(path_of(name), records);
 }
 
-bool UndoJournal::compact_segments(const std::vector<std::string> &files,
-                                   std::string &name) {
+Result<void>
+UndoJournal::compact_segments(const std::vector<std::string> &files,
+                              std::string &name) {
   std::vector<Record> all;
   for (const auto &file : files) {
-    std::vector<Record> records;
-    if (!read_segment(path_of(file), records))
-      return false;
-    for (Record &record : records)
+    auto records = read_segment(path_of(file));
+    if (!records)
+      return std::unexpected(records.error());
+    for (Record &record : *records)
       all.push_back(std::move(record));
   }
   if (all.empty())
-    return false;
+    return std::unexpected(corrupt_error(dir_, "no records to compact"));
   std::sort(all.begin(), all.end(),
             [](const Record &a, const Record &b) { return a.seq < b.seq; });
   all.erase(std::unique(all.begin(), all.end(),
@@ -583,11 +615,11 @@ bool UndoJournal::compact_segments(const std::vector<std::string> &files,
   return write_segment(path_of(name), all);
 }
 
-bool UndoJournal::checkpoint(std::uint64_t upto) {
+Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
   if (!persistent())
-    return true;
-  if (!sync_wal())
-    return false;
+    return {};
+  if (auto synced = sync_wal(); !synced)
+    return synced;
 
   // Everything the WAL holds (changesets, including abandoned branches)
   // must land in the cold segments before the WAL may be dropped.
@@ -601,8 +633,10 @@ bool UndoJournal::checkpoint(std::uint64_t upto) {
   std::string new_segment;
   bool wrote_segment = false;
   if (covered > segment_seq_max_) {
-    if (!write_segment_for(segment_seq_max_ + 1, covered, new_segment))
-      return false; // keep the WAL; nothing is lost
+    if (auto wrote =
+            write_segment_for(segment_seq_max_ + 1, covered, new_segment);
+        !wrote)
+      return wrote; // keep the WAL; nothing is lost
     wrote_segment = true;
   }
 
@@ -612,7 +646,7 @@ bool UndoJournal::checkpoint(std::uint64_t upto) {
 
   std::string merged;
   if (next_segments.size() > kMaxSegments &&
-      compact_segments(next_segments, merged)) {
+      compact_segments(next_segments, merged).has_value()) {
     // the merged file replaces every cold segment
     next_segments = {merged};
   }
@@ -621,7 +655,7 @@ bool UndoJournal::checkpoint(std::uint64_t upto) {
   const auto new_wal = numbered("wal-", ".log", new_gen);
   std::FILE *new_file = open_append(path_of(new_wal));
   if (new_file == nullptr)
-    return false;
+    return std::unexpected(io_error(path_of(new_wal), "cannot open new WAL"));
 
   const auto old_generation = generation_;
   const auto old_segments = segment_files_;
@@ -632,7 +666,7 @@ bool UndoJournal::checkpoint(std::uint64_t upto) {
   segment_seq_max_ = covered;
   wal_files_.push_back(new_wal);
 
-  if (!write_manifest_now()) {
+  if (auto written = write_manifest_now(); !written) {
     generation_ = old_generation;
     segment_files_ = old_segments;
     segment_seq_max_ = old_max;
@@ -640,7 +674,7 @@ bool UndoJournal::checkpoint(std::uint64_t upto) {
     std::fclose(new_file);
     std::error_code ec;
     std::filesystem::remove(path_of(new_wal), ec);
-    return false;
+    return written;
   }
 
   // committed: switch the append stream, then delete superseded files
@@ -658,32 +692,32 @@ bool UndoJournal::checkpoint(std::uint64_t upto) {
     if (std::find(segment_files_.begin(), segment_files_.end(), old) ==
         segment_files_.end())
       std::filesystem::remove(path_of(old), ec);
-  return true;
+  return {};
 }
 
-void UndoJournal::mark_saved(std::string_view doc_hash) {
+Result<void> UndoJournal::mark_saved(std::string_view doc_hash) {
   base_seq_ = head_seq_;
   if (!persistent())
-    return;
+    return {};
   base_doc_hash_ = std::string(doc_hash);
-  checkpoint(next_seq_ - 1);
+  return checkpoint(next_seq_ - 1);
 }
 
-bool UndoJournal::discard_unsaved() {
+Result<void> UndoJournal::discard_unsaved() {
   redo_path_.clear(); // an undo back to base can still hold a redo path
   if (head_seq_ == base_seq_)
-    return true;
+    return {};
   const std::uint64_t from = head_seq_;
   head_seq_ = base_seq_;
   if (!persistent())
-    return true;
+    return {};
   return append_head_move(from, base_seq_);
 }
 
-void UndoJournal::flush() {
+Result<void> UndoJournal::flush() {
   if (!persistent())
-    return;
-  sync_wal();
+    return {};
+  return sync_wal();
 }
 
 void UndoJournal::set_checkpoint_threshold(std::size_t records) {
@@ -695,33 +729,41 @@ void UndoJournal::set_checkpoint_threshold(std::size_t records) {
 // stale — unless another instance still holds its lock. Empties the
 // directory (keeping its lock file, which `target_lock` takes) and leaves
 // the target ready for the journal's files.
-bool UndoJournal::prepare_target(const std::string &dir,
-                                 platform::File_lock &target_lock) {
+Result<void> UndoJournal::prepare_target(const std::string &dir,
+                                         platform::File_lock &target_lock) {
   const auto parent = std::filesystem::path(dir).parent_path();
-  if (!parent.empty() && !platform::ensure_dir(parent))
-    return false;
-  if (!platform::ensure_dir(dir))
-    return false;
-  if (!target_lock.try_acquire(std::filesystem::path(dir) / "lock"))
-    return false; // in use: never delete another instance's journal
   std::error_code ec;
+  if (!parent.empty()) {
+    if (auto made = platform::ensure_dir(parent); !made)
+      return std::unexpected(platform_error(made.error(), parent.string()));
+  }
+  if (auto made = platform::ensure_dir(dir); !made)
+    return std::unexpected(platform_error(made.error(), dir));
+  if (auto locked =
+          target_lock.try_acquire(std::filesystem::path(dir) / "lock");
+      !locked)
+    return std::unexpected(platform_error(locked.error(), dir));
   for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
     if (entry.path().filename() == "lock")
       continue;
     std::error_code remove_ec;
     std::filesystem::remove_all(entry.path(), remove_ec);
     if (remove_ec)
-      return false;
+      return std::unexpected(
+          io_error(entry.path().string(), remove_ec.message()));
   }
-  return !ec;
+  if (ec)
+    return std::unexpected(io_error(dir, ec.message()));
+  return {};
 }
 
-bool UndoJournal::migrate_to(const std::string &new_dir,
-                             std::string_view doc_hash) {
+Result<void> UndoJournal::migrate_to(const std::string &new_dir,
+                                     std::string_view doc_hash) {
   if (!dir_.empty() || new_dir.empty())
-    return false;
-  if (!prepare_target(new_dir, lock_))
-    return false;
+    return std::unexpected(
+        Error{Error_code::no_path, new_dir, "not a memory journal"});
+  if (auto prepared = prepare_target(new_dir, lock_); !prepared)
+    return prepared;
   const std::string old_dir = dir_;
   dir_ = new_dir;
   remove_stale_files(); // raced leftovers; the RAM journal keeps no files
@@ -734,53 +776,51 @@ bool UndoJournal::migrate_to(const std::string &new_dir,
   std::string segment_name;
   if (!records.empty()) {
     segment_name = numbered("seg-", ".undo", generation_);
-    if (!write_segment(path_of(segment_name), records)) {
+    if (auto wrote = write_segment(path_of(segment_name), records); !wrote) {
       dir_ = old_dir;
       lock_.release();
-      return false;
+      return wrote;
     }
     segment_files_ = {segment_name};
     segment_seq_max_ = next_seq_ - 1;
   }
   const auto wal_name = numbered("wal-", ".log", generation_);
-  if (!open_wal(wal_name)) {
+  if (auto opened = open_wal(wal_name); !opened) {
     dir_ = old_dir;
     lock_.release();
-    return false;
+    return opened;
   }
   wal_files_ = {wal_name};
   base_seq_ = head_seq_;
   base_doc_hash_ = std::string(doc_hash);
-  if (!write_manifest_now()) {
+  if (auto written = write_manifest_now(); !written) {
     close_wal();
     dir_ = old_dir;
     lock_.release();
-    return false;
+    return written;
   }
-  return true;
+  return {};
 }
 
-bool UndoJournal::move_to(const std::string &new_dir,
-                          std::string_view doc_hash) {
+Result<void> UndoJournal::move_to(const std::string &new_dir,
+                                  std::string_view doc_hash) {
   if (new_dir.empty())
-    return false;
+    return std::unexpected(Error{Error_code::no_path, new_dir, "empty path"});
   if (!persistent())
     return migrate_to(new_dir, doc_hash);
-  if (dir_ == new_dir) {
-    mark_saved(doc_hash); // same path: only the anchor moves
-    return true;
-  }
+  if (dir_ == new_dir)
+    return mark_saved(doc_hash); // same path: only the anchor moves
 
   // Validate and empty the target *before* touching our own journal: a
   // refused move must leave the old path's history exactly as it was.
   platform::File_lock target_lock;
-  if (!prepare_target(new_dir, target_lock))
-    return false;
+  if (auto prepared = prepare_target(new_dir, target_lock); !prepared)
+    return prepared;
 
   // The WAL bytes must be durable before the files move, and Windows
   // needs the stream closed to rename them.
-  if (!sync_wal())
-    return false;
+  if (auto synced = sync_wal(); !synced)
+    return synced;
   const std::string old_dir = dir_;
   close_wal();
 
@@ -808,8 +848,9 @@ bool UndoJournal::move_to(const std::string &new_dir,
     for (const auto &path : moved)
       std::filesystem::rename(
           path, std::filesystem::path(old_dir) / path.filename(), back_ec);
-    open_wal(wal_name_);
-    return false;
+    (void)open_wal(wal_name_);
+    return std::unexpected(
+        io_error(old_dir, "cannot move journal files: " + ec.message()));
   }
 
   // the target lock becomes ours; dropping the old one frees the emptied
@@ -818,12 +859,12 @@ bool UndoJournal::move_to(const std::string &new_dir,
   std::filesystem::remove_all(old_dir, ec); // holds only the old lock file
   dir_ = new_dir;
   doc_id_ = std::filesystem::path(new_dir).filename().string();
-  if (!open_wal(wal_name_)) {
+  if (auto opened = open_wal(wal_name_); !opened) {
     write_failed_ = true; // the files moved but cannot be appended to
-    return false;
+    return opened;
   }
-  mark_saved(doc_hash); // anchor the saved content, checkpoint at the new path
-  return true;
+  // anchor the saved content, checkpoint at the new path
+  return mark_saved(doc_hash);
 }
 
 } // namespace otter::history

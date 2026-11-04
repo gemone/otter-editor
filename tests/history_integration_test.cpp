@@ -85,7 +85,7 @@ void remember(UndoJournal &journal, const Document &doc,
 TEST_CASE("integration: insert/erase/replace timeline is exact both ways") {
   const std::string base = "one two three\n";
   const std::string dir = otter::test::fresh_temp_dir("otter_histint_ops");
-  auto journal = UndoJournal::open(dir, sha256_hex(base));
+  auto journal = otter::test::open_journal(dir, sha256_hex(base));
   REQUIRE(journal);
 
   Document doc;
@@ -141,7 +141,7 @@ TEST_CASE("integration: insert/erase/replace timeline is exact both ways") {
 
   // the same timeline after a clean reopen (manifest + WAL)
   journal.reset();
-  auto reopened = UndoJournal::open(dir, sha256_hex(base));
+  auto reopened = otter::test::open_journal(dir, sha256_hex(base));
   REQUIRE(reopened);
   CHECK(reopened->head_seq() == 4);
   CHECK(reopened->base_seq() == 0);
@@ -168,7 +168,7 @@ TEST_CASE("integration: every WAL prefix restores its exact timeline") {
       otter::test::fresh_temp_dir("otter_histint_prefix_snaps");
   std::filesystem::create_directories(snaps);
 
-  auto journal = UndoJournal::open(dir, sha256_hex(""));
+  auto journal = otter::test::open_journal(dir, sha256_hex(""));
   REQUIRE(journal);
   Document doc;
 
@@ -222,7 +222,7 @@ TEST_CASE("integration: every WAL prefix restores its exact timeline") {
     CAPTURE(i);
     const std::string snap =
         (std::filesystem::path(snaps) / std::to_string(i)).string();
-    auto recovered = UndoJournal::open(snap, sha256_hex(""));
+    auto recovered = otter::test::open_journal(snap, sha256_hex(""));
     REQUIRE(recovered);
     CHECK(recovered->head_seq() == points[i].head);
     CHECK(recovered->entry_count() == points[i].entries);
@@ -267,7 +267,7 @@ TEST_CASE("integration: saves anchor, unsaved edits replay after a crash") {
   const std::string saved = "base\n1";
   const std::string at_crash = "base\ntwo";
 
-  auto journal = UndoJournal::open(dir, sha256_hex(base));
+  auto journal = otter::test::open_journal(dir, sha256_hex(base));
   REQUIRE(journal);
   Document doc;
   doc.insert(0, base);
@@ -279,7 +279,8 @@ TEST_CASE("integration: saves anchor, unsaved edits replay after a crash") {
   replace_at(*journal, doc, 5, 3, "1");
   remember(*journal, doc, state);
   REQUIRE(text_of(doc) == saved);
-  journal->mark_saved(sha256_hex(saved)); // the file now holds the saved bytes
+  (void)journal->mark_saved(
+      sha256_hex(saved)); // the file now holds the saved bytes
   CHECK(journal->base_seq() == 2);
   CHECK(journal->base_seq() == journal->head_seq());
 
@@ -290,12 +291,12 @@ TEST_CASE("integration: saves anchor, unsaved edits replay after a crash") {
   CHECK(text_of(doc) == at_crash);
   REQUIRE(journal->head_seq() == 4);
 
-  journal->flush(); // the crash image holds every fflushed record
+  (void)journal->flush(); // the crash image holds every fflushed record
   copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   journal.reset();
 
   // the process died; the file on disk is still the last saved bytes
-  auto recovered = UndoJournal::open(
+  auto recovered = otter::test::open_journal(
       (std::filesystem::path(snaps) / "crash").string(), sha256_hex(saved));
   REQUIRE(recovered);
   CHECK(recovered->base_seq() == 2);
@@ -326,9 +327,9 @@ TEST_CASE("integration: saves anchor, unsaved edits replay after a crash") {
   // applied to bytes it was not written for
   copy_journal((std::filesystem::path(snaps) / "crash").string(),
                (std::filesystem::path(snaps) / "other").string());
-  auto foreign =
-      UndoJournal::open((std::filesystem::path(snaps) / "other").string(),
-                        sha256_hex("something else"));
+  auto foreign = otter::test::open_journal(
+      (std::filesystem::path(snaps) / "other").string(),
+      sha256_hex("something else"));
   REQUIRE(foreign);
   CHECK(foreign->head_seq() == 0);
   CHECK(foreign->entry_count() == 0);
@@ -345,7 +346,7 @@ TEST_CASE("integration: saves anchor, unsaved edits replay after a crash") {
 
 TEST_CASE("integration: many checkpoints and compaction keep every record") {
   const std::string dir = otter::test::fresh_temp_dir("otter_histint_many");
-  auto journal = UndoJournal::open(dir, sha256_hex(""));
+  auto journal = otter::test::open_journal(dir, sha256_hex(""));
   REQUIRE(journal);
   journal->set_checkpoint_threshold(2); // a checkpoint every other record
 
@@ -364,7 +365,7 @@ TEST_CASE("integration: many checkpoints and compaction keep every record") {
   CHECK(journal->entry_count() == alphabet.size());
   journal.reset();
 
-  auto recovered = UndoJournal::open(dir, sha256_hex(""));
+  auto recovered = otter::test::open_journal(dir, sha256_hex(""));
   REQUIRE(recovered);
   CHECK(recovered->head_seq() == head);
   CHECK(recovered->entry_count() == alphabet.size());
@@ -421,9 +422,9 @@ TEST_CASE("integration: editor timeline survives save, crash and reopen") {
     CHECK(text_of(doc) == s3);
 
     editor.on_triple_click(0); // selects "alpha\n"
-    std::string cut;
-    REQUIRE(editor.cut_selection(cut));
-    CHECK(cut == "alpha\n");
+    const auto cut = editor.cut_selection();
+    REQUIRE(cut);
+    CHECK(*cut == "alpha\n");
     CHECK(text_of(doc) == s4);
 
     REQUIRE(editor.undo());
@@ -539,16 +540,17 @@ TEST_CASE("integration: a torn WAL tail loses only the torn record") {
       otter::test::fresh_temp_dir("otter_histint_torn_snaps");
   std::filesystem::create_directories(snaps);
 
-  auto journal = UndoJournal::open(dir, sha256_hex(""));
+  auto journal = otter::test::open_journal(dir, sha256_hex(""));
   REQUIRE(journal);
   Document doc;
   insert_at(*journal, doc, 0, "abc");
-  journal->mark_saved(sha256_hex("abc")); // checkpoint; new WAL after this
+  (void)journal->mark_saved(
+      sha256_hex("abc")); // checkpoint; new WAL after this
   insert_at(*journal, doc, 3, "def");
   insert_at(*journal, doc, 6, "ghi");
   insert_at(*journal, doc, 9, "jkl");
   REQUIRE(text_of(doc) == "abcdefghijkl");
-  journal->flush();
+  (void)journal->flush();
 
   copy_journal(dir, (std::filesystem::path(snaps) / "torn").string());
   journal.reset();
@@ -560,7 +562,7 @@ TEST_CASE("integration: a torn WAL tail loses only the torn record") {
   REQUIRE(size > 3);
   std::filesystem::resize_file(wal, size - 3); // the last record is cut short
 
-  auto recovered = UndoJournal::open(torn, sha256_hex("abc"));
+  auto recovered = otter::test::open_journal(torn, sha256_hex("abc"));
   REQUIRE(recovered);
   CHECK(recovered->base_seq() == 1);
   CHECK(recovered->head_seq() == 3); // "jkl" never made it; the rest is intact
@@ -596,7 +598,7 @@ TEST_CASE("integration: 1 MiB document keeps every history state") {
   state[0] = sha256_hex(base);
   std::mt19937_64 rng(424242);
 
-  auto journal = UndoJournal::open(dir, sha256_hex(base));
+  auto journal = otter::test::open_journal(dir, sha256_hex(base));
   REQUIRE(journal);
   Document doc;
   doc.insert(0, base);
@@ -662,13 +664,13 @@ TEST_CASE("integration: 1 MiB document keeps every history state") {
   const std::uint64_t final_head = journal->head_seq();
   const std::size_t final_entries = journal->entry_count();
   const std::string final_text = shadow;
-  journal->flush();
+  (void)journal->flush();
   copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   journal.reset();
 
   // the process died: the manifest is stale, the WAL carries the whole
   // 300-action timeline back
-  auto recovered = UndoJournal::open(
+  auto recovered = otter::test::open_journal(
       (std::filesystem::path(snaps) / "crash").string(), sha256_hex(base));
   REQUIRE(recovered);
   CHECK(recovered->base_seq() == 0);

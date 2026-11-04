@@ -10,12 +10,49 @@
 
 #pragma once
 
+#include <expected>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <system_error>
 
 namespace otter::platform {
+
+enum class Error_code {
+  io,              // directory/file operation failed
+  lock_busy,       // another owner holds the lock
+  lock_unavailable // the lock file cannot be opened/created
+};
+
+struct Error {
+  Error_code code = Error_code::io;
+  std::filesystem::path path;
+  int system_error = 0; // errno / GetLastError; 0 when not from the OS
+  std::string detail;
+};
+
+template <class T> using Result = std::expected<T, Error>;
+
+inline std::string message(const Error &error) {
+  const char *what = "cannot create directory: ";
+  switch (error.code) {
+  case Error_code::io:
+    break;
+  case Error_code::lock_busy:
+    what = "in use: ";
+    break;
+  case Error_code::lock_unavailable:
+    what = "cannot lock: ";
+    break;
+  }
+  std::string out = what;
+  out += error.path.string();
+  if (error.system_error != 0)
+    out += ": " + std::system_category().message(error.system_error);
+  else if (!error.detail.empty())
+    out += ": " + error.detail;
+  return out;
+}
 
 // The user's config/data/cache directories (the "otter" leaf beneath
 // the per-purpose base). Resolution order: OTTER_<PURPOSE>_DIR
@@ -46,16 +83,18 @@ inline std::filesystem::path canon_or_same(const std::filesystem::path &in) {
 }
 
 // Platform-independent (std::filesystem covers every OS): make sure the
-// directory exists, creating parents as needed. True when the directory
-// is usable afterwards (already existed counts). False on failure
-// (parent unwritable, the path is a regular file) or for the empty path
-// — the caller degrades to in-memory operation.
-inline bool ensure_dir(const std::filesystem::path &dir) {
+// directory exists, creating parents as needed. Success when the
+// directory is usable afterwards (already existed counts). The empty
+// path and creation failures are values — the caller degrades to
+// in-memory operation.
+inline Result<void> ensure_dir(const std::filesystem::path &dir) {
   if (dir.empty())
-    return false;
+    return std::unexpected(Error{Error_code::io, dir, 0, "empty path"});
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
-  return !ec;
+  if (ec)
+    return std::unexpected(Error{Error_code::io, dir, 0, ec.message()});
+  return {};
 }
 
 } // namespace otter::platform

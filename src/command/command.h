@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -18,22 +19,45 @@ namespace otter::command {
 
 using CommandId = std::uint64_t;
 
+enum class Error_code {
+  empty_name,
+  duplicate_name,
+  unknown_command,
+  no_handler,
+  handler_failed,
+};
+
+struct Error {
+  Error_code code = Error_code::empty_name;
+  std::string name;   // command name when known
+  std::string detail; // handler / Lua error text
+};
+
+template <class T> using Result = std::expected<T, Error>;
+
+// A command body reports failure as a value: no exception crosses the
+// registry or the Lua boundary.
+using Handler = std::function<Result<void>()>;
+
+std::string message(const Error &error);
+
 struct Command {
   CommandId id = 0;
   std::string name;        // unique, the M-x / lookup key
   std::string description; // which-key and M-x display text
   std::string category;    // coarse grouping ("edit", "file", "app", ...)
-  std::function<void()> handler;
+  Handler handler;
   bool visible_in_mx = true;
   bool visible_in_which_key = true;
 };
 
 class CommandRegistry {
 public:
-  // Register a command; returns its id. A duplicate name throws unless
-  // override is set — overriding KEEPS the original id so every keymap
-  // binding follows the new implementation.
-  CommandId register_command(Command cmd, bool override = false);
+  // Register a command; returns its id. A duplicate name is an error
+  // unless override is set — overriding KEEPS the original id so every
+  // keymap binding follows the new implementation.
+  [[nodiscard]] Result<CommandId> register_command(Command cmd,
+                                                   bool override = false);
   // Remove a command. Keymaps still holding the id are cleaned up by the
   // caller (the registry knows nothing about keymaps — the dependency is
   // one-way); do that before calling this or bindings dangle briefly.
@@ -45,9 +69,9 @@ public:
   Command *find_by_name(std::string_view name);
   const Command *find_by_name(std::string_view name) const;
 
-  // Run a command; false when unknown or the handler threw (the exception
-  // is swallowed — callers log the false).
-  bool execute(CommandId id);
+  // Run a command. Unknown ids and handler failures are values; the
+  // caller decides whether to log, notice or ignore them.
+  Result<void> execute(CommandId id);
 
   // M-x candidates: visible commands, ordered by name.
   std::vector<const Command *> list_for_mx() const;

@@ -105,7 +105,7 @@ TEST_CASE("power loss: the last fsync defines the durable prefix") {
   };
   std::vector<Durable> durable;
 
-  auto journal = UndoJournal::open(dir, sha256_hex(base));
+  auto journal = otter::test::open_journal(dir, sha256_hex(base));
   REQUIRE(journal);
   Document doc;
   doc.insert(0, base);
@@ -116,7 +116,7 @@ TEST_CASE("power loss: the last fsync defines the durable prefix") {
     if (i % 1000 == 0) {
       // everything appended so far is on stable storage: this exact byte
       // image is what a power cut would leave behind
-      journal->flush();
+      (void)journal->flush();
       durable.push_back(
           {i, journal->head_seq(), journal->entry_count(), sha256_hex(shadow)});
       copy_journal(
@@ -129,14 +129,15 @@ TEST_CASE("power loss: the last fsync defines the durable prefix") {
   // them, and the last durable image must be exactly the state at 3000.
   for (std::size_t i = 0; i < 500; ++i)
     edit(*journal, doc, shadow, rng, base.size());
-  journal->flush(); // the live journal is consistent, but not what we open
+  (void)
+      journal->flush(); // the live journal is consistent, but not what we open
 
   for (const Durable &d : durable) {
     CAPTURE(d.actions);
     const std::string image = (std::filesystem::path(snaps) /
                                ("durable-" + std::to_string(d.actions)))
                                   .string();
-    auto recovered = UndoJournal::open(image, sha256_hex(base));
+    auto recovered = otter::test::open_journal(image, sha256_hex(base));
     REQUIRE(recovered);
     CHECK(recovered->head_seq() == d.head);
     CHECK(recovered->entry_count() == d.entries);
@@ -167,7 +168,7 @@ TEST_CASE("power loss: any WAL cut trims to a complete-record prefix") {
   state[0] = sha256_hex(base);
 
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(base));
+    auto journal = otter::test::open_journal(dir, sha256_hex(base));
     REQUIRE(journal);
     journal->set_checkpoint_threshold(1'000'000); // one WAL, no segments
     Document doc;
@@ -178,7 +179,7 @@ TEST_CASE("power loss: any WAL cut trims to a complete-record prefix") {
       state[seq] = sha256_hex(shadow);
     }
     CHECK(journal->head_seq() == kActions);
-    journal->flush();
+    (void)journal->flush();
     journal.reset();
   }
 
@@ -206,7 +207,7 @@ TEST_CASE("power loss: any WAL cut trims to a complete-record prefix") {
     copy_journal(full, image);
     std::filesystem::resize_file(file_named(image, "wal-"), cut);
 
-    auto recovered = UndoJournal::open(image, sha256_hex(base));
+    auto recovered = otter::test::open_journal(image, sha256_hex(base));
     REQUIRE(recovered);
     CHECK(recovered->base_seq() == 0);
     // a linear history: a prefix cut leaves exactly records 1..head
@@ -248,7 +249,7 @@ TEST_CASE("power loss: a broken checkpoint image never replays wrong bytes") {
   state[0] = sha256_hex(base);
 
   {
-    auto journal = UndoJournal::open(dir, sha256_hex(base));
+    auto journal = otter::test::open_journal(dir, sha256_hex(base));
     REQUIRE(journal);
     journal->set_checkpoint_threshold(200);
     Document doc;
@@ -258,12 +259,12 @@ TEST_CASE("power loss: a broken checkpoint image never replays wrong bytes") {
       state[seq] = sha256_hex(shadow);
     }
     REQUIRE(journal->head_seq() == 500);
-    journal->flush();
+    (void)journal->flush();
   }
 
   const std::string manifest = dir + "/manifest.json";
   const auto expect_fresh = [&](const std::string &image) {
-    auto journal = UndoJournal::open(image, sha256_hex(base));
+    auto journal = otter::test::open_journal(image, sha256_hex(base));
     REQUIRE(journal);
     CHECK(journal->head_seq() == 0);
     CHECK(journal->entry_count() == 0);
@@ -306,7 +307,7 @@ TEST_CASE("power loss: a broken checkpoint image never replays wrong bytes") {
     const std::string wal = file_named(image, "wal-");
     REQUIRE_FALSE(wal.empty());
     std::filesystem::resize_file(wal, std::filesystem::file_size(wal) - 5);
-    auto journal = UndoJournal::open(image, sha256_hex(base));
+    auto journal = otter::test::open_journal(image, sha256_hex(base));
     REQUIRE(journal);
     CHECK(journal->head_seq() == 499);
     CHECK(journal->entry_count() == 499);
@@ -328,7 +329,7 @@ TEST_CASE("power loss: a broken checkpoint image never replays wrong bytes") {
       std::ofstream out(image + "/seg-999999.undo.tmp", std::ios::binary);
       out << "garbage";
     }
-    auto journal = UndoJournal::open(image, sha256_hex(base));
+    auto journal = otter::test::open_journal(image, sha256_hex(base));
     REQUIRE(journal);
     CHECK(journal->head_seq() == 500);
     CHECK(journal->entry_count() == 500);

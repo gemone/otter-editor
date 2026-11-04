@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <filesystem>
 
+#include "platform/config.h"
+
 namespace otter::platform {
 
 class File_lock {
@@ -21,9 +23,10 @@ public:
   File_lock(const File_lock &) = delete;
   File_lock &operator=(const File_lock &) = delete;
 
-  // True when the lock is held by this object afterwards. False when
-  // another owner holds it or the file cannot be opened or created.
-  bool try_acquire(const std::filesystem::path &path);
+  // Success when the lock is held by this object afterwards. `lock_busy`
+  // when another owner holds it; `lock_unavailable` when the file cannot
+  // be opened or created.
+  [[nodiscard]] Result<void> try_acquire(const std::filesystem::path &path);
   bool held() const { return handle_ != k_none; }
   void release();
 

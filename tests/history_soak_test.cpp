@@ -103,7 +103,7 @@ TEST_CASE("soak: a million-action history keeps every state") {
   std::vector<std::string> state(actions + 1);
   state[0] = sha256_hex(base);
 
-  auto journal = UndoJournal::open(dir, sha256_hex(base));
+  auto journal = otter::test::open_journal(dir, sha256_hex(base));
   REQUIRE(journal);
   Document doc;
   doc.insert(0, base);
@@ -123,13 +123,13 @@ TEST_CASE("soak: a million-action history keeps every state") {
   CHECK(text_of(doc) == shadow);
 
   const std::string final_text = shadow;
-  journal->flush();
+  (void)journal->flush();
   progress("snapshot", actions, actions);
   copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   journal.reset();
 
   // -- crash reopen: the whole linear timeline comes back ------------------
-  auto recovered = UndoJournal::open(
+  auto recovered = otter::test::open_journal(
       (std::filesystem::path(snaps) / "crash").string(), sha256_hex(base));
   REQUIRE(recovered);
   CHECK(recovered->base_seq() == 0);

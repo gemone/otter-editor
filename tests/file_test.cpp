@@ -38,13 +38,18 @@ TEST_CASE("load reads bytes verbatim and tracks the path") {
   }
 
   File_session s;
-  CHECK(s.load(path) == "alpha\r\n第二行\n");
+  const auto loaded = s.load(path);
+  REQUIRE(loaded);
+  CHECK(*loaded == "alpha\r\n第二行\n");
   CHECK(s.path() == path);
   CHECK(s.has_path());
   CHECK(s.display_name() == "otter_fs_load.txt");
 
   // a failed load keeps the previous session state
-  CHECK_THROWS(s.load(otter::test::temp_path("otter_fs_no_such_file.txt")));
+  const auto missing =
+      s.load(otter::test::temp_path("otter_fs_no_such_file.txt"));
+  REQUIRE_FALSE(missing);
+  CHECK(missing.error().code == otter::file::Error_code::open_failed);
   CHECK(s.path() == path);
 }
 
@@ -53,16 +58,18 @@ TEST_CASE("save and save_as write atomically and leave no temp behind") {
   std::remove(path.c_str());
 
   File_session s;
-  s.save_as(path, "one\n");
+  REQUIRE(s.save_as(path, "one\n"));
   CHECK(read_back(path) == "one\n");
   CHECK(s.path() == path);
 
-  s.save("two\n"); // overwrite through tmp + rename
+  REQUIRE(s.save("two\n")); // overwrite through tmp + rename
   CHECK(read_back(path) == "two\n");
   CHECK_FALSE(exists(path + ".tmp"));
 
   File_session fresh;
-  CHECK_THROWS(fresh.save("x")); // no path yet: save_as required
+  const auto no_path = fresh.save("x"); // no path yet: save_as required
+  REQUIRE_FALSE(no_path);
+  CHECK(no_path.error().code == otter::file::Error_code::no_path);
 }
 
 #ifndef _WIN32
@@ -71,10 +78,10 @@ TEST_CASE("save preserves the target file's permissions") {
   std::remove(path.c_str());
 
   File_session s;
-  s.save_as(path, "one\n");
+  REQUIRE(s.save_as(path, "one\n"));
   REQUIRE(::chmod(path.c_str(), 0600) == 0);
 
-  s.save("two\n"); // tmp + rename must keep the original mode
+  REQUIRE(s.save("two\n")); // tmp + rename must keep the original mode
   struct stat st{};
   REQUIRE(::stat(path.c_str(), &st) == 0);
   CHECK((st.st_mode & 0777) == 0600);
@@ -90,7 +97,7 @@ TEST_CASE("display_name: untitled and both separators") {
   std::filesystem::create_directories(otter::test::temp_path("otter_fs_slash"));
   const std::string slashy =
       otter::test::temp_path("otter_fs_slash") + "/name.txt";
-  s.save_as(slashy, "x");
+  REQUIRE(s.save_as(slashy, "x"));
   CHECK(s.display_name() == "name.txt");
 
 #ifndef _WIN32
@@ -103,7 +110,7 @@ TEST_CASE("display_name: untitled and both separators") {
   const std::string odd = otter::test::temp_path("otter_fs_bw") + "\\name.txt";
 #endif
   std::remove(odd.c_str());
-  s.save_as(odd, "x");
+  REQUIRE(s.save_as(odd, "x"));
   CHECK(s.display_name() == "name.txt");
   std::remove(odd.c_str());
 }

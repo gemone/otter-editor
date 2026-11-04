@@ -15,6 +15,7 @@
 #include "document/document.h"
 #include "env_helper.h"
 #include "key/key.h"
+#include "key_helpers.h"
 #include "sdl/sdl.h"
 
 #include <cstdlib>
@@ -80,7 +81,9 @@ void push_paste() { otter::sdl::push_ctrl_key('y'); }
 
 // The modal plugin ships beside this binary (tests.lua after_build).
 const char *plugin_path() {
-  static std::string path = otter::sdl::base_path() + "modal_vim.lua";
+  // dummy-driver tests always have a base path; a failure would surface
+  // as the plugin load REQUIRE below failing
+  static std::string path = *otter::sdl::base_path() + "modal_vim.lua";
   return path.c_str();
 }
 
@@ -557,7 +560,7 @@ TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
   REQUIRE(app.run() == 0);
 
   const auto bound = [&](const char *seq) {
-    return app.base_keymap().lookup(otter::key::parse_seq(seq));
+    return app.base_keymap().lookup(otter::test::seq_of(seq));
   };
   const auto named = [&](const char *n) {
     const auto *cmd = app.commands().find_by_name(n);
@@ -582,7 +585,7 @@ TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
   // the mx echo line keeps its vocabulary (engine mechanism)
   const auto *mx = app.states().find("mx");
   REQUIRE(mx != nullptr);
-  CHECK(mx->keymap.lookup(otter::key::parse_seq("ctrl-n")).value() ==
+  CHECK(mx->keymap.lookup(otter::test::seq_of("ctrl-n")).value() ==
         named("mx_next"));
   // no modal states without the plugin: zero states is the baseline
   CHECK(app.states().find("normal") == nullptr);
@@ -1050,7 +1053,7 @@ TEST_CASE("real events: a matched base sequence types nothing after itself") {
   // sequence in base the way a user config would
   const auto *cmd = app.commands().find_by_name("move_doc_start");
   REQUIRE(cmd != nullptr);
-  app.base_keymap().bind(otter::key::parse_seq("g g"), cmd->id);
+  REQUIRE(app.base_keymap().bind(otter::test::seq_of("g g"), cmd->id));
   // move the caret off the start so the command has a visible effect
   otter::sdl::push_key(Key::down);
   otter::sdl::push_key(Key::end);
@@ -1079,7 +1082,7 @@ TEST_CASE("real events: a stray key ending a sequence types nothing") {
   REQUIRE(app.load_file(path));
   const auto *cmd = app.commands().find_by_name("move_doc_start");
   REQUIRE(cmd != nullptr);
-  app.base_keymap().bind(otter::key::parse_seq("g g"), cmd->id);
+  REQUIRE(app.base_keymap().bind(otter::test::seq_of("g g"), cmd->id));
 
   // 'g' opens the sequence (its text swallowed by the pending rule), then
   // a paired 'z' that continues nothing: both the key and its text die
@@ -1105,7 +1108,7 @@ TEST_CASE("real events: a bound bare key runs without typing its letter") {
   REQUIRE(app.load_file(path));
   const auto *cmd = app.commands().find_by_name("move_doc_end");
   REQUIRE(cmd != nullptr);
-  app.base_keymap().bind(otter::key::parse_seq("q"), cmd->id);
+  REQUIRE(app.base_keymap().bind(otter::test::seq_of("q"), cmd->id));
   otter::sdl::push_key(Key::down); // (0,0) -> (1,0): the effect is visible
 
   otter::sdl::push_raw_key('q');

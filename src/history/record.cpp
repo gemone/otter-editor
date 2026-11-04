@@ -192,8 +192,8 @@ std::optional<Decoded_record> decode_record(std::span<const std::byte> buf) {
   return Decoded_record{std::move(record), kRecordHeaderSize + len};
 }
 
-bool write_segment(const std::string &path,
-                   const std::vector<Record> &records) {
+Result<void> write_segment(const std::string &path,
+                           const std::vector<Record> &records) {
   std::uint64_t first = 0;
   std::uint64_t last = 0;
   if (!records.empty()) {
@@ -211,21 +211,26 @@ bool write_segment(const std::string &path,
   static_assert(kSegmentHeaderSize == 32);
   for (const Record &record : records)
     out.append(encode_record(record));
-  try {
-    file::write_atomic(path, out);
-    return true;
-  } catch (...) {
-    return false;
-  }
+  auto saved = file::write_atomic(path, out);
+  if (!saved)
+    return std::unexpected(
+        Error{Error_code::io, path, file::message(saved.error())});
+  return {};
 }
 
-bool read_segment(const std::string &path, std::vector<Record> &out) {
+Result<std::vector<Record>> read_segment(const std::string &path) {
   auto bytes = file::read_all(path);
-  if (!bytes || bytes->size() < kSegmentHeaderSize)
-    return false;
+  if (!bytes)
+    return std::unexpected(
+        Error{Error_code::io, path, file::message(bytes.error())});
+  const auto corrupt = [&](std::string detail) {
+    return std::unexpected(Error{Error_code::corrupt, path, std::move(detail)});
+  };
+  if (bytes->size() < kSegmentHeaderSize)
+    return corrupt("short header");
   const auto buf = std::as_bytes(std::span(bytes->data(), bytes->size()));
   if (std::memcmp(buf.data(), kSegmentMagic, 4) != 0)
-    return false;
+    return corrupt("bad magic");
 
   std::size_t pos = 4;
   std::uint16_t version = 0;
@@ -237,28 +242,27 @@ bool read_segment(const std::string &path, std::vector<Record> &out) {
   if (!take_u16(buf, pos, version) || !take_u16(buf, pos, reserved16) ||
       !take_u64(buf, pos, first) || !take_u64(buf, pos, last) ||
       !take_u32(buf, pos, count) || !take_u32(buf, pos, reserved32))
-    return false;
+    return corrupt("truncated header");
   if (version != kSegmentVersion)
-    return false;
+    return corrupt("unsupported version");
   if ((count == 0 && (first != 0 || last != 0)) ||
       (count > 0 && (first == 0 || last < first)))
-    return false;
+    return corrupt("inconsistent sequence range");
   if (count > (bytes->size() - kSegmentHeaderSize) / kRecordHeaderSize)
-    return false;
+    return corrupt("record count exceeds file size");
 
   std::vector<Record> records;
   records.reserve(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     auto decoded = decode_record(buf.subspan(pos));
     if (!decoded)
-      return false;
+      return corrupt("bad record");
     pos += decoded->used;
     records.push_back(std::move(decoded->record));
   }
   if (pos != bytes->size())
-    return false; // trailing bytes mean the file is not what its header says
-  out = std::move(records);
-  return true;
+    return corrupt("trailing bytes"); // header does not describe the file
+  return records;
 }
 
 } // namespace otter::history

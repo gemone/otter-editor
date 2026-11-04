@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <span>
 #include <string>
@@ -25,30 +26,68 @@ enum class Text_input_policy : std::uint8_t {
   redirect // forward to the state's on_text_input (M-x's echo line)
 };
 
+// Hooks report failures as values, like command handlers.
+using Hook = std::function<command::Result<void>()>;
+using Text_hook = std::function<command::Result<void>(std::string_view)>;
+
+// Wrap a non-failing C++ action as a hook (the common case; Lua hooks
+// come from the binder already returning command::Result).
+inline Hook as_hook(std::function<void()> fn) {
+  return [fn = std::move(fn)]() -> command::Result<void> {
+    fn();
+    return {};
+  };
+}
+inline Text_hook as_text_hook(std::function<void(std::string_view)> fn) {
+  return [fn = std::move(fn)](std::string_view text) -> command::Result<void> {
+    fn(text);
+    return {};
+  };
+}
+
 struct State {
   std::string name;
   std::string display_name;
   Keymap keymap;
-  std::function<void()> on_enter;
-  std::function<void()> on_exit;
+  Hook on_enter;
+  Hook on_exit;
 
   Text_input_policy text_input_policy = Text_input_policy::swallow;
-  std::function<void(std::string_view)> on_text_input; // redirect target
+  Text_hook on_text_input; // redirect target
 };
+
+enum class Error_code {
+  empty_name,
+  duplicate,
+  unknown_state,
+  no_binding,
+  invalid_binding,
+  hook_failed,
+};
+
+struct Error {
+  Error_code code = Error_code::empty_name;
+  std::string name;   // the state the error is about
+  std::string detail; // secondary context (sequence text, other state)
+};
+
+template <class T> using Result = std::expected<T, Error>;
+
+std::string message(const Error &error);
 
 class StateRegistry {
 public:
-  // Register a state; a duplicate name throws unless override is set (the
+  // Register a state; a duplicate name fails unless override is set (the
   // replacement keeps the name, so the active-state pointer follows).
-  void register_state(State s, bool override = false);
+  [[nodiscard]] Result<void> register_state(State s, bool override = false);
   // Remove a state; if it is active it is exited first.
   bool unregister_state(const std::string &name);
 
-  void switch_to(const std::string &name); // throws when unknown
-  void switch_to_none();
+  [[nodiscard]] Result<void> switch_to(const std::string &name);
+  [[nodiscard]] Result<void> switch_to_none();
   // Back to the state active before the current one (none when there
   // wasn't one) — the echo-line exit dance lives here, once.
-  void switch_back();
+  [[nodiscard]] Result<void> switch_back();
 
   State *active();
   const State *active() const;
@@ -62,10 +101,12 @@ public:
 
   // Move `seq`'s binding from state `from` to state `to`, OR-ing the
   // remap modifier mask onto its first key — "j becomes ctrl-shift-j"
-  // before you rebind plain j. Throws when either state or the binding
-  // is missing (validate before mutating, per the design).
-  void transfer_binding(const std::string &from, const std::string &to,
-                        std::span<const key::Key> seq, std::uint8_t remap);
+  // before you rebind plain j. Fails when either state or the binding is
+  // missing (validated before any mutation, per the design).
+  [[nodiscard]] Result<void> transfer_binding(const std::string &from,
+                                              const std::string &to,
+                                              std::span<const key::Key> seq,
+                                              std::uint8_t remap);
 
   std::vector<std::string> names() const;
 

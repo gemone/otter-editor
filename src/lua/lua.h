@@ -1,9 +1,14 @@
 // The Lua configuration bridge: exposes otter.key / otter.keymap /
 // otter.state / otter.command / otter.mx to init.lua. sol2 types never
 // leave this directory (pimpl), so nothing else in the tree sees Lua.
+//
+// Script failures are values: load() returns Result<void>. The detail
+// carries the script error; rollback carries a failure from restoring
+// the pre-script keymaps, if any. No exception crosses this boundary.
 
 #pragma once
 
+#include <expected>
 #include <memory>
 #include <string>
 
@@ -12,6 +17,15 @@ class App;
 }
 
 namespace otter::lua {
+
+struct Error {
+  std::string detail;   // script / Lua error text
+  std::string rollback; // non-empty when the rollback itself failed
+};
+
+template <class T> using Result = std::expected<T, Error>;
+
+std::string message(const Error &error);
 
 class Config {
 public:
@@ -22,15 +36,13 @@ public:
   Config &operator=(const Config &) = delete;
 
   // Run an init.lua. A missing file is a quiet success; a broken one is
-  // a failure AFTER the keymaps/commands/aliases rolled back to their
+  // an error AFTER the keymaps/commands/aliases rolled back to their
   // pre-script state (the editor stays on working defaults).
-  bool load(const std::string &path);
-  const std::string &last_error() const { return last_error_; }
+  [[nodiscard]] Result<void> load(const std::string &path);
 
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
-  std::string last_error_;
 };
 
 } // namespace otter::lua

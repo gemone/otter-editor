@@ -8,6 +8,7 @@
 #include "app/app.h"
 #include "env_helper.h"
 #include "key/key.h"
+#include "key_helpers.h"
 #include "sdl/sdl.h"
 
 #include <fstream>
@@ -32,7 +33,7 @@ std::string write_config(const std::string &name, const std::string &body) {
 }
 
 std::string bound_command(App &app, const char *seq) {
-  const auto id = app.base_keymap().lookup(otter::key::parse_seq(seq));
+  const auto id = app.base_keymap().lookup(otter::test::seq_of(seq));
   if (!id)
     return "";
   const auto *cmd = app.commands().get(*id);
@@ -107,13 +108,15 @@ assert(otter.command.find_by_name("bump_ten") ~= nil)
 )lua");
   REQUIRE(app.load_config(path));
 
-  const auto id = app.base_keymap().lookup(otter::key::parse_seq("z"));
+  const auto id = app.base_keymap().lookup(otter::test::seq_of("z"));
   REQUIRE(id.has_value());
   CHECK(app.commands().execute(*id)); // anonymous lua# command ran
   const auto ten = app.commands().find_by_name("bump_ten");
   REQUIRE(ten != nullptr);
   CHECK(app.commands().execute(ten->id));
-  CHECK(app.commands().execute(otter::command::CommandId(99999)) == false);
+  const auto unknown = app.commands().execute(otter::command::CommandId(99999));
+  CHECK_FALSE(unknown);
+  CHECK(unknown.error().code == otter::command::Error_code::unknown_command);
 }
 
 TEST_CASE("states: define, switch, keys increment on any state") {
@@ -138,10 +141,10 @@ assert(otter.state.current() == nil)
   const auto *paren = app.states().find("paren");
   REQUIRE(paren != nullptr);
   CHECK(paren->display_name == "PAREN");
-  CHECK(paren->keymap.lookup(otter::key::parse_seq("h")).has_value());
+  CHECK(paren->keymap.lookup(otter::test::seq_of("h")).has_value());
   const auto *mx = app.states().find("mx");
   REQUIRE(mx != nullptr); // the engine skeleton accepts user keys too
-  CHECK(mx->keymap.lookup(otter::key::parse_seq("ctrl-z")).has_value());
+  CHECK(mx->keymap.lookup(otter::test::seq_of("ctrl-z")).has_value());
 }
 
 TEST_CASE("aliases and the leader key") {
@@ -206,8 +209,7 @@ otter.state.switch("rollback_target")
 otter.state.remove("rollback_target")
 error("intentional failure")
 )lua");
-  bool loaded = true;
-  CHECK_NOTHROW(loaded = app.load_config(path));
+  const auto loaded = app.load_config(path);
   CHECK_FALSE(loaded);
   // the removal stands (rollback restores bindings, not deletions), and
   // the registry must be consistent: no active state may dangle
@@ -225,8 +227,7 @@ otter.state.define("fragile", {
 otter.state.switch("fragile")
 error("intentional failure")
 )lua");
-  bool loaded = true;
-  CHECK_NOTHROW(loaded = app.load_config(path));
+  const auto loaded = app.load_config(path);
   CHECK_FALSE(loaded);
   // the rest of the rollback still ran: the script-added state is gone
   CHECK(app.states().find("fragile") == nullptr);
@@ -257,10 +258,8 @@ otter.keymap.bind({ ["ctrl-g"] = {
   REQUIRE(shown != nullptr);
   CHECK(shown->visible_in_which_key);
   // both keys are bound under the shared prefix; the panel filters at draw
-  CHECK(
-      app.base_keymap().lookup(otter::key::parse_seq("ctrl-g h")).has_value());
-  CHECK(
-      app.base_keymap().lookup(otter::key::parse_seq("ctrl-g s")).has_value());
+  CHECK(app.base_keymap().lookup(otter::test::seq_of("ctrl-g h")).has_value());
+  CHECK(app.base_keymap().lookup(otter::test::seq_of("ctrl-g s")).has_value());
 }
 
 TEST_CASE("mx filter: an empty table is a real empty result") {
@@ -314,19 +313,19 @@ otter.command.unregister("no_such_command") -- unknown name: quiet no-op
   // ...and no binding outlives its command (spec 14.6 注销时自动清理):
   // base and the mx state's pager rows went with the ids
   CHECK_FALSE(app.base_keymap()
-                  .lookup(otter::key::parse_seq("ctrl-x ctrl-s"))
+                  .lookup(otter::test::seq_of("ctrl-x ctrl-s"))
                   .has_value());
   CHECK_FALSE(app.states()
                   .find("mx")
-                  ->keymap.lookup(otter::key::parse_seq("ctrl-p"))
+                  ->keymap.lookup(otter::test::seq_of("ctrl-p"))
                   .has_value());
   CHECK_FALSE(app.states()
                   .find("mx")
-                  ->keymap.lookup(otter::key::parse_seq("<up>"))
+                  ->keymap.lookup(otter::test::seq_of("<up>"))
                   .has_value());
   // untouched bindings stay: ctrl-n still pages mx_next
   CHECK(app.states()
             .find("mx")
-            ->keymap.lookup(otter::key::parse_seq("ctrl-n"))
+            ->keymap.lookup(otter::test::seq_of("ctrl-n"))
             .has_value());
 }

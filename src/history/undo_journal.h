@@ -48,8 +48,8 @@ public:
   // mode. `doc_hash` is the SHA-256 of the file content the caller just
   // loaded; a mismatch with the manifest's base anchor means the history
   // belongs to another document state and the directory starts over.
-  static std::unique_ptr<UndoJournal> open(const std::string &dir,
-                                           std::string_view doc_hash);
+  static Result<std::unique_ptr<UndoJournal>> open(const std::string &dir,
+                                                   std::string_view doc_hash);
   ~UndoJournal();
 
   UndoJournal(const UndoJournal &) = delete;
@@ -74,26 +74,26 @@ public:
   bool can_redo() const;
   bool undo(document::Document &doc);
   bool redo(document::Document &doc);
-  bool jump_to(std::uint64_t seq, document::Document &doc);
+  Result<void> jump_to(std::uint64_t seq, document::Document &doc);
 
   // The document was just loaded at the base state; move it to head by
   // replaying the tree (crash recovery of unsaved edits and head). False
   // leaves the document untouched and resets head to base.
-  bool restore_to_head(document::Document &doc);
+  Result<void> restore_to_head(document::Document &doc);
 
   // The content just written to disk: anchor the history to it
   // (base_seq = head, base_doc_hash = doc_hash) and checkpoint.
-  void mark_saved(std::string_view doc_hash);
+  Result<void> mark_saved(std::string_view doc_hash);
 
   // The buffer's unsaved edits are being abandoned (quit_forget): move the
   // head back to the save anchor, clear the redo path and persist that
   // decision as a HEAD_MOVE. The abandoned branch stays in the tree but is
   // unreachable; the document is not rewound, so call only when the buffer
   // is about to be discarded.
-  bool discard_unsaved();
+  Result<void> discard_unsaved();
 
   // fsync the WAL (durable_seq catches up); the manifest is untouched.
-  void flush();
+  Result<void> flush();
   // Push buffered records to the OS without fsync. Appends batch on a
   // 64 KiB / 100 ms policy; a caller that needs a closed group visible to
   // a process crash (the Editor) calls this at the group boundary.
@@ -101,7 +101,7 @@ public:
 
   // The buffer now belongs to a new path: anchor the saved content, then
   // move the journal directory (a RAM journal is written to disk instead).
-  bool move_to(const std::string &new_dir, std::string_view doc_hash);
+  Result<void> move_to(const std::string &new_dir, std::string_view doc_hash);
 
   // Auto-checkpoint trigger (records appended since the last checkpoint).
   void set_checkpoint_threshold(std::size_t records);
@@ -116,29 +116,31 @@ private:
 
   // Path between two tree states (0 = base). Validates every transaction
   // before touching the document.
-  bool apply_path(std::uint64_t from, std::uint64_t to,
-                  document::Document &doc);
+  Result<void> apply_path(std::uint64_t from, std::uint64_t to,
+                          document::Document &doc);
   static void apply(document::Document &doc, const Transaction &txn,
                     bool reverse);
 
-  bool append(const Record &record);
-  bool append_head_move(std::uint64_t from, std::uint64_t to);
-  bool sync_wal();
-  bool open_wal(const std::string &name);
+  Result<void> append(const Record &record);
+  Result<void> append_head_move(std::uint64_t from, std::uint64_t to);
+  Result<void> sync_wal();
+  Result<void> open_wal(const std::string &name);
   void close_wal();
-  bool write_manifest_now();
-  bool checkpoint(std::uint64_t upto);
+  Result<void> write_manifest_now();
+  Result<void> checkpoint(std::uint64_t upto);
   std::vector<Record> collect_records(std::uint64_t from,
                                       std::uint64_t upto) const;
-  bool write_segment_for(std::uint64_t from, std::uint64_t upto,
-                         std::string &name);
-  bool compact_segments(const std::vector<std::string> &files,
-                        std::string &name);
-  bool migrate_to(const std::string &new_dir, std::string_view doc_hash);
-  bool prepare_target(const std::string &dir, platform::File_lock &target_lock);
-  bool load_existing(const Manifest &manifest);
-  bool initialize_fresh(std::string_view doc_hash);
-  bool open_active_wal();
+  Result<void> write_segment_for(std::uint64_t from, std::uint64_t upto,
+                                 std::string &name);
+  Result<void> compact_segments(const std::vector<std::string> &files,
+                                std::string &name);
+  Result<void> migrate_to(const std::string &new_dir,
+                          std::string_view doc_hash);
+  Result<void> prepare_target(const std::string &dir,
+                              platform::File_lock &target_lock);
+  Result<void> load_existing(const Manifest &manifest);
+  Result<void> initialize_fresh(std::string_view doc_hash);
+  Result<void> open_active_wal();
   void remove_stale_files();
   std::string path_of(std::string_view name) const;
 

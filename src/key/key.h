@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <span>
 #include <string>
 #include <string_view>
@@ -105,14 +107,35 @@ Key leader_key();
 //           base := single char | "<" special name ">"
 // A single uppercase letter implies shift ("G" == shift-g). Modifiers may
 // appear in any order and repeat. "<leader>" expands to leader_key().
-// Unknown modifiers or special names throw std::invalid_argument.
-Key parse_single_key(std::string_view s);
+// Parse failures are values: the error names the offending token and its
+// byte position in the input.
+enum class Parse_error_code {
+  empty,
+  empty_sequence,
+  dangling_modifier,
+  unknown_key,
+  not_a_key,
+  control_character,
+};
+
+struct Parse_error {
+  Parse_error_code code = Parse_error_code::empty;
+  std::string token;
+  std::size_t position = 0;
+};
+
+template <class T> using Result = std::expected<T, Parse_error>;
+
+std::string message(const Parse_error &error);
+
+[[nodiscard]] Result<Key> parse_single_key(std::string_view s);
 
 // Space-separated keys; each token first resolves through `names` (an
 // alias registry) and falls back to parse_single_key. "<leader>" likewise
-// expands. An empty input throws — a binding of nothing is invalid.
-KeySequence parse_seq(std::string_view s,
-                      const alias::Name_registry *names = nullptr);
+// expands. An empty input is `empty_sequence` — a binding of nothing is
+// invalid.
+[[nodiscard]] Result<KeySequence>
+parse_seq(std::string_view s, const alias::Name_registry *names = nullptr);
 
 // Canonical text forms: modifiers print in fixed ctrl- shift- alt-
 // super- hyper- order, letters as lowercase codes ("G" formats as

@@ -2,8 +2,6 @@
 
 #include "key/alias.h"
 
-#include <stdexcept>
-
 namespace otter::key {
 
 // Function-local storage keeps the translation unit free of init-order
@@ -86,9 +84,36 @@ bool modifier_bit(std::string_view name, std::uint8_t &mods) {
 
 } // namespace
 
-Key parse_single_key(std::string_view s) {
+std::string message(const Parse_error &error) {
+  std::string out;
+  switch (error.code) {
+  case Parse_error_code::empty:
+    out = "empty key";
+    break;
+  case Parse_error_code::empty_sequence:
+    out = "empty key sequence";
+    break;
+  case Parse_error_code::dangling_modifier:
+    out = "dangling modifier in key '" + error.token + "'";
+    break;
+  case Parse_error_code::unknown_key:
+    out = "unknown key '" + error.token + "'";
+    break;
+  case Parse_error_code::not_a_key:
+    out = "key must be one char or <name>: '" + error.token + "'";
+    break;
+  case Parse_error_code::control_character:
+    out = "control characters must use <name>: '" + error.token + "'";
+    break;
+  }
+  if (error.position != 0)
+    out += " (at byte " + std::to_string(error.position) + ")";
+  return out;
+}
+
+Result<Key> parse_single_key(std::string_view s) {
   if (s.empty())
-    throw std::invalid_argument("empty key");
+    return std::unexpected(Parse_error{Parse_error_code::empty, {}});
 
   std::uint8_t mods = mod_none;
   std::string_view rest = s;
@@ -108,16 +133,18 @@ Key parse_single_key(std::string_view s) {
     }
     rest = rest.substr(dash + 1);
     if (rest.empty())
-      throw std::invalid_argument("dangling modifier in key: " +
-                                  std::string(s));
+      return std::unexpected(
+          Parse_error{Parse_error_code::dangling_modifier, std::string(s)});
   }
 
+  const std::size_t base_pos = s.size() - rest.size();
   Key k;
   if (rest.size() > 1 && rest.front() == '<' && rest.back() == '>') {
     const std::string_view name = rest.substr(1, rest.size() - 2);
     const std::uint32_t code = code_key(name);
     if (code == 0)
-      throw std::invalid_argument("unknown special key: " + std::string(rest));
+      return std::unexpected(Parse_error{Parse_error_code::unknown_key,
+                                         std::string(rest), base_pos});
     k.code = code;
     if (name == "leader")
       k.mods = static_cast<std::uint8_t>(mods | leader_key().mods);
@@ -127,13 +154,13 @@ Key parse_single_key(std::string_view s) {
   }
 
   if (rest.size() != 1)
-    throw std::invalid_argument("key must be one char or <name>: " +
-                                std::string(rest));
+    return std::unexpected(
+        Parse_error{Parse_error_code::not_a_key, std::string(rest), base_pos});
   const char c = rest[0];
   const unsigned char uc = static_cast<unsigned char>(c);
   if (uc < 0x20 || uc == 0x7F)
-    throw std::invalid_argument("control characters must use <name>: " +
-                                std::string(s));
+    return std::unexpected(
+        Parse_error{Parse_error_code::control_character, std::string(s)});
   if (c >= 'A' && c <= 'Z') {
     k.code = static_cast<std::uint32_t>(c - 'A' + 'a');
     k.mods = static_cast<std::uint8_t>(mods | mod_shift);
@@ -144,7 +171,8 @@ Key parse_single_key(std::string_view s) {
   return k;
 }
 
-KeySequence parse_seq(std::string_view s, const alias::Name_registry *names) {
+Result<KeySequence> parse_seq(std::string_view s,
+                              const alias::Name_registry *names) {
   KeySequence seq;
   std::size_t pos = 0;
   bool any = false;
@@ -167,12 +195,19 @@ KeySequence parse_seq(std::string_view s, const alias::Name_registry *names) {
         pos = space == std::string_view::npos ? s.size() : space + 1;
         continue;
       }
-      seq.push_back(parse_single_key(token));
+      auto parsed = parse_single_key(token);
+      if (!parsed) {
+        Parse_error error = std::move(parsed.error());
+        error.position += pos; // relative to the whole sequence
+        return std::unexpected(std::move(error));
+      }
+      seq.push_back(*parsed);
     }
     pos = space == std::string_view::npos ? s.size() : space + 1;
   }
   if (!any)
-    throw std::invalid_argument("empty key sequence");
+    return std::unexpected(
+        Parse_error{Parse_error_code::empty_sequence, std::string(s)});
   return seq;
 }
 

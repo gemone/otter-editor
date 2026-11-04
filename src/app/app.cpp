@@ -1,4 +1,6 @@
 #include "app/app.h"
+#include "history/paths.h"
+#include "history/sha256.h"
 #include "keymap/default_bindings.h"
 #include "lua/lua.h"
 #include "platform/config.h"
@@ -203,6 +205,13 @@ bool App::load_file(const std::string &path) {
   // its change events; the extension-selected grammar opens afterwards
   syntax_.close();
   doc_.set_text(content);
+  // The undo journal is keyed by the absolute path and anchored to this
+  // exact content; a hash mismatch (external edit) starts it over rather
+  // than replaying offsets that belong to another state. A valid history
+  // may replay unsaved edits, so the grammar opens over the final text.
+  const std::string undo_dir = history::undo_dir_for(path);
+  if (!undo_dir.empty())
+    editor_.open_history(undo_dir, history::sha256_hex(content));
   const auto lang = syntax::language_for_path(path);
   if (!lang.empty())
     syntax_.open(lang, doc_);
@@ -218,29 +227,39 @@ void App::save_file() {
     dialog_.show_save(*window_);
     return;
   }
+  const std::string content = doc_.text_in_range(0, doc_.byte_length());
   try {
-    session_.save(doc_.text_in_range(0, doc_.byte_length()));
+    session_.save(content);
   } catch (const std::exception &e) {
     sdl::log(std::string("save failed: ") + e.what());
     status_notice_ = "Save failed — " + std::string(e.what());
     return;
   }
   doc_.mark_clean();
-  editor_.mark_saved();
+  editor_.mark_saved(history::sha256_hex(content));
   status_notice_.clear();
   update_title();
 }
 
 void App::save_file_as(const std::string &path) {
+  const std::string content = doc_.text_in_range(0, doc_.byte_length());
   try {
-    session_.save_as(path, doc_.text_in_range(0, doc_.byte_length()));
+    session_.save_as(path, content);
   } catch (const std::exception &e) {
     sdl::log(std::string("save failed: ") + e.what());
     status_notice_ = "Save failed — " + std::string(e.what());
     return;
   }
   doc_.mark_clean();
-  editor_.mark_saved();
+  // the buffer changed identity: carry its history to the new path's
+  // journal (an untitled buffer migrates its RAM history here); the move
+  // anchors the saved content, so no separate mark_saved is needed
+  const std::string content_hash = history::sha256_hex(content);
+  const std::string undo_dir = history::undo_dir_for(path);
+  if (!undo_dir.empty())
+    editor_.relocate_history(undo_dir, content_hash);
+  else
+    editor_.mark_saved(content_hash); // no usable data dir: RAM anchor
   status_notice_.clear();
   update_title();
 }
@@ -846,7 +865,11 @@ void App::setup_keymap() {
   add_command("quit", "Quit (unsaved changes block)", "app",
               [this] { request_quit(); });
   add_command("quit_forget", "Quit now, discarding unsaved changes", "app",
-              [this] { quit_requested_ = true; });
+              [this] {
+                if (!editor_.discard_unsaved_history())
+                  sdl::log("quit_forget: discard was not persisted");
+                quit_requested_ = true;
+              });
   // Esc's base rung: dismiss inward-out — selection, then a status
   // notice. Esc never quits; quitting is C-x C-c (or M-x quit).
   add_command("cancel", "Esc: clear the selection or notice", "app", [this] {
@@ -1139,6 +1162,8 @@ void App::dispatch_key(const key::Key &k) {
 }
 
 bool App::service_timers() {
+  // history::now_ms (steady clock), never the SDL tick clock below
+  editor_.flush_idle_history();
   const std::uint32_t now = sdl::ticks_ms();
   bool dirty = false;
 

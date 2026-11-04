@@ -41,6 +41,11 @@ const bool g_dummy_env = [] {
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
   // nor the built-in plugin (modal cases load it explicitly)
   otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  // undo journals must never land in the developer's real data dir, and
+  // every run starts clean (a leftover journal could replay old edits)
+  const std::string data_dir =
+      otter::test::fresh_temp_dir("otter_app_test_data");
+  otter::test::set_env_var("OTTER_DATA_DIR", data_dir.c_str());
   return true;
 }();
 
@@ -379,42 +384,50 @@ TEST_CASE("undo/redo through the event loop") {
     out << "foo bar baz\nsecond line\n";
   }
 
-  // cut the dragged line, then undo restores it
-  App app;
-  REQUIRE(app.load_file(path));
-  otter::sdl::push_mouse_button(35.0f, 45.0f);
-  otter::sdl::push_mouse_motion(2000.0f, 45.0f);
-  push_cut();
-  push_undo();
-  push_save(); // chord C-x C-s // save: the close guard then lets quit through
-  otter::sdl::push_quit();
-  REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "foo bar baz\nsecond line\n");
+  // Each App owns the file's undo journal while it lives; scopes keep the
+  // sessions sequential (a real app opens one file at a time).
+  {
+    // cut the dragged line, then undo restores it
+    App app;
+    REQUIRE(app.load_file(path));
+    otter::sdl::push_mouse_button(35.0f, 45.0f);
+    otter::sdl::push_mouse_motion(2000.0f, 45.0f);
+    push_cut();
+    push_undo();
+    push_save(); // chord C-x C-s // save: the close guard then lets quit
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    CHECK(full_text(app.document()) == "foo bar baz\nsecond line\n");
+  }
 
-  // ...and ctrl+shift+z (redo) removes it again
-  App app2;
-  REQUIRE(app2.load_file(path));
-  otter::sdl::push_mouse_button(35.0f, 45.0f);
-  otter::sdl::push_mouse_motion(2000.0f, 45.0f);
-  push_cut();
-  push_undo();
-  push_redo();
-  push_save(); // chord C-x C-s // save: the close guard then lets quit through
-  otter::sdl::push_quit();
-  REQUIRE(app2.run() == 0);
-  CHECK(full_text(app2.document()) == "\nsecond line\n");
+  {
+    // ...and ctrl+shift+z (redo) removes it again
+    App app2;
+    REQUIRE(app2.load_file(path));
+    otter::sdl::push_mouse_button(35.0f, 45.0f);
+    otter::sdl::push_mouse_motion(2000.0f, 45.0f);
+    push_cut();
+    push_undo();
+    push_redo();
+    push_save(); // chord C-x C-s // save: the close guard then lets quit
+    otter::sdl::push_quit();
+    REQUIRE(app2.run() == 0);
+    CHECK(full_text(app2.document()) == "\nsecond line\n");
+  }
 
   // redo on a fresh document is a no-op (re-seed: app2 saved over it)
   {
     std::ofstream out(path, std::ios::binary);
     out << "foo bar baz\nsecond line\n";
   }
-  App app3;
-  REQUIRE(app3.load_file(path));
-  push_redo();
-  otter::sdl::push_quit();
-  REQUIRE(app3.run() == 0);
-  CHECK(full_text(app3.document()) == "foo bar baz\nsecond line\n");
+  {
+    App app3;
+    REQUIRE(app3.load_file(path));
+    push_redo();
+    otter::sdl::push_quit();
+    REQUIRE(app3.run() == 0);
+    CHECK(full_text(app3.document()) == "foo bar baz\nsecond line\n");
+  }
 }
 
 TEST_CASE("load_file replaces the document and skips the demo seed") {
@@ -457,15 +470,16 @@ TEST_CASE("load_file refuses to replace a dirty buffer") {
 
   App app;
   REQUIRE(app.load_file(path_a));
-  otter::sdl::push_text_input("X"); // dirty
-  push_forget();                    // leave, discarding the edit
-  REQUIRE(app.run() == 0);
-  REQUIRE(app.document().modified());
-
-  const std::string before = full_text(app.document());
-  CHECK(before == "Xalpha\n");
+  // pushed events are not processed until run(), so dirty the buffer
+  // through the editor directly to probe the guard now
+  REQUIRE(app.editor().on_text_input("X"));
+  CHECK(full_text(app.document()) == "Xalpha\n");
   CHECK_FALSE(app.load_file(path_b)); // the dirty buffer is not replaced
-  CHECK(full_text(app.document()) == before);
+  CHECK(full_text(app.document()) == "Xalpha\n");
+
+  push_forget(); // leave, discarding the edit
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.document().modified()); // the buffer bytes are untouched
 }
 
 #ifndef _WIN32
@@ -852,19 +866,36 @@ TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
     std::ofstream out(path, std::ios::binary);
     out << "keep me\n";
   }
-  App app;
-  REQUIRE(app.load_file(path));
-
-  otter::sdl::push_text_input("junk");
-  push_forget(); // M-x quit_forget
-  REQUIRE(app.run() == 0);
+  {
+    App app;
+    REQUIRE(app.load_file(path));
+    // type and save (base > 0, the checkpoint rotates the WAL), then leave
+    // one closed unsaved burst: "junk\n" is in the journal at exit
+    REQUIRE(app.editor().on_text_input("A"));
+    push_save();
+    otter::sdl::push_text_input("junk");
+    otter::sdl::push_key(Key::enter); // closes the burst
+    push_forget();                    // M-x quit_forget
+    REQUIRE(app.run() == 0);
+  }
 
   std::string on_disk;
   {
     std::ifstream in(path, std::ios::binary);
     std::getline(in, on_disk);
   }
-  CHECK(on_disk == "keep me");
+  CHECK(on_disk == "Akeep me"); // never saved over
+
+  { // reopening must not resurrect the discarded burst
+    App app;
+    REQUIRE(app.load_file(path));
+    CHECK(full_text(app.document()) == "Akeep me\n");
+    push_undo(); // the pre-save history survives: back to the loaded bytes
+    push_forget();
+    REQUIRE(app.run() == 0);
+    CHECK(full_text(app.document()) == "keep me\n");
+    CHECK(full_text(app.document()).find("junk") == std::string::npos);
+  }
 }
 
 // -- real-keyboard event patterns

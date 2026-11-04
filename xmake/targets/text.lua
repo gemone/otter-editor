@@ -45,8 +45,15 @@ target("document")
 target("editor")
     set_kind("static")
     set_languages("c++23")
-    add_deps("document")
+    add_deps("document", "history")
     add_files("$(projectdir)/src/editor/*.cpp")
+
+-- Undo journal + linear histories: SDL-free, layered on document + file.
+target("history")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("document", "file", "platform")
+    add_files("$(projectdir)/src/history/*.cpp")
 
 -- File session: metadata + disk I/O for the edited file (SDL-free).
 target("file")

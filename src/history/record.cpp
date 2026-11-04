@@ -1,0 +1,264 @@
+#include "history/record.h"
+
+#include <cstring>
+
+#include "file/file.h"
+#include "history/crc32.h"
+
+namespace otter::history {
+
+namespace {
+
+constexpr char kRecordMagic[4] = {'O', 'T', 'U', 'R'};
+constexpr std::uint16_t kRecordVersion = 1;
+constexpr char kSegmentMagic[4] = {'O', 'T', 'U', 'S'};
+constexpr std::uint16_t kSegmentVersion = 1;
+constexpr std::size_t kSegmentHeaderSize = 32;
+// a sanity cap: a corrupt length must not reserve gigabytes
+constexpr std::uint32_t kMaxPayload = 256u * 1024u * 1024u;
+
+void put_u16(std::string &out, std::uint16_t v) {
+  out.append(reinterpret_cast<const char *>(&v), sizeof(v));
+}
+void put_u32(std::string &out, std::uint32_t v) {
+  out.append(reinterpret_cast<const char *>(&v), sizeof(v));
+}
+void put_u64(std::string &out, std::uint64_t v) {
+  out.append(reinterpret_cast<const char *>(&v), sizeof(v));
+}
+
+bool take_u16(std::span<const std::byte> buf, std::size_t &pos,
+              std::uint16_t &out) {
+  if (buf.size() - pos < sizeof(out))
+    return false;
+  std::memcpy(&out, buf.data() + pos, sizeof(out));
+  pos += sizeof(out);
+  return true;
+}
+bool take_u32(std::span<const std::byte> buf, std::size_t &pos,
+              std::uint32_t &out) {
+  if (buf.size() - pos < sizeof(out))
+    return false;
+  std::memcpy(&out, buf.data() + pos, sizeof(out));
+  pos += sizeof(out);
+  return true;
+}
+bool take_u64(std::span<const std::byte> buf, std::size_t &pos,
+              std::uint64_t &out) {
+  if (buf.size() - pos < sizeof(out))
+    return false;
+  std::memcpy(&out, buf.data() + pos, sizeof(out));
+  pos += sizeof(out);
+  return true;
+}
+bool take_string(std::span<const std::byte> buf, std::size_t &pos,
+                 std::uint32_t len, std::string &out) {
+  if (len > buf.size() - pos)
+    return false;
+  out.assign(reinterpret_cast<const char *>(buf.data() + pos), len);
+  pos += len;
+  return true;
+}
+
+std::string encode_payload(const Transaction &txn) {
+  std::string out;
+  std::size_t hint = 3 * sizeof(std::uint64_t) + sizeof(std::uint32_t) +
+                     txn.tag.size() + sizeof(std::uint32_t);
+  for (const Change &c : txn.changes)
+    hint += 2 * sizeof(std::uint32_t) + sizeof(std::uint64_t) +
+            c.del_text.size() + c.ins_text.size();
+  out.reserve(hint);
+  put_u64(out, static_cast<std::uint64_t>(txn.cursor_before));
+  put_u64(out, static_cast<std::uint64_t>(txn.cursor_after));
+  put_u64(out, txn.timestamp);
+  put_u32(out, static_cast<std::uint32_t>(txn.tag.size()));
+  out.append(txn.tag);
+  put_u32(out, static_cast<std::uint32_t>(txn.changes.size()));
+  for (const Change &c : txn.changes) {
+    put_u64(out, static_cast<std::uint64_t>(c.offset));
+    put_u32(out, static_cast<std::uint32_t>(c.del_text.size()));
+    out.append(c.del_text);
+    put_u32(out, static_cast<std::uint32_t>(c.ins_text.size()));
+    out.append(c.ins_text);
+  }
+  return out;
+}
+
+std::optional<Transaction> decode_payload(std::span<const std::byte> buf) {
+  std::size_t pos = 0;
+  std::uint64_t cursor_before = 0;
+  std::uint64_t cursor_after = 0;
+  std::uint64_t timestamp = 0;
+  std::uint32_t tag_len = 0;
+  std::uint32_t change_count = 0;
+  Transaction txn;
+  if (!take_u64(buf, pos, cursor_before) || !take_u64(buf, pos, cursor_after) ||
+      !take_u64(buf, pos, timestamp) || !take_u32(buf, pos, tag_len) ||
+      !take_string(buf, pos, tag_len, txn.tag) ||
+      !take_u32(buf, pos, change_count))
+    return std::nullopt;
+  txn.cursor_before = static_cast<std::size_t>(cursor_before);
+  txn.cursor_after = static_cast<std::size_t>(cursor_after);
+  txn.timestamp = timestamp;
+
+  // each change needs at least its fixed fields; reject a bogus count
+  if (change_count >
+      (buf.size() - pos) / (sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t)))
+    return std::nullopt;
+  txn.changes.reserve(change_count);
+  for (std::uint32_t i = 0; i < change_count; ++i) {
+    std::uint64_t offset = 0;
+    std::uint32_t del_len = 0;
+    std::uint32_t ins_len = 0;
+    Change c;
+    if (!take_u64(buf, pos, offset) || !take_u32(buf, pos, del_len) ||
+        !take_string(buf, pos, del_len, c.del_text) ||
+        !take_u32(buf, pos, ins_len) ||
+        !take_string(buf, pos, ins_len, c.ins_text))
+      return std::nullopt;
+    c.offset = static_cast<std::size_t>(offset);
+    txn.changes.push_back(std::move(c));
+  }
+  return txn;
+}
+
+} // namespace
+
+std::string encode_record(const Record &record) {
+  const bool is_move = record.type == Record_type::head_move;
+  std::string payload;
+  if (is_move) {
+    put_u64(payload, record.move_from);
+    put_u64(payload, record.move_to);
+  } else {
+    payload = encode_payload(record.txn);
+  }
+
+  std::string out;
+  out.reserve(kRecordHeaderSize + payload.size());
+  out.append(kRecordMagic, 4);
+  put_u16(out, kRecordVersion);
+  put_u64(out, record.seq);
+  put_u64(out, record.parent_seq);
+  put_u16(out, static_cast<std::uint16_t>(record.type));
+  put_u32(out, static_cast<std::uint32_t>(payload.size()));
+  put_u32(out, crc32(std::as_bytes(std::span(payload.data(), payload.size()))));
+  out.append(payload);
+  return out;
+}
+
+std::optional<Decoded_record> decode_record(std::span<const std::byte> buf) {
+  if (buf.size() < kRecordHeaderSize)
+    return std::nullopt;
+  std::size_t pos = 0;
+  if (std::memcmp(buf.data(), kRecordMagic, 4) != 0)
+    return std::nullopt;
+  pos = 4;
+  std::uint16_t version = 0;
+  std::uint64_t seq = 0;
+  std::uint64_t parent = 0;
+  std::uint16_t type = 0;
+  std::uint32_t len = 0;
+  std::uint32_t crc = 0;
+  if (!take_u16(buf, pos, version) || !take_u64(buf, pos, seq) ||
+      !take_u64(buf, pos, parent) || !take_u16(buf, pos, type) ||
+      !take_u32(buf, pos, len) || !take_u32(buf, pos, crc))
+    return std::nullopt;
+  if (version != kRecordVersion || len > kMaxPayload || len > buf.size() - pos)
+    return std::nullopt;
+  const auto payload = buf.subspan(pos, len);
+  if (crc32(payload) != crc)
+    return std::nullopt;
+
+  Record record;
+  record.seq = seq;
+  record.parent_seq = parent;
+  if (type == static_cast<std::uint16_t>(Record_type::head_move)) {
+    if (len != 2 * sizeof(std::uint64_t))
+      return std::nullopt;
+    std::size_t p = 0;
+    if (!take_u64(payload, p, record.move_from) ||
+        !take_u64(payload, p, record.move_to))
+      return std::nullopt;
+  } else if (type == static_cast<std::uint16_t>(Record_type::changeset)) {
+    auto txn = decode_payload(payload);
+    if (!txn)
+      return std::nullopt;
+    record.txn = std::move(*txn);
+  } else {
+    return std::nullopt;
+  }
+  record.type = static_cast<Record_type>(type);
+  return Decoded_record{std::move(record), kRecordHeaderSize + len};
+}
+
+bool write_segment(const std::string &path,
+                   const std::vector<Record> &records) {
+  std::uint64_t first = 0;
+  std::uint64_t last = 0;
+  if (!records.empty()) {
+    first = records.front().seq;
+    last = records.back().seq;
+  }
+  std::string out;
+  out.append(kSegmentMagic, 4);
+  put_u16(out, kSegmentVersion);
+  put_u16(out, 0);
+  put_u64(out, first);
+  put_u64(out, last);
+  put_u32(out, static_cast<std::uint32_t>(records.size()));
+  put_u32(out, 0);
+  static_assert(kSegmentHeaderSize == 32);
+  for (const Record &record : records)
+    out.append(encode_record(record));
+  try {
+    file::write_atomic(path, out);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool read_segment(const std::string &path, std::vector<Record> &out) {
+  auto bytes = file::read_all(path);
+  if (!bytes || bytes->size() < kSegmentHeaderSize)
+    return false;
+  const auto buf = std::as_bytes(std::span(bytes->data(), bytes->size()));
+  if (std::memcmp(buf.data(), kSegmentMagic, 4) != 0)
+    return false;
+
+  std::size_t pos = 4;
+  std::uint16_t version = 0;
+  std::uint16_t reserved16 = 0;
+  std::uint64_t first = 0;
+  std::uint64_t last = 0;
+  std::uint32_t count = 0;
+  std::uint32_t reserved32 = 0;
+  if (!take_u16(buf, pos, version) || !take_u16(buf, pos, reserved16) ||
+      !take_u64(buf, pos, first) || !take_u64(buf, pos, last) ||
+      !take_u32(buf, pos, count) || !take_u32(buf, pos, reserved32))
+    return false;
+  if (version != kSegmentVersion)
+    return false;
+  if ((count == 0 && (first != 0 || last != 0)) ||
+      (count > 0 && (first == 0 || last < first)))
+    return false;
+  if (count > (bytes->size() - kSegmentHeaderSize) / kRecordHeaderSize)
+    return false;
+
+  std::vector<Record> records;
+  records.reserve(count);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    auto decoded = decode_record(buf.subspan(pos));
+    if (!decoded)
+      return false;
+    pos += decoded->used;
+    records.push_back(std::move(decoded->record));
+  }
+  if (pos != bytes->size())
+    return false; // trailing bytes mean the file is not what its header says
+  out = std::move(records);
+  return true;
+}
+
+} // namespace otter::history

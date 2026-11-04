@@ -1,0 +1,754 @@
+#include "history/undo_journal.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <unordered_set>
+
+#ifdef _WIN32
+#include <share.h> // _SH_DENYNO
+#endif
+
+#include "document/document.h"
+#include "file/file.h"
+#include "platform/config.h"
+
+namespace otter::history {
+
+namespace {
+
+// Merge cold segments once this many have accumulated.
+constexpr std::size_t kMaxSegments = 8;
+
+// Append-binary fopen that lets another handle read the WAL: crash
+// snapshots (and backup tools) copy the live files. _SH_DENYNO is the
+// Windows spelling; POSIX descriptors are already readable.
+std::FILE *open_append(const std::string &path) {
+#ifdef _WIN32
+  return ::_fsopen(path.c_str(), "ab", _SH_DENYNO);
+#else
+  return std::fopen(path.c_str(), "ab");
+#endif
+}
+
+std::string numbered(const char *prefix, const char *suffix, std::uint64_t n) {
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%s%06llu%s", prefix,
+                static_cast<unsigned long long>(n), suffix);
+  return buf;
+}
+
+// One naming grammar for validation and both cleanup paths: `%06llu`
+// pads to six digits but may grow past it.
+bool valid_journal_name(std::string_view name, std::string_view prefix,
+                        std::string_view suffix) {
+  if (name.size() < prefix.size() + 6 + suffix.size() ||
+      !name.starts_with(prefix) || !name.ends_with(suffix))
+    return false;
+  const auto digits =
+      name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+  return std::all_of(digits.begin(), digits.end(),
+                     [](char c) { return c >= '0' && c <= '9'; });
+}
+
+enum class Journal_file { foreign, manifest, segment, wal, temp };
+
+Journal_file classify(std::string_view name) {
+  if (name == "manifest.json")
+    return Journal_file::manifest;
+  if (name.size() > 4 && name.ends_with(".tmp"))
+    return Journal_file::temp;
+  if (valid_journal_name(name, "seg-", ".undo"))
+    return Journal_file::segment;
+  if (valid_journal_name(name, "wal-", ".log"))
+    return Journal_file::wal;
+  return Journal_file::foreign;
+}
+
+// Replay one WAL file, stopping at the first torn/corrupt record and
+// truncating the file back to the last complete record.
+std::vector<Record> read_wal(const std::string &path) {
+  std::vector<Record> records;
+  auto bytes = file::read_all(path);
+  if (!bytes)
+    return records;
+  const auto buf = std::as_bytes(std::span(bytes->data(), bytes->size()));
+  std::size_t pos = 0;
+  while (pos + kRecordHeaderSize <= bytes->size()) {
+    auto decoded = decode_record(buf.subspan(pos));
+    if (!decoded)
+      break;
+    records.push_back(std::move(decoded->record));
+    pos += decoded->used;
+  }
+  if (pos != bytes->size()) {
+    std::error_code ec;
+    std::filesystem::resize_file(path, pos, ec);
+  }
+  return records;
+}
+
+} // namespace
+
+UndoJournal::~UndoJournal() {
+  flush();
+  close_wal();
+}
+
+std::string UndoJournal::path_of(std::string_view name) const {
+  return (std::filesystem::path(dir_) / std::string(name)).string();
+}
+
+std::unique_ptr<UndoJournal> UndoJournal::open(const std::string &dir,
+                                               std::string_view doc_hash) {
+  auto journal = std::unique_ptr<UndoJournal>(new UndoJournal());
+  journal->dir_ = dir;
+  journal->doc_id_ = std::filesystem::path(dir).filename().string();
+  journal->base_doc_hash_ = std::string(doc_hash);
+
+  if (dir.empty()) {
+    // untitled buffer: the same tree without files
+    return journal;
+  }
+  if (!platform::ensure_dir(dir))
+    return nullptr;
+
+  Manifest manifest;
+  bool valid = read_manifest(journal->path_of("manifest.json"), manifest) &&
+               manifest.version == 2 && manifest.base_doc_hash == doc_hash;
+  if (valid && !journal->load_existing(manifest))
+    valid = false;
+
+  if (!valid) {
+    // the history belongs to another document state (or is corrupt):
+    // replaying it would apply offsets to the wrong text. Start from a
+    // fresh object so no partially loaded field can leak into it.
+    auto fresh = std::unique_ptr<UndoJournal>(new UndoJournal());
+    fresh->dir_ = dir;
+    fresh->doc_id_ = journal->doc_id_;
+    fresh->remove_stale_files(); // empty keep-lists: every journal file goes
+    if (!fresh->initialize_fresh(doc_hash))
+      return nullptr;
+    return fresh;
+  } else {
+    journal->remove_stale_files();
+    if (!journal->open_active_wal())
+      return nullptr;
+  }
+  return journal;
+}
+
+bool UndoJournal::initialize_fresh(std::string_view doc_hash) {
+  base_doc_hash_ = std::string(doc_hash);
+  generation_ = 1;
+  const auto wal_name = numbered("wal-", ".log", generation_);
+  if (!open_wal(wal_name))
+    return false;
+  wal_files_ = {wal_name};
+  return write_manifest_now();
+}
+
+bool UndoJournal::open_active_wal() {
+  if (!wal_files_.empty() &&
+      std::filesystem::exists(path_of(wal_files_.back())))
+    return open_wal(wal_files_.back());
+  // no usable WAL: start one and make the manifest authoritative
+  const auto name = numbered("wal-", ".log", generation_ + 1);
+  if (!open_wal(name))
+    return false;
+  ++generation_;
+  wal_files_.push_back(name);
+  return write_manifest_now();
+}
+
+bool UndoJournal::load_existing(const Manifest &manifest) {
+  for (const auto &name : manifest.segments)
+    if (classify(name) != Journal_file::segment)
+      return false;
+  for (const auto &name : manifest.wals)
+    if (classify(name) != Journal_file::wal)
+      return false;
+  generation_ = manifest.generation;
+  base_seq_ = manifest.base_seq;
+  head_seq_ = manifest.head_seq;
+  durable_seq_ = manifest.durable_seq;
+  segment_files_ = manifest.segments;
+  wal_files_ = manifest.wals;
+
+  for (const auto &name : segment_files_) {
+    std::vector<Record> records;
+    if (!read_segment(path_of(name), records))
+      return false; // a cold segment is not optional: the base may live there
+    for (Record &record : records) {
+      if (record.type != Record_type::changeset || record.seq == 0)
+        return false;
+      tree_.try_emplace(record.seq,
+                        Entry{record.parent_seq, std::move(record.txn)});
+      segment_seq_max_ = std::max(segment_seq_max_, record.seq);
+    }
+  }
+  if (base_seq_ != 0 &&
+      (base_seq_ > segment_seq_max_ || !tree_.contains(base_seq_)))
+    return false;
+
+  std::uint64_t max_seq = segment_seq_max_;
+  for (const auto &name : wal_files_) {
+    for (Record &record : read_wal(path_of(name))) {
+      if (record.type == Record_type::changeset) {
+        if (record.seq == 0)
+          continue;
+        tree_.try_emplace(record.seq,
+                          Entry{record.parent_seq, std::move(record.txn)});
+        head_seq_ = record.seq;
+        max_seq = std::max(max_seq, record.seq);
+      } else if (record.move_to == 0 || tree_.contains(record.move_to)) {
+        head_seq_ = record.move_to;
+      }
+    }
+  }
+  next_seq_ = max_seq + 1;
+  durable_seq_ = std::max(durable_seq_, max_seq);
+  last_appended_seq_ = max_seq;
+  if (head_seq_ != 0 && !tree_.contains(head_seq_))
+    head_seq_ = 0;
+  if (base_seq_ != 0 && !tree_.contains(base_seq_))
+    return false;
+  return true;
+}
+
+void UndoJournal::remove_stale_files() {
+  std::error_code ec;
+  const auto keep = [](const std::vector<std::string> &files,
+                       const std::string &name) {
+    return std::find(files.begin(), files.end(), name) != files.end();
+  };
+  for (const auto &entry : std::filesystem::directory_iterator(dir_, ec)) {
+    const std::string name = entry.path().filename().string();
+    const bool remove = [&] {
+      switch (classify(name)) {
+      case Journal_file::segment:
+        return !keep(segment_files_, name);
+      case Journal_file::wal:
+        return !keep(wal_files_, name);
+      case Journal_file::temp:
+        return true;
+      case Journal_file::manifest:
+      case Journal_file::foreign:
+        return false;
+      }
+      return false;
+    }();
+    if (remove)
+      std::filesystem::remove(entry.path(), ec);
+  }
+}
+
+bool UndoJournal::open_wal(const std::string &name) {
+  const auto path = path_of(name);
+  std::FILE *file = open_append(path);
+  if (file == nullptr)
+    return false;
+  close_wal();
+  wal_ = file;
+  wal_name_ = name;
+  unflushed_bytes_ = 0;
+  last_flush_ms_ = now_ms();
+  return true;
+}
+
+void UndoJournal::close_wal() {
+  if (wal_ != nullptr) {
+    std::fclose(wal_);
+    wal_ = nullptr;
+  }
+}
+
+bool UndoJournal::append(const Record &record) {
+  if (wal_ == nullptr)
+    return false;
+  const std::string bytes = encode_record(record);
+  if (std::fwrite(bytes.data(), 1, bytes.size(), wal_) != bytes.size())
+    return false;
+  // One write syscall per record is the hot path of a bulk history. Batch
+  // by size or age; interactive callers force visibility at group close.
+  unflushed_bytes_ += bytes.size();
+  if (unflushed_bytes_ >= 64 * 1024 || now_ms() - last_flush_ms_ >= 100)
+    flush_buffers();
+  last_appended_seq_ = std::max(last_appended_seq_, record.seq);
+  ++records_since_checkpoint_;
+  return true;
+}
+
+void UndoJournal::flush_buffers() {
+  if (wal_ == nullptr)
+    return;
+  std::fflush(wal_);
+  unflushed_bytes_ = 0;
+  last_flush_ms_ = now_ms();
+}
+
+bool UndoJournal::sync_wal() {
+  if (!persistent())
+    return true;
+  if (!file::sync_stream(wal_))
+    return false;
+  unflushed_bytes_ = 0;
+  last_flush_ms_ = now_ms();
+  durable_seq_ = std::max(durable_seq_, last_appended_seq_);
+  return true;
+}
+
+std::uint64_t UndoJournal::record(Transaction txn) {
+  if (txn.changes.empty())
+    return head_seq_;
+  const std::uint64_t seq = next_seq_++;
+  Entry &entry = tree_[seq];
+  entry.parent_seq = head_seq_;
+  head_seq_ = seq;
+  redo_path_.clear();
+
+  if (persistent()) {
+    // move the transaction through the record and back: one copy for the
+    // payload instead of a copy into the tree plus another into the record
+    Record record;
+    record.type = Record_type::changeset;
+    record.seq = seq;
+    record.parent_seq = entry.parent_seq;
+    record.txn = std::move(txn);
+    append(record);
+    entry.txn = std::move(record.txn);
+  } else {
+    entry.txn = std::move(txn); // nothing to persist
+  }
+
+  if (persistent() && records_since_checkpoint_ >= checkpoint_threshold_)
+    checkpoint(next_seq_ - 1);
+  return seq;
+}
+
+std::optional<Entry_info> UndoJournal::entry(std::uint64_t seq) const {
+  const auto it = tree_.find(seq);
+  if (it == tree_.end())
+    return std::nullopt;
+  return Entry_info{it->second.txn.cursor_before, it->second.txn.cursor_after};
+}
+
+bool UndoJournal::can_undo() const {
+  return head_seq_ != 0 && tree_.contains(head_seq_);
+}
+
+bool UndoJournal::can_redo() const {
+  if (redo_path_.empty())
+    return false;
+  const auto it = tree_.find(redo_path_.back());
+  return it != tree_.end() && it->second.parent_seq == head_seq_;
+}
+
+bool UndoJournal::append_head_move(std::uint64_t from, std::uint64_t to) {
+  Record record;
+  record.type = Record_type::head_move;
+  record.seq = 0; // meta records do not own a tree node
+  record.parent_seq = head_seq_;
+  record.move_from = from;
+  record.move_to = to;
+  return append(record);
+}
+
+bool UndoJournal::undo(document::Document &doc) {
+  if (!can_undo())
+    return false;
+  const auto it = tree_.find(head_seq_);
+  const std::uint64_t from = head_seq_;
+  apply(doc, it->second.txn, true);
+  redo_path_.push_back(from);
+  head_seq_ = it->second.parent_seq;
+  append_head_move(from, head_seq_);
+  return true;
+}
+
+bool UndoJournal::redo(document::Document &doc) {
+  if (!can_redo())
+    return false;
+  const std::uint64_t target = redo_path_.back();
+  const auto it = tree_.find(target);
+  const std::uint64_t from = head_seq_;
+  apply(doc, it->second.txn, false);
+  head_seq_ = target;
+  redo_path_.pop_back();
+  append_head_move(from, target);
+  return true;
+}
+
+bool UndoJournal::jump_to(std::uint64_t target, document::Document &doc) {
+  if (target == head_seq_)
+    return true;
+  if (target != 0 && !tree_.contains(target))
+    return false;
+  const std::uint64_t from = head_seq_;
+  if (!apply_path(from, target, doc))
+    return false;
+  head_seq_ = target;
+  redo_path_.clear();
+  append_head_move(from, target);
+  return true;
+}
+
+bool UndoJournal::restore_to_head(document::Document &doc) {
+  if (head_seq_ == base_seq_)
+    return true;
+  const std::uint64_t target = head_seq_;
+  if (!apply_path(base_seq_, target, doc)) {
+    // the document is at base; leave the journal consistent with it
+    head_seq_ = base_seq_;
+    redo_path_.clear();
+    return false;
+  }
+  return true;
+}
+
+bool UndoJournal::apply_path(std::uint64_t from, std::uint64_t to,
+                             document::Document &doc) {
+  if (from == to)
+    return true;
+  const std::size_t limit = tree_.size() + 2;
+
+  // ancestor chain of `from` (0 is the document base and always present)
+  std::unordered_set<std::uint64_t> from_path;
+  for (std::uint64_t id = from, steps = 0;; ++steps) {
+    if (steps > limit)
+      return false;
+    from_path.insert(id);
+    if (id == 0)
+      break;
+    const auto it = tree_.find(id);
+    if (it == tree_.end())
+      return false;
+    id = it->second.parent_seq;
+  }
+
+  std::uint64_t lca = 0;
+  bool connected = false;
+  for (std::uint64_t id = to, steps = 0;; ++steps) {
+    if (steps > limit)
+      return false;
+    if (from_path.contains(id)) {
+      lca = id;
+      connected = true;
+      break;
+    }
+    if (id == 0)
+      break;
+    const auto it = tree_.find(id);
+    if (it == tree_.end())
+      return false;
+    id = it->second.parent_seq;
+  }
+  if (!connected)
+    return false;
+
+  // Validate both legs before mutating anything: a half-applied path
+  // would desynchronize the document from head.
+  std::vector<const Transaction *> up;
+  std::vector<const Transaction *> down;
+  for (std::uint64_t id = from, steps = 0; id != lca; ++steps) {
+    if (steps > limit)
+      return false;
+    const auto it = tree_.find(id);
+    if (it == tree_.end())
+      return false;
+    up.push_back(&it->second.txn);
+    id = it->second.parent_seq;
+  }
+  for (std::uint64_t id = to, steps = 0; id != lca; ++steps) {
+    if (steps > limit)
+      return false;
+    const auto it = tree_.find(id);
+    if (it == tree_.end())
+      return false;
+    down.push_back(&it->second.txn);
+    id = it->second.parent_seq;
+  }
+
+  for (const Transaction *txn : up)
+    apply(doc, *txn, true);
+  std::reverse(down.begin(), down.end());
+  for (const Transaction *txn : down)
+    apply(doc, *txn, false);
+  return true;
+}
+
+void UndoJournal::apply(document::Document &doc, const Transaction &txn,
+                        bool reverse) {
+  if (!reverse) {
+    for (const Change &c : txn.changes) {
+      if (!c.del_text.empty())
+        doc.erase(c.offset, c.del_text.size());
+      if (!c.ins_text.empty())
+        doc.insert(c.offset, c.ins_text);
+    }
+    return;
+  }
+  // inverse: newest change first, with both sides swapped
+  for (auto it = txn.changes.rbegin(); it != txn.changes.rend(); ++it) {
+    const Change &c = *it;
+    if (!c.ins_text.empty())
+      doc.erase(c.offset, c.ins_text.size());
+    if (!c.del_text.empty())
+      doc.insert(c.offset, c.del_text);
+  }
+}
+
+bool UndoJournal::write_manifest_now() {
+  Manifest manifest;
+  manifest.version = 2;
+  manifest.doc_id = doc_id_;
+  manifest.base_doc_hash = base_doc_hash_;
+  manifest.generation = generation_;
+  manifest.base_seq = base_seq_;
+  manifest.head_seq = head_seq_;
+  manifest.durable_seq = durable_seq_;
+  manifest.segments = segment_files_;
+  manifest.wals = wal_files_;
+  return save_manifest(path_of("manifest.json"), manifest);
+}
+
+std::vector<Record> UndoJournal::collect_records(std::uint64_t from,
+                                                 std::uint64_t upto) const {
+  std::vector<Record> records;
+  if (from > upto)
+    return records;
+  records.reserve(static_cast<std::size_t>(upto - from + 1));
+  for (std::uint64_t seq = from; seq <= upto; ++seq) {
+    const auto it = tree_.find(seq);
+    if (it == tree_.end())
+      continue;
+    Record record;
+    record.type = Record_type::changeset;
+    record.seq = seq;
+    record.parent_seq = it->second.parent_seq;
+    record.txn = it->second.txn;
+    records.push_back(std::move(record));
+  }
+  return records;
+}
+
+bool UndoJournal::write_segment_for(std::uint64_t from, std::uint64_t upto,
+                                    std::string &name) {
+  auto records = collect_records(from, upto);
+  if (records.empty())
+    return false;
+  name = numbered("seg-", ".undo", generation_ + 1);
+  return write_segment(path_of(name), records);
+}
+
+bool UndoJournal::compact_segments(const std::vector<std::string> &files,
+                                   std::string &name) {
+  std::vector<Record> all;
+  for (const auto &file : files) {
+    std::vector<Record> records;
+    if (!read_segment(path_of(file), records))
+      return false;
+    for (Record &record : records)
+      all.push_back(std::move(record));
+  }
+  if (all.empty())
+    return false;
+  std::sort(all.begin(), all.end(),
+            [](const Record &a, const Record &b) { return a.seq < b.seq; });
+  all.erase(std::unique(all.begin(), all.end(),
+                        [](const Record &a, const Record &b) {
+                          return a.seq == b.seq;
+                        }),
+            all.end());
+  name = numbered("seg-", ".undo", generation_ + 1);
+  return write_segment(path_of(name), all);
+}
+
+bool UndoJournal::checkpoint(std::uint64_t upto) {
+  if (!persistent())
+    return true;
+  if (!sync_wal())
+    return false;
+
+  // Everything the WAL holds (changesets, including abandoned branches)
+  // must land in the cold segments before the WAL may be dropped.
+  const std::uint64_t covered = std::max(upto, segment_seq_max_);
+  if (records_since_checkpoint_ == 0 && covered == segment_seq_max_ &&
+      segment_files_.size() <= kMaxSegments) {
+    // nothing new to fold in: only the base anchor can have moved, so
+    // refresh the manifest and leave the WAL generation alone
+    return write_manifest_now();
+  }
+  std::string new_segment;
+  bool wrote_segment = false;
+  if (covered > segment_seq_max_) {
+    if (!write_segment_for(segment_seq_max_ + 1, covered, new_segment))
+      return false; // keep the WAL; nothing is lost
+    wrote_segment = true;
+  }
+
+  std::vector<std::string> next_segments = segment_files_;
+  if (wrote_segment)
+    next_segments.push_back(new_segment);
+
+  std::string merged;
+  if (next_segments.size() > kMaxSegments &&
+      compact_segments(next_segments, merged)) {
+    // the merged file replaces every cold segment
+    next_segments = {merged};
+  }
+
+  const std::uint64_t new_gen = generation_ + 1;
+  const auto new_wal = numbered("wal-", ".log", new_gen);
+  std::FILE *new_file = open_append(path_of(new_wal));
+  if (new_file == nullptr)
+    return false;
+
+  const auto old_generation = generation_;
+  const auto old_segments = segment_files_;
+  const auto old_max = segment_seq_max_;
+  const auto old_wals = wal_files_;
+  generation_ = new_gen;
+  segment_files_ = next_segments;
+  segment_seq_max_ = covered;
+  wal_files_.push_back(new_wal);
+
+  if (!write_manifest_now()) {
+    generation_ = old_generation;
+    segment_files_ = old_segments;
+    segment_seq_max_ = old_max;
+    wal_files_ = old_wals;
+    std::fclose(new_file);
+    std::error_code ec;
+    std::filesystem::remove(path_of(new_wal), ec);
+    return false;
+  }
+
+  // committed: switch the append stream, then delete superseded files
+  close_wal();
+  wal_ = new_file;
+  wal_name_ = new_wal;
+  wal_files_ = {new_wal};
+  records_since_checkpoint_ = 0;
+
+  std::error_code ec;
+  for (const auto &old : old_wals)
+    if (old != new_wal)
+      std::filesystem::remove(path_of(old), ec);
+  for (const auto &old : old_segments)
+    if (std::find(segment_files_.begin(), segment_files_.end(), old) ==
+        segment_files_.end())
+      std::filesystem::remove(path_of(old), ec);
+  return true;
+}
+
+void UndoJournal::mark_saved(std::string_view doc_hash) {
+  base_seq_ = head_seq_;
+  if (!persistent())
+    return;
+  base_doc_hash_ = std::string(doc_hash);
+  checkpoint(next_seq_ - 1);
+}
+
+bool UndoJournal::discard_unsaved() {
+  redo_path_.clear(); // an undo back to base can still hold a redo path
+  if (head_seq_ == base_seq_)
+    return true;
+  const std::uint64_t from = head_seq_;
+  head_seq_ = base_seq_;
+  if (!persistent())
+    return true;
+  return append_head_move(from, base_seq_);
+}
+
+void UndoJournal::flush() {
+  if (!persistent())
+    return;
+  sync_wal();
+}
+
+void UndoJournal::set_checkpoint_threshold(std::size_t records) {
+  checkpoint_threshold_ = records == 0 ? 1 : records;
+}
+
+bool UndoJournal::migrate_to(const std::string &new_dir,
+                             std::string_view doc_hash) {
+  if (!dir_.empty() || new_dir.empty())
+    return false;
+  if (!platform::ensure_dir(new_dir))
+    return false;
+  const std::string old_dir = dir_;
+  dir_ = new_dir;
+  doc_id_ = std::filesystem::path(new_dir).filename().string();
+  generation_ = 1;
+
+  // every in-memory node (branches included) becomes one cold segment;
+  // the current document content anchors it at the head
+  auto records = collect_records(1, next_seq_ - 1);
+  std::string segment_name;
+  if (!records.empty()) {
+    segment_name = numbered("seg-", ".undo", generation_);
+    if (!write_segment(path_of(segment_name), records)) {
+      dir_ = old_dir;
+      return false;
+    }
+    segment_files_ = {segment_name};
+    segment_seq_max_ = next_seq_ - 1;
+  }
+  const auto wal_name = numbered("wal-", ".log", generation_);
+  if (!open_wal(wal_name)) {
+    dir_ = old_dir;
+    return false;
+  }
+  wal_files_ = {wal_name};
+  base_seq_ = head_seq_;
+  base_doc_hash_ = std::string(doc_hash);
+  if (!write_manifest_now()) {
+    close_wal();
+    dir_ = old_dir;
+    return false;
+  }
+  return true;
+}
+
+bool UndoJournal::move_to(const std::string &new_dir,
+                          std::string_view doc_hash) {
+  if (new_dir.empty())
+    return false;
+  if (!persistent())
+    return migrate_to(new_dir, doc_hash);
+
+  mark_saved(doc_hash); // anchor the content before the files move
+  if (dir_ == new_dir)
+    return true;
+
+  const std::string old_dir = dir_;
+  const auto parent = std::filesystem::path(new_dir).parent_path();
+  std::error_code ec;
+  if (!parent.empty())
+    std::filesystem::create_directories(parent, ec);
+  if (std::filesystem::exists(new_dir))
+    return false; // another file's journal already owns this key
+
+  // release the WAL so Windows can rename the directory, then reopen it
+  // at the new path; the in-memory tree and the file names stay valid
+  close_wal();
+  std::filesystem::rename(old_dir, new_dir, ec);
+  if (ec) {
+    open_wal(wal_name_); // resume in the old directory
+    return false;
+  }
+  dir_ = new_dir;
+  doc_id_ = std::filesystem::path(new_dir).filename().string();
+  if (!open_wal(wal_name_)) {
+    std::error_code revert_ec;
+    std::filesystem::rename(new_dir, old_dir, revert_ec);
+    dir_ = old_dir;
+    doc_id_ = std::filesystem::path(old_dir).filename().string();
+    open_wal(wal_name_);
+    return false;
+  }
+  return true;
+}
+
+} // namespace otter::history

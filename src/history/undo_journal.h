@@ -1,0 +1,161 @@
+// Document-level undo history: an append-only WAL of checksummed records,
+// folded into cold segments by checkpoint, anchored to one exact document
+// content (base_doc_hash at base_seq).
+//
+// Hot path: append one record to the active WAL — no manifest, no segment,
+// no random writes. Checkpoint (on save, on a WAL-size threshold) writes
+// the prefix into a segment and swaps manifest.json atomically. Recovery
+// replays segments + WAL, trims a torn tail at the last good record, and
+// rebuilds the seq/parent tree.
+//
+// Single-threaded by contract (like the rest of the document stack). The
+// write side appends into the stdio buffer (auto-flushed at its size) and
+// fsyncs at explicit points; the Editor forces a buffer flush when a user
+// action closes, so closed actions reach the OS without an fsync.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "history/manifest.h"
+#include "history/record.h"
+#include "history/transaction.h"
+
+namespace otter::document {
+class Document;
+}
+
+namespace otter::history {
+
+// What the editor needs back from a node (no payload exposure).
+struct Entry_info {
+  std::size_t cursor_before = 0;
+  std::size_t cursor_after = 0;
+};
+
+class UndoJournal {
+public:
+  // Open (or create) the journal for a document. `dir` empty = memory
+  // mode. `doc_hash` is the SHA-256 of the file content the caller just
+  // loaded; a mismatch with the manifest's base anchor means the history
+  // belongs to another document state and the directory starts over.
+  static std::unique_ptr<UndoJournal> open(const std::string &dir,
+                                           std::string_view doc_hash);
+  ~UndoJournal();
+
+  UndoJournal(const UndoJournal &) = delete;
+  UndoJournal &operator=(const UndoJournal &) = delete;
+
+  // Record one complete user action (a closed editor group). Returns the
+  // new seq; head moves to it and the redo path is cleared.
+  std::uint64_t record(Transaction txn);
+
+  std::optional<Entry_info> entry(std::uint64_t seq) const;
+  std::uint64_t head_seq() const { return head_seq_; }
+  std::uint64_t base_seq() const { return base_seq_; }
+  std::size_t entry_count() const { return tree_.size(); }
+  bool persistent() const { return !dir_.empty(); }
+  const std::string &dir() const { return dir_; }
+
+  bool can_undo() const;
+  bool can_redo() const;
+  bool undo(document::Document &doc);
+  bool redo(document::Document &doc);
+  bool jump_to(std::uint64_t seq, document::Document &doc);
+
+  // The document was just loaded at the base state; move it to head by
+  // replaying the tree (crash recovery of unsaved edits and head). False
+  // leaves the document untouched and resets head to base.
+  bool restore_to_head(document::Document &doc);
+
+  // The content just written to disk: anchor the history to it
+  // (base_seq = head, base_doc_hash = doc_hash) and checkpoint.
+  void mark_saved(std::string_view doc_hash);
+
+  // The buffer's unsaved edits are being abandoned (quit_forget): move the
+  // head back to the save anchor, clear the redo path and persist that
+  // decision as a HEAD_MOVE. The abandoned branch stays in the tree but is
+  // unreachable; the document is not rewound, so call only when the buffer
+  // is about to be discarded.
+  bool discard_unsaved();
+
+  // fsync the WAL (durable_seq catches up); the manifest is untouched.
+  void flush();
+  // Push buffered records to the OS without fsync. Appends batch on a
+  // 64 KiB / 100 ms policy; a caller that needs a closed group visible to
+  // a process crash (the Editor) calls this at the group boundary.
+  void flush_buffers();
+
+  // The buffer now belongs to a new path: anchor the saved content, then
+  // move the journal directory (a RAM journal is written to disk instead).
+  bool move_to(const std::string &new_dir, std::string_view doc_hash);
+
+  // Auto-checkpoint trigger (records appended since the last checkpoint).
+  void set_checkpoint_threshold(std::size_t records);
+
+private:
+  UndoJournal() = default;
+
+  struct Entry {
+    std::uint64_t parent_seq = 0;
+    Transaction txn;
+  };
+
+  // Path between two tree states (0 = base). Validates every transaction
+  // before touching the document.
+  bool apply_path(std::uint64_t from, std::uint64_t to,
+                  document::Document &doc);
+  static void apply(document::Document &doc, const Transaction &txn,
+                    bool reverse);
+
+  bool append(const Record &record);
+  bool append_head_move(std::uint64_t from, std::uint64_t to);
+  bool sync_wal();
+  bool open_wal(const std::string &name);
+  void close_wal();
+  bool write_manifest_now();
+  bool checkpoint(std::uint64_t upto);
+  std::vector<Record> collect_records(std::uint64_t from,
+                                      std::uint64_t upto) const;
+  bool write_segment_for(std::uint64_t from, std::uint64_t upto,
+                         std::string &name);
+  bool compact_segments(const std::vector<std::string> &files,
+                        std::string &name);
+  bool migrate_to(const std::string &new_dir, std::string_view doc_hash);
+  bool load_existing(const Manifest &manifest);
+  bool initialize_fresh(std::string_view doc_hash);
+  bool open_active_wal();
+  void remove_stale_files();
+  std::string path_of(std::string_view name) const;
+
+  std::string dir_;
+  std::string doc_id_;
+  std::string base_doc_hash_;
+  std::uint64_t generation_ = 1;
+  std::uint64_t base_seq_ = 0;
+  std::uint64_t head_seq_ = 0;
+  std::uint64_t durable_seq_ = 0;
+  std::uint64_t last_appended_seq_ = 0;
+  std::uint64_t next_seq_ = 1;
+  std::uint64_t segment_seq_max_ = 0;
+  std::vector<std::string> segment_files_;
+  std::vector<std::string> wal_files_;
+  std::unordered_map<std::uint64_t, Entry> tree_;
+  std::vector<std::uint64_t> redo_path_;
+  std::FILE *wal_ = nullptr;
+  std::string wal_name_;
+  std::size_t records_since_checkpoint_ = 0;
+  std::size_t checkpoint_threshold_ = 2048;
+  std::size_t unflushed_bytes_ = 0;
+  std::uint64_t last_flush_ms_ = 0;
+};
+
+} // namespace otter::history

@@ -210,12 +210,20 @@ bool App::load_file(const std::string &path) {
   // than replaying offsets that belong to another state. A valid history
   // may replay unsaved edits, so the grammar opens over the final text.
   const std::string undo_dir = history::undo_dir_for(path);
-  if (!undo_dir.empty())
-    editor_.open_history(undo_dir, history::sha256_hex(content));
+  const bool history_ok =
+      undo_dir.empty() ||
+      editor_.open_history(undo_dir, history::sha256_hex(content));
   const auto lang = syntax::language_for_path(path);
   if (!lang.empty())
     syntax_.open(lang, doc_);
   status_notice_.clear();
+  history_error_noted_ = false; // a new buffer, a new journal
+  if (!history_ok) {
+    // another instance holds the journal's lock (or the directory is
+    // unusable): editing still works, only persistence is lost
+    sdl::log("undo history unavailable: " + undo_dir);
+    status_notice_ = "Undo history unavailable — another instance may hold it";
+  }
   update_title();
   return true;
 }
@@ -256,11 +264,17 @@ void App::save_file_as(const std::string &path) {
   // anchors the saved content, so no separate mark_saved is needed
   const std::string content_hash = history::sha256_hex(content);
   const std::string undo_dir = history::undo_dir_for(path);
-  if (!undo_dir.empty())
-    editor_.relocate_history(undo_dir, content_hash);
-  else
-    editor_.mark_saved(content_hash); // no usable data dir: RAM anchor
   status_notice_.clear();
+  if (!undo_dir.empty()) {
+    if (!editor_.relocate_history(undo_dir, content_hash)) {
+      // the bytes are saved; the old path's history stays behind (a live
+      // instance owns the target, or the target cannot be written)
+      sdl::log("save-as: undo history did not move to " + undo_dir);
+      status_notice_ = "Saved — undo history did not move to the new path";
+    }
+  } else {
+    editor_.mark_saved(content_hash); // no usable data dir: RAM anchor
+  }
   update_title();
 }
 
@@ -1164,8 +1178,16 @@ void App::dispatch_key(const key::Key &k) {
 bool App::service_timers() {
   // history::now_ms (steady clock), never the SDL tick clock below
   editor_.flush_idle_history();
-  const std::uint32_t now = sdl::ticks_ms();
   bool dirty = false;
+  // One honest notice per session: the journal keeps working in memory,
+  // but the disk copy stopped at the failure point.
+  if (!history_error_noted_ && editor_.history_write_failed()) {
+    history_error_noted_ = true;
+    sdl::log("undo history write failed; continuing in memory");
+    status_notice_ = "Undo history could not be saved — check disk space";
+    dirty = true;
+  }
+  const std::uint32_t now = sdl::ticks_ms();
 
   // No timers kill a pending sequence any more: a prefix key has exactly
   // one meaning (binding OR prefix, never both — ruling 4), so there is

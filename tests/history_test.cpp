@@ -575,3 +575,84 @@ TEST_CASE("journal: an untitled buffer migrates its history to disk") {
   }
   std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("journal: one process owns a directory at a time") {
+  const auto dir = fresh_temp_dir("otter_journal_lock");
+  Document doc;
+  {
+    auto first = UndoJournal::open(dir, sha256_hex(""));
+    REQUIRE(first);
+    insert_at(*first, doc, 0, "a");
+    first->flush();
+    // the live journal holds the lock: a second instance gets no journal
+    // (the Editor falls back to its in-memory one) instead of sharing WAL
+    CHECK_FALSE(UndoJournal::open(dir, sha256_hex("")));
+  }
+  auto reopened = UndoJournal::open(dir, sha256_hex(""));
+  REQUIRE(reopened);
+  CHECK(reopened->head_seq() == 1);
+  CHECK(reopened->can_undo()); // the lock file did not break recovery
+  reopened.reset();
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("journal: save-as replaces a stale target journal") {
+  const auto from = fresh_temp_dir("otter_journal_move_from");
+  const auto to = fresh_temp_dir("otter_journal_move_to");
+  Document doc;
+  {
+    // the target path already has a journal for the content save-as
+    // overwrites: after the save it can never match the file again
+    auto stale = UndoJournal::open(to, sha256_hex("old"));
+    REQUIRE(stale);
+    insert_at(*stale, doc, 0, "old");
+    stale->flush();
+  }
+  {
+    auto journal = UndoJournal::open(from, sha256_hex(""));
+    REQUIRE(journal);
+    insert_at(*journal, doc, 0, "hi");
+    REQUIRE(journal->move_to(to, sha256_hex("hi")));
+    CHECK(journal->dir() == to);
+    CHECK(journal->head_seq() == 1);
+    CHECK(journal->base_seq() == 1);
+  }
+  {
+    Document reopened;
+    reopened.insert(0, "hi");
+    auto journal = UndoJournal::open(to, sha256_hex("hi"));
+    REQUIRE(journal);
+    CHECK(journal->base_seq() == 1);
+    CHECK(journal->entry_count() == 1); // the stale "old" record is gone
+    REQUIRE(journal->undo(reopened));
+    CHECK(text_of(reopened) == "");
+  }
+  std::filesystem::remove_all(from);
+  std::filesystem::remove_all(to);
+}
+
+TEST_CASE("journal: a refused save-as move leaves the anchor untouched") {
+  const auto from = fresh_temp_dir("otter_journal_move_refused");
+  const auto to = fresh_temp_dir("otter_journal_move_held");
+  auto held = UndoJournal::open(to, sha256_hex(""));
+  REQUIRE(held);
+  Document doc;
+  {
+    auto journal = UndoJournal::open(from, sha256_hex(""));
+    REQUIRE(journal);
+    insert_at(*journal, doc, 0, "a");
+    const auto base_before = journal->base_seq();
+    // a live instance owns the target: refuse without marking the old
+    // journal saved (the old path's history must stay usable)
+    CHECK_FALSE(journal->move_to(to, sha256_hex("a")));
+    CHECK(journal->dir() == from);
+    CHECK(journal->base_seq() == base_before);
+    CHECK(journal->can_undo());
+    CHECK(held->head_seq() == 0); // and the target was not touched
+    held.reset();
+    REQUIRE(journal->move_to(to, sha256_hex("a"))); // free now: succeeds
+    CHECK(journal->base_seq() == 1);
+  }
+  std::filesystem::remove_all(from);
+  std::filesystem::remove_all(to);
+}

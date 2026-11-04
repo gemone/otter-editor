@@ -149,6 +149,9 @@ private:
   // Transient status-bar warning (unsaved-changes close block, I/O
   // errors); cleared by a successful open/save.
   std::string status_notice_;
+  // One "history is not durable" notice per session (the journal's
+  // write_failed latch stays set once tripped).
+  bool history_error_noted_ = false;
 
   // Wheel accumulation: high-precision devices deliver fractional
   // wheel_y; whole lines scroll, the remainder persists across events

@@ -112,6 +112,11 @@ std::unique_ptr<UndoJournal> UndoJournal::open(const std::string &dir,
   }
   if (!platform::ensure_dir(dir))
     return nullptr;
+  // One writer per journal directory: a second instance would interleave
+  // WAL appends and manifest swaps with the first. It falls back to
+  // in-memory history instead (the Editor keeps its RAM journal).
+  if (!journal->lock_.try_acquire(std::filesystem::path(dir) / "lock"))
+    return nullptr;
 
   Manifest manifest;
   bool valid = read_manifest(journal->path_of("manifest.json"), manifest) &&
@@ -126,6 +131,7 @@ std::unique_ptr<UndoJournal> UndoJournal::open(const std::string &dir,
     auto fresh = std::unique_ptr<UndoJournal>(new UndoJournal());
     fresh->dir_ = dir;
     fresh->doc_id_ = journal->doc_id_;
+    fresh->lock_ = std::move(journal->lock_); // the directory stays ours
     fresh->remove_stale_files(); // empty keep-lists: every journal file goes
     if (!fresh->initialize_fresh(doc_hash))
       return nullptr;
@@ -264,11 +270,15 @@ void UndoJournal::close_wal() {
 }
 
 bool UndoJournal::append(const Record &record) {
-  if (wal_ == nullptr)
-    return false;
+  if (wal_ == nullptr || write_failed_) {
+    write_failed_ = true;
+    return false; // a failed tail must not grow unreachable records behind it
+  }
   const std::string bytes = encode_record(record);
-  if (std::fwrite(bytes.data(), 1, bytes.size(), wal_) != bytes.size())
+  if (std::fwrite(bytes.data(), 1, bytes.size(), wal_) != bytes.size()) {
+    write_failed_ = true;
     return false;
+  }
   // One write syscall per record is the hot path of a bulk history. Batch
   // by size or age; interactive callers force visibility at group close.
   unflushed_bytes_ += bytes.size();
@@ -282,7 +292,10 @@ bool UndoJournal::append(const Record &record) {
 void UndoJournal::flush_buffers() {
   if (wal_ == nullptr)
     return;
-  std::fflush(wal_);
+  if (std::fflush(wal_) != 0) {
+    write_failed_ = true;
+    return;
+  }
   unflushed_bytes_ = 0;
   last_flush_ms_ = now_ms();
 }
@@ -290,8 +303,10 @@ void UndoJournal::flush_buffers() {
 bool UndoJournal::sync_wal() {
   if (!persistent())
     return true;
-  if (!file::sync_stream(wal_))
+  if (!file::sync_stream(wal_)) {
+    write_failed_ = true;
     return false;
+  }
   unflushed_bytes_ = 0;
   last_flush_ms_ = now_ms();
   durable_seq_ = std::max(durable_seq_, last_appended_seq_);
@@ -509,7 +524,11 @@ bool UndoJournal::write_manifest_now() {
   manifest.durable_seq = durable_seq_;
   manifest.segments = segment_files_;
   manifest.wals = wal_files_;
-  return save_manifest(path_of("manifest.json"), manifest);
+  if (!save_manifest(path_of("manifest.json"), manifest)) {
+    write_failed_ = true;
+    return false;
+  }
+  return true;
 }
 
 std::vector<Record> UndoJournal::collect_records(std::uint64_t from,
@@ -671,14 +690,41 @@ void UndoJournal::set_checkpoint_threshold(std::size_t records) {
   checkpoint_threshold_ = records == 0 ? 1 : records;
 }
 
+// The journal directory is about to change identity (save-as). An existing
+// journal there describes the file content we just overwrote, so it is
+// stale — unless another instance still holds its lock. Empties the
+// directory (keeping its lock file, which `target_lock` takes) and leaves
+// the target ready for the journal's files.
+bool UndoJournal::prepare_target(const std::string &dir,
+                                 platform::File_lock &target_lock) {
+  const auto parent = std::filesystem::path(dir).parent_path();
+  if (!parent.empty() && !platform::ensure_dir(parent))
+    return false;
+  if (!platform::ensure_dir(dir))
+    return false;
+  if (!target_lock.try_acquire(std::filesystem::path(dir) / "lock"))
+    return false; // in use: never delete another instance's journal
+  std::error_code ec;
+  for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (entry.path().filename() == "lock")
+      continue;
+    std::error_code remove_ec;
+    std::filesystem::remove_all(entry.path(), remove_ec);
+    if (remove_ec)
+      return false;
+  }
+  return !ec;
+}
+
 bool UndoJournal::migrate_to(const std::string &new_dir,
                              std::string_view doc_hash) {
   if (!dir_.empty() || new_dir.empty())
     return false;
-  if (!platform::ensure_dir(new_dir))
+  if (!prepare_target(new_dir, lock_))
     return false;
   const std::string old_dir = dir_;
   dir_ = new_dir;
+  remove_stale_files(); // raced leftovers; the RAM journal keeps no files
   doc_id_ = std::filesystem::path(new_dir).filename().string();
   generation_ = 1;
 
@@ -690,6 +736,7 @@ bool UndoJournal::migrate_to(const std::string &new_dir,
     segment_name = numbered("seg-", ".undo", generation_);
     if (!write_segment(path_of(segment_name), records)) {
       dir_ = old_dir;
+      lock_.release();
       return false;
     }
     segment_files_ = {segment_name};
@@ -698,6 +745,7 @@ bool UndoJournal::migrate_to(const std::string &new_dir,
   const auto wal_name = numbered("wal-", ".log", generation_);
   if (!open_wal(wal_name)) {
     dir_ = old_dir;
+    lock_.release();
     return false;
   }
   wal_files_ = {wal_name};
@@ -706,6 +754,7 @@ bool UndoJournal::migrate_to(const std::string &new_dir,
   if (!write_manifest_now()) {
     close_wal();
     dir_ = old_dir;
+    lock_.release();
     return false;
   }
   return true;
@@ -717,37 +766,63 @@ bool UndoJournal::move_to(const std::string &new_dir,
     return false;
   if (!persistent())
     return migrate_to(new_dir, doc_hash);
-
-  mark_saved(doc_hash); // anchor the content before the files move
-  if (dir_ == new_dir)
+  if (dir_ == new_dir) {
+    mark_saved(doc_hash); // same path: only the anchor moves
     return true;
-
-  const std::string old_dir = dir_;
-  const auto parent = std::filesystem::path(new_dir).parent_path();
-  std::error_code ec;
-  if (!parent.empty())
-    std::filesystem::create_directories(parent, ec);
-  if (std::filesystem::exists(new_dir))
-    return false; // another file's journal already owns this key
-
-  // release the WAL so Windows can rename the directory, then reopen it
-  // at the new path; the in-memory tree and the file names stay valid
-  close_wal();
-  std::filesystem::rename(old_dir, new_dir, ec);
-  if (ec) {
-    open_wal(wal_name_); // resume in the old directory
-    return false;
   }
-  dir_ = new_dir;
-  doc_id_ = std::filesystem::path(new_dir).filename().string();
-  if (!open_wal(wal_name_)) {
-    std::error_code revert_ec;
-    std::filesystem::rename(new_dir, old_dir, revert_ec);
-    dir_ = old_dir;
-    doc_id_ = std::filesystem::path(old_dir).filename().string();
+
+  // Validate and empty the target *before* touching our own journal: a
+  // refused move must leave the old path's history exactly as it was.
+  platform::File_lock target_lock;
+  if (!prepare_target(new_dir, target_lock))
+    return false;
+
+  // The WAL bytes must be durable before the files move, and Windows
+  // needs the stream closed to rename them.
+  if (!sync_wal())
+    return false;
+  const std::string old_dir = dir_;
+  close_wal();
+
+  // Move the files, not the directory: the target already exists (it
+  // holds the lock this instance just took), and Windows cannot rename a
+  // directory that contains an open lock file.
+  std::error_code ec;
+  std::vector<std::filesystem::path> moved;
+  for (const auto &entry : std::filesystem::directory_iterator(old_dir, ec)) {
+    if (entry.path().filename() == "lock")
+      continue;
+    const auto target =
+        std::filesystem::path(new_dir) / entry.path().filename();
+    std::error_code move_ec;
+    std::filesystem::rename(entry.path(), target, move_ec);
+    if (move_ec) {
+      ec = move_ec;
+      break;
+    }
+    moved.push_back(target);
+  }
+  if (ec) {
+    // put back what already moved; the old directory is still ours
+    std::error_code back_ec;
+    for (const auto &path : moved)
+      std::filesystem::rename(
+          path, std::filesystem::path(old_dir) / path.filename(), back_ec);
     open_wal(wal_name_);
     return false;
   }
+
+  // the target lock becomes ours; dropping the old one frees the emptied
+  // old directory for removal
+  lock_ = std::move(target_lock);
+  std::filesystem::remove_all(old_dir, ec); // holds only the old lock file
+  dir_ = new_dir;
+  doc_id_ = std::filesystem::path(new_dir).filename().string();
+  if (!open_wal(wal_name_)) {
+    write_failed_ = true; // the files moved but cannot be appended to
+    return false;
+  }
+  mark_saved(doc_hash); // anchor the saved content, checkpoint at the new path
   return true;
 }
 

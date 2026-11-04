@@ -28,6 +28,7 @@
 #include "history/manifest.h"
 #include "history/record.h"
 #include "history/transaction.h"
+#include "platform/file_lock.h"
 
 namespace otter::document {
 class Document;
@@ -64,6 +65,10 @@ public:
   std::size_t entry_count() const { return tree_.size(); }
   bool persistent() const { return !dir_.empty(); }
   const std::string &dir() const { return dir_; }
+  // True once a WAL append or fsync failed: the in-memory timeline still
+  // works, but nothing after that point is durable. Sticky for the
+  // journal's lifetime (the on-disk tail may already be torn).
+  bool write_failed() const { return write_failed_; }
 
   bool can_undo() const;
   bool can_redo() const;
@@ -130,6 +135,7 @@ private:
   bool compact_segments(const std::vector<std::string> &files,
                         std::string &name);
   bool migrate_to(const std::string &new_dir, std::string_view doc_hash);
+  bool prepare_target(const std::string &dir, platform::File_lock &target_lock);
   bool load_existing(const Manifest &manifest);
   bool initialize_fresh(std::string_view doc_hash);
   bool open_active_wal();
@@ -137,6 +143,8 @@ private:
   std::string path_of(std::string_view name) const;
 
   std::string dir_;
+  platform::File_lock lock_; // held for the journal's lifetime
+  bool write_failed_ = false;
   std::string doc_id_;
   std::string base_doc_hash_;
   std::uint64_t generation_ = 1;

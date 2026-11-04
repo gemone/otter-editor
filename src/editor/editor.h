@@ -181,6 +181,9 @@ public:
   // bursts (the title bar polls this every frame). An open group always
   // counts as "away from the save point".
   bool at_saved_position() const;
+  // The journal hit a write error (disk full, device error): undo keeps
+  // working in memory for this session, but nothing new is durable.
+  bool history_write_failed() const;
 
   // quit_forget: drop the uncommitted burst and move the journal head back
   // to the save point so a reopen does not replay the abandoned edits. The

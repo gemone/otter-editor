@@ -17,6 +17,13 @@ inline std::string temp_path(const std::string &name) {
   return (std::filesystem::temp_directory_path() / name).string();
 }
 
+// A fresh directory for a test: drop anything left by a previous run.
+inline std::string fresh_temp_dir(const std::string &name) {
+  const std::string path = temp_path(name);
+  std::filesystem::remove_all(path);
+  return path;
+}
+
 inline void set_env_var(const char *name, const char *value) {
 #ifdef _WIN32
   ::_putenv_s(name, value);

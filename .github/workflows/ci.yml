@@ -1,69 +1,36 @@
-# Cross-platform CI: three runners, enabled as each platform's code
-# landed. Windows joined with the win32 platform implementation; macOS
-# is covered by the shared posix/XDG implementation but builds on its
-# own runner. xmake is pinned to match local development.
+# Cross-platform CI: one matrix job over three runners, enabled as each
+# platform's code landed. Windows joined with the win32 platform
+# implementation; macOS is covered by the shared posix/XDG implementation
+# but builds on its own runner. xmake is pinned to match local development.
 
 name: ci
 
 on: [push, pull_request]
 
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
+  build:
+    name: build (${{ matrix.os }})
+    strategy:
+      # Report every platform, not just the first failure.
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            shell: bash
+          # pwsh on purpose: a bash/MSYS shell makes xmake detect the
+          # msys platform, which then compiles packages with -fPIC
+          # against the MSVC target and fails.
+          - os: windows-2022
+            shell: pwsh
+          - os: macos-14
+            shell: bash
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     env:
       # xmake's default downloader (aria2 1.37) rejects xmake's flag set;
       # curl works everywhere (see the 2026-11-02 note in project memory).
-      XMAKE_DOWNLOADER: curl
-    steps:
-      - uses: actions/checkout@v4
-      - uses: xmake-io/github-action-setup-xmake@v1
-        with:
-          xmake-version: 3.1.2
-      - name: Cache xmake packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.xmake/packages
-          key: xmake-pkg-${{ runner.os }}-v1
-      # The tree-sitter grammar packages regenerate their parser from
-      # grammar.json when built from source, which needs the CLI.
-      - name: Install tree-sitter CLI
-        run: npm install -g tree-sitter-cli
-      - name: Build
-        run: |
-          xmake f -y
-          xmake -y
-      - name: Test
-        run: xmake test -y
-  windows:
-    runs-on: windows-2022
-    env:
-      XMAKE_DOWNLOADER: curl
-    # Default pwsh on purpose: a bash/MSYS shell makes xmake detect the
-    # msys platform, which then compiles packages with -fPIC against the
-    # MSVC target and fails.
-    steps:
-      - uses: actions/checkout@v4
-      - uses: xmake-io/github-action-setup-xmake@v1
-        with:
-          xmake-version: 3.1.2
-      - name: Cache xmake packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.xmake/packages
-          key: xmake-pkg-${{ runner.os }}-v1
-      # The tree-sitter grammar packages regenerate their parser from
-      # grammar.json when built from source, which needs the CLI.
-      - name: Install tree-sitter CLI
-        run: npm install -g tree-sitter-cli
-      - name: Build
-        run: |
-          xmake f -y
-          xmake -y
-      - name: Test
-        run: xmake test -y
-  macos:
-    runs-on: macos-14
-    env:
       XMAKE_DOWNLOADER: curl
     steps:
       - uses: actions/checkout@v4

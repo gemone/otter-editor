@@ -55,6 +55,16 @@ static_assert(key::f_key(24) == SDLK_F24);
 
 namespace {
 
+// SDL_GetPlatform() names the platform this binary was built for; it is
+// fixed for the process lifetime.
+bool is_macos() {
+  static const bool macos = [] {
+    const char *p = SDL_GetPlatform();
+    return p != nullptr && std::strcmp(p, "macOS") == 0;
+  }();
+  return macos;
+}
+
 // SDL's KMOD_* bits into the key module's compact mask.
 std::uint8_t mod_mask(SDL_Keymod mod) {
   return static_cast<std::uint8_t>(
@@ -109,13 +119,7 @@ std::string clipboard_text() {
 
 std::uint32_t ticks_ms() { return SDL_GetTicks(); }
 
-bool composes_alt() {
-  static const bool macos = [] {
-    const char *p = SDL_GetPlatform();
-    return p != nullptr && std::strcmp(p, "macOS") == 0;
-  }();
-  return macos;
-}
+bool composes_alt() { return is_macos(); }
 
 bool set_clipboard_text(std::string_view text) {
   return SDL_SetClipboardText(std::string(text).c_str());
@@ -137,11 +141,8 @@ bool debug_keys() {
 // ctrl (bindings see ctrl; explicit super bindings would need ctrl+super
 // pressed, which stays untouched).
 void fold_super_into_ctrl(Event &e) {
-  static const bool macos = [] {
-    const char *p = SDL_GetPlatform();
-    return p != nullptr && std::strcmp(p, "macOS") == 0;
-  }();
-  if (!macos || !(e.key_mods & key::mod_super) || (e.key_mods & key::mod_ctrl))
+  if (!is_macos() || !(e.key_mods & key::mod_super) ||
+      (e.key_mods & key::mod_ctrl))
     return;
   e.key_mods =
       static_cast<std::uint8_t>((e.key_mods & ~key::mod_super) | key::mod_ctrl);

@@ -5,10 +5,10 @@ target("otter")
     set_languages("c++23")
     add_deps("app", "syntax")
     add_files("$(projectdir)/src/main.cpp")
-    -- tree-sitter headers ride in through app.h -> syntax/syntax.h; the
-    -- package must be declared here or the include only resolves where a
-    -- system tree-sitter exists (Linux CI/dev), not on Windows/macOS.
-    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont", "tree-sitter")
+    -- tree-sitter headers ride in through app/syntax, which export the
+    -- package as public usage (see xmake/targets/ui.lua and text.lua);
+    -- declaring it again here would mask a broken propagation.
+    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont")
     -- grammar packages derive from the manifest (single source of truth)
     for _, g in ipairs(grammar_manifest()) do
         add_packages("tree-sitter-" .. g.name)

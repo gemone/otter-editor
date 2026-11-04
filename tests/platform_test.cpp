@@ -21,21 +21,14 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Empty value means unset (matches the implementations' semantics).
-#ifdef _WIN32
-// UCRT: an empty value in _putenv_s removes the variable; it also
-// mirrors into the process env block our W-API reads.
-void set_env(const char *name, const std::string &value) {
-  ::_putenv_s(name, value.c_str());
-}
-#else
+// Empty value means unset (matches the implementations' semantics); the
+// platform split lives in env_helper.
 void set_env(const char *name, const std::string &value) {
   if (value.empty())
-    ::unsetenv(name);
+    otter::test::unset_env_var(name);
   else
-    ::setenv(name, value.c_str(), 1);
+    otter::test::set_env_var(name, value.c_str());
 }
-#endif
 
 // Unset every variable either implementation reads, so cases cannot
 // leak into each other.
@@ -126,6 +119,14 @@ TEST_CASE("ensure_dir accepts an existing directory and rejects a file") {
   fs::remove_all(base);
 }
 
+// Same shape on every platform: no base anywhere means the empty path.
+TEST_CASE("no usable base returns the empty path") {
+  reset_env();
+  CHECK(otter::platform::config_dir().empty());
+  CHECK(otter::platform::data_dir().empty());
+  CHECK(otter::platform::cache_dir().empty());
+}
+
 // -- posix shapes (Linux + macOS, one XDG implementation) -------------------
 
 #ifndef _WIN32
@@ -158,13 +159,6 @@ TEST_CASE("empty-string env values count as unset") {
         fs::path{kHome} / ".local/share" / "otter");
 }
 
-TEST_CASE("no usable base returns the empty path") {
-  reset_env();
-  CHECK(otter::platform::config_dir().empty());
-  CHECK(otter::platform::data_dir().empty());
-  CHECK(otter::platform::cache_dir().empty());
-}
-
 #else
 
 TEST_CASE("APPDATA decides the config base") {
@@ -178,13 +172,6 @@ TEST_CASE("LOCALAPPDATA decides data; cache nests under otter") {
   set_env("LOCALAPPDATA", kBase);
   CHECK(otter::platform::data_dir() == fs::path{kBase} / "otter");
   CHECK(otter::platform::cache_dir() == fs::path{kBase} / "otter" / "cache");
-}
-
-TEST_CASE("no usable base returns the empty path") {
-  reset_env();
-  CHECK(otter::platform::config_dir().empty());
-  CHECK(otter::platform::data_dir().empty());
-  CHECK(otter::platform::cache_dir().empty());
 }
 
 #endif

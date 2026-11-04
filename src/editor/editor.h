@@ -103,6 +103,10 @@ public:
   // P: paste char-wise before the caret / line-wise a line above
   // (the mirror of paste_after; line-wise text still rides its start).
   bool paste_before(std::string_view text);
+  // Paste at the caret as one standalone undo step (the clipboard
+  // command): trailing newlines are ordinary characters here, unlike
+  // paste_before/paste_after which read them as line-wise text.
+  bool paste(std::string_view text);
   // J: join the next line into this one (the newline and its leading
   // blanks go; one space separates the halves unless one side ends/starts
   // with blank). A final-line join is a no-op.

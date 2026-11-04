@@ -13,6 +13,10 @@
 #include <iterator>
 #include <string>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 using otter::file::File_session;
 
 namespace {
@@ -60,6 +64,23 @@ TEST_CASE("save and save_as write atomically and leave no temp behind") {
   File_session fresh;
   CHECK_THROWS(fresh.save("x")); // no path yet: save_as required
 }
+
+#ifndef _WIN32
+TEST_CASE("save preserves the target file's permissions") {
+  const std::string path = otter::test::temp_path("otter_fs_mode.txt");
+  std::remove(path.c_str());
+
+  File_session s;
+  s.save_as(path, "one\n");
+  REQUIRE(::chmod(path.c_str(), 0600) == 0);
+
+  s.save("two\n"); // tmp + rename must keep the original mode
+  struct stat st{};
+  REQUIRE(::stat(path.c_str(), &st) == 0);
+  CHECK((st.st_mode & 0777) == 0600);
+  std::remove(path.c_str());
+}
+#endif
 
 TEST_CASE("display_name: untitled and both separators") {
   File_session s;

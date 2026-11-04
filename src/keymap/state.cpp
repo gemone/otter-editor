@@ -32,21 +32,35 @@ void StateRegistry::switch_to(const std::string &name) {
   // this function reassigns (the reference would flip to the outgoing
   // state's name mid-flight and reinstall it)
   const std::string target = name;
-  const auto it = states_.find(target);
-  if (it == states_.end())
+  if (!states_.contains(target))
     throw std::invalid_argument("unknown state: " + target);
   if (target == active_name_)
     return; // idempotent: no exit/enter churn
 
-  if (State *cur = active()) {
-    if (cur->on_exit)
-      cur->on_exit();
-    cur->keymap.reset_pending(); // a half-typed sequence dies with the mode
-  }
   previous_name_ = active_name_;
+  // Clear the active name and copy the hooks out BEFORE running them: an
+  // on_exit may register (rehash) or remove states, which invalidates any
+  // State pointer or iterator held across the call.
+  if (!active_name_.empty()) {
+    const auto cur = states_.find(active_name_);
+    if (cur != states_.end()) {
+      std::function<void()> exit_hook = cur->second.on_exit;
+      cur->second.keymap.reset_pending(); // a half-typed sequence dies here
+      active_name_.clear();
+      if (exit_hook)
+        exit_hook();
+    } else {
+      active_name_.clear(); // registry already lost it: nothing to exit
+    }
+  }
+  // Re-find: a hook may have added states (rehash) or removed the target.
+  const auto it = states_.find(target);
+  if (it == states_.end())
+    return; // the outgoing hook removed it: stay in no state
+  std::function<void()> enter_hook = it->second.on_enter;
   active_name_ = target;
-  if (it->second.on_enter)
-    it->second.on_enter();
+  if (enter_hook)
+    enter_hook();
 }
 
 void StateRegistry::switch_back() {
@@ -57,13 +71,18 @@ void StateRegistry::switch_back() {
 }
 
 void StateRegistry::switch_to_none() {
-  if (State *cur = active()) {
-    if (cur->on_exit)
-      cur->on_exit();
-    cur->keymap.reset_pending();
-  }
-  previous_name_ = active_name_;
-  active_name_.clear();
+  const std::string outgoing = active_name_;
+  previous_name_ = outgoing;
+  active_name_.clear(); // before the hook: it may rehash or remove states
+  if (outgoing.empty())
+    return;
+  const auto cur = states_.find(outgoing);
+  if (cur == states_.end())
+    return;
+  std::function<void()> exit_hook = cur->second.on_exit;
+  cur->second.keymap.reset_pending();
+  if (exit_hook)
+    exit_hook();
 }
 
 State *StateRegistry::active() {

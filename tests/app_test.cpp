@@ -18,8 +18,14 @@
 #include "sdl/sdl.h"
 
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <string>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using otter::app::App;
 using otter::sdl::Key;
@@ -435,6 +441,71 @@ TEST_CASE("load_file replaces the document and skips the demo seed") {
   CHECK_FALSE(
       app2.load_file(otter::test::temp_path("otter_no_such_file_zz.txt")));
 }
+
+TEST_CASE("load_file refuses to replace a dirty buffer") {
+  REQUIRE(g_dummy_env);
+  const std::string path_a = otter::test::temp_path("otter_dirty_load_a.txt");
+  const std::string path_b = otter::test::temp_path("otter_dirty_load_b.txt");
+  {
+    std::ofstream out(path_a, std::ios::binary);
+    out << "alpha\n";
+  }
+  {
+    std::ofstream out(path_b, std::ios::binary);
+    out << "beta\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path_a));
+  otter::sdl::push_text_input("X"); // dirty
+  push_forget();                    // leave, discarding the edit
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.document().modified());
+
+  const std::string before = full_text(app.document());
+  CHECK(before == "Xalpha\n");
+  CHECK_FALSE(app.load_file(path_b)); // the dirty buffer is not replaced
+  CHECK(full_text(app.document()) == before);
+}
+
+#ifndef _WIN32
+TEST_CASE("a failed save keeps the document dirty and the file intact") {
+  REQUIRE(g_dummy_env);
+  if (::geteuid() == 0)
+    return; // root ignores the directory mode: the write cannot fail
+
+  const std::string dir = otter::test::temp_path("otter_save_fail_dir");
+  std::filesystem::create_directories(dir);
+  ::chmod(dir.c_str(), 0700); // reset a mode a previous run may have left
+  const std::string path = dir + "/file.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "original\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(::chmod(dir.c_str(), 0500) == 0); // the tmp file cannot be created
+  struct Restore {
+    std::string dir;
+    ~Restore() { ::chmod(dir.c_str(), 0700); }
+  } guard{dir};
+
+  otter::sdl::push_text_input("X"); // dirty
+  push_save();                      // C-x C-s: the write fails
+  push_forget();                    // quit, discarding the unsaved edit
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.document().modified());
+  std::string on_disk;
+  {
+    std::ifstream in(path, std::ios::binary);
+    std::getline(in, on_disk);
+  }
+  CHECK(on_disk == "original");
+  CHECK_FALSE(std::ifstream(path + ".tmp").good());
+}
+#endif
 
 TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
   REQUIRE(g_dummy_env);

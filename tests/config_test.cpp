@@ -10,7 +10,6 @@
 #include "key/key.h"
 #include "sdl/sdl.h"
 
-#include <cstdlib>
 #include <fstream>
 #include <string>
 
@@ -38,6 +37,14 @@ std::string bound_command(App &app, const char *seq) {
     return "";
   const auto *cmd = app.commands().get(*id);
   return cmd ? cmd->name : "?";
+}
+
+// macOS composes Option chords into text (Option+x emits "≈"): mirror the
+// platform so the app's swallow flag eats the right event.
+void push_alt_x() {
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  if (otter::sdl::composes_alt())
+    otter::sdl::push_text_input("≈");
 }
 
 } // namespace
@@ -181,6 +188,100 @@ error("intentional failure")
   CHECK(otter::key::format_key(otter::key::leader_key()) == "<space>");
   // the editor still dispatches: ctrl-a (default move_line_start) resolves
   CHECK(bound_command(app, "ctrl-a") == "move_line_start");
+}
+
+TEST_CASE("rollback survives the active state being removed") {
+  REQUIRE(g_dummy_env);
+  App app;
+  // any active state works; a self-defined one keeps this test free of
+  // the plugin file the app tests ship next to their binary
+  const std::string setup = write_config("state_setup", R"lua(
+otter.state.define("rollback_target", { q = "exit_state" })
+otter.state.switch("rollback_target")
+)lua");
+  REQUIRE(app.load_config(setup));
+  REQUIRE(app.states().active_name() == "rollback_target");
+
+  const std::string path = write_config("state_removed", R"lua(
+otter.state.remove("rollback_target")
+error("intentional failure")
+)lua");
+  bool loaded = true;
+  CHECK_NOTHROW(loaded = app.load_config(path));
+  CHECK_FALSE(loaded);
+  // the removal stands (rollback restores bindings, not deletions), and
+  // the registry must be consistent: no active state may dangle
+  CHECK(app.states().find("rollback_target") == nullptr);
+  CHECK(app.states().active() == nullptr);
+}
+
+TEST_CASE("rollback survives an on_exit hook that throws") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const std::string path = write_config("hook_errors", R"lua(
+otter.state.define("fragile", {
+  on_exit = function() error("exit boom") end,
+})
+otter.state.switch("fragile")
+error("intentional failure")
+)lua");
+  bool loaded = true;
+  CHECK_NOTHROW(loaded = app.load_config(path));
+  CHECK_FALSE(loaded);
+  // the rest of the rollback still ran: the script-added state is gone
+  CHECK(app.states().find("fragile") == nullptr);
+  CHECK(app.states().active() == nullptr);
+}
+
+TEST_CASE("command settings: visible_in_which_key is stored") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const std::string path = write_config("which_key_hidden", R"lua(
+otter.command.register("hidden_helper", {
+    description = "prefix helper",
+    visible_in_which_key = false,
+    handler = function() end,
+})
+otter.command.register("shown_helper", { handler = function() end })
+otter.keymap.bind({ ["ctrl-g"] = {
+    h = "hidden_helper",
+    s = "shown_helper",
+} })
+)lua");
+  REQUIRE(app.load_config(path));
+
+  const auto *hidden = app.commands().find_by_name("hidden_helper");
+  REQUIRE(hidden != nullptr);
+  CHECK_FALSE(hidden->visible_in_which_key);
+  const auto *shown = app.commands().find_by_name("shown_helper");
+  REQUIRE(shown != nullptr);
+  CHECK(shown->visible_in_which_key);
+  // both keys are bound under the shared prefix; the panel filters at draw
+  CHECK(
+      app.base_keymap().lookup(otter::key::parse_seq("ctrl-g h")).has_value());
+  CHECK(
+      app.base_keymap().lookup(otter::key::parse_seq("ctrl-g s")).has_value());
+}
+
+TEST_CASE("mx filter: an empty table is a real empty result") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const std::string path = write_config("mx_empty", R"lua(
+otter.command.register("aaa_first", {
+    handler = function() otter.command.unregister("save_file") end,
+})
+otter.mx.set_filter(function(query, all) return {} end)
+)lua");
+  REQUIRE(app.load_config(path));
+
+  // With the old all-fallback, Enter would run the first command of the
+  // full list ("aaa_first" sorts first) and its side effect would fire.
+  push_alt_x();
+  otter::sdl::push_text_input("anything");
+  otter::sdl::push_key(otter::sdl::Key::enter);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.commands().find_by_name("save_file") != nullptr);
 }
 
 TEST_CASE("config knobs: which-key settings take effect") {

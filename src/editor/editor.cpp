@@ -206,6 +206,7 @@ bool Editor::on_click(std::size_t byte_offset, bool extend) {
     }
   } else {
     selecting_ = false;
+    linewise_ = false; // a plain click starts a charwise (empty) mark
   }
   place_cursor(cursor_, doc_, byte_offset);
   if (!selecting_)
@@ -238,16 +239,20 @@ bool Editor::on_double_click(std::size_t byte_offset) {
   anchor_.set(line, doc_.byte_to_char(ls + b) - line_char0);
   place_cursor(cursor_, doc_, ls + e);
   selecting_ = true;
+  linewise_ = false; // a word run is charwise, even after a line mark
   return true;
 }
 
 bool Editor::on_triple_click(std::size_t byte_offset) {
   close_group();
-  const auto [line, col] = doc_.offset_to_line_col(byte_offset);
-  const auto [start, next] = line_span(doc_, line); // '\n' included on
-  anchor_.set(line, 0);                             // purpose: deleting
-  place_cursor(cursor_, doc_, next);                // the selection kills
-  selecting_ = true;                                // the whole line
+  const std::size_t line = doc_.offset_to_line_col(byte_offset).first;
+  anchor_.set(line, 0); // the current line is marked whole
+  // linewise rounding spans the anchor/caret LINES, so the caret parks on
+  // this line's own end — placing it on the next line would double the
+  // selection. The '\n' joins the range inside selection_range.
+  place_cursor(cursor_, doc_, line_end_of(doc_, line));
+  selecting_ = true;
+  linewise_ = true; // triple = whole lines
   return true;
 }
 
@@ -372,6 +377,7 @@ void Editor::begin_move(bool extend) {
     }
   } else {
     selecting_ = false;
+    linewise_ = false; // a plain move drops the line mark's rounding
   }
 }
 
@@ -587,6 +593,15 @@ bool Editor::yank_line(std::string &out) {
   return true;
 }
 
+bool Editor::paste(std::string_view text) {
+  if (text.empty())
+    return false; // nothing pasted: the typing burst keeps running
+  close_group();  // the paste is its own undo step, never a typing merge
+  const bool ok = on_text_input(text);
+  close_group(); // ...and typing after it starts a fresh group
+  return ok;
+}
+
 bool Editor::paste_after(std::string_view text) {
   if (text.empty())
     return false;
@@ -595,12 +610,19 @@ bool Editor::paste_after(std::string_view text) {
     return on_text_input(text); // char-wise: replace selection at the caret
   // line-wise: open a line below and paste; the caret rides its start
   const std::size_t line = cursor_.line();
-  const std::size_t at = line + 1 < doc_.line_count()
-                             ? doc_.byte_offset_of_line(line + 1)
-                             : doc_.byte_length();
-  record(true, at, std::string(text));
-  doc_.insert(at, text);
-  place_cursor(cursor_, doc_, at);
+  const bool last_line = line + 1 >= doc_.line_count();
+  const std::size_t at =
+      last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
+  // a final line without its '\n' would glue the paste onto it: open the
+  // line first, then the text, in one recorded insert
+  std::string payload(text);
+  const bool needs_break =
+      last_line && doc_.byte_offset_of_line(line) < doc_.byte_length();
+  if (needs_break)
+    payload.insert(0, "\n");
+  record(true, at, payload);
+  doc_.insert(at, payload);
+  place_cursor(cursor_, doc_, at + (needs_break ? 1 : 0));
   collapse();
   close_group();
   return true;
@@ -658,13 +680,11 @@ std::pair<std::size_t, std::size_t> Editor::selection_range() const {
     return {cursor_.byte_offset(doc_), cursor_.byte_offset(doc_)};
   if (linewise_) {
     // whole lines from the anchor's line through the caret's line,
-    // trailing newline included (Vd deletes the lines, Vy copies them)
-    // minmax would return references to the temporaries anchor_.line()
-    // and cursor_.line() hand back; materialize before ordering.
-    const std::size_t a = anchor_.line();
-    const std::size_t c = cursor_.line();
-    const std::size_t lo = std::min(a, c);
-    const std::size_t hi = std::max(a, c);
+    // trailing newline included (Vd deletes the lines, Vy copies them).
+    // Braced: the initializer_list overload returns values, while the
+    // two-iterator minmax would return references to the line()
+    // temporaries.
+    const auto [lo, hi] = std::minmax({anchor_.line(), cursor_.line()});
     return {line_span(doc_, lo).first, line_span(doc_, hi).second};
   }
   const std::size_t a = anchor_.byte_offset(doc_);

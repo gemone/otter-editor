@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -130,11 +129,8 @@ int App::run() {
   // built-in plugins ship next to the executable and load FIRST, so the
   // user's init.lua overrides anything they define (OTTER_NO_PLUGIN is
   // the test escape; a missing file means the pure-Emacs baseline)
-  if (!platform::env_var("OTTER_NO_PLUGIN")) {
-    const std::string plugin = sdl::base_path() + "modal_vim.lua";
-    if (std::ifstream probe(plugin, std::ios::binary); probe)
-      load_plugin(plugin);
-  }
+  if (!platform::env_var("OTTER_NO_PLUGIN"))
+    load_plugin(sdl::base_path() + "modal_vim.lua");
   // the user's init.lua mutates the same keymaps the defaults loaded
   // into (failures roll back inside; OTTER_NO_CONFIG is the test escape)
   if (!platform::env_var("OTTER_NO_CONFIG")) {
@@ -186,6 +182,11 @@ int App::run() {
 }
 
 bool App::load_file(const std::string &path) {
+  // replacing the buffer would silently discard unsaved work
+  if (doc_dirty()) {
+    status_notice_ = "Unsaved changes — save or M-x quit_forget first";
+    return false;
+  }
   std::string content;
   try {
     content = session_.load(path);
@@ -198,12 +199,12 @@ bool App::load_file(const std::string &path) {
   viewport_.drop_all();
   editor_.reset();
   caret_line_ = static_cast<std::size_t>(-1); // force a caret re-measure
+  // the old grammar must not parse the new content while set_text streams
+  // its change events; the extension-selected grammar opens afterwards
+  syntax_.close();
   doc_.set_text(content);
-  // re-parse with the language selected by extension (no grammar -> off)
   const auto lang = syntax::language_for_path(path);
-  if (lang.empty())
-    syntax_.close();
-  else
+  if (!lang.empty())
     syntax_.open(lang, doc_);
   status_notice_.clear();
   update_title();
@@ -493,10 +494,18 @@ void App::draw_which_key(float line_h) {
   const keymap::Keymap *km = pending_keymap();
   if (!km || !km->has_pending())
     return;
-  const auto cands = km->candidates(km->pending());
+  auto cands = km->candidates(km->pending());
+  // commands can hide from the panel (visible_in_which_key=false); a
+  // prefix-only candidate has no command and always shows
+  const auto hidden = [this](const keymap::Keymap::Candidate &c) {
+    if (!c.command)
+      return false;
+    const command::Command *cmd = commands_.get(*c.command);
+    return cmd != nullptr && !cmd->visible_in_which_key;
+  };
+  cands.erase(std::remove_if(cands.begin(), cands.end(), hidden), cands.end());
   if (cands.empty())
     return;
-  const float win_w = static_cast<float>(window_->size().first);
   const float panel_h = static_cast<float>(cands.size()) * line_h + 8.0f;
   const float panel_y = layout_.status_top - panel_h - 4.0f;
   backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, panel_h, kPanelBg);
@@ -799,7 +808,7 @@ void App::setup_keymap() {
                   sdl::set_clipboard_text(text);
               });
   add_command("paste", "Paste the clipboard at the caret", "clipboard",
-              [this] { editor_.on_text_input(sdl::clipboard_text()); });
+              [this] { editor_.paste(sdl::clipboard_text()); });
   add_command("yank_line", "Copy the current line to the clipboard",
               "clipboard", [this] {
                 std::string text;

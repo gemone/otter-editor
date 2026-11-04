@@ -43,7 +43,11 @@ std::vector<std::filesystem::path> candidate_roots(const char *env_name) {
   if (!ec)
     roots.push_back(exe.parent_path());
 #endif
-  roots.emplace_back(std::filesystem::current_path());
+  // a deleted cwd makes current_path throw; the other roots still serve
+  std::error_code cwd_ec;
+  const auto cwd = std::filesystem::current_path(cwd_ec);
+  if (!cwd_ec)
+    roots.push_back(cwd);
   return roots;
 }
 
@@ -86,6 +90,14 @@ Grammar::~Grammar() {
 }
 
 bool Grammar::load(std::string_view name) {
+  // a reload replaces the previous grammar: drop its dlopen handle (and
+  // stale language) before anything else can fail and leave it dangling
+  if (handle_) {
+    lib_close(handle_);
+    handle_ = nullptr;
+  }
+  language_ = nullptr;
+
   // Embedded grammars win (default mode); the shared-library path below is
   // the fallback for languages not compiled in.
   if (const TSLanguage *builtin = builtin_grammar(name)) {
@@ -129,6 +141,12 @@ Syntax_engine::~Syntax_engine() {
 
 bool Syntax_engine::open(std::string_view lang, const document::Document &doc) {
   close();
+  // close() drops the tree and query but keeps the parser for reuse; a new
+  // language needs its own parser, so the old one must go first
+  if (parser_) {
+    ts_parser_delete(parser_);
+    parser_ = nullptr;
+  }
   if (!grammar_.load(lang))
     return false;
 

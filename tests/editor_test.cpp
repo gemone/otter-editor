@@ -323,6 +323,28 @@ TEST_CASE("selection: triple click grabs the whole line") {
   CHECK(editor.selection_range().second == 11);
 }
 
+TEST_CASE("selection: a plain move after V drops the line rounding") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "one two\nthree\n");
+  editor.select_line();
+  CHECK(editor.selection_range() ==
+        std::pair<std::size_t, std::size_t>(0, 8)); // whole line 0
+  editor.on_key_action(Key_action::right);          // plain move collapses
+  editor.on_key_action(Key_action::right, /*extend=*/true);
+  CHECK(editor.selection_range() ==
+        std::pair<std::size_t, std::size_t>(1, 2)); // charwise, not lines
+}
+
+TEST_CASE("selection: double click after V picks the word, not the line") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha beta\n");
+  editor.select_line();
+  editor.on_double_click(7); // inside "beta"
+  CHECK(editor.selection_range() == std::pair<std::size_t, std::size_t>(6, 10));
+}
+
 TEST_CASE("selection: reset drops everything") {
   Document doc;
   Editor editor(doc);
@@ -653,6 +675,43 @@ TEST_CASE("yank_line copies with the newline, paste_after is line-wise") {
   std::string tail;
   CHECK(editor.yank_line(tail));
   CHECK(tail == "two");
+}
+
+TEST_CASE("line-wise paste after a final line without newline opens it") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "a\nb");
+  editor.on_click(0);
+  std::string line;
+  REQUIRE(editor.yank_line(line));
+  REQUIRE(line == "a\n");
+  editor.on_click(2); // line 1, the final line without its newline
+  CHECK(editor.paste_after(line));
+  compare(editor, "a\nb\na\n", 4); // caret at the pasted line's start
+}
+
+TEST_CASE("paste is its own undo step") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("abc");
+  CHECK(editor.paste("XYZ"));
+  compare(editor, "abcXYZ", 6);
+
+  editor.on_text_input("def"); // typing after a paste starts fresh
+  CHECK(editor.undo());        // only "def" went
+  compare(editor, "abcXYZ", 6);
+  CHECK(editor.undo()); // then the paste, not the preceding burst
+  compare(editor, "abc", 3);
+}
+
+TEST_CASE("an empty paste does not split the typing burst") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("ab");
+  CHECK_FALSE(editor.paste(""));
+  editor.on_text_input("cd");
+  CHECK(editor.undo()); // one burst: "ab" and "cd" go together
+  compare(editor, "", 0);
 }
 
 TEST_CASE("char-wise paste replaces the selection at the caret") {

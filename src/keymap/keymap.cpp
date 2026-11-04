@@ -129,20 +129,6 @@ Keymap::Result Keymap::feed(const key::Key &k) {
   return {Status::not_found, 0, 0};
 }
 
-std::optional<command::CommandId> Keymap::resolve_on_timeout() const {
-  const Node *node = &root_;
-  std::optional<command::CommandId> deepest;
-  for (const key::Key &p : pending_) {
-    const auto it = node->children.find(key_hash(p));
-    if (it == node->children.end())
-      break;
-    node = it->second.get();
-    if (node->command)
-      deepest = node->command;
-  }
-  return deepest;
-}
-
 std::vector<Keymap::Candidate>
 Keymap::candidates(std::span<const key::Key> prefix) const {
   std::vector<Candidate> out;

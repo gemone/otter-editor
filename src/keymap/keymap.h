@@ -49,10 +49,6 @@ public:
   bool has_pending() const { return !pending_.empty(); }
   const key::KeySequence &pending() const { return pending_; }
 
-  // Longest-prefix command along the pending path (timeout resolution):
-  // the binding of "g" when "g" and "g g" both exist and "g g" stalled.
-  std::optional<command::CommandId> resolve_on_timeout() const;
-
   // which-key data: the keys that continue `prefix`, with their immediate
   // command (if the child node is a leaf binding) and how many deeper
   // bindings hang below it. Sorted by key for a stable panel.

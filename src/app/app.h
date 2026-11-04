@@ -41,7 +41,8 @@ public:
   int run();
 
   // Replace the document with a file's bytes (the demo seed is skipped
-  // when the document is non-empty). False + log when unreadable.
+  // when the document is non-empty). False + notice when unsaved changes
+  // would be discarded or the file is unreadable.
   bool load_file(const std::string &path);
 
   // Text state (status display and tests read through these).

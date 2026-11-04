@@ -266,7 +266,12 @@ void take_snapshot(Binder &b, Snapshot &s) {
 }
 
 void restore_snapshot(Binder &b, const Snapshot &s) {
-  b.states.switch_to_none();
+  try {
+    b.states.switch_to_none();
+  } catch (const std::exception &) {
+    // an on_exit that throws must not abort the rest of the rollback;
+    // switch_to_none already cleared the active name before the hook ran
+  }
 
   // commands: whatever holds a snapshotted name now is dropped, the
   // snapshot goes back under its ORIGINAL id — bindings keep working
@@ -309,7 +314,9 @@ void restore_snapshot(Binder &b, const Snapshot &s) {
     b.aliases.alias(name, key::format_seq(seq), /*override=*/true);
   key::set_leader(s.leader);
 
-  if (!s.active_state.empty())
+  // the broken script may have removed the state that was active before it
+  // ran; switching to a corpse would throw out of the rollback path
+  if (!s.active_state.empty() && b.states.find(s.active_state) != nullptr)
     b.states.switch_to(s.active_state);
 }
 
@@ -541,14 +548,16 @@ void Binder::register_api() {
           const sol::protected_function_result r = f(query, in);
           if (!r.valid())
             return all; // a broken filter falls back to the default search
-          sol::table out = r;
+          if (r.get_type() != sol::type::table)
+            return all; // a non-table result cannot filter: default search
+          const sol::table out = r;
           std::vector<const command::Command *> filtered;
           for (std::size_t i = 1; i <= out.size(); ++i) {
             const sol::object o = out.get<sol::object>(i);
             if (o.is<const command::Command *>())
               filtered.push_back(o.as<const command::Command *>());
           }
-          return filtered.empty() ? all : filtered;
+          return filtered; // an empty table means "nothing matches"
         });
   });
   mx.set_function("set_max_visible",
@@ -578,7 +587,14 @@ bool Config::load(const std::string &path) {
 
   const sol::error err = result;
   last_error_ = err.what();
-  restore_snapshot(b, snap);
+  // Rollback is the last line of defense: a hook that throws while being
+  // restored must not escape (it would take the editor down with the
+  // broken script). Best effort — report it and keep the state we have.
+  try {
+    restore_snapshot(b, snap);
+  } catch (const std::exception &e) {
+    last_error_ += std::string("\nrollback: ") + e.what();
+  }
   return false;
 }
 

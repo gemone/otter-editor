@@ -1,6 +1,6 @@
 // The prefix tree and the state registry: single/multi-key dispatch,
-// prefix ambiguity (_self), timeout resolution, candidates (which-key
-// data), command removal, and modal switching with pending cleanup.
+// prefix ambiguity (_self), candidates (which-key data), command removal,
+// and modal switching with pending cleanup.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
@@ -77,18 +77,16 @@ TEST_CASE("distinct modifier sets are distinct bindings") {
         otter::keymap::Keymap::Status::not_found);
 }
 
-TEST_CASE("prefix ambiguity: _self bindings, timeout, prefix-fire retry") {
+TEST_CASE("prefix ambiguity: _self bindings and prefix-fire retry") {
   otter::keymap::Keymap km;
   km.bind(seq("g"), 1);   // goto-line on the bare prefix
   km.bind(seq("g g"), 2); // doc start
   km.bind(seq("g d"), 3); // definition
   km.bind(seq("x"), 4);   // an unrelated single key
 
-  // "g" stalls (children exist) -> pending; timeout resolves to the
-  // node's own command
+  // "g" stalls (children exist) -> pending
   CHECK(km.feed(otter::key::Key{'g'}).status ==
         otter::keymap::Keymap::Status::pending);
-  CHECK(km.resolve_on_timeout().value() == 1);
   km.reset_pending();
 
   // g g completes the deeper binding
@@ -104,18 +102,6 @@ TEST_CASE("prefix ambiguity: _self bindings, timeout, prefix-fire retry") {
   CHECK(gx.status == otter::keymap::Keymap::Status::matched);
   CHECK(gx.command == 4);
   CHECK_FALSE(km.has_pending());
-}
-
-TEST_CASE("resolve_on_timeout picks the deepest command on the path") {
-  otter::keymap::Keymap km;
-  km.bind(seq("d"), 10);
-  km.bind(seq("d d"), 11);
-  km.bind(seq("d d d"), 12);
-  km.feed(otter::key::Key{'d'});
-  km.feed(otter::key::Key{'d'});
-  CHECK(km.resolve_on_timeout().value() == 11); // d d, not d
-  km.reset_pending();
-  CHECK_FALSE(km.resolve_on_timeout().has_value());
 }
 
 TEST_CASE("candidates list the keys continuing a prefix") {
@@ -267,6 +253,60 @@ TEST_CASE("unregistering the active state exits it first") {
   CHECK(exited);
   CHECK(reg.active() == nullptr);
   CHECK_FALSE(reg.unregister_state("a"));
+}
+
+TEST_CASE("state hooks may mutate the registry while switching") {
+  StateRegistry reg;
+  State normal;
+  normal.name = "normal";
+  normal.on_exit = [&] {
+    State extra;
+    extra.name = "extra";
+    reg.register_state(std::move(extra)); // forces a rehash under the switch
+  };
+  State self;
+  self.name = "self";
+  bool self_exit = false;
+  self.on_exit = [&] {
+    self_exit = true;
+    reg.unregister_state("self"); // removes itself while exiting
+  };
+  State target;
+  target.name = "target";
+  reg.register_state(std::move(normal));
+  reg.register_state(std::move(self));
+  reg.register_state(std::move(target));
+
+  reg.switch_to("normal");
+  reg.switch_to("target"); // normal's exit adds a state (rehash)
+  REQUIRE(reg.active() != nullptr);
+  CHECK(reg.active()->name == "target");
+  CHECK(reg.find("extra") != nullptr);
+
+  reg.switch_to("self");
+  reg.switch_to("target"); // self's exit removes its own State
+  CHECK(self_exit);
+  CHECK(reg.find("self") == nullptr);
+  REQUIRE(reg.active() != nullptr);
+  CHECK(reg.active()->name == "target");
+  CHECK(reg.previous_mode() == "self");
+
+  // switch_to_none runs the same hook dance
+  State boom;
+  boom.name = "boom";
+  bool boom_exit = false;
+  boom.on_exit = [&] {
+    boom_exit = true;
+    State late;
+    late.name = "late";
+    reg.register_state(std::move(late));
+  };
+  reg.register_state(std::move(boom));
+  reg.switch_to("boom");
+  reg.switch_to_none();
+  CHECK(boom_exit);
+  CHECK(reg.active() == nullptr);
+  CHECK(reg.find("late") != nullptr);
 }
 
 TEST_CASE("transfer_binding moves a binding with a modified first key") {

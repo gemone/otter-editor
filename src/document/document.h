@@ -145,11 +145,6 @@ private:
   Change_listener listener_;
   bool in_listener_ = false;
   bool modified_ = false;
-
-  struct Marker {
-    std::size_t byte_offset;
-  };
-  std::vector<Marker> markers_;
 };
 
 } // namespace otter::document

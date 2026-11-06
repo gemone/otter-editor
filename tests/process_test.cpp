@@ -1,0 +1,301 @@
+#define DOCTEST_CONFIG_IMPLEMENT
+
+#include "doctest.h"
+
+#include "env_helper.h"
+#include "platform/config.h"
+#include "process/process.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+// The test binary doubles as the child: these modes run before doctest so
+// the parent exercises a real process on both platforms. Raw fd I/O, not
+// stdio: fread would block until its buffer fills, so a short write from
+// the parent would never be echoed back.
+int echo_child(bool with_stderr, int exit_code) {
+#ifdef _WIN32
+  const int in_fd = ::_fileno(stdin);
+  const int out_fd = ::_fileno(stdout);
+  (void)::_setmode(in_fd, _O_BINARY);
+  (void)::_setmode(out_fd, _O_BINARY);
+  (void)::_setmode(::_fileno(stderr), _O_BINARY);
+#else
+  const int in_fd = STDIN_FILENO;
+  const int out_fd = STDOUT_FILENO;
+#endif
+  if (with_stderr) {
+    std::fputs("child-stderr\n", stderr);
+    std::fflush(stderr);
+  }
+  char buffer[8192];
+  for (;;) {
+#ifdef _WIN32
+    const int got = ::_read(in_fd, buffer, sizeof buffer);
+#else
+    const ssize_t got = ::read(in_fd, buffer, sizeof buffer);
+#endif
+    if (got <= 0)
+      break;
+    int offset = 0;
+    while (offset < got) {
+#ifdef _WIN32
+      const int written = ::_write(out_fd, buffer + offset, got - offset);
+#else
+      const ssize_t written = ::write(out_fd, buffer + offset,
+                                      static_cast<std::size_t>(got - offset));
+#endif
+      if (written <= 0)
+        return 1;
+      offset += written;
+    }
+  }
+  return exit_code;
+}
+
+struct Capture {
+  mutable std::mutex mtx;
+  std::string out;
+  std::string err;
+
+  void add_out(std::string_view bytes) {
+    std::lock_guard lock(mtx);
+    out.append(bytes);
+  }
+  void add_err(std::string_view bytes) {
+    std::lock_guard lock(mtx);
+    err.append(bytes);
+  }
+  std::size_t out_size() const {
+    std::lock_guard lock(mtx);
+    return out.size();
+  }
+  std::size_t err_size() const {
+    std::lock_guard lock(mtx);
+    return err.size();
+  }
+  std::string out_copy() const {
+    std::lock_guard lock(mtx);
+    return out;
+  }
+  std::string err_copy() const {
+    std::lock_guard lock(mtx);
+    return err;
+  }
+};
+
+std::string self_path() {
+  std::filesystem::path path = otter::platform::executable_dir();
+#ifdef _WIN32
+  path /= "test_process.exe";
+#else
+  path /= "test_process";
+#endif
+  return path.string();
+}
+
+bool wait_until(const std::function<bool()> &predicate,
+                std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate())
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return predicate();
+}
+
+otter::process::Spawn_options
+options_for_command(Capture &capture, std::string command,
+                    std::vector<std::string> args) {
+  otter::process::Spawn_options options;
+  options.command = std::move(command);
+  options.args = std::move(args);
+  options.on_stdout = [&capture](std::string_view bytes) {
+    capture.add_out(bytes);
+  };
+  options.on_stderr = [&capture](std::string_view bytes) {
+    capture.add_err(bytes);
+  };
+  return options;
+}
+
+otter::process::Spawn_options options_for(Capture &capture,
+                                          std::vector<std::string> args) {
+  return options_for_command(capture, self_path(), std::move(args));
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc >= 2 && std::strcmp(argv[1], "--echo-child") == 0)
+    return echo_child(false, 0);
+  if (argc >= 2 && std::strcmp(argv[1], "--stderr-child") == 0)
+    return echo_child(true, 0);
+  if (argc >= 3 && std::strcmp(argv[1], "--exit-child") == 0)
+    return std::atoi(argv[2]);
+
+  doctest::Context context;
+  context.applyCommandLine(argc, argv);
+  return context.run();
+}
+
+TEST_CASE("process echoes stdin to stdout") {
+  Capture capture;
+  auto child = otter::process::spawn(options_for(capture, {"--echo-child"}));
+  REQUIRE(child);
+  REQUIRE(child->write("hello\n"));
+  REQUIRE(wait_until([&] { return capture.out_size() >= 6; }));
+  CHECK(capture.out_copy() == "hello\n");
+  child->stop();
+  CHECK_FALSE(child->alive());
+  CHECK(child->exit_code() == 0);
+}
+
+TEST_CASE("process moves a payload larger than the pipe buffer") {
+  Capture capture;
+  auto child = otter::process::spawn(options_for(capture, {"--echo-child"}));
+  REQUIRE(child);
+  std::string payload(1024 * 1024, 'x');
+  for (std::size_t i = 0; i < payload.size(); i += 4093)
+    payload[i] = static_cast<char>('a' + (i / 4093) % 26);
+  REQUIRE(child->write(payload));
+  REQUIRE(wait_until([&] { return capture.out_size() == payload.size(); },
+                     std::chrono::seconds(15)));
+  CHECK(capture.out_copy() == payload);
+  child->stop();
+}
+
+TEST_CASE("process forwards stderr") {
+  Capture capture;
+  auto child = otter::process::spawn(options_for(capture, {"--stderr-child"}));
+  REQUIRE(child);
+  REQUIRE(wait_until([&] { return capture.err_size() >= 13; }));
+  CHECK(capture.err_copy().find("child-stderr") != std::string::npos);
+  child->stop();
+  CHECK(child->exit_code() == 0);
+}
+
+TEST_CASE("process reports the exit code") {
+  Capture capture;
+  auto child =
+      otter::process::spawn(options_for(capture, {"--exit-child", "7"}));
+  REQUIRE(child);
+  REQUIRE(wait_until([&] { return !child->alive(); }));
+  CHECK(child->exit_code() == 7);
+  child->stop();
+}
+
+TEST_CASE("stop terminates a child that waits for input") {
+  Capture capture;
+  auto child = otter::process::spawn(options_for(capture, {"--echo-child"}));
+  REQUIRE(child);
+  CHECK(child->alive());
+  child->stop();
+  CHECK_FALSE(child->alive());
+  CHECK(child->exit_code() == 0);
+}
+
+#ifdef _WIN32
+namespace {
+
+std::filesystem::path write_echo_shim(const std::filesystem::path &dir,
+                                      const std::string &name) {
+  std::filesystem::create_directories(dir);
+  const std::filesystem::path path = dir / name;
+  std::ofstream out(path);
+  out << "@echo off\r\n\"" << self_path() << "\" --echo-child\r\n";
+  return path;
+}
+
+} // namespace
+
+TEST_CASE("process runs a .cmd shim") {
+  const auto dir =
+      std::filesystem::temp_directory_path() / "otter_process_shim";
+  std::filesystem::remove_all(dir);
+  const auto shim = write_echo_shim(dir, "echo_child.cmd");
+
+  Capture capture;
+  auto child =
+      otter::process::spawn(options_for_command(capture, shim.string(), {}));
+  REQUIRE(child);
+  REQUIRE(child->write("shim\n"));
+  REQUIRE(wait_until([&] { return capture.out_size() >= 5; }));
+  CHECK(capture.out_copy() == "shim\n");
+  child->stop();
+  CHECK(child->exit_code() == 0);
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("stop kills the whole process tree") {
+  const auto dir =
+      std::filesystem::temp_directory_path() / "otter_process_tree";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto marker = dir / "alive.txt";
+  const auto shim = dir / "tree.cmd";
+  {
+    std::ofstream out(shim);
+    out << "@echo off\r\n"
+        << "start \"\" /b cmd /c \"ping -n 3 127.0.0.1 >nul & echo alive > "
+           "alive.txt\"\r\n"
+        << "ping -n 60 127.0.0.1 >nul\r\n";
+  }
+
+  Capture capture;
+  auto options = options_for_command(capture, shim.string(), {});
+  options.cwd = dir.string();
+  auto child = otter::process::spawn(std::move(options));
+  REQUIRE(child);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  child->stop();
+  // The grandchild would write the marker after ~2 s if it survived.
+  std::this_thread::sleep_for(std::chrono::seconds(4));
+  CHECK_FALSE(std::filesystem::exists(marker));
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("process resolves a bare .cmd name on PATH") {
+  const auto dir =
+      std::filesystem::temp_directory_path() / "otter_process_path";
+  std::filesystem::remove_all(dir);
+  (void)write_echo_shim(dir, "otter_echo_shim.cmd");
+
+  const char *old_path = std::getenv("PATH");
+  const std::string saved_path = old_path != nullptr ? old_path : "";
+  otter::test::set_env_var("PATH", (dir.string() + ";" + saved_path).c_str());
+
+  Capture capture;
+  auto child = otter::process::spawn(
+      options_for_command(capture, "otter_echo_shim", {}));
+  otter::test::set_env_var("PATH", saved_path.c_str()); // resolution is done
+
+  REQUIRE(child);
+  REQUIRE(child->write("path\n"));
+  REQUIRE(wait_until([&] { return capture.out_size() >= 5; }));
+  CHECK(capture.out_copy() == "path\n");
+  child->stop();
+  CHECK(child->exit_code() == 0);
+  std::filesystem::remove_all(dir);
+}
+#endif

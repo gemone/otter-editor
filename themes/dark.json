@@ -1,0 +1,28 @@
+{
+  "name": "otter-dark",
+  "styles": {
+    "default": { "fg": "#d0d0d0" },
+    "keyword": { "fg": "#c678dd" },
+    "string": { "fg": "#98c379" },
+    "comment": { "fg": "#5c6e7d" },
+    "number": { "fg": "#d19a66" },
+    "function": { "fg": "#61afef" },
+    "type": { "fg": "#e5c07b" },
+    "constant": { "fg": "#d19a66" },
+    "operator": { "fg": "#56b6c2" },
+    "diag.error": { "fg": "#e06c75", "underline": true },
+    "diag.warning": { "fg": "#e5c07b", "underline": true },
+    "diag.info": { "fg": "#61afef" },
+    "diag.hint": { "fg": "#56b6c2" }
+  },
+  "captures": {
+    "keyword": "keyword",
+    "string": "string",
+    "comment": "comment",
+    "number": "number",
+    "function": "function",
+    "type": "type",
+    "constant": "constant",
+    "operator": "operator"
+  }
+}

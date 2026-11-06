@@ -45,9 +45,9 @@ private:
 
 Result<std::unique_ptr<Backend>>
 BackendFactory::create(sdl::Renderer renderer, const std::string &font_path,
-                       const std::string &fallback_font_path) {
+                       const std::vector<std::string> &fallback_font_paths) {
   auto text =
-      TextRenderer::create(renderer, font_path, 16.0f, fallback_font_path);
+      TextRenderer::create(renderer, font_path, 16.0f, fallback_font_paths);
   if (!text)
     return std::unexpected(text.error());
   return std::unique_ptr<Backend>(
@@ -59,7 +59,8 @@ TextRenderer::TextRenderer(sdl::Font font, sdl::Text_engine engine)
 
 Result<std::unique_ptr<TextRenderer>>
 TextRenderer::create(sdl::Renderer renderer, const std::string &font_path,
-                     float pixel_size, const std::string &fallback_font_path) {
+                     float pixel_size,
+                     const std::vector<std::string> &fallback_font_paths) {
   auto font = sdl::Font::create(font_path, pixel_size);
   if (!font)
     return std::unexpected(font.error());
@@ -68,8 +69,10 @@ TextRenderer::create(sdl::Renderer renderer, const std::string &font_path,
     return std::unexpected(engine.error());
   auto text_renderer = std::unique_ptr<TextRenderer>(
       new TextRenderer(std::move(*font), std::move(*engine)));
-  if (!fallback_font_path.empty())
-    text_renderer->font_.add_fallback(fallback_font_path);
+  for (const std::string &path : fallback_font_paths) {
+    if (!path.empty())
+      text_renderer->font_.add_fallback(path);
+  }
   return text_renderer;
 }
 

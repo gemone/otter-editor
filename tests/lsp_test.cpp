@@ -1,0 +1,468 @@
+// LSP foundation: UTF-16 positions, JSON-RPC framing/messages, file URIs.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "document/document.h"
+#include "lsp/completion.h"
+#include "lsp/diagnostic_store.h"
+#include "lsp/features.h"
+#include "lsp/json_rpc.h"
+#include "lsp/lsp_client.h"
+#include "lsp/lsp_manager.h"
+#include "lsp/position.h"
+#include "lsp/transport.h"
+#include "lsp/uri.h"
+
+#include <chrono>
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+using otter::document::Document;
+using otter::lsp::encode_frame;
+using otter::lsp::ErrorCode;
+using otter::lsp::FrameDecoder;
+using otter::lsp::from_lsp_position;
+using otter::lsp::JsonRpcMessage;
+using otter::lsp::parse_message;
+using otter::lsp::path_to_uri;
+using otter::lsp::Position;
+using otter::lsp::to_lsp_position;
+using otter::lsp::uri_to_path;
+
+TEST_CASE("positions count UTF-16 code units") {
+  Document doc;
+  doc.insert(0, "hello");
+  CHECK(to_lsp_position(doc, 0) == Position{0, 0});
+  CHECK(to_lsp_position(doc, 3) == Position{0, 3});
+  CHECK(to_lsp_position(doc, 5) == Position{0, 5});
+  CHECK(to_lsp_position(doc, 99) == Position{0, 5}); // clamped to EOF
+
+  Document wide;
+  wide.insert(0, "abc\n你好😀x");
+  CHECK(to_lsp_position(wide, 0) == Position{0, 0});
+  CHECK(to_lsp_position(wide, 4) == Position{1, 0});  // after the newline
+  CHECK(to_lsp_position(wide, 7) == Position{1, 1});  // after 你
+  CHECK(to_lsp_position(wide, 10) == Position{1, 2}); // after 好
+  CHECK(to_lsp_position(wide, 14) == Position{1, 4}); // after 😀 (2 units)
+  CHECK(to_lsp_position(wide, 15) == Position{1, 5}); // after x
+
+  // Inside a multi-byte code point: clamp to its start.
+  CHECK(to_lsp_position(wide, 5) == Position{1, 0});
+  CHECK(to_lsp_position(wide, 12) == Position{1, 2}); // inside the emoji
+
+  CHECK(from_lsp_position(wide, {1, 0}) == 4);
+  CHECK(from_lsp_position(wide, {1, 1}) == 7);
+  CHECK(from_lsp_position(wide, {1, 2}) == 10);
+  CHECK(from_lsp_position(wide, {1, 4}) == 14);
+  CHECK(from_lsp_position(wide, {1, 5}) == 15);
+  CHECK(from_lsp_position(wide, {1, 99}) == 15); // past line end
+  CHECK(from_lsp_position(wide, {1, 3}) == 10);  // inside the surrogate pair
+  CHECK(from_lsp_position(wide, {99, 0}) == 4);  // line clamp
+
+  for (const std::size_t offset :
+       {std::size_t{0}, std::size_t{4}, std::size_t{7}, std::size_t{10},
+        std::size_t{14}, std::size_t{15}})
+    CHECK(from_lsp_position(wide, to_lsp_position(wide, offset)) == offset);
+}
+
+TEST_CASE("JSON-RPC framing") {
+  CHECK(encode_frame("abc") == "Content-Length: 3\r\n\r\nabc");
+  CHECK(encode_frame("") == "Content-Length: 0\r\n\r\n");
+
+  const std::string stream = encode_frame("{\"a\":1}") + encode_frame("[]");
+  FrameDecoder decoder;
+  auto frames = decoder.feed(stream);
+  REQUIRE(frames.size() == 2);
+  CHECK(frames[0] == "{\"a\":1}");
+  CHECK(frames[1] == "[]");
+
+  // One byte at a time still yields both frames.
+  FrameDecoder split;
+  std::vector<std::string> got;
+  for (const char c : stream) {
+    const std::string one(1, c);
+    for (auto &frame : split.feed(one))
+      got.push_back(std::move(frame));
+  }
+  REQUIRE(got.size() == 2);
+  CHECK(got[0] == "{\"a\":1}");
+  CHECK(got[1] == "[]");
+
+  // A header without Content-Length is discarded without wedging.
+  FrameDecoder bad;
+  CHECK(bad.feed("Content-Type: x\r\n\r\njunk").empty());
+  auto recovered = bad.feed(encode_frame("ok"));
+  REQUIRE(recovered.size() == 1);
+  CHECK(recovered[0] == "ok");
+}
+
+TEST_CASE("JSON-RPC message kinds") {
+  auto request = parse_message(
+      R"({"jsonrpc":"2.0","id":7,"method":"textDocument/hover","params":{"x":1}})");
+  REQUIRE(request.has_value());
+  CHECK(request->kind == JsonRpcMessage::Kind::request);
+  CHECK(request->id == 7);
+  CHECK(request->method == "textDocument/hover");
+  CHECK(request->params["x"] == 1);
+
+  auto response =
+      parse_message(R"({"jsonrpc":"2.0","id":9,"result":{"ok":true}})");
+  REQUIRE(response.has_value());
+  CHECK(response->kind == JsonRpcMessage::Kind::response);
+  CHECK(response->has_result);
+  CHECK(response->result["ok"] == true);
+
+  auto notification = parse_message(
+      R"({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{}})");
+  REQUIRE(notification.has_value());
+  CHECK(notification->kind == JsonRpcMessage::Kind::notification);
+  CHECK(notification->method == "textDocument/publishDiagnostics");
+
+  auto error = parse_message(
+      R"({"jsonrpc":"2.0","id":3,"error":{"code":-32800,"message":"cancelled"}})");
+  REQUIRE(error.has_value());
+  CHECK(error->kind == JsonRpcMessage::Kind::response);
+  CHECK(error->has_error);
+  CHECK(error->error_code == ErrorCode::RequestCancelled);
+  CHECK(error->error_message == "cancelled");
+
+  CHECK_FALSE(parse_message("not json").has_value());
+  auto invalid_version = parse_message(R"({"jsonrpc":"1.0","method":"x"})");
+  REQUIRE(invalid_version.has_value());
+  CHECK(invalid_version->kind == JsonRpcMessage::Kind::invalid);
+}
+
+namespace {
+
+class FakeTransport : public otter::lsp::Transport {
+public:
+  bool start(const std::string &, const std::vector<std::string> &,
+             const std::string &) override {
+    started = true;
+    return start_ok;
+  }
+  void stop() override { stopped = true; }
+  bool send(std::string_view payload) override {
+    if (!alive_)
+      return false;
+    sent.push_back(otter::lsp::encode_frame(payload));
+    return true;
+  }
+  std::vector<std::string> poll() override {
+    std::vector<std::string> out;
+    while (!incoming.empty()) {
+      out.push_back(std::move(incoming.front()));
+      incoming.pop_front();
+    }
+    return out;
+  }
+  bool alive() const override { return alive_; }
+  int exit_code() const override { return 0; }
+
+  void push(std::string payload) { incoming.push_back(std::move(payload)); }
+
+  std::vector<std::string> sent;
+  std::deque<std::string> incoming;
+  bool started = false;
+  bool stopped = false;
+  bool start_ok = true;
+  bool alive_ = true;
+};
+
+std::string frame_payload(const std::string &frame) {
+  const std::size_t body = frame.find("\r\n\r\n");
+  if (body == std::string::npos)
+    return {};
+  return frame.substr(body + 4);
+}
+
+} // namespace
+
+TEST_CASE("snippet syntax becomes plain text") {
+  using otter::lsp::snippet_to_plain;
+  CHECK(snippet_to_plain("plain") == "plain");
+  CHECK(snippet_to_plain("foo($1)") == "foo()");
+  CHECK(snippet_to_plain("${1:name}") == "name");
+  CHECK(snippet_to_plain("${1|alpha,beta|}") == "alpha");
+  CHECK(snippet_to_plain("${1}") == "");
+  CHECK(snippet_to_plain("\\$5") == "$5");
+  CHECK(snippet_to_plain("x${2:${3:inner}}y") == "xinnery");
+  CHECK(snippet_to_plain("cost=$") == "cost=$");
+}
+
+TEST_CASE("completion response shapes") {
+  auto items = otter::lsp::parse_completion_items(nlohmann::json::parse(R"j([
+    {"label":"x","kind":5,"detail":"int","insertText":"x_val"},
+    {"label":"f","insertText":{"kind":"plaintext","value":"f()"}},
+    {"label":"s","insertTextFormat":2,"insertText":"foo(${1:arg})"},
+    {"label":"plain"}
+  ])j"));
+  REQUIRE(items.size() == 4);
+  CHECK(items[0].label == "x");
+  CHECK(items[0].detail == "int");
+  CHECK(items[0].insert_text == "x_val");
+  CHECK(items[1].insert_text == "f()");
+  CHECK(items[2].insert_text == "foo(arg)");
+  CHECK(items[3].insert_text == "plain");
+
+  auto list = otter::lsp::parse_completion_items(nlohmann::json::parse(
+      R"({"isIncomplete":false,"items":[{"label":"only"}]})"));
+  REQUIRE(list.size() == 1);
+  CHECK(list[0].insert_text == "only");
+  CHECK(otter::lsp::parse_completion_items(nlohmann::json()).empty());
+}
+
+TEST_CASE("definition and hover response shapes") {
+  std::string uri;
+  otter::lsp::Position start;
+  otter::lsp::Position end;
+  auto location = nlohmann::json::parse(
+      R"([{"uri":"file:///a.cpp","range":{"start":{"line":3,"character":2},"end":{"line":3,"character":7}}}])");
+  REQUIRE(otter::lsp::first_location(location, uri, start, end));
+  CHECK(uri == "file:///a.cpp");
+  CHECK(start == otter::lsp::Position{3, 2});
+  CHECK(end == otter::lsp::Position{3, 7});
+
+  auto link = nlohmann::json::parse(
+      R"({"targetUri":"file:///b.cpp","targetRange":{"start":{"line":0,"character":0},"end":{"line":5,"character":0}},"targetSelectionRange":{"start":{"line":1,"character":4},"end":{"line":1,"character":9}}})");
+  REQUIRE(otter::lsp::first_location(link, uri, start, end));
+  CHECK(uri == "file:///b.cpp");
+  CHECK(start == otter::lsp::Position{1, 4});
+  CHECK(end == otter::lsp::Position{1, 9});
+  CHECK_FALSE(
+      otter::lsp::first_location(nlohmann::json::array(), uri, start, end));
+
+  CHECK(otter::lsp::hover_text(nlohmann::json("sig")) == "sig");
+  CHECK(otter::lsp::hover_text(nlohmann::json::parse(
+            R"({"kind":"markdown","value":"**x**"})")) == "**x**");
+  CHECK(otter::lsp::hover_text(nlohmann::json::parse(R"(["a","b"])")) ==
+        "a\nb");
+}
+
+TEST_CASE("diagnostic store filters ranges and counts severities") {
+  otter::lsp::DiagnosticStore store;
+  otter::lsp::Diagnostic error;
+  error.start_byte = 10;
+  error.end_byte = 20;
+  error.severity = otter::lsp::DiagnosticSeverity::error;
+  otter::lsp::Diagnostic warning;
+  warning.start_byte = 30;
+  warning.end_byte = 35;
+  warning.severity = otter::lsp::DiagnosticSeverity::warning;
+  otter::lsp::Diagnostic zero;
+  zero.start_byte = 40;
+  zero.end_byte = 40;
+  zero.severity = otter::lsp::DiagnosticSeverity::hint;
+  store.set("file:///a", {error, warning, zero});
+
+  CHECK(store.query("file:///a", 0, 5).empty());
+  CHECK(store.query("file:///a", 15, 25).size() == 1);
+  CHECK(store.query("file:///a", 0, 100).size() == 3);
+  CHECK(store.query("file:///a", 38, 42).size() == 1); // zero-width still hits
+  CHECK(store.query("file:///missing", 0, 100).empty());
+  CHECK(store.error_count("file:///a") == 1);
+  CHECK(store.warning_count("file:///a") == 1);
+  store.clear("file:///a");
+  CHECK(store.query("file:///a", 0, 100).empty());
+}
+
+TEST_CASE("LSP client handshake, queueing, notifications and timeouts") {
+  auto transport = std::make_unique<FakeTransport>();
+  FakeTransport *fake = transport.get();
+  otter::lsp::LspClient client(std::move(transport));
+
+  std::string diagnostic_uri;
+  client.set_diagnostics_handler(
+      [&](const std::string &uri, const nlohmann::json &params) {
+        diagnostic_uri = uri;
+        CHECK(params["diagnostics"].size() == 1);
+      });
+
+  REQUIRE(client.start("fake-server", {}, "/tmp", "file:///tmp", "cpp"));
+  CHECK(client.state() == otter::lsp::LspClient::State::initializing);
+  REQUIRE(fake->sent.size() == 1);
+  const std::string initialize = frame_payload(fake->sent[0]);
+  CHECK(initialize.find("\"method\":\"initialize\"") != std::string::npos);
+
+  // didOpen arrives during the handshake: it must be queued, not dropped.
+  client.did_open("file:///tmp/a.cpp", "int main() {}");
+
+  fake->push(
+      R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{"hoverProvider":true}}})");
+  client.tick();
+  CHECK(client.state() == otter::lsp::LspClient::State::initialized);
+  CHECK(client.capabilities().hover);
+  REQUIRE(fake->sent.size() == 3); // initialize, initialized, didOpen
+  CHECK(frame_payload(fake->sent[1]).find("\"method\":\"initialized\"") !=
+        std::string::npos);
+  CHECK(frame_payload(fake->sent[2])
+            .find("\"method\":\"textDocument/didOpen\"") != std::string::npos);
+
+  fake->push(
+      R"({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///tmp/a.cpp","diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"severity":1,"message":"bad"}]}})");
+  client.tick();
+  CHECK(diagnostic_uri == "file:///tmp/a.cpp");
+
+  bool timed_out = false;
+  client.request(
+      "slow/request", nlohmann::json::object(),
+      [&](const nlohmann::json &result) { timed_out = result.is_null(); },
+      std::chrono::milliseconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  client.tick();
+  CHECK(timed_out);
+
+  fake->alive_ = false;
+  client.tick();
+  CHECK(client.state() == otter::lsp::LspClient::State::crashed);
+  CHECK(fake->stopped == false); // the destructor stops it, not tick
+}
+
+TEST_CASE("LSP manager routes documents, debounces changes and reaps crashes") {
+  FakeTransport *fake = nullptr;
+  otter::lsp::LspManager manager([&fake] {
+    auto transport = std::make_unique<FakeTransport>();
+    fake = transport.get();
+    return std::unique_ptr<otter::lsp::Transport>(std::move(transport));
+  });
+  manager.register_server("fake", "cpp", {".cpp"}, "fake-server");
+
+  Document doc;
+  doc.insert(0, "int main() {}\n");
+  const std::string path = "/tmp/otter_lsp_manager_test.cpp";
+  REQUIRE(manager.on_document_opened(doc, path));
+  REQUIRE(fake != nullptr);
+  CHECK(fake->started);
+  CHECK(manager.client_count() == 1);
+  CHECK(manager.has_client_for(doc));
+
+  // Complete the handshake; the queued didOpen flushes.
+  fake->push(R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}})");
+  manager.tick();
+  REQUIRE(fake->sent.size() == 3);
+  CHECK(frame_payload(fake->sent[2])
+            .find("\"method\":\"textDocument/didOpen\"") != std::string::npos);
+
+  const std::string uri = otter::lsp::path_to_uri(path);
+  fake->push(
+      "{\"jsonrpc\":\"2.0\","
+      "\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +
+      uri +
+      "\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+      "\"end\":{\"line\":0,\"character\":3}},\"severity\":2,"
+      "\"message\":\"warn\"}]}}");
+  CHECK(manager.tick());
+  CHECK(manager.diagnostics().warning_count(uri) == 1);
+  const auto hits = manager.diagnostics().query(uri, 0, 5);
+  REQUIRE(hits.size() == 1);
+  CHECK(hits[0]->start_byte == 0);
+  CHECK(hits[0]->end_byte == 3);
+
+  // A change is coalesced into one full-document didChange after 100 ms.
+  doc.insert(0, "x");
+  manager.on_document_changed(doc);
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  manager.tick(); // a didChange send is not a visible change
+  REQUIRE(fake->sent.size() == 4);
+  const std::string change = frame_payload(fake->sent[3]);
+  CHECK(change.find("\"method\":\"textDocument/didChange\"") !=
+        std::string::npos);
+  CHECK(change.find("\"text\":\"xint main() {}\\n\"") != std::string::npos);
+
+  // A dead server drops its diagnostics and its document mapping.
+  fake->alive_ = false;
+  CHECK(manager.tick());
+  CHECK(manager.client_count() == 0);
+  CHECK(manager.diagnostics().query(uri, 0, 100).empty());
+  CHECK_FALSE(manager.has_client_for(doc));
+}
+
+TEST_CASE("integration: clangd publishes diagnostics") {
+  if (std::getenv("OTTER_LSP") == nullptr)
+    return; // opt-in: needs clangd and a working subprocess environment
+
+  const auto path =
+      std::filesystem::temp_directory_path() / "otter_lsp_integration.cpp";
+  const std::string text = "int main() { int x = ; return 0; }\n";
+  {
+    std::ofstream out(path);
+    out << text;
+  }
+
+  Document doc;
+  doc.insert(0, text);
+  otter::lsp::LspManager manager; // the real stdio transport
+  manager.register_server("clangd", "cpp", {".cpp", ".c", ".h", ".hpp"},
+                          "clangd");
+  REQUIRE(manager.on_document_opened(doc, path.string()));
+
+  const std::string uri = otter::lsp::path_to_uri(path);
+  for (int i = 0; i < 200 && manager.diagnostics().error_count(uri) == 0; ++i) {
+    manager.tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  CHECK(manager.diagnostics().error_count(uri) > 0);
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("pull diagnostics are requested and ingested") {
+  FakeTransport *fake = nullptr;
+  otter::lsp::LspManager manager([&fake] {
+    auto transport = std::make_unique<FakeTransport>();
+    fake = transport.get();
+    return std::unique_ptr<otter::lsp::Transport>(std::move(transport));
+  });
+  manager.register_server("pull", "cpp", {".cpp"}, "pull-server");
+
+  Document doc;
+  doc.insert(0, "int x = ;\n");
+  const std::string path = "/tmp/otter_lsp_pull_test.cpp";
+  REQUIRE(manager.on_document_opened(doc, path));
+  fake->push(
+      R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{"diagnosticProvider":{}}}})");
+  manager.tick();
+
+  const std::string uri = otter::lsp::path_to_uri(path);
+  manager.on_document_changed(doc);
+  std::this_thread::sleep_for(std::chrono::milliseconds(320));
+  manager.tick();
+
+  bool requested = false;
+  for (const std::string &frame : fake->sent) {
+    if (frame_payload(frame).find("\"method\":\"textDocument/diagnostic\"") !=
+        std::string::npos)
+      requested = true;
+  }
+  CHECK(requested);
+
+  // initialize = id 1; the pull request is the next request (notifications
+  // do not consume ids).
+  fake->push(
+      R"({"jsonrpc":"2.0","id":2,"result":{"kind":"full","items":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"severity":1,"message":"pull error"}]}})");
+  CHECK(manager.tick());
+  CHECK(manager.diagnostics().error_count(uri) == 1);
+}
+
+TEST_CASE("file URIs round-trip and escape") {
+  const auto dir =
+      std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
+  const auto path = dir / "otter uri test.cpp";
+  const std::string uri = path_to_uri(path);
+  CHECK(uri.starts_with("file:///"));
+  CHECK(uri.find(' ') == std::string::npos);
+  CHECK(uri.find("%20") != std::string::npos);
+  CHECK(uri_to_path(uri) == path);
+
+  CHECK(uri_to_path("file:///home/user/a%20b.cpp") ==
+        std::filesystem::path("/home/user/a b.cpp"));
+  CHECK(uri_to_path("not a uri").empty());
+}

@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -71,6 +72,24 @@ std::filesystem::path cache_dir();
 // represent that and reports it as unset, so callers must treat "" and
 // nullopt alike.
 std::optional<std::string> env_var(const char *name);
+
+// Directory containing the running executable: the lookup root for
+// shipped runtime assets (grammar query files). Empty when the platform
+// cannot report it (the caller then falls back to the cwd).
+std::filesystem::path executable_dir();
+
+// Identity of a file for the undo journal's cheap anchor check: size,
+// modification time in Unix nanoseconds, and an opaque id (device+inode on
+// POSIX, volume+file index on Windows). Values are only ever compared with
+// values this same API stored, so precision differences between platforms
+// do not matter.
+struct File_metadata {
+  std::uint64_t size = 0;
+  std::int64_t mtime_ns = 0;
+  std::string id;
+};
+
+[[nodiscard]] Result<File_metadata> file_metadata(const std::string &path);
 
 // Shared implementation helper (both posix/ and win32/ use it):
 // weakly canonicalize so relative paths from the environment resolve

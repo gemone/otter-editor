@@ -5,7 +5,15 @@
 
 #include "platform/config.h"
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
+#include <string>
+#include <sys/stat.h>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace otter::platform {
 
@@ -40,6 +48,46 @@ std::filesystem::path resolve_dir(const char *otter_env, const char *xdg_env,
 std::optional<std::string> env_var(const char *name) {
   const char *v = std::getenv(name);
   return v ? std::optional<std::string>(v) : std::nullopt;
+}
+
+std::filesystem::path executable_dir() {
+#if defined(__APPLE__)
+  // macOS has no /proc; dyld knows the running executable's path.
+  uint32_t size = 0;
+  if (::_NSGetExecutablePath(nullptr, &size) == 0 || size == 0)
+    return {};
+  std::string buffer(size, '\0');
+  if (::_NSGetExecutablePath(buffer.data(), &size) != 0)
+    return {};
+  return canon_or_same(buffer.c_str()).parent_path();
+#else
+  std::error_code ec;
+  const auto exe = std::filesystem::canonical("/proc/self/exe", ec);
+  if (ec)
+    return {};
+  return exe.parent_path();
+#endif
+}
+
+Result<File_metadata> file_metadata(const std::string &path) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0)
+    return std::unexpected(Error{Error_code::io, path, errno});
+  if (st.st_size < 0)
+    return std::unexpected(Error{Error_code::io, path, 0, "negative size"});
+  File_metadata out;
+  out.size = static_cast<std::uint64_t>(st.st_size);
+#if defined(__APPLE__)
+  out.mtime_ns =
+      static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1000000000 +
+      st.st_mtimespec.tv_nsec;
+#else
+  out.mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000 +
+                 st.st_mtim.tv_nsec;
+#endif
+  out.id = std::to_string(static_cast<unsigned long long>(st.st_dev)) + ":" +
+           std::to_string(static_cast<unsigned long long>(st.st_ino));
+  return out;
 }
 
 std::filesystem::path config_dir() {

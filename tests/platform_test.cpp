@@ -9,6 +9,7 @@
 
 #include "env_helper.h"
 #include "platform/config.h"
+#include "platform/mmap.h"
 
 #include <stdlib.h>
 
@@ -96,6 +97,14 @@ TEST_CASE("env_var: set, empty and unset") {
   set_env("OTTER_TEST_ENV", "");
 }
 
+TEST_CASE("executable_dir finds the running test binary") {
+  const fs::path dir = otter::platform::executable_dir();
+  REQUIRE(!dir.empty());
+  CHECK(fs::is_directory(dir));
+  const fs::path exe = dir / "test_platform";
+  CHECK((fs::exists(exe) || fs::exists(exe.string() + ".exe")));
+}
+
 TEST_CASE("ensure_dir creates nested directories") {
   const fs::path base = otter::test::temp_path("otter_platform_test");
   fs::remove_all(base);
@@ -119,6 +128,36 @@ TEST_CASE("ensure_dir accepts an existing directory and rejects a file") {
   fs::remove_all(base);
 }
 
+TEST_CASE("file_metadata reports size, mtime and a stable id") {
+  const std::string path = otter::test::temp_path("otter_metadata_test.bin");
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "hello";
+  }
+  const auto first = otter::platform::file_metadata(path);
+  REQUIRE(first.has_value());
+  CHECK(first->size == 5);
+  CHECK_FALSE(first->id.empty());
+
+  const auto second = otter::platform::file_metadata(path);
+  REQUIRE(second.has_value());
+  CHECK(second->size == first->size);
+  CHECK(second->mtime_ns == first->mtime_ns);
+  CHECK(second->id == first->id);
+
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "hello!";
+  }
+  const auto third = otter::platform::file_metadata(path);
+  REQUIRE(third.has_value());
+  CHECK(third->size == 6);
+  CHECK(third->id == first->id); // same file, same identity
+
+  fs::remove(path);
+  CHECK_FALSE(otter::platform::file_metadata(path).has_value());
+}
+
 // Same shape on every platform: no base anywhere means the empty path.
 TEST_CASE("no usable base returns the empty path") {
   reset_env();
@@ -126,6 +165,60 @@ TEST_CASE("no usable base returns the empty path") {
   CHECK(otter::platform::data_dir().empty());
   CHECK(otter::platform::cache_dir().empty());
 }
+
+// -- read-only file mapping -------------------------------------------------
+
+TEST_CASE("Mapped_file maps a file and clamps views") {
+  const std::string path = otter::test::temp_path("otter_mmap_test.bin");
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "hello\nworld";
+  }
+  auto mapped = otter::platform::Mapped_file::open(path);
+  REQUIRE(mapped.has_value());
+  CHECK(mapped->size() == 11);
+  CHECK(mapped->view(0, 5) == "hello");
+  CHECK(mapped->view(5, 1) == "\n");
+  CHECK(mapped->view(6, 100) == "world"); // clamped to the file end
+  CHECK(mapped->view(11, 1).empty());
+  CHECK(mapped->view(20, 1).empty());
+  mapped->drop_cache(0, 11); // must not crash / must stay readable
+  CHECK(mapped->view(0, 11) == "hello\nworld");
+  fs::remove(path);
+}
+
+TEST_CASE("Mapped_file handles an empty file") {
+  const std::string path = otter::test::temp_path("otter_mmap_empty.bin");
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  }
+  auto mapped = otter::platform::Mapped_file::open(path);
+  REQUIRE(mapped.has_value());
+  CHECK(mapped->size() == 0);
+  CHECK(mapped->view(0, 0).empty());
+  CHECK(mapped->view(0, 8).empty());
+  fs::remove(path);
+}
+
+TEST_CASE("Mapped_file reports an unreadable path") {
+  const std::string path = otter::test::temp_path("otter_mmap_missing.bin");
+  fs::remove(path);
+  CHECK_FALSE(otter::platform::Mapped_file::open(path).has_value());
+}
+
+#ifndef _WIN32
+TEST_CASE("Mapped_file opens a UTF-8 path") {
+  const std::string path = otter::test::temp_path("otter_mmap_中文.bin");
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "utf8";
+  }
+  auto mapped = otter::platform::Mapped_file::open(path);
+  REQUIRE(mapped.has_value());
+  CHECK(mapped->view(0, 4) == "utf8");
+  fs::remove(path);
+}
+#endif
 
 // -- posix shapes (Linux + macOS, one XDG implementation) -------------------
 

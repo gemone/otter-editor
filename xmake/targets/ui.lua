@@ -14,7 +14,17 @@ target("render")
     set_kind("static")
     set_languages("c++23")
     add_deps("sdl")
+    add_packages("nlohmann_json")
     add_files("$(projectdir)/src/render/*.cpp")
+
+-- LSP client: JSON-RPC, transports, document sync, diagnostics. The public
+-- headers expose nlohmann::json message types, so the package propagates.
+target("lsp")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("document", "process")
+    add_packages("nlohmann_json", {public = true})
+    add_files("$(projectdir)/src/lsp/*.cpp")
 
 -- Application shell: event loop, editor wiring, window/backend ownership.
 -- The Lua config bridge builds into the same library (it calls App-level
@@ -22,15 +32,18 @@ target("render")
 target("app")
     set_kind("static")
     set_languages("c++23")
-    add_deps("platform", "editor", "document", "file", "history", "keymap", "sdl", "render", "syntax")
+    add_deps("platform", "editor", "document", "file", "history", "keymap", "sdl", "render", "syntax", "lsp")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont",
-                 "lua", "sol2")
+                 "ttf-unifont-upper", "lua", "sol2")
     -- app.h includes syntax/syntax.h, which includes <tree_sitter/api.h>:
     -- the include dirs must reach every dependent target.
     add_packages("tree-sitter", {public = true})
     add_files("$(projectdir)/src/app/*.cpp", "$(projectdir)/src/lua/*.cpp")
     after_build(function (target)
         os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
+        local themes = path.join(target:targetdir(), "themes")
+        os.mkdir(themes)
+        os.cp("$(projectdir)/themes/*.json", themes)
     end)
     on_config(function (target)
         -- sol2's compat header includes <lua/lauxlib.h>; the lua package

@@ -12,8 +12,12 @@ local function otter_test(name, deps)
 end
 
 otter_test("core", "core")
+otter_test("process", {"process", "platform"})
 otter_test("rope", "document")
 otter_test("document", "document")
+otter_test("property", "document")
+otter_test("render", {"render", "document"})
+otter_test("lsp", {"lsp", "document"})
 otter_test("file", "file")
 otter_test("platform", "platform")
 otter_test("command", "command")
@@ -56,7 +60,8 @@ target("test_app")
     set_default(false)
     set_languages("c++23")
     add_deps("app")
-    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont", "doctest")
+    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont",
+                 "ttf-unifont-upper", "doctest")
     add_files("$(projectdir)/tests/app_test.cpp")
     add_tests("app")
     after_build(function (target)
@@ -94,3 +99,31 @@ target("bench_rope")
     set_languages("c++23")
     add_deps("document")
     add_files("$(projectdir)/tests/bench_rope.cpp")
+
+-- Manual streaming-Rope benchmark (not a test): open/edit/save a huge file
+-- through the mmap skeleton and print timings.
+--   xmake run bench_stream -- <file> [edit-offset]
+target("bench_stream")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("document", "file", "history")
+    add_files("$(projectdir)/tests/bench_stream.cpp")
+    if is_plat("windows") then
+        add_syslinks("psapi")
+    end
+
+-- Manual full-edit benchmark (not a test): generate a fixture, run structured
+-- head/middle/tail edits, erase, undo/redo, save and reopen verification, and
+-- print per-phase wall time, process CPU and RSS.
+--   xmake run bench_edit generate <path> <bytes>
+--   xmake run bench_edit run <path>
+target("bench_edit")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("document", "editor", "file", "history")
+    add_files("$(projectdir)/tests/bench_edit.cpp")
+    if is_plat("windows") then
+        add_syslinks("psapi")
+    end

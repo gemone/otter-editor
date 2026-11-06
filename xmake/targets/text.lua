@@ -38,7 +38,7 @@ target("core")
 target("document")
     set_kind("static")
     set_languages("c++23")
-    add_deps("core")
+    add_deps("core", "platform")
     add_files("$(projectdir)/src/document/*.cpp")
 
 -- Cursor/editing layer on top of otter::document, also SDL-free.
@@ -53,6 +53,8 @@ target("history")
     set_kind("static")
     set_languages("c++23")
     add_deps("document", "file", "platform")
+    -- public: binaries that link the journal also need the BLAKE3 objects.
+    add_packages("blake3", {public = true})
     add_files("$(projectdir)/src/history/*.cpp")
 
 -- File session: metadata + disk I/O for the edited file (SDL-free).

@@ -13,3 +13,17 @@ target("platform")
     else
         add_files("$(projectdir)/src/platform/posix/*.cpp")
     end
+
+-- Process primitives (spawn + stdio pipes + wait + exit code), shared by
+-- the LSP transport and the compiler invocation. One implementation per
+-- platform; POSIX uses poll on anonymous pipes, Windows uses named pipes
+-- with overlapped I/O so reads and writes stay non-blocking and cancellable.
+target("process")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("platform")
+    if is_plat("windows") then
+        add_files("$(projectdir)/src/process/win32/*.cpp")
+    else
+        add_files("$(projectdir)/src/process/posix/*.cpp")
+    end

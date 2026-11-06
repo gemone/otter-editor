@@ -24,6 +24,12 @@ function define_default_font(target)
         target:add("defines", string.format('OTTER_UNIFONT_FONT="%s"',
             path.filename(otf)))
     end
+    local upper = target:pkg("ttf-unifont-upper")
+    local upper_otf = upper and unifont_asset_path(upper)
+    if upper_otf then
+        target:add("defines", string.format('OTTER_UNIFONT_UPPER_FONT="%s"',
+            path.filename(upper_otf)))
+    end
 end
 
 -- Copy the fonts next to a binary so SDL_GetBasePath() finds them.
@@ -37,5 +43,10 @@ function ship_font(target)
     local otf = uni and unifont_asset_path(uni)
     if otf and os.isfile(otf) then
         os.cp(otf, target:targetdir())
+    end
+    local upper = target:pkgs()["ttf-unifont-upper"]
+    local upper_otf = upper and unifont_asset_path(upper)
+    if upper_otf and os.isfile(upper_otf) then
+        os.cp(upper_otf, target:targetdir())
     end
 end

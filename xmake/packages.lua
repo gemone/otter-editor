@@ -3,6 +3,7 @@
 
 includes("packages/ttf_jetbrains_mono.lua")
 includes("packages/ttf_unifont.lua")
+includes("packages/ttf_unifont_upper.lua")
 -- grammar manifest first: requires derive from it
 -- (xmake/packages/grammar_manifest.lua; per-language package files carry
 -- url + hash)
@@ -10,10 +11,17 @@ includes("packages/grammar_manifest.lua")
 includes("packages/tree_sitter_c.lua")
 includes("packages/tree_sitter_cpp.lua")
 includes("packages/tree_sitter_lua.lua")
+includes("packages/tree_sitter_json.lua")
+includes("packages/tree_sitter_python.lua")
+includes("packages/tree_sitter_rust.lua")
+includes("packages/tree_sitter_javascript.lua")
+includes("packages/tree_sitter_go.lua")
 
 add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304",
-             "ttf-unifont 16.0.04", "doctest 2.5.3", "tree-sitter v0.26.13",
-             "lua 5.4.7", "sol2 v3.5.0")
+             "ttf-unifont 16.0.04", "ttf-unifont-upper 16.0.04",
+             "doctest 2.5.3", "tree-sitter v0.26.13",
+             "lua 5.4.7", "sol2 v3.5.0", "blake3 1.8.7",
+             "nlohmann_json 3.11.3")
 for _, g in ipairs(grammar_manifest()) do
     add_requires(string.format("tree-sitter-%s %s", g.name, g.version))
 end

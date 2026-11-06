@@ -8,7 +8,8 @@ target("otter")
     -- tree-sitter headers ride in through app/syntax, which export the
     -- package as public usage (see xmake/targets/ui.lua and text.lua);
     -- declaring it again here would mask a broken propagation.
-    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont")
+    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont",
+                 "ttf-unifont-upper")
     -- grammar packages derive from the manifest (single source of truth)
     for _, g in ipairs(grammar_manifest()) do
         add_packages("tree-sitter-" .. g.name)

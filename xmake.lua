@@ -1,8 +1,13 @@
 add_rules("mode.debug", "mode.release")
 
--- clang is the toolchain used throughout development; pinned here so it
--- survives `xmake clean --all` (which wipes .xmake/config).
-set_toolchains("clang")
+-- POSIX builds use clang throughout development; Windows uses MSVC, which
+-- the package ports expect (e.g. blake3's MASM sources). Pinned here so both
+-- survive `xmake clean --all` (which wipes .xmake/config).
+if is_plat("windows") then
+    set_toolchains("msvc")
+else
+    set_toolchains("clang")
+end
 
 -- Regenerate compile_commands.json after each build so clangd (Helix/VS Code)
 -- always sees the exact flags and package include paths xmake uses.

@@ -6,6 +6,7 @@
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_keycode.h>
@@ -22,6 +23,7 @@
 #include "platform/config.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -108,6 +110,16 @@ std::string message(const Error &error) {
 }
 
 Result<std::unique_ptr<Instance>> Instance::create() {
+#if defined(SDL_PLATFORM_LINUX)
+  // A Wayland session usually also exports DISPLAY for XWayland, and SDL's
+  // default driver choice then lands on x11. Prefer the native Wayland
+  // window, keep X11 as the fallback, and let an explicit SDL_VIDEO_DRIVER
+  // or SDL_VIDEODRIVER override the preference.
+  if (std::getenv("WAYLAND_DISPLAY") != nullptr &&
+      std::getenv("SDL_VIDEO_DRIVER") == nullptr &&
+      std::getenv("SDL_VIDEODRIVER") == nullptr)
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
+#endif
   if (!SDL_Init(SDL_INIT_VIDEO))
     return std::unexpected(sdl_error(Error_code::init, "SDL_Init"));
   if (!TTF_Init()) {
@@ -195,6 +207,7 @@ bool translate(const SDL_Event &in, Event &out) {
     out.key_mods = mod_mask(in.key.mod);
     fold_super_into_ctrl(out);
     out.key_shift = (out.key_mods & key::mod_shift) != 0;
+    out.key_alt = (out.key_mods & key::mod_alt) != 0;
     if (debug_keys())
       std::fprintf(stderr, "[key_down] code=0x%08X mods=0x%02X\n", out.key_code,
                    out.key_mods);
@@ -204,6 +217,20 @@ bool translate(const SDL_Event &in, Event &out) {
     out.text = in.text.text;
     if (debug_keys())
       std::fprintf(stderr, "[text_input] \"%s\"\n", out.text.c_str());
+    return true;
+  case SDL_EVENT_TEXT_EDITING:
+    out.type = Event_type::text_editing;
+    out.text = in.edit.text;
+    // SDL3 reports the range in UTF-8 CHARACTERS; -1 is unset. An unset
+    // cursor belongs at the composition's end (where typing continues).
+    out.text_start = in.edit.start < 0
+                         ? SDL_utf8strlen(in.edit.text)
+                         : static_cast<std::size_t>(in.edit.start);
+    out.text_length =
+        in.edit.length < 0 ? 0 : static_cast<std::size_t>(in.edit.length);
+    if (debug_keys())
+      std::fprintf(stderr, "[text_editing] \"%s\" start=%d len=%d\n",
+                   out.text.c_str(), in.edit.start, in.edit.length);
     return true;
   case SDL_EVENT_MOUSE_WHEEL: {
     // Normalize direction here, once: FLIPPED means the platform's
@@ -217,6 +244,9 @@ bool translate(const SDL_Event &in, Event &out) {
     out.type = Event_type::mouse_wheel;
     out.wheel_y = y;
     out.wheel_x = in.wheel.x;
+    // wheel chords (ctrl-wheel etc.) are keymap-bindable: carry the global
+    // modifier state like mouse buttons do
+    out.key_mods = mod_mask(SDL_GetModState());
     return true;
   }
   case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -234,15 +264,18 @@ bool translate(const SDL_Event &in, Event &out) {
     // shift+click works
     out.key_mods = mod_mask(SDL_GetModState());
     out.key_shift = (out.key_mods & key::mod_shift) != 0;
+    out.key_alt = (out.key_mods & key::mod_alt) != 0;
     return true;
   case SDL_EVENT_MOUSE_MOTION:
-    // Dragging only: bare pointer movement must not wake the event loop
-    // (idle CPU stays near zero); the state mask carries the held buttons.
-    if (!(in.motion.state & SDL_BUTTON_LMASK))
-      return false;
+    // Bare motion feeds hover tracking; mouse_down tells the drag path from
+    // it. Idle CPU is unaffected: no motion means no events.
     out.type = Event_type::mouse_motion;
     out.mouse_x = in.motion.x;
     out.mouse_y = in.motion.y;
+    out.mouse_down = (in.motion.state & SDL_BUTTON_LMASK) != 0;
+    return true;
+  case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+    out.type = Event_type::mouse_leave;
     return true;
   default:
     return false;
@@ -271,6 +304,18 @@ void push_text_input(std::string_view text) {
   static std::deque<std::string> held;
   held.emplace_back(text);
   event.text.text = held.back().c_str();
+  SDL_PushEvent(&event);
+}
+
+void push_text_editing(std::string_view text, int start, int length) {
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_TEXT_EDITING;
+  static std::deque<std::string> held; // see push_text_input
+  held.emplace_back(text);
+  event.edit.text = held.back().c_str();
+  event.edit.start = start;
+  event.edit.length = length;
   SDL_PushEvent(&event);
 }
 
@@ -476,6 +521,8 @@ std::optional<std::string> File_dialog::poll() {
 
 void Window::start_text_input() { SDL_StartTextInput(window_); }
 
+void Window::stop_text_input() { SDL_StopTextInput(window_); }
+
 void Window::set_text_input_area(int x, int y, int w, int h) {
   const SDL_Rect rect{x, y, w, h};
   SDL_SetTextInputArea(window_, &rect, 0);
@@ -498,31 +545,31 @@ Result<Font> Font::create(const std::string &path, float pixel_size) {
 }
 
 Font::Font(Font &&other) noexcept
-    : font_(other.font_), fallback_(other.fallback_),
+    : font_(other.font_), fallbacks_(std::move(other.fallbacks_)),
       pixel_size_(other.pixel_size_) {
   other.font_ = nullptr;
-  other.fallback_ = nullptr;
+  other.fallbacks_.clear();
 }
 
 Font &Font::operator=(Font &&other) noexcept {
   if (this != &other) {
     release();
     font_ = other.font_;
-    fallback_ = other.fallback_;
+    fallbacks_ = std::move(other.fallbacks_);
     pixel_size_ = other.pixel_size_;
     other.font_ = nullptr;
-    other.fallback_ = nullptr;
+    other.fallbacks_.clear();
   }
   return *this;
 }
 
 void Font::release() noexcept {
-  if (fallback_) {
+  for (TTF_Font *fb : fallbacks_) {
     if (font_)
-      TTF_RemoveFallbackFont(font_, fallback_);
-    TTF_CloseFont(fallback_);
-    fallback_ = nullptr;
+      TTF_RemoveFallbackFont(font_, fb);
+    TTF_CloseFont(fb);
   }
+  fallbacks_.clear();
   if (font_) {
     TTF_CloseFont(font_);
     font_ = nullptr;
@@ -538,12 +585,13 @@ void Font::add_fallback(const std::string &path) {
         "': " + std::string(SDL_GetError()));
     return;
   }
-  if (fallback_) {
-    TTF_RemoveFallbackFont(font_, fallback_);
-    TTF_CloseFont(fallback_);
+  if (!TTF_AddFallbackFont(font_, fb)) {
+    log("TTF_AddFallbackFont failed for '" + path +
+        "': " + std::string(SDL_GetError()));
+    TTF_CloseFont(fb);
+    return;
   }
-  fallback_ = fb;
-  TTF_AddFallbackFont(font_, fallback_);
+  fallbacks_.push_back(fb);
 }
 
 float Font::line_height() const { return TTF_GetFontHeight(font_); }

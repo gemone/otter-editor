@@ -2,11 +2,15 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "command/command.h"
@@ -14,9 +18,14 @@
 #include "editor/editor.h"
 #include "editor/viewport.h"
 #include "file/file.h"
+#include "history/anchor.h"
 #include "keymap/keymap.h"
 #include "keymap/state.h"
+#include "lsp/completion.h"
+#include "lsp/lsp_manager.h"
+#include "lsp/position.h"
 #include "lua/lua.h"
+#include "render/theme.h"
 #include "sdl/sdl.h"
 #include "syntax/syntax.h"
 
@@ -51,10 +60,28 @@ public:
   document::Document &document() { return doc_; }
   editor::Editor &editor() { return editor_; }
   editor::Viewport &viewport() { return viewport_; }
+  // IME composition text currently drawn at the primary caret (empty when
+  // no composition is active); it never enters the document. The cursor is
+  // its byte offset (the hidden char->byte conversion, observable here).
+  const std::string &preedit() const { return preedit_; }
+  std::size_t preedit_cursor() const { return preedit_cursor_; }
   // Keymap state (tests bind/switch through these).
   command::CommandRegistry &commands() { return commands_; }
   keymap::Keymap &base_keymap() { return base_keymap_; }
   keymap::state::StateRegistry &states() { return states_; }
+  // Language server manager (tests read diagnostics through it).
+  lsp::LspManager &lsp() { return lsp_; }
+  // LSP popup state, so tests can assert the request -> panel pipeline
+  // without a window.
+  bool completion_popup_open() const { return completion_panel_.has_value(); }
+  std::size_t completion_popup_size() const {
+    return completion_panel_ ? completion_panel_->items.size() : 0;
+  }
+  bool completion_has_item(std::string_view text) const;
+  bool hover_popup_open() const { return hover_panel_.has_value(); }
+  std::string hover_popup_text() const {
+    return hover_panel_ ? hover_panel_->text : std::string{};
+  }
 
   // Lua configuration: run an init.lua against the live keymaps. A broken
   // script is an error (logged, keymaps rolled back); a missing file is a
@@ -72,6 +99,10 @@ public:
     which_key_delay_ms_ = delay_ms;
   }
   void set_mx_max_visible(std::size_t n) { mx_max_visible_ = n; }
+  // Files at least this large open through the streaming (mmap) path.
+  // Lowering it is the test seam for exercising the streaming flow on small
+  // fixtures; the production default is 1 MiB.
+  void set_stream_threshold(std::uintmax_t bytes) { stream_threshold_ = bytes; }
   using Mx_filter = std::function<std::vector<const command::Command *>(
       const std::string &, std::vector<const command::Command *>)>;
   void set_mx_filter(Mx_filter f) { mx_filter_ = std::move(f); }
@@ -143,7 +174,47 @@ private:
   // back atomically. Failures land in the status bar, not dialogs.
   void save_file();
   void save_file_as(const std::string &path);
+  // Background save: the document is snapshotted on this thread, a worker
+  // writes + hashes it. The buffer stays editable; open/save/quit wait.
+  struct Save_outcome {
+    file::Result<std::string> written; // aside path (Windows) or error
+    std::vector<history::Block_digest> blocks;
+  };
+  struct Save_job {
+    std::size_t total = 0;
+    std::string path;
+    bool save_as = false;
+    std::optional<std::uint64_t> token; // journal head at snapshot time
+    std::uint64_t revision = 0;         // Document::revision() at snapshot
+    std::atomic<std::size_t> progress{0};
+    std::mutex mutex;
+    std::optional<Save_outcome> outcome; // guarded by mutex
+    int last_percent = -1;               // main thread only
+    // Declared last: its destructor joins the worker before the fields
+    // above it are destroyed.
+    std::jthread thread;
+  };
+  bool start_save(const std::string &path, bool save_as);
+  // Poll the worker; true when the job finished (success or failure).
+  bool service_save();
+  void stop_save();
+  int save_percent() const;
+  // A successful write: anchor the journal, or persist a RAM journal that
+  // was deferred because a streamed file could not be hashed at open.
+  void finish_save_history(const history::Save_anchor &anchor,
+                           std::optional<std::uint64_t> token);
+  void note_history_error(const std::optional<history::Error> &error);
+  // Remove a Windows aside file once the old mapping has been released.
+  void try_remove_aside();
   void update_title();
+  // Mirror the active state's text-input policy onto SDL: modal states that
+  // swallow the alphabet must also stop the IME from seeing keys.
+  void sync_text_input();
+  // IME composition: stored for drawing only (never part of the document).
+  // start/length are UTF-8 character offsets inside `text` (SDL3's unit).
+  void set_preedit(std::string_view text, std::size_t start,
+                   std::size_t length);
+  void clear_preedit();
 
   Layout layout_;
   // Lines the gutter can number with its current digit count; grows only
@@ -151,6 +222,23 @@ private:
   std::size_t gutter_capacity_ = 9;
 
   file::File_session session_;
+  // At or above this size the file opens as a mapped streaming skeleton.
+  // 1 MiB keeps the 1/2/4 MiB experience on one line: the heap read+copy
+  // path costs ~17-27 ms while the mapped path opens in microseconds.
+  std::uintmax_t stream_threshold_ = 1ull * 1024 * 1024;
+  // A streamed open with no existing journal uses the RAM journal and
+  // attaches it to this directory on the first save (hashing a huge file at
+  // open would defeat the streaming startup).
+  std::string history_deferred_dir_;
+  // Windows: a mapped target renamed aside during save; removed once the
+  // old mapping is gone (load/close).
+  std::string deferred_unlink_;
+  // In-flight background save (null when idle); quit waits for it.
+  std::unique_ptr<Save_job> save_;
+  bool quit_after_save_ = false;
+  // quit_forget arrived while saving: discard after the anchor lands (the
+  // discard must move the journal to the snapshot seq, not the old base).
+  bool quit_forget_after_save_ = false;
   sdl::File_dialog dialog_;
   // What a pending dialog answer means once it arrives.
   enum class Dialog_intent { none, open, save_as };
@@ -158,6 +246,12 @@ private:
   // Title text tracks the modified flag's EDGES (SDL_SetWindowTitle on
   // every frame can flicker); true here means "title shows the dot".
   bool title_dirty_ = false;
+  // Whether SDL text input (and thus IME composition) is currently on.
+  bool text_input_on_ = false;
+  // Active IME composition (drawn inline at the primary caret).
+  std::string preedit_;
+  std::size_t preedit_cursor_ = 0;  // byte offset into preedit_
+  std::size_t preedit_sel_end_ = 0; // byte end of the composed selection
   // Transient status-bar warning (unsaved-changes close block, I/O
   // errors); cleared by a successful open/save.
   std::string status_notice_;
@@ -165,6 +259,9 @@ private:
   // write_failed latch stays set once tripped).
   bool history_error_noted_ = false;
 
+  // Last event timestamp (SDL ticks): the background line scan only runs
+  // after a quiet period.
+  std::uint32_t last_event_ms_ = 0;
   // Wheel accumulation: high-precision devices deliver fractional
   // wheel_y; whole lines scroll, the remainder persists across events
   // (never clear it between events or slow trackpad scrolls stall).
@@ -174,6 +271,10 @@ private:
   std::size_t caret_line_ = static_cast<std::size_t>(-1);
   std::size_t caret_byte_ = 0;
   float caret_width_ = 0.0f;
+  // Byte under the last pointer gesture. Mouse bindings are keymap
+  // entries (<mouse-left>, ctrl-<mouse-left>, <mouse-drag>, ...) whose
+  // commands read this instead of taking an argument.
+  std::size_t mouse_byte_ = 0;
 
   // -- keymap state --------------------------------------------------------
   // The Lua runtime (null until load_config runs). Declared FIRST so it
@@ -230,6 +331,64 @@ private:
   editor::Editor editor_{doc_};
   editor::Viewport viewport_{doc_};
   syntax::Syntax_engine syntax_;
+  // Language servers: opened documents are synced on every edit and the
+  // main loop polls for diagnostics.
+  lsp::LspManager lsp_;
+  // LSP UI: completion and hover are App-drawn panels (no generic popup
+  // layer yet). While completion is open it owns Up/Down/Enter/Esc.
+  struct Lsp_completion_panel {
+    std::vector<lsp::CompletionItem> items;
+    std::size_t selected = 0;
+    std::size_t anchor = 0; // byte offset the chosen text replaces from
+  };
+  std::optional<Lsp_completion_panel> completion_panel_;
+  struct Hover_panel {
+    std::string text;
+    float x = -1.0f; // < 0: place next to the caret (keyboard request)
+    float y = -1.0f;
+  };
+  std::optional<Hover_panel> hover_panel_;
+  std::uint64_t completion_request_ = 0;
+  std::uint64_t hover_request_ = 0;
+  // An async LSP response changed UI state: the next service_timers asks
+  // for a redraw.
+  bool lsp_ui_dirty_ = false;
+  // Mouse hover: bare motion only updates these; service_timers fires the
+  // request after 300 ms of stillness over a new byte.
+  bool mouse_present_ = false;
+  std::uint32_t last_mouse_move_ms_ = 0;
+  std::size_t last_hover_byte_ = static_cast<std::size_t>(-1);
+  float hover_x_ = 0.0f;
+  float hover_y_ = 0.0f;
+  // A cross-file jump is deferred out of the LSP response callback (which
+  // runs while the manager iterates its clients) to service_timers.
+  struct Pending_jump {
+    std::string path;
+    lsp::Position position;
+  };
+  std::optional<Pending_jump> pending_jump_;
+  struct Nav_point {
+    std::string path;
+    lsp::Position position;
+  };
+  std::vector<Nav_point> nav_back_;
+  void lsp_nav_back();
+  void lsp_request_completion();
+  void lsp_goto_definition();
+  void lsp_request_hover();
+  // K: show the diagnostic covering the caret (or the cursor line), and
+  // fall back to hover when the line is clean.
+  void lsp_hover_or_diagnostic();
+  void request_hover_at(std::size_t byte, float x, float y);
+  void lsp_confirm_completion();
+  bool handle_lsp_popup_key(const key::Key &k);
+  void draw_lsp_panels(float line_h);
+  std::size_t completion_prefix_start() const;
+  void service_pending_jump();
+  // Theme is loaded once at startup; switching it later only re-applies the
+  // style table and capture map.
+  render::ThemeDef theme_;
+  render::Applied_theme applied_theme_;
 };
 
 } // namespace otter::app

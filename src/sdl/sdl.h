@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // Opaque SDL/TTF handles (defined by the SDL headers included in sdl.cpp).
 struct SDL_Window;
@@ -72,10 +73,12 @@ enum class Event_type {
   quit,
   key_down,
   text_input,
+  text_editing,
   window,
   mouse_wheel,
   mouse_button,
   mouse_motion,
+  mouse_leave,
   other
 };
 
@@ -98,7 +101,12 @@ enum class Key {
 
 struct Event {
   Event_type type = Event_type::other;
-  std::string text; // valid only when type == text_input
+  // text_input: the committed text. text_editing: the IME composition
+  // string, with the selection range inside it in UTF-8 CHARACTERS (an
+  // unset start becomes the end, an unset length 0).
+  std::string text;
+  std::size_t text_start = 0;  // text_editing: selection start (chars)
+  std::size_t text_length = 0; // text_editing: selection length (chars)
   // Raw SDL keycode (letters always lowercase) plus the modifier mask in
   // otter::key::Modifier bit layout — the keymap layer's vocabulary. The
   // legacy Key enum above stays for the editor's action seam.
@@ -119,8 +127,10 @@ struct Event {
   int mouse_clicks = 1; // 1 single, 2 double, 3 triple, ...
   // Keyboard modifiers. On key_down they come from the event itself; on
   // mouse_button from the global modifier state (SDL button events do not
-  // carry modifiers) — shift+click works either way.
+  // carry modifiers) — shift+click works either way, and alt+click adds a
+  // cursor.
   bool key_shift = false;
+  bool key_alt = false;
 };
 
 // Next translated event, or nullopt when the queue is empty.
@@ -134,6 +144,9 @@ std::optional<Event> wait(std::uint32_t timeout_ms);
 // Test seams: enqueue synthetic events (SDL_PushEvent) so the event loop
 // can be driven headless (SDL_VIDEODRIVER=dummy) without a desktop.
 void push_text_input(std::string_view text);
+// Test seam: an IME composition update (start/length in UTF-8 characters,
+// -1 = unset).
+void push_text_editing(std::string_view text, int start = -1, int length = -1);
 // Test seam: synthetic wheel event; flipped simulates a platform with
 // reversed natural scrolling (the value is normalized like the real path).
 void push_wheel(float y, bool flipped = false);
@@ -202,6 +215,8 @@ public:
 
   // Enable keyboard text input (incl. IME composition) for this window.
   void start_text_input();
+  // Disable it: modal states own the alphabet, so the IME must not see keys.
+  void stop_text_input();
 
   // Tell the IME where the caret is so candidate windows follow it.
   void set_text_input_area(int x, int y, int w, int h);
@@ -258,8 +273,9 @@ public:
   Font &operator=(const Font &) = delete;
 
   // Glyphs missing from this font fall back to `path` (opened at the same
-  // pixel size). Failure to open is logged and ignored — the fallback is
-  // an enhancement, not a requirement.
+  // pixel size). Later calls append further fallbacks, tried in order.
+  // Failure to open is logged and ignored — fallbacks are an enhancement,
+  // not a requirement.
   void add_fallback(const std::string &path);
 
   float line_height() const;
@@ -273,7 +289,7 @@ private:
   void release() noexcept;
 
   TTF_Font *font_ = nullptr;
-  TTF_Font *fallback_ = nullptr;
+  std::vector<TTF_Font *> fallbacks_;
   float pixel_size_ = 0.0f;
 };
 

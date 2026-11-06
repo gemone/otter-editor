@@ -140,3 +140,24 @@ TEST_CASE("format(parse(x)) roundtrips through the canonical form") {
   CHECK(otter::key::format_seq(seq_of("ctrl-x ctrl-s")) == "ctrl-x ctrl-s");
   CHECK(otter::key::format_seq(seq_of("g G")) == "g shift-g");
 }
+
+TEST_CASE("mouse gestures are ordinary keymap keys") {
+  CHECK(key_of("<mouse-left>").code == otter::key::kMouseLeft);
+  CHECK(key_of("<mouse-click>") == key_of("<mouse-left>"));
+  CHECK(key_of("<mouse-double>").code == otter::key::kMouseDouble);
+  CHECK(key_of("<mouse-triple>").code == otter::key::kMouseTriple);
+  CHECK(key_of("<mouse-drag>").code == otter::key::kMouseDrag);
+  CHECK(key_of("ctrl-<mouse-left>").mods == otter::key::mod_ctrl);
+  CHECK(key_of("alt-<mouse-left>").mods == otter::key::mod_alt);
+  CHECK(otter::key::format_key(key_of("ctrl-shift-<mouse-left>")) ==
+        "ctrl-shift-<mouse-left>");
+}
+
+TEST_CASE("wheel notches are keymap keys") {
+  CHECK(key_of("<wheel-up>").code == otter::key::kMouseWheelUp);
+  CHECK(key_of("<mouse-wheel-up>") == key_of("<wheel-up>"));
+  CHECK(key_of("<wheel-down>").code == otter::key::kMouseWheelDown);
+  CHECK(key_of("ctrl-<wheel-down>").mods == otter::key::mod_ctrl);
+  CHECK(otter::key::format_key(key_of("shift-<wheel-up>")) ==
+        "shift-<wheel-up>");
+}

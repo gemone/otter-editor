@@ -6,11 +6,14 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "document/document.h"
+#include "history/anchor.h"
 #include "history/error.h"
 #include "history/transaction.h"
 
@@ -32,19 +35,42 @@ public:
     char_col_ = char_col;
   }
 
-  void clamp(const document::Document &doc);
+  // One character left/right, wrapping across line boundaries.
   void move_left(const document::Document &doc);
   void move_right(const document::Document &doc);
-  void move_up(const document::Document &doc);
-  void move_down(const document::Document &doc);
-  void move_home();
-  void move_end(const document::Document &doc);
 
   std::size_t byte_offset(const document::Document &doc) const;
+
+  bool operator==(const Cursor &) const = default;
 
 private:
   std::size_t line_ = 0;
   std::size_t char_col_ = 0;
+};
+
+// One caret plus its selection anchor. `caret` is the active end (where
+// the caret is drawn); `anchor` is where the selection started and mirrors
+// the caret while nothing is selected. `linewise` rounds the range to
+// whole lines without moving the endpoints (visual V).
+struct Selection {
+  static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+
+  Cursor caret;
+  Cursor anchor;
+  bool selecting = false;
+  bool linewise = false;
+  // Vertical-motion column memory (character column). Horizontal moves,
+  // clicks and edits clear it; up/down keep it so a trip through a short
+  // line does not forget the wanted column.
+  std::size_t desired_col = npos;
+
+  // True when nothing is selected: no live anchor, or an empty charwise
+  // mark. A linewise mark is never empty (it always spans its line).
+  bool empty(const document::Document &doc) const;
+  // Selection byte range [first, second), ordered; the caret twice when
+  // nothing is selected. Linewise rounds to whole lines including '\n'.
+  std::pair<std::size_t, std::size_t>
+  range(const document::Document &doc) const;
 };
 
 enum class Key_action {
@@ -66,7 +92,11 @@ enum class Key_action {
 struct Editor_state {
   std::size_t cursor_line = 0;
   std::size_t cursor_char_col = 0;
+  // Known line count; exact only once line_count_complete (a streamed
+  // document discovers lines on demand).
   std::size_t line_count = 1;
+  bool line_count_complete = true;
+  std::size_t cursor_count = 1;
 };
 
 class Editor {
@@ -81,17 +111,43 @@ public:
   bool on_key_action(Key_action key, bool extend = false);
 
   // Place the caret at a byte offset (mouse click). extend = shift+click:
-  // the caret moves, the anchor stays. The offset derives from pixel
-  // geometry the app computed; the caller guarantees it is a valid
-  // position (<= byte_length()).
+  // the caret moves, the anchor stays. A plain click drops extra cursors.
+  // The offset derives from pixel geometry the app computed; the caller
+  // guarantees it is a valid position (<= byte_length()).
   bool on_click(std::size_t byte_offset, bool extend = false);
   // Select the word run around the byte (double click).
   bool on_double_click(std::size_t byte_offset);
   // Select the whole line including its trailing newline (triple click).
   bool on_triple_click(std::size_t byte_offset);
+  // Select [first, second) as the one primary selection (extra cursors
+  // dropped); first == second is a plain caret placement. Used by LSP
+  // jumps and completion insertion.
+  bool select_range(std::size_t first, std::size_t second);
 
-  // Drop all cursor state (document replaced wholesale).
+  // Drop all cursor state (document replaced).
   void reset();
+
+  // -- multiple selections ---------------------------------------------------
+  // Every selection owns a caret and an anchor; index 0 is the primary
+  // (the one the viewport follows). Mutations apply to all of them as ONE
+  // undo step.
+
+  // Alt+click: add a caret at the byte offset (no selection).
+  bool add_cursor_at(std::size_t byte_offset);
+  // Ctrl+Alt+Down: clone the bottommost caret (or selection) one line
+  // further, keeping the column. Repeated presses keep growing the set
+  // downward. add_cursor_above is the mirror (available for rebinding).
+  bool add_cursor_above();
+  bool add_cursor_below();
+  // Ctrl+Alt+Up's default: retract the most recently added cursor (stack
+  // semantics), so the pair grows and shrinks the same set.
+  bool remove_last_cursor();
+  // Ctrl+Shift+D (VS Code's Ctrl+D is taken by delete-char here): select
+  // the word under the caret; pressed again, add the next occurrence of
+  // the selected text (wrapping) as a new selection.
+  bool select_word_next();
+  // Drop every cursor but the primary.
+  bool clear_extra_cursors();
 
   // -- modal command surface -------------------------------------------------
   // The primitives behind the keymap's default bindings (w/b, gg/G, dd,
@@ -129,8 +185,9 @@ public:
   bool delete_line();
   // dw: delete to the next word start, stopping at end of line.
   bool delete_word_forward();
-  // yy: the whole line (with its newline unless it is the last). Always
-  // yields text: every line, including an empty one, is yankable.
+  // yy: the whole line (with its newline unless it is the last), per
+  // selection, joined by '\n'. Always yields text: every line, including
+  // an empty one, is yankable.
   std::string yank_line();
   // p: paste at the caret, or below the current line for line-wise text
   // (anything ending in '\n'); the caret lands at the paste's start.
@@ -150,26 +207,30 @@ public:
 
   // -- selection ------------------------------------------------------------
 
-  bool has_selection() const;
+  // Mark the whole document (one seamless selection).
+  bool select_all();
 
-  // Byte range [first, second) of the selection, ordered; the caret
-  // position twice when nothing is selected.
+  bool has_selection() const;
+  // Byte range of the PRIMARY selection (the drawing code walks
+  // selections() for all of them).
   std::pair<std::size_t, std::size_t> selection_range() const;
 
-  // The selected text; nullopt when nothing is selected.
+  // The selected text; one entry per non-empty selection joined by '\n'
+  // (document order). Nullopt when nothing is selected.
   std::optional<std::string> copy_selection() const;
-  // Copy, then remove the selection (the caret lands at its start);
+  // Copy, then remove every selection (each caret lands at its start);
   // nullopt when nothing is selected.
   std::optional<std::string> cut_selection();
-  // Drop the selection, keep the caret where it is (Esc's clear action).
+  // Drop every selection, keep the carets where they are (Esc's clear
+  // action). Extra cursors stay — clear_extra_cursors drops those.
   bool clear_selection();
 
   // -- undo/redo ------------------------------------------------------------
   // One undo step = one user action: consecutive typing merges into a
   // single step (an IME/keyboard burst), while enter, backspace, del,
-  // cut and any cursor move start fresh steps. Undo/redo collapse the
-  // selection and restore the caret (selections do not survive undo).
-  // False when there is nothing to undo/redo.
+  // cut and any cursor move start fresh steps. Undo/redo drop extra
+  // cursors and collapse the primary selection (selections do not survive
+  // undo). False when there is nothing to undo/redo.
   bool undo();
   bool redo();
 
@@ -178,9 +239,15 @@ public:
   // content equal to disk; the raw modified flag cannot see that. The
   // journal remembers the node whose state was saved: at_saved_position
   // is true when the current node is exactly it.
-  // content_hash is the SHA-256 of the bytes just written; empty means
-  // compute it from the document (tests and non-save paths).
+  // content_hash is an opaque digest of the bytes just written; empty means
+  // compute the BLAKE3 from the document (tests and non-save paths).
   void mark_saved(std::string_view content_hash = {});
+  // Async save: the anchor belongs to the snapshot taken at `save_point()`
+  // (edits may have landed while the worker wrote); nullopt = current head.
+  void mark_saved(const history::Save_anchor &anchor,
+                  std::optional<std::uint64_t> base_seq);
+  // The journal head at the moment of the snapshot (nullopt = no journal).
+  std::optional<std::uint64_t> save_point() const;
   // Const on purpose: closing the open group here would fragment typing
   // bursts (the title bar polls this every frame). An open group always
   // counts as "away from the save point".
@@ -202,10 +269,19 @@ public:
   // keeps the in-memory journal (locked / unusable directory).
   history::Result<void> open_history(const std::string &dir,
                                      std::string_view content_hash);
+  // Layered variant: metadata first, block hashes only when it differs.
+  history::Result<void> open_history(const std::string &dir,
+                                     const history::Anchor_witness &witness);
   // Save-as moved the buffer to a new path: move the journal with it.
   // A memory journal (untitled buffer) migrates its history to disk.
   history::Result<void> relocate_history(const std::string &new_dir,
                                          std::string_view content_hash);
+  history::Result<void> relocate_history(const std::string &new_dir,
+                                         const history::Save_anchor &anchor,
+                                         std::optional<std::uint64_t> base_seq);
+  // The last opened journal needed Layer 2 / lost its anchor (diagnostics).
+  bool weak_base() const;
+  bool anchor_discarded() const;
   // Typing bursts older than this become separate undo steps (0 keeps
   // each burst whole). The Lua history knob wires here.
   void set_merge_window_ms(std::uint64_t ms) { merge_window_ms_ = ms; }
@@ -214,33 +290,82 @@ public:
   // just not waiting for that edit, so a process crash cannot outrun the
   // WAL record. A window of 0 (whole-burst mode) opts out.
   void flush_idle_history(std::uint64_t now = history::now_ms());
+  // A mode/state switch is a user-action boundary: the next typing burst
+  // must be its own undo step even when the previous one was sealed only
+  // by the idle tick (which deliberately keeps the run alive).
+  void end_typing_run();
 
   document::Document &document() { return doc_; }
   const document::Document &document() const { return doc_; }
-  const Cursor &cursor() const { return cursor_; }
+  // The primary caret (index 0).
+  const Cursor &cursor() const { return selections_.front().caret; }
+  // Every selection, primary first.
+  std::span<const Selection> selections() const { return selections_; }
+  std::size_t cursor_count() const { return selections_.size(); }
 
-  // Display snapshot (cursor line/col and line count; 1-based rendering
-  // is the caller's job).
+  // Display snapshot (cursor line/col, line count and cursor count;
+  // 1-based rendering is the caller's job).
   Editor_state state() const;
 
 private:
-  // Shared motion prologue: end the typing burst, and either extend the
-  // selection (anchor fixed) or collapse it.
-  void begin_move(bool extend);
-  // Motion epilogue shared by byte-targeted moves: selection prep, caret
-  // placement, and the idle anchor invariant in one place.
-  void move_to(std::size_t byte, bool extend);
+  // One selection's contribution to a multi-cursor edit, in PRE-edit
+  // coordinates. `caret` is the caret byte this edit leaves behind,
+  // expressed locally (before the shift earlier edits cause). `index`
+  // ties the intent back to its selection. Every intent of one action must
+  // carry the same `ins` text: overlapping intents merge into a single
+  // union replacement (apply_edits reports a contract breach if they
+  // differ instead of silently dropping text).
+  struct Edit_intent {
+    std::size_t index = 0;
+    std::size_t start = 0;
+    std::size_t del_len = 0;
+    std::string ins;
+    std::size_t caret = 0;
+  };
+
+  Selection &primary() { return selections_.front(); }
+  const Selection &primary() const { return selections_.front(); }
+
+  // Install an opened journal and replay it to its head state.
+  history::Result<void>
+  adopt_journal(std::unique_ptr<history::UndoJournal> journal);
+
+  // Shared motion prologue: either arm the selection (anchor fixed) or
+  // collapse it. The caller closes the typing group once for all cursors.
+  void begin_move(Selection &sel, bool extend);
+  // Motion epilogue for one selection: caret placement and the idle
+  // anchor invariant in one place. Clears the column memory.
+  void move_to(Selection &sel, std::size_t byte, bool extend);
+  // Drop the anchor but keep the caret, clearing the column memory.
+  void collapse(Selection &sel);
   // Byte of the next word start at or after `from` (move_word_forward's
   // target); never past byte_length().
   std::size_t word_forward_target(std::size_t from) const;
-  // Remove the selection and place the caret at its start; false when
-  // nothing is selected. Every mutating action funnels through here.
-  bool erase_selection();
-  // Selection off, anchor back at the caret. Called after EVERY edit: an
-  // anchor must never survive the edit that shifted the text under it
-  // (line/col coordinates go stale, and an empty-but-active selection
-  // counts too).
-  void collapse();
+  // Word run [first, second) around a byte (double click / Ctrl+D).
+  std::pair<std::size_t, std::size_t> word_span_at(std::size_t byte) const;
+  // Snap a byte offset to a UTF-8 character boundary (leftwards).
+  std::size_t snap_boundary(std::size_t byte) const;
+  // Add a selection unless a caret already sits on the same character.
+  bool add_selection(Selection sel);
+  // Drop selections whose carets converged (after an edit).
+  void dedupe_selections();
+  // Drop everything past the primary (clicks, undo).
+  void drop_extras();
+  // True when [first, second) touches any non-empty selection.
+  bool overlaps_any(std::size_t first, std::size_t second) const;
+
+  // -- multi-cursor editing -------------------------------------------------
+  // Apply one logical edit across every selection: intents are ordered by
+  // pre-edit offset, the document shifts by a running delta, and the
+  // journal sees the changes in application (ascending) order. Every
+  // selection must have an intent (an identity intent when the operation
+  // is a no-op there) so its caret rides the shifts of the others.
+  // mergeable is the undo grouping (typing merges, the rest is sealed).
+  void apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
+                   bool mergeable);
+  // Open the undo group for an edit (cursor_before is read PRE-edit).
+  void begin_record(std::string_view tag);
+  void push_change(std::size_t offset, std::string del, std::string ins);
 
   // -- undo history ---------------------------------------------------------
   // One user action, accumulated in RAM and handed to the journal as ONE
@@ -249,23 +374,25 @@ private:
     history::Transaction txn;
     bool open = false;
   };
-  void record(bool inserted, std::size_t byte, std::string text);
   // The merge-window predicate shared by record() and the idle tick, so
   // the two close points can never drift apart.
   bool group_expired(std::uint64_t now) const;
-  // Seal the open group (movements, clicks, undo, save) and write it to
-  // the journal as one undo step.
-  void close_group();
+  // Seal the open group and write it to the journal as one record.
+  // boundary=false is the idle WAL flush (or a merge-window expiry): the
+  // next typing group continues the same user-visible undo step. A real
+  // boundary (motion, click, non-typing edit, undo) ends the run.
+  void close_group(bool boundary = true);
 
   document::Document &doc_;
-  Cursor cursor_;
-  Cursor anchor_ = cursor_; // selection start; mirrors the caret when idle
-  bool selecting_ = false;
-  bool linewise_ = false; // selection rounds to whole lines (visual V)
+  // Primary first; never empty.
+  std::vector<Selection> selections_{Selection{}};
   std::unique_ptr<history::UndoJournal> journal_;
   Group group_;
   std::uint64_t merge_window_ms_ = 500;
   std::string pending_tag_; // "paste": the next group opens under it
+  // The previous group was a typing burst sealed only for WAL durability,
+  // so the next typing group joins the same undo step (tag "typing+").
+  bool typing_continues_ = false;
 };
 
 } // namespace otter::editor

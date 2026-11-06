@@ -1,16 +1,26 @@
 #include "app/app.h"
+#include "document/property.h"
+#include "history/blake3.h"
 #include "history/paths.h"
-#include "history/sha256.h"
 #include "keymap/default_bindings.h"
+#include "lsp/features.h"
+#include "lsp/position.h"
+#include "lsp/uri.h"
 #include "lua/lua.h"
 #include "platform/config.h"
+#include "platform/mmap.h"
 #include "render/render.h"
+#include "render/segment.h"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace otter::app {
 
@@ -43,6 +53,17 @@ sdl::Result<std::string> fallback_font_path() {
 sdl::Result<std::string> fallback_font_path() { return std::string(); }
 #endif
 
+#ifdef OTTER_UNIFONT_UPPER_FONT
+sdl::Result<std::string> upper_font_path() {
+  auto base = sdl::base_path();
+  if (!base)
+    return std::unexpected(base.error());
+  return *base + OTTER_UNIFONT_UPPER_FONT;
+}
+#else
+sdl::Result<std::string> upper_font_path() { return std::string(); }
+#endif
+
 // The default user-config path: $OTTER_CONFIG (a file path) overrides
 // outright; otherwise the platform config dir + init.lua.
 // OTTER_NO_CONFIG disables auto-loading for tests.
@@ -51,6 +72,24 @@ std::string default_config_path() {
     return *custom;
   const std::filesystem::path dir = platform::config_dir();
   return dir.empty() ? std::string() : (dir / "init.lua").string();
+}
+
+// Diagnostics paint over syntax (priority 100 in the render property tree).
+// Theme style names mirror the LSP severities; an unknown style falls back
+// to the default text color.
+std::uint32_t diagnostic_face(const render::Applied_theme &theme,
+                              const lsp::Diagnostic &diagnostic) {
+  switch (diagnostic.severity) {
+  case lsp::DiagnosticSeverity::error:
+    return theme.styles.find("diag.error");
+  case lsp::DiagnosticSeverity::warning:
+    return theme.styles.find("diag.warning");
+  case lsp::DiagnosticSeverity::information:
+    return theme.styles.find("diag.info");
+  case lsp::DiagnosticSeverity::hint:
+    return theme.styles.find("diag.hint");
+  }
+  return render::StyleTable::kDefaultStyleId;
 }
 
 // A bare printable press (no modifiers, plain ASCII): real SDL follows
@@ -69,26 +108,17 @@ bool text_producing(const key::Key &k) {
   return (k.mods & no_text) == 0;
 }
 
-// scope (tree-sitter capture name) -> color; substring matching covers
-// variants like keyword.control / function.call.builtin
-render::Color scope_color(std::string_view scope) {
-  if (scope.find("keyword") != std::string_view::npos)
-    return {198, 120, 221, 255}; // purple
-  if (scope.find("string") != std::string_view::npos)
-    return {152, 195, 121, 255}; // green
-  if (scope.find("comment") != std::string_view::npos)
-    return {92, 110, 125, 255}; // gray
-  if (scope.find("number") != std::string_view::npos)
-    return {209, 154, 102, 255}; // orange
-  if (scope.find("function") != std::string_view::npos)
-    return {97, 175, 239, 255}; // blue
-  if (scope.find("type") != std::string_view::npos)
-    return {229, 192, 123, 255}; // yellow
-  if (scope.find("constant") != std::string_view::npos)
-    return {209, 154, 102, 255};
-  if (scope.find("operator") != std::string_view::npos)
-    return {86, 182, 194, 255}; // cyan
-  return {208, 208, 208, 255};
+// IME composing-text offsets arrive in UTF-8 CHARACTERS (SDL3's contract);
+// drawing needs byte offsets, so walk the lead bytes and clamp at the end.
+std::size_t utf8_byte_at(std::string_view text, std::size_t chars) {
+  std::size_t byte = 0;
+  for (std::size_t i = 0; i < chars && byte < text.size(); ++i) {
+    ++byte;
+    while (byte < text.size() &&
+           (static_cast<unsigned char>(text[byte]) & 0xC0) == 0x80)
+      ++byte;
+  }
+  return byte;
 }
 
 // Chrome colors: panels (gutter, status bar) sit slightly darker than
@@ -102,6 +132,43 @@ constexpr render::Color kStatusFg{170, 170, 170, 255};
 constexpr render::Color kSeparator{52, 52, 52, 255};
 constexpr render::Color kNoticeFg{230, 192, 100, 255}; // warnings, amber
 
+std::string_view diagnostic_severity_name(lsp::DiagnosticSeverity severity) {
+  switch (severity) {
+  case lsp::DiagnosticSeverity::error:
+    return "error";
+  case lsp::DiagnosticSeverity::warning:
+    return "warning";
+  case lsp::DiagnosticSeverity::information:
+    return "info";
+  case lsp::DiagnosticSeverity::hint:
+    return "hint";
+  }
+  return "diagnostic";
+}
+
+// Trim a status-bar notice to the free span between the left and right
+// segments, so a narrow window never paints it over "Ln/Col NORMAL" or
+// the line count. UTF-8 code points stay intact; "..." is the suffix.
+std::string fit_status_text(const render::Backend &backend,
+                            std::string_view text, float max_width) {
+  if (backend.measure_text(text) <= max_width)
+    return std::string(text);
+  constexpr std::string_view kEllipsis = "...";
+  const float ellipsis_width = backend.measure_text(kEllipsis);
+  if (max_width <= ellipsis_width)
+    return {};
+  std::size_t end = text.size();
+  while (end > 0) {
+    --end;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80)
+      --end;
+    const std::string_view prefix = text.substr(0, end);
+    if (backend.measure_text(prefix) + ellipsis_width <= max_width)
+      return std::string(prefix) + std::string(kEllipsis);
+  }
+  return {};
+}
+
 } // namespace
 
 App::App() {
@@ -109,10 +176,35 @@ App::App() {
     sdl_ = std::move(*instance);
   else
     sdl_startup_error_ = instance.error();
+
+  // Built-in palette first; an explicit OTTER_THEME wins, otherwise the
+  // shipped themes/dark.json. A missing file is fine — defaults stand.
+  theme_ = render::default_theme();
+  if (auto custom = platform::env_var("OTTER_THEME")) {
+    if (!render::load_theme(*custom, theme_))
+      sdl::log("theme: cannot read " + *custom);
+  } else if (auto dir = platform::executable_dir(); !dir.empty()) {
+    const std::string path = (dir / "themes" / "dark.json").string();
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) && !render::load_theme(path, theme_))
+      sdl::log("theme: cannot read " + path);
+  }
+  render::apply_theme(theme_, applied_theme_);
+
+  // Built-in language servers. Missing executables are not an error: the
+  // matching document simply opens without LSP features. Registered here
+  // (not in run()) because main loads the file before the loop starts.
+  lsp_.register_server(
+      "clangd", "cpp",
+      {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"}, "clangd");
+  lsp_.register_server("pyright", "python", {".py"}, "pyright-langserver",
+                       {"--stdio"});
+  lsp_.register_server("rust-analyzer", "rust", {".rs"}, "rust-analyzer");
+
   setup_keymap();
 }
 
-App::~App() = default;
+App::~App() { stop_save(); }
 
 namespace {
 
@@ -140,16 +232,30 @@ int App::run() {
   auto fallback = fallback_font_path();
   if (!fallback)
     return startup_failed(fallback.error());
+  auto upper = upper_font_path();
+  if (!upper)
+    return startup_failed(upper.error());
   auto backend = render::BackendFactory::create(window_->renderer(), *font_path,
-                                                *fallback);
+                                                {*fallback, *upper});
   if (!backend)
     return startup_failed(backend.error());
   backend_ = std::move(*backend);
 
-  window_->start_text_input();
+  // The registry owns every state transition (keys, M-x, Lua, rollback), so
+  // this hook is the one place that sees them all: a real mode change ends
+  // the typing run, and any change re-syncs the IME policy.
+  states_.set_change_hook([this](std::string_view from, std::string_view to) {
+    if (from != to) {
+      editor_.end_typing_run();
+      clear_preedit(); // a mode switch cancels the IME composition
+    }
+    sync_text_input();
+  });
+
   doc_.set_change_listener([this](const document::Change &c) {
     viewport_.on_change(c);
     syntax_.consume(c, doc_);
+    lsp_.on_document_changed(doc_);
   });
 
   if (doc_.byte_length() == 0) {
@@ -166,18 +272,24 @@ int App::run() {
   // user's init.lua overrides anything they define (OTTER_NO_PLUGIN is
   // the test escape; a missing file means the pure-Emacs baseline)
   if (!platform::env_var("OTTER_NO_PLUGIN")) {
-    if (auto base = sdl::base_path())
-      load_plugin(*base + "modal_vim.lua");
-    else
+    if (auto base = sdl::base_path()) {
+      // failure is logged inside
+      [[maybe_unused]] const auto loaded = load_plugin(*base + "modal_vim.lua");
+    } else {
       sdl::log(sdl::message(base.error()));
+    }
   }
   // the user's init.lua mutates the same keymaps the defaults loaded
   // into (failures roll back inside; OTTER_NO_CONFIG is the test escape)
   if (!platform::env_var("OTTER_NO_CONFIG")) {
     const std::string cfg = default_config_path();
-    if (!cfg.empty())
-      load_config(cfg);
+    if (!cfg.empty()) {
+      // failure is logged and rolled back inside
+      [[maybe_unused]] const auto loaded = load_config(cfg);
+    }
   }
+  // The startup state may be modal (NORMAL): settle the IME before the loop.
+  sync_text_input();
 
   // Event-driven loop: redraw only when something changed. While idle the
   // loop sleeps inside sdl::wait (a flat-out poll/present loop burned a
@@ -187,8 +299,9 @@ int App::run() {
   update_geometry();
   draw();
   while (!quit_requested_) {
+    // While a save runs, wake often enough to advance its progress bar.
     std::optional<sdl::Event> waiting =
-        sdl::wait(base_keymap_.has_pending() ? 50u : 250u);
+        sdl::wait(save_ ? 33u : (base_keymap_.has_pending() ? 50u : 250u));
 
     // geometry first: scroll clamping needs the current row count
     // (resize events refresh it again below)
@@ -205,6 +318,9 @@ int App::run() {
     }
     while (waiting) {
       handle_event(*waiting);
+      // the state-change hook already ended the typing run; keep the policy
+      // sync as a cheap net for in-place policy edits
+      sync_text_input();
       if (waiting->type != sdl::Event_type::other)
         dirty = true;
       if (quit_requested_)
@@ -221,19 +337,45 @@ int App::run() {
 }
 
 bool App::load_file(const std::string &path) {
+  if (save_) {
+    status_notice_ = "Saving... open again when it finishes";
+    return false;
+  }
   // replacing the buffer would silently discard unsaved work
   if (doc_dirty()) {
     status_notice_ = "Unsaved changes — save or M-x quit_forget first";
     return false;
   }
-  auto loaded = session_.load(path);
-  if (!loaded) {
-    const std::string why = file::message(loaded.error());
-    sdl::log("open failed: " + why);
-    status_notice_ = "Open failed — " + why;
-    return false;
+  file::recover_interrupted_save(path);
+
+  std::error_code size_ec;
+  const auto file_size = std::filesystem::file_size(path, size_ec);
+  const bool stream_open = !size_ec && file_size >= stream_threshold_;
+
+  // Read (heap) or map (streaming) BEFORE touching the live buffer: a
+  // failure must leave the current session untouched.
+  std::optional<platform::Mapped_file> mapped;
+  std::string content;
+  if (stream_open) {
+    auto opened = platform::Mapped_file::open(path);
+    if (!opened) {
+      const std::string why = platform::message(opened.error());
+      sdl::log("open failed: " + why);
+      status_notice_ = "Open failed — " + why;
+      return false;
+    }
+    mapped = std::move(*opened);
+  } else {
+    auto loaded = session_.load(path);
+    if (!loaded) {
+      const std::string why = file::message(loaded.error());
+      sdl::log("open failed: " + why);
+      status_notice_ = "Open failed — " + why;
+      return false;
+    }
+    content = std::move(*loaded);
   }
-  const std::string content = std::move(*loaded);
+
   pending_scroll_ = 0.0f;
   viewport_.drop_all();
   editor_.reset();
@@ -241,84 +383,307 @@ bool App::load_file(const std::string &path) {
   // the old grammar must not parse the new content while set_text streams
   // its change events; the extension-selected grammar opens afterwards
   syntax_.close();
-  doc_.set_text(content);
-  // The undo journal is keyed by the absolute path and anchored to this
-  // exact content; a hash mismatch (external edit) starts it over rather
-  // than replaying offsets that belong to another state. A valid history
-  // may replay unsaved edits, so the grammar opens over the final text.
+  lsp_.on_document_closed(doc_);
+  history_deferred_dir_.clear();
+
+  if (stream_open) {
+    session_.adopt(path);
+    doc_.open_mapped(
+        std::make_shared<const platform::Mapped_file>(std::move(*mapped)));
+  } else {
+    doc_.set_text(content);
+  }
+  // The old document released its mapping with the buffer swap; a file an
+  // earlier save renamed aside can now be removed (stale ones too).
+  try_remove_aside();
+  std::error_code stale_ec;
+  std::filesystem::remove(path + ".otter-old", stale_ec);
+
+  // The undo journal is keyed by the absolute path and anchored to the
+  // file identity plus 4 MiB block hashes. A metadata match restores
+  // without reading the file; otherwise the journal verifies the blocks
+  // its replay touches. A streamed file with no journal yet keeps its RAM
+  // journal and attaches it on the first save.
   const std::string undo_dir = history::undo_dir_for(path);
   std::optional<history::Error> history_error;
+  bool anchor_discarded = false;
+  bool weak_base = false;
   if (!undo_dir.empty()) {
-    if (auto opened =
-            editor_.open_history(undo_dir, history::sha256_hex(content));
-        !opened)
-      history_error = opened.error();
+    const bool has_journal = std::filesystem::exists(
+        std::filesystem::path(undo_dir) / "manifest.json");
+    if (stream_open && !has_journal) {
+      history_deferred_dir_ = undo_dir;
+    } else {
+      history::Anchor_witness witness;
+      // A stat failure leaves an empty identity; the journal then relies
+      // on its block hashes (or the strong hash for string anchors).
+      if (auto meta = platform::file_metadata(path); meta)
+        witness.meta = *meta;
+      witness.block_hash = [this](std::uint64_t index,
+                                  history::Block_digest &out) {
+        return history::hash_document_block(doc_, index, out);
+      };
+      witness.strong_hash = [this] { return history::document_hash(doc_); };
+      if (auto opened = editor_.open_history(undo_dir, witness); !opened) {
+        history_error = opened.error();
+      } else {
+        anchor_discarded = editor_.anchor_discarded();
+        weak_base = editor_.weak_base();
+      }
+    }
   }
+  // Streamed documents parse only a viewport window (the windowed syntax
+  // path); a whole-file parse of a 1GB buffer is not an option. Heap
+  // documents keep the full parse.
   const auto lang = syntax::language_for_path(path);
   if (!lang.empty()) {
+    // Streamed documents defer their first parse to the viewport window;
+    // heap documents parse fully here.
     if (auto opened = syntax_.open(lang, doc_); !opened)
       sdl::log("syntax highlighting unavailable: " +
                syntax::message(opened.error()));
   }
+  // The manager matches the extension itself and declines quietly when no
+  // server is configured for this file type.
+  lsp_.on_document_opened(doc_, path);
   status_notice_.clear();
   history_error_noted_ = false; // a new buffer, a new journal
-  if (history_error) {
-    // editing still works, only persistence is lost
-    sdl::log("undo history unavailable: " + history::message(*history_error));
-    status_notice_ = history_error->code == history::Error_code::locked
-                         ? "Undo history in use by another instance"
-                         : "Undo history unavailable — see log";
+  note_history_error(history_error);
+  if (!history_error) {
+    if (anchor_discarded)
+      status_notice_ = "Disk file changed outside Otter — undo history reset";
+    else if (weak_base)
+      sdl::log(
+          "undo history: weak base (identity differs, checked blocks match)");
   }
   update_title();
   return true;
 }
 
 void App::save_file() {
+  if (save_) {
+    status_notice_ = "Saving already in progress";
+    return;
+  }
   if (!session_.has_path()) {
     // nothing to save over yet: route through save-as
     dialog_intent_ = Dialog_intent::save_as;
     dialog_.show_save(*window_);
     return;
   }
-  const std::string content = doc_.text_in_range(0, doc_.byte_length());
-  if (auto saved = session_.save(content); !saved) {
-    const std::string why = file::message(saved.error());
-    sdl::log("save failed: " + why);
-    status_notice_ = "Save failed — " + why;
-    return;
-  }
-  doc_.mark_clean();
-  editor_.mark_saved(history::sha256_hex(content));
-  status_notice_.clear();
-  update_title();
+  start_save(session_.path(), /*save_as=*/false);
 }
 
 void App::save_file_as(const std::string &path) {
-  const std::string content = doc_.text_in_range(0, doc_.byte_length());
-  if (auto saved = session_.save_as(path, content); !saved) {
-    const std::string why = file::message(saved.error());
-    sdl::log("save failed: " + why);
-    status_notice_ = "Save failed — " + why;
+  if (save_) {
+    status_notice_ = "Saving already in progress";
     return;
   }
-  doc_.mark_clean();
-  // the buffer changed identity: carry its history to the new path's
-  // journal (an untitled buffer migrates its RAM history here); the move
-  // anchors the saved content, so no separate mark_saved is needed
-  const std::string content_hash = history::sha256_hex(content);
-  const std::string undo_dir = history::undo_dir_for(path);
-  status_notice_.clear();
-  if (!undo_dir.empty()) {
-    if (auto moved = editor_.relocate_history(undo_dir, content_hash); !moved) {
-      // the bytes are saved; the old path's history stays behind (a live
-      // instance owns the target, or the target cannot be written)
-      sdl::log("save-as: " + history::message(moved.error()));
-      status_notice_ = "Saved — undo history did not move to the new path";
-    }
-  } else {
-    editor_.mark_saved(content_hash); // no usable data dir: RAM anchor
+  start_save(path, /*save_as=*/true);
+}
+
+bool App::start_save(const std::string &path, bool save_as) {
+  if (save_)
+    return false;
+  // Seal the open typing burst first: the snapshot seq must name a journal
+  // node, and the saved bytes include that burst.
+  editor_.end_typing_run();
+  const std::optional<std::uint64_t> token = editor_.save_point();
+  document::Document_snapshot snapshot = doc_.snapshot();
+
+  auto job = std::make_unique<Save_job>();
+  job->total = snapshot.byte_length;
+  job->path = path;
+  job->save_as = save_as;
+  job->token = token;
+  job->revision = snapshot.revision;
+
+  // The worker touches only the immutable snapshot: no Document, no rope,
+  // no Editor. The buffer stays editable while the write runs.
+  Save_job *raw = job.get();
+  job->thread = std::jthread([raw, snap = std::move(snapshot),
+                              path](std::stop_token stop) {
+    constexpr std::size_t kChunk = 1024 * 1024;
+    history::Block_hash_builder blocks;
+    file::Error error{file::Error_code::write_failed, path, 0,
+                      "save cancelled"};
+    auto written = file::write_atomic_stream(
+        path, [&](const file::Sink &sink) -> file::Result<void> {
+          const auto emit = [&](std::string_view chunk) {
+            if (stop.stop_requested())
+              return false;
+            blocks.update(chunk);
+            if (auto put = sink(chunk); !put) {
+              error = put.error();
+              return false;
+            }
+            raw->progress.fetch_add(chunk.size(), std::memory_order_relaxed);
+            return true;
+          };
+          for (const auto &span : snap.spans) {
+            bool ok = true;
+            if (span.mapping) {
+              for (std::uint64_t off = 0; off < span.length; off += kChunk) {
+                const std::uint64_t n =
+                    std::min<std::uint64_t>(kChunk, span.length - off);
+                if (!emit(span.mapping->view(span.file_offset + off, n))) {
+                  ok = false;
+                  break;
+                }
+                // pages just copied out are not needed again this pass
+                span.mapping->drop_cache(span.file_offset + off, n);
+              }
+            } else {
+              const std::string_view text = span.text;
+              for (std::size_t off = 0; off < text.size(); off += kChunk) {
+                if (!emit(text.substr(off, kChunk))) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (!ok)
+              return std::unexpected(error);
+          }
+          return {};
+        });
+    Save_outcome outcome;
+    if (written)
+      outcome.blocks = blocks.finish();
+    outcome.written = std::move(written);
+    std::lock_guard<std::mutex> lock(raw->mutex);
+    raw->outcome = std::move(outcome);
+  });
+  save_ = std::move(job);
+  return true;
+}
+
+bool App::service_save() {
+  if (!save_)
+    return false;
+  std::optional<Save_outcome> outcome;
+  {
+    std::lock_guard<std::mutex> lock(save_->mutex);
+    if (!save_->outcome)
+      return false;
+    outcome = std::move(*save_->outcome);
+    save_->outcome.reset();
   }
-  update_title();
+  save_->thread.join();
+
+  const std::string path = save_->path;
+  const bool save_as = save_->save_as;
+  const std::optional<std::uint64_t> token = save_->token;
+  const std::uint64_t revision = save_->revision;
+  save_.reset(); // the worker is joined
+
+  if (!outcome->written) {
+    const std::string why = file::message(outcome->written.error());
+    sdl::log("save failed: " + why);
+    status_notice_ = "Save failed — " + why;
+  } else {
+    if (!outcome->written->empty())
+      deferred_unlink_ = *outcome->written; // Windows: old file moved aside
+    if (save_as)
+      session_.adopt(path);
+    history::Save_anchor anchor;
+    anchor.blocks = std::move(outcome->blocks);
+    if (auto meta = platform::file_metadata(path); meta)
+      anchor.meta = *meta;
+    // Edits made while the worker wrote are not in the file: keep dirty.
+    if (doc_.revision() == revision)
+      doc_.mark_clean();
+    if (save_as) {
+      // the buffer changed identity: carry its history to the new path's
+      // journal (an untitled or streamed RAM history migrates here)
+      const std::string undo_dir = history::undo_dir_for(path);
+      status_notice_.clear();
+      if (!undo_dir.empty()) {
+        if (auto moved = editor_.relocate_history(undo_dir, anchor, token);
+            !moved) {
+          // the bytes are saved; the old path's history stays behind (a
+          // live instance owns the target, or the target is not writable)
+          sdl::log("save-as: " + history::message(moved.error()));
+          status_notice_ = "Saved — undo history did not move to the new path";
+          history_deferred_dir_ = undo_dir; // retry on the next save
+        } else {
+          history_deferred_dir_.clear();
+        }
+      } else {
+        editor_.mark_saved(anchor, token); // no usable data dir: RAM anchor
+        history_deferred_dir_.clear();
+      }
+    } else {
+      status_notice_.clear();
+      finish_save_history(anchor, token);
+    }
+    update_title();
+  }
+  if (quit_after_save_) {
+    quit_after_save_ = false;
+    if (quit_forget_after_save_) {
+      quit_forget_after_save_ = false;
+      // The anchor (if the write succeeded) is the new base: discarding
+      // now moves the journal to the saved bytes, not their predecessor.
+      if (auto discarded = editor_.discard_unsaved_history(); !discarded)
+        sdl::log("quit_forget: " + history::message(discarded.error()));
+      quit_requested_ = true;
+    } else {
+      request_quit();
+    }
+  }
+  return true;
+}
+
+void App::stop_save() {
+  if (!save_)
+    return;
+  save_->thread.request_stop();
+  save_->thread.join();
+  save_.reset();
+}
+
+int App::save_percent() const {
+  if (!save_ || save_->total == 0)
+    return 100;
+  const std::size_t done =
+      std::min(save_->progress.load(std::memory_order_relaxed), save_->total);
+  return static_cast<int>(done * 100 / save_->total);
+}
+
+void App::finish_save_history(const history::Save_anchor &anchor,
+                              std::optional<std::uint64_t> token) {
+  if (!history_deferred_dir_.empty()) {
+    if (auto attached =
+            editor_.relocate_history(history_deferred_dir_, anchor, token);
+        !attached) {
+      sdl::log("history attach failed: " + history::message(attached.error()));
+      status_notice_ = "Saved — undo history did not attach to this path";
+      return; // retried on the next save
+    }
+    history_deferred_dir_.clear();
+    return;
+  }
+  editor_.mark_saved(anchor, token);
+}
+
+void App::note_history_error(const std::optional<history::Error> &error) {
+  if (!error)
+    return;
+  // editing still works, only persistence is lost
+  sdl::log("undo history unavailable: " + history::message(*error));
+  status_notice_ = error->code == history::Error_code::locked
+                       ? "Undo history in use by another instance"
+                       : "Undo history unavailable — see log";
+}
+
+void App::try_remove_aside() {
+  if (deferred_unlink_.empty())
+    return;
+  std::error_code ec;
+  std::filesystem::remove(deferred_unlink_, ec);
+  if (!ec || !std::filesystem::exists(deferred_unlink_, ec))
+    deferred_unlink_.clear();
 }
 
 void App::update_title() {
@@ -331,30 +696,125 @@ void App::update_title() {
   title_dirty_ = doc_dirty();
 }
 
+void App::sync_text_input() {
+  if (!window_)
+    return;
+  const keymap::state::State *active = states_.active();
+  // insert (no state) and redirect (M-x) want text/IME input; swallow
+  // (NORMAL/VISUAL) must keep the IME from stealing the alphabet.
+  const bool want =
+      active == nullptr ||
+      active->text_input_policy != keymap::state::Text_input_policy::swallow;
+  if (want == text_input_on_)
+    return;
+  text_input_on_ = want;
+  // A consumed printable arms the one-shot swallow guard for its paired
+  // text event. Across a text-input transition that event never arrives
+  // (off) or belongs to the old mode; a stale guard would eat the first
+  // real IME commit, so drop it with the transition.
+  swallow_next_text_ = false;
+  if (want)
+    window_->start_text_input();
+  else
+    window_->stop_text_input();
+}
+
+void App::set_preedit(std::string_view text, std::size_t start,
+                      std::size_t length) {
+  preedit_.assign(text);
+  if (preedit_.empty()) {
+    clear_preedit();
+    return;
+  }
+  preedit_cursor_ = utf8_byte_at(preedit_, start);
+  preedit_sel_end_ = utf8_byte_at(preedit_, start + length);
+  if (preedit_sel_end_ < preedit_cursor_)
+    std::swap(preedit_sel_end_, preedit_cursor_);
+}
+
+void App::clear_preedit() {
+  preedit_.clear();
+  preedit_cursor_ = 0;
+  preedit_sel_end_ = 0;
+}
+
 void App::draw() {
   const float line_h = backend_->line_height();
   const editor::Cursor &cur = editor_.cursor();
   const std::size_t first_line = viewport_.first_line();
   const std::size_t rows = viewport_.visible_rows();
-  const std::size_t visible = std::min(doc_.line_count() - first_line, rows);
+  // A full window only needs the last row checked; a short last page needs
+  // the total, and the failed line_exists scan already reached EOF (free).
+  const bool full_window = doc_.line_exists(first_line + rows - 1);
+  const std::size_t total_lines = full_window ? 0 : doc_.line_count();
+  const std::size_t visible =
+      full_window ? rows
+                  : (total_lines > first_line ? total_lines - first_line : 0);
 
   // highlight spans for the visible byte range (empty when the engine is
   // inactive; memoized while the tree is unchanged)
   const std::size_t vis_last = first_line + visible;
   const std::size_t first_byte = viewport_.line_offset(first_line);
-  const std::size_t last_byte = vis_last < doc_.line_count()
+  const std::size_t last_byte = doc_.line_exists(vis_last)
                                     ? doc_.byte_offset_of_line(vis_last)
                                     : doc_.byte_length();
+  // Windowed parsing: only a streamed document needs this (heap documents
+  // were parsed whole at open); it is a no-op inside the current window.
+  syntax_.ensure_window(first_byte, last_byte, doc_);
   const auto spans = syntax_.highlight_spans(first_byte, last_byte);
 
-  constexpr render::Color kDefaultText{208, 208, 208, 255};
+  // Render properties: syntax now; LSP diagnostics (priority 100) will use
+  // the same tree later. Rebuilt per frame by design.
+  document::PropertyIntervalTree properties;
+  for (const syntax::Span &span : spans) {
+    document::PropertySpan prop;
+    prop.start_byte = span.start_byte;
+    prop.end_byte = span.end_byte;
+    prop.source = "tree-sitter";
+    prop.priority = 10;
+    prop.props.emplace("face",
+                       render::capture_style(applied_theme_, span.scope));
+    properties.insert(std::move(prop));
+  }
+  // LSP diagnostics (priority 100) paint over syntax colors. A zero-width
+  // range (e.g. "expected ;") gets one byte so it stays visible.
+  const std::string lsp_uri = lsp_.uri_for(doc_);
+  if (!lsp_uri.empty()) {
+    for (const lsp::Diagnostic *diagnostic :
+         lsp_.diagnostics().query(lsp_uri, first_byte, last_byte)) {
+      document::PropertySpan prop;
+      prop.start_byte = diagnostic->start_byte;
+      prop.end_byte =
+          std::max(diagnostic->end_byte, diagnostic->start_byte + 1);
+      prop.source = "lsp:diag";
+      prop.priority = 100;
+      prop.props.emplace("face", diagnostic_face(applied_theme_, *diagnostic));
+      properties.insert(std::move(prop));
+    }
+  }
+  // IME composition: a cool tint with a hairline underline, distinct from
+  // document text but not as loud as syntax colors.
+  constexpr render::Color kPreeditFg{200, 220, 255, 255};
+  constexpr render::Color kPreeditUnderline{235, 235, 120, 255};
   // selection background, translucent (the renderer blend mode is set
   // once at renderer creation)
   constexpr render::Color kSelectionColor{64, 96, 200, 90};
-  // the caret may be scrolled out of view while the selection is not:
-  // the background renders independently of the caret block below
-  const auto sel = editor_.selection_range();
-  const bool selected = editor_.has_selection();
+  // every selection paints its own range; the caret block below may be
+  // scrolled out of view while a selection is not. Ranges are computed
+  // once per frame, not once per line.
+  const auto selections = editor_.selections();
+  struct Highlight {
+    std::size_t first;
+    std::size_t second;
+    bool linewise;
+  };
+  std::vector<Highlight> highlights;
+  highlights.reserve(selections.size());
+  for (const editor::Selection &sel : selections) {
+    const auto [first, second] = sel.range(doc_);
+    if (second > first)
+      highlights.push_back({first, second, sel.linewise});
+  }
 
   backend_->clear({30, 30, 30, 255});
 
@@ -372,12 +832,13 @@ void App::draw() {
                         line_h, kCurrentLineBg);
   }
 
-  std::size_t next_span = 0; // spans are sorted: advance, never rescan
   for (std::size_t i = 0; i < visible; ++i) {
     const float y = kMargin + static_cast<float>(i) * line_h;
     const std::string_view text = viewport_.line_text(first_line + i);
     const std::size_t ls = viewport_.line_offset(first_line + i);
     const std::size_t le = ls + text.size();
+    const auto line_props = properties.query(ls, le);
+    const auto segments = render::build_segments(text, ls, line_props);
 
     // line number, right-aligned in the gutter; the caret's line is
     // brighter so the gutter and the current-line band echo each other
@@ -388,41 +849,75 @@ void App::draw() {
                                                      : kLineNoFg);
 
     // selection background under the text; the trailing '\n' of a
-    // full-line selection is deliberately not painted
-    if (selected && sel.second > ls && sel.first < le) {
-      const std::size_t cs = std::max(sel.first, ls);
-      const std::size_t ce = std::min(sel.second, le);
-      const float x0 =
-          layout_.text_left + backend_->measure_text(text.substr(0, cs - ls));
-      const float x1 =
-          x0 + backend_->measure_text(text.substr(cs - ls, ce - cs));
-      backend_->draw_rect(x0, y, x1 - x0, line_h, kSelectionColor);
+    // full-line selection is deliberately not painted, but a line mark
+    // reaches the window edge so empty lines are visible too
+    for (const Highlight &sel : highlights) {
+      const std::size_t ss = sel.first;
+      const std::size_t se = sel.second;
+      if (sel.linewise) {
+        if (se > ls && ss <= le)
+          backend_->draw_rect(layout_.text_left, y, win_w - layout_.text_left,
+                              line_h, kSelectionColor);
+        continue;
+      }
+      if (se > ls && ss < le) {
+        const std::size_t cs = std::max(ss, ls);
+        const std::size_t ce = std::min(se, le);
+        const float x0 =
+            layout_.text_left + backend_->measure_text(text.substr(0, cs - ls));
+        const float x1 =
+            x0 + backend_->measure_text(text.substr(cs - ls, ce - cs));
+        backend_->draw_rect(x0, y, x1 - x0, line_h, kSelectionColor);
+      }
     }
 
-    // draw the line as colored segments; uncovered gaps in default color
-    float x = layout_.text_left;
-    std::size_t pos = ls;
-    while (next_span < spans.size() && spans[next_span].end_byte <= ls)
-      ++next_span;
-    for (std::size_t k = next_span;
-         k < spans.size() && spans[k].start_byte < le; ++k) {
-      const auto &sp = spans[k];
-      if (sp.end_byte <= pos)
-        continue; // a span left over from the previous line
-      const std::size_t gs = std::max(sp.start_byte, pos);
-      if (gs > pos) {
-        const auto gap = text.substr(pos - ls, gs - pos);
-        backend_->draw_text(x, y, gap, kDefaultText);
-        x += backend_->measure_text(gap);
-      }
-      const auto seg = text.substr(gs - ls, std::min(sp.end_byte, le) - gs);
-      backend_->draw_text(x, y, seg, scope_color(sp.scope));
-      x += backend_->measure_text(seg);
-      pos = std::min(sp.end_byte, le);
+    // draw the line as colored segments; uncovered gaps in default color.
+    // With an IME composition on the primary caret's line the preedit is
+    // drawn inline at the caret and the tail shifts right by its width.
+    const bool caret_line = first_line + i == cur.line();
+    std::size_t caret_in_line = 0;
+    if (caret_line) {
+      const std::size_t cb = cur.byte_offset(doc_);
+      caret_in_line = cb <= ls ? 0 : std::min(cb, le) - ls;
     }
-    if (pos < le) {
-      const auto tail = text.substr(pos - ls, le - pos);
-      backend_->draw_text(x, y, tail, kDefaultText);
+    float x = layout_.text_left;
+    auto draw_range = [&](std::size_t from, std::size_t to) {
+      for (const render::Segment &segment : segments) {
+        const std::size_t seg_start = segment.doc_offset;
+        const std::size_t seg_end = seg_start + segment.text.size();
+        const std::size_t start = std::max(seg_start, from);
+        const std::size_t end = std::min(seg_end, to);
+        if (end <= start)
+          continue;
+        const std::string_view part(segment.text.data() + (start - seg_start),
+                                    end - start);
+        const render::Style &style =
+            applied_theme_.styles.get(segment.style_id);
+        const render::Color color{style.r, style.g, style.b, style.a};
+        const float part_w = backend_->measure_text(part);
+        backend_->draw_text(x, y, part, color);
+        if (style.underline)
+          backend_->draw_rect(x, y + line_h - 2.0f, part_w, 1.0f, color);
+        x += part_w;
+      }
+    };
+    if (caret_line && !preedit_.empty()) {
+      draw_range(ls, ls + caret_in_line);
+      const float pre_x = x;
+      const float sel_x =
+          pre_x + backend_->measure_text(preedit_.substr(0, preedit_cursor_));
+      const float sel_w = backend_->measure_text(
+          preedit_.substr(preedit_cursor_, preedit_sel_end_ - preedit_cursor_));
+      if (preedit_sel_end_ > preedit_cursor_)
+        backend_->draw_rect(sel_x, y, sel_w, line_h, kSelectionColor);
+      backend_->draw_text(pre_x, y, preedit_, kPreeditFg);
+      const float pre_w = backend_->measure_text(preedit_);
+      backend_->draw_rect(pre_x, y + line_h - 2.0f, pre_w, 1.0f,
+                          kPreeditUnderline);
+      x += pre_w;
+      draw_range(ls + caret_in_line, le);
+    } else {
+      draw_range(ls, le);
     }
   }
 
@@ -434,29 +929,52 @@ void App::draw() {
   const bool echo_mode = states_.active() != nullptr &&
                          states_.active()->text_input_policy ==
                              keymap::state::Text_input_policy::redirect;
-  if (!echo_mode && cur.line() >= first_line &&
-      cur.line() - first_line < visible) {
-    const std::size_t line_start = viewport_.line_offset(cur.line());
-    // caret prefix width: cached while (line, byte) is unchanged
-    const std::size_t caret_byte = cur.byte_offset(doc_);
-    if (caret_line_ != cur.line() || caret_byte_ != caret_byte) {
-      caret_line_ = cur.line();
-      caret_byte_ = caret_byte;
-      const auto line = viewport_.line_text(cur.line());
-      caret_width_ =
-          backend_->measure_text(line.substr(0, caret_byte - line_start));
-    }
-    const float caret_x = layout_.text_left + caret_width_;
-    const float caret_y =
-        kMargin + static_cast<float>(cur.line() - first_line) * line_h;
-    backend_->draw_rect(caret_x, caret_y, 2.0f, line_h, {235, 235, 120, 255});
+  if (!echo_mode) {
+    for (const editor::Selection &sel : selections) {
+      const editor::Cursor &caret = sel.caret;
+      // rows scrolled out of view are skipped: the size_t difference
+      // would wrap, and the float->int casts feeding the IME area would
+      // be UB
+      if (caret.line() < first_line || caret.line() - first_line >= visible)
+        continue;
+      const std::size_t line_start = viewport_.line_offset(caret.line());
+      const std::size_t caret_byte = caret.byte_offset(doc_);
+      const bool is_primary = &sel == &selections.front();
+      float width = 0.0f;
+      if (is_primary) {
+        // caret prefix width: cached while (line, byte) is unchanged
+        if (caret_line_ != caret.line() || caret_byte_ != caret_byte) {
+          caret_line_ = caret.line();
+          caret_byte_ = caret_byte;
+          const auto line = viewport_.line_text(caret.line());
+          caret_width_ =
+              backend_->measure_text(line.substr(0, caret_byte - line_start));
+        }
+        width = caret_width_;
+        // the preedit is drawn before the caret block: keep the bar at the
+        // IME cursor inside the composition
+        if (!preedit_.empty())
+          width += backend_->measure_text(preedit_.substr(0, preedit_cursor_));
+      } else {
+        const auto line = viewport_.line_text(caret.line());
+        width = backend_->measure_text(line.substr(0, caret_byte - line_start));
+      }
+      const float caret_x = layout_.text_left + width;
+      const float caret_y =
+          kMargin + static_cast<float>(caret.line() - first_line) * line_h;
+      backend_->draw_rect(caret_x, caret_y, 2.0f, line_h,
+                          is_primary ? render::Color{235, 235, 120, 255}
+                                     : render::Color{210, 210, 210, 140});
 
-    // IME candidates anchor at the rect's bottom edge (SDL maps the area to
-    // the XIM spot at y + h); ending the rect at the text baseline removes
-    // the descent + line-gap offset.
-    window_->set_text_input_area(static_cast<int>(caret_x),
-                                 static_cast<int>(caret_y), 2,
-                                 static_cast<int>(backend_->text_ascent()));
+      if (is_primary) {
+        // IME candidates anchor at the rect's bottom edge (SDL maps the
+        // area to the XIM spot at y + h); ending the rect at the text
+        // baseline removes the descent + line-gap offset.
+        window_->set_text_input_area(static_cast<int>(caret_x),
+                                     static_cast<int>(caret_y), 2,
+                                     static_cast<int>(backend_->text_ascent()));
+      }
+    }
   }
 
   // status bar: cursor position on the left, line count on the right
@@ -466,27 +984,46 @@ void App::draw() {
   const editor::Editor_state st = editor_.state();
   const std::string pos = "Ln " + std::to_string(st.cursor_line + 1) +
                           ", Col " + std::to_string(st.cursor_char_col + 1);
-  const std::string total = std::to_string(st.line_count) + " lines";
+  const std::string total = std::to_string(st.line_count) +
+                            (st.line_count_complete ? " lines" : "+ lines");
   const float status_y = layout_.status_top + (kStatusHeight - line_h) / 2.0f;
+  const float pos_w = backend_->measure_text(pos);
   backend_->draw_text(kMargin, status_y, pos, kStatusFg);
+  float left = kMargin + pos_w + 24.0f;
   // mode indicator: whatever state is active names itself here — plugin
   // modes get the badge for free (nothing shows in the pure-Emacs shape)
   if (const auto *active = states_.active();
       active != nullptr && !active->display_name.empty()) {
-    const float pos_w = backend_->measure_text(pos);
-    backend_->draw_text(kMargin + pos_w + 24.0f, status_y, active->display_name,
-                        kLineNoCurFg);
+    backend_->draw_text(left, status_y, active->display_name, kLineNoCurFg);
+    left += backend_->measure_text(active->display_name) + 24.0f;
   }
+  // a background save owns no dialog: progress lives inline
+  if (save_) {
+    const std::string saving =
+        "Saving... " + std::to_string(save_percent()) + "%";
+    backend_->draw_text(left, status_y, saving, kStatusFg);
+    left += backend_->measure_text(saving) + 24.0f;
+  }
+  const float window_width = static_cast<float>(window_->size().first);
   const float total_w = backend_->measure_text(total);
-  backend_->draw_text(static_cast<float>(window_->size().first) - kMargin -
-                          total_w,
-                      status_y, total, kStatusFg);
-  // transient warning (blocked close, I/O errors), centered
+  backend_->draw_text(window_width - kMargin - total_w, status_y, total,
+                      kStatusFg);
+  // transient warning (blocked close, I/O errors): center it in the free
+  // span only. On narrow windows it is ellipsized instead of colliding
+  // with the position/mode text or the line count.
   if (!status_notice_.empty()) {
-    const float notice_w = backend_->measure_text(status_notice_);
-    backend_->draw_text((static_cast<float>(window_->size().first) - notice_w) /
-                            2.0f,
-                        status_y, status_notice_, kNoticeFg);
+    constexpr float kNoticePadding = 16.0f;
+    const float gap =
+        window_width - kMargin - total_w - left - 2.0f * kNoticePadding;
+    if (gap > 0.0f) {
+      const std::string notice =
+          fit_status_text(*backend_, status_notice_, gap);
+      if (!notice.empty()) {
+        const float notice_w = backend_->measure_text(notice);
+        backend_->draw_text(left + kNoticePadding + (gap - notice_w) / 2.0f,
+                            status_y, notice, kNoticeFg);
+      }
+    }
   }
 
   // -- floating panels above the status bar ---------------------------------
@@ -499,6 +1036,8 @@ void App::draw() {
     draw_mx_panel(line_h);
   else if (which_key_visible_)
     draw_which_key(line_h);
+  else
+    draw_lsp_panels(line_h);
 
   // the title tracks the modified flag's edges only (setting it every
   // frame can make the window system flicker)
@@ -511,6 +1050,370 @@ void App::draw() {
 }
 
 // -- floating panels ---------------------------------------------------------
+
+std::size_t App::completion_prefix_start() const {
+  const editor::Cursor &cur = editor_.cursor();
+  const std::size_t caret = cur.byte_offset(doc_);
+  const std::string text = doc_.line_at(cur.line());
+  const std::size_t line_start = doc_.byte_offset_of_line(cur.line());
+  std::size_t col = caret > line_start ? caret - line_start : 0;
+  col = std::min(col, text.size());
+  while (col > 0) {
+    const auto c = static_cast<unsigned char>(text[col - 1]);
+    if (std::isalnum(c) == 0 && c != '_')
+      break;
+    --col;
+  }
+  return line_start + col;
+}
+
+void App::lsp_request_completion() {
+  lsp::LspClient *client = lsp_.client_for(doc_);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      !client->capabilities().completion) {
+    status_notice_ = "No completion available for this file";
+    return;
+  }
+  const std::string uri = lsp_.uri_for(doc_);
+  if (uri.empty())
+    return;
+  const std::size_t caret = editor_.cursor().byte_offset(doc_);
+  const lsp::Position pos = lsp::to_lsp_position(doc_, caret);
+  const std::size_t start = completion_prefix_start();
+  if (completion_request_ != 0)
+    client->cancel(completion_request_);
+  const nlohmann::json params = {
+      {"textDocument", {{"uri", uri}}},
+      {"position", {{"line", pos.line}, {"character", pos.character}}},
+      {"context", {{"triggerKind", 1}}},
+  };
+  completion_request_ = client->request(
+      "textDocument/completion", params,
+      [this, start](const nlohmann::json &result) {
+        completion_request_ = 0;
+        auto items = lsp::parse_completion_items(result);
+        if (items.empty()) {
+          status_notice_ = "No completions";
+          lsp_ui_dirty_ = true;
+          return;
+        }
+        completion_panel_ = Lsp_completion_panel{std::move(items), 0, start};
+        lsp_ui_dirty_ = true;
+      },
+      std::chrono::seconds(5));
+}
+
+void App::lsp_confirm_completion() {
+  if (!completion_panel_) {
+    return;
+  }
+  if (completion_panel_->items.empty()) {
+    completion_panel_.reset();
+    return;
+  }
+  const lsp::CompletionItem item =
+      completion_panel_->items[completion_panel_->selected];
+  const std::size_t anchor = completion_panel_->anchor;
+  completion_panel_.reset();
+  // Replace the typed prefix with the item's text as one undo step.
+  editor_.select_range(anchor, editor_.cursor().byte_offset(doc_));
+  editor_.paste(item.insert_text);
+}
+
+void App::lsp_goto_definition() {
+  lsp::LspClient *client = lsp_.client_for(doc_);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      !client->capabilities().definition) {
+    status_notice_ = "No definition support for this file";
+    return;
+  }
+  const std::string uri = lsp_.uri_for(doc_);
+  if (uri.empty())
+    return;
+  const lsp::Position pos =
+      lsp::to_lsp_position(doc_, editor_.cursor().byte_offset(doc_));
+  const nlohmann::json params = {
+      {"textDocument", {{"uri", uri}}},
+      {"position", {{"line", pos.line}, {"character", pos.character}}},
+  };
+  client->request(
+      "textDocument/definition", params,
+      [this, uri](const nlohmann::json &result) {
+        std::string target;
+        lsp::Position start;
+        lsp::Position end;
+        if (!lsp::first_location(result, target, start, end)) {
+          status_notice_ = "No definition found";
+          return;
+        }
+        // Remember where the jump started so alt-left can come back.
+        if (session_.has_path()) {
+          nav_back_.push_back(Nav_point{
+              session_.path(),
+              lsp::to_lsp_position(doc_, editor_.cursor().byte_offset(doc_))});
+        }
+        if (target == uri) {
+          editor_.select_range(lsp::from_lsp_position(doc_, start),
+                               lsp::from_lsp_position(doc_, end));
+          lsp_ui_dirty_ = true;
+          return;
+        }
+        const std::filesystem::path path = lsp::uri_to_path(target);
+        if (path.empty()) {
+          status_notice_ = "Definition has no local file";
+          return;
+        }
+        pending_jump_ = Pending_jump{path.string(), start};
+      },
+      std::chrono::seconds(5));
+}
+
+void App::lsp_nav_back() {
+  if (nav_back_.empty()) {
+    status_notice_ = "No earlier jump position";
+    return;
+  }
+  const Nav_point point = nav_back_.back();
+  nav_back_.pop_back();
+  if (session_.has_path() && point.path == session_.path()) {
+    const std::size_t byte = lsp::from_lsp_position(doc_, point.position);
+    editor_.select_range(byte, byte);
+    return;
+  }
+  pending_jump_ = Pending_jump{point.path, point.position};
+}
+
+void App::lsp_request_hover() {
+  request_hover_at(editor_.cursor().byte_offset(doc_), -1.0f, -1.0f);
+}
+
+void App::lsp_hover_or_diagnostic() {
+  const std::string uri = lsp_.uri_for(doc_);
+  std::vector<const lsp::Diagnostic *> diagnostics;
+  if (!uri.empty()) {
+    const std::size_t caret = editor_.cursor().byte_offset(doc_);
+    diagnostics = lsp_.diagnostics().query(uri, caret, caret + 1);
+    if (diagnostics.empty()) {
+      // K anywhere on an error line explains it, not only on the exact
+      // red range (clangd often points at one punctuation byte).
+      const std::size_t line = editor_.state().cursor_line;
+      const std::size_t start = doc_.byte_offset_of_line(line);
+      const std::size_t end = start + doc_.line_at(line).size() + 1;
+      diagnostics = lsp_.diagnostics().query(uri, start, end);
+    }
+  }
+  if (diagnostics.empty()) {
+    lsp_request_hover();
+    return;
+  }
+  std::string text;
+  constexpr std::size_t kMaxShown = 6;
+  const std::size_t shown = std::min(diagnostics.size(), kMaxShown);
+  for (std::size_t i = 0; i < shown; ++i) {
+    const lsp::Diagnostic &diagnostic = *diagnostics[i];
+    if (!text.empty())
+      text += "\n\n";
+    text.append(diagnostic_severity_name(diagnostic.severity));
+    text += ": ";
+    text += diagnostic.message.empty() ? std::string("(no message)")
+                                       : diagnostic.message;
+    if (!diagnostic.code.empty())
+      text += " [" + diagnostic.code + "]";
+    if (!diagnostic.source.empty())
+      text += " (" + diagnostic.source + ")";
+  }
+  if (diagnostics.size() > shown)
+    text += "\n\n+ " + std::to_string(diagnostics.size() - shown) + " more";
+  hover_panel_ = Hover_panel{std::move(text), -1.0f, -1.0f};
+  lsp_ui_dirty_ = true;
+}
+
+void App::request_hover_at(std::size_t byte, float x, float y) {
+  lsp::LspClient *client = lsp_.client_for(doc_);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      !client->capabilities().hover) {
+    if (x < 0.0f)
+      status_notice_ = "No hover support for this file";
+    return;
+  }
+  const std::string uri = lsp_.uri_for(doc_);
+  if (uri.empty())
+    return;
+  const lsp::Position pos = lsp::to_lsp_position(doc_, byte);
+  const nlohmann::json params = {
+      {"textDocument", {{"uri", uri}}},
+      {"position", {{"line", pos.line}, {"character", pos.character}}},
+  };
+  if (hover_request_ != 0)
+    client->cancel(hover_request_);
+  hover_request_ = client->request(
+      "textDocument/hover", params,
+      [this, x, y](const nlohmann::json &result) {
+        hover_request_ = 0;
+        const auto contents = result.find("contents");
+        const std::string text = contents == result.end()
+                                     ? std::string{}
+                                     : lsp::hover_text(*contents);
+        if (text.empty()) {
+          if (x < 0.0f)
+            status_notice_ = "No hover information";
+          return;
+        }
+        hover_panel_ = Hover_panel{text, x, y};
+        lsp_ui_dirty_ = true;
+      },
+      std::chrono::seconds(5));
+}
+
+bool App::completion_has_item(std::string_view text) const {
+  if (!completion_panel_)
+    return false;
+  for (const lsp::CompletionItem &item : completion_panel_->items) {
+    if (item.label == text || item.insert_text == text)
+      return true;
+  }
+  return false;
+}
+
+bool App::handle_lsp_popup_key(const key::Key &k) {
+  if (hover_panel_) {
+    const bool escape = k.code == key::kEsc && k.mods == key::mod_none;
+    hover_panel_.reset(); // any key dismisses the tooltip
+    if (escape)
+      return true;
+  }
+  if (!completion_panel_)
+    return false;
+  const bool ctrl = (k.mods & key::mod_ctrl) != 0;
+  if (k.code == key::kEsc && k.mods == key::mod_none) {
+    completion_panel_.reset();
+    return true;
+  }
+  const std::size_t count = completion_panel_->items.size();
+  if (count == 0) {
+    completion_panel_.reset();
+    return false;
+  }
+  if (k.code == key::kUp || (ctrl && k.code == 'p')) {
+    completion_panel_->selected =
+        (completion_panel_->selected + count - 1) % count;
+    return true;
+  }
+  if (k.code == key::kDown || (ctrl && k.code == 'n')) {
+    completion_panel_->selected = (completion_panel_->selected + 1) % count;
+    return true;
+  }
+  if (k.code == key::kRet || k.code == key::kTab) {
+    lsp_confirm_completion();
+    return true;
+  }
+  // Any other key dismisses the list and keeps its normal meaning.
+  completion_panel_.reset();
+  return false;
+}
+
+void App::service_pending_jump() {
+  if (!pending_jump_)
+    return;
+  const Pending_jump jump = std::move(*pending_jump_);
+  pending_jump_.reset();
+  if (!load_file(jump.path))
+    return; // load_file has set the status notice
+  const std::size_t byte = lsp::from_lsp_position(doc_, jump.position);
+  editor_.select_range(byte, byte);
+}
+
+void App::draw_lsp_panels(float line_h) {
+  const float win_w = static_cast<float>(window_->size().first);
+  const float max_w = win_w - 2.0f * kMargin;
+  const editor::Cursor &cur = editor_.cursor();
+  const std::size_t first_line = viewport_.first_line();
+  const bool caret_visible = cur.line() >= first_line &&
+                             cur.line() - first_line < viewport_.visible_rows();
+  float caret_y = kMargin;
+  if (caret_visible)
+    caret_y =
+        kMargin + static_cast<float>(cur.line() - first_line + 1) * line_h;
+
+  if (hover_panel_) {
+    const std::string &text = hover_panel_->text;
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+      const std::size_t end = text.find('\n', start);
+      lines.push_back(text.substr(
+          start, end == std::string::npos ? std::string::npos : end - start));
+      if (end == std::string::npos)
+        break;
+      start = end + 1;
+    }
+    const std::size_t rows = std::min(lines.size(), std::size_t{12});
+    float text_w = 0.0f;
+    for (std::size_t i = 0; i < rows; ++i)
+      text_w = std::max(text_w, backend_->measure_text(lines[i]));
+    const float panel_w = std::min(max_w, text_w + 24.0f);
+    const float panel_h = static_cast<float>(rows) * line_h + 12.0f;
+    float y = caret_y;
+    float x = layout_.text_left;
+    if (hover_panel_->x >= 0.0f) {
+      x = hover_panel_->x + 14.0f;
+      y = hover_panel_->y + 18.0f;
+    }
+    if (y + panel_h > layout_.status_top)
+      y = std::max(kMargin, caret_y - panel_h - line_h);
+    y = std::min(y, std::max(kMargin, layout_.status_top - panel_h));
+    x = std::min(std::max(kMargin, x), win_w - panel_w - kMargin);
+    backend_->draw_rect(x, y, panel_w, panel_h, kSeparator);
+    backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
+                        kPanelBg);
+    for (std::size_t i = 0; i < rows; ++i)
+      backend_->draw_text(x + 12.0f, y + 6.0f + static_cast<float>(i) * line_h,
+                          lines[i], kStatusFg);
+  }
+
+  if (completion_panel_) {
+    const auto &items = completion_panel_->items;
+    const std::size_t rows = std::min(items.size(), std::size_t{8});
+    const std::size_t selected = completion_panel_->selected;
+    const std::size_t first_item = selected >= rows ? selected - rows + 1 : 0;
+    float list_w = 0.0f;
+    for (std::size_t i = 0; i < rows; ++i) {
+      const auto &item = items[first_item + i];
+      float w = backend_->measure_text(item.label);
+      if (!item.detail.empty())
+        w += 16.0f + backend_->measure_text(item.detail);
+      list_w = std::max(list_w, w);
+    }
+    const float panel_w = std::min(560.0f, std::max(220.0f, list_w + 24.0f));
+    const float panel_h = static_cast<float>(rows) * line_h + 8.0f;
+    float y = caret_y;
+    if (y + panel_h > layout_.status_top)
+      y = std::max(kMargin, caret_y - panel_h - line_h);
+    const float x =
+        std::min(std::max(kMargin, layout_.text_left + caret_width_),
+                 win_w - panel_w - kMargin);
+    backend_->draw_rect(x, y, panel_w, panel_h, kSeparator);
+    backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
+                        kPanelBg);
+    for (std::size_t i = 0; i < rows; ++i) {
+      const std::size_t index = first_item + i;
+      const auto &item = items[index];
+      const float row_y = y + 4.0f + static_cast<float>(i) * line_h;
+      if (index == selected)
+        backend_->draw_rect(x + 1.0f, row_y, panel_w - 2.0f, line_h,
+                            kCurrentLineBg);
+      const float label_w = backend_->measure_text(item.label);
+      backend_->draw_text(x + 12.0f, row_y, item.label,
+                          index == selected ? kLineNoCurFg : kStatusFg);
+      if (!item.detail.empty())
+        backend_->draw_text(x + 12.0f + label_w + 16.0f, row_y, item.detail,
+                            kLineNoFg);
+    }
+  }
+}
 
 void App::draw_mx_panel(float line_h) {
   const float win_w = static_cast<float>(window_->size().first);
@@ -603,15 +1506,30 @@ void App::draw_which_key(float line_h) {
 }
 
 void App::handle_event(const sdl::Event &event) {
+  last_event_ms_ = sdl::ticks_ms();
   switch (event.type) {
   case sdl::Event_type::quit:
     // window X: same guarded path as the quit command
     request_quit();
     return;
   case sdl::Event_type::key_down:
+    // a bare key means the IME no longer owns the keyboard: any composition
+    // it was showing is stale (the IME consumes composing keys itself)
+    clear_preedit();
     dispatch_key(key::Key{event.key_code, event.key_mods});
     return;
+  case sdl::Event_type::text_editing: {
+    // composition update: draw only, never part of the document
+    const auto *st = states_.active();
+    const auto policy =
+        st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
+    if (policy == keymap::state::Text_input_policy::insert)
+      set_preedit(event.text, event.text_start, event.text_length);
+    return;
+  }
   case sdl::Event_type::text_input: {
+    // a commit always ends the composition, even if its text is swallowed
+    clear_preedit();
     // a half-typed sequence swallows the text its keys would produce
     if (pending_keymap() != nullptr)
       return; // a half-typed sequence swallows the text its keys would produce
@@ -641,61 +1559,68 @@ void App::handle_event(const sdl::Event &event) {
     return;
   }
   case sdl::Event_type::mouse_wheel: {
-    // under the echo line the wheel pages the candidates, not the body
-    if (echo_active()) {
-      pending_scroll_ += event.wheel_y;
-      const int whole = static_cast<int>(pending_scroll_);
-      if (whole != 0) {
-        // a config may unregister or rename the pagers: skip the tick
-        // rather than dereference a dead lookup
-        if (const command::Command *cmd =
-                commands_.find_by_name(whole > 0 ? "mx_prev" : "mx_next"))
-          execute(cmd->id);
-        else
-          sdl::log("wheel under the echo line: mx_prev/mx_next missing");
-        pending_scroll_ -= whole;
-      }
-      return;
-    }
-    // accumulate fractional motion (trackpads); scroll whole lines only.
-    // wheel_y > 0 = view earlier content = first line decreases.
+    // Accumulate fractional motion (trackpads); scroll whole notches only.
+    // wheel_y > 0 = view earlier content. Each notch is a keymap event:
+    // <wheel-up>/<wheel-down> (and ctrl-/alt- variants) are rebindable,
+    // and the mx state binds them to its own pagers.
     constexpr float kLinesPerUnit = 3.0f;
-    pending_scroll_ += event.wheel_y * kLinesPerUnit;
+    // the echo line pages one candidate per unit (its old feel); the body
+    // scrolls three text lines per unit
+    const float scale = echo_active() ? 1.0f : kLinesPerUnit;
+    pending_scroll_ += event.wheel_y * scale;
     const int whole = static_cast<int>(pending_scroll_);
-    if (whole != 0) {
-      viewport_.scroll_by(-whole);
-      pending_scroll_ -= whole;
-    }
+    if (whole == 0)
+      return;
+    pending_scroll_ -= static_cast<float>(whole);
+    const std::uint32_t code =
+        whole > 0 ? key::kMouseWheelUp : key::kMouseWheelDown;
+    const int steps = whole > 0 ? whole : -whole;
+    for (int i = 0; i < steps; ++i)
+      dispatch_key(key::Key{code, event.key_mods});
     return;
   }
   case sdl::Event_type::mouse_button: {
     if (!event.mouse_down)
-      return; // release: the press/drag own the selection state
+      return;        // release: the press/drag own the selection state
+    clear_preedit(); // clicking cancels an IME composition
+    completion_panel_.reset(); // a click leaves any LSP panel
+    hover_panel_.reset();
+
     // a click in the document is focus moving back to the body: any
     // echo-line state (M-x) yields before the caret lands
     if (echo_active())
       switch_state_off();
-    const std::size_t byte = byte_at(event.mouse_x, event.mouse_y);
-    switch (event.mouse_clicks) {
-    case 2: // double: the word run under the pointer
-      editor_.on_double_click(byte);
-      break;
-    case 3: // triple: the whole line (SDL keeps counting past 3)
-      editor_.on_triple_click(byte);
-      break;
-    default:
-      editor_.on_click(byte, event.key_shift); // shift+click extends
-      break;
-    }
-    // a click is a cursor move: pull the view back if it jumped outside
-    viewport_.ensure_cursor_visible(editor_.cursor().line());
+    mouse_byte_ = byte_at(event.mouse_x, event.mouse_y);
+    // Pointer gestures are pseudo-keys in the same keymap as keyboard
+    // chords: <mouse-left>, <mouse-double>, <mouse-triple>. The default
+    // table binds ctrl-/alt-<mouse-left> to mouse_add_cursor; a user can
+    // rebind any of them from Lua.
+    const std::uint32_t code = event.mouse_clicks >= 3   ? key::kMouseTriple
+                               : event.mouse_clicks == 2 ? key::kMouseDouble
+                                                         : key::kMouseLeft;
+    dispatch_key(key::Key{code, event.key_mods});
     return;
   }
   case sdl::Event_type::mouse_motion:
-    // drag: the press set the anchor; the caret follows the pointer and
-    // extends the selection (the view follows the caret)
-    editor_.on_click(byte_at(event.mouse_x, event.mouse_y), /*extend=*/true);
-    viewport_.ensure_cursor_visible(editor_.cursor().line());
+    mouse_byte_ = byte_at(event.mouse_x, event.mouse_y);
+    if (event.mouse_down) {
+      // drag: the press set the anchor; the caret follows the pointer and
+      // extends the selection (the binding is <mouse-drag>)
+      hover_panel_.reset();
+      dispatch_key(key::Key{key::kMouseDrag, event.key_mods});
+      return;
+    }
+    // Bare motion only feeds hover tracking; service_timers fires the
+    // request once the pointer has been still for 300 ms.
+    mouse_present_ = true;
+    hover_x_ = event.mouse_x;
+    hover_y_ = event.mouse_y;
+    last_mouse_move_ms_ = sdl::ticks_ms();
+    hover_panel_.reset();
+    return;
+  case sdl::Event_type::mouse_leave:
+    mouse_present_ = false;
+    hover_panel_.reset();
     return;
   case sdl::Event_type::window:
   case sdl::Event_type::other:
@@ -710,11 +1635,18 @@ std::size_t App::byte_at(float x, float y) {
   const float line_h = backend_->line_height();
   const auto row =
       static_cast<std::ptrdiff_t>((y - layout_.content_top) / line_h);
-  const auto max_row = static_cast<std::ptrdiff_t>(doc_.line_count() - 1 -
-                                                   viewport_.first_line());
-  const std::size_t line = viewport_.first_line() +
-                           static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(
-                               row, 0, std::max(max_row, {})));
+  const std::size_t first_line = viewport_.first_line();
+  const std::size_t rows = viewport_.visible_rows();
+  const std::size_t visible =
+      doc_.line_exists(first_line + rows - 1)
+          ? rows
+          : (doc_.line_count() > first_line ? doc_.line_count() - first_line
+                                            : 0);
+  const auto max_row =
+      static_cast<std::ptrdiff_t>(visible > 1 ? visible - 1 : 0);
+  const std::size_t line =
+      first_line +
+      static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(row, 0, max_row));
 
   // pixel -> byte column: walk UTF-8 characters (continuation bytes stay
   // with their lead byte); the caret goes on the left edge of the glyph
@@ -744,7 +1676,9 @@ void App::update_geometry() {
   const int win_h = window_->size().second;
   // the gutter tracks the line count's digit count and only ever grows:
   // crossing 9->10 or 99->100 widens it once, never back
-  while (doc_.line_count() > gutter_capacity_)
+  // Known lines only: a streamed document discovers lines on demand, and
+  // the gutter is allowed to grow when the index finds more.
+  while (doc_.known_line_count() > gutter_capacity_)
     gutter_capacity_ *= 10;
   std::size_t digits = 1;
   for (std::size_t cap = gutter_capacity_; cap >= 10; cap /= 10)
@@ -874,8 +1808,51 @@ void App::setup_keymap() {
               [this] { editor_.select_charwise(); });
   add_command("select_char_forward", "Mark the character at the caret", "edit",
               [this] { editor_.select_char_forward(); });
+  add_command("select_word_next",
+              "Select the word / add its next occurrence (Ctrl+Shift+D)",
+              "edit", [this] { editor_.select_word_next(); });
+  add_command("select_all", "Select the whole document", "edit",
+              [this] { editor_.select_all(); });
+  add_command("lsp_completion", "Language server completion (Ctrl-Space)",
+              "lsp", [this] { lsp_request_completion(); });
+  add_command("lsp_goto_definition", "Jump to the definition (F12)", "lsp",
+              [this] { lsp_goto_definition(); });
+  add_command("lsp_hover", "Show hover information", "lsp",
+              [this] { lsp_request_hover(); });
+  add_command("lsp_hover_or_diagnostic",
+              "Show the diagnostic at the cursor, else hover (K)", "lsp",
+              [this] { lsp_hover_or_diagnostic(); });
+  add_command("lsp_nav_back", "Return to the previous jump position", "lsp",
+              [this] { lsp_nav_back(); });
+  add_command("add_cursor_above", "Add a cursor on the line above", "edit",
+              [this] { editor_.add_cursor_above(); });
+  add_command("add_cursor_below", "Add a cursor on the line below", "edit",
+              [this] { editor_.add_cursor_below(); });
+  add_command("remove_last_cursor", "Retract the most recently added cursor",
+              "edit", [this] { editor_.remove_last_cursor(); });
+  add_command("clear_extra_cursors", "Drop every cursor but the primary",
+              "edit", [this] { editor_.clear_extra_cursors(); });
+  // -- mouse -----------------------------------------------------------------
+  // The pointer gesture commands read mouse_byte_ (set by the event
+  // handler just before the keymap dispatch), so binding a click is the
+  // same mechanism as binding a chord.
+  add_command("mouse_click", "Place the caret at the pointer", "mouse",
+              [this] { editor_.on_click(mouse_byte_); });
+  add_command("mouse_extend_selection", "Extend the selection to the pointer",
+              "mouse",
+              [this] { editor_.on_click(mouse_byte_, /*extend=*/true); });
+  add_command("mouse_add_cursor", "Add a cursor at the pointer", "mouse",
+              [this] { editor_.add_cursor_at(mouse_byte_); });
+  add_command("mouse_select_word", "Select the word at the pointer", "mouse",
+              [this] { editor_.on_double_click(mouse_byte_); });
+  add_command("mouse_select_line", "Select the line at the pointer", "mouse",
+              [this] { editor_.on_triple_click(mouse_byte_); });
   add_command("switch_back", "Return to the previous mode", "app",
               [this] { switch_state_back(); });
+  add_command("scroll_line_up", "Scroll the view up one line", "view",
+              [this] { viewport_.scroll_by(-1); });
+  add_command("scroll_line_down", "Scroll the view down one line", "view",
+              [this] { viewport_.scroll_by(1); });
   add_command(
       "scroll_half_up", "Scroll the view half a page up", "view", [this] {
         viewport_.scroll_by(-static_cast<int>(viewport_.visible_rows() / 2));
@@ -946,18 +1923,29 @@ void App::setup_keymap() {
               [this] { request_quit(); });
   add_command(
       "quit_forget", "Quit now, discarding unsaved changes", "app", [this] {
+        if (save_) {
+          // The discard must land on the snapshot seq (the new
+          // base), so it waits for the anchor; then quit.
+          quit_after_save_ = true;
+          quit_forget_after_save_ = true;
+          status_notice_ = "Saving... will quit when it finishes";
+          return;
+        }
         if (auto discarded = editor_.discard_unsaved_history(); !discarded)
           sdl::log("quit_forget: " + history::message(discarded.error()));
         quit_requested_ = true;
       });
   // Esc's base rung: dismiss inward-out — selection, then a status
   // notice. Esc never quits; quitting is C-x C-c (or M-x quit).
-  add_command("cancel", "Esc: clear the selection or notice", "app", [this] {
-    if (editor_.clear_selection())
-      return;
-    if (!status_notice_.empty())
-      status_notice_.clear();
-  });
+  add_command("cancel", "Esc: clear extra cursors, selection or notice", "app",
+              [this] {
+                if (editor_.clear_extra_cursors())
+                  return;
+                if (editor_.clear_selection())
+                  return;
+                if (!status_notice_.empty())
+                  status_notice_.clear();
+              });
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
     if (states_.find("mx")) {
       if (auto switched = states_.switch_to("mx"); !switched)
@@ -1127,10 +2115,14 @@ void App::cancel_pending() {
 void App::execute(command::CommandId id) {
   if (auto ran = commands_.execute(id); !ran)
     sdl::log("command failed: " + command::message(ran.error()));
-  // motions and edits both end here; keeping the caret in view covers
-  // both (a no-op when it never left). Echo-line commands never drag the
-  // body viewport: the query is the focus, not the buffer.
-  if (!echo_active())
+  // Motions and edits both end here; keeping the caret in view covers
+  // both (a no-op when it never left). View commands own the scroll
+  // position themselves — pulling the caret back would undo the scroll
+  // (wheel browsing away from the caret is legitimate until it moves).
+  // Echo-line commands never drag the body viewport either.
+  const command::Command *cmd = commands_.get(id);
+  const bool view_command = cmd != nullptr && cmd->category == "view";
+  if (!view_command && !echo_active())
     viewport_.ensure_cursor_visible(editor_.cursor().line());
 }
 
@@ -1158,6 +2150,9 @@ void App::dispatch_key(const key::Key &k) {
   // platform that produced no text for the matched key (Linux alt chords
   // emit none) — the flag must never eat a later keystroke's character.
   swallow_next_text_ = false;
+  // LSP panels own their keys while open (navigation, confirm, dismiss).
+  if (handle_lsp_popup_key(k))
+    return;
   // Esc cancels a half-typed sequence before anything else — the esc
   // bindings must not fire mid-sequence. Derived: a pending sequence
   // exists iff pending_keymap() is non-null.
@@ -1250,9 +2245,20 @@ void App::dispatch_key(const key::Key &k) {
 }
 
 bool App::service_timers() {
+  bool dirty = false;
+  // A background save reports progress and completion here; the document
+  // stays editable throughout.
+  if (save_) {
+    const int percent = save_percent();
+    if (percent != save_->last_percent) {
+      save_->last_percent = percent;
+      dirty = true;
+    }
+    if (service_save())
+      dirty = true;
+  }
   // history::now_ms (steady clock), never the SDL tick clock below
   editor_.flush_idle_history();
-  bool dirty = false;
   // One honest notice per session: the journal keeps working in memory,
   // but the disk copy stopped at the failure point.
   if (!history_error_noted_ && editor_.history_write_failed()) {
@@ -1269,11 +2275,37 @@ bool App::service_timers() {
   // key, an escape, or a mode switch; which-key stays up the whole time.
   (void)now;
 
+  // Background line scan: only after a quiet period and with no multi-key
+  // sequence pending (a scan started mid-typing is discarded by the next
+  // edit anyway). Merging may discover lines or EOF -> redraw.
+  const bool idle = pending_keymap() == nullptr && now - last_event_ms_ >= 500;
+  if (doc_.poll_background_scan(idle))
+    dirty = true;
+
   const bool want_panel = which_key_enabled_ && pending_keymap() != nullptr &&
                           now - pending_since_ >= which_key_delay_ms_;
   if (want_panel != which_key_visible_) {
     which_key_visible_ = want_panel;
     dirty = true;
+  }
+  // Poll language servers: diagnostics arriving (or a crashed server)
+  // need the next frame. A cross-file jump requested by a response runs
+  // here, outside the manager's client iteration.
+  if (lsp_.tick())
+    dirty = true;
+  if (lsp_ui_dirty_) {
+    lsp_ui_dirty_ = false;
+    dirty = true;
+  }
+  if (pending_jump_) {
+    service_pending_jump();
+    dirty = true;
+  }
+  // 300 ms of stillness over a new byte asks the server for hover text.
+  if (mouse_present_ && !hover_panel_ && !completion_panel_ && !echo_active() &&
+      now - last_mouse_move_ms_ >= 300 && mouse_byte_ != last_hover_byte_) {
+    last_hover_byte_ = mouse_byte_;
+    request_hover_at(mouse_byte_, hover_x_, hover_y_);
   }
   return dirty;
 }
@@ -1293,6 +2325,12 @@ lua::Result<void> App::load_config(const std::string &path) {
 }
 
 void App::request_quit() {
+  // A save in flight finishes first; then the normal unsaved guard runs.
+  if (save_) {
+    quit_after_save_ = true;
+    status_notice_ = "Saving... will quit when it finishes";
+    return;
+  }
   // data safety first: unsaved work blocks closing until saved (or
   // explicitly discarded via quit_forget; a real Save/Discard/Cancel
   // dialog is a later phase)

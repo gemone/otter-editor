@@ -329,3 +329,31 @@ otter.command.unregister("no_such_command") -- unknown name: quiet no-op
             ->keymap.lookup(otter::test::seq_of("ctrl-n"))
             .has_value());
 }
+
+TEST_CASE("otter.lsp exposes servers and diagnostics; otter.event.on accepts "
+          "handlers") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const std::string path = write_config("lsp", R"lua(
+assert(otter.lsp.client_for("a.cpp") == "clangd")
+assert(otter.lsp.client_for("a.txt") == nil)
+assert(otter.lsp.error_count("a.cpp") == 0)
+assert(otter.lsp.warning_count("a.cpp") == 0)
+assert(#otter.lsp.diagnostics("a.cpp") == 0)
+otter.event.on("on_diagnostics_changed", function(uri, diagnostics)
+  -- handler body is never reached without a live server
+end)
+otter.lsp.register_server("mycpp", {
+  language_id = "cpp",
+  extensions = {".foo"},
+  command = "clangd",
+  args = {"--background-index"},
+})
+assert(otter.lsp.client_for("x.foo") == "mycpp")
+assert(otter.lsp.client_for("x.cpp") == "clangd")
+)lua");
+  REQUIRE(app.load_config(path));
+  CHECK(app.lsp().server_for_path("x.foo") == "mycpp");
+  CHECK(app.lsp().server_for_path("x.cpp") == "clangd");
+  CHECK(app.lsp().server_for_path("x.txt").empty());
+}

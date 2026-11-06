@@ -3,10 +3,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdio>
 #include <string_view>
 #include <utility>
 
-#include "history/sha256.h"
 #include "history/undo_journal.h"
 
 namespace otter::editor {
@@ -39,8 +39,9 @@ Char_class classify(unsigned char c) {
 }
 
 // Character length of a line. The cursor's column unit is characters while
-// the Document API speaks bytes; every hop between the two goes through
-// byte_to_char/char_to_byte.
+// the Document API speaks bytes; every hop between the two goes through the
+// LOCAL line helpers (char_count_in_range / char_to_byte_on_line), so a
+// streamed document never needs a global character prefix scan.
 std::size_t line_chars(const document::Document &doc, std::size_t line) {
   return count_chars(doc.line_at(line));
 }
@@ -50,7 +51,7 @@ std::size_t line_chars(const document::Document &doc, std::size_t line) {
 std::pair<std::size_t, std::size_t> line_span(const document::Document &doc,
                                               std::size_t line) {
   const std::size_t first = doc.byte_offset_of_line(line);
-  const std::size_t last = line + 1 < doc.line_count()
+  const std::size_t last = doc.line_exists(line + 1)
                                ? doc.byte_offset_of_line(line + 1)
                                : doc.byte_length();
   return {first, last};
@@ -59,7 +60,7 @@ std::pair<std::size_t, std::size_t> line_span(const document::Document &doc,
 // The line's last CONTENT byte (its '\n' excluded) as a byte offset.
 std::size_t line_end_of(const document::Document &doc, std::size_t line) {
   const auto [first, last] = line_span(doc, line);
-  return line + 1 < doc.line_count() ? last - 1 : last;
+  return doc.line_exists(line + 1) ? last - 1 : last;
 }
 
 // Place the cursor on the character at a global byte offset. Used after an
@@ -68,10 +69,11 @@ std::size_t line_end_of(const document::Document &doc, std::size_t line) {
 void place_cursor(Cursor &cursor, const document::Document &doc,
                   std::size_t byte) {
   const std::size_t line = doc.offset_to_line_col(byte).first;
-  const std::size_t line_start_char =
-      doc.byte_to_char(doc.line_col_to_offset(line, 0));
-  cursor.set(line, doc.byte_to_char(byte) - line_start_char);
+  const std::size_t line_start = doc.line_col_to_offset(line, 0);
+  cursor.set(line, doc.char_count_in_range(line_start, byte));
 }
+
+bool is_continuation(unsigned char c) { return (c & 0xC0) == 0x80; }
 
 // Word-motion variant of the classifier: a newline separates words rather
 // than forming a symbol run with its neighbors.
@@ -114,14 +116,6 @@ std::size_t line_smart_start_of(const document::Document &doc,
 
 // -- Cursor -----------------------------------------------------------------
 
-void Cursor::clamp(const document::Document &doc) {
-  if (line_ >= doc.line_count())
-    line_ = doc.line_count() - 1;
-  const std::size_t len = line_chars(doc, line_);
-  if (char_col_ > len)
-    char_col_ = len;
-}
-
 void Cursor::move_left(const document::Document &doc) {
   if (char_col_ > 0) {
     --char_col_;
@@ -139,36 +133,43 @@ void Cursor::move_right(const document::Document &doc) {
     ++char_col_;
     return;
   }
-  if (line_ + 1 < doc.line_count()) {
+  if (doc.line_exists(line_ + 1)) {
     // wrap to the start of the next line
     ++line_;
     char_col_ = 0;
   }
 }
 
-void Cursor::move_up(const document::Document &doc) {
-  if (line_ == 0)
-    return;
-  --line_;
-  clamp(doc); // keep the column if it fits, else stop at end of line
-}
-
-void Cursor::move_down(const document::Document &doc) {
-  if (line_ + 1 >= doc.line_count())
-    return;
-  ++line_;
-  clamp(doc);
-}
-
-void Cursor::move_home() { char_col_ = 0; }
-
-void Cursor::move_end(const document::Document &doc) {
-  char_col_ = line_chars(doc, line_);
-}
-
 std::size_t Cursor::byte_offset(const document::Document &doc) const {
   const std::size_t line_start = doc.line_col_to_offset(line_, 0);
-  return doc.char_to_byte(doc.byte_to_char(line_start) + char_col_);
+  return doc.char_to_byte_on_line(line_start, char_col_);
+}
+
+// -- Selection --------------------------------------------------------------
+
+bool Selection::empty(const document::Document &) const {
+  return !selecting || (!linewise && anchor == caret);
+}
+
+std::pair<std::size_t, std::size_t>
+Selection::range(const document::Document &doc) const {
+  if (!selecting) {
+    const std::size_t byte = caret.byte_offset(doc);
+    return {byte, byte};
+  }
+  if (linewise) {
+    // whole lines from the anchor's line through the caret's line,
+    // trailing newline included (Vd deletes the lines, Vy copies them).
+    // Braced: the initializer_list overload returns values, while the
+    // two-iterator minmax would return references to the line()
+    // temporaries.
+    const auto [lo, hi] = std::minmax({anchor.line(), caret.line()});
+    return {line_span(doc, lo).first, line_span(doc, hi).second};
+  }
+  const std::size_t a = anchor.byte_offset(doc);
+  const std::size_t c = caret.byte_offset(doc);
+  return a < c ? std::pair<std::size_t, std::size_t>{a, c}
+               : std::pair<std::size_t, std::size_t>{c, a};
 }
 
 // -- Editor -----------------------------------------------------------------
@@ -181,7 +182,9 @@ Editor::Editor(document::Document &doc) : doc_(doc) {
 Editor::~Editor() = default;
 
 Editor_state Editor::state() const {
-  return {cursor_.line(), cursor_.char_col(), doc_.line_count()};
+  return {primary().caret.line(), primary().caret.char_col(),
+          doc_.known_line_count(), doc_.line_index_complete(),
+          selections_.size()};
 }
 
 bool Editor::on_text_input(std::string_view text) {
@@ -190,158 +193,237 @@ bool Editor::on_text_input(std::string_view text) {
   // a newline-carrying input (enter, multi-line paste) is its own undo
   // step; plain typing merges into the open group
   const bool breaks = text.find('\n') != std::string_view::npos;
-  if (breaks)
-    close_group();
-  erase_selection(); // no-op without a selection
-  const std::size_t byte = cursor_.byte_offset(doc_);
-  record(true, byte, std::string(text));
-  doc_.insert(byte, text);
-  place_cursor(cursor_, doc_, byte + text.size());
-  collapse(); // the anchor must never outlive an edit
-  if (breaks)
-    close_group();
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const auto [first, second] = selections_[i].range(doc_);
+    Edit_intent intent;
+    intent.index = i;
+    intent.start = first;
+    intent.del_len = second - first;
+    intent.ins = std::string(text);
+    intent.caret = first + text.size();
+    intents.push_back(std::move(intent));
+  }
+  apply_edits(std::move(intents), "typing", !breaks);
   return true;
 }
 
 bool Editor::on_click(std::size_t byte_offset, bool extend) {
   close_group(); // pointer placements end the typing burst
-  const auto before = selection_range();
-  const std::size_t before_caret = cursor_.byte_offset(doc_);
+  drop_extras(); // a plain click starts over with one caret
+  Selection &sel = primary();
+  const auto before = sel.range(doc_);
+  const std::size_t before_caret = sel.caret.byte_offset(doc_);
   if (extend) {
-    if (!selecting_) {
-      selecting_ = true;
-      anchor_ = cursor_; // start extending from where the caret is
+    if (!sel.selecting) {
+      sel.selecting = true;
+      sel.anchor = sel.caret; // start extending from where the caret is
     }
   } else {
-    selecting_ = false;
-    linewise_ = false; // a plain click starts a charwise (empty) mark
+    sel.selecting = false;
+    sel.linewise = false; // a plain click starts a charwise (empty) mark
   }
-  place_cursor(cursor_, doc_, byte_offset);
-  if (!selecting_)
-    anchor_ = cursor_; // idle invariant: the anchor mirrors the caret
+  place_cursor(sel.caret, doc_, snap_boundary(byte_offset));
+  sel.desired_col = Selection::npos;
+  if (!sel.selecting)
+    sel.anchor = sel.caret; // idle invariant: the anchor mirrors the caret
   // dedupe: same byte and same selection state = nothing observable
-  return cursor_.byte_offset(doc_) != before_caret ||
-         selection_range() != before;
+  return sel.caret.byte_offset(doc_) != before_caret ||
+         sel.range(doc_) != before;
 }
 
 bool Editor::on_double_click(std::size_t byte_offset) {
   close_group(); // pointer placements end the typing burst
-  const auto [line, col] = doc_.offset_to_line_col(byte_offset);
-  const std::string text = doc_.line_at(line);
-  if (text.empty())
+  drop_extras();
+  const auto [first, second] = word_span_at(byte_offset);
+  if (second <= first)
     return on_click(byte_offset, false); // nothing to form a run from
-  const std::size_t ls = doc_.byte_offset_of_line(line);
-  std::size_t i = std::min(col, text.size() - 1);
-  // start on a lead byte even if the offset fell mid-character
-  while (i > 0 && (static_cast<unsigned char>(text[i]) & 0xC0) == 0x80)
-    --i;
-  const Char_class cls = classify(static_cast<unsigned char>(text[i]));
-  std::size_t b = i;
-  std::size_t e = i + 1;
-  while (e < text.size() &&
-         classify(static_cast<unsigned char>(text[e])) == cls)
-    ++e;
-  while (b > 0 && classify(static_cast<unsigned char>(text[b - 1])) == cls)
-    --b;
-  const std::size_t line_char0 = doc_.byte_to_char(ls);
-  anchor_.set(line, doc_.byte_to_char(ls + b) - line_char0);
-  place_cursor(cursor_, doc_, ls + e);
-  selecting_ = true;
-  linewise_ = false; // a word run is charwise, even after a line mark
+  Selection &sel = primary();
+  place_cursor(sel.anchor, doc_, first);
+  place_cursor(sel.caret, doc_, second);
+  sel.selecting = true;
+  sel.linewise = false; // a word run is charwise, even after a line mark
+  sel.desired_col = Selection::npos;
   return true;
 }
 
 bool Editor::on_triple_click(std::size_t byte_offset) {
   close_group();
-  const std::size_t line = doc_.offset_to_line_col(byte_offset).first;
-  anchor_.set(line, 0); // the current line is marked whole
+  drop_extras();
+  Selection &sel = primary();
+  const std::size_t line =
+      doc_.offset_to_line_col(snap_boundary(byte_offset)).first;
+  sel.anchor.set(line, 0); // the current line is marked whole
   // linewise rounding spans the anchor/caret LINES, so the caret parks on
   // this line's own end — placing it on the next line would double the
-  // selection. The '\n' joins the range inside selection_range.
-  place_cursor(cursor_, doc_, line_end_of(doc_, line));
-  selecting_ = true;
-  linewise_ = true; // triple = whole lines
+  // selection. The '\n' joins the range inside range().
+  place_cursor(sel.caret, doc_, line_end_of(doc_, line));
+  sel.selecting = true;
+  sel.linewise = true; // triple = whole lines
+  sel.desired_col = Selection::npos;
+  return true;
+}
+
+bool Editor::select_range(std::size_t first, std::size_t second) {
+  if (first > second)
+    std::swap(first, second);
+  if (second > doc_.byte_length())
+    second = doc_.byte_length();
+  first = snap_boundary(first);
+  second = snap_boundary(second);
+  close_group();
+  drop_extras();
+  Selection &sel = primary();
+  place_cursor(sel.anchor, doc_, first);
+  place_cursor(sel.caret, doc_, second);
+  sel.selecting = second > first;
+  sel.linewise = false;
+  sel.desired_col = Selection::npos;
   return true;
 }
 
 bool Editor::on_key_action(Key_action key, bool extend) {
   // movements: shift extends (anchor fixed at the selection start), plain
-  // moves collapse; mutations route through erase_selection
+  // moves collapse; mutations route through apply_edits
   switch (key) {
   case Key_action::left:
-    begin_move(extend);
-    cursor_.move_left(doc_);
+  case Key_action::right: {
+    close_group();
+    const bool left = key == Key_action::left;
+    for (Selection &sel : selections_) {
+      begin_move(sel, extend);
+      sel.desired_col = Selection::npos;
+      if (left)
+        sel.caret.move_left(doc_);
+      else
+        sel.caret.move_right(doc_);
+      if (!sel.selecting)
+        sel.anchor = sel.caret;
+    }
     return true;
-  case Key_action::right:
-    begin_move(extend);
-    cursor_.move_right(doc_);
-    return true;
+  }
   case Key_action::up:
-    begin_move(extend);
-    cursor_.move_up(doc_);
+  case Key_action::down: {
+    close_group();
+    const bool up = key == Key_action::up;
+    for (Selection &sel : selections_) {
+      begin_move(sel, extend);
+      Cursor &c = sel.caret;
+      if (up ? c.line() == 0 : !doc_.line_exists(c.line() + 1)) {
+        if (!sel.selecting)
+          sel.anchor = sel.caret;
+        continue; // edge of the document: no move, column memory stays
+      }
+      const std::size_t target = c.line() + (up ? -1 : 1);
+      const std::size_t want =
+          sel.desired_col == Selection::npos ? c.char_col() : sel.desired_col;
+      sel.desired_col = want;
+      c.set(target, std::min(want, line_chars(doc_, target)));
+      if (!sel.selecting)
+        sel.anchor = sel.caret;
+    }
     return true;
-  case Key_action::down:
-    begin_move(extend);
-    cursor_.move_down(doc_);
+  }
+  case Key_action::home: {
+    close_group();
+    for (Selection &sel : selections_) {
+      begin_move(sel, extend);
+      place_cursor(sel.caret, doc_, doc_.byte_offset_of_line(sel.caret.line()));
+      sel.desired_col = Selection::npos;
+      if (!sel.selecting)
+        sel.anchor = sel.caret;
+    }
     return true;
-  case Key_action::home:
-    begin_move(extend);
-    cursor_.move_home();
+  }
+  case Key_action::end: {
+    close_group();
+    for (Selection &sel : selections_) {
+      begin_move(sel, extend);
+      const std::size_t line = sel.caret.line();
+      place_cursor(sel.caret, doc_,
+                   doc_.byte_offset_of_line(line) + doc_.line_at(line).size());
+      sel.desired_col = Selection::npos;
+      if (!sel.selecting)
+        sel.anchor = sel.caret;
+    }
     return true;
-  case Key_action::end:
-    begin_move(extend);
-    cursor_.move_end(doc_);
-    return true;
+  }
 
   case Key_action::backspace: {
-    close_group(); // deletions never merge with the typing burst
-    if (erase_selection()) {
-      close_group();
-      return true;
+    std::vector<Edit_intent> intents;
+    intents.reserve(selections_.size());
+    for (std::size_t i = 0; i < selections_.size(); ++i) {
+      const Selection &sel = selections_[i];
+      Edit_intent intent;
+      intent.index = i;
+      const auto [first, second] = sel.range(doc_);
+      if (second > first) {
+        // the selection goes as a whole; the caret lands at its start
+        intent.start = first;
+        intent.del_len = second - first;
+        intent.caret = first;
+      } else {
+        const std::size_t byte = sel.caret.byte_offset(doc_);
+        const std::size_t line = sel.caret.line();
+        const std::size_t line_start = doc_.byte_offset_of_line(line);
+        if (byte > line_start) {
+          const std::size_t previous = doc_.prev_char(byte);
+          intent.start = previous;
+          intent.del_len = byte - previous;
+          intent.caret = previous;
+        } else if (line > 0) {
+          // at line start: join with the previous line by erasing '\n'
+          intent.start = line_start - 1;
+          intent.del_len = 1;
+          intent.caret = line_start - 1;
+        } else {
+          intent.start = byte; // nothing before: a no-op that still maps
+          intent.caret = byte;
+        }
+      }
+      intents.push_back(std::move(intent));
     }
-    if (cursor_.char_col() > 0) {
-      // erase the character before the cursor
-      const std::size_t byte_end = cursor_.byte_offset(doc_);
-      const std::size_t byte_start =
-          doc_.char_to_byte(doc_.byte_to_char(byte_end) - 1);
-      record(false, byte_start, doc_.text_in_range(byte_start, byte_end));
-      doc_.erase(byte_start, byte_end - byte_start);
-      cursor_.move_left(doc_);
-    } else if (cursor_.line() > 0) {
-      // at line start: join with the previous line by erasing the '\n'
-      const std::size_t line_start = doc_.line_col_to_offset(cursor_.line(), 0);
-      const std::size_t prev_len = line_chars(doc_, cursor_.line() - 1);
-      record(false, line_start - 1, "\n");
-      doc_.erase(line_start - 1, 1);
-      cursor_.set(cursor_.line() - 1, prev_len); // rest at the junction
-    }
-    collapse();
-    close_group();
+    apply_edits(std::move(intents), "delete", false);
     return true;
   }
 
   case Key_action::del: {
-    close_group();
-    if (erase_selection()) {
-      close_group();
-      return true;
+    std::vector<Edit_intent> intents;
+    intents.reserve(selections_.size());
+    for (std::size_t i = 0; i < selections_.size(); ++i) {
+      const Selection &sel = selections_[i];
+      Edit_intent intent;
+      intent.index = i;
+      const auto [first, second] = sel.range(doc_);
+      if (second > first) {
+        intent.start = first;
+        intent.del_len = second - first;
+        intent.caret = first;
+      } else {
+        const std::size_t byte = sel.caret.byte_offset(doc_);
+        const std::size_t line = sel.caret.line();
+        const std::size_t line_end =
+            doc_.byte_offset_of_line(line) + doc_.line_at(line).size();
+        if (byte < line_end) {
+          // erase the character under the caret
+          const std::size_t next = doc_.next_char(byte);
+          intent.start = byte;
+          intent.del_len = next - byte;
+          intent.caret = byte;
+        } else if (doc_.line_exists(line + 1)) {
+          // at end of line: join with the next line by erasing '\n'
+          intent.start = byte;
+          intent.del_len = 1;
+          intent.caret = byte;
+        } else {
+          intent.start = byte;
+          intent.caret = byte;
+        }
+      }
+      intents.push_back(std::move(intent));
     }
-    const std::size_t len = line_chars(doc_, cursor_.line());
-    if (cursor_.char_col() < len) {
-      // erase the character under the cursor
-      const std::size_t byte_start = cursor_.byte_offset(doc_);
-      const std::size_t byte_end =
-          doc_.char_to_byte(doc_.byte_to_char(byte_start) + 1);
-      record(false, byte_start, doc_.text_in_range(byte_start, byte_end));
-      doc_.erase(byte_start, byte_end - byte_start);
-    } else if (cursor_.line() + 1 < doc_.line_count()) {
-      // at end of line: join with the next line by erasing the '\n'
-      const std::size_t byte = cursor_.byte_offset(doc_);
-      record(false, byte, "\n");
-      doc_.erase(byte, 1);
-    }
-    collapse();
-    close_group();
+    apply_edits(std::move(intents), "delete", false);
     return true;
   }
 
@@ -356,13 +438,13 @@ bool Editor::on_key_action(Key_action key, bool extend) {
 }
 
 void Editor::reset() {
-  cursor_.set(0, 0);
-  collapse();
+  selections_.assign(1, Selection{});
   // the old document's history must never apply to the new content; a
   // caller attaching a file journal does so after the load
   journal_ = std::move(*history::UndoJournal::open("", ""));
   group_ = Group{};
   pending_tag_.clear();
+  typing_continues_ = false;
 }
 
 void Editor::mark_saved(std::string_view content_hash) {
@@ -371,10 +453,27 @@ void Editor::mark_saved(std::string_view content_hash) {
     return;
   std::string computed;
   if (content_hash.empty()) {
-    computed = history::sha256_hex(doc_.text_in_range(0, doc_.byte_length()));
+    computed = history::document_hash(doc_);
     content_hash = computed;
   }
   (void)journal_->mark_saved(content_hash); // failures latch write_failed
+}
+
+void Editor::mark_saved(const history::Save_anchor &anchor,
+                        std::optional<std::uint64_t> base_seq) {
+  close_group();
+  if (!journal_)
+    return;
+  if (base_seq)
+    (void)journal_->mark_saved(anchor, *base_seq);
+  else
+    (void)journal_->mark_saved(anchor);
+}
+
+std::optional<std::uint64_t> Editor::save_point() const {
+  if (!journal_)
+    return std::nullopt;
+  return journal_->head_seq();
 }
 
 bool Editor::at_saved_position() const {
@@ -389,12 +488,35 @@ bool Editor::history_write_failed() const {
 history::Result<void> Editor::discard_unsaved_history() {
   group_ = Group{}; // an uncommitted burst was never in the journal
   pending_tag_.clear();
+  typing_continues_ = false;
   if (!journal_)
     return std::unexpected(
         history::Error{history::Error_code::no_path, {}, "no journal"});
   auto discarded = journal_->discard_unsaved();
   journal_->flush_buffers(); // the discard must survive an immediate crash
   return discarded;
+}
+
+history::Result<void>
+Editor::adopt_journal(std::unique_ptr<history::UndoJournal> journal) {
+  journal_ = std::move(journal);
+  group_ = Group{};
+  typing_continues_ = false;
+  // the file content is the base state; replay the tree forward to the
+  // session head (unsaved edits and the undo position survive a crash).
+  // A clean head (== base) leaves the caret at the load position.
+  const bool moved = journal_->head_seq() != journal_->base_seq();
+  if (auto restored = journal_->restore_to_head(doc_); !restored)
+    return restored;
+  if (moved) {
+    const auto info = journal_->entry(journal_->head_seq());
+    if (info) {
+      drop_extras();
+      place_cursor(primary().caret, doc_, info->cursor_after);
+      collapse(primary());
+    }
+  }
+  return {};
 }
 
 history::Result<void> Editor::open_history(const std::string &dir,
@@ -405,22 +527,19 @@ history::Result<void> Editor::open_history(const std::string &dir,
   auto journal = history::UndoJournal::open(dir, content_hash);
   if (!journal)
     return std::unexpected(journal.error());
-  journal_ = std::move(*journal);
-  group_ = Group{};
-  // the file content is the base state; replay the tree forward to the
-  // session head (unsaved edits and the undo position survive a crash).
-  // A clean head (== base) leaves the caret at the load position.
-  const bool moved = journal_->head_seq() != journal_->base_seq();
-  if (auto restored = journal_->restore_to_head(doc_); !restored)
-    return restored;
-  if (moved) {
-    const auto info = journal_->entry(journal_->head_seq());
-    if (info) {
-      place_cursor(cursor_, doc_, info->cursor_after);
-      collapse();
-    }
-  }
-  return {};
+  return adopt_journal(std::move(*journal));
+}
+
+history::Result<void>
+Editor::open_history(const std::string &dir,
+                     const history::Anchor_witness &witness) {
+  if (dir.empty())
+    return std::unexpected(
+        history::Error{history::Error_code::directory, dir, "empty path"});
+  auto journal = history::UndoJournal::open(dir, witness);
+  if (!journal)
+    return std::unexpected(journal.error());
+  return adopt_journal(std::move(*journal));
 }
 
 history::Result<void> Editor::relocate_history(const std::string &new_dir,
@@ -432,29 +551,217 @@ history::Result<void> Editor::relocate_history(const std::string &new_dir,
   return journal_->move_to(new_dir, content_hash);
 }
 
+history::Result<void>
+Editor::relocate_history(const std::string &new_dir,
+                         const history::Save_anchor &anchor,
+                         std::optional<std::uint64_t> base_seq) {
+  close_group();
+  if (!journal_)
+    return std::unexpected(
+        history::Error{history::Error_code::no_path, new_dir, "no journal"});
+  if (base_seq)
+    return journal_->move_to(new_dir, anchor, *base_seq);
+  return journal_->move_to(new_dir, anchor);
+}
+
+bool Editor::weak_base() const { return journal_ && journal_->weak_base(); }
+
+bool Editor::anchor_discarded() const {
+  return journal_ && journal_->anchor_discarded();
+}
+
+// -- multiple selections ----------------------------------------------------
+
+bool Editor::add_selection(Selection sel) {
+  const auto [first, second] = sel.range(doc_);
+  for (const Selection &existing : selections_) {
+    if (existing.caret == sel.caret)
+      return false; // one caret per character
+    const auto [start, end] = existing.range(doc_);
+    // overlapping selections would double-apply edits; refuse them
+    if (end > start && first < end && second > start)
+      return false;
+  }
+  selections_.push_back(std::move(sel));
+  return true;
+}
+
+void Editor::dedupe_selections() {
+  std::vector<Selection> unique;
+  unique.reserve(selections_.size());
+  for (Selection &sel : selections_) {
+    const bool duplicate =
+        std::any_of(unique.begin(), unique.end(), [&sel](const Selection &u) {
+          return u.caret == sel.caret;
+        });
+    if (!duplicate)
+      unique.push_back(std::move(sel));
+  }
+  selections_ = std::move(unique);
+}
+
+void Editor::drop_extras() {
+  if (selections_.size() > 1)
+    selections_.resize(1);
+}
+
+bool Editor::overlaps_any(std::size_t first, std::size_t second) const {
+  for (const Selection &sel : selections_) {
+    const auto [start, end] = sel.range(doc_);
+    if (end > start && first < end && second > start)
+      return true;
+  }
+  return false;
+}
+
+bool Editor::add_cursor_at(std::size_t byte_offset) {
+  close_group();
+  Selection sel;
+  place_cursor(sel.caret, doc_, snap_boundary(byte_offset));
+  sel.anchor = sel.caret;
+  return add_selection(std::move(sel));
+}
+
+bool Editor::add_cursor_above() {
+  close_group();
+  // Extend from the TOPMOST cursor: cloning the primary again would keep
+  // proposing the same line and stop growing the set after one press.
+  const Selection *edge = &primary();
+  for (const Selection &sel : selections_) {
+    if (sel.caret.line() < edge->caret.line())
+      edge = &sel;
+  }
+  const std::size_t line = edge->caret.line();
+  if (line == 0)
+    return false;
+  const std::size_t target = line - 1;
+  Selection sel;
+  sel.caret.set(target,
+                std::min(edge->caret.char_col(), line_chars(doc_, target)));
+  if (edge->selecting) {
+    const std::size_t anchor_line =
+        edge->anchor.line() == 0 ? 0 : edge->anchor.line() - 1;
+    sel.anchor.set(anchor_line, std::min(edge->anchor.char_col(),
+                                         line_chars(doc_, anchor_line)));
+    sel.selecting = true;
+    sel.linewise = edge->linewise;
+  } else {
+    sel.anchor = sel.caret;
+  }
+  return add_selection(std::move(sel));
+}
+
+bool Editor::add_cursor_below() {
+  close_group();
+  // Extend from the BOTTOMMOST cursor (the mirror of add_cursor_above).
+  const Selection *edge = &primary();
+  for (const Selection &sel : selections_) {
+    if (sel.caret.line() > edge->caret.line())
+      edge = &sel;
+  }
+  const std::size_t line = edge->caret.line();
+  if (!doc_.line_exists(line + 1))
+    return false;
+  const std::size_t target = line + 1;
+  Selection sel;
+  sel.caret.set(target,
+                std::min(edge->caret.char_col(), line_chars(doc_, target)));
+  if (edge->selecting) {
+    const std::size_t anchor_line = edge->anchor.line() + 1;
+    sel.anchor.set(anchor_line, std::min(edge->anchor.char_col(),
+                                         line_chars(doc_, anchor_line)));
+    sel.selecting = true;
+    sel.linewise = edge->linewise;
+  } else {
+    sel.anchor = sel.caret;
+  }
+  return add_selection(std::move(sel));
+}
+
+bool Editor::remove_last_cursor() {
+  if (selections_.size() <= 1)
+    return false;
+  close_group();          // a cursor-set change is a user action boundary
+  selections_.pop_back(); // additions append; the primary is index 0
+  return true;
+}
+
+bool Editor::select_word_next() {
+  close_group();
+  // bare cursors turn into word selections first (each cursor's own word),
+  // so add_cursor + Ctrl+Shift+D selects in every lane
+  bool filled = false;
+  for (Selection &sel : selections_) {
+    if (!sel.empty(doc_))
+      continue;
+    const auto [first, second] = word_span_at(sel.caret.byte_offset(doc_));
+    if (second <= first)
+      continue;
+    place_cursor(sel.anchor, doc_, first);
+    place_cursor(sel.caret, doc_, second);
+    sel.selecting = true;
+    sel.linewise = false;
+    sel.desired_col = Selection::npos;
+    filled = true;
+  }
+  if (filled) {
+    dedupe_selections(); // two cursors inside one word collapse to one
+    return true;
+  }
+  // everything is selected: extend the primary's word to the next match
+  const Selection &p = primary();
+  const auto [first, last] = p.range(doc_);
+  const std::string word = doc_.text_in_range(first, last);
+  if (word.empty())
+    return false;
+  std::size_t pos = doc_.find(word, last); // next occurrence
+  if (pos == Selection::npos)
+    pos = doc_.find(word, 0); // wrap
+  while (pos != Selection::npos) {
+    if (pos != first && !overlaps_any(pos, pos + word.size()))
+      break;
+    pos = doc_.find(word, pos + 1);
+  }
+  if (pos == Selection::npos)
+    return false;
+  Selection sel;
+  place_cursor(sel.anchor, doc_, pos);
+  place_cursor(sel.caret, doc_, pos + word.size());
+  sel.selecting = true;
+  return add_selection(std::move(sel));
+}
+
+bool Editor::clear_extra_cursors() {
+  if (selections_.size() <= 1)
+    return false;
+  close_group(); // a cursor-set change is a user action boundary
+  drop_extras();
+  return true;
+}
+
 // -- modal command surface
 // -----------------------------------------------------
 
-void Editor::begin_move(bool extend) {
-  close_group(); // moving ends the typing burst
+void Editor::begin_move(Selection &sel, bool extend) {
   if (extend) {
-    if (!selecting_) {
-      selecting_ = true;
-      anchor_ = cursor_;
+    if (!sel.selecting) {
+      sel.selecting = true;
+      sel.anchor = sel.caret;
     }
   } else {
-    selecting_ = false;
-    linewise_ = false; // a plain move drops the line mark's rounding
+    sel.selecting = false;
+    sel.linewise = false; // a plain move drops the line mark's rounding
   }
 }
 
 // Motion epilogue shared by every byte-targeted move: selection prep,
 // caret placement, and the idle anchor invariant in one place.
-void Editor::move_to(std::size_t byte, bool extend) {
-  begin_move(extend);
-  place_cursor(cursor_, doc_, byte);
-  if (!selecting_)
-    anchor_ = cursor_;
+void Editor::move_to(Selection &sel, std::size_t byte, bool extend) {
+  begin_move(sel, extend);
+  place_cursor(sel.caret, doc_, byte);
+  sel.desired_col = Selection::npos; // horizontal/explicit moves forget it
+  if (!sel.selecting)
+    sel.anchor = sel.caret;
 }
 
 std::size_t Editor::word_forward_target(std::size_t from) const {
@@ -477,39 +784,47 @@ std::size_t Editor::word_forward_target(std::size_t from) const {
 }
 
 bool Editor::move_word_forward(bool extend) {
-  move_to(word_forward_target(cursor_.byte_offset(doc_)), extend);
+  close_group();
+  for (Selection &sel : selections_)
+    move_to(sel, word_forward_target(sel.caret.byte_offset(doc_)), extend);
   return true;
 }
 
 bool Editor::move_word_backward(bool extend) {
-  begin_move(extend);
-  std::size_t b = cursor_.byte_offset(doc_);
-  if (b == 0)
-    return true;
-  --b;
-  // standing after separators: skip back over them, then over the run
-  if (motion_class(static_cast<unsigned char>(doc_.byte_at(b))) ==
-      Char_class::space) {
-    while (b > 0 && motion_class(static_cast<unsigned char>(doc_.byte_at(b))) ==
-                        Char_class::space)
+  close_group();
+  for (Selection &sel : selections_) {
+    std::size_t b = sel.caret.byte_offset(doc_);
+    if (b > 0) {
       --b;
+      // standing after separators: skip back over them, then over the run
+      if (motion_class(static_cast<unsigned char>(doc_.byte_at(b))) ==
+          Char_class::space) {
+        while (b > 0 && motion_class(static_cast<unsigned char>(
+                            doc_.byte_at(b))) == Char_class::space)
+          --b;
+      }
+      const Char_class cls =
+          motion_class(static_cast<unsigned char>(doc_.byte_at(b)));
+      while (b > 0 && motion_class(static_cast<unsigned char>(
+                          doc_.byte_at(b - 1))) == cls)
+        --b;
+    }
+    move_to(sel, b, extend);
   }
-  const Char_class cls =
-      motion_class(static_cast<unsigned char>(doc_.byte_at(b)));
-  while (b > 0 &&
-         motion_class(static_cast<unsigned char>(doc_.byte_at(b - 1))) == cls)
-    --b;
-  move_to(b, extend);
   return true;
 }
 
 bool Editor::move_word_end(bool extend) {
-  move_to(word_end_target(doc_, cursor_.byte_offset(doc_)), extend);
+  close_group();
+  for (Selection &sel : selections_)
+    move_to(sel, word_end_target(doc_, sel.caret.byte_offset(doc_)), extend);
   return true;
 }
 
 bool Editor::move_line_smart_start(bool extend) {
-  move_to(line_smart_start_of(doc_, cursor_.line()), extend);
+  close_group();
+  for (Selection &sel : selections_)
+    move_to(sel, line_smart_start_of(doc_, sel.caret.line()), extend);
   return true;
 }
 
@@ -520,143 +835,197 @@ bool Editor::paste_before(std::string_view text) {
   if (text.back() != '\n')
     return on_text_input(text); // char-wise: at the caret (before it)
   // line-wise: open a line ABOVE and paste; the caret rides its start
-  const std::size_t at = doc_.byte_offset_of_line(cursor_.line());
-  record(true, at, std::string(text));
-  doc_.insert(at, text);
-  place_cursor(cursor_, doc_, at);
-  collapse();
-  close_group();
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    Edit_intent intent;
+    intent.index = i;
+    intent.start = doc_.byte_offset_of_line(selections_[i].caret.line());
+    intent.ins = std::string(text);
+    intent.caret = intent.start;
+    intents.push_back(std::move(intent));
+  }
+  apply_edits(std::move(intents), "paste", false);
   return true;
 }
 
 bool Editor::join_lines() {
   close_group();
-  const std::size_t line = cursor_.line();
-  if (line + 1 >= doc_.line_count())
-    return false; // nothing below to join
-  const std::size_t this_end = line_end_of(doc_, line);
-  const std::size_t next_start = doc_.byte_offset_of_line(line + 1);
-  const std::string next = doc_.line_at(line + 1);
-  std::size_t blanks = 0;
-  while (blanks < next.size() && (next[blanks] == ' ' || next[blanks] == '\t'))
-    ++blanks;
-  // one separating space unless this side already ends in blank or the
-  // next line is blank (its indentation dies with the newline either way)
-  std::string seam;
-  const std::string this_line = doc_.line_at(line);
-  const std::string next_body = next.substr(blanks);
-  if (!next_body.empty() && !this_line.empty() && this_line.back() != ' ' &&
-      this_line.back() != '\t')
-    seam = " ";
-  const std::size_t erase_from = this_end;
-  const std::size_t erase_to = next_start + blanks;
-  record(false, erase_from, doc_.text_in_range(erase_from, erase_to));
-  doc_.erase(erase_from, erase_to - erase_from);
-  if (!seam.empty()) {
-    record(true, erase_from, seam);
-    doc_.insert(erase_from, seam);
+  bool any = false;
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const Cursor &caret = selections_[i].caret;
+    Edit_intent intent;
+    intent.index = i;
+    const std::size_t byte = caret.byte_offset(doc_);
+    intent.start = byte;
+    intent.caret = byte;
+    const std::size_t line = caret.line();
+    if (doc_.line_exists(line + 1)) {
+      const std::size_t this_end = line_end_of(doc_, line);
+      const std::size_t next_start = doc_.byte_offset_of_line(line + 1);
+      const std::string next = doc_.line_at(line + 1);
+      std::size_t blanks = 0;
+      while (blanks < next.size() &&
+             (next[blanks] == ' ' || next[blanks] == '\t'))
+        ++blanks;
+      // one separating space unless this side already ends in blank or the
+      // next line is blank (its indentation dies with the newline either way)
+      std::string seam;
+      const std::string this_line = doc_.line_at(line);
+      if (!next.substr(blanks).empty() && !this_line.empty() &&
+          this_line.back() != ' ' && this_line.back() != '\t')
+        seam = " ";
+      intent.start = this_end;
+      intent.del_len = next_start + blanks - this_end;
+      intent.ins = seam;
+      intent.caret = this_end + seam.size();
+      any = true;
+    }
+    intents.push_back(std::move(intent));
   }
-  place_cursor(cursor_, doc_, erase_from + seam.size());
-  collapse();
-  close_group();
+  if (!any)
+    return false; // nothing below any caret to join
+  apply_edits(std::move(intents), "delete", false);
   return true;
 }
 
 bool Editor::select_char_backward() {
   close_group();
-  linewise_ = false;
-  const std::size_t byte = cursor_.byte_offset(doc_);
-  const auto [line, col] = doc_.offset_to_line_col(byte);
-  if (byte <= doc_.byte_offset_of_line(line))
-    return false; // nothing behind on this line (Vim X at BOL)
-  const std::size_t prev = doc_.char_to_byte(doc_.byte_to_char(byte) - 1);
-  anchor_.set(line, doc_.byte_to_char(prev) -
-                        doc_.byte_to_char(doc_.line_col_to_offset(line, 0)));
-  place_cursor(cursor_, doc_, byte); // caret stays; anchor moves back
-  selecting_ = true;
-  return true;
+  bool any = false;
+  for (Selection &sel : selections_) {
+    sel.linewise = false;
+    const std::size_t byte = sel.caret.byte_offset(doc_);
+    const std::size_t line = sel.caret.line();
+    if (byte <= doc_.byte_offset_of_line(line))
+      continue; // nothing behind on this line (Vim X at BOL)
+    const std::size_t previous = doc_.prev_char(byte);
+    place_cursor(sel.anchor, doc_, previous);
+    sel.selecting = true;
+    sel.desired_col = Selection::npos;
+    any = true;
+  }
+  return any;
 }
 
 bool Editor::move_doc_start(bool extend) {
-  move_to(0, extend);
+  close_group();
+  for (Selection &sel : selections_)
+    move_to(sel, 0, extend);
   return true;
 }
 
 bool Editor::move_doc_end(bool extend) {
-  move_to(doc_.byte_length(), extend);
+  close_group();
+  for (Selection &sel : selections_)
+    move_to(sel, doc_.byte_length(), extend);
   return true;
 }
 
 bool Editor::delete_to_line_end() {
-  close_group();
-  if (erase_selection()) {
-    close_group();
-    return true;
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const Selection &sel = selections_[i];
+    Edit_intent intent;
+    intent.index = i;
+    const auto [first, second] = sel.range(doc_);
+    if (second > first) {
+      intent.start = first;
+      intent.del_len = second - first;
+      intent.caret = first;
+    } else {
+      const std::size_t byte = sel.caret.byte_offset(doc_);
+      const std::size_t line = sel.caret.line();
+      const std::size_t line_end =
+          doc_.byte_offset_of_line(line) + doc_.line_at(line).size();
+      intent.start = byte;
+      intent.caret = byte;
+      if (byte < line_end) {
+        intent.del_len = line_end - byte;
+      } else if (doc_.line_exists(line + 1)) {
+        intent.del_len = 1; // kill the newline, joining the next line
+      }
+    }
+    intents.push_back(std::move(intent));
   }
-  const std::size_t byte = cursor_.byte_offset(doc_);
-  const std::size_t line = doc_.offset_to_line_col(byte).first;
-  const std::size_t line_end = line_end_of(doc_, line);
-  if (byte < line_end) {
-    record(false, byte, doc_.text_in_range(byte, line_end));
-    doc_.erase(byte, line_end - byte);
-  } else if (line + 1 < doc_.line_count()) {
-    // at end of line: kill the newline, joining the next line
-    record(false, byte, "\n");
-    doc_.erase(byte, 1);
-  }
-  collapse();
-  close_group();
+  apply_edits(std::move(intents), "delete", false);
   return true;
 }
 
 bool Editor::delete_line() {
-  close_group();
-  const std::size_t line = cursor_.line();
-  const bool has_next = line + 1 < doc_.line_count();
-  auto [first, last] = line_span(doc_, line);
-  if (!has_next && line > 0)
-    --first; // removing the final line also eats the preceding newline
-  record(false, first, doc_.text_in_range(first, last));
-  doc_.erase(first, last - first);
-  if (has_next)
-    place_cursor(cursor_, doc_, first); // the line below took its place
-  else
-    cursor_.clamp(doc_); // keep the column on the new last line
-  collapse();
-  close_group();
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const Selection &sel = selections_[i];
+    const std::size_t line = sel.caret.line();
+    const bool has_next = doc_.line_exists(line + 1);
+    auto [first, last] = line_span(doc_, line);
+    Edit_intent intent;
+    intent.index = i;
+    intent.start = first;
+    intent.del_len = last - first;
+    intent.caret = first;
+    if (!has_next && line > 0) {
+      // removing the final line also eats the preceding newline; the caret
+      // keeps its column on the line that becomes last
+      const std::size_t previous_start = doc_.byte_offset_of_line(line - 1);
+      const std::size_t col =
+          std::min(sel.caret.char_col(), line_chars(doc_, line - 1));
+      intent.start = first - 1;
+      intent.del_len = last - intent.start;
+      intent.caret = doc_.char_to_byte_on_line(previous_start, col);
+    }
+    intents.push_back(std::move(intent));
+  }
+  apply_edits(std::move(intents), "delete", false);
   return true;
 }
 
 bool Editor::delete_word_forward() {
-  close_group();
-  if (erase_selection()) {
-    close_group();
-    return true;
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const Selection &sel = selections_[i];
+    Edit_intent intent;
+    intent.index = i;
+    const auto [first, second] = sel.range(doc_);
+    if (second > first) {
+      intent.start = first;
+      intent.del_len = second - first;
+      intent.caret = first;
+    } else {
+      const std::size_t byte = sel.caret.byte_offset(doc_);
+      const std::size_t line = sel.caret.line();
+      const std::size_t line_end =
+          doc_.byte_offset_of_line(line) + doc_.line_at(line).size();
+      // dw stays on the line (Vim): clamp the word target to end-of-line
+      const std::size_t to = std::min(word_forward_target(byte), line_end);
+      intent.start = byte;
+      intent.caret = byte;
+      if (to > byte)
+        intent.del_len = to - byte;
+      else if (byte == line_end && doc_.line_exists(line + 1))
+        intent.del_len = 1; // nothing left on the line: join the next one
+    }
+    intents.push_back(std::move(intent));
   }
-  const std::size_t from = cursor_.byte_offset(doc_);
-  const auto [line, col] = doc_.offset_to_line_col(from);
-  const std::size_t line_end =
-      doc_.byte_offset_of_line(line) + doc_.line_at(line).size();
-  // dw stays on the line (Vim): clamp the word target to end-of-line
-  const std::size_t to = std::min(word_forward_target(from), line_end);
-  if (to > from) {
-    record(false, from, doc_.text_in_range(from, to));
-    doc_.erase(from, to - from);
-  } else if (from == line_end && line + 1 < doc_.line_count()) {
-    // nothing left on the line: join the next one
-    record(false, from, "\n");
-    doc_.erase(from, 1);
-  }
-  place_cursor(cursor_, doc_, from); // a join may have shifted the column
-  collapse();
-  close_group();
+  apply_edits(std::move(intents), "delete", false);
   return true;
 }
 
 std::string Editor::yank_line() {
   close_group(); // a copy is a cursor-adjacent action, not a typing burst
-  const auto [first, last] = line_span(doc_, cursor_.line());
-  return doc_.text_in_range(first, last);
+  std::string out;
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const auto [first, last] = line_span(doc_, selections_[i].caret.line());
+    out += doc_.text_in_range(first, last);
+    // the last line carries no '\n'; keep the yanked lines apart
+    if (i + 1 < selections_.size() && (out.empty() || out.back() != '\n'))
+      out += '\n';
+  }
+  return out;
 }
 
 bool Editor::paste(std::string_view text) {
@@ -677,122 +1046,141 @@ bool Editor::paste_after(std::string_view text) {
   if (text.back() != '\n')
     return on_text_input(text); // char-wise: replace selection at the caret
   // line-wise: open a line below and paste; the caret rides its start
-  const std::size_t line = cursor_.line();
-  const bool last_line = line + 1 >= doc_.line_count();
-  const std::size_t at =
-      last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
-  // a final line without its '\n' would glue the paste onto it: open the
-  // line first, then the text, in one recorded insert
-  std::string payload(text);
-  const bool needs_break =
-      last_line && doc_.byte_offset_of_line(line) < doc_.byte_length();
-  if (needs_break)
-    payload.insert(0, "\n");
-  record(true, at, payload);
-  doc_.insert(at, payload);
-  place_cursor(cursor_, doc_, at + (needs_break ? 1 : 0));
-  collapse();
-  close_group();
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const std::size_t line = selections_[i].caret.line();
+    const bool last_line = !doc_.line_exists(line + 1);
+    const std::size_t at =
+        last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
+    // a final line without its '\n' would glue the paste onto it: open the
+    // line first, then the text, in one recorded insert
+    std::string payload(text);
+    const bool needs_break =
+        last_line && doc_.byte_offset_of_line(line) < doc_.byte_length();
+    if (needs_break)
+      payload.insert(0, "\n");
+    Edit_intent intent;
+    intent.index = i;
+    intent.start = at;
+    intent.ins = std::move(payload);
+    intent.caret = at + (needs_break ? 1 : 0);
+    intents.push_back(std::move(intent));
+  }
+  apply_edits(std::move(intents), "paste", false);
   return true;
 }
 
 bool Editor::delete_selection() {
-  close_group();
-  if (!erase_selection())
+  if (!has_selection())
     return false;
-  close_group();
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const auto [first, second] = selections_[i].range(doc_);
+    Edit_intent intent;
+    intent.index = i;
+    intent.start = first;
+    intent.del_len = second - first;
+    intent.caret = first;
+    intents.push_back(std::move(intent));
+  }
+  apply_edits(std::move(intents), "delete", false);
   return true;
 }
 
 bool Editor::select_line() {
   close_group(); // marking ends the typing burst
-  selecting_ = true;
-  linewise_ = true;
-  anchor_.set(cursor_.line(), 0); // the current line is marked whole
+  for (Selection &sel : selections_) {
+    sel.selecting = true;
+    sel.linewise = true;
+    sel.anchor.set(sel.caret.line(), 0); // the current line is marked whole
+    sel.desired_col = Selection::npos;
+  }
   return true;
 }
 
 bool Editor::select_char_forward() {
   close_group(); // marking ends the typing burst
-  linewise_ = false;
-  // mark [caret, next char) without crossing the newline
-  const std::size_t byte = cursor_.byte_offset(doc_);
-  const auto [line, col] = doc_.offset_to_line_col(byte);
-  const std::size_t line_end = line_end_of(doc_, line);
-  if (byte >= line_end)
-    return false; // nothing ahead on this line (Vim x at EOL)
-  const std::size_t next = doc_.char_to_byte(doc_.byte_to_char(byte) + 1);
-  anchor_.set(line, doc_.byte_to_char(byte) -
-                        doc_.byte_to_char(doc_.line_col_to_offset(line, 0)));
-  place_cursor(cursor_, doc_, std::min(next, line_end));
-  selecting_ = true;
-  return true;
+  bool any = false;
+  for (Selection &sel : selections_) {
+    sel.linewise = false;
+    const std::size_t byte = sel.caret.byte_offset(doc_);
+    const std::size_t line = sel.caret.line();
+    const std::size_t line_end = line_end_of(doc_, line);
+    if (byte >= line_end)
+      continue; // nothing ahead on this line (Vim x at EOL)
+    const std::size_t next = doc_.next_char(byte);
+    place_cursor(sel.anchor, doc_, byte);
+    place_cursor(sel.caret, doc_, std::min(next, line_end));
+    sel.selecting = true;
+    sel.desired_col = Selection::npos;
+    any = true;
+  }
+  return any;
 }
 
 bool Editor::select_charwise() {
-  linewise_ = false; // endpoints stay where they are
-  return selecting_;
+  for (Selection &sel : selections_)
+    sel.linewise = false; // endpoints stay where they are
+  return std::any_of(selections_.begin(), selections_.end(),
+                     [](const Selection &sel) { return sel.selecting; });
 }
 
 // -- selection ---------------------------------------------------------------
 
-bool Editor::has_selection() const {
-  if (!selecting_)
+bool Editor::select_all() {
+  close_group();
+  drop_extras();
+  if (doc_.byte_length() == 0)
     return false;
-  // a line mark always spans its line, even before the caret moves
-  return linewise_ || anchor_.byte_offset(doc_) != cursor_.byte_offset(doc_);
-}
-
-std::pair<std::size_t, std::size_t> Editor::selection_range() const {
-  if (!selecting_)
-    return {cursor_.byte_offset(doc_), cursor_.byte_offset(doc_)};
-  if (linewise_) {
-    // whole lines from the anchor's line through the caret's line,
-    // trailing newline included (Vd deletes the lines, Vy copies them).
-    // Braced: the initializer_list overload returns values, while the
-    // two-iterator minmax would return references to the line()
-    // temporaries.
-    const auto [lo, hi] = std::minmax({anchor_.line(), cursor_.line()});
-    return {line_span(doc_, lo).first, line_span(doc_, hi).second};
-  }
-  const std::size_t a = anchor_.byte_offset(doc_);
-  const std::size_t c = cursor_.byte_offset(doc_);
-  return a < c ? std::pair<std::size_t, std::size_t>{a, c}
-               : std::pair<std::size_t, std::size_t>{c, a};
-}
-
-bool Editor::erase_selection() {
-  if (!has_selection())
-    return false;
-  const auto [first, second] = selection_range();
-  // keep the removed text so undo can put it back
-  record(false, first, doc_.text_in_range(first, second));
-  doc_.erase(first, second - first);
-  place_cursor(cursor_, doc_, first);
-  collapse();
+  Selection &p = primary();
+  place_cursor(p.anchor, doc_, 0);
+  place_cursor(p.caret, doc_, doc_.byte_length());
+  p.selecting = true;
+  p.linewise = false;
+  p.desired_col = Selection::npos;
   return true;
 }
 
-void Editor::collapse() {
-  selecting_ = false;
-  linewise_ = false;
-  anchor_ = cursor_;
+bool Editor::has_selection() const {
+  return std::any_of(selections_.begin(), selections_.end(),
+                     [this](const Selection &sel) { return !sel.empty(doc_); });
+}
+
+std::pair<std::size_t, std::size_t> Editor::selection_range() const {
+  return primary().range(doc_);
+}
+
+void Editor::collapse(Selection &sel) {
+  sel.selecting = false;
+  sel.linewise = false;
+  sel.anchor = sel.caret;
+  sel.desired_col = Selection::npos; // edits forget the wanted column
 }
 
 std::optional<std::string> Editor::copy_selection() const {
-  if (!has_selection())
+  std::string out;
+  bool any = false;
+  for (const Selection &sel : selections_) {
+    const auto [first, second] = sel.range(doc_);
+    if (second <= first)
+      continue;
+    if (any)
+      out += '\n'; // one entry per selection, in cursor order
+    out += doc_.text_in_range(first, second);
+    any = true;
+  }
+  if (!any)
     return std::nullopt;
-  const auto [first, second] = selection_range();
-  return doc_.text_in_range(first, second);
+  return out;
 }
 
 std::optional<std::string> Editor::cut_selection() {
   auto text = copy_selection();
   if (!text)
     return std::nullopt;
-  close_group(); // a cut is one standalone undo step
-  erase_selection();
-  close_group();
+  delete_selection(); // one standalone undo step
   return text;
 }
 
@@ -800,37 +1188,146 @@ bool Editor::clear_selection() {
   if (!has_selection())
     return false;
   close_group(); // a pointer-adjacent action, not part of a typing burst
-  collapse();
+  for (Selection &sel : selections_)
+    collapse(sel);
   return true;
 }
 
 // -- undo/redo ----------------------------------------------------------------
 
-void Editor::record(bool inserted, std::size_t byte, std::string text) {
+void Editor::begin_record(std::string_view tag) {
   if (!journal_)
     return;
   const std::uint64_t now = history::now_ms();
-  // a long pause inside a burst starts a new undo step (the configured
-  // merge window; 0 keeps the whole burst together)
+  // A long pause inside a burst seals the WAL record (durability) but the
+  // next typing group continues the same undo step; 0 keeps the whole
+  // burst together.
   if (group_expired(now))
-    close_group();
+    close_group(/*boundary=*/false);
   if (!group_.open) {
     group_ = Group{};
     group_.txn.cursor_before =
-        cursor_.byte_offset(doc_); // pre-edit by contract
+        primary().caret.byte_offset(doc_); // pre-edit by contract
     group_.txn.timestamp = now;
-    group_.txn.tag =
-        pending_tag_.empty() ? (inserted ? "typing" : "delete") : pending_tag_;
+    std::string chosen = pending_tag_.empty() ? std::string(tag) : pending_tag_;
+    if (chosen == "typing" && typing_continues_)
+      chosen = "typing+"; // continuation of the previous typing run
+    group_.txn.tag = std::move(chosen);
     pending_tag_.clear();
     group_.open = true;
   }
+}
+
+void Editor::push_change(std::size_t offset, std::string del, std::string ins) {
+  if (!group_.open || (del.empty() && ins.empty()))
+    return;
   history::Change change;
-  change.offset = byte;
-  if (inserted)
-    change.ins_text = std::move(text);
-  else
-    change.del_text = std::move(text);
+  change.offset = offset;
+  change.del_text = std::move(del);
+  change.ins_text = std::move(ins);
   group_.txn.changes.push_back(std::move(change));
+}
+
+void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
+                         bool mergeable) {
+  if (intents.empty())
+    return;
+  if (!mergeable)
+    close_group();
+  // Ascending order keeps every pending offset valid while the document
+  // shifts: each intent's start refers to the pre-edit text, and `delta`
+  // folds in the changes already made below it. The journal stores the
+  // changes in this same (application) order.
+  std::stable_sort(intents.begin(), intents.end(),
+                   [](const Edit_intent &a, const Edit_intent &b) {
+                     return a.start < b.start;
+                   });
+  // Overlapping edits collapse into one replacement of their union before
+  // the shift math. Overlap is reachable: two carets on the same line both
+  // marked linewise share the whole-line span, and a caret can sit inside
+  // another selection. Applying such intents independently would shift the
+  // later start by the earlier delta and erase the wrong bytes. Each intent
+  // keeps its caret offset relative to its own start, so typing lands after
+  // the inserted text while a linewise paste still lands at the run start.
+  struct Run {
+    std::size_t start = 0;
+    std::size_t end = 0;
+    std::string ins;
+    std::vector<std::pair<std::size_t, std::ptrdiff_t>> carets; // index, rel
+  };
+  std::vector<Run> runs;
+  runs.reserve(intents.size());
+  for (Edit_intent &intent : intents) {
+    const std::size_t end = intent.start + intent.del_len;
+    const std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(intent.caret) -
+                               static_cast<std::ptrdiff_t>(intent.start);
+    if (!runs.empty() && intent.start < runs.back().end) {
+      Run &run = runs.back();
+      run.end = std::max(run.end, end);
+      // One action carries one inserted text; overlapping members agree by
+      // construction (typing/paste pass the same string). If a future
+      // per-cursor text API breaks that contract, keep the first and make
+      // the breach observable instead of silently dropping text.
+      if (run.ins.empty() && !intent.ins.empty()) {
+        run.ins = std::move(intent.ins);
+      } else if (!run.ins.empty() && !intent.ins.empty() &&
+                 run.ins != intent.ins) {
+        static bool warned = false;
+        if (!warned) {
+          warned = true;
+          std::fprintf(stderr,
+                       "[editor] overlapping edits carry different insert "
+                       "text; keeping the first\n");
+        }
+      }
+      run.carets.emplace_back(intent.index, rel);
+      continue;
+    }
+    Run run;
+    run.start = intent.start;
+    run.end = end;
+    run.ins = std::move(intent.ins);
+    run.carets.emplace_back(intent.index, rel);
+    runs.push_back(std::move(run));
+  }
+  begin_record(tag);
+  std::vector<std::size_t> carets(selections_.size(), Selection::npos);
+  std::ptrdiff_t delta = 0;
+  for (Run &run : runs) {
+    const std::size_t length = doc_.byte_length();
+    const std::ptrdiff_t shifted =
+        static_cast<std::ptrdiff_t>(run.start) + delta;
+    const std::size_t at =
+        shifted < 0 ? 0 : std::min(static_cast<std::size_t>(shifted), length);
+    const std::size_t inserted = run.ins.size();
+    const std::size_t removed = std::min(run.end - run.start, length - at);
+    std::string deleted;
+    if (removed != 0)
+      deleted = doc_.text_in_range(at, at + removed);
+    for (const auto &[index, rel] : run.carets) {
+      const std::ptrdiff_t final =
+          static_cast<std::ptrdiff_t>(run.start) + rel + delta;
+      carets[index] = final < 0 ? 0 : static_cast<std::size_t>(final);
+    }
+    if (removed != 0)
+      doc_.erase(at, removed);
+    if (inserted != 0)
+      doc_.insert(at, run.ins);
+    push_change(at, std::move(deleted), std::move(run.ins));
+    delta += static_cast<std::ptrdiff_t>(inserted) -
+             static_cast<std::ptrdiff_t>(removed);
+  }
+  const std::size_t length = doc_.byte_length();
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    Selection &sel = selections_[i];
+    const std::size_t at =
+        carets[i] == Selection::npos ? sel.caret.byte_offset(doc_) : carets[i];
+    place_cursor(sel.caret, doc_, std::min(at, length));
+    collapse(sel);
+  }
+  dedupe_selections();
+  if (!mergeable)
+    close_group();
 }
 
 bool Editor::group_expired(std::uint64_t now) const {
@@ -840,10 +1337,16 @@ bool Editor::group_expired(std::uint64_t now) const {
 
 void Editor::flush_idle_history(std::uint64_t now) {
   if (group_expired(now))
-    close_group();
+    close_group(/*boundary=*/false);
 }
 
-void Editor::close_group() {
+void Editor::end_typing_run() { close_group(/*boundary=*/true); }
+
+void Editor::close_group(bool boundary) {
+  // A real user action ends the typing run even when no group is open
+  // (the last burst was already sealed by the idle tick).
+  if (boundary)
+    typing_continues_ = false;
   if (!group_.open)
     return;
   group_.open = false; // an open burst counts as away from the save point
@@ -851,11 +1354,13 @@ void Editor::close_group() {
     group_ = Group{};
     return;
   }
-  group_.txn.cursor_after = cursor_.byte_offset(doc_);
+  const bool typing = group_.txn.tag == "typing" || group_.txn.tag == "typing+";
+  group_.txn.cursor_after = primary().caret.byte_offset(doc_);
   journal_->record(std::move(group_.txn)); // one WAL record per user action
   // the journal batches appends; a closed user action must still reach
   // the OS now (process-crash durability), without the cost of an fsync
   journal_->flush_buffers();
+  typing_continues_ = !boundary && typing;
   group_ = Group{};
 }
 
@@ -863,12 +1368,30 @@ bool Editor::undo() {
   close_group();
   if (!journal_ || !journal_->can_undo())
     return false;
-  const auto info = journal_->entry(journal_->head_seq());
-  if (!journal_->undo(doc_))
+  // The idle WAL flush splits a typing run into adjacent records; every
+  // continuation is tagged "typing+". Undo walks back over the whole run
+  // so one keystroke pause never costs the user a second undo.
+  std::uint64_t first = journal_->head_seq();
+  auto info = journal_->entry(first);
+  if (!info)
     return false;
+  std::size_t steps = 1;
+  while (info->tag == "typing+" && info->parent_seq != 0) {
+    auto parent = journal_->entry(info->parent_seq);
+    if (!parent || (parent->tag != "typing" && parent->tag != "typing+"))
+      break;
+    info = std::move(*parent);
+    ++steps;
+  }
+  const std::size_t cursor_before = info->cursor_before;
+  for (std::size_t i = 0; i < steps; ++i) {
+    if (!journal_->undo(doc_))
+      return false;
+  }
   journal_->flush_buffers(); // the head move is a user-visible state
-  place_cursor(cursor_, doc_, info ? info->cursor_before : 0);
-  collapse();
+  drop_extras();
+  place_cursor(primary().caret, doc_, cursor_before);
+  collapse(primary());
   return true;
 }
 
@@ -876,13 +1399,68 @@ bool Editor::redo() {
   close_group();
   if (!journal_ || !journal_->can_redo())
     return false;
-  if (!journal_->redo(doc_))
+  // Replay a coalesced typing run in one step. The redo frontier is the
+  // BACK of the journal's path; its first record is "typing", and every
+  // older entry of the same run is "typing+". Deriving the count from
+  // the journal (not a counter) keeps redo intact across a save.
+  std::size_t steps = 1;
+  const auto &path = journal_->redo_path();
+  if (!path.empty()) {
+    const auto nearest = journal_->entry(path.back());
+    if (nearest && (nearest->tag == "typing" || nearest->tag == "typing+")) {
+      for (std::size_t i = path.size() - 1; i > 0; --i) {
+        const auto older = journal_->entry(path[i - 1]);
+        if (!older || older->tag != "typing+")
+          break;
+        ++steps;
+      }
+    }
+  }
+  std::size_t done = 0;
+  while (done < steps && journal_->redo(doc_))
+    ++done;
+  if (done == 0)
     return false;
   journal_->flush_buffers();
   const auto info = journal_->entry(journal_->head_seq());
-  place_cursor(cursor_, doc_, info ? info->cursor_after : doc_.byte_length());
-  collapse();
+  drop_extras();
+  place_cursor(primary().caret, doc_,
+               info ? info->cursor_after : doc_.byte_length());
+  collapse(primary());
   return true;
+}
+
+// -- helpers -----------------------------------------------------------------
+
+std::size_t Editor::snap_boundary(std::size_t byte) const {
+  const std::size_t length = doc_.byte_length();
+  byte = std::min(byte, length);
+  while (byte > 0 && byte < length &&
+         is_continuation(static_cast<unsigned char>(doc_.byte_at(byte))))
+    --byte;
+  return byte;
+}
+
+std::pair<std::size_t, std::size_t>
+Editor::word_span_at(std::size_t byte) const {
+  const auto [line, col] = doc_.offset_to_line_col(byte);
+  const std::string text = doc_.line_at(line);
+  if (text.empty())
+    return {byte, byte};
+  const std::size_t line_start = doc_.byte_offset_of_line(line);
+  std::size_t i = std::min(col, text.size() - 1);
+  // start on a lead byte even if the offset fell mid-character
+  while (i > 0 && is_continuation(static_cast<unsigned char>(text[i])))
+    --i;
+  const Char_class cls = classify(static_cast<unsigned char>(text[i]));
+  std::size_t b = i;
+  std::size_t e = i + 1;
+  while (e < text.size() &&
+         classify(static_cast<unsigned char>(text[e])) == cls)
+    ++e;
+  while (b > 0 && classify(static_cast<unsigned char>(text[b - 1])) == cls)
+    --b;
+  return {line_start + b, line_start + e};
 }
 
 } // namespace otter::editor

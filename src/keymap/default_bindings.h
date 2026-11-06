@@ -37,6 +37,32 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "shift-<home>", "extend_line_start"},
     {"base", "shift-<end>", "extend_line_end"},
 
+    // ---- base: multiple selections ---------------------------------------
+    // Ctrl+D is Emacs' delete-char here (and Vim's half-page scroll in the
+    // plugin), so the VS Code chord moves to Ctrl+Shift+D.
+    {"base", "ctrl-shift-d", "select_word_next"},
+    // Down grows the set, Up retracts the last addition (stack-like). The
+    // mirror command remains available as add_cursor_above.
+    {"base", "ctrl-alt-<up>", "remove_last_cursor"},
+    {"base", "ctrl-alt-<down>", "add_cursor_below"},
+
+    // ---- base: language server -------------------------------------------
+    {"base", "ctrl-<space>", "lsp_completion"},
+    {"base", "<f12>", "lsp_goto_definition"},
+    {"base", "ctrl-shift-h", "lsp_hover"},
+    {"base", "alt-<left>", "lsp_nav_back"},
+
+    // ---- base: pointer gestures (ordinary keymap entries, rebindable) ----
+    {"base", "<mouse-left>", "mouse_click"},
+    {"base", "shift-<mouse-left>", "mouse_extend_selection"},
+    {"base", "ctrl-<mouse-left>", "mouse_add_cursor"},
+    {"base", "alt-<mouse-left>", "mouse_add_cursor"},
+    {"base", "<mouse-double>", "mouse_select_word"},
+    {"base", "<mouse-triple>", "mouse_select_line"},
+    {"base", "<mouse-drag>", "mouse_extend_selection"},
+    {"base", "<wheel-up>", "scroll_line_up"},
+    {"base", "<wheel-down>", "scroll_line_down"},
+
     // ---- base: Emacs chords -----------------------------------------------
     {"base", "ctrl-f", "move_char_right"},
     {"base", "ctrl-b", "move_char_left"},
@@ -70,6 +96,8 @@ inline constexpr Default_binding k_default_bindings[] = {
     // the arrows as their plain-key aliases.
     {"mx", "<up>", "mx_prev"},
     {"mx", "<down>", "mx_next"},
+    {"mx", "<wheel-up>", "mx_prev"},
+    {"mx", "<wheel-down>", "mx_next"},
     {"mx", "ctrl-n", "mx_next"},
     {"mx", "ctrl-p", "mx_prev"},
     {"mx", "<ret>", "mx_confirm"},

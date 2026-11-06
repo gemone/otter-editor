@@ -15,9 +15,13 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
+#include <vector>
 
 using otter::document::Document;
 using otter::editor::Cursor;
@@ -57,9 +61,9 @@ TEST_CASE("text input advances the cursor by characters") {
   CHECK(editor.on_text_input("hello"));
   compare(editor, "hello", 5);
 
-  CHECK(editor.on_text_input("日")); // 3 bytes, 1 char
-  compare(editor, "hello日", 8);
-  CHECK(editor.document().line_at(0) == "hello日");
+  CHECK(editor.on_text_input("中")); // 3 bytes, 1 char
+  compare(editor, "hello中", 8);
+  CHECK(editor.document().line_at(0) == "hello中");
   CHECK(editor.cursor().char_col() == 6);
   CHECK(editor.cursor().byte_offset(doc) == 8);
 
@@ -82,16 +86,44 @@ TEST_CASE("mid line insert") {
 TEST_CASE("byte offsets with multibyte line") {
   Document doc;
   Editor editor(doc);
-  editor.on_text_input("日本語");
-  compare(editor, "日本語", 9);
+  editor.on_text_input("你好吗");
+  compare(editor, "你好吗", 9);
 
   editor.on_key_action(Key_action::left); // (0,2) -> byte 6
   editor.on_key_action(Key_action::left); // (0,1) -> byte 3
-  compare(editor, "日本語", 3);
+  compare(editor, "你好吗", 3);
   CHECK(editor.cursor().byte_offset(doc) == 3);
 
-  editor.on_key_action(Key_action::backspace); // remove 日
-  compare(editor, "本語", 0);
+  editor.on_key_action(Key_action::backspace); // remove 你
+  compare(editor, "好吗", 0);
+}
+
+TEST_CASE("emoji move and delete as single characters") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("a😀b🚀"); // 10 bytes, 4 chars
+  CHECK(doc.byte_length() == 10);
+  CHECK(doc.char_length() == 4);
+  CHECK(editor.cursor().char_col() == 4);
+  CHECK(editor.cursor().byte_offset(doc) == 10);
+
+  CHECK(editor.on_key_action(Key_action::left)); // before 🚀 (byte 6)
+  CHECK(editor.cursor().byte_offset(doc) == 6);
+  CHECK(editor.on_key_action(Key_action::left)); // before b (byte 5)
+  CHECK(editor.cursor().byte_offset(doc) == 5);
+  CHECK(editor.on_key_action(Key_action::right)); // after b (byte 6)
+
+  CHECK(editor.on_key_action(Key_action::backspace)); // deletes b
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "a😀🚀");
+  CHECK(editor.cursor().byte_offset(doc) == 5);
+
+  // backspace at the 🚀 start removes the whole 4-byte character
+  CHECK(editor.on_key_action(Key_action::backspace));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "a🚀");
+  CHECK(editor.cursor().byte_offset(doc) == 1);
+  CHECK(editor.cursor().char_col() == 1);
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "a😀🚀");
 }
 
 TEST_CASE("enter splits, backspace joins") {
@@ -184,11 +216,11 @@ TEST_CASE("movement wraps and clamps") {
   editor.on_key_action(Key_action::down);
   compare(editor, "0123456789\nab", 13);
 
-  // up keeps the column: (1,2) -> (0,2)
+  // up restores the remembered column: (1,2) -> (0,10)
   editor.on_key_action(Key_action::up);
-  compare(editor, "0123456789\nab", 2);
+  compare(editor, "0123456789\nab", 10);
 
-  // down restores the capped column: (0,2) -> (1,2)
+  // the short line still clamps: (0,10) -> (1,2)
   editor.on_key_action(Key_action::down);
   compare(editor, "0123456789\nab", 13);
 
@@ -197,6 +229,32 @@ TEST_CASE("movement wraps and clamps") {
   compare(editor, "0123456789\nab", 11);
   editor.on_key_action(Key_action::end);
   compare(editor, "0123456789\nab", 13);
+}
+
+TEST_CASE("vertical moves remember the wanted column") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "abcdef\nx\nabcdef"); // line 1 is one char wide
+  editor.on_click(3);                 // (0,3)
+
+  editor.on_key_action(Key_action::down); // clamps to (1,1), remembers 3
+  compare(editor, "abcdef\nx\nabcdef", 8);
+  editor.on_key_action(Key_action::down); // (2,3) — the memory survives
+  compare(editor, "abcdef\nx\nabcdef", 12);
+  editor.on_key_action(Key_action::up); // (1,1)
+  compare(editor, "abcdef\nx\nabcdef", 8);
+  editor.on_key_action(Key_action::up); // (0,3) restored
+  compare(editor, "abcdef\nx\nabcdef", 3);
+
+  // a horizontal move forgets the wanted column
+  editor.on_key_action(Key_action::right); // (0,4)
+  compare(editor, "abcdef\nx\nabcdef", 4);
+  editor.on_key_action(Key_action::down);
+  editor.on_key_action(Key_action::down); // (2,4)
+  compare(editor, "abcdef\nx\nabcdef", 13);
+  editor.on_key_action(Key_action::up);
+  editor.on_key_action(Key_action::up); // (0,4), not 3
+  compare(editor, "abcdef\nx\nabcdef", 4);
 }
 
 TEST_CASE("tab inserts spaces") {
@@ -467,26 +525,26 @@ TEST_CASE("undo: typing bursts merge, enter breaks groups") {
   Editor editor(doc);
   editor.on_text_input("a");
   editor.on_text_input("b");
-  editor.on_text_input("日");
-  compare(editor, "ab日", 5);
+  editor.on_text_input("中");
+  compare(editor, "ab中", 5);
   CHECK(editor.undo()); // the whole burst is one step
   compare(editor, "", 0);
   CHECK_FALSE(editor.undo()); // nothing left
   CHECK(editor.redo());
-  compare(editor, "ab日", 5);
+  compare(editor, "ab中", 5);
 
   // enter is its own step: undo removes only the post-enter burst
   editor.on_key_action(Key_action::enter);
   editor.on_text_input("c");
   editor.on_text_input("d");
-  compare(editor, "ab日\ncd", 8);
+  compare(editor, "ab中\ncd", 8);
   CHECK(editor.undo());
-  compare(editor, "ab日\n", 6);
+  compare(editor, "ab中\n", 6);
   CHECK(editor.undo());
-  compare(editor, "ab日", 5);
+  compare(editor, "ab中", 5);
 }
 
-TEST_CASE("undo: idle flush seals an aged burst, live ones merge") {
+TEST_CASE("undo: an aged typing burst is still one undo step") {
   {
     Document doc;
     Editor editor(doc);
@@ -496,11 +554,11 @@ TEST_CASE("undo: idle flush seals an aged burst, live ones merge") {
     editor.on_text_input("c");
     editor.on_text_input("d");
     compare(editor, "abcd", 4);
-    CHECK(editor.undo()); // only "cd"
-    compare(editor, "ab", 2);
-    CHECK(editor.undo()); // the sealed "ab" burst
+    CHECK(editor.undo()); // the seal is durability, not an undo boundary
     compare(editor, "", 0);
-    CHECK_FALSE(editor.undo());
+    CHECK(editor.redo()); // the same run comes back in one step
+    compare(editor, "abcd", 4);
+    CHECK_FALSE(editor.redo());
   }
   {
     Document doc;
@@ -898,7 +956,9 @@ TEST_CASE("persistent history: save, reopen, undo across sessions") {
     editor.on_click(doc.byte_length(), false);
     editor.on_text_input("!");
     REQUIRE(doc.text_in_range(0, doc.byte_length()) == "hello!");
-    editor.mark_saved();
+    // an explicit anchor keeps this test's oracle independent of the
+    // production hash algorithm
+    editor.mark_saved(otter::history::sha256_hex("hello!"));
     CHECK(editor.at_saved_position());
   }
 
@@ -939,7 +999,7 @@ TEST_CASE("save-as migrates the history to the new path") {
     editor.on_click(0, false);
     editor.on_text_input(">");
     REQUIRE(doc.text_in_range(0, doc.byte_length()) == ">hello!");
-    editor.mark_saved();
+    editor.mark_saved(otter::history::sha256_hex(">hello!"));
     CHECK(
         editor.relocate_history(dir_a, otter::history::sha256_hex(">hello!")));
     CHECK_FALSE(std::filesystem::exists(dir_b));
@@ -962,6 +1022,8 @@ TEST_CASE("fuzzy against string shadow") {
   Editor editor(doc);
   std::string shadow;
   std::size_t cursor = 0; // byte position in the shadow
+  // vertical-motion column memory (Editor's Selection::desired_col)
+  std::size_t want = std::string::npos;
   std::mt19937 rng(20261027);
 
   // selection mirror: anchor byte + flag, updated in lockstep with Editor
@@ -1042,7 +1104,7 @@ TEST_CASE("fuzzy against string shadow") {
     return true;
   };
 
-  const std::string kInput[] = {"a", "b", "x", " ", "日", "本"};
+  const std::string kInput[] = {"a", "b", "x", " ", "中", "國"};
   const Key_action kKeys[] = {Key_action::left,      Key_action::right,
                               Key_action::up,        Key_action::down,
                               Key_action::home,      Key_action::end,
@@ -1060,6 +1122,7 @@ TEST_CASE("fuzzy against string shadow") {
         sclose();
       sel_erase();
       selecting = false; // mirror: edits collapse even an empty selection
+      want = std::string::npos;
       editor.on_text_input(text);
       srec(true, cursor, std::string(text));
       shadow.insert(cursor, text);
@@ -1089,10 +1152,12 @@ TEST_CASE("fuzzy against string shadow") {
       }
       switch (key) {
       case Key_action::left:
+        want = std::string::npos;
         if (cursor > 0)
           cursor = shadow::retreat(shadow, cursor);
         break;
       case Key_action::right: {
+        want = std::string::npos;
         const std::size_t line = shadow::line_of(shadow, cursor);
         if (shadow::col_of(shadow, cursor) < shadow::line_len(shadow, line))
           cursor = shadow::advance(shadow, cursor);
@@ -1109,16 +1174,20 @@ TEST_CASE("fuzzy against string shadow") {
           break;
         const std::size_t target =
             (key == Key_action::up) ? line - 1 : line + 1;
-        const std::size_t col = std::min(shadow::col_of(shadow, cursor),
-                                         shadow::line_len(shadow, target));
+        if (want == std::string::npos)
+          want = shadow::col_of(shadow, cursor);
+        const std::size_t col =
+            std::min(want, shadow::line_len(shadow, target));
         cursor = shadow::line_start(shadow, target) +
                  shadow::bytes_of_cols(shadow, target, col);
         break;
       }
       case Key_action::home:
+        want = std::string::npos;
         cursor = shadow::line_start(shadow, shadow::line_of(shadow, cursor));
         break;
       case Key_action::end: {
+        want = std::string::npos;
         const std::size_t line = shadow::line_of(shadow, cursor);
         cursor =
             shadow::line_start(shadow, line) +
@@ -1127,6 +1196,7 @@ TEST_CASE("fuzzy against string shadow") {
       }
       case Key_action::backspace:
         sclose();
+        want = std::string::npos;
         if (!sel_erase() && cursor > 0) {
           const std::size_t prev = shadow::retreat(shadow, cursor);
           srec(false, prev, shadow.substr(prev, cursor - prev));
@@ -1138,6 +1208,7 @@ TEST_CASE("fuzzy against string shadow") {
         break;
       case Key_action::del: {
         sclose();
+        want = std::string::npos;
         if (sel_erase()) {
           selecting = false;
           sclose();
@@ -1162,6 +1233,7 @@ TEST_CASE("fuzzy against string shadow") {
         sclose();
         sel_erase();
         selecting = false;
+        want = std::string::npos;
         srec(true, cursor, "\n");
         shadow.insert(cursor, "\n");
         ++cursor;
@@ -1170,6 +1242,7 @@ TEST_CASE("fuzzy against string shadow") {
       case Key_action::tab: // merges like typing: no close
         sel_erase();
         selecting = false;
+        want = std::string::npos;
         srec(true, cursor, "    ");
         shadow.insert(cursor, "    ");
         cursor += 4;
@@ -1180,10 +1253,12 @@ TEST_CASE("fuzzy against string shadow") {
       const bool e = editor.undo();
       const bool s = shadow_undo();
       CHECK(e == s);
+      want = std::string::npos;
     } else {
       const bool e = editor.redo();
       const bool s = shadow_redo();
       CHECK(e == s);
+      want = std::string::npos;
     }
 
     compare(editor, shadow, cursor);
@@ -1193,4 +1268,650 @@ TEST_CASE("fuzzy against string shadow") {
   }
 
   compare(editor, shadow, cursor);
+}
+
+// -- multiple selections -----------------------------------------------------
+
+TEST_CASE("multiple cursors type everywhere and undo once") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "abc\ndef");
+  CHECK(editor.on_click(1));        // after 'a'
+  CHECK(editor.add_cursor_below()); // same column on the next line
+  CHECK(editor.cursor_count() == 2);
+
+  CHECK(editor.on_text_input("X"));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "aXbc\ndXef");
+  CHECK(editor.cursor_count() == 2);
+  const auto all = editor.selections();
+  CHECK(all[0].caret.byte_offset(doc) == 2);
+  CHECK(all[1].caret.byte_offset(doc) == 7);
+
+  CHECK(editor.undo()); // one undo step for every cursor
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "abc\ndef");
+  CHECK(editor.cursor_count() == 1); // undo drops extra cursors
+}
+
+TEST_CASE("multiple cursors backspace and map a no-op caret") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "abcd");
+  editor.on_click(1);      // before 'b'
+  editor.add_cursor_at(3); // before 'd'
+  CHECK(editor.on_key_action(Key_action::backspace));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "bd");
+  CHECK(editor.cursor_count() == 2);
+  CHECK(editor.selections()[0].caret.byte_offset(doc) == 0);
+  CHECK(editor.selections()[1].caret.byte_offset(doc) == 1);
+
+  // the caret at the document start is a no-op, but still rides the other
+  // cursor's edit: deleting 'd' leaves it at the new end of the buffer
+  editor.undo();
+  editor.on_click(0);
+  editor.add_cursor_at(4);
+  CHECK(editor.on_key_action(Key_action::backspace));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "abc");
+  CHECK(editor.selections()[0].caret.byte_offset(doc) == 0);
+  CHECK(editor.selections()[1].caret.byte_offset(doc) == 3);
+}
+
+TEST_CASE("select_word_next walks occurrences") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "foo bar foo baz foo");
+  editor.on_click(1); // inside the first word
+
+  CHECK(editor.select_word_next()); // select "foo"
+  const auto first = editor.copy_selection();
+  REQUIRE(first);
+  CHECK(*first == "foo");
+
+  CHECK(editor.select_word_next()); // add the second occurrence
+  CHECK(editor.cursor_count() == 2);
+  const auto both = editor.copy_selection();
+  REQUIRE(both);
+  CHECK(*both == "foo\nfoo");
+
+  CHECK(editor.select_word_next()); // add the third
+  CHECK(editor.cursor_count() == 3);
+  CHECK_FALSE(editor.select_word_next()); // no fourth: wrap finds only self
+
+  CHECK(editor.on_text_input("X"));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "X bar X baz X");
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "foo bar foo baz foo");
+  CHECK(editor.cursor_count() == 1);
+}
+
+TEST_CASE("cut removes every selection") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "abcdef");
+  editor.on_click(1);
+  editor.add_cursor_at(4);
+  CHECK(editor.select_char_forward()); // mark 'b' and 'e' on both cursors
+
+  const auto copied = editor.copy_selection();
+  REQUIRE(copied);
+  CHECK(*copied == "b\ne");
+  const auto cut = editor.cut_selection();
+  REQUIRE(cut);
+  CHECK(*cut == "b\ne");
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "acdf");
+  CHECK(editor.cursor_count() == 2);
+  CHECK(editor.selections()[0].caret.byte_offset(doc) == 1);
+  CHECK(editor.selections()[1].caret.byte_offset(doc) == 3);
+}
+
+TEST_CASE("linewise selections delete across cursors") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "aa\nbb\ncc");
+  editor.on_click(0);
+  CHECK(editor.add_cursor_below()); // second line's start
+  CHECK(editor.select_line());      // both lines marked whole
+  CHECK(editor.delete_selection());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "cc");
+  CHECK(editor.cursor_count() == 1); // converged carets collapse to one
+}
+
+TEST_CASE("extra cursors are one per character and can be cleared") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "abc");
+  editor.on_click(1);
+  CHECK_FALSE(editor.add_cursor_at(1)); // already a caret there
+  CHECK(editor.add_cursor_at(2));
+  CHECK(editor.cursor_count() == 2);
+  CHECK(editor.clear_extra_cursors());
+  CHECK(editor.cursor_count() == 1);
+  CHECK_FALSE(editor.clear_extra_cursors());
+
+  // a plain click also drops extra cursors
+  editor.add_cursor_at(2);
+  CHECK(editor.cursor_count() == 2);
+  editor.on_click(0);
+  CHECK(editor.cursor_count() == 1);
+  CHECK(editor.cursor().byte_offset(doc) == 0);
+}
+
+TEST_CASE("add cursor above and below clone the column") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "long line\nx\nlong line");
+  editor.on_click(3);               // (0,3)
+  CHECK(editor.add_cursor_below()); // (1,1) clamped, primary unchanged
+  CHECK(editor.cursor_count() == 2);
+  CHECK(editor.selections()[0].caret.byte_offset(doc) == 3);
+  CHECK(editor.selections()[1].caret.byte_offset(doc) == 11); // 9 + 1 + 1
+
+  editor.on_click(3); // back to one caret on the first line
+  CHECK(editor.add_cursor_above() == false); // already on the first line
+  editor.on_click(editor.document().byte_offset_of_line(2) + 3);
+  CHECK(editor.add_cursor_above());
+  CHECK(editor.selections()[1].caret.line() == 1);
+}
+
+TEST_CASE("dd over adjacent lines including the last clears the buffer") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "aa\nbb");
+  editor.on_click(0);
+  CHECK(editor.add_cursor_below()); // second (final) line
+  CHECK(editor.delete_line());
+  CHECK(doc.byte_length() == 0);
+  CHECK(editor.cursor_count() == 1); // merged ranges, converged carets
+}
+
+TEST_CASE("select_word_next fills a word at every bare cursor") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "foo bar\nfoo baz");
+  editor.on_click(0);
+  CHECK(editor.add_cursor_below()); // a bare cursor on the second line
+
+  CHECK(editor.select_word_next()); // both cursors select their own word
+  const auto words = editor.copy_selection();
+  REQUIRE(words);
+  CHECK(*words == "foo\nfoo");
+
+  CHECK(editor.on_text_input("X"));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "X bar\nX baz");
+}
+
+TEST_CASE("select_all marks the whole document") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "abc\ndef");
+  editor.on_click(4);
+  CHECK(editor.select_all());
+  const auto text = editor.copy_selection();
+  REQUIRE(text);
+  CHECK(*text == "abc\ndef");
+  CHECK(editor.on_text_input("X")); // typing replaces everything
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "X");
+
+  Document empty_doc;
+  Editor empty_editor(empty_doc);
+  CHECK_FALSE(empty_editor.select_all()); // nothing to mark
+}
+
+TEST_CASE("repeated add_cursor_below keeps growing the set") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "aaa\nbbb\nccc\nddd");
+  editor.on_click(1);               // (0,1)
+  CHECK(editor.add_cursor_below()); // (1,1)
+  CHECK(editor.add_cursor_below()); // (2,1): the bottommost cursor moves
+  CHECK(editor.add_cursor_below()); // (3,1)
+  CHECK(editor.cursor_count() == 4);
+  for (std::size_t i = 0; i < 4; ++i)
+    CHECK(editor.selections()[i].caret.line() == i);
+  CHECK_FALSE(editor.add_cursor_below()); // already on the last line
+
+  CHECK(editor.on_text_input("X"));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "aXaa\nbXbb\ncXcc\ndXdd");
+}
+
+TEST_CASE("repeated add_cursor_above keeps growing the set") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "aaa\nbbb\nccc\nddd");
+  editor.on_click(doc.byte_offset_of_line(3) + 1); // (3,1), bottom line
+  CHECK(editor.add_cursor_above());                // (2,1)
+  CHECK(editor.add_cursor_above()); // (1,1): the topmost cursor moves
+  CHECK(editor.add_cursor_above()); // (0,1)
+  CHECK(editor.cursor_count() == 4);
+  CHECK(editor.selections()[0].caret.line() == 3); // primary stays put
+  CHECK(editor.selections()[1].caret.line() == 2);
+  CHECK(editor.selections()[2].caret.line() == 1);
+  CHECK(editor.selections()[3].caret.line() == 0);
+  CHECK_FALSE(editor.add_cursor_above());
+}
+
+TEST_CASE("a multi-cursor typing burst is one undo step") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "aa\nbb");
+  editor.on_click(0);
+  CHECK(editor.add_cursor_below());
+  CHECK(editor.on_text_input("X"));
+  CHECK(editor.on_text_input("Y"));
+  CHECK(editor.on_text_input("Z"));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "XYZaa\nXYZbb");
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "aa\nbb");
+  CHECK(editor.cursor_count() == 1);
+}
+
+TEST_CASE("a motion ends the typing undo run") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("a");
+  editor.flush_idle_history(otter::history::now_ms() + 1000);
+  editor.on_key_action(Key_action::left); // explicit boundary
+  editor.on_text_input("b");
+  compare(editor, "ba", 1);
+  CHECK(editor.undo()); // only the "b" run
+  compare(editor, "a", 0);
+  CHECK(editor.undo()); // the sealed "a" run is its own step
+  compare(editor, "", 0);
+}
+
+TEST_CASE("multi-cursor typing across an idle seal undoes as one step") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "aa\nbb");
+  editor.on_click(0);
+  CHECK(editor.add_cursor_below());
+  CHECK(editor.on_text_input("X"));
+  editor.flush_idle_history(otter::history::now_ms() + 1000);
+  CHECK(editor.on_text_input("Y"));
+  CHECK(editor.on_text_input("Z"));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "XYZaa\nXYZbb");
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "aa\nbb");
+  CHECK(editor.redo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "XYZaa\nXYZbb");
+}
+
+TEST_CASE("motions move every cursor") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "aaa\nbbb\nccc");
+  editor.on_click(1);
+  CHECK(editor.add_cursor_below()); // lines 0 and 1, col 1
+  CHECK(editor.on_key_action(Key_action::down));
+  CHECK(editor.selections()[0].caret.line() == 1);
+  CHECK(editor.selections()[1].caret.line() == 2);
+  CHECK(editor.on_key_action(Key_action::left));
+  CHECK(editor.selections()[0].caret.char_col() == 0);
+  CHECK(editor.selections()[1].caret.char_col() == 0);
+  CHECK(editor.on_key_action(Key_action::end));
+  CHECK(editor.selections()[0].caret.char_col() == 3);
+  CHECK(editor.selections()[1].caret.char_col() == 3);
+  CHECK(editor.on_key_action(Key_action::up));
+  CHECK(editor.selections()[0].caret.line() == 0);
+  CHECK(editor.selections()[1].caret.line() == 1);
+}
+
+TEST_CASE("ctrl-alt-up retracts the last added cursor") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "aa\nbb\ncc\ndd");
+  editor.on_click(1);
+  CHECK(editor.add_cursor_below());
+  CHECK(editor.add_cursor_below());
+  CHECK(editor.add_cursor_below());
+  CHECK(editor.cursor_count() == 4);
+
+  CHECK(editor.remove_last_cursor()); // pops line 3
+  CHECK(editor.cursor_count() == 3);
+  CHECK(editor.selections()[2].caret.line() == 2);
+  CHECK(editor.remove_last_cursor());
+  CHECK(editor.remove_last_cursor());
+  CHECK(editor.cursor_count() == 1);
+  CHECK_FALSE(editor.remove_last_cursor()); // the primary never pops
+  CHECK(editor.cursor().line() == 0);
+  CHECK(editor.cursor().char_col() == 1);
+}
+
+TEST_CASE("redo replays a coalesced typing run after a save") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("abc");
+  editor.flush_idle_history(otter::history::now_ms() + 1000); // seal
+  editor.on_text_input("de"); // continuation record (typing+)
+  editor.mark_saved();
+
+  CHECK(editor.undo()); // the whole run, one step
+  CHECK(doc.byte_length() == 0);
+  editor.mark_saved(); // C-x C-s on the undone state (the user's flow)
+
+  CHECK(editor.redo()); // must restore BOTH records, not just one
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "abcde");
+}
+
+TEST_CASE("twenty occurrence selections replace in one edit") {
+  Document doc;
+  Editor editor(doc);
+  std::string text;
+  for (int i = 0; i < 20; ++i)
+    text += "foo " + std::to_string(i) + "\n";
+  doc.insert(0, text);
+  editor.on_click(0);
+  for (int i = 0; i < 20; ++i)
+    CHECK(editor.select_word_next());
+  CHECK(editor.cursor_count() == 20);
+  CHECK(editor.on_text_input("BAR"));
+  std::string want;
+  for (int i = 0; i < 20; ++i)
+    want += "BAR " + std::to_string(i) + "\n";
+  CHECK(doc.text_in_range(0, doc.byte_length()) == want);
+}
+
+// -- edits away from the file head -------------------------------------------
+
+namespace {
+
+// 2000 lines with varied lengths: long enough that a rope has many leaves,
+// so head/middle/end offsets exercise different branches.
+std::string middle_end_text() {
+  std::string text;
+  for (std::size_t i = 0; i < 2000; ++i) {
+    text += "line " + std::to_string(i) + ": ";
+    text.append(i % 97, static_cast<char>('a' + i % 26));
+    text += '\n';
+  }
+  return text;
+}
+
+std::size_t line_eol(const std::string &s, std::size_t line) {
+  return shadow::line_start(s, line) +
+         shadow::bytes_of_cols(s, line, shadow::line_len(s, line));
+}
+
+void place_cursors(Editor &editor, const std::vector<std::size_t> &targets) {
+  REQUIRE_FALSE(targets.empty());
+  editor.on_click(targets.front());
+  for (std::size_t i = 1; i < targets.size(); ++i)
+    CHECK(editor.add_cursor_at(targets[i]));
+  CHECK(editor.cursor_count() == targets.size());
+}
+
+} // namespace
+
+TEST_CASE("typing at the head, middle and end lands at every offset") {
+  const std::string text = middle_end_text();
+  const std::size_t mid_line = 1000;
+  const std::size_t last_line = 1999;
+  const std::vector<std::size_t> targets = {
+      0,
+      shadow::line_start(text, mid_line),
+      shadow::line_start(text, mid_line) +
+          shadow::bytes_of_cols(text, mid_line,
+                                shadow::line_len(text, mid_line) / 2),
+      line_eol(text, mid_line),
+      shadow::line_start(text, last_line),
+      line_eol(text, last_line),
+      text.size(), // after the final newline, on the empty last line
+  };
+
+  Document doc;
+  doc.insert(0, text);
+  Editor editor(doc);
+  place_cursors(editor, targets);
+
+  CHECK(editor.on_text_input("XY"));
+  std::string want = text;
+  std::size_t delta = 0;
+  for (std::size_t pos : targets) {
+    want.insert(pos + delta, "XY");
+    delta += 2;
+  }
+  CHECK(doc.text_in_range(0, doc.byte_length()) == want);
+  CHECK(doc.line_count() == shadow::lines(want));
+
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text);
+  CHECK(editor.cursor_count() == 1);
+  CHECK(editor.redo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == want);
+}
+
+TEST_CASE("backspace at the middle and end deletes the right bytes") {
+  const std::string text = middle_end_text();
+  const std::size_t mid_line = 1000;
+  const std::size_t join_line = 1200;
+  const std::size_t last_line = 1999;
+  const std::vector<std::size_t> targets = {
+      shadow::line_start(text, mid_line) +
+          shadow::bytes_of_cols(text, mid_line,
+                                shadow::line_len(text, mid_line) / 2),
+      shadow::line_start(text, join_line), // col 0: joins the previous line
+      line_eol(text, last_line),           // last character of the last line
+      text.size(),                         // deletes the final newline
+  };
+
+  Document doc;
+  doc.insert(0, text);
+  Editor editor(doc);
+  place_cursors(editor, targets);
+
+  CHECK(editor.on_key_action(Key_action::backspace));
+  std::string want = text;
+  std::ptrdiff_t delta = 0;
+  for (std::size_t target : targets) {
+    const std::size_t from = shadow::retreat(text, target);
+    want.erase(from + delta, target - from);
+    delta -= static_cast<std::ptrdiff_t>(target - from);
+  }
+  CHECK(doc.text_in_range(0, doc.byte_length()) == want);
+  CHECK(doc.line_count() == shadow::lines(want));
+
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text);
+}
+
+TEST_CASE("newline at the middle and document end splits the right lines") {
+  const std::string text = middle_end_text();
+  const std::size_t mid_line = 1000;
+  const std::size_t join_line = 1200;
+  const std::size_t last_line = 1999;
+  const std::vector<std::size_t> targets = {
+      shadow::line_start(text, mid_line) +
+          shadow::bytes_of_cols(text, mid_line,
+                                shadow::line_len(text, mid_line) / 2),
+      shadow::line_start(text, join_line),
+      line_eol(text, last_line),
+      text.size(),
+  };
+
+  Document doc;
+  doc.insert(0, text);
+  Editor editor(doc);
+  place_cursors(editor, targets);
+
+  CHECK(editor.on_text_input("\n"));
+  std::string want = text;
+  std::size_t delta = 0;
+  for (std::size_t pos : targets) {
+    want.insert(pos + delta, "\n");
+    ++delta;
+  }
+  CHECK(doc.text_in_range(0, doc.byte_length()) == want);
+  CHECK(doc.line_count() == shadow::lines(want));
+
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text);
+  CHECK(doc.line_count() == shadow::lines(text));
+}
+
+TEST_CASE("UTF-8 backspace at the document end stays on char boundaries") {
+  const std::string text = "head\n编辑器末尾\n";
+  Document doc;
+  doc.insert(0, text);
+  Editor editor(doc);
+  place_cursors(editor, {text.size() - 1, text.size()});
+
+  CHECK(editor.on_key_action(Key_action::backspace));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n编辑器末");
+  CHECK(doc.line_count() == 2);
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text);
+}
+
+TEST_CASE("large file: middle and end edits undo and redo exactly") {
+  const char *path = std::getenv("OTTER_BIGFILE");
+  if (path == nullptr)
+    return; // opt-in: set OTTER_BIGFILE to a multi-MB file
+  std::ifstream in(path, std::ios::binary);
+  REQUIRE(in.good());
+  const std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  REQUIRE(text.size() > 1'000'000);
+
+  const std::size_t lines = shadow::lines(text);
+  std::vector<std::size_t> targets = {
+      shadow::line_start(text, lines / 2),
+      line_eol(text, lines / 2),
+      line_eol(text, lines - 2), // last content line before the final empty one
+      text.size(),
+  };
+  std::sort(targets.begin(), targets.end());
+  targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+  REQUIRE(targets.size() == 4);
+
+  Document doc;
+  doc.insert(0, text);
+  Editor editor(doc);
+  place_cursors(editor, targets);
+  CHECK(editor.on_text_input("XYZ"));
+
+  std::string want = text;
+  std::size_t delta = 0;
+  for (std::size_t pos : targets) {
+    want.insert(pos + delta, "XYZ");
+    delta += 3;
+  }
+  CHECK(doc.byte_length() == want.size());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == want);
+
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text);
+  CHECK(editor.redo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == want);
+}
+
+#if defined(__linux__)
+namespace {
+
+std::size_t current_rss_kb() {
+  std::ifstream in("/proc/self/status");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("VmRSS:", 0) == 0)
+      return static_cast<std::size_t>(std::stoul(line.substr(6)));
+  }
+  return 0;
+}
+
+} // namespace
+
+// Opt-in soak: OTTER_BIGFILE=... OTTER_EDIT_SOAK=<cycles> test_editor
+TEST_CASE("soak: many multi-byte edits keep memory stable and undo restores") {
+  const char *path = std::getenv("OTTER_BIGFILE");
+  const char *count = std::getenv("OTTER_EDIT_SOAK");
+  if (path == nullptr || count == nullptr)
+    return;
+  const std::size_t cycles = std::stoul(count);
+  REQUIRE(cycles > 0);
+
+  std::ifstream in(path, std::ios::binary);
+  REQUIRE(in.good());
+  const std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  Document doc;
+  doc.insert(0, text);
+  Editor editor(doc);
+  const std::size_t mid = text.size() / 2;
+  editor.on_click(mid);
+
+  const std::size_t before = current_rss_kb();
+  std::printf("soak: cycles=%zu start_rss=%zu kB\n", cycles, before);
+  for (std::size_t i = 0; i < cycles; ++i) {
+    CHECK(editor.on_text_input("你😀")); // 2 code points, 7 bytes
+    CHECK(editor.on_key_action(Key_action::backspace)); // 😀
+    CHECK(editor.on_key_action(Key_action::backspace)); // 你
+    if ((i + 1) % (cycles / 10 == 0 ? 1 : cycles / 10) == 0)
+      std::printf("soak: %zu cycles rss=%zu kB\n", i + 1, current_rss_kb());
+  }
+  const std::size_t edited = current_rss_kb();
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text); // net zero
+
+  std::size_t undone = 0;
+  while (undone < cycles * 3 && editor.undo())
+    ++undone;
+  CHECK(undone == cycles * 3);
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text);
+  const std::size_t after = current_rss_kb();
+  std::printf("soak: edited_rss=%zu kB undo_rss=%zu kB "
+              "delta_edit=%+zd kB delta_undo=%+zd kB\n",
+              edited, after, static_cast<std::ptrdiff_t>(edited - before),
+              static_cast<std::ptrdiff_t>(after - before));
+  CHECK(after < before + 256 * 1024); // no runaway growth (256 MB)
+}
+#endif
+
+TEST_CASE("overlapping linewise selections type one union replacement") {
+  Document doc;
+  doc.insert(0, "aaa\nbbb\nccc\nddd\n");
+  Editor editor(doc);
+  editor.on_click(8);              // line 2, start
+  CHECK(editor.add_cursor_at(10)); // same line, another caret
+  CHECK(editor.cursor_count() == 2);
+  CHECK(editor.select_line()); // both mark the whole line: [8,12) twice
+
+  CHECK(editor.on_text_input("X"));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "aaa\nbbb\nXddd\n");
+  CHECK(editor.cursor_count() == 1);
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "aaa\nbbb\nccc\nddd\n");
+}
+
+TEST_CASE("select_range selects a byte range and paste replaces it") {
+  Document doc;
+  doc.insert(0, "hello world");
+  Editor editor(doc);
+
+  CHECK(editor.select_range(0, 5));
+  CHECK(editor.has_selection());
+  CHECK(editor.selection_range() == std::pair<std::size_t, std::size_t>{0, 5});
+  CHECK(editor.paste("goodbye"));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "goodbye world");
+  CHECK(editor.cursor().byte_offset(doc) == 7);
+
+  // An empty range is a plain caret move with no selection.
+  CHECK(editor.select_range(3, 3));
+  CHECK_FALSE(editor.has_selection());
+  CHECK(editor.cursor().byte_offset(doc) == 3);
+
+  // Out-of-range endpoints clamp to the document.
+  CHECK(editor.select_range(2, 999));
+  CHECK(editor.selection_range() ==
+        std::pair<std::size_t, std::size_t>{2, doc.byte_length()});
+}
+
+TEST_CASE("a mode switch ends the typing run across an idle seal") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("ab");
+  editor.flush_idle_history(otter::history::now_ms() + 1000); // idle seal
+  editor.end_typing_run();                                    // mode switch
+  editor.on_text_input("cd");
+
+  CHECK(editor.undo()); // only the second burst
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "ab");
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()).empty());
 }

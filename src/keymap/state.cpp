@@ -30,10 +30,21 @@ Result<void> StateRegistry::register_state(State s, bool override) {
     if (!override)
       return std::unexpected(Error{Error_code::duplicate, it->first});
     // name-keyed: the active pointer (if any) now sees the replacement —
-    // no on_enter fires, the swap is transparent by design
+    // no on_enter fires, the swap is transparent by design. Observers still
+    // need to see it: the policy/keymap under the active name just changed.
     it->second = std::move(s);
+    if (it->first == active_name_)
+      notify(it->first, it->first);
   }
   return {};
+}
+
+void StateRegistry::notify(std::string_view from, std::string_view to) {
+  if (!change_hook_ || notifying_)
+    return; // a nested switch from inside a hook: the outer one reports
+  notifying_ = true;
+  change_hook_(from, to);
+  notifying_ = false;
 }
 
 bool StateRegistry::unregister_state(const std::string &name) {
@@ -46,6 +57,14 @@ bool StateRegistry::unregister_state(const std::string &name) {
 }
 
 Result<void> StateRegistry::switch_to(const std::string &name) {
+  const std::string before = active_name_;
+  Result<void> result = switch_to_impl(name);
+  if (active_name_ != before)
+    notify(before, active_name_);
+  return result;
+}
+
+Result<void> StateRegistry::switch_to_impl(const std::string &name) {
   // copy first: callers pass previous_mode(), which aliases the member
   // this function reassigns (the reference would flip to the outgoing
   // state's name mid-flight and reinstall it)
@@ -98,6 +117,14 @@ Result<void> StateRegistry::switch_back() {
 }
 
 Result<void> StateRegistry::switch_to_none() {
+  const std::string before = active_name_;
+  Result<void> result = switch_to_none_impl();
+  if (active_name_ != before)
+    notify(before, active_name_);
+  return result;
+}
+
+Result<void> StateRegistry::switch_to_none_impl() {
   const std::string outgoing = active_name_;
   previous_name_ = outgoing;
   active_name_.clear(); // before the hook: it may rehash or remove states

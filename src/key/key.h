@@ -62,6 +62,18 @@ inline constexpr std::uint32_t kLAlt = kExtendedBit | 0xE2;
 inline constexpr std::uint32_t kRAlt = kExtendedBit | 0xE6;
 inline constexpr std::uint32_t kLGui = kExtendedBit | 0xE3;
 inline constexpr std::uint32_t kRGui = kExtendedBit | 0xE7;
+// Mouse gestures as keymap codes: the App turns a click/drag into one of
+// these pseudo-keys so pointer bindings live in the same configurable
+// keymap as keyboard chords (<mouse-left>, ctrl-<mouse-left>, ...).
+inline constexpr std::uint32_t kMouseBase = kExtendedBit | 0x1'0000u;
+inline constexpr std::uint32_t kMouseLeft = kMouseBase | 1;
+inline constexpr std::uint32_t kMouseDouble = kMouseBase | 2;
+inline constexpr std::uint32_t kMouseTriple = kMouseBase | 3;
+inline constexpr std::uint32_t kMouseDrag = kMouseBase | 4;
+// One wheel notch (the app folds fractional trackpad motion first).
+inline constexpr std::uint32_t kMouseWheelUp = kMouseBase | 5;
+inline constexpr std::uint32_t kMouseWheelDown = kMouseBase | 6;
+
 inline constexpr bool is_modifier_key(std::uint32_t code) {
   switch (code) {
   case kLCtrl:

@@ -5,6 +5,7 @@
 #include "key/alias.h"
 #include "keymap/keymap.h"
 #include "keymap/state.h"
+#include "lsp/uri.h"
 
 #include <sol/sol.hpp>
 
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -147,6 +149,11 @@ struct Binder {
   key::alias::Name_registry aliases;
   sol::state lua;
   std::size_t anon_counter = 0; // generated command names
+  // otter.event handlers, by event name; snapshot/restored with the rest.
+  std::unordered_map<std::string, std::vector<sol::protected_function>> events;
+
+  sol::table diagnostics_table(const std::string &uri);
+  void fire_diagnostics(const std::string &uri);
 
   key::KeySequence parse_seq_str(const std::string &s) {
     return must_parse_seq(s, &aliases);
@@ -292,6 +299,7 @@ struct Snapshot {
       states;
   std::vector<command::Command> commands; // full copies, ids included
   std::vector<std::pair<std::string, key::KeySequence>> aliases;
+  std::unordered_map<std::string, std::vector<sol::protected_function>> events;
   key::Key leader;
   std::string active_state;
 };
@@ -304,6 +312,7 @@ void take_snapshot(Binder &b, Snapshot &s) {
   for (const command::Command *cmd : b.commands.all())
     s.commands.push_back(*cmd);
   s.aliases = b.aliases.list();
+  s.events = b.events;
   s.leader = key::leader_key();
   s.active_state = b.states.active_name();
 }
@@ -360,6 +369,7 @@ std::string restore_snapshot(Binder &b, const Snapshot &s) {
   // ran; a vanished state is a no-op, never an error in the rollback path
   if (!s.active_state.empty() && b.states.find(s.active_state) != nullptr)
     (void)b.states.switch_to(s.active_state);
+  b.events = s.events;
   return rollback;
 }
 
@@ -373,6 +383,8 @@ struct Config::Impl {
     binder.lua.open_libraries(sol::lib::base, sol::lib::string,
                               sol::lib::table);
     binder.register_api();
+    a.lsp().set_diagnostics_callback(
+        [this](const std::string &uri) { binder.fire_diagnostics(uri); });
   }
 };
 
@@ -619,6 +631,85 @@ void Binder::register_api() {
   });
   mx.set_function("set_max_visible",
                   [this](std::size_t n) { app.set_mx_max_visible(n); });
+
+  // otter.lsp: server registration and diagnostics for scripts.
+  sol::table lsp_api = otter["lsp"].get_or_create<sol::table>();
+  lsp_api.set_function(
+      "register_server", [this](const std::string &name, sol::table spec) {
+        const std::string language_id = spec.get_or("language_id", name);
+        const std::string command = spec.get_or("command", name);
+        std::vector<std::string> extensions;
+        if (sol::object ext = spec["extensions"]; ext.is<sol::table>()) {
+          for (const auto &entry : ext.as<sol::table>()) {
+            const sol::object value = entry.second;
+            if (value.is<std::string>())
+              extensions.push_back(value.as<std::string>());
+          }
+        }
+        std::vector<std::string> args;
+        if (sol::object arg_table = spec["args"]; arg_table.is<sol::table>()) {
+          for (const auto &entry : arg_table.as<sol::table>()) {
+            const sol::object value = entry.second;
+            if (value.is<std::string>())
+              args.push_back(value.as<std::string>());
+          }
+        }
+        app.lsp().register_server(name, language_id, std::move(extensions),
+                                  command, std::move(args));
+      });
+  lsp_api.set_function(
+      "client_for", [this](const std::string &path) -> sol::object {
+        const std::string server = app.lsp().server_for_path(path);
+        if (server.empty())
+          return sol::make_object(lua, sol::lua_nil);
+        return sol::make_object(lua, server);
+      });
+  lsp_api.set_function("diagnostics", [this](const std::string &path) {
+    return diagnostics_table(lsp::path_to_uri(path));
+  });
+  lsp_api.set_function("error_count", [this](const std::string &path) {
+    return app.lsp().diagnostics().error_count(lsp::path_to_uri(path));
+  });
+  lsp_api.set_function("warning_count", [this](const std::string &path) {
+    return app.lsp().diagnostics().warning_count(lsp::path_to_uri(path));
+  });
+
+  // otter.event: on/off for editor events (on_diagnostics_changed).
+  sol::table event = otter["event"].get_or_create<sol::table>();
+  event.set_function(
+      "on", [this](const std::string &name, sol::protected_function handler) {
+        events[name].push_back(std::move(handler));
+      });
+  event.set_function("off",
+                     [this](const std::string &name) { events.erase(name); });
+}
+
+sol::table Binder::diagnostics_table(const std::string &uri) {
+  sol::table out = lua.create_table();
+  int index = 1;
+  for (const lsp::Diagnostic *diagnostic :
+       app.lsp().diagnostics().query(uri, 0, static_cast<std::size_t>(-1))) {
+    sol::table entry = lua.create_table();
+    entry["start"] = diagnostic->start_byte;
+    entry["end"] = diagnostic->end_byte;
+    entry["severity"] = static_cast<int>(diagnostic->severity);
+    entry["message"] = diagnostic->message;
+    entry["source"] = diagnostic->source;
+    out[index++] = entry;
+  }
+  return out;
+}
+
+void Binder::fire_diagnostics(const std::string &uri) {
+  const auto handlers = events.find("on_diagnostics_changed");
+  if (handlers == events.end())
+    return;
+  const sol::table diagnostics = diagnostics_table(uri);
+  for (auto &handler : handlers->second) {
+    // A broken event handler is the script's problem, not the editor's.
+    const sol::protected_function_result result = handler(uri, diagnostics);
+    (void)result;
+  }
 }
 
 // -- Config

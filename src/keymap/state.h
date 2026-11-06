@@ -30,6 +30,14 @@ enum class Text_input_policy : std::uint8_t {
 using Hook = std::function<command::Result<void>()>;
 using Text_hook = std::function<command::Result<void>(std::string_view)>;
 
+// Observer for transitions of the active state. `from`/`to` are state names
+// ("" = none). Called after the registry settles, including error paths that
+// left the registry in a different state, and with from == to when an active
+// state object is replaced by an override. Runs on the UI thread; the hook
+// must not call switch_to/switch_back/switch_to_none.
+using Change_hook =
+    std::function<void(std::string_view from, std::string_view to)>;
+
 // Wrap a non-failing C++ action as a hook (the common case; Lua hooks
 // come from the binder already returning command::Result).
 inline Hook as_hook(std::function<void()> fn) {
@@ -88,6 +96,8 @@ public:
   // Back to the state active before the current one (none when there
   // wasn't one) — the echo-line exit dance lives here, once.
   [[nodiscard]] Result<void> switch_back();
+  // Install the transition observer (empty function clears it).
+  void set_change_hook(Change_hook hook) { change_hook_ = std::move(hook); }
 
   State *active();
   const State *active() const;
@@ -111,9 +121,17 @@ public:
   std::vector<std::string> names() const;
 
 private:
+  // Bodies of the public switch entry points; the wrappers notify observers
+  // once, after the registry has settled (including error paths).
+  Result<void> switch_to_impl(const std::string &name);
+  Result<void> switch_to_none_impl();
+  void notify(std::string_view from, std::string_view to);
+
   std::unordered_map<std::string, State> states_;
   std::string active_name_; // "" = no active state
   std::string previous_name_ = "";
+  Change_hook change_hook_;
+  bool notifying_ = false; // re-entrancy guard: hooks must not switch
 };
 
 } // namespace otter::keymap::state

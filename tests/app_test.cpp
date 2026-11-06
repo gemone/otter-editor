@@ -16,12 +16,17 @@
 #include "env_helper.h"
 #include "key/key.h"
 #include "key_helpers.h"
+#include "lsp/uri.h"
 #include "sdl/sdl.h"
+#include "string_shadow.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <thread>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -156,6 +161,47 @@ TEST_CASE("backspace at column zero joins lines") {
   CHECK(doc.line_count() == 3); // 4 seed lines - 1 join
   CHECK(full_text(doc).find("making.编辑器") != std::string::npos);
   CHECK(app.editor().cursor().line() == 0); // caret at the junction
+}
+
+TEST_CASE("ctrl-alt-down adds a cursor below") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_multicursor_test.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abc\ndef\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_raw_key(otter::key::kDown, false, true, /*alt=*/true);
+  otter::sdl::push_text_input("Q");
+  push_save();
+  otter::sdl::push_quit();
+
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "Qabc\nQdef\n");
+  CHECK(app.editor().cursor_count() == 2);
+}
+
+TEST_CASE("ctrl-shift-d selects the next occurrence") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_wordnext_test.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_raw_key('d', true, /*ctrl=*/true); // select first "foo"
+  otter::sdl::push_raw_key('d', true, true);          // add the second
+  otter::sdl::push_text_input("X");
+  push_save();
+  otter::sdl::push_quit();
+
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "X bar X\n");
+  CHECK(app.editor().cursor_count() == 2);
 }
 
 TEST_CASE("mouse wheel scrolls without editing") {
@@ -524,6 +570,39 @@ TEST_CASE("a failed save keeps the document dirty and the file intact") {
 }
 #endif
 
+TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_snapshot_save.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "original\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_text_input("X"); // part of the snapshot
+  push_save();                      // starts the background write
+  otter::sdl::push_text_input("Y"); // lands after the snapshot
+  push_forget();                    // discard + quit once the save is done
+  REQUIRE(app.run() == 0);
+
+  // the buffer kept the later edit; the file holds only the snapshot
+  CHECK(full_text(app.document()) == "XYoriginal\n");
+  CHECK(app.document().modified());
+  std::string on_disk;
+  {
+    std::ifstream in(path, std::ios::binary);
+    std::getline(in, on_disk);
+  }
+  CHECK(on_disk == "Xoriginal");
+
+  { // reopening shows the snapshot bytes, not the later edit
+    App reopened;
+    REQUIRE(reopened.load_file(path));
+    CHECK(full_text(reopened.document()) == "Xoriginal\n");
+  }
+}
+
 TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_guard_test.txt");
@@ -593,7 +672,7 @@ TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
   CHECK(app.states().active() == nullptr);
 }
 
-TEST_CASE("modal plugin: hjkl move and swallow their letters") {
+TEST_CASE("modal plugin: hjkl move and i enters insert") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_normal_test.txt");
   {
@@ -604,14 +683,11 @@ TEST_CASE("modal plugin: hjkl move and swallow their letters") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
+  // NORMAL stops SDL text input, so its keys produce no text events
   otter::sdl::push_raw_key('l');
-  otter::sdl::push_text_input("l"); // the key's own text: swallowed twice
   otter::sdl::push_raw_key('l');
-  otter::sdl::push_text_input("l");
   otter::sdl::push_raw_key('j');
-  otter::sdl::push_text_input("j");
   otter::sdl::push_raw_key('i');
-  otter::sdl::push_text_input("i"); // i's own text dies with the switch
   otter::sdl::push_text_input("X");
   push_save();
   push_quit_cmd();
@@ -1169,9 +1245,8 @@ TEST_CASE("modal plugin: normal is the default state with the full vim face") {
   CHECK(app.states().active_name() == "normal"); // the plugin's tail switch
 
   // typed letters are swallowed in normal; i enters insert; text lands
-  otter::sdl::push_text_input("x"); // swallowed
+  otter::sdl::push_text_input("x"); // swallowed by the state policy
   otter::sdl::push_raw_key('i');
-  otter::sdl::push_text_input("i");  // dies with the switch
   otter::sdl::push_text_input("X");  // inserted
   otter::sdl::push_key(Key::escape); // back to normal
   push_save();
@@ -1193,15 +1268,13 @@ TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_raw_key('o');    // new line below, insert
-  otter::sdl::push_text_input("o"); // o's own text dies with the switch
+  otter::sdl::push_raw_key('o'); // new line below, insert
   otter::sdl::push_text_input("deep");
   otter::sdl::push_key(Key::escape);
   otter::sdl::push_raw_key('g'); // gg: doc start
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('$');       // end of "one"
   otter::sdl::push_raw_key('a', true); // A: append at line end
-  otter::sdl::push_text_input("A");    // A's own text dies
   otter::sdl::push_text_input("!");
   otter::sdl::push_key(Key::escape);
   push_save();
@@ -1279,7 +1352,6 @@ TEST_CASE("modal plugin: visual c cuts, types over, register keeps the cut") {
   otter::sdl::push_raw_key('l');
   otter::sdl::push_raw_key('l');     // cover "on"
   otter::sdl::push_raw_key('c');     // cut + insert
-  otter::sdl::push_text_input("c");  // c's own text dies with the switch
   otter::sdl::push_text_input("X");  // typed over the cut
   otter::sdl::push_key(Key::escape); // insert exits to normal, not visual
   otter::sdl::push_raw_key('p');     // the register still holds "on"
@@ -1305,15 +1377,12 @@ TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
 
   // esc, C-c, C-[ — three exits, one loop of i/type/exit rounds
   otter::sdl::push_raw_key('i');
-  otter::sdl::push_text_input("i"); // dies with the switch
   otter::sdl::push_text_input("a");
   otter::sdl::push_key(Key::escape);
   otter::sdl::push_raw_key('i');
-  otter::sdl::push_text_input("i");
   otter::sdl::push_text_input("b");
   otter::sdl::push_ctrl_key('c');
   otter::sdl::push_raw_key('i');
-  otter::sdl::push_text_input("i");
   otter::sdl::push_text_input("c");
   otter::sdl::push_raw_key('[', false, /*ctrl=*/true);
   push_save();
@@ -1323,7 +1392,7 @@ TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
   CHECK(full_text(app.document()) == "abcx\n");
 }
 
-TEST_CASE("modal plugin: a consumed modal key leaves its own letter out") {
+TEST_CASE("modal plugin: A and o enter insert with no stray text") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_modal_leak.txt");
   {
@@ -1334,14 +1403,12 @@ TEST_CASE("modal plugin: a consumed modal key leaves its own letter out") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  // A: the command enters insert; real SDL then delivers the key's own
-  // text_input, followed by genuine typing — only the latter may land
+  // NORMAL stops text input, so A/o produce no text of their own; only the
+  // genuine typing that follows may land.
   otter::sdl::push_raw_key('a', /*shift=*/true);
-  otter::sdl::push_text_input("A"); // the leak (used to appear in the doc)
   otter::sdl::push_text_input("hi");
   otter::sdl::push_key(Key::escape); // back to NORMAL first
   otter::sdl::push_raw_key('o');     // o opens a line below (normal semantics)
-  otter::sdl::push_text_input("o"); // dies: the key was consumed by the command
   otter::sdl::push_text_input("second");
   push_save();
   push_quit_cmd();
@@ -1382,8 +1449,7 @@ TEST_CASE("modal plugin: insert C-h and C-w edit before the caret") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_raw_key('o');    // open a line, insert mode
-  otter::sdl::push_text_input("o"); // o's own text dies with the switch
+  otter::sdl::push_raw_key('o'); // open a line, insert mode
   otter::sdl::push_text_input("ne two");
   otter::sdl::push_ctrl_key('w'); // kill "two"
   otter::sdl::push_text_input("x");
@@ -1395,3 +1461,454 @@ TEST_CASE("modal plugin: insert C-h and C-w edit before the caret") {
 
   CHECK(full_text(app.document()) == "seed\nne !\n");
 }
+
+TEST_CASE("mouse bindings are rebindable like any chord") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_mouse_rebind.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar\nsecond line\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  // replace the default click (place caret) with word selection
+  auto seq = otter::key::parse_seq("<mouse-left>");
+  REQUIRE(seq);
+  const otter::command::Command *cmd =
+      app.commands().find_by_name("mouse_select_word");
+  REQUIRE(cmd != nullptr);
+  REQUIRE(app.base_keymap().bind(*seq, cmd->id));
+
+  otter::sdl::push_mouse_button(35.0f, 45.0f); // column 0
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const auto text = app.editor().copy_selection();
+  REQUIRE(text);
+  CHECK(*text == "foo");
+}
+
+TEST_CASE("wheel bindings are rebindable like any chord") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_wheel_rebind.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  auto seq = otter::key::parse_seq("<wheel-down>");
+  REQUIRE(seq);
+  const otter::command::Command *cmd =
+      app.commands().find_by_name("select_all");
+  REQUIRE(cmd != nullptr);
+  REQUIRE(app.base_keymap().bind(*seq, cmd->id));
+
+  otter::sdl::push_wheel(-1.0f); // three notches, each -> select_all
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const auto text = app.editor().copy_selection();
+  REQUIRE(text);
+  CHECK(*text == "one\ntwo\nthree\n");
+  CHECK(app.viewport().first_line() == 0); // the default scroll is gone
+}
+
+TEST_CASE("ctrl-alt-up retracts the cursor below") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_cursor_pop.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abc\ndef\nghi\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_raw_key(otter::key::kDown, false, true, /*alt=*/true);
+  otter::sdl::push_raw_key(otter::key::kDown, false, true, true);
+  otter::sdl::push_raw_key(otter::key::kUp, false, true, true); // retract
+  otter::sdl::push_text_input("Q");
+  push_save();
+  otter::sdl::push_quit();
+
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "Qabc\nQdef\nghi\n");
+  CHECK(app.editor().cursor_count() == 2);
+}
+
+TEST_CASE("modal plugin: ctrl-shift-d selections survive i and replace") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_modal_wordnext.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path())); // NORMAL is the active state
+
+  otter::sdl::push_raw_key('d', true, /*ctrl=*/true); // select first "foo"
+  otter::sdl::push_raw_key('d', true, true);          // add the second
+  otter::sdl::push_raw_key('i');                      // normal -> insert
+  otter::sdl::push_text_input("BAR");
+  otter::sdl::push_key(Key::escape);
+  push_save();
+  otter::sdl::push_quit();
+
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "BAR bar BAR\n");
+}
+
+TEST_CASE("edits at the middle and end of a file save correctly") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_mid_end_test.txt");
+  std::string text;
+  for (int i = 0; i < 500; ++i)
+    text += "row " + std::to_string(i) + " abcdefghij\n";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  const std::size_t mid = shadow::line_start(text, 250) + 4; // inside "row N"
+  const std::size_t end = text.size(); // after the final newline
+  app.editor().on_click(mid);
+  REQUIRE(app.editor().add_cursor_at(end));
+  otter::sdl::push_text_input("ZZ");
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  std::string want = text;
+  std::size_t delta = 0;
+  for (std::size_t pos : {mid, end}) {
+    want.insert(pos + delta, "ZZ");
+    delta += 2;
+  }
+  CHECK(full_text(app.document()) == want);
+  std::ifstream in(path, std::ios::binary);
+  const std::string on_disk((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+  CHECK(on_disk == want);
+}
+
+TEST_CASE("emoji typed through the event loop save intact") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_emoji_test.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "a\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_text_input("😀🚀");
+  otter::sdl::push_key(Key::backspace); // deletes the whole 4-byte 🚀
+  otter::sdl::push_text_input("🎉");
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "😀🎉a\n");
+  std::ifstream in(path, std::ios::binary);
+  const std::string on_disk((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+  CHECK(on_disk == "😀🎉a\n");
+}
+
+TEST_CASE("modal plugin: a multi-byte IME commit undoes and redoes once") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_ime_commit.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('i');         // enter insert
+  otter::sdl::push_text_input("你哈哦"); // one IME commit (3 code points)
+  otter::sdl::push_key(Key::escape);     // back to normal
+  otter::sdl::push_raw_key('u');         // one undo step
+  otter::sdl::push_ctrl_key('r');        // redo (plugin normal: ctrl-r)
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "你哈哦seed\n");
+}
+
+TEST_CASE("modal plugin: a mode switch ends the typing undo run") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_mode_undo.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("ab");
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("cd");
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_raw_key('u'); // undo only the second burst
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "abseed\n");
+}
+
+TEST_CASE("IME preedit draws at the caret and never edits the document") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_preedit.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  // no state active: insert policy keeps the composition for drawing.
+  // SDL reports offsets in CHARACTERS: one "你" char in = 3 bytes.
+  otter::sdl::push_text_editing("你a", 1, 1);
+  otter::sdl::push_quit(); // a clean buffer lets the window X through
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.preedit() == "你a"); // still held when the loop exited
+  CHECK(app.preedit_cursor() == 3);
+  CHECK(full_text(app.document()) == "seed\n");
+}
+
+TEST_CASE("modal plugin: a commit ends the composition; esc cancels it") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_preedit_commit.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_editing("nihc", 4, 0);
+  otter::sdl::push_text_input("你"); // commit: the preedit goes away
+  otter::sdl::push_text_editing("hao", 3, 0);
+  otter::sdl::push_key(Key::escape); // esc cancels the live composition
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "你seed\n");
+  CHECK(app.preedit().empty());
+}
+
+TEST_CASE("modal plugin: normal ignores IME composition updates") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_preedit_normal.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  // normal swallows text input, so its composition must not be drawn
+  otter::sdl::push_text_editing("nihao", 5, 0);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.preedit().empty());
+  CHECK(full_text(app.document()) == "seed\n");
+}
+
+TEST_CASE("the default stream threshold is 1 MiB") {
+  REQUIRE(g_dummy_env);
+  const std::string small = otter::test::temp_path("otter_threshold_small.txt");
+  const std::string big = otter::test::temp_path("otter_threshold_big.txt");
+  {
+    std::ofstream out(small, std::ios::binary | std::ios::trunc);
+    out << std::string(512 * 1024, 'a');
+  }
+  {
+    std::ofstream out(big, std::ios::binary | std::ios::trunc);
+    out << std::string(1024 * 1024, 'a');
+  }
+  {
+    App app;
+    REQUIRE(app.load_file(small));
+    CHECK_FALSE(app.document().streaming());
+  }
+  {
+    App app;
+    REQUIRE(app.load_file(big));
+    CHECK(app.document().streaming()); // >= 1 MiB maps
+  }
+  std::filesystem::remove(small);
+  std::filesystem::remove(big);
+}
+
+TEST_CASE("streamed files edit, save and reopen through the app") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_stream_app.txt");
+  std::string text;
+  for (int i = 0; i < 400; ++i) {
+    text += "line ";
+    text += std::to_string(i);
+    text += " 中文\n";
+  }
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << text;
+  }
+
+  {
+    App app;
+    app.set_stream_threshold(0); // force the mmap path for this fixture
+    REQUIRE(app.load_file(path));
+    REQUIRE(app.document().streaming());
+
+    otter::sdl::push_text_input("X");
+    push_save();
+    push_quit_cmd();
+    REQUIRE(app.run() == 0);
+  }
+  {
+    std::ifstream in(path, std::ios::binary);
+    const std::string saved((std::istreambuf_iterator<char>(in)), {});
+    CHECK(saved == "X" + text);
+  }
+
+  // Reopen: streaming again, content exact, and the journal attached on the
+  // first save carries the typing step. The previous App is gone, so the
+  // journal lock and the old mapping are released.
+  {
+    App app2;
+    app2.set_stream_threshold(0);
+    REQUIRE(app2.load_file(path));
+    CHECK(app2.document().streaming());
+    CHECK(full_text(app2.document()) == "X" + text);
+
+    push_undo();
+    push_save();
+    push_quit_cmd();
+    REQUIRE(app2.run() == 0);
+  }
+  {
+    std::ifstream in(path, std::ios::binary);
+    const std::string undone((std::istreambuf_iterator<char>(in)), {});
+    CHECK(undone == text);
+  }
+  std::filesystem::remove(path);
+}
+
+#ifndef _WIN32
+TEST_CASE("cpp documents are synced to a language server") {
+  REQUIRE(g_dummy_env);
+  if (std::getenv("OTTER_LSP") == nullptr)
+    return; // opt-in: needs clangd and a working subprocess environment
+
+  const std::string path = otter::test::temp_path("otter_lsp_app.cpp");
+  {
+    std::ofstream out(path);
+    out << "int main() { int x = ; return 0; }\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  CHECK(app.lsp().has_client_for(app.document()));
+
+  const std::string uri = otter::lsp::path_to_uri(path);
+  for (int i = 0; i < 200 && app.lsp().diagnostics().error_count(uri) == 0;
+       ++i) {
+    app.lsp().tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  CHECK(app.lsp().diagnostics().error_count(uri) > 0);
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("completion, goto and hover work against clangd") {
+  REQUIRE(g_dummy_env);
+  if (std::getenv("OTTER_LSP") == nullptr)
+    return; // opt-in: needs clangd and a working subprocess environment
+
+  const std::string path = otter::test::temp_path("otter_lsp_features.cpp");
+  const std::string text = "int add(int a, int b) { return a + b; }\n"
+                           "struct Point { int x; int y; };\n"
+                           "int main() {\n"
+                           "  Point p;\n"
+                           "  int sum = add(1, 2);\n"
+                           "  p.\n"
+                           "  return sum;\n"
+                           "}\n";
+  {
+    std::ofstream out(path);
+    out << text;
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  auto pump = [&app](auto done) {
+    for (int i = 0; i < 400 && !done(); ++i) {
+      app.lsp().tick();
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+  };
+  pump([&app] {
+    auto *client = app.lsp().client_for(app.document());
+    return client != nullptr &&
+           client->state() == otter::lsp::LspClient::State::initialized;
+  });
+  auto *client = app.lsp().client_for(app.document());
+  REQUIRE(client != nullptr);
+  REQUIRE(client->state() == otter::lsp::LspClient::State::initialized);
+
+  // Completion after "p." offers the members x and y.
+  const std::size_t after_dot = text.find("  p.\n") + 4;
+  app.editor().select_range(after_dot, after_dot);
+  auto *completion = app.commands().find_by_name("lsp_completion");
+  REQUIRE(completion != nullptr);
+  CHECK(app.commands().execute(completion->id).has_value());
+  pump([&app] { return app.completion_popup_open(); });
+  REQUIRE(app.completion_popup_open());
+  CHECK(app.completion_popup_size() > 0);
+  CHECK(app.completion_has_item("x"));
+  CHECK(app.completion_has_item("y"));
+
+  // Definition: from the call site to the function name.
+  const std::size_t call = text.find("add(1, 2)");
+  const std::size_t definition = text.find("int add") + 4;
+  app.editor().select_range(call, call);
+  auto *goto_command = app.commands().find_by_name("lsp_goto_definition");
+  REQUIRE(goto_command != nullptr);
+  CHECK(app.commands().execute(goto_command->id).has_value());
+  pump([&app, call] {
+    return app.editor().cursor().byte_offset(app.document()) != call;
+  });
+  const std::size_t landed = app.editor().cursor().byte_offset(app.document());
+  CHECK(landed >= definition);
+  CHECK(landed <= definition + 3); // the "add" token
+
+  // Hover on the call names the function.
+  app.editor().select_range(call, call);
+  auto *hover = app.commands().find_by_name("lsp_hover");
+  REQUIRE(hover != nullptr);
+  CHECK(app.commands().execute(hover->id).has_value());
+  pump([&app] { return app.hover_popup_open(); });
+  REQUIRE(app.hover_popup_open());
+  CHECK(app.hover_popup_text().find("add") != std::string::npos);
+  std::filesystem::remove(path);
+}
+#endif

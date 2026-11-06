@@ -97,6 +97,8 @@ otter.state.define("normal", {
   p = "paste_after",
   P = "paste_before",
   J = "join_lines",
+  -- Vim's keywordprg: the diagnostic on this line, else hover/docs
+  K = "lsp_hover_or_diagnostic",
   ["ctrl-d"] = "scroll_half_down",
   ["ctrl-u"] = "scroll_half_up",
   z = { z = "view_center" },
@@ -113,7 +115,11 @@ otter.state.define("normal", {
     otter.state.switch("visual")
   end,
   [":"] = "open_mx",
-  ["<esc>"] = "clear_selection",
+  -- Esc peels outward: extra cursors first, then the selection
+  ["<esc>"] = function()
+    otter.command.execute("clear_extra_cursors")
+    otter.command.execute("clear_selection")
+  end,
 })
 
 otter.state.define("insert", {

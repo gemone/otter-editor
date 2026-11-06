@@ -343,3 +343,71 @@ TEST_CASE("transfer_binding moves a binding with a modified first key") {
   REQUIRE_FALSE(moved);
   CHECK(moved.error().code == otter::keymap::state::Error_code::unknown_state);
 }
+
+TEST_CASE("state changes notify observers with from/to after settling") {
+  StateRegistry reg;
+  State a;
+  a.name = "a";
+  State b;
+  b.name = "b";
+  REQUIRE(reg.register_state(std::move(a)));
+  REQUIRE(reg.register_state(std::move(b)));
+
+  std::vector<std::pair<std::string, std::string>> seen;
+  reg.set_change_hook([&](std::string_view from, std::string_view to) {
+    seen.emplace_back(std::string(from), std::string(to));
+  });
+
+  REQUIRE(reg.switch_to("a"));
+  REQUIRE(reg.switch_to("a")); // idempotent: no observer call
+  REQUIRE(seen.size() == 1);
+  CHECK(seen.back() == std::make_pair(std::string(), std::string("a")));
+
+  REQUIRE(reg.switch_back()); // previous was none
+  CHECK(reg.active() == nullptr);
+  REQUIRE(seen.size() == 2);
+  CHECK(seen.back() == std::make_pair(std::string("a"), std::string()));
+
+  REQUIRE(reg.switch_to("b"));
+  reg.switch_to_none();
+  REQUIRE(seen.size() == 4);
+  CHECK(seen[2] == std::make_pair(std::string(), std::string("b")));
+  CHECK(seen[3] == std::make_pair(std::string("b"), std::string()));
+
+  // replacing the active state keeps its name but still notifies
+  REQUIRE(reg.switch_to("a"));
+  State again;
+  again.name = "a";
+  again.display_name = "A2";
+  REQUIRE(reg.register_state(std::move(again), /*override=*/true));
+  REQUIRE(seen.size() == 6);
+  CHECK(seen.back() == std::make_pair(std::string("a"), std::string("a")));
+
+  // unregistering the active state exits it and reports the fall to none
+  CHECK(reg.unregister_state("a"));
+  REQUIRE(seen.size() == 7);
+  CHECK(seen.back() == std::make_pair(std::string("a"), std::string()));
+}
+
+TEST_CASE("a failed enter hook still reports the settled state") {
+  StateRegistry reg;
+  State boom;
+  boom.name = "boom";
+  boom.on_enter = []() -> otter::command::Result<void> {
+    return std::unexpected(otter::command::Error{
+        otter::command::Error_code::handler_failed, "boom", "nope"});
+  };
+  REQUIRE(reg.register_state(std::move(boom)));
+
+  std::vector<std::pair<std::string, std::string>> seen;
+  reg.set_change_hook([&](std::string_view from, std::string_view to) {
+    seen.emplace_back(std::string(from), std::string(to));
+  });
+
+  const auto switched = reg.switch_to("boom");
+  REQUIRE_FALSE(switched);
+  REQUIRE(reg.active() != nullptr);
+  CHECK(reg.active()->name == "boom");
+  REQUIRE(seen.size() == 1);
+  CHECK(seen[0] == std::make_pair(std::string(), std::string("boom")));
+}

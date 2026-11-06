@@ -114,3 +114,63 @@ TEST_CASE("display_name: untitled and both separators") {
   CHECK(s.display_name() == "name.txt");
   std::remove(odd.c_str());
 }
+
+TEST_CASE("write_atomic_stream writes chunks atomically") {
+  const std::string path = otter::test::temp_path("otter_fs_stream.txt");
+  std::remove(path.c_str());
+
+  auto written = otter::file::write_atomic_stream(
+      path, [](const otter::file::Sink &sink) -> otter::file::Result<void> {
+        for (const std::string_view piece : {"alpha\n", "第二行\n", "omega"}) {
+          if (auto w = sink(piece); !w)
+            return w;
+        }
+        return {};
+      });
+  REQUIRE(written);
+  CHECK(written->empty()); // no aside for an unmapped target
+  CHECK(read_back(path) == "alpha\n第二行\nomega");
+  CHECK_FALSE(exists(path + ".tmp"));
+
+  // A producer failure leaves the previous content untouched, no temp file,
+  // and propagates the producer's own error.
+  auto failed = otter::file::write_atomic_stream(
+      path, [&](const otter::file::Sink &sink) -> otter::file::Result<void> {
+        if (auto w = sink("junk"); !w)
+          return w;
+        return std::unexpected(otter::file::Error{
+            otter::file::Error_code::write_failed, path, 0, "boom"});
+      });
+  REQUIRE_FALSE(failed);
+  CHECK(failed.error().detail == "boom");
+  CHECK(read_back(path) == "alpha\n第二行\nomega");
+  CHECK_FALSE(exists(path + ".tmp"));
+  std::remove(path.c_str());
+}
+
+TEST_CASE("streaming session saves adopt the path") {
+  const std::string path =
+      otter::test::temp_path("otter_fs_stream_session.txt");
+  std::remove(path.c_str());
+  File_session s;
+  const auto produce = [](std::string_view text) {
+    return [text](const otter::file::Sink &sink) -> otter::file::Result<void> {
+      return sink(text);
+    };
+  };
+
+  auto written = s.save_as_streaming(path, produce("one\n"));
+  REQUIRE(written);
+  CHECK(s.path() == path);
+  CHECK(read_back(path) == "one\n");
+
+  auto again = s.save_streaming(produce("two\n"));
+  REQUIRE(again);
+  CHECK(read_back(path) == "two\n");
+
+  File_session fresh;
+  auto no_path = fresh.save_streaming(produce("x"));
+  REQUIRE_FALSE(no_path);
+  CHECK(no_path.error().code == otter::file::Error_code::no_path);
+  std::remove(path.c_str());
+}

@@ -4,12 +4,17 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace otter::platform {
+class Mapped_file;
+}
 
 namespace otter::document {
 
@@ -30,6 +35,23 @@ struct Change {
   // tree-sitter's TSInputEdit — cannot reconstruct it after the fact.
   std::size_t old_end_line = 0;
   std::size_t old_end_col = 0;
+};
+
+// An immutable slice of a document taken on the owner's thread: mapped
+// leaves keep a reference to the file mapping (zero copy), heap leaves copy
+// their text. A background save can read it while the live buffer keeps
+// changing — the rope is never touched off the owner's thread.
+struct Snapshot_span {
+  std::shared_ptr<const platform::Mapped_file> mapping; // null = heap span
+  std::uint64_t file_offset = 0;                        // mapped spans only
+  std::uint64_t length = 0;                             // mapped spans only
+  std::string text;                                     // heap spans only
+};
+
+struct Document_snapshot {
+  std::vector<Snapshot_span> spans;
+  std::size_t byte_length = 0;
+  std::uint64_t revision = 0; // Document::revision() at capture time
 };
 
 // B-tree internals live in document.cpp; the interface only forward-declares
@@ -75,7 +97,36 @@ public:
   // slice
   std::string substring(std::size_t byte_start, std::size_t byte_end) const;
 
+  // -- streaming source (Level 0 skeleton) ---------------------------------
+  // Replace the tree with a shallow skeleton whose leaves are read-only
+  // spans of `file` (one per chunk_bytes slice). Mapped leaves carry exact
+  // byte weights but no line/char counts until queried; edits split only at
+  // the edit point and never copy the surrounding spans.
+  void reset_mapped(std::shared_ptr<const platform::Mapped_file> file,
+                    std::size_t chunk_bytes);
+
+  // Visit contiguous spans covering [start, end) in order. Each callback
+  // receives its absolute offset and at most 1 MiB (mapped views are sliced,
+  // never copied); returning false stops the walk. No whole-document copy.
+  void for_each_span(
+      std::size_t start, std::size_t end,
+      const std::function<bool(std::size_t, std::string_view)> &fn) const;
+
+  // A stable view starting at `offset` (at most 64 KiB); empty at/after the
+  // document end. Valid until the next edit. This is the tree-sitter input
+  // seam: no per-chunk string is materialized.
+  std::string_view view_at(std::size_t offset) const;
+
+  // Append the current content as an immutable span list: mapped leaves
+  // share the mapping (zero copy), heap leaves copy their text.
+  void snapshot_into(std::vector<Snapshot_span> &out) const;
+
+  // Diagnostics (bench/tests): read-only leaves backed by the mapping.
+  std::size_t mapped_leaf_count() const;
+
 private:
+  // Fill lazily-unknown mapped-leaf line/char counts (const cache).
+  void ensure_counts(const RopeNode &node) const;
   static void recompute(RopeNode &node);
   static std::unique_ptr<RopeNode> split_node(RopeNode &node,
                                               std::size_t byte_offset);
@@ -93,6 +144,10 @@ private:
 
 class Document {
 public:
+  // Out-of-line: the pimpl line index must be complete for the unique_ptr's
+  // cleanup paths (same reason as the destructor below).
+  Document();
+
   // write
   void insert(std::size_t byte_offset, std::string_view text);
   void erase(std::size_t byte_offset, std::size_t byte_len);
@@ -113,6 +168,9 @@ public:
   std::string line_at(std::size_t line) const;             // exclude '\n'
   std::size_t byte_offset_of_line(std::size_t line) const; // line start
   std::string text_in_range(std::size_t byte_start, std::size_t byte_end) const;
+  // First occurrence of `needle` at or after `start`, or npos. The scan
+  // walks the rope in bounded windows (no whole-document copy).
+  std::size_t find(std::string_view needle, std::size_t start) const;
   // Single byte ('\0' past the end) via one weighted descent.
   char byte_at(std::size_t byte_offset) const {
     return rope_.byte_at(byte_offset);
@@ -132,6 +190,55 @@ public:
   using Change_listener = std::function<void(const Change &)>;
   void set_change_listener(Change_listener listener);
 
+  // -- streaming files -------------------------------------------------------
+  // Replace the content with a shallow skeleton over a read-only mapping.
+  // No scan happens here: line numbers are discovered on demand (and, later,
+  // by an idle background scan). The caller resets cursors/viewport/syntax.
+  static constexpr std::size_t default_mapped_chunk = 128ull * 1024 * 1024;
+  void open_mapped(std::shared_ptr<const platform::Mapped_file> file,
+                   std::size_t chunk_bytes = default_mapped_chunk);
+  bool streaming() const { return streaming_; }
+
+  // Immutable slice for a background save (see Snapshot_span). Taken on
+  // the document's thread; the caller may keep editing afterwards.
+  Document_snapshot snapshot() const;
+  // Bumped by every content change (edit, set_text, open_mapped). A
+  // completed save clears the modified flag only when it still matches.
+  std::uint64_t revision() const { return revision_; }
+
+  // Line discovery. line_exists scans only as far as the requested line;
+  // known_line_count says how many line starts are known (>= 1) and
+  // line_index_complete once EOF has been reached. line_count() scans to
+  // EOF, so per-frame paths use line_exists/known_line_count instead.
+  bool line_exists(std::size_t line) const;
+  std::size_t known_line_count() const;
+  bool line_index_complete() const;
+  std::size_t line_index_scanned_bytes() const;
+
+  // Zero-copy span walk / stable view (tree-sitter input, streaming save).
+  void for_each_span(
+      std::size_t start, std::size_t end,
+      const std::function<bool(std::size_t, std::string_view)> &fn) const;
+  std::string_view view_at(std::size_t offset) const;
+  void drop_cache(std::size_t offset, std::size_t length) const;
+  // Diagnostics (bench/tests): read-only leaves backed by the mapping.
+  std::size_t mapped_leaf_count() const;
+
+  // Local character geometry (no global char prefix; used by the editor).
+  std::size_t char_count_in_range(std::size_t from, std::size_t to) const;
+  std::size_t char_to_byte_on_line(std::size_t line_start,
+                                   std::size_t char_col) const;
+  std::size_t prev_char(std::size_t byte) const;
+  std::size_t next_char(std::size_t byte) const;
+
+  // Idle background line scan (streamed documents only): merge a finished
+  // scan when the index has not moved and no edit happened meanwhile, and
+  // start a new one when `idle`. Returns true when the known line count or
+  // completeness changed (a redraw is due).
+  bool poll_background_scan(bool idle);
+
+  ~Document();
+
 private:
   void on_insert(std::size_t byte_offset, std::size_t byte_len,
                  std::size_t newlines);
@@ -141,10 +248,33 @@ private:
   // Shared listener path: null check, re-entrancy guard, delivery.
   void notify(const Change &change);
 
+  struct LineIndex;
   Rope rope_;
+  // Streaming source kept alive for cache dropping and diagnostics; the
+  // rope's mapped leaves also hold references, so this is one more owner.
+  std::shared_ptr<const platform::Mapped_file> backing_;
+  // Sparse line index, built on demand in streaming mode (mutable: a const
+  // query fills checkpoints). Unique_ptr keeps the internals out of here.
+  mutable std::unique_ptr<LineIndex> line_index_;
+  bool streaming_ = false;
+
+  // Background line scan state (worker thread, handoff slot, generation
+  // check). Defined in the .cpp so the header stays free of thread types.
+  struct Background_scan;
+  void start_background_scan();
+  void stop_background_scan();
+  // Ask the worker to stop without joining (an edit invalidates its
+  // result; the next chunk boundary returns immediately).
+  void request_stop_background_scan();
+  std::unique_ptr<Background_scan> scan_;
+  std::uint64_t edit_generation_ = 0;
+  // True only while the Rope still equals the mapped file (no edit since
+  // open). A raw-mapping scan is meaningless after the first edit.
+  bool mapping_pristine_ = false;
   Change_listener listener_;
   bool in_listener_ = false;
   bool modified_ = false;
+  std::uint64_t revision_ = 0;
 };
 
 } // namespace otter::document

@@ -54,8 +54,7 @@ void Viewport::on_change(const document::Change &change) {
     }
   }
   // a shrinking edit may pull the last valid line under the view
-  if (first_line_ > max_first())
-    first_line_ = max_first();
+  clamp_window_end();
 }
 
 void Viewport::invalidate_all() {
@@ -76,31 +75,28 @@ void Viewport::set_geometry(std::size_t visible_rows) {
   visible_rows_ = visible_rows == 0 ? 1 : visible_rows;
 }
 
-std::size_t Viewport::max_first() const {
+void Viewport::clamp_window_end() {
+  // The window fits when its last row exists. Only a window running past
+  // EOF needs the true total, and the failed line_exists scan has already
+  // reached EOF, so line_count() is free.
+  if (doc_.line_exists(first_line_ + visible_rows_ - 1))
+    return;
   const std::size_t total = doc_.line_count();
-  return total >= visible_rows_ ? total - visible_rows_ : 0;
+  first_line_ = total >= visible_rows_ ? total - visible_rows_ : 0;
 }
 
 void Viewport::scroll_by(int lines) {
   const std::ptrdiff_t target =
       static_cast<std::ptrdiff_t>(first_line_) + lines;
-  if (target <= 0) {
-    first_line_ = 0;
-  } else if (static_cast<std::size_t>(target) > max_first()) {
-    first_line_ = max_first();
-  } else {
-    first_line_ = static_cast<std::size_t>(target);
-  }
+  first_line_ = target <= 0 ? 0 : static_cast<std::size_t>(target);
+  clamp_window_end();
 }
 
 void Viewport::center_on(std::size_t line) {
-  // clamp inside [0, max_first] like everything else; a short document
-  // naturally clamps to 0
+  // center the line, then pull the view back only if it runs past EOF
   const std::size_t rows = visible_rows_;
-  const std::size_t max_first =
-      doc_.line_count() > rows ? doc_.line_count() - rows : 0;
-  const std::size_t want = line > rows / 2 ? line - rows / 2 : 0;
-  first_line_ = std::min(want, max_first);
+  first_line_ = line > rows / 2 ? line - rows / 2 : 0;
+  clamp_window_end();
 }
 
 void Viewport::ensure_cursor_visible(std::size_t line) {
@@ -109,8 +105,7 @@ void Viewport::ensure_cursor_visible(std::size_t line) {
   const std::size_t last = first_line_ + visible_rows_ - 1;
   if (line > last)
     first_line_ = line + 1 - visible_rows_;
-  if (first_line_ > max_first())
-    first_line_ = max_first();
+  clamp_window_end();
 }
 
 Viewport::Entry &Viewport::fetch(std::size_t line) {

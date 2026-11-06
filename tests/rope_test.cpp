@@ -6,14 +6,22 @@
 #include <doctest/doctest.h>
 
 #include "document/document.h"
+#include "mapped_blob.h"
+#include "platform/mmap.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 using otter::document::Rope;
+using otter::test::make_blob;
+using otter::test::Mapped_blob;
 
 namespace {
 
@@ -41,7 +49,7 @@ std::string shadow_line_at(const std::string &s, std::size_t line) {
 
 // Small alphabet containing ASCII, a line feed and two multibyte characters,
 // so both the byte and char accounting paths get exercised.
-const std::string kAlphabet[] = {"a", "b", "\n", "日", " 本", "x"};
+const std::string kAlphabet[] = {"a", "b", "\n", "中", " 國", "x"};
 
 // Byte-level divergence aborts the case immediately (CHECKs inside keep the
 // per-line detail flowing when only lines diverge).
@@ -125,20 +133,45 @@ TEST_CASE("erase and merge") {
 
 TEST_CASE("utf8 accounting") {
   Rope r;
-  r.insert(0, "日本語"); // 9 bytes, 3 chars
-  CHECK(r.byte_length() == 9);
-  CHECK(r.char_length() == 3);
+  // "hello" once each in Chinese, Japanese and Korean
+  r.insert(0, "你好こんにちは안녕하세요"); // 36 bytes, 12 chars
+  CHECK(r.byte_length() == 36);
+  CHECK(r.char_length() == 12);
   CHECK(r.byte_to_char(0) == 0);
   CHECK(r.byte_to_char(3) == 1);
   // byte offset inside a multibyte character rounds down to the char start
   CHECK(r.byte_to_char(4) == 1);
   CHECK(r.char_to_byte(1) == 3);
-  CHECK(r.char_to_byte(3) == 9);
+  CHECK(r.char_to_byte(12) == 36);
 
-  r.insert(9, "x");
-  CHECK(r.char_length() == 4);
-  CHECK(r.byte_to_char(9) == 3);
-  CHECK(r.byte_to_char(10) == 4);
+  r.insert(36, "x");
+  CHECK(r.char_length() == 13);
+  CHECK(r.byte_to_char(36) == 12);
+  CHECK(r.byte_to_char(37) == 13);
+}
+
+TEST_CASE("four-byte emoji accounting") {
+  Rope r;
+  r.insert(0, "😀🚀🎉"); // 12 bytes, 3 chars
+  CHECK(r.byte_length() == 12);
+  CHECK(r.char_length() == 3);
+  CHECK(r.byte_to_char(0) == 0);
+  CHECK(r.byte_to_char(4) == 1);
+  CHECK(r.byte_to_char(5) == 1); // inside the emoji floors to its start
+  CHECK(r.byte_to_char(12) == 3);
+  CHECK(r.char_to_byte(1) == 4);
+  CHECK(r.char_to_byte(3) == 12);
+
+  // ASCII + CJK + emoji in one leaf: boundaries are still code points
+  Rope mixed;
+  mixed.insert(0, "a你😀"); // 8 bytes, 3 chars
+  CHECK(mixed.char_length() == 3);
+  CHECK(mixed.byte_to_char(1) == 1);
+  CHECK(mixed.byte_to_char(2) == 1);
+  CHECK(mixed.byte_to_char(4) == 2);
+  CHECK(mixed.byte_to_char(5) == 2);
+  CHECK(mixed.char_to_byte(2) == 4);
+  CHECK(mixed.char_to_byte(3) == 8);
 }
 
 TEST_CASE("out of range") {
@@ -301,4 +334,178 @@ TEST_CASE("fuzzy against string") {
   }
 
   compare(rope, shadow);
+}
+
+// -- mapped (streaming) leaves ----------------------------------------------
+
+TEST_CASE("mapped rope matches the heap rope at every offset") {
+  const std::string parts[] = {"a", "b", "\n", "中", " 國", "😀", "x"};
+  std::string text;
+  std::mt19937 rng(4242);
+  for (int i = 0; i < 1200; ++i)
+    text += parts[rng() % 7];
+  text += "\n"; // a trailing newline exercises the implied empty last line
+
+  Rope heap;
+  heap.insert(0, text);
+
+  for (std::size_t chunk : {std::size_t{7}, std::size_t{16}, std::size_t{64},
+                            std::size_t{1024}, std::size_t{1} << 20}) {
+    Mapped_blob blob =
+        make_blob("otter_rope_mapped_" + std::to_string(chunk) + ".txt", text);
+    Rope mapped;
+    mapped.reset_mapped(blob.file, chunk);
+
+    REQUIRE(compare(mapped, text));
+    CHECK(mapped.byte_length() == heap.byte_length());
+    CHECK(mapped.char_length() == heap.char_length());
+    CHECK(mapped.line_count() == heap.line_count());
+
+    for (std::size_t line = 0; line < heap.line_count(); ++line)
+      CHECK(mapped.line_at(line) == heap.line_at(line));
+    for (std::size_t off = 0; off <= text.size(); ++off) {
+      const auto a = mapped.byte_to_line_col(off);
+      CHECK(a == heap.byte_to_line_col(off));
+      CHECK(mapped.line_col_to_byte(a.first, a.second) == off);
+      CHECK(mapped.byte_to_char(off) == heap.byte_to_char(off));
+      if (off < text.size())
+        CHECK(mapped.byte_at(off) == heap.byte_at(off));
+    }
+    for (std::size_t c = 0; c <= heap.char_length(); ++c)
+      CHECK(mapped.char_to_byte(c) == heap.char_to_byte(c));
+    for (std::size_t i = 0; i + 37 <= text.size(); i += 97)
+      CHECK(mapped.substring(i, i + 37) == heap.substring(i, i + 37));
+
+    // view_at / for_each_span reconstruct the text without materializing it
+    std::string rebuilt;
+    for (std::size_t off = 0; off < mapped.byte_length();) {
+      const std::string_view v = mapped.view_at(off);
+      REQUIRE(!v.empty());
+      rebuilt.append(v);
+      off += v.size();
+    }
+    CHECK(rebuilt == text);
+
+    std::string walked;
+    std::size_t expect_off = 0;
+    mapped.for_each_span(0, mapped.byte_length(),
+                         [&](std::size_t off, std::string_view v) {
+                           CHECK(off == expect_off);
+                           expect_off += v.size();
+                           walked.append(v);
+                           return true;
+                         });
+    CHECK(walked == text);
+    CHECK(expect_off == text.size());
+  }
+}
+
+TEST_CASE("mapped rope edits stay byte-exact under churn") {
+  const std::string parts[] = {"a", "b", "\n", "中", " 國", "😀", "x"};
+  std::string text;
+  std::mt19937 rng(77);
+  for (int i = 0; i < 500; ++i)
+    text += parts[rng() % 7];
+
+  Mapped_blob blob = make_blob("otter_rope_mapped_churn.txt", text);
+  Rope rope;
+  rope.reset_mapped(blob.file, 16);
+  std::string shadow = text;
+
+  for (int step = 0; step < 800; ++step) {
+    if (shadow.empty() || rng() % 2 != 0) {
+      const std::size_t at = rng() % (shadow.size() + 1);
+      std::string piece;
+      const std::size_t n = 1 + rng() % 6;
+      for (std::size_t k = 0; k < n; ++k)
+        piece += parts[rng() % 7];
+      rope.insert(at, piece);
+      shadow.insert(at, piece);
+    } else {
+      const std::size_t len =
+          1 + rng() % std::min<std::size_t>(shadow.size(), 12);
+      const std::size_t at = rng() % (shadow.size() - len + 1);
+      rope.erase(at, len);
+      shadow.erase(at, len);
+    }
+    if (!compare(rope, shadow))
+      FAIL("mapped churn diverged at step ", step);
+    if (step % 25 == 0) {
+      for (std::size_t off = 0; off <= shadow.size(); ++off) {
+        const auto [line, col] = rope.byte_to_line_col(off);
+        CHECK(rope.line_col_to_byte(line, col) == off);
+      }
+    }
+  }
+  compare(rope, shadow);
+}
+
+TEST_CASE("mapped rope erases across chunk boundaries") {
+  const std::string parts[] = {"a", "b", "\n", "中", " 國", "x"};
+  std::string text;
+  for (int i = 0; i < 400; ++i)
+    text += parts[i % 6];
+
+  Mapped_blob blob = make_blob("otter_rope_mapped_erase.txt", text);
+  Rope rope;
+  rope.reset_mapped(blob.file, 23);
+
+  rope.erase(50, 300);
+  text.erase(50, 300);
+  compare(rope, text);
+  CHECK(rope.substring(20, 60) == text.substr(20, 40));
+
+  rope.erase(10, 20);
+  text.erase(10, 20);
+  compare(rope, text);
+
+  // A full-size view still reads through the surviving mapped pieces.
+  std::string rebuilt;
+  rope.for_each_span(0, rope.byte_length(),
+                     [&](std::size_t, std::string_view v) {
+                       rebuilt.append(v);
+                       return true;
+                     });
+  CHECK(rebuilt == text);
+}
+
+TEST_CASE("mapped empty file behaves like an empty rope") {
+  Mapped_blob blob = make_blob("otter_rope_mapped_empty.txt", "");
+  Rope rope;
+  rope.reset_mapped(blob.file, 16);
+  CHECK(rope.byte_length() == 0);
+  CHECK(rope.line_count() == 1);
+  CHECK(rope.line_at(0) == "");
+  rope.insert(0, "abc");
+  CHECK(rope.line_at(0) == "abc");
+}
+
+TEST_CASE("mapped rope edits at chunk boundaries") {
+  std::string text;
+  for (int i = 0; i < 40; ++i)
+    text += char('a' + i % 26);
+  Mapped_blob blob = make_blob("otter_rope_debug.txt", text);
+  Rope rope;
+  rope.reset_mapped(blob.file, 16);
+  CHECK(rope.byte_length() == 40);
+
+  rope.insert(10, "XYZ");
+  CHECK(rope.byte_length() == 43);
+  CHECK(rope.substring(0, 43) == text.substr(0, 10) + "XYZ" + text.substr(10));
+  compare(rope, text.substr(0, 10) + "XYZ" + text.substr(10));
+
+  Rope r2;
+  r2.reset_mapped(blob.file, 16);
+  r2.erase(5, 20);
+  compare(r2, text.substr(0, 5) + text.substr(25));
+
+  Rope r3;
+  r3.reset_mapped(blob.file, 16);
+  r3.erase(0, 16);
+  compare(r3, text.substr(16));
+
+  Rope r4;
+  r4.reset_mapped(blob.file, 16);
+  r4.erase(16, 16);
+  compare(r4, text.substr(0, 16) + text.substr(32));
 }

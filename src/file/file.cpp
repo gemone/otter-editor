@@ -1,12 +1,36 @@
 #include "file/file.h"
 
 #include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
+#include <vector>
 
 #ifdef _WIN32
 #include <io.h> // _commit
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00 // FILE_RENAME_INFO.Flags / FileRenameInfoEx
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "platform/win32/win32_string.h"
+
+#ifndef FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+#define FILE_RENAME_FLAG_REPLACE_IF_EXISTS 0x00000001
+#endif
+#ifndef FILE_RENAME_FLAG_POSIX_SEMANTICS
+#define FILE_RENAME_FLAG_POSIX_SEMANTICS 0x00000002
+#endif
+#ifndef FileRenameInfoEx
+#define FileRenameInfoEx static_cast<FILE_INFO_BY_HANDLE_CLASS>(22)
+#endif
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -44,6 +68,63 @@ const char *describe(Error_code code) {
   return "file error";
 }
 
+#ifdef _WIN32
+// Replace `path` with `tmp`. Tries a plain replace first, then Windows 10's
+// POSIX-semantics rename (which can replace an open/mapped target), then
+// renames the old target aside. `aside` is set only in the last case.
+Result<void> replace_target(const std::string &tmp, const std::string &path,
+                            std::string &aside) {
+  const std::wstring tmp_w = platform::utf8_to_utf16(tmp);
+  const std::wstring path_w = platform::utf8_to_utf16(path);
+  const std::wstring aside_w = platform::utf8_to_utf16(path + ".otter-old");
+
+  if (::MoveFileExW(tmp_w.c_str(), path_w.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0)
+    return {};
+  const DWORD first_error = ::GetLastError();
+
+  // FileRenameInfoEx + POSIX semantics replaces a target that is open or
+  // has a mapped view (Windows 10 1607 / Server 2016 and later).
+  const HANDLE handle =
+      ::CreateFileW(tmp_w.c_str(), DELETE | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle != INVALID_HANDLE_VALUE) {
+    std::vector<std::byte> buffer(sizeof(FILE_RENAME_INFO) +
+                                  (path_w.size() + 1) * sizeof(wchar_t));
+    auto *info = reinterpret_cast<FILE_RENAME_INFO *>(buffer.data());
+    info->Flags =
+        FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->RootDirectory = nullptr;
+    info->FileNameLength = static_cast<DWORD>(path_w.size() * sizeof(wchar_t));
+    std::memcpy(info->FileName, path_w.c_str(),
+                path_w.size() * sizeof(wchar_t));
+    const BOOL renamed = ::SetFileInformationByHandle(
+        handle, FileRenameInfoEx, info, static_cast<DWORD>(buffer.size()));
+    ::CloseHandle(handle);
+    if (renamed != 0)
+      return {};
+  }
+
+  // Last resort: move the old target aside, then put the new file in place.
+  // The mapping follows the renamed file, so it stays readable.
+  if (::MoveFileExW(path_w.c_str(), aside_w.c_str(),
+                    MOVEFILE_REPLACE_EXISTING) == 0)
+    return std::unexpected(make_error(
+        Error_code::rename_failed, path, static_cast<int>(first_error),
+        "cannot move the open/mapped target aside"));
+  if (::MoveFileExW(tmp_w.c_str(), path_w.c_str(), MOVEFILE_REPLACE_EXISTING) ==
+      0) {
+    const DWORD err = ::GetLastError();
+    ::MoveFileExW(aside_w.c_str(), path_w.c_str(), MOVEFILE_REPLACE_EXISTING);
+    return std::unexpected(
+        make_error(Error_code::rename_failed, path, static_cast<int>(err)));
+  }
+  aside = path + ".otter-old";
+  return {};
+}
+#endif
+
 } // namespace
 
 std::string message(const Error &error) {
@@ -59,11 +140,12 @@ std::string message(const Error &error) {
   return out;
 }
 
-// Atomic write: content lands in `path + ".tmp"` first, then renames
-// over `path`. A crash mid-write leaves either the whole old file or the
-// whole new one — never a truncated mix (same directory, so rename never
-// crosses a filesystem boundary).
-Result<void> write_atomic(const std::string &path, std::string_view content) {
+// Atomic write: content lands in `path + ".tmp"` first, then renames over
+// `path`. The streaming form feeds the temp chunk by chunk, so no whole-file
+// buffer is built.
+Result<std::string>
+write_atomic_stream(const std::string &path,
+                    const std::function<Result<void>(const Sink &)> &produce) {
   const std::string tmp = path + ".tmp";
 #ifndef _WIN32
   // POSIX: fd-based so the tmp file can be fsync'd before the rename and
@@ -73,17 +155,27 @@ Result<void> write_atomic(const std::string &path, std::string_view content) {
   int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (fd < 0)
     return std::unexpected(make_error(Error_code::write_failed, tmp, errno));
-  const auto fail = [&](Error_code code, int err) -> Result<void> {
+  const auto fail = [&](Error_code code, int err) -> Result<std::string> {
     ::close(fd);
     ::unlink(tmp.c_str());
     return std::unexpected(make_error(code, tmp, err));
   };
-  std::size_t done = 0;
-  while (done < content.size()) {
-    const ssize_t n = ::write(fd, content.data() + done, content.size() - done);
-    if (n <= 0)
-      return fail(Error_code::write_failed, errno);
-    done += static_cast<std::size_t>(n);
+  const Sink sink = [&](std::string_view chunk) -> Result<void> {
+    std::size_t done = 0;
+    while (done < chunk.size()) {
+      const ssize_t n = ::write(fd, chunk.data() + done, chunk.size() - done);
+      if (n <= 0)
+        return std::unexpected(
+            make_error(Error_code::write_failed, tmp, errno));
+      done += static_cast<std::size_t>(n);
+    }
+    return {};
+  };
+  if (auto produced = produce(sink); !produced) {
+    const Error err = produced.error();
+    ::close(fd);
+    ::unlink(tmp.c_str());
+    return std::unexpected(err);
   }
   // keep the original file's permissions across the rename
   if (had_target && ::fchmod(fd, st.st_mode & 07777) != 0)
@@ -108,20 +200,29 @@ Result<void> write_atomic(const std::string &path, std::string_view content) {
     ::fsync(dfd);
     ::close(dfd);
   }
-  return {};
+  return std::string{};
 #else
   // Windows: write the temp through a CRT stream so _commit can push the
-  // bytes to stable storage before the rename. Without it a power cut can
-  // keep the rename and lose the file data. Unicode paths need _wfopen.
-  std::FILE *out = ::_wfopen(std::filesystem::path(tmp).c_str(), L"wb");
+  // bytes to stable storage before the rename. Unicode paths need _wfopen.
+  const std::wstring tmp_wide = platform::utf8_to_utf16(tmp);
+  std::FILE *out = ::_wfopen(tmp_wide.c_str(), L"wb");
   if (out == nullptr)
     return std::unexpected(make_error(Error_code::write_failed, tmp, errno));
+  const Sink sink = [&](std::string_view chunk) -> Result<void> {
+    if (std::fwrite(chunk.data(), 1, chunk.size(), out) != chunk.size())
+      return std::unexpected(make_error(Error_code::write_failed, tmp, errno));
+    return {};
+  };
+  if (auto produced = produce(sink); !produced) {
+    const Error err = produced.error();
+    std::fclose(out);
+    std::error_code remove_ec;
+    std::filesystem::remove(tmp, remove_ec);
+    return std::unexpected(err);
+  }
   Error_code code = Error_code::write_failed;
   int system_error = 0;
-  bool ok =
-      std::fwrite(content.data(), 1, content.size(), out) == content.size();
-  if (!ok)
-    system_error = errno;
+  bool ok = true;
   if (std::fflush(out) != 0) {
     ok = false;
     code = Error_code::sync_failed;
@@ -141,14 +242,44 @@ Result<void> write_atomic(const std::string &path, std::string_view content) {
     std::filesystem::remove(tmp, ec);
     return std::unexpected(make_error(code, tmp, system_error));
   }
-  std::filesystem::rename(tmp, path, ec);
-  if (ec) {
+  std::string aside;
+  if (auto replaced = replace_target(tmp, path, aside); !replaced) {
     std::filesystem::remove(tmp, ec);
-    return std::unexpected(make_error(Error_code::rename_failed, path, 0,
-                                      "from '" + tmp + "': " + ec.message()));
+    return std::unexpected(replaced.error());
+  }
+  return aside;
+#endif
+}
+
+void recover_interrupted_save(const std::string &path) {
+#ifndef _WIN32
+  (void)path;
+#else
+  std::error_code ec;
+  if (std::filesystem::exists(path, ec))
+    return;
+  const std::string aside = path + ".otter-old";
+  std::error_code aside_ec;
+  if (!std::filesystem::exists(aside, aside_ec))
+    return;
+  const std::wstring path_w = platform::utf8_to_utf16(path);
+  const std::wstring aside_w = platform::utf8_to_utf16(aside);
+  ::MoveFileExW(aside_w.c_str(), path_w.c_str(), MOVEFILE_REPLACE_EXISTING);
+#endif
+}
+
+Result<void> write_atomic(const std::string &path, std::string_view content) {
+  auto written = write_atomic_stream(
+      path, [&](const Sink &sink) { return sink(content); });
+  if (!written)
+    return std::unexpected(written.error());
+  if (!written->empty()) {
+    // A mapped target was renamed aside; the old mapping keeps it alive, so
+    // this removal may fail (ignored) until the document releases it.
+    std::error_code ec;
+    std::filesystem::remove(*written, ec);
   }
   return {};
-#endif
 }
 
 Result<std::string> read_all(const std::string &path) {
@@ -207,6 +338,23 @@ Result<void> File_session::save_as(const std::string &path,
     return written;
   path_ = path; // adopted only after a successful write
   return {};
+}
+
+Result<std::string> File_session::save_streaming(
+    const std::function<Result<void>(const Sink &)> &produce) {
+  if (path_.empty())
+    return std::unexpected(make_error(Error_code::no_path, {}));
+  return write_atomic_stream(path_, produce);
+}
+
+Result<std::string> File_session::save_as_streaming(
+    const std::string &path,
+    const std::function<Result<void>(const Sink &)> &produce) {
+  auto written = write_atomic_stream(path, produce);
+  if (!written)
+    return written;
+  path_ = path; // adopted only after a successful write
+  return written;
 }
 
 std::string File_session::display_name() const {

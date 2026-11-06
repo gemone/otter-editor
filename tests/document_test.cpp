@@ -6,20 +6,42 @@
 #include <doctest/doctest.h>
 
 #include "document/document.h"
+#include "mapped_blob.h"
+#include "platform/mmap.h"
 #include "string_shadow.h"
 
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 
 using otter::document::Change;
 using otter::document::Document;
+using otter::document::Document_snapshot;
+using otter::test::make_blob;
+using otter::test::Mapped_blob;
 
 namespace {
 
-const std::string kAlphabet[] = {"a", "b", "\n", "日", " 本", "x"};
+const std::string kAlphabet[] = {"a", "b", "\n", "中", " 國", "x"};
+
+std::string snapshot_text(const Document_snapshot &snap) {
+  std::string out;
+  out.reserve(snap.byte_length);
+  for (const auto &span : snap.spans) {
+    if (span.mapping)
+      out.append(span.mapping->view(span.file_offset, span.length));
+    else
+      out += span.text;
+  }
+  return out;
+}
 
 bool compare(Document &doc, const std::string &shadow) {
   CHECK(doc.byte_length() == shadow.size());
@@ -85,16 +107,33 @@ TEST_CASE("multiline through document") {
 
 TEST_CASE("utf8 through document") {
   Document doc;
-  doc.insert(0, "日本語"); // 9 bytes, 3 chars
-  CHECK(doc.byte_length() == 9);
-  CHECK(doc.char_length() == 3);
+  doc.insert(0, "안녕하세요"); // Korean hello: 15 bytes, 5 chars
+  CHECK(doc.byte_length() == 15);
+  CHECK(doc.char_length() == 5);
   CHECK(doc.byte_to_char(4) == 1); // floors mid-character
   CHECK(doc.char_to_byte(2) == 6);
 
-  doc.erase(3, 6); // remove 本語
+  doc.erase(3, 12); // remove 녕하세요
   CHECK(doc.char_length() == 1);
-  CHECK(doc.line_at(0) == "日");
+  CHECK(doc.line_at(0) == "안");
   CHECK(doc.byte_length() == 3);
+}
+
+TEST_CASE("emoji through document") {
+  Document doc;
+  doc.insert(0, "你好😀世界\n🚀"); // 21 bytes, 7 chars, 2 lines
+  CHECK(doc.byte_length() == 21);
+  CHECK(doc.char_length() == 7);
+  CHECK(doc.line_count() == 2);
+  CHECK(doc.line_at(0) == "你好😀世界");
+  CHECK(doc.find("😀", 0) == 6);
+  CHECK(doc.byte_to_char(17) == 6); // the 🚀 on line 2
+  CHECK(doc.char_to_byte(6) == 17);
+
+  doc.erase(6, 4); // remove 😀
+  CHECK(doc.line_at(0) == "你好世界");
+  CHECK(doc.char_length() == 6);
+  CHECK(doc.byte_length() == 17);
 }
 
 TEST_CASE("out of range") {
@@ -220,4 +259,324 @@ TEST_CASE("set_text replaces content, fires events, resets modified") {
   CHECK(doc.modified());
   doc.mark_clean();
   CHECK_FALSE(doc.modified());
+}
+
+TEST_CASE("find reports the first hit at or after the start") {
+  Document doc;
+  doc.insert(0, "abcabc\nabc");
+  CHECK(doc.find("abc", 0) == 0);
+  CHECK(doc.find("abc", 1) == 3);
+  CHECK(doc.find("abc", 4) == 7);
+  CHECK(doc.find("abc", 8) == std::string_view::npos);
+
+  CHECK(doc.find("", 2) == 2); // empty needle: the start itself
+  CHECK(doc.find("zzz", 0) == std::string_view::npos);
+  CHECK(doc.find("abc", doc.byte_length()) == std::string_view::npos);
+
+  // a UTF-8 needle matches on its own bytes, not on character indices
+  doc.insert(doc.byte_length(), "\n中國");
+  CHECK(doc.find("中國", 0) == 11);
+}
+
+// -- streaming (mapped) documents ------------------------------------------
+
+TEST_CASE("streaming document is lazy and matches a heap document") {
+  const std::string parts[] = {"a", "b", "\n", "中", " 國", "😀", "x"};
+  std::string text;
+  std::mt19937 rng(99);
+  while (text.size() < 4000)
+    text += parts[rng() % 7];
+
+  Mapped_blob blob = make_blob("otter_doc_stream.txt", text);
+  Document heap;
+  heap.set_text(text);
+  Document mapped;
+  mapped.open_mapped(blob.file, 16);
+
+  CHECK(mapped.streaming());
+  CHECK(mapped.byte_length() == text.size());
+  CHECK(mapped.line_index_scanned_bytes() == 0);
+  CHECK(mapped.known_line_count() == 1);
+  CHECK_FALSE(mapped.line_index_complete());
+
+  CHECK(mapped.line_exists(50));
+  CHECK(mapped.line_index_scanned_bytes() > 0);
+  CHECK(mapped.line_index_scanned_bytes() < text.size());
+  CHECK(mapped.known_line_count() >= 51);
+  CHECK_FALSE(mapped.line_index_complete());
+
+  CHECK(mapped.line_count() == heap.line_count());
+  CHECK(mapped.line_index_complete());
+  CHECK(mapped.line_index_scanned_bytes() == text.size());
+  CHECK(mapped.char_length() == heap.char_length());
+
+  for (std::size_t line = 0; line < heap.line_count(); ++line)
+    CHECK(mapped.line_at(line) == heap.line_at(line));
+  for (std::size_t off = 0; off <= text.size(); off += 3) {
+    CHECK(mapped.offset_to_line_col(off) == heap.offset_to_line_col(off));
+    CHECK(mapped.byte_to_char(off) == heap.byte_to_char(off));
+  }
+  for (std::size_t line = 0; line < heap.line_count(); line += 5) {
+    const std::size_t off = heap.byte_offset_of_line(line);
+    CHECK(mapped.byte_offset_of_line(line) == off);
+    CHECK(mapped.line_col_to_offset(line, 0) == off);
+  }
+  for (std::size_t c = 0; c <= heap.char_length(); c += 7)
+    CHECK(mapped.char_to_byte(c) == heap.char_to_byte(c));
+  CHECK(mapped.text_in_range(10, 200) == heap.text_in_range(10, 200));
+  CHECK(mapped.find("中", 0) == heap.find("中", 0));
+}
+
+TEST_CASE("streaming document edits match a heap document") {
+  const std::string parts[] = {"a", "b", "\n", "中", " 國", "😀", "x"};
+  std::string text;
+  std::mt19937 rng(5);
+  while (text.size() < 3000)
+    text += parts[rng() % 7];
+
+  Mapped_blob blob = make_blob("otter_doc_stream_edits.txt", text);
+  Document heap;
+  heap.set_text(text);
+  Document mapped;
+  mapped.open_mapped(blob.file, 16);
+
+  std::vector<Change> heap_changes;
+  std::vector<Change> mapped_changes;
+  heap.set_change_listener([&](const Change &c) { heap_changes.push_back(c); });
+  mapped.set_change_listener(
+      [&](const Change &c) { mapped_changes.push_back(c); });
+
+  for (int step = 0; step < 400; ++step) {
+    if (text.empty() || rng() % 2 != 0) {
+      const std::size_t at = rng() % (text.size() + 1);
+      std::string piece;
+      const std::size_t n = 1 + rng() % 6;
+      for (std::size_t k = 0; k < n; ++k)
+        piece += parts[rng() % 7];
+      heap.insert(at, piece);
+      mapped.insert(at, piece);
+      text.insert(at, piece);
+    } else {
+      const std::size_t len =
+          1 + rng() % std::min<std::size_t>(text.size(), 12);
+      const std::size_t at = rng() % (text.size() - len + 1);
+      heap.erase(at, len);
+      mapped.erase(at, len);
+      text.erase(at, len);
+    }
+
+    REQUIRE(compare(heap, text));
+    REQUIRE(compare(mapped, text));
+    REQUIRE(heap_changes.size() == mapped_changes.size());
+    const Change &a = heap_changes.back();
+    const Change &b = mapped_changes.back();
+    CHECK(a.kind == b.kind);
+    CHECK(a.byte_offset == b.byte_offset);
+    CHECK(a.old_len == b.old_len);
+    CHECK(a.new_len == b.new_len);
+    CHECK(a.first_line == b.first_line);
+    CHECK(a.line_delta == b.line_delta);
+    CHECK(a.old_end_line == b.old_end_line);
+    CHECK(a.old_end_col == b.old_end_col);
+  }
+}
+
+TEST_CASE("streaming line index survives edits") {
+  std::string text;
+  for (int i = 0; i < 3000; ++i) {
+    text += char('a' + i % 26);
+    if (i % 60 == 0)
+      text += '\n';
+  }
+  Mapped_blob blob = make_blob("otter_doc_stream_edit_index.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 32);
+
+  CHECK(doc.line_count() == shadow::lines(text));
+  CHECK(doc.line_index_complete());
+
+  // An insert near the head shifts every later checkpoint; the index stays
+  // complete, so navigating to the far end costs no rescan from the edit.
+  doc.insert(10, "XYZ\n");
+  text.insert(10, "XYZ\n");
+  CHECK(doc.line_index_complete());
+  CHECK(doc.line_index_scanned_bytes() == text.size());
+  CHECK(compare(doc, text));
+
+  // An erase drops the checkpoints inside its range and shifts survivors.
+  doc.erase(40, 200);
+  text.erase(40, 200);
+  CHECK(doc.line_index_complete());
+  CHECK(doc.line_index_scanned_bytes() == text.size());
+  CHECK(compare(doc, text));
+
+  // Appending at EOF extends the scanned tail instead of invalidating it.
+  doc.insert(doc.byte_length(), "tail\ntail\n");
+  text += "tail\ntail\n";
+  CHECK(doc.line_index_complete());
+  CHECK(compare(doc, text));
+}
+
+TEST_CASE(
+    "streaming line index falls back when an erase crosses the frontier") {
+  std::string text;
+  for (int i = 0; i < 3000; ++i) {
+    text += char('a' + i % 26);
+    if (i % 60 == 0)
+      text += '\n';
+  }
+  Mapped_blob blob = make_blob("otter_doc_stream_frontier.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 32);
+  REQUIRE(doc.line_exists(20));
+  REQUIRE_FALSE(doc.line_index_complete());
+  const std::size_t frontier = doc.line_index_scanned_bytes();
+
+  doc.erase(frontier - 10, 40); // straddles the scanned frontier
+  text.erase(frontier - 10, 40);
+  CHECK_FALSE(doc.line_index_complete());
+  CHECK(compare(doc, text));
+}
+
+TEST_CASE("empty document snapshot") {
+  Document doc;
+  const Document_snapshot snap = doc.snapshot();
+  CHECK(snap.byte_length == 0);
+  CHECK(snap.spans.empty());
+  CHECK(snapshot_text(snap).empty());
+}
+
+TEST_CASE("document snapshot stays fixed across later edits") {
+  Document doc;
+  doc.set_text("alpha\nbeta\n");
+  const Document_snapshot snap = doc.snapshot();
+  CHECK(snap.byte_length == 11);
+  CHECK(snapshot_text(snap) == "alpha\nbeta\n");
+  const std::uint64_t revision = snap.revision;
+
+  doc.insert(0, "X");
+  doc.erase(1, 2);
+  CHECK(doc.revision() != revision);
+  CHECK(snapshot_text(snap) == "alpha\nbeta\n");
+  CHECK(snapshot_text(doc.snapshot()) == "Xpha\nbeta\n");
+}
+
+TEST_CASE("mapped snapshot mixes zero-copy and copied spans") {
+  std::string text;
+  for (int i = 0; i < 4000; ++i) {
+    text += char('a' + i % 26);
+    if (i % 50 == 0)
+      text += '\n';
+  }
+  Mapped_blob blob = make_blob("otter_doc_snapshot.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 32);
+
+  const Document_snapshot snap = doc.snapshot();
+  CHECK(snapshot_text(snap) == text);
+  const std::uint64_t revision = snap.revision;
+
+  doc.insert(text.size() / 2, "CHANGED");
+  CHECK(doc.revision() != revision);
+  CHECK(snapshot_text(snap) == text);
+  CHECK(snapshot_text(doc.snapshot()) != text);
+
+  bool has_mapped = false;
+  bool has_heap = false;
+  for (const auto &span : doc.snapshot().spans) {
+    has_mapped = has_mapped || span.mapping != nullptr;
+    has_heap = has_heap || !span.text.empty();
+  }
+  CHECK(has_mapped);
+  CHECK(has_heap);
+}
+
+TEST_CASE("streaming local character helpers match the heap") {
+  const std::string parts[] = {"a", "\n", "中", "😀", "x"};
+  std::string text;
+  for (int i = 0; i < 400; ++i)
+    text += parts[i % 5];
+
+  Mapped_blob blob = make_blob("otter_doc_stream_chars.txt", text);
+  Document heap;
+  heap.set_text(text);
+  Document mapped;
+  mapped.open_mapped(blob.file, 24);
+
+  for (std::size_t line = 0; line < heap.line_count(); ++line) {
+    const std::size_t start = heap.byte_offset_of_line(line);
+    const bool has_next = line + 1 < heap.line_count();
+    const std::size_t next =
+        has_next ? heap.byte_offset_of_line(line + 1) : heap.byte_length();
+    const std::size_t content_end = has_next && next > start ? next - 1 : next;
+    const std::string line_text = heap.line_at(line);
+    CHECK(mapped.char_count_in_range(start, content_end) ==
+          shadow::chars(line_text));
+
+    std::size_t byte = 0;
+    for (std::size_t c = 0; c <= shadow::chars(line_text); ++c) {
+      CHECK(mapped.char_to_byte_on_line(start, c) == start + byte);
+      while (byte < line_text.size()) {
+        ++byte;
+        if (byte < line_text.size() &&
+            (static_cast<unsigned char>(line_text[byte]) & 0xC0) == 0x80)
+          continue;
+        break;
+      }
+    }
+  }
+
+  // prev/next character steps are exact UTF-8 inverses
+  std::size_t off = 0;
+  while (off < text.size()) {
+    const std::size_t next = mapped.next_char(off);
+    CHECK(next > off);
+    CHECK(mapped.prev_char(next) == off);
+    off = next;
+  }
+  CHECK(mapped.next_char(text.size()) == text.size());
+}
+
+TEST_CASE("background scan completes the line index") {
+  std::string text;
+  for (int i = 0; i < 4000; ++i) {
+    text += "row ";
+    text += std::to_string(i);
+    text += " 中文\n";
+  }
+  Mapped_blob blob = make_blob("otter_doc_scan.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 64);
+  CHECK_FALSE(doc.line_index_complete());
+
+  bool completed = false;
+  for (int i = 0; i < 5000 && !completed; ++i) {
+    doc.poll_background_scan(true);
+    completed = doc.line_index_complete();
+    if (!completed)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  REQUIRE(completed);
+  CHECK(doc.line_index_scanned_bytes() == text.size());
+  CHECK(doc.line_count() == shadow::lines(text));
+  CHECK(compare(doc, text));
+
+  // An edit while a scan is running invalidates that result; a later scan
+  // still reaches a correct complete index.
+  Document doc2;
+  doc2.open_mapped(blob.file, 64);
+  doc2.poll_background_scan(true); // start a raw-mapping scan
+  doc2.insert(0, "XYZ");           // makes the raw mapping stale
+  text.insert(0, "XYZ");
+  // Give the stale result time to arrive; it must be discarded, and no new
+  // raw-mapping scan may start after an edit.
+  for (int i = 0; i < 100; ++i) {
+    doc2.poll_background_scan(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  CHECK_FALSE(doc2.line_index_complete()); // nothing merged
+  // The on-demand index (rope, not the raw file) is still exact.
+  CHECK(doc2.line_count() == shadow::lines(text));
+  CHECK(doc2.line_index_complete());
+  CHECK(compare(doc2, text));
 }

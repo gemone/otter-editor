@@ -72,7 +72,10 @@ private:
   // Mark every entry stale without touching the scroll position.
   void invalidate_all();
 
-  std::size_t max_first() const;
+  // Pull first_line_ back when the window's last row does not exist
+  // (edits/scrolls past EOF). Uses line_exists, not the total, so a streamed
+  // document never scans more than the window needs.
+  void clamp_window_end();
 
   const document::Document &doc_;
   std::size_t base_ = 0; // line number of entries_[0]

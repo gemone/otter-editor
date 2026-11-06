@@ -6,8 +6,10 @@
 #include <doctest/doctest.h>
 
 #include "document/document.h"
+#include "mapped_blob.h"
 #include "syntax/syntax.h"
 
+#include <cstdlib>
 #include <string>
 
 using otter::document::Document;
@@ -24,6 +26,15 @@ const char *kCSource = "#include <stdio.h>\n"
                        "  if (argc > 1) { printf(\"%s\\n\", msg); }\n"
                        "  return 0;\n"
                        "}\n";
+
+// Every JSON token class: keys, string/number/literal values.
+const char *kJson = "{\n"
+                    "  \"name\": \"otter\",\n"
+                    "  \"count\": 42,\n"
+                    "  \"ratio\": 1.5e3,\n"
+                    "  \"enabled\": true,\n"
+                    "  \"missing\": null\n"
+                    "}\n";
 
 } // namespace
 
@@ -66,6 +77,37 @@ TEST_CASE("incremental edits through the change listener") {
   auto [s2, e2] = engine.root_range();
   CHECK(s2 == 0);
   CHECK(e2 == doc.byte_length());
+}
+
+TEST_CASE("cpp grammar parses and highlights") {
+  Document doc;
+  doc.insert(0, "#include <cstdio>\nint main() { return 0; }\n");
+  Syntax_engine engine;
+  REQUIRE(engine.open("cpp", doc));
+  CHECK(engine.active());
+  const auto spans = engine.highlight_spans(0, doc.byte_length());
+  CHECK(!spans.empty());
+}
+
+TEST_CASE("package grammars parse and highlight") {
+  struct Sample {
+    const char *language;
+    const char *text;
+  };
+  const Sample samples[] = {
+      {"python", "def greet(name):\n    return f\"hi {name}\"\n"},
+      {"rust", "fn main() { let x = 42; println!(\"{}\", x); }\n"},
+      {"javascript", "const x = 1; function f(a) { return a + x; }\n"},
+      {"go", "package main\nfunc main() { x := 42; _ = x }\n"},
+  };
+  for (const Sample &sample : samples) {
+    Document doc;
+    doc.insert(0, sample.text);
+    Syntax_engine engine;
+    REQUIRE(engine.open(sample.language, doc));
+    CHECK(engine.active());
+    CHECK(!engine.highlight_spans(0, doc.byte_length()).empty());
+  }
 }
 
 TEST_CASE("lua grammar parses") {
@@ -155,6 +197,198 @@ TEST_CASE("language_for_path maps extensions") {
   CHECK(language_for_path("a.cpp") == "cpp");
   CHECK(language_for_path("a.hpp") == "cpp");
   CHECK(language_for_path("a.lua") == "lua");
-  CHECK(language_for_path("a.rs") == "");
+  CHECK(language_for_path("a.json") == "json");
+  CHECK(language_for_path("a.py") == "python");
+  CHECK(language_for_path("a.pyi") == "python");
+  CHECK(language_for_path("a.rs") == "rust");
+  CHECK(language_for_path("a.js") == "javascript");
+  CHECK(language_for_path("a.jsx") == "javascript");
+  CHECK(language_for_path("a.mjs") == "javascript");
+  CHECK(language_for_path("a.cjs") == "javascript");
+  CHECK(language_for_path("a.go") == "go");
+  CHECK(language_for_path("a.txt") == "");
   CHECK(language_for_path("noext") == "");
+}
+
+TEST_CASE("streamed documents parse only the viewport window") {
+  std::string text;
+  for (int i = 0; i < 20000; ++i) {
+    text += "int value_";
+    text += std::to_string(i);
+    text += " = ";
+    text += std::to_string(i);
+    text += ";\n";
+  }
+  auto blob = otter::test::make_blob("otter_syntax_window.c", text);
+  Document doc;
+  doc.open_mapped(blob.file, 4096);
+
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+  CHECK(engine.active());
+  // no whole-file parse at open: the first ensure_window does the work
+  CHECK(engine.root_range() == std::pair<std::size_t, std::size_t>{0, 0});
+
+  engine.ensure_window(0, 2000, doc);
+  const auto [start, end] = engine.root_range();
+  CHECK(start <= 2000);
+  CHECK(end > 2000);
+  CHECK(!engine.highlight_spans(0, 2000).empty());
+
+  // Far outside the parsed window there are no spans (and none are
+  // fabricated from a stale tree).
+  CHECK(engine.highlight_spans(end + 100000, end + 200000).empty());
+
+  // Moving the viewport re-windows around the new position.
+  const std::size_t mid = doc.byte_length() / 2;
+  engine.ensure_window(mid, mid + 1000, doc);
+  const auto [mid_start, mid_end] = engine.root_range();
+  CHECK(mid_start <= mid);
+  CHECK(mid_end >= mid + 1000);
+  CHECK(!engine.highlight_spans(mid, mid + 1000).empty());
+
+  // An edit inside the window folds incrementally; the visible range keeps
+  // its highlighting.
+  doc.set_change_listener(
+      [&](const otter::document::Change &c) { engine.consume(c, doc); });
+  doc.insert(mid, "int inserted = 1;\n");
+  engine.ensure_window(mid, mid + 1000, doc);
+  CHECK(!engine.highlight_spans(mid, mid + 1000).empty());
+}
+
+TEST_CASE("a window inside one very long line stays bounded") {
+  // A single line larger than the parse margin must not pull the whole
+  // line into the window (that parse would block the frame).
+  std::string text;
+  text.reserve(7 * 1024 * 1024);
+  for (int i = 0; text.size() < 6u * 1024 * 1024; ++i) {
+    text += "int v";
+    text += std::to_string(i);
+    text += " = ";
+    text += std::to_string(i);
+    text += "; ";
+  }
+  auto blob = otter::test::make_blob("otter_syntax_longline.c", text);
+  Document doc;
+  doc.open_mapped(blob.file, 4096);
+  REQUIRE(doc.streaming());
+
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+
+  constexpr std::size_t kMargin = 1024 * 1024;
+  const std::size_t mid = doc.byte_length() / 2;
+  engine.ensure_window(mid, mid + 1000, doc);
+  const auto [start, end] = engine.root_range();
+  CHECK(start >= mid - kMargin);
+  CHECK(start <= mid);
+  CHECK(end >= mid + 1000);
+  CHECK(end <= mid + 1000 + kMargin);
+}
+
+TEST_CASE("json highlights strings, numbers and literals") {
+  Document doc;
+  doc.insert(0, kJson);
+  Syntax_engine engine;
+  REQUIRE(engine.open("json", doc));
+  CHECK(engine.active());
+
+  const auto [start, end] = engine.root_range();
+  CHECK(start == 0);
+  CHECK(end == doc.byte_length());
+
+  const std::string_view text = kJson;
+  const auto spans = engine.highlight_spans(0, doc.byte_length());
+  REQUIRE(!spans.empty());
+  for (std::size_t i = 0; i + 1 < spans.size(); ++i)
+    CHECK(spans[i].end_byte <= spans[i + 1].start_byte);
+
+  auto scope_of = [&](std::string_view token) {
+    for (const auto &sp : spans)
+      if (text.substr(sp.start_byte, sp.end_byte - sp.start_byte) == token)
+        return std::string_view(sp.scope);
+    return std::string_view{};
+  };
+  CHECK(scope_of("\"otter\"").find("string") != std::string_view::npos);
+  CHECK(scope_of("\"name\"").find("string") != std::string_view::npos);
+  CHECK(scope_of("42").find("number") != std::string_view::npos);
+  CHECK(scope_of("1.5e3").find("number") != std::string_view::npos);
+  CHECK(scope_of("true").find("constant") != std::string_view::npos);
+  CHECK(scope_of("null").find("constant") != std::string_view::npos);
+}
+
+TEST_CASE("streamed json parses and highlights only the viewport window") {
+  std::string text = "[\n";
+  for (int i = 0; i < 30000; ++i) {
+    text += "  {\"id\": ";
+    text += std::to_string(i);
+    text += ", \"name\": \"item-";
+    text += std::to_string(i);
+    text += "\", \"ok\": true},\n";
+  }
+  text += "  {\"id\": -1}\n]\n";
+  auto blob = otter::test::make_blob("otter_syntax_window.json", text);
+  Document doc;
+  doc.open_mapped(blob.file, 4096);
+
+  Syntax_engine engine;
+  REQUIRE(engine.open("json", doc));
+  CHECK(engine.active());
+  // no whole-file parse at open; the first ensure_window does the work
+  CHECK(engine.root_range() == std::pair<std::size_t, std::size_t>{0, 0});
+
+  const std::size_t mid = doc.byte_length() / 2;
+  engine.ensure_window(mid, mid + 4000, doc);
+  const auto [start, end] = engine.root_range();
+  CHECK(start <= mid);
+  CHECK(end >= mid + 4000);
+
+  // The mid-window sits inside the array: object fields highlight.
+  bool saw_string = false, saw_number = false, saw_constant = false;
+  for (const auto &sp : engine.highlight_spans(mid, mid + 4000)) {
+    const std::string_view scope = sp.scope;
+    saw_string = saw_string || scope.find("string") != std::string_view::npos;
+    saw_number = saw_number || scope.find("number") != std::string_view::npos;
+    saw_constant =
+        saw_constant || scope.find("constant") != std::string_view::npos;
+  }
+  CHECK(saw_string);
+  CHECK(saw_number);
+  CHECK(saw_constant);
+  CHECK(engine.highlight_spans(end + 100000, end + 200000).empty());
+}
+
+// Opt-in on a real large file: OTTER_BIG_JSON=/path/to/huge.json test_syntax
+// exercises the mmap skeleton + viewport-window parse on a multi-MB input.
+TEST_CASE("big json file highlights the viewport window") {
+  const char *path = std::getenv("OTTER_BIG_JSON");
+  if (!path)
+    return; // opt-in: no fixture in the repository
+
+  auto opened = otter::platform::Mapped_file::open(path);
+  REQUIRE(opened.has_value());
+  auto file =
+      std::make_shared<const otter::platform::Mapped_file>(std::move(*opened));
+  Document doc;
+  doc.open_mapped(file, 64 * 1024 * 1024);
+  CHECK(doc.streaming());
+
+  Syntax_engine engine;
+  REQUIRE(engine.open("json", doc));
+  const std::size_t mid = doc.byte_length() / 2;
+  engine.ensure_window(mid, mid + 4000, doc);
+  const auto [start, end] = engine.root_range();
+  CHECK(start <= mid);
+  CHECK(end >= mid + 4000);
+
+  bool saw_string = false, saw_number = false;
+  for (const auto &sp : engine.highlight_spans(mid, mid + 4000)) {
+    saw_string =
+        saw_string || sp.scope.find("string") != std::string_view::npos;
+    saw_number =
+        saw_number || sp.scope.find("number") != std::string_view::npos;
+  }
+  CHECK(saw_string);
+  CHECK(saw_number);
+  CHECK(engine.highlight_spans(end + 100000, end + 200000).empty());
 }

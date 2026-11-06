@@ -10,6 +10,16 @@ function manifest()
                .grammar_manifest()
 end
 
+local function highlight_query(target, lang)
+    local pkg = target:pkgs()["tree-sitter-" .. lang]
+    if not pkg then
+        return nil
+    end
+    local q = path.join(pkg:installdir(), "share", "tree-sitter", "queries",
+                        lang, "highlights.scm")
+    return os.isfile(q) and q or nil
+end
+
 function ship_grammars(target)
     local parent = path.directory(target:targetdir()) -- strip binary dir
     local gramdir = path.join(parent, "grammars")
@@ -18,16 +28,21 @@ function ship_grammars(target)
     end
     for _, g in ipairs(manifest()) do
         local lang = g.name
-        local pkg = target:pkgs()["tree-sitter-" .. lang]
-        if pkg then
-            local q = path.join(pkg:installdir(), "share", "tree-sitter",
-                                "queries", lang, "highlights.scm")
-            if os.isfile(q) then
-                local dest = path.join(target:targetdir(), "runtime",
-                                       "queries", lang)
-                os.mkdir(dest)
-                os.cp(q, dest)
+        local q = highlight_query(target, lang)
+        if q then
+            local content = io.readfile(q) or ""
+            if g.inherits then
+                -- Helix's `inherits:` convention: a grammar whose query
+                -- only adds its own keywords is prepended by its parent's.
+                local base = highlight_query(target, g.inherits)
+                if base then
+                    content = (io.readfile(base) or "") .. "\n" .. content
+                end
             end
+            local dest = path.join(target:targetdir(), "runtime",
+                                   "queries", lang)
+            os.mkdir(dest)
+            io.writefile(path.join(dest, "highlights.scm"), content)
         end
     end
 end

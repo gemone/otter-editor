@@ -37,12 +37,8 @@ std::vector<std::filesystem::path> candidate_roots(const char *env_name) {
   std::vector<std::filesystem::path> roots;
   if (auto env = platform::env_var(env_name))
     roots.emplace_back(*env);
-#ifndef _WIN32
-  std::error_code ec;
-  const auto exe = std::filesystem::canonical("/proc/self/exe", ec);
-  if (!ec)
-    roots.push_back(exe.parent_path());
-#endif
+  if (auto exe_dir = platform::executable_dir(); !exe_dir.empty())
+    roots.push_back(std::move(exe_dir));
   // a deleted cwd makes current_path throw; the other roots still serve
   std::error_code cwd_ec;
   const auto cwd = std::filesystem::current_path(cwd_ec);
@@ -190,6 +186,14 @@ Result<void> Syntax_engine::open(std::string_view lang,
     return std::unexpected(Error{Error_code::parser_failed, std::string(lang),
                                  "ts_parser_set_language"});
   }
+  if (doc.streaming()) {
+    // No whole-file parse: the first draw's ensure_window parses the
+    // viewport window instead.
+    windowed_ = true;
+    window_valid_ = false;
+    load_query(lang); // optional: highlighting degrades alone
+    return {};
+  }
   tree_ = parse(doc, nullptr);
   load_query(lang); // optional: highlighting degrades alone
   if (!active())
@@ -208,6 +212,10 @@ void Syntax_engine::close() {
     query_ = nullptr;
   }
   capture_names_.clear();
+  windowed_ = false;
+  window_valid_ = false;
+  window_start_byte_ = 0;
+  window_end_byte_ = 0;
   ++generation_; // cached spans belonged to the old tree/query
 }
 
@@ -215,6 +223,26 @@ void Syntax_engine::consume(const document::Change &c,
                             const document::Document &doc) {
   if (!active())
     return;
+
+  if (windowed_) {
+    // Windowed trees only know their window. An edit after it leaves the
+    // parsed bytes untouched; an edit before or across it shifts/breaks
+    // them and the next ensure_window reparses. An edit inside is folded
+    // in-place; the byte window stays fixed (the margins absorb the shift).
+    if (!window_valid_ || tree_ == nullptr)
+      return;
+    const std::size_t change_end = c.byte_offset + c.old_len;
+    if (c.byte_offset >= window_end_byte_)
+      return;
+    if (c.byte_offset < window_start_byte_ || change_end > window_end_byte_ ||
+        window_end_byte_ > doc.byte_length()) {
+      ts_tree_delete(tree_);
+      tree_ = nullptr;
+      window_valid_ = false;
+      ++generation_;
+      return;
+    }
+  }
 
   // Points: rows + byte columns (exactly what the document provides).
   const auto start = doc.offset_to_line_col(c.byte_offset);
@@ -247,29 +275,80 @@ void Syntax_engine::consume(const document::Change &c,
 }
 
 TSTree *Syntax_engine::parse(const document::Document &doc, TSTree *old) {
-  // Read callback: serve the rope in 4KB chunks — no full-text copy per
-  // edit; the returned pointer only has to live until the next call.
+  // Read callback: a stable view into the mapped/heap leaf — no copy. The
+  // pointer only has to live until the next callback (synchronous parse).
   struct Payload {
     const document::Document *doc;
-    std::string *chunk;
-  } payload{&doc, &chunk_};
+  } payload{&doc};
 
   const auto read = [](void *p, uint32_t byte_index, TSPoint,
                        uint32_t *bytes_read) -> const char * {
-    auto *pl = static_cast<Payload *>(p);
-    const std::size_t len = pl->doc->byte_length();
-    if (byte_index >= len) {
-      *bytes_read = 0;
-      return "";
-    }
-    const std::size_t n = std::min<std::size_t>(4096, len - byte_index);
-    pl->chunk->assign(pl->doc->text_in_range(byte_index, byte_index + n));
-    *bytes_read = static_cast<uint32_t>(n);
-    return pl->chunk->data();
+    const auto *pl = static_cast<Payload *>(p);
+    const std::string_view view = pl->doc->view_at(byte_index);
+    *bytes_read = static_cast<uint32_t>(view.size());
+    return view.empty() ? "" : view.data();
   };
 
   TSInput input{&payload, read, TSInputEncodingUTF8};
   return ts_parser_parse(parser_, old, input);
+}
+
+void Syntax_engine::ensure_window(std::size_t first_byte, std::size_t last_byte,
+                                  const document::Document &doc) {
+  if (!windowed_ || parser_ == nullptr || !query_)
+    return;
+  if (window_valid_ && tree_ != nullptr && first_byte >= window_start_byte_ &&
+      last_byte <= window_end_byte_)
+    return;
+
+  constexpr std::size_t kMargin = 1024 * 1024; // bytes around the viewport
+  const std::size_t length = doc.byte_length();
+  std::size_t start = first_byte > kMargin ? first_byte - kMargin : 0;
+  std::size_t end = std::min(length, last_byte + kMargin);
+  // Whole lines at the boundaries (statements parse better); EOF ends at
+  // the document end. A single line longer than the margin must not grow
+  // the window past it: parsing a multi-GiB line would stall the frame.
+  const std::size_t line_start =
+      doc.byte_offset_of_line(doc.offset_to_line_col(start).first);
+  if (start - line_start <= kMargin)
+    start = line_start;
+  const std::size_t end_line = doc.offset_to_line_col(end).first;
+  const std::size_t next_line = doc.line_exists(end_line + 1)
+                                    ? doc.byte_offset_of_line(end_line + 1)
+                                    : length;
+  if (next_line - end <= kMargin)
+    end = next_line;
+  if (end <= start) {
+    window_valid_ = false;
+    return;
+  }
+  // tree-sitter addresses bytes with uint32; windows beyond 4 GiB are not
+  // representable (highlighting is skipped there).
+  if (end > 0xFFFFFFFFull) {
+    window_valid_ = false;
+    return;
+  }
+
+  if (tree_ != nullptr) {
+    ts_tree_delete(tree_);
+    tree_ = nullptr;
+  }
+  const auto sp = doc.offset_to_line_col(start);
+  const auto ep = doc.offset_to_line_col(end);
+  const TSRange range{TSPoint{static_cast<uint32_t>(sp.first),
+                              static_cast<uint32_t>(sp.second)},
+                      TSPoint{static_cast<uint32_t>(ep.first),
+                              static_cast<uint32_t>(ep.second)},
+                      static_cast<uint32_t>(start), static_cast<uint32_t>(end)};
+  if (!ts_parser_set_included_ranges(parser_, &range, 1)) {
+    window_valid_ = false;
+    return;
+  }
+  tree_ = parse(doc, nullptr);
+  window_start_byte_ = start;
+  window_end_byte_ = end;
+  window_valid_ = tree_ != nullptr;
+  ++generation_;
 }
 
 std::pair<std::size_t, std::size_t> Syntax_engine::root_range() const {
@@ -281,11 +360,16 @@ std::pair<std::size_t, std::size_t> Syntax_engine::root_range() const {
 
 bool Syntax_engine::load_query(std::string_view lang) {
   const auto path = find_runtime_query(lang);
-  if (!path)
+  if (!path) {
+    std::fprintf(stderr, "syntax: no highlight query for %.*s\n",
+                 static_cast<int>(lang.size()), lang.data());
     return false;
+  }
   std::ifstream in(*path);
-  if (!in)
+  if (!in) {
+    std::fprintf(stderr, "syntax: cannot read %s\n", path->c_str());
     return false;
+  }
   std::ostringstream buffer;
   buffer << in.rdbuf();
   query_source_ = buffer.str();
@@ -295,8 +379,14 @@ bool Syntax_engine::load_query(std::string_view lang) {
   query_ = ts_query_new(grammar_.language(), query_source_.c_str(),
                         static_cast<uint32_t>(query_source_.size()),
                         &err_offset, &err_type);
-  if (!query_)
+  if (!query_) {
+    std::fprintf(stderr,
+                 "syntax: %.*s highlight query failed (type %d, "
+                 "offset %u)\n",
+                 static_cast<int>(lang.size()), lang.data(),
+                 static_cast<int>(err_type), err_offset);
     return false;
+  }
 
   // capture names are query-owned; collect them once instead of per frame
   const uint32_t captures = ts_query_capture_count(query_);
@@ -314,6 +404,12 @@ std::vector<Span> Syntax_engine::highlight_spans(std::size_t from,
                                                  std::size_t to) {
   if (!query_ || !tree_ || from >= to)
     return {};
+  if (windowed_) {
+    from = std::max(from, window_start_byte_);
+    to = std::min(to, window_end_byte_);
+    if (from >= to)
+      return {};
+  }
 
   // memoized with over-fetch: while the tree is unchanged (wheel ticks,
   // window events), a request inside the cached range is a slice, not a

@@ -91,10 +91,19 @@ public:
                                   const document::Document &doc);
   void close();
 
-  bool active() const { return parser_ != nullptr && tree_ != nullptr; }
+  bool active() const {
+    return parser_ != nullptr && (tree_ != nullptr || windowed_);
+  }
 
   // Fold one document change into the tree: ts_tree_edit + reparse.
   void consume(const document::Change &change, const document::Document &doc);
+
+  // Streaming documents parse only a window around the viewport (a whole-
+  // file parse of a 1GB buffer is not an option). Called once per frame
+  // before highlight_spans; re-windows (full window parse) only when the
+  // visible byte range leaves the current window.
+  void ensure_window(std::size_t first_byte, std::size_t last_byte,
+                     const document::Document &doc);
 
   // Byte range of the root node (== document span while healthy).
   std::pair<std::size_t, std::size_t> root_range() const;
@@ -116,7 +125,13 @@ private:
   TSQuery *query_ = nullptr;
   TSQueryCursor *cursor_ = nullptr;
   std::string query_source_; // must outlive the TSQuery
-  std::string chunk_;        // read-callback buffer (no full-text copy)
+  // Windowed parsing (streaming documents). window_valid_ means tree_ was
+  // parsed over [window_start_byte_, window_end_byte_); an edit outside
+  // that range drops the tree and the next ensure_window reparses.
+  bool windowed_ = false;
+  bool window_valid_ = false;
+  std::size_t window_start_byte_ = 0;
+  std::size_t window_end_byte_ = 0;
   // Capture names are query-owned and live as long as query_; collected
   // once per query instead of per frame.
   std::vector<std::string_view> capture_names_;

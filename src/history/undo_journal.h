@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "history/anchor.h"
 #include "history/manifest.h"
 #include "history/record.h"
 #include "history/transaction.h"
@@ -40,16 +41,25 @@ namespace otter::history {
 struct Entry_info {
   std::size_t cursor_before = 0;
   std::size_t cursor_after = 0;
+  std::uint64_t parent_seq = 0;
+  std::string tag;
 };
 
 class UndoJournal {
 public:
   // Open (or create) the journal for a document. `dir` empty = memory
-  // mode. `doc_hash` is the SHA-256 of the file content the caller just
-  // loaded; a mismatch with the manifest's base anchor means the history
-  // belongs to another document state and the directory starts over.
+  // mode. `doc_hash` is an opaque content string (tests / plain anchors);
+  // a mismatch with the manifest's base anchor means the history belongs
+  // to another document state and the directory starts over.
   static Result<std::unique_ptr<UndoJournal>> open(const std::string &dir,
                                                    std::string_view doc_hash);
+
+  // Open with the layered anchor check: a metadata match restores without
+  // hashing; otherwise the persisted block hashes are verified against
+  // `witness` (required blocks + random samples). A refused anchor starts
+  // a fresh journal and reports anchor_discarded().
+  static Result<std::unique_ptr<UndoJournal>>
+  open(const std::string &dir, const Anchor_witness &witness);
   ~UndoJournal();
 
   UndoJournal(const UndoJournal &) = delete;
@@ -70,10 +80,20 @@ public:
   // journal's lifetime (the on-disk tail may already be torn).
   bool write_failed() const { return write_failed_; }
 
+  // True when the base was accepted by Layer 2 rather than the O(1)
+  // metadata check (the file changed but the checked blocks matched).
+  bool weak_base() const { return weak_base_; }
+  // True when an existing anchor failed verification and the journal was
+  // reset to the current disk content. The caller surfaces a notice.
+  bool anchor_discarded() const { return anchor_discarded_; }
+
   bool can_undo() const;
   bool can_redo() const;
   bool undo(document::Document &doc);
   bool redo(document::Document &doc);
+  // The seqs redo would walk, nearest first at the BACK (redo() pops the
+  // back). The Editor uses it to replay a whole coalesced typing run.
+  const std::vector<std::uint64_t> &redo_path() const { return redo_path_; }
   Result<void> jump_to(std::uint64_t seq, document::Document &doc);
 
   // The document was just loaded at the base state; move it to head by
@@ -82,8 +102,12 @@ public:
   Result<void> restore_to_head(document::Document &doc);
 
   // The content just written to disk: anchor the history to it
-  // (base_seq = head, base_doc_hash = doc_hash) and checkpoint.
+  // (base_seq = head) and checkpoint.
   Result<void> mark_saved(std::string_view doc_hash);
+  Result<void> mark_saved(const Save_anchor &anchor);
+  // Async save: the written bytes correspond to the head captured when the
+  // save started; edits may have moved the head while the write ran.
+  Result<void> mark_saved(const Save_anchor &anchor, std::uint64_t base_seq);
 
   // The buffer's unsaved edits are being abandoned (quit_forget): move the
   // head back to the save anchor, clear the redo path and persist that
@@ -102,12 +126,23 @@ public:
   // The buffer now belongs to a new path: anchor the saved content, then
   // move the journal directory (a RAM journal is written to disk instead).
   Result<void> move_to(const std::string &new_dir, std::string_view doc_hash);
+  Result<void> move_to(const std::string &new_dir, const Save_anchor &anchor);
+  Result<void> move_to(const std::string &new_dir, const Save_anchor &anchor,
+                       std::uint64_t base_seq);
 
   // Auto-checkpoint trigger (records appended since the last checkpoint).
   void set_checkpoint_threshold(std::size_t records);
 
 private:
   UndoJournal() = default;
+
+  // Shared open scaffold: dir/doc_id setup, lock, and manifest read. The
+  // two anchors differ only in how they judge the loaded manifest.
+  struct Open_scaffold {
+    std::unique_ptr<UndoJournal> journal;
+    std::optional<Manifest> manifest;
+  };
+  static Result<Open_scaffold> open_scaffold(const std::string &dir);
 
   struct Entry {
     std::uint64_t parent_seq = 0;
@@ -136,10 +171,22 @@ private:
                                 std::string &name);
   Result<void> migrate_to(const std::string &new_dir,
                           std::string_view doc_hash);
+  Result<void> migrate_to(const std::string &new_dir,
+                          const Save_anchor &anchor);
+  Result<void> migrate_to(const std::string &new_dir, const Save_anchor &anchor,
+                          std::uint64_t base_seq);
   Result<void> prepare_target(const std::string &dir,
                               platform::File_lock &target_lock);
   Result<void> load_existing(const Manifest &manifest);
   Result<void> initialize_fresh(std::string_view doc_hash);
+  Result<void> initialize_fresh(const platform::File_metadata &meta);
+
+  // Anchor helpers: write the block file, update the in-memory anchor, and
+  // judge an existing manifest against the caller's witness.
+  Result<void> apply_anchor(const Save_anchor &anchor);
+  bool anchor_matches(const Manifest &manifest, const Anchor_witness &witness);
+  Result<void> relocate_to(const std::string &new_dir);
+  Result<void> begin_migration(const std::string &new_dir);
   Result<void> open_active_wal();
   void remove_stale_files();
   std::string path_of(std::string_view name) const;
@@ -149,6 +196,13 @@ private:
   bool write_failed_ = false;
   std::string doc_id_;
   std::string base_doc_hash_;
+  platform::File_metadata base_meta_;
+  std::uint64_t base_block_size_ = 0;
+  std::uint64_t base_block_count_ = 0;
+  std::string base_blocks_file_;
+  std::string base_blocks_digest_;
+  bool weak_base_ = false;
+  bool anchor_discarded_ = false;
   std::uint64_t generation_ = 1;
   std::uint64_t base_seq_ = 0;
   std::uint64_t head_seq_ = 0;

@@ -7,6 +7,8 @@
 
 #include "document/document.h"
 #include "env_helper.h"
+#include "file/file.h"
+#include "history/blake3.h"
 #include "history/crc32.h"
 #include "history/manifest.h"
 #include "history/record.h"
@@ -14,6 +16,7 @@
 #include "history/transaction.h"
 #include "history/undo_journal.h"
 #include "history_helpers.h"
+#include "platform/config.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -27,6 +30,7 @@
 using namespace otter::history;
 using namespace otter::test;
 using otter::document::Document;
+using otter::platform::File_metadata;
 
 namespace {
 
@@ -53,6 +57,376 @@ TEST_CASE("crc32 and sha256: known vectors") {
                           "27ae41e4649b934ca495991b7852b855");
   CHECK(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223"
                              "b00361a396177a9cb410ff61f20015ad");
+}
+
+TEST_CASE("blake3: known vectors and incremental equality") {
+  CHECK(blake3_hex("") == "af1349b9f5f9a1a6a0404dea36dcc949"
+                          "9bcb25c9adc112b7cc9a93cae41f3262");
+  CHECK(blake3_hex("abc") == "6437b3ac38465133ffb63b75273a8db5"
+                             "48c558465d79db03fd359c6cd5bd9d85");
+
+  // the official 1024-byte vector: input[i] = i % 251
+  std::string pattern(1024, '\0');
+  for (std::size_t i = 0; i < pattern.size(); ++i)
+    pattern[i] = static_cast<char>(i % 251);
+  CHECK(blake3_hex(pattern) == "42214739f095a406f3fc83deb889744a"
+                               "c00df831c10daa55189b5d121c855af7");
+
+  Blake3 incremental;
+  for (std::size_t i = 0; i < pattern.size(); i += 7)
+    incremental.update(std::string_view(pattern).substr(i, 7));
+  CHECK(incremental.hex() == blake3_hex(pattern));
+  // digest() is non-mutating: taking it twice, or updating after it, works
+  CHECK(incremental.digest() == incremental.digest());
+}
+
+TEST_CASE("block hashes: 4 MiB boundaries and chunk-size independence") {
+  {
+    Block_hash_builder empty;
+    CHECK(empty.finish().empty());
+  }
+
+  const auto block = static_cast<std::size_t>(hash_block_size);
+  std::string big(block + 1, 'a');
+  big[block] = 'z';
+
+  Block_hash_builder whole;
+  whole.update(big);
+  const auto &blocks = whole.finish();
+  REQUIRE(blocks.size() == 2);
+  CHECK(blocks[0] == blake3(std::as_bytes(std::span(big.data(), block))));
+  CHECK(blocks[1] == blake3(std::as_bytes(std::span(big.data() + block, 1))));
+
+  // exactly two blocks: no trailing empty block
+  std::string even(2 * block, 'q');
+  Block_hash_builder exact;
+  exact.update(even);
+  CHECK(exact.finish().size() == 2);
+
+  // the same bytes fed in different chunk sizes produce the same blocks
+  Block_hash_builder one_mib;
+  for (std::size_t i = 0; i < big.size(); i += 1024 * 1024)
+    one_mib.update(std::string_view(big).substr(i, 1024 * 1024));
+  Block_hash_builder three_mib;
+  for (std::size_t i = 0; i < big.size(); i += 3 * 1024 * 1024)
+    three_mib.update(std::string_view(big).substr(i, 3 * 1024 * 1024));
+  CHECK(one_mib.finish() == three_mib.finish());
+}
+
+namespace {
+
+std::vector<Block_digest> content_blocks(const Document &doc) {
+  Block_hash_builder builder;
+  doc.for_each_span(0, doc.byte_length(),
+                    [&](std::size_t, std::string_view chunk) {
+                      builder.update(chunk);
+                      return true;
+                    });
+  return builder.finish();
+}
+
+// `wrong` flips the digest of one block (simulating an external edit).
+Anchor_witness make_witness(const File_metadata &meta,
+                            const std::vector<Block_digest> &blocks,
+                            std::size_t *calls = nullptr,
+                            std::size_t wrong = static_cast<std::size_t>(-1)) {
+  Anchor_witness witness;
+  witness.meta = meta;
+  witness.block_hash = [&blocks, calls, wrong](std::uint64_t index,
+                                               Block_digest &out) {
+    if (calls)
+      ++*calls;
+    if (index >= blocks.size())
+      return false;
+    out = blocks[index];
+    if (index == wrong)
+      out[0] ^= std::byte{0xff};
+    return true;
+  };
+  return witness;
+}
+
+} // namespace
+
+TEST_CASE("anchor: metadata match restores without hashing") {
+  const std::string dir = fresh_temp_dir("otter_anchor_meta");
+  const std::string text = "hello anchor";
+  Document doc;
+  doc.insert(0, text);
+  const File_metadata meta{text.size(), 111, "dev:42"};
+  const auto blocks = content_blocks(doc);
+
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, blocks));
+    REQUIRE(opened);
+    Transaction txn;
+    txn.changes = {{0, "", "x"}};
+    (void)(*opened)->record(std::move(txn));
+    Save_anchor anchor;
+    anchor.meta = meta;
+    anchor.blocks = blocks;
+    REQUIRE((*opened)->mark_saved(anchor).has_value());
+  }
+
+  std::size_t calls = 0;
+  {
+    auto reopened = UndoJournal::open(dir, make_witness(meta, blocks, &calls));
+    REQUIRE(reopened);
+    CHECK((*reopened)->entry_count() == 1);
+    CHECK(calls == 0); // Layer 1 hit: the block callback never ran
+    CHECK_FALSE((*reopened)->weak_base());
+    CHECK_FALSE((*reopened)->anchor_discarded());
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: a fresh never-saved journal matches the file identity") {
+  const std::string dir = fresh_temp_dir("otter_anchor_fresh");
+  const File_metadata meta{12, 444, "dev:11"};
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, {}));
+    REQUIRE(opened);
+    CHECK((*opened)->entry_count() == 0);
+    // no edits and no mark_saved: the journal carries the file identity only
+  }
+  {
+    auto reopened = UndoJournal::open(dir, make_witness(meta, {}));
+    REQUIRE(reopened);
+    CHECK_FALSE((*reopened)->anchor_discarded());
+    CHECK((*reopened)->entry_count() == 0);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: a tail appended past the last block is refused") {
+  const std::string dir = fresh_temp_dir("otter_anchor_tail");
+  const auto block = static_cast<std::size_t>(hash_block_size);
+  const std::string text(block, 'a'); // exactly one block
+  Document doc;
+  doc.insert(0, text);
+  const File_metadata meta{text.size(), 555, "dev:12"};
+  const auto blocks = content_blocks(doc);
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, blocks));
+    REQUIRE(opened);
+    Save_anchor anchor;
+    anchor.meta = meta;
+    anchor.blocks = blocks;
+    REQUIRE((*opened)->mark_saved(anchor).has_value());
+  }
+
+  File_metadata appended = meta;
+  appended.size += 1; // a tail no block hash covers
+  appended.mtime_ns += 1;
+  {
+    auto refused = UndoJournal::open(dir, make_witness(appended, blocks));
+    REQUIRE(refused);
+    CHECK((*refused)->anchor_discarded());
+    CHECK((*refused)->entry_count() == 0);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: a failed blocks write keeps the previous base seq") {
+  const std::string dir = fresh_temp_dir("otter_anchor_apply_fail");
+  const std::string text = "apply anchor failure";
+  Document doc;
+  doc.insert(0, text);
+  const File_metadata meta{text.size(), 666, "dev:13"};
+  const auto blocks = content_blocks(doc);
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, blocks));
+    REQUIRE(opened);
+    Save_anchor anchor;
+    anchor.meta = meta;
+    anchor.blocks = blocks;
+    REQUIRE((*opened)->mark_saved(anchor, 1).has_value());
+    REQUIRE((*opened)->base_seq() == 1);
+
+    // A directory where the blocks temp file must go fails the write.
+    std::error_code ec;
+    REQUIRE(std::filesystem::create_directory(
+        (std::filesystem::path(dir) / "blocks-000002.bin.tmp").string(), ec));
+    REQUIRE_FALSE(ec);
+
+    CHECK_FALSE((*opened)->mark_saved(anchor, 2).has_value());
+    CHECK((*opened)->base_seq() == 1);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: a failed checkpoint keeps a reused blocks file") {
+  const std::string dir = fresh_temp_dir("otter_anchor_ckpt_fail");
+  const std::string text = "checkpoint failure";
+  Document doc;
+  doc.insert(0, text);
+  const File_metadata meta{text.size(), 777, "dev:14"};
+  const auto blocks = content_blocks(doc);
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, blocks));
+    REQUIRE(opened);
+    Save_anchor anchor;
+    anchor.meta = meta;
+    anchor.blocks = blocks;
+    REQUIRE((*opened)->mark_saved(anchor, 1).has_value());
+    const std::string blocks_file =
+        (std::filesystem::path(dir) / "blocks-000001.bin").string();
+    REQUIRE(std::filesystem::exists(blocks_file));
+
+    // The manifest temp file cannot be created, so the checkpoint fails.
+    std::error_code ec;
+    REQUIRE(std::filesystem::create_directory(
+        (std::filesystem::path(dir) / "manifest.json.tmp").string(), ec));
+    REQUIRE_FALSE(ec);
+
+    // Re-saving at the same base seq reuses the blocks file name; the failed
+    // rollback must not delete it (the on-disk manifest still points at it).
+    CHECK_FALSE((*opened)->mark_saved(anchor, 1).has_value());
+    CHECK((*opened)->base_seq() == 1);
+    CHECK(std::filesystem::exists(blocks_file));
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: a failed string save keeps the previous base seq") {
+  const std::string dir = fresh_temp_dir("otter_anchor_string_fail");
+  auto journal = open_journal(dir, sha256_hex("base"));
+  Transaction first;
+  first.changes = {{0, "", "x"}};
+  const std::uint64_t seq = journal->record(std::move(first));
+  REQUIRE(journal->mark_saved(sha256_hex("base")).has_value());
+  REQUIRE(journal->base_seq() == seq);
+  Transaction second;
+  second.changes = {{0, "", "y"}};
+  (void)journal->record(std::move(second)); // head moves past the save point
+
+  std::error_code ec;
+  REQUIRE(std::filesystem::create_directory(
+      (std::filesystem::path(dir) / "manifest.json.tmp").string(), ec));
+  REQUIRE_FALSE(ec);
+
+  CHECK_FALSE(journal->mark_saved(sha256_hex("next")).has_value());
+  CHECK(journal->base_seq() == seq);
+  journal.reset(); // Windows cannot delete the journal's open files
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: layer 2 accepts a touched file and rejects changed blocks") {
+  const std::string dir = fresh_temp_dir("otter_anchor_layer2");
+  const auto block = static_cast<std::size_t>(hash_block_size);
+  const std::string text(2 * block + 1, 'a'); // three blocks
+  Document doc;
+  doc.insert(0, text);
+  const File_metadata meta{text.size(), 222, "dev:7"};
+  const auto blocks = content_blocks(doc);
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, blocks));
+    REQUIRE(opened);
+    Transaction txn;
+    txn.changes = {{block + 1, "a", "b"}}; // touches block 1
+    (void)(*opened)->record(std::move(txn));
+    Save_anchor anchor;
+    anchor.meta = meta;
+    anchor.blocks = blocks;
+    REQUIRE((*opened)->mark_saved(anchor).has_value());
+  }
+
+  File_metadata touched = meta;
+  touched.mtime_ns += 1;
+  {
+    // identity differs (touch), every checked block matches: weak restore
+    auto reopened = UndoJournal::open(dir, make_witness(touched, blocks));
+    REQUIRE(reopened);
+    CHECK((*reopened)->weak_base());
+    CHECK((*reopened)->entry_count() == 1);
+    CHECK_FALSE((*reopened)->anchor_discarded());
+  }
+  {
+    // the WAL-touched block changed externally: refuse and reset
+    auto refused =
+        UndoJournal::open(dir, make_witness(touched, blocks, nullptr, 1));
+    REQUIRE(refused);
+    CHECK((*refused)->anchor_discarded());
+    CHECK((*refused)->entry_count() == 0);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: a corrupt or missing block list is refused") {
+  const auto build = [](const std::string &dir, const std::string &text,
+                        const File_metadata &meta) {
+    Document doc;
+    doc.insert(0, text);
+    const auto blocks = content_blocks(doc);
+    auto opened = UndoJournal::open(dir, make_witness(meta, blocks));
+    REQUIRE(opened);
+    Save_anchor anchor;
+    anchor.meta = meta;
+    anchor.blocks = blocks;
+    REQUIRE((*opened)->mark_saved(anchor).has_value());
+    return blocks;
+  };
+
+  const std::string text = "block list integrity";
+  const File_metadata meta{text.size(), 333, "dev:9"};
+
+  {
+    const std::string dir = fresh_temp_dir("otter_anchor_corrupt");
+    const auto blocks = build(dir, text, meta);
+    const std::string path = file_named(dir, "blocks-");
+    REQUIRE_FALSE(path.empty());
+    auto raw = otter::file::read_all(path);
+    REQUIRE(raw.has_value());
+    (*raw)[0] = static_cast<char>((*raw)[0] ^ 0x7f);
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out.write(raw->data(), static_cast<std::streamsize>(raw->size()));
+    }
+    File_metadata touched = meta;
+    touched.mtime_ns += 1;
+    {
+      auto refused = UndoJournal::open(dir, make_witness(touched, blocks));
+      REQUIRE(refused);
+      CHECK((*refused)->anchor_discarded());
+      CHECK((*refused)->entry_count() == 0);
+    }
+    std::filesystem::remove_all(dir);
+  }
+
+  {
+    const std::string dir = fresh_temp_dir("otter_anchor_missing");
+    const auto blocks = build(dir, text, meta);
+    const std::string path = file_named(dir, "blocks-");
+    REQUIRE_FALSE(path.empty());
+    std::filesystem::remove(path);
+    File_metadata touched = meta;
+    touched.mtime_ns += 1;
+    {
+      auto refused = UndoJournal::open(dir, make_witness(touched, blocks));
+      REQUIRE(refused);
+      CHECK((*refused)->anchor_discarded());
+      CHECK((*refused)->entry_count() == 0);
+    }
+    std::filesystem::remove_all(dir);
+  }
+}
+
+TEST_CASE("anchor: an old manifest version is discarded") {
+  const std::string dir = fresh_temp_dir("otter_anchor_v2");
+  {
+    std::ofstream out(std::filesystem::path(dir) / "manifest.json",
+                      std::ios::binary | std::ios::trunc);
+    out << R"({"version":2,"doc_id":"x","base_doc_hash":"h","generation":1,)"
+           R"("base_seq":0,"head_seq":0,"durable_seq":0,"segments":[],"wals":[]})";
+  }
+  const File_metadata meta{5, 1, "dev:1"};
+  const std::vector<Block_digest> no_blocks;
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, no_blocks));
+    REQUIRE(opened);
+    CHECK((*opened)->entry_count() == 0);
+  }
+  std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("record codec: round trip, CRC rejection, head moves") {
@@ -549,6 +923,19 @@ TEST_CASE("journal: randomized navigation always lands on the recorded state") {
   }
 }
 
+TEST_CASE("journal: memory undo/redo keeps the timeline in memory cleanly") {
+  Document doc;
+  auto journal = otter::test::open_journal("", "");
+  REQUIRE(journal);
+  REQUIRE_FALSE(journal->persistent());
+  insert_at(*journal, doc, 0, "ab");
+  REQUIRE(journal->can_undo());
+  CHECK(journal->undo(doc));
+  CHECK(journal->can_redo());
+  CHECK(journal->redo(doc));
+  CHECK_FALSE(journal->write_failed());
+}
+
 TEST_CASE("journal: an untitled buffer migrates its history to disk") {
   const auto dir = fresh_temp_dir("otter_journal_migrate");
   Document doc;
@@ -657,4 +1044,26 @@ TEST_CASE("journal: a refused save-as move leaves the anchor untouched") {
   }
   std::filesystem::remove_all(from);
   std::filesystem::remove_all(to);
+}
+
+TEST_CASE("incremental sha256 matches the one-shot digest") {
+  std::string data;
+  for (int i = 0; i < 1000; ++i)
+    data += static_cast<char>('a' + i % 26);
+
+  const std::string expect = otter::history::sha256_hex(data);
+  for (const std::size_t chunk :
+       {std::size_t{1}, std::size_t{7}, std::size_t{63}, std::size_t{64},
+        std::size_t{65}, std::size_t{100}, std::size_t{1000}}) {
+    otter::history::Sha256 hasher;
+    for (std::size_t pos = 0; pos < data.size(); pos += chunk)
+      hasher.update(std::string_view(data).substr(pos, chunk));
+    CHECK(hasher.hex() == expect);
+    CHECK(hasher.hex() == expect); // digest/hex are non-destructive
+  }
+
+  // empty input has the well-known SHA-256 of ""
+  otter::history::Sha256 empty;
+  CHECK(empty.hex() ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 }

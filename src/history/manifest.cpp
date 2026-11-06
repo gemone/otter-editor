@@ -152,6 +152,21 @@ public:
     return std::from_chars(first, last, out).ec == std::errc{};
   }
 
+  bool i64(std::int64_t &out) {
+    ws();
+    const std::size_t start = i_;
+    if (i_ < text_.size() && text_[i_] == '-')
+      ++i_;
+    const std::size_t digits = i_;
+    while (i_ < text_.size() && text_[i_] >= '0' && text_[i_] <= '9')
+      ++i_;
+    if (digits == i_)
+      return false;
+    const auto *first = text_.data() + start;
+    const auto *last = text_.data() + i_;
+    return std::from_chars(first, last, out).ec == std::errc{};
+  }
+
   bool skip_value() {
     ws();
     if (i_ >= text_.size())
@@ -276,6 +291,20 @@ std::string serialize_manifest(const Manifest &m) {
   out += escape_json(m.doc_id);
   out += "\",\"base_doc_hash\":\"";
   out += escape_json(m.base_doc_hash);
+  out += "\",\"base_doc_size\":";
+  out += std::to_string(m.base_doc_size);
+  out += ",\"base_doc_mtime_ns\":";
+  out += std::to_string(m.base_doc_mtime_ns);
+  out += ",\"base_doc_file_id\":\"";
+  out += escape_json(m.base_doc_file_id);
+  out += "\",\"base_block_size\":";
+  out += std::to_string(m.base_block_size);
+  out += ",\"base_block_count\":";
+  out += std::to_string(m.base_block_count);
+  out += ",\"base_blocks_file\":\"";
+  out += escape_json(m.base_blocks_file);
+  out += "\",\"base_blocks_digest\":\"";
+  out += escape_json(m.base_blocks_digest);
   out += "\",\"generation\":";
   out += std::to_string(m.generation);
   out += ",\"base_seq\":";
@@ -317,6 +346,20 @@ std::optional<Manifest> parse_manifest(std::string_view text) {
       return r.string(m.doc_id);
     if (key == "base_doc_hash")
       return r.string(m.base_doc_hash);
+    if (key == "base_doc_size")
+      return r.u64(m.base_doc_size);
+    if (key == "base_doc_mtime_ns")
+      return r.i64(m.base_doc_mtime_ns);
+    if (key == "base_doc_file_id")
+      return r.string(m.base_doc_file_id);
+    if (key == "base_block_size")
+      return r.u64(m.base_block_size);
+    if (key == "base_block_count")
+      return r.u64(m.base_block_count);
+    if (key == "base_blocks_file")
+      return r.string(m.base_blocks_file);
+    if (key == "base_blocks_digest")
+      return r.string(m.base_blocks_digest);
     if (key == "generation")
       return r.u64(m.generation);
     if (key == "base_seq")
@@ -331,7 +374,7 @@ std::optional<Manifest> parse_manifest(std::string_view text) {
       return parse_names(r, m.wals);
     return r.skip_value();
   });
-  if (!ok || !r.at_end() || !saw_version || m.version != 2)
+  if (!ok || !r.at_end() || !saw_version || m.version != 3)
     return std::nullopt;
   return m;
 }

@@ -414,7 +414,9 @@ TEST_CASE("integration: editor timeline survives save, crash and reopen") {
     editor.on_double_click(7); // selects "beta"
     REQUIRE(editor.on_text_input("B"));
     CHECK(text_of(doc) == s2);
-    editor.mark_saved(); // closes the burst, anchors at the saved bytes
+    // explicit anchor: the journal treats hashes as opaque, so this test
+    // keeps SHA-256 as an independent oracle
+    editor.mark_saved(sha256_hex(s2)); // closes the burst, anchors the bytes
     CHECK(editor.at_saved_position());
 
     editor.on_click(doc.byte_length());
@@ -484,6 +486,73 @@ TEST_CASE("integration: editor timeline survives save, crash and reopen") {
   std::filesystem::remove_all(snaps);
 }
 
+TEST_CASE("integration: async save anchors the snapshot, not later edits") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_histint_async");
+  const std::string snaps =
+      otter::test::fresh_temp_dir("otter_histint_async_snaps");
+  std::filesystem::create_directories(snaps);
+
+  const std::string s0 = "alpha\nbeta\n";
+  const std::string s1 = "alpha\nbeta\ngamma\n";      // saved snapshot
+  const std::string s2 = "alpha\nbeta\ngamma\ndelta"; // typed while saving
+
+  Document doc;
+  doc.insert(0, s0);
+  {
+    Editor editor(doc);
+    REQUIRE(editor.open_history(dir, sha256_hex(s0)));
+
+    editor.on_click(doc.byte_length());
+    REQUIRE(editor.on_text_input("gamma\n"));
+    CHECK(text_of(doc) == s1);
+
+    // Save starts: the typing burst is sealed, then the snapshot is taken.
+    editor.end_typing_run();
+    const std::optional<std::uint64_t> token = editor.save_point();
+    REQUIRE(token);
+    const std::uint64_t snapshot_seq = *token;
+
+    // The worker is still writing; the user keeps typing. (The open burst
+    // only reaches the journal when it is sealed, at save completion.)
+    REQUIRE(editor.on_text_input("delta"));
+    CHECK(text_of(doc) == s2);
+
+    // The write finished: anchor the bytes at the snapshot sequence.
+    Save_anchor anchor;
+    anchor.strong_hash = sha256_hex(s1);
+    editor.mark_saved(anchor, token);
+    CHECK_FALSE(editor.at_saved_position()); // s2 != the saved bytes
+
+    REQUIRE(editor.undo());
+    CHECK(text_of(doc) == s1);
+    CHECK(editor.at_saved_position()); // back at the snapshot: clean
+
+    REQUIRE(editor.redo());
+    CHECK(text_of(doc) == s2);
+    CHECK_FALSE(editor.at_saved_position());
+
+    // Crash image after the save: reopening the saved bytes (s1) replays
+    // the edits recorded after the snapshot sequence.
+    copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
+    CHECK(snapshot_seq < editor.save_point().value_or(0));
+  }
+
+  {
+    Document reopened;
+    reopened.insert(0, s1);
+    Editor editor(reopened);
+    REQUIRE(editor.open_history(
+        (std::filesystem::path(snaps) / "crash").string(), sha256_hex(s1)));
+    CHECK(text_of(reopened) == s2);
+    REQUIRE(editor.undo());
+    CHECK(text_of(reopened) == s1);
+    CHECK(editor.at_saved_position());
+  }
+
+  std::filesystem::remove_all(dir);
+  std::filesystem::remove_all(snaps);
+}
+
 TEST_CASE("integration: save-as move keeps the timeline across a crash") {
   const std::string dir = otter::test::fresh_temp_dir("otter_histint_saveas");
   const std::string snaps =
@@ -503,7 +572,7 @@ TEST_CASE("integration: save-as move keeps the timeline across a crash") {
     editor.on_click(0);
     REQUIRE(editor.on_text_input(">"));
     CHECK(text_of(doc) == ">hello!");
-    editor.mark_saved(); // close the burst and checkpoint
+    editor.mark_saved(sha256_hex(">hello!")); // close the burst, checkpoint
     copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   }
 

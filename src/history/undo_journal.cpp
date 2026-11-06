@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <functional>
+#include <random>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -11,6 +14,8 @@
 
 #include "document/document.h"
 #include "file/file.h"
+#include "history/blake3.h"
+#include "history/sha256.h"
 #include "platform/config.h"
 
 namespace otter::history {
@@ -51,7 +56,7 @@ bool valid_journal_name(std::string_view name, std::string_view prefix,
                      [](char c) { return c >= '0' && c <= '9'; });
 }
 
-enum class Journal_file { foreign, manifest, segment, wal, temp };
+enum class Journal_file { foreign, manifest, segment, wal, blocks, temp };
 
 Journal_file classify(std::string_view name) {
   if (name == "manifest.json")
@@ -62,6 +67,8 @@ Journal_file classify(std::string_view name) {
     return Journal_file::segment;
   if (valid_journal_name(name, "wal-", ".log"))
     return Journal_file::wal;
+  if (valid_journal_name(name, "blocks-", ".bin"))
+    return Journal_file::blocks;
   return Journal_file::foreign;
 }
 
@@ -106,7 +113,7 @@ std::vector<Record> read_wal(const std::string &path) {
 } // namespace
 
 UndoJournal::~UndoJournal() {
-  flush();
+  (void)flush(); // destructors cannot report; a failed tail is already latched
   close_wal();
 }
 
@@ -114,15 +121,14 @@ std::string UndoJournal::path_of(std::string_view name) const {
   return (std::filesystem::path(dir_) / std::string(name)).string();
 }
 
-Result<std::unique_ptr<UndoJournal>>
-UndoJournal::open(const std::string &dir, std::string_view doc_hash) {
+Result<UndoJournal::Open_scaffold>
+UndoJournal::open_scaffold(const std::string &dir) {
   auto journal = std::unique_ptr<UndoJournal>(new UndoJournal());
   journal->dir_ = dir;
   journal->doc_id_ = std::filesystem::path(dir).filename().string();
-  journal->base_doc_hash_ = std::string(doc_hash);
 
   if (dir.empty())
-    return journal; // untitled buffer: the same tree without files
+    return Open_scaffold{std::move(journal), std::nullopt};
 
   if (auto made = platform::ensure_dir(dir); !made)
     return std::unexpected(platform_error(made.error(), dir));
@@ -134,10 +140,25 @@ UndoJournal::open(const std::string &dir, std::string_view doc_hash) {
       !locked)
     return std::unexpected(platform_error(locked.error(), dir));
 
+  std::optional<Manifest> manifest;
+  if (auto read = read_manifest(journal->path_of("manifest.json")); read)
+    manifest = std::move(*read);
+  return Open_scaffold{std::move(journal), std::move(manifest)};
+}
+
+Result<std::unique_ptr<UndoJournal>>
+UndoJournal::open(const std::string &dir, std::string_view doc_hash) {
+  auto scaffold = open_scaffold(dir);
+  if (!scaffold)
+    return std::unexpected(scaffold.error());
+  auto journal = std::move(scaffold->journal);
+  journal->base_doc_hash_ = std::string(doc_hash);
+  if (dir.empty())
+    return journal; // untitled buffer: the same tree without files
+
   bool valid = false;
-  if (auto manifest = read_manifest(journal->path_of("manifest.json"));
-      manifest && manifest->version == 2 && manifest->base_doc_hash == doc_hash)
-    valid = journal->load_existing(*manifest).has_value();
+  if (scaffold->manifest && scaffold->manifest->base_doc_hash == doc_hash)
+    valid = journal->load_existing(*scaffold->manifest).has_value();
 
   if (!valid) {
     // the history belongs to another document state (or is corrupt):
@@ -158,6 +179,44 @@ UndoJournal::open(const std::string &dir, std::string_view doc_hash) {
   return journal;
 }
 
+Result<std::unique_ptr<UndoJournal>>
+UndoJournal::open(const std::string &dir, const Anchor_witness &witness) {
+  auto scaffold = open_scaffold(dir);
+  if (!scaffold)
+    return std::unexpected(scaffold.error());
+  auto journal = std::move(scaffold->journal);
+  if (dir.empty())
+    return journal; // untitled buffer: the same tree without files
+
+  bool valid = false;
+  if (scaffold->manifest) {
+    // Load first: the required-block set comes from the journal's own
+    // changesets, and a failed check simply throws the candidate away.
+    if (journal->load_existing(*scaffold->manifest).has_value()) {
+      if (journal->anchor_matches(*scaffold->manifest, witness))
+        valid = true;
+      else
+        journal->anchor_discarded_ = true;
+    }
+  }
+
+  if (!valid) {
+    auto fresh = std::unique_ptr<UndoJournal>(new UndoJournal());
+    fresh->dir_ = dir;
+    fresh->doc_id_ = journal->doc_id_;
+    fresh->lock_ = std::move(journal->lock_); // the directory stays ours
+    fresh->remove_stale_files(); // empty keep-lists: every journal file goes
+    if (auto initialized = fresh->initialize_fresh(witness.meta); !initialized)
+      return std::unexpected(initialized.error());
+    fresh->anchor_discarded_ = journal->anchor_discarded_;
+    return fresh;
+  }
+  journal->remove_stale_files();
+  if (auto active = journal->open_active_wal(); !active)
+    return std::unexpected(active.error());
+  return journal;
+}
+
 Result<void> UndoJournal::initialize_fresh(std::string_view doc_hash) {
   base_doc_hash_ = std::string(doc_hash);
   generation_ = 1;
@@ -166,6 +225,18 @@ Result<void> UndoJournal::initialize_fresh(std::string_view doc_hash) {
     return opened;
   wal_files_ = {wal_name};
   return write_manifest_now();
+}
+
+Result<void>
+UndoJournal::initialize_fresh(const platform::File_metadata &meta) {
+  // A fresh journal has no block metadata yet; the cheap metadata check
+  // still works on the next open. Block hashes arrive with the first save.
+  base_meta_ = meta;
+  base_block_size_ = 0;
+  base_block_count_ = 0;
+  base_blocks_file_.clear();
+  base_blocks_digest_.clear();
+  return initialize_fresh(std::string_view{});
 }
 
 Result<void> UndoJournal::open_active_wal() {
@@ -194,6 +265,14 @@ Result<void> UndoJournal::load_existing(const Manifest &manifest) {
   durable_seq_ = manifest.durable_seq;
   segment_files_ = manifest.segments;
   wal_files_ = manifest.wals;
+  base_doc_hash_ = manifest.base_doc_hash;
+  base_meta_.size = manifest.base_doc_size;
+  base_meta_.mtime_ns = manifest.base_doc_mtime_ns;
+  base_meta_.id = manifest.base_doc_file_id;
+  base_block_size_ = manifest.base_block_size;
+  base_block_count_ = manifest.base_block_count;
+  base_blocks_file_ = manifest.base_blocks_file;
+  base_blocks_digest_ = manifest.base_blocks_digest;
 
   for (const auto &name : segment_files_) {
     auto segment = read_segment(path_of(name));
@@ -253,6 +332,8 @@ void UndoJournal::remove_stale_files() {
         return !keep(segment_files_, name);
       case Journal_file::wal:
         return !keep(wal_files_, name);
+      case Journal_file::blocks:
+        return name != base_blocks_file_;
       case Journal_file::temp:
         return true;
       case Journal_file::manifest:
@@ -287,6 +368,11 @@ void UndoJournal::close_wal() {
 }
 
 Result<void> UndoJournal::append(const Record &record) {
+  // A memory journal keeps its timeline in the tree only (untitled buffers,
+  // a streamed file whose disk journal is deferred to the first save):
+  // there is no WAL to grow and nothing to report as failed.
+  if (!persistent())
+    return {};
   if (wal_ == nullptr || write_failed_) {
     write_failed_ = true;
     return std::unexpected(
@@ -368,7 +454,8 @@ std::optional<Entry_info> UndoJournal::entry(std::uint64_t seq) const {
   const auto it = tree_.find(seq);
   if (it == tree_.end())
     return std::nullopt;
-  return Entry_info{it->second.txn.cursor_before, it->second.txn.cursor_after};
+  return Entry_info{it->second.txn.cursor_before, it->second.txn.cursor_after,
+                    it->second.parent_seq, it->second.txn.tag};
 }
 
 bool UndoJournal::can_undo() const {
@@ -544,9 +631,16 @@ void UndoJournal::apply(document::Document &doc, const Transaction &txn,
 
 Result<void> UndoJournal::write_manifest_now() {
   Manifest manifest;
-  manifest.version = 2;
+  manifest.version = 3;
   manifest.doc_id = doc_id_;
   manifest.base_doc_hash = base_doc_hash_;
+  manifest.base_doc_size = base_meta_.size;
+  manifest.base_doc_mtime_ns = base_meta_.mtime_ns;
+  manifest.base_doc_file_id = base_meta_.id;
+  manifest.base_block_size = base_block_size_;
+  manifest.base_block_count = base_block_count_;
+  manifest.base_blocks_file = base_blocks_file_;
+  manifest.base_blocks_digest = base_blocks_digest_;
   manifest.generation = generation_;
   manifest.base_seq = base_seq_;
   manifest.head_seq = head_seq_;
@@ -696,11 +790,198 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
 }
 
 Result<void> UndoJournal::mark_saved(std::string_view doc_hash) {
+  const std::uint64_t old_base_seq = base_seq_;
   base_seq_ = head_seq_;
   if (!persistent())
     return {};
+  const std::string old_hash = base_doc_hash_;
+  const platform::File_metadata old_meta = base_meta_;
+  const std::uint64_t old_size = base_block_size_;
+  const std::uint64_t old_count = base_block_count_;
+  const std::string old_blocks_file = base_blocks_file_;
+  const std::string old_digest = base_blocks_digest_;
   base_doc_hash_ = std::string(doc_hash);
-  return checkpoint(next_seq_ - 1);
+  // A plain-string anchor describes neither blocks nor a file identity.
+  base_meta_ = {};
+  base_block_size_ = 0;
+  base_block_count_ = 0;
+  base_blocks_file_.clear();
+  base_blocks_digest_.clear();
+  if (auto saved = checkpoint(next_seq_ - 1); !saved) {
+    // The old manifest is still on disk and still points at the old
+    // anchor: restore the in-memory view to match it.
+    base_seq_ = old_base_seq;
+    base_doc_hash_ = old_hash;
+    base_meta_ = old_meta;
+    base_block_size_ = old_size;
+    base_block_count_ = old_count;
+    base_blocks_file_ = old_blocks_file;
+    base_blocks_digest_ = old_digest;
+    return saved;
+  }
+  if (!old_blocks_file.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(path_of(old_blocks_file), ec);
+  }
+  return {};
+}
+
+Result<void> UndoJournal::apply_anchor(const Save_anchor &anchor) {
+  std::string new_file;
+  std::string new_digest;
+  if (!anchor.blocks.empty()) {
+    new_file = numbered("blocks-", ".bin", base_seq_);
+    std::string raw(anchor.blocks.size() * sizeof(Block_digest), '\0');
+    std::memcpy(raw.data(), anchor.blocks.data(), raw.size());
+    if (auto written = file::write_atomic(path_of(new_file), raw); !written)
+      return std::unexpected(
+          io_error(path_of(new_file), file::message(written.error())));
+    new_digest = sha256_hex(raw);
+  }
+  base_doc_hash_ = anchor.strong_hash;
+  base_meta_ = anchor.meta;
+  base_block_size_ = anchor.blocks.empty() ? 0 : hash_block_size;
+  base_block_count_ = anchor.blocks.size();
+  base_blocks_file_ = std::move(new_file);
+  base_blocks_digest_ = std::move(new_digest);
+  return {};
+}
+
+Result<void> UndoJournal::mark_saved(const Save_anchor &anchor) {
+  return mark_saved(anchor, head_seq_);
+}
+
+Result<void> UndoJournal::mark_saved(const Save_anchor &anchor,
+                                     std::uint64_t base_seq) {
+  const std::uint64_t old_base_seq = base_seq_;
+  base_seq_ = base_seq;
+  if (!persistent())
+    return {};
+
+  // The new blocks file is written before the manifest switch; a failure
+  // leaves the previous anchor (and its manifest) fully intact.
+  const std::string old_blocks_file = base_blocks_file_;
+  const std::string old_hash = base_doc_hash_;
+  const platform::File_metadata old_meta = base_meta_;
+  const std::uint64_t old_size = base_block_size_;
+  const std::uint64_t old_count = base_block_count_;
+  const std::string old_digest = base_blocks_digest_;
+  if (auto applied = apply_anchor(anchor); !applied) {
+    base_seq_ = old_base_seq;
+    write_failed_ = true;
+    return applied;
+  }
+  const std::string new_blocks_file = base_blocks_file_;
+  if (auto saved = checkpoint(next_seq_ - 1); !saved) {
+    base_seq_ = old_base_seq;
+    base_doc_hash_ = old_hash;
+    base_meta_ = old_meta;
+    base_block_size_ = old_size;
+    base_block_count_ = old_count;
+    base_blocks_file_ = old_blocks_file;
+    base_blocks_digest_ = old_digest;
+    // Re-saving at the same base seq reuses the old file name; deleting it
+    // would take out the file the untouched manifest still references.
+    if (!new_blocks_file.empty() && new_blocks_file != old_blocks_file) {
+      std::error_code ec;
+      std::filesystem::remove(path_of(new_blocks_file), ec);
+    }
+    return saved;
+  }
+  if (!old_blocks_file.empty() && old_blocks_file != new_blocks_file) {
+    std::error_code ec;
+    std::filesystem::remove(path_of(old_blocks_file), ec);
+  }
+  return {};
+}
+
+bool UndoJournal::anchor_matches(const Manifest &manifest,
+                                 const Anchor_witness &witness) {
+  const bool has_blocks = manifest.base_block_count > 0 &&
+                          manifest.base_block_size == hash_block_size &&
+                          !manifest.base_blocks_file.empty();
+
+  // Layer 1: the file identity is unchanged. This also covers a journal
+  // that has metadata but no save anchor yet (opened, never saved): the
+  // same file must not look like an external change on the next open.
+  if (!manifest.base_doc_file_id.empty() &&
+      manifest.base_doc_size == witness.meta.size &&
+      manifest.base_doc_mtime_ns == witness.meta.mtime_ns &&
+      manifest.base_doc_file_id == witness.meta.id)
+    return true;
+
+  if (!has_blocks) {
+    // No block metadata: the whole-document hash is the only evidence.
+    if (manifest.base_doc_hash.empty() || !witness.strong_hash)
+      return false;
+    return witness.strong_hash() == manifest.base_doc_hash;
+  }
+
+  // Layer 2 samples blocks, so it cannot see a tail appended past the last
+  // full block: every sampled block still matches. The saved file's size is
+  // the cheap, complete proof that no such tail exists.
+  if (!witness.meta.id.empty() && manifest.base_doc_size != witness.meta.size)
+    return false;
+
+  // Layer 2: the block list itself must be intact...
+  auto raw = file::read_all(path_of(manifest.base_blocks_file));
+  if (!raw || static_cast<std::uint64_t>(raw->size()) !=
+                  manifest.base_block_count * sizeof(Block_digest))
+    return false;
+  if (sha256_hex(*raw) != manifest.base_blocks_digest || !witness.block_hash)
+    return false;
+  std::vector<Block_digest> stored(manifest.base_block_count);
+  std::memcpy(stored.data(), raw->data(), raw->size());
+
+  // ...then every block the replay touches, plus block 0 and the last one.
+  std::vector<std::uint64_t> required = {0, manifest.base_block_count - 1};
+  for (const auto &[seq, entry] : tree_) {
+    for (const Change &change : entry.txn.changes) {
+      const std::uint64_t length =
+          std::max(change.del_text.size(), change.ins_text.size());
+      const std::uint64_t first = change.offset / hash_block_size;
+      if (first >= manifest.base_block_count)
+        continue;
+      const std::uint64_t last = std::min<std::uint64_t>(
+          (change.offset + (length == 0 ? 0 : length - 1)) / hash_block_size,
+          manifest.base_block_count - 1);
+      for (std::uint64_t block = first; block <= last; ++block)
+        required.push_back(block);
+    }
+  }
+  std::sort(required.begin(), required.end());
+  required.erase(std::unique(required.begin(), required.end()), required.end());
+
+  // Random samples cover the regions no change touches; deterministic per
+  // journal so tests can reason about them.
+  std::vector<std::uint64_t> candidates;
+  if (stored.size() > required.size()) {
+    candidates.reserve(stored.size() - required.size());
+    for (std::uint64_t block = 0; block < stored.size(); ++block)
+      if (!std::binary_search(required.begin(), required.end(), block))
+        candidates.push_back(block);
+    constexpr std::size_t kRandomSamples = 8;
+    if (candidates.size() > kRandomSamples) {
+      std::mt19937_64 rng(static_cast<std::uint64_t>(
+          std::hash<std::string>{}(doc_id_) ^
+          (manifest.base_seq * 0x9e3779b97f4a7c15ull)));
+      std::shuffle(candidates.begin(), candidates.end(), rng);
+      candidates.resize(kRandomSamples);
+    }
+  }
+
+  const auto matches = [&](std::uint64_t block) {
+    Block_digest actual{};
+    return witness.block_hash(block, actual) && actual == stored[block];
+  };
+  for (std::uint64_t block : required)
+    if (!matches(block))
+      return false;
+  for (std::uint64_t block : candidates)
+    if (!matches(block))
+      return false;
+  weak_base_ = true;
+  return true;
 }
 
 Result<void> UndoJournal::discard_unsaved() {
@@ -757,8 +1038,7 @@ Result<void> UndoJournal::prepare_target(const std::string &dir,
   return {};
 }
 
-Result<void> UndoJournal::migrate_to(const std::string &new_dir,
-                                     std::string_view doc_hash) {
+Result<void> UndoJournal::begin_migration(const std::string &new_dir) {
   if (!dir_.empty() || new_dir.empty())
     return std::unexpected(
         Error{Error_code::no_path, new_dir, "not a memory journal"});
@@ -791,25 +1071,58 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
     return opened;
   }
   wal_files_ = {wal_name};
+  return {};
+}
+
+Result<void> UndoJournal::migrate_to(const std::string &new_dir,
+                                     std::string_view doc_hash) {
+  if (auto begun = begin_migration(new_dir); !begun)
+    return begun;
   base_seq_ = head_seq_;
   base_doc_hash_ = std::string(doc_hash);
+  base_meta_ = {};
+  base_block_size_ = 0;
+  base_block_count_ = 0;
+  base_blocks_file_.clear();
+  base_blocks_digest_.clear();
   if (auto written = write_manifest_now(); !written) {
     close_wal();
-    dir_ = old_dir;
+    dir_.clear();
     lock_.release();
     return written;
   }
   return {};
 }
 
-Result<void> UndoJournal::move_to(const std::string &new_dir,
-                                  std::string_view doc_hash) {
-  if (new_dir.empty())
-    return std::unexpected(Error{Error_code::no_path, new_dir, "empty path"});
-  if (!persistent())
-    return migrate_to(new_dir, doc_hash);
+Result<void> UndoJournal::migrate_to(const std::string &new_dir,
+                                     const Save_anchor &anchor) {
+  return migrate_to(new_dir, anchor, head_seq_);
+}
+
+Result<void> UndoJournal::migrate_to(const std::string &new_dir,
+                                     const Save_anchor &anchor,
+                                     std::uint64_t base_seq) {
+  if (auto begun = begin_migration(new_dir); !begun)
+    return begun;
+  base_seq_ = base_seq;
+  if (auto applied = apply_anchor(anchor); !applied) {
+    close_wal();
+    dir_.clear();
+    lock_.release();
+    return applied;
+  }
+  if (auto written = write_manifest_now(); !written) {
+    close_wal();
+    dir_.clear();
+    lock_.release();
+    return written;
+  }
+  return {};
+}
+
+Result<void> UndoJournal::relocate_to(const std::string &new_dir) {
   if (dir_ == new_dir)
-    return mark_saved(doc_hash); // same path: only the anchor moves
+    return {}; // same path: only the anchor moves
 
   // Validate and empty the target *before* touching our own journal: a
   // refused move must leave the old path's history exactly as it was.
@@ -863,8 +1176,35 @@ Result<void> UndoJournal::move_to(const std::string &new_dir,
     write_failed_ = true; // the files moved but cannot be appended to
     return opened;
   }
-  // anchor the saved content, checkpoint at the new path
+  return {};
+}
+
+Result<void> UndoJournal::move_to(const std::string &new_dir,
+                                  std::string_view doc_hash) {
+  if (new_dir.empty())
+    return std::unexpected(Error{Error_code::no_path, new_dir, "empty path"});
+  if (!persistent())
+    return migrate_to(new_dir, doc_hash);
+  if (auto moved = relocate_to(new_dir); !moved)
+    return moved;
   return mark_saved(doc_hash);
+}
+
+Result<void> UndoJournal::move_to(const std::string &new_dir,
+                                  const Save_anchor &anchor) {
+  return move_to(new_dir, anchor, head_seq_);
+}
+
+Result<void> UndoJournal::move_to(const std::string &new_dir,
+                                  const Save_anchor &anchor,
+                                  std::uint64_t base_seq) {
+  if (new_dir.empty())
+    return std::unexpected(Error{Error_code::no_path, new_dir, "empty path"});
+  if (!persistent())
+    return migrate_to(new_dir, anchor, base_seq);
+  if (auto moved = relocate_to(new_dir); !moved)
+    return moved;
+  return mark_saved(anchor, base_seq);
 }
 
 } // namespace otter::history

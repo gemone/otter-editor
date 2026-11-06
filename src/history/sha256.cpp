@@ -1,5 +1,6 @@
 #include "history/sha256.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -69,24 +70,57 @@ void compress(std::uint32_t h[8], const std::byte block[64]) {
   h[7] += hh;
 }
 
+constexpr std::uint32_t kInitial[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372,
+                                       0xa54ff53a, 0x510e527f, 0x9b05688c,
+                                       0x1f83d9ab, 0x5be0cd19};
+
 } // namespace
 
-std::array<std::byte, 32> sha256(std::span<const std::byte> data) {
-  std::uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+Sha256::Sha256() { std::memcpy(h_, kInitial, sizeof h_); }
 
+void Sha256::compress_block(const std::byte block[64]) { compress(h_, block); }
+
+void Sha256::update(std::span<const std::byte> data) {
+  if (data.empty())
+    return;
+  total_ += data.size();
   std::size_t pos = 0;
-  for (; data.size() - pos >= 64; pos += 64)
-    compress(h, data.data() + pos);
+  if (buffered_ != 0) {
+    const std::size_t take = std::min<std::size_t>(64 - buffered_, data.size());
+    std::memcpy(buffer_ + buffered_, data.data(), take);
+    buffered_ += take;
+    pos += take;
+    if (buffered_ == 64) {
+      compress_block(buffer_);
+      buffered_ = 0;
+    }
+  }
+  while (data.size() - pos >= 64) {
+    compress_block(data.data() + pos);
+    pos += 64;
+  }
+  if (pos < data.size()) {
+    buffered_ = data.size() - pos;
+    std::memcpy(buffer_, data.data() + pos, buffered_);
+  }
+}
 
-  // remaining bytes + 0x80 + zero padding + 64-bit big-endian bit length
+void Sha256::update(std::string_view data) {
+  update(std::span<const std::byte>(
+      reinterpret_cast<const std::byte *>(data.data()), data.size()));
+}
+
+std::array<std::byte, 32> Sha256::digest() const {
+  // Finalize on a COPY of the state: hex() may be called and then more
+  // chunks may still be fed.
+  std::uint32_t h[8];
+  std::memcpy(h, h_, sizeof h);
+
   std::byte tail[128] = {};
-  const std::size_t rem = data.size() - pos;
-  if (rem > 0)
-    std::memcpy(tail, data.data() + pos, rem);
-  tail[rem] = std::byte{0x80};
-  const std::size_t tail_len = rem + 1 + 8 > 64 ? 128 : 64;
-  const std::uint64_t bits = static_cast<std::uint64_t>(data.size()) * 8;
+  std::memcpy(tail, buffer_, buffered_);
+  tail[buffered_] = std::byte{0x80};
+  const std::size_t tail_len = buffered_ + 1 + 8 > 64 ? 128 : 64;
+  const std::uint64_t bits = total_ * 8;
   for (int i = 0; i < 8; ++i)
     tail[tail_len - 1 - i] = static_cast<std::byte>((bits >> (i * 8)) & 0xFF);
   compress(h, tail);
@@ -100,18 +134,29 @@ std::array<std::byte, 32> sha256(std::span<const std::byte> data) {
   return out;
 }
 
-std::string sha256_hex(std::string_view data) {
-  const auto digest = sha256(
-      std::span(reinterpret_cast<const std::byte *>(data.data()), data.size()));
+std::string Sha256::hex() const {
   static constexpr char kHex[] = "0123456789abcdef";
+  const auto digest_bytes = digest();
   std::string out;
   out.reserve(64);
-  for (std::byte b : digest) {
+  for (std::byte b : digest_bytes) {
     const auto v = static_cast<unsigned>(b);
     out.push_back(kHex[v >> 4]);
     out.push_back(kHex[v & 0xF]);
   }
   return out;
+}
+
+std::array<std::byte, 32> sha256(std::span<const std::byte> data) {
+  Sha256 hasher;
+  hasher.update(data);
+  return hasher.digest();
+}
+
+std::string sha256_hex(std::string_view data) {
+  Sha256 hasher;
+  hasher.update(data);
+  return hasher.hex();
 }
 
 } // namespace otter::history

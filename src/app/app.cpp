@@ -5,7 +5,7 @@
 #include "keymap/default_bindings.h"
 #include "lsp/features.h"
 #include "lsp/position.h"
-#include "lsp/uri.h"
+#include "platform/uri.h"
 #include "lua/lua.h"
 #include "platform/config.h"
 #include "platform/mmap.h"
@@ -1160,7 +1160,7 @@ void App::lsp_goto_definition() {
           lsp_ui_dirty_ = true;
           return;
         }
-        const std::filesystem::path path = lsp::uri_to_path(target);
+        const std::filesystem::path path = platform::uri_to_path(target);
         if (path.empty()) {
           status_notice_ = "Definition has no local file";
           return;

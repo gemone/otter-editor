@@ -3,7 +3,7 @@
 #include "document/document.h"
 #include "lsp/log.h"
 #include "lsp/position.h"
-#include "lsp/uri.h"
+#include "platform/uri.h"
 
 #include <algorithm>
 #include <cctype>
@@ -118,12 +118,12 @@ LspManager::Session *LspManager::session_for_uri(const std::string &uri) {
 
 LspManager::Session *
 LspManager::session_for_equivalent_uri(const std::string &uri) {
-  const std::filesystem::path incoming = uri_to_path(uri);
+  const std::filesystem::path incoming = platform::uri_to_path(uri);
   if (incoming.empty())
     return nullptr;
   for (auto &[doc, session] : sessions_) {
     std::error_code ec;
-    if (std::filesystem::equivalent(incoming, uri_to_path(session.uri), ec) &&
+    if (std::filesystem::equivalent(incoming, platform::uri_to_path(session.uri), ec) &&
         !ec)
       return &session;
   }
@@ -169,14 +169,14 @@ bool LspManager::on_document_opened(document::Document &doc,
         parent.empty() ? std::filesystem::current_path(ec) : parent;
     if (!client->start(config->command, config->args,
                        parent.empty() ? std::string{} : parent.string(),
-                       path_to_uri(root), config->language_id)) {
+                       platform::path_to_uri(root), config->language_id)) {
       log_line("cannot start " + config->command + " for " + path);
       clients_.erase(config->name);
       return false;
     }
   }
 
-  const std::string uri = path_to_uri(path);
+  const std::string uri = platform::path_to_uri(path);
   Session session;
   session.doc = &doc;
   session.uri = uri;

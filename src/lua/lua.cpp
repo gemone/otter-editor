@@ -5,7 +5,7 @@
 #include "key/alias.h"
 #include "keymap/keymap.h"
 #include "keymap/state.h"
-#include "lsp/uri.h"
+#include "platform/uri.h"
 
 #include <sol/sol.hpp>
 
@@ -665,13 +665,13 @@ void Binder::register_api() {
         return sol::make_object(lua, server);
       });
   lsp_api.set_function("diagnostics", [this](const std::string &path) {
-    return diagnostics_table(lsp::path_to_uri(path));
+    return diagnostics_table(platform::path_to_uri(path));
   });
   lsp_api.set_function("error_count", [this](const std::string &path) {
-    return app.lsp().diagnostics().error_count(lsp::path_to_uri(path));
+    return app.lsp().diagnostics().error_count(platform::path_to_uri(path));
   });
   lsp_api.set_function("warning_count", [this](const std::string &path) {
-    return app.lsp().diagnostics().warning_count(lsp::path_to_uri(path));
+    return app.lsp().diagnostics().warning_count(platform::path_to_uri(path));
   });
 
   // otter.event: on/off for editor events (on_diagnostics_changed).

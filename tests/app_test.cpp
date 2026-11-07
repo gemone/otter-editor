@@ -16,7 +16,7 @@
 #include "env_helper.h"
 #include "key/key.h"
 #include "key_helpers.h"
-#include "lsp/uri.h"
+#include "platform/uri.h"
 #include "sdl/sdl.h"
 #include "string_shadow.h"
 
@@ -1829,7 +1829,7 @@ TEST_CASE("cpp documents are synced to a language server") {
   REQUIRE(app.load_file(path));
   CHECK(app.lsp().has_client_for(app.document()));
 
-  const std::string uri = otter::lsp::path_to_uri(path);
+  const std::string uri = otter::platform::path_to_uri(path);
   for (int i = 0; i < 200 && app.lsp().diagnostics().error_count(uri) == 0;
        ++i) {
     app.lsp().tick();

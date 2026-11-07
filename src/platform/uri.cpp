@@ -1,8 +1,12 @@
-#include "lsp/uri.h"
+#include "platform/uri.h"
 
 #include <cctype>
 
-namespace otter::lsp {
+#ifdef _WIN32
+#include "platform/win32/win32_string.h"
+#endif
+
+namespace otter::platform {
 
 namespace {
 
@@ -27,7 +31,14 @@ std::string path_to_uri(const std::filesystem::path &path) {
   std::filesystem::path absolute = std::filesystem::weakly_canonical(path, ec);
   if (ec || absolute.empty())
     absolute = std::filesystem::absolute(path, ec);
+#ifdef _WIN32
+  // generic_string() converts through the ANSI code page; go through UTF-16
+  // so non-ASCII names stay intact in the UTF-8 URI.
+  const std::string generic =
+      otter::platform::utf16_to_utf8(absolute.generic_wstring());
+#else
   const std::string generic = absolute.generic_string();
+#endif
 
   std::string out = "file://";
 #ifdef _WIN32
@@ -72,8 +83,11 @@ std::filesystem::path uri_to_path(std::string_view uri) {
       std::isalpha(static_cast<unsigned char>(decoded[1])) != 0 &&
       decoded[2] == ':')
     decoded.erase(0, 1);
-#endif
+  // path(std::string) also converts through the ANSI code page.
+  return std::filesystem::path(otter::platform::utf8_to_utf16(decoded));
+#else
   return std::filesystem::path(decoded);
+#endif
 }
 
-} // namespace otter::lsp
+} // namespace otter::platform

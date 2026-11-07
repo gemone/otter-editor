@@ -10,6 +10,10 @@
 #include "env_helper.h"
 #include "platform/config.h"
 #include "platform/mmap.h"
+#include "platform/uri.h"
+#ifdef _WIN32
+#include "platform/win32/win32_string.h"
+#endif
 
 #include <stdlib.h>
 
@@ -19,6 +23,9 @@
 #include <string>
 
 namespace fs = std::filesystem;
+
+using otter::platform::path_to_uri;
+using otter::platform::uri_to_path;
 
 namespace {
 
@@ -206,17 +213,53 @@ TEST_CASE("Mapped_file reports an unreadable path") {
   CHECK_FALSE(otter::platform::Mapped_file::open(path).has_value());
 }
 
-#ifndef _WIN32
 TEST_CASE("Mapped_file opens a UTF-8 path") {
   const std::string path = otter::test::temp_path("otter_mmap_中文.bin");
+  // ofstream's narrow filename goes through the ANSI code page on Windows;
+  // build the wide path explicitly so the name on disk is the UTF-8 one
+  // Mapped_file::open receives.
+#ifdef _WIN32
+  const std::filesystem::path file_path(otter::platform::utf8_to_utf16(path));
+#else
+  const std::filesystem::path file_path(path);
+#endif
   {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
     out << "utf8";
   }
   auto mapped = otter::platform::Mapped_file::open(path);
   REQUIRE(mapped.has_value());
   CHECK(mapped->view(0, 4) == "utf8");
-  fs::remove(path);
+  fs::remove(file_path);
+}
+
+TEST_CASE("file URIs round-trip and escape") {
+  const auto dir =
+      std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
+  const auto path = dir / "otter uri test.cpp";
+  const std::string uri = path_to_uri(path);
+  CHECK(uri.starts_with("file:///"));
+  CHECK(uri.find(' ') == std::string::npos);
+  CHECK(uri.find("%20") != std::string::npos);
+  CHECK(uri_to_path(uri) == path);
+
+  CHECK(uri_to_path("file:///home/user/a%20b.cpp") ==
+        std::filesystem::path("/home/user/a b.cpp"));
+  CHECK(uri_to_path("not a uri").empty());
+}
+
+#ifdef _WIN32
+TEST_CASE("Windows file URIs keep non-ASCII paths intact") {
+  // path(std::string) would convert through the ANSI code page; the round
+  // trip must go through UTF-16 explicitly. The directory does not exist, so
+  // weakly_canonical keeps the spelling verbatim.
+  const std::filesystem::path path =
+      otter::platform::utf8_to_utf16("C:/otter-uri-测试/file name.cpp");
+  const std::string uri = path_to_uri(path);
+  CHECK(uri.starts_with("file:///C%3A/otter-uri-"));
+  CHECK(uri.find("%E6%B5%8B%E8%AF%95") != std::string::npos); // UTF-8 bytes
+  CHECK(uri.find(' ') == std::string::npos);
+  CHECK(uri_to_path(uri) == path);
 }
 #endif
 

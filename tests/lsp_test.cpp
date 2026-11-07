@@ -12,7 +12,7 @@
 #include "lsp/lsp_manager.h"
 #include "lsp/position.h"
 #include "lsp/transport.h"
-#include "lsp/uri.h"
+#include "platform/uri.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -31,10 +31,8 @@ using otter::lsp::FrameDecoder;
 using otter::lsp::from_lsp_position;
 using otter::lsp::JsonRpcMessage;
 using otter::lsp::parse_message;
-using otter::lsp::path_to_uri;
 using otter::lsp::Position;
 using otter::lsp::to_lsp_position;
-using otter::lsp::uri_to_path;
 
 TEST_CASE("positions count UTF-16 code units") {
   Document doc;
@@ -350,7 +348,7 @@ TEST_CASE("LSP manager routes documents, debounces changes and reaps crashes") {
   CHECK(frame_payload(fake->sent[2])
             .find("\"method\":\"textDocument/didOpen\"") != std::string::npos);
 
-  const std::string uri = otter::lsp::path_to_uri(path);
+  const std::string uri = otter::platform::path_to_uri(path);
   fake->push(
       "{\"jsonrpc\":\"2.0\","
       "\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +
@@ -403,7 +401,7 @@ TEST_CASE("integration: clangd publishes diagnostics") {
                           "clangd");
   REQUIRE(manager.on_document_opened(doc, path.string()));
 
-  const std::string uri = otter::lsp::path_to_uri(path);
+  const std::string uri = otter::platform::path_to_uri(path);
   for (int i = 0; i < 200 && manager.diagnostics().error_count(uri) == 0; ++i) {
     manager.tick();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -431,7 +429,7 @@ TEST_CASE("pull diagnostics are requested and ingested") {
       R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{"diagnosticProvider":{}}}})");
   manager.tick();
 
-  const std::string uri = otter::lsp::path_to_uri(path);
+  const std::string uri = otter::platform::path_to_uri(path);
   manager.on_document_changed(doc);
   std::this_thread::sleep_for(std::chrono::milliseconds(320));
   manager.tick();
@@ -452,17 +450,3 @@ TEST_CASE("pull diagnostics are requested and ingested") {
   CHECK(manager.diagnostics().error_count(uri) == 1);
 }
 
-TEST_CASE("file URIs round-trip and escape") {
-  const auto dir =
-      std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
-  const auto path = dir / "otter uri test.cpp";
-  const std::string uri = path_to_uri(path);
-  CHECK(uri.starts_with("file:///"));
-  CHECK(uri.find(' ') == std::string::npos);
-  CHECK(uri.find("%20") != std::string::npos);
-  CHECK(uri_to_path(uri) == path);
-
-  CHECK(uri_to_path("file:///home/user/a%20b.cpp") ==
-        std::filesystem::path("/home/user/a b.cpp"));
-  CHECK(uri_to_path("not a uri").empty());
-}

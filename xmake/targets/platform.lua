@@ -8,6 +8,7 @@
 target("platform")
     set_kind("static")
     set_languages("c++23")
+    add_files("$(projectdir)/src/platform/*.cpp")
     if is_plat("windows") then
         add_files("$(projectdir)/src/platform/win32/*.cpp")
     else

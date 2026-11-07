@@ -10,6 +10,9 @@
 
 #ifdef _WIN32
 #include <share.h> // _SH_DENYNO
+#else
+#include <fcntl.h>  // fcntl, FD_CLOEXEC
+#include <unistd.h> // fileno
 #endif
 
 #include "document/document.h"
@@ -27,12 +30,19 @@ constexpr std::size_t kMaxSegments = 8;
 
 // Append-binary fopen that lets another handle read the WAL: crash
 // snapshots (and backup tools) copy the live files. _SH_DENYNO is the
-// Windows spelling; POSIX descriptors are already readable.
+// Windows spelling; POSIX descriptors are already readable. POSIX opens
+// close-on-exec ('e') so a spawned child (LSP, shell) never inherits the
+// WAL descriptor; a libc without 'e' gets the fcntl fallback.
 std::FILE *open_append(const std::string &path) {
 #ifdef _WIN32
   return ::_fsopen(path.c_str(), "ab", _SH_DENYNO);
 #else
-  return std::fopen(path.c_str(), "ab");
+  if (std::FILE *file = std::fopen(path.c_str(), "abe"))
+    return file;
+  std::FILE *file = std::fopen(path.c_str(), "ab");
+  if (file != nullptr)
+    (void)::fcntl(::fileno(file), F_SETFD, FD_CLOEXEC);
+  return file;
 #endif
 }
 

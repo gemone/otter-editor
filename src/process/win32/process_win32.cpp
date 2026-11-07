@@ -391,11 +391,13 @@ private:
               : build_command_line(command, options_.args);
     std::wstring cwd = platform::utf8_to_utf16(options_.cwd);
     PROCESS_INFORMATION pi{};
+    // CREATE_SUSPENDED: the job must own the child before it can spawn
+    // anything, or a .cmd shim's grandchild can escape the job in that window.
     const BOOL created =
         attributes_ready &&
         ::CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, TRUE,
                          EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW |
-                             CREATE_UNICODE_ENVIRONMENT,
+                             CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
                          nullptr, cwd.empty() ? nullptr : cwd.c_str(),
                          &si.StartupInfo, &pi);
     if (attributes_ready)
@@ -411,7 +413,6 @@ private:
       stop();
       return false;
     }
-    ::CloseHandle(pi.hThread);
     process_ = pi.hProcess;
     if (job_ != nullptr && !::AssignProcessToJobObject(job_, process_)) {
       // The editor itself may sit in a job that forbids nesting; fall back
@@ -419,6 +420,9 @@ private:
       ::CloseHandle(job_);
       job_ = nullptr;
     }
+    // Resume even when assignment failed: the child must run either way.
+    (void)::ResumeThread(pi.hThread);
+    ::CloseHandle(pi.hThread);
     alive_ = true;
     io_ = std::thread([this] { io_loop(); });
     return true;

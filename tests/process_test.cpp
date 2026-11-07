@@ -215,6 +215,27 @@ TEST_CASE("stop terminates a child that waits for input") {
   CHECK(child->exit_code() == 0);
 }
 
+#ifndef _WIN32
+TEST_CASE("another child does not hold this child's stdin open") {
+  Capture first_capture;
+  Capture second_capture;
+  auto first =
+      otter::process::spawn(options_for(first_capture, {"--echo-child"}));
+  REQUIRE(first);
+  auto second =
+      otter::process::spawn(options_for(second_capture, {"--echo-child"}));
+  REQUIRE(second);
+  // An echo proves the second child has execed, so it has already closed the
+  // pipe ends it inherited from the first spawn (were they not close-on-exec).
+  REQUIRE(second->write("ready\n"));
+  REQUIRE(wait_until([&] { return second_capture.out_size() >= 6; }));
+  first->stop();
+  // Exit code 0 means EOF; -1 means stop() escalated to SIGTERM.
+  CHECK(first->exit_code() == 0);
+  second->stop();
+}
+#endif
+
 #ifdef _WIN32
 namespace {
 

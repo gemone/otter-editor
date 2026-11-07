@@ -23,6 +23,22 @@ void set_nonblocking(int fd) {
     (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+// No pipe2 on macOS. The child's dup2 clears the flag on fds 0/1/2, so this
+// only keeps one server's pipe ends out of every other server's process.
+void set_cloexec(int fd) {
+  const int flags = fcntl(fd, F_GETFD, 0);
+  if (flags >= 0)
+    (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+bool make_pipe(int fds[2]) {
+  if (::pipe(fds) != 0)
+    return false;
+  set_cloexec(fds[0]);
+  set_cloexec(fds[1]);
+  return true;
+}
+
 bool write_all(int fd, std::string_view bytes) {
   std::size_t offset = 0;
   while (offset < bytes.size()) {
@@ -145,14 +161,14 @@ private:
     int in[2] = {-1, -1};
     int out[2] = {-1, -1};
     int err[2] = {-1, -1};
-    if (::pipe(in) != 0)
+    if (!make_pipe(in))
       return false;
-    if (::pipe(out) != 0) {
+    if (!make_pipe(out)) {
       ::close(in[0]);
       ::close(in[1]);
       return false;
     }
-    if (::pipe(err) != 0) {
+    if (!make_pipe(err)) {
       ::close(in[0]);
       ::close(in[1]);
       ::close(out[0]);
@@ -163,6 +179,15 @@ private:
     // A child that dies mid-write must surface as a write error, not as a
     // process-killing SIGPIPE.
     std::signal(SIGPIPE, SIG_IGN);
+
+    // Built before fork: in the child another thread may hold the malloc lock,
+    // so the child must not allocate. The string pointers are stable members.
+    std::vector<char *> argv;
+    argv.reserve(options_.args.size() + 2);
+    argv.push_back(const_cast<char *>(options_.command.c_str()));
+    for (const auto &arg : options_.args)
+      argv.push_back(const_cast<char *>(arg.c_str()));
+    argv.push_back(nullptr);
 
     const pid_t pid = ::fork();
     if (pid < 0) {
@@ -186,12 +211,6 @@ private:
       ::close(err[1]);
       if (!options_.cwd.empty() && ::chdir(options_.cwd.c_str()) != 0)
         ::_exit(126);
-      std::vector<char *> argv;
-      argv.reserve(options_.args.size() + 2);
-      argv.push_back(const_cast<char *>(options_.command.c_str()));
-      for (const auto &arg : options_.args)
-        argv.push_back(const_cast<char *>(arg.c_str()));
-      argv.push_back(nullptr);
       ::execvp(options_.command.c_str(), argv.data());
       ::_exit(127);
     }

@@ -73,8 +73,8 @@ otter.state.define("normal", {
       otter.command.execute("cut_selection")
       enter_insert()
     end,
-    w = function()                 -- ce/cw: cut to the word end, then type
-      otter.command.execute("extend_word_forward")
+    w = function()                 -- ce/cw: cut THROUGH the word end
+      otter.command.execute("extend_word_end_inclusive")
       otter.command.execute("cut_selection")
       enter_insert()
     end,
@@ -138,6 +138,7 @@ otter.state.define("insert", {
     otter.command.execute("extend_word_backward")
     otter.command.execute("cut_selection")
   end,
+  ["ctrl-y"] = "lsp_completion", -- insert-mode completion; ctrl-space is IME
 })
 
 -- operate and land back in normal (visual d/y/x semantics)
@@ -171,6 +172,7 @@ otter.state.define("visual", {
   y = operate("copy_selection"),
   x = operate("cut_selection"),
   d = operate("cut_selection"),
+  ["ctrl-w"] = operate("cut_selection"), -- the base cut chord lands like x
   c = change("cut_selection"), -- the exception: c lands in insert
 
   v = "select_charwise", -- back to character-wise marking

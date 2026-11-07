@@ -763,6 +763,41 @@ TEST_CASE("word motions extend the selection when asked") {
   CHECK_FALSE(editor.has_selection());
 }
 
+TEST_CASE("inclusive word end selects through the last character") {
+  {
+    Document doc;
+    Editor editor(doc);
+    doc.insert(0, "alpha beta");
+    editor.on_click(0);
+    editor.move_word_end(/*extend=*/true);
+    CHECK(editor.selection_range() ==
+          std::pair<std::size_t, std::size_t>(0, 4)); // "alph"
+    editor.clear_selection();
+    editor.on_click(0);
+    editor.move_word_end(/*extend=*/true, /*inclusive=*/true);
+    CHECK(editor.selection_range() ==
+          std::pair<std::size_t, std::size_t>(0, 5)); // "alpha"
+  }
+  { // a newline is never swallowed: "one" ends before it
+    Document doc;
+    Editor editor(doc);
+    doc.insert(0, "one\ntwo");
+    editor.on_click(0);
+    editor.move_word_end(/*extend=*/true, /*inclusive=*/true);
+    CHECK(editor.selection_range() ==
+          std::pair<std::size_t, std::size_t>(0, 3));
+  }
+  { // multi-byte characters advance by the whole character
+    Document doc;
+    Editor editor(doc);
+    doc.insert(0, "第二 x");
+    editor.on_click(0);
+    editor.move_word_end(/*extend=*/true, /*inclusive=*/true);
+    CHECK(editor.selection_range() ==
+          std::pair<std::size_t, std::size_t>(0, 6));
+  }
+}
+
 TEST_CASE("doc motions: gg/G, with extend anchoring") {
   Document doc;
   Editor editor(doc);

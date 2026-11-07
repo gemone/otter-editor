@@ -165,7 +165,9 @@ public:
   // newlines count as separators.
   bool move_word_forward(bool extend = false);
   bool move_word_backward(bool extend = false);
-  bool move_word_end(bool extend = false);
+  // inclusive moves the target one character past the word's last byte
+  // (Vim's ce/cw selection; a newline is never included).
+  bool move_word_end(bool extend = false, bool inclusive = false);
   bool move_doc_start(bool extend = false);
   bool move_doc_end(bool extend = false);
 

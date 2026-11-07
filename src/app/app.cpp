@@ -1864,6 +1864,11 @@ void App::setup_keymap() {
               [this] { editor_.move_word_end(); });
   add_command("extend_word_end", "Extend selection to the word end", "edit",
               [this] { editor_.move_word_end(/*extend=*/true); });
+  // Vim ce/cw: the selection includes the word's last character.
+  add_command(
+      "extend_word_end_inclusive",
+      "Extend selection through the word's last character", "edit",
+      [this] { editor_.move_word_end(/*extend=*/true, /*inclusive=*/true); });
   add_command("move_line_smart_start", "Move to the line's first non-blank",
               "edit", [this] { editor_.move_line_smart_start(); });
   add_command("extend_line_smart_start",

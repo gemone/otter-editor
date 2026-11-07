@@ -28,6 +28,7 @@
 #include <deque>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace otter::sdl {
@@ -179,6 +180,52 @@ bool debug_keys() {
   return on;
 }
 
+// base keycode -> the character the active layout produces with shift only
+// (e.g. ';' -> ':'). Built from the reverse lookup, which follows the
+// compositor keymap; SDL's forward composition misreports some punctuation
+// on Wayland (shift+; stays ';' while shift+4 gives '$'). Letters are left
+// out on purpose: the keymap spells them base+shift ("G" == shift-g).
+// Rebuilt lazily after a keymap change (layout or IME switch).
+struct Shift_char_cache {
+  std::unordered_map<std::uint32_t, std::uint32_t> map;
+  bool valid = false;
+};
+
+Shift_char_cache &shift_char_cache() {
+  static Shift_char_cache cache;
+  return cache;
+}
+
+void build_shift_char_map(Shift_char_cache &cache) {
+  cache.map.clear();
+  for (std::uint32_t code = 0x21; code < 0x7F; ++code) {
+    const bool alnum = (code >= '0' && code <= '9') ||
+                       (code >= 'A' && code <= 'Z') ||
+                       (code >= 'a' && code <= 'z');
+    if (alnum)
+      continue;
+    SDL_Keymod mod = SDL_KMOD_NONE;
+    const SDL_Scancode scancode =
+        SDL_GetScancodeFromKey(static_cast<SDL_Keycode>(code), &mod);
+    if (scancode == SDL_SCANCODE_UNKNOWN || mod != SDL_KMOD_SHIFT)
+      continue;
+    const SDL_Keycode base =
+        SDL_GetKeyFromScancode(scancode, SDL_KMOD_NONE, false);
+    if (base != SDLK_UNKNOWN && base != static_cast<SDL_Keycode>(code))
+      cache.map[static_cast<std::uint32_t>(base)] = code;
+  }
+  cache.valid = true;
+}
+
+const std::unordered_map<std::uint32_t, std::uint32_t> &shift_char_map() {
+  Shift_char_cache &cache = shift_char_cache();
+  if (!cache.valid)
+    build_shift_char_map(cache);
+  return cache.map;
+}
+
+void invalidate_shift_char_map() { shift_char_cache().valid = false; }
+
 // macOS: Command stands in for Control in the chord vocabulary. Field
 // report (2026-11-04): a Mac whose modifier mapping turns the physical
 // Ctrl key into Command delivered every chord as super — the Emacs
@@ -196,6 +243,13 @@ void fold_super_into_ctrl(Event &e) {
 // Translate one SDL event; false when it should be dropped.
 bool translate(const SDL_Event &in, Event &out) {
   switch (in.type) {
+  // A layout or input-method switch changes what shift produces; the
+  // character map rebuilds on the next shift-only press.
+  case SDL_EVENT_KEYMAP_CHANGED:
+  case SDL_EVENT_KEYBOARD_ADDED:
+  case SDL_EVENT_KEYBOARD_REMOVED:
+    invalidate_shift_char_map();
+    return false;
   case SDL_EVENT_QUIT:
     out.type = Event_type::quit;
     return true;
@@ -207,6 +261,17 @@ bool translate(const SDL_Event &in, Event &out) {
     out.type = Event_type::key_down;
     out.key_code = in.key.key; // SDL reports letters lowercase already
     out.key_mods = mod_mask(in.key.mod);
+    // Keymap keys name the character the layout produces (":" on shift+;),
+    // so a shift-only press resolves to that character; letters stay
+    // base+shift ("G" == shift-g). The map is lazy: it must be built after
+    // the compositor keymap is live.
+    if (out.key_mods == key::mod_shift) {
+      const auto &map = shift_char_map();
+      if (const auto it = map.find(out.key_code); it != map.end()) {
+        out.key_code = it->second;
+        out.key_mods = key::mod_none;
+      }
+    }
     fold_super_into_ctrl(out);
     out.key_shift = (out.key_mods & key::mod_shift) != 0;
     out.key_alt = (out.key_mods & key::mod_alt) != 0;

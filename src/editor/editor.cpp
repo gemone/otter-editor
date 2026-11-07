@@ -820,10 +820,14 @@ bool Editor::move_word_backward(bool extend) {
   return true;
 }
 
-bool Editor::move_word_end(bool extend) {
+bool Editor::move_word_end(bool extend, bool inclusive) {
   close_group();
-  for (Selection &sel : selections_)
-    move_to(sel, word_end_target(doc_, sel.caret.byte_offset(doc_)), extend);
+  for (Selection &sel : selections_) {
+    std::size_t target = word_end_target(doc_, sel.caret.byte_offset(doc_));
+    if (inclusive && target < doc_.byte_length())
+      target = doc_.next_char(target);
+    move_to(sel, target, extend);
+  }
   return true;
 }
 

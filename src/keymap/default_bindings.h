@@ -47,7 +47,8 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "ctrl-alt-<down>", "add_cursor_below"},
 
     // ---- base: language server -------------------------------------------
-    {"base", "ctrl-<space>", "lsp_completion"},
+    // Completion is bound per modal state instead (insert: ctrl-y in the
+    // modal_vim plugin); ctrl-<space> is the IME toggle on many desktops.
     {"base", "<f12>", "lsp_goto_definition"},
     {"base", "ctrl-shift-h", "lsp_hover"},
     {"base", "alt-<left>", "lsp_nav_back"},

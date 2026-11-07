@@ -1035,8 +1035,13 @@ struct Document::LineIndex {
       scanned_byte = pos;
       scanned_line = line;
     }
-    if (stop >= length)
+    if (stop >= length) {
+      // EOF: park the frontier on EOF itself (not the last newline) so the
+      // complete branches of note_insert/note_erase stay valid.
+      scanned_byte = length;
+      scanned_line = line;
       complete = true;
+    }
   }
 
   bool exists(const Rope &rope, std::size_t line,
@@ -1148,8 +1153,8 @@ struct Document::LineIndex {
       it->line += newlines;
     }
     if (complete) {
-      // At EOF the inserted text is the new scanned tail (its newlines are
-      // counted here); before EOF this is the same shift as above.
+      // Only valid with the frontier at EOF (see scan_through): the inserted
+      // text is the new scanned tail; its newlines are counted here.
       scanned_byte += new_len;
       scanned_line += newlines;
     } else if (scanned_byte > byte_offset) {
@@ -1192,6 +1197,8 @@ struct Document::LineIndex {
       it->line -= newlines;
     }
     checkpoints.erase(drop_begin, drop_end);
+    // Complete indexes keep the frontier at EOF (see scan_through), so a
+    // complete index always takes this branch and lands on the new EOF.
     if (scanned_byte >= end) {
       scanned_byte -= old_len;
       scanned_line -= newlines;
@@ -1434,17 +1441,23 @@ void Document::erase(std::size_t byte_offset, std::size_t byte_len) {
 void Document::set_text(std::string_view text) {
   stop_background_scan();
   ++revision_;
-  const std::size_t old = rope_.byte_length();
-  if (old)
-    erase(0, old); // fires the change pipeline, invalidates caches
+  if (streaming_) {
+    // Drop the mapped buffer directly: erase(0, old) would scan the whole
+    // old file only to discard the index. A replaced streamed buffer emits
+    // just the insert change below (App::load_file detaches its listeners).
+    streaming_ = false;
+    mapping_pristine_ = false;
+    backing_.reset();
+    line_index_.reset();
+    rope_ = Rope{};
+  } else {
+    const std::size_t old = rope_.byte_length();
+    if (old)
+      erase(0, old); // fires the change pipeline, invalidates caches
+  }
   if (!text.empty())
     insert(0, text);
   modified_ = false; // freshly loaded content starts clean
-  // The buffer is heap-backed from here on; release the streaming source.
-  streaming_ = false;
-  mapping_pristine_ = false;
-  backing_.reset();
-  line_index_.reset();
 }
 
 std::size_t Document::byte_length() const { return rope_.byte_length(); }

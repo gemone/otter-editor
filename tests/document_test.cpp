@@ -417,6 +417,37 @@ TEST_CASE("streaming line index survives edits") {
   CHECK(compare(doc, text));
 }
 
+TEST_CASE("streaming index keeps the frontier at EOF after a full scan") {
+  Mapped_blob blob = make_blob("otter_doc_eof_frontier.txt", "abc\ndef");
+  Document doc;
+  doc.open_mapped(blob.file);
+
+  // Reaching EOF through a position query completes the index; the frontier
+  // must be the EOF, not the last newline counted on the way there.
+  CHECK(doc.offset_to_line_col(7) == std::pair{std::size_t{1}, std::size_t{3}});
+  CHECK(doc.line_index_complete());
+  CHECK(doc.line_index_scanned_bytes() == 7);
+
+  doc.insert(7, "x");  // type at EOF
+  doc.insert(8, "\n"); // Enter opens an empty last line at EOF
+  CHECK(doc.line_col_to_offset(2, 0) == 9); // EOF, not a mid-line byte
+  CHECK(doc.line_at(2) == "");
+  doc.insert(doc.line_col_to_offset(2, 0), "Z");
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "abc\ndefx\nZ");
+}
+
+TEST_CASE("streaming erase to EOF shrinks the line count") {
+  Mapped_blob blob = make_blob("otter_doc_erase_eof.txt", "aaa\nbbb");
+  Document doc;
+  doc.open_mapped(blob.file);
+
+  doc.erase(2, 5); // "aaa\nbbb" -> "aa": the newline goes with the range
+  CHECK(doc.byte_length() == 2);
+  CHECK(doc.line_count() == 1);
+  CHECK(doc.line_at(0) == "aa");
+  CHECK(doc.line_index_complete());
+}
+
 TEST_CASE(
     "streaming line index falls back when an erase crosses the frontier") {
   std::string text;
@@ -579,4 +610,31 @@ TEST_CASE("background scan completes the line index") {
   CHECK(doc2.line_count() == shadow::lines(text));
   CHECK(doc2.line_index_complete());
   CHECK(compare(doc2, text));
+}
+
+TEST_CASE("set_text replaces a streamed buffer with a single insert") {
+  Mapped_blob blob =
+      make_blob("otter_doc_set_text_stream.txt", "mapped\ncontent\n");
+  Document doc;
+  doc.open_mapped(blob.file, 8);
+  REQUIRE_FALSE(doc.line_index_complete());
+
+  std::vector<Change> events;
+  doc.set_change_listener([&events](const Change &c) { events.push_back(c); });
+
+  doc.set_text("new text\nsecond");
+  CHECK_FALSE(doc.streaming());
+  CHECK_FALSE(doc.modified());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "new text\nsecond");
+  CHECK(doc.line_count() == 2);
+  CHECK(doc.line_at(0) == "new text");
+  CHECK(doc.line_at(1) == "second");
+  CHECK(doc.offset_to_line_col(9) == std::pair{std::size_t{1}, std::size_t{0}});
+  CHECK(doc.line_col_to_offset(0, 8) == 8);
+  CHECK(doc.line_col_to_offset(1, 0) == 9);
+
+  // The replaced streamed buffer fires only the insert, never an erase-all.
+  REQUIRE(events.size() == 1);
+  CHECK(events[0].kind == Change::Kind::insert);
+  CHECK(events[0].new_len == 15);
 }

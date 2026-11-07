@@ -153,7 +153,9 @@ public:
   void erase(std::size_t byte_offset, std::size_t byte_len);
   // Replace the whole content. Fires the same change events as an
   // erase-all plus insert-all, so caches and the syntax engine follow;
-  // the caller resets cursor and viewport around it.
+  // the caller resets cursor and viewport around it. A streamed (mapped)
+  // buffer is dropped without an erase event — only the insert fires
+  // (App::load_file closes its consumers before replacing one).
   void set_text(std::string_view text);
 
   // Dirty-vs-disk flag: every edit sets it; set_text (freshly loaded

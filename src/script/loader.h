@@ -1,0 +1,183 @@
+// The plugin/config loader (rulings 1/14/16): the startup load sequence
+// (built-in plugin -> user init.lua -> plugins/ scan), the pending
+// table of not-yet-loaded lazy plugins, the trigger evaluation points
+// (for/on/cmd; keys lands in batch B), and the per-file rollback that
+// keeps a broken file from disturbing what earlier files loaded.
+//
+// Loading order (ruling 1): the built-in modal_vim.lua first, then the
+// user's init.lua, then every discovered plugins/ file (eager ones load
+// right away in priority order; lazy ones wait for their trigger).
+// modal_vim and init.lua never probe — they execute directly, in the
+// global environment, exactly as the old otter::lua layer ran them.
+
+#pragma once
+
+#include "script/legacy_bindings.h"
+#include "script/result.h"
+
+#include <sol/sol.hpp>
+
+#include <filesystem>
+#include <map>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace otter::script {
+
+class ScriptEngine;
+
+// The attribute table otter.plugin.define accepted during one plugin's
+// probe. All fields optional:
+//   priority — small loads first (default 50)
+//   for      — {".org", "org"}: dot-prefixed matches the document path's
+//              extension, a bare name matches the major mode name
+//   on       — {"on_save"}: the first emission of that hook
+//   cmd      — {"org_todo_cycle"}: the first otter.command.execute miss
+//   keys     — {"<leader>ot"}: recorded only (batch B wires dispatch_key)
+//   requires — {"org_core"}: forced-load chain when this plugin loads
+// Triggers present = lazy (the body waits); none = eager.
+struct Plugin_triggers {
+  std::vector<std::string> for_;
+  std::vector<std::string> on;
+  std::vector<std::string> cmd;
+  std::vector<std::string> keys;
+};
+
+// One discovered plugin awaiting its trigger.
+struct Pending_plugin {
+  std::string name;
+  std::string path;
+  int priority = 50;
+  Plugin_triggers triggers;
+  std::vector<std::string> requires_;
+  sol::environment env; // the file-scoped environment the body runs in
+};
+
+// One queued load request.
+struct Load_request {
+  std::string name;
+};
+
+class ScriptLoader {
+  static const otter::log::Logger log_;
+
+public:
+  explicit ScriptLoader(ScriptEngine &engine);
+
+  ScriptLoader(const ScriptLoader &) = delete;
+  ScriptLoader &operator=(const ScriptLoader &) = delete;
+
+  // The startup load sequence (ruling 1): built-in modal_vim.lua, then
+  // user init.lua, then the plugins/ scan (eager entries drain in
+  // priority order; lazy entries wait). `builtin_dir` is the executable
+  // directory the built-in plugin ships next to ("" skips the builtin
+  // phase); it is remembered for reload(). Reads OTTER_NO_PLUGIN /
+  // OTTER_NO_CONFIG (the test escapes) and OTTER_CONFIG (an explicit
+  // init.lua path) itself.
+  void load_all(const std::string &builtin_dir);
+
+  // One file with per-file snapshot/rollback: a missing file is a quiet
+  // success; a broken one rolls its changes back and returns the error
+  // (detail = script error, rollback = a restore failure, if any). This
+  // is App::load_config / load_plugin's contract.
+  [[nodiscard]] script::Result<void> load_file(const std::string &path);
+
+  // -- trigger evaluation points (ruling 16) ----------------------------
+  // A hook emission: enqueue pending plugins whose `on` list names this
+  // event, then let the dispatcher emit. (The engine's emit_hook calls
+  // note_on_trigger BEFORE the hooks run.)
+  void note_on_trigger(std::string_view name);
+
+  // A document opened: enqueue pending plugins whose `for` list matches
+  // the path extension (dot-prefixed entries) or the major mode name
+  // (bare entries).
+  void note_for_triggers(const std::string &path,
+                         const std::string &major_mode);
+
+  // An otter.command.execute miss: enqueue pending plugins whose `cmd`
+  // list names the command; true when one did (the caller drains and
+  // retries the lookup once).
+  bool note_cmd_trigger(const std::string &name);
+
+  // Drain the load queue: smallest priority first, ties by name; a
+  // failing plugin is skipped (logged), the rest still load. Safe to
+  // call re-entrantly (a nested call returns immediately; the outer
+  // loop keeps going until the queue is empty).
+  void drain();
+
+  // The user escape hatch (ruling 16): load a pending plugin right
+  // now. False when no such plugin is pending (or it fails).
+  bool request_load(const std::string &name);
+
+  // The define probe: the shared otter.plugin.define binding forwards
+  // here. During a probe it records the attribute table and aborts the
+  // file with the sentinel error (the probe's pcall eats it); during a
+  // real load it is a no-op (a re-run's header must not re-record).
+  void handle_define(const sol::table &spec);
+
+  // -- reload support --------------------------------------------------
+  // Drop the pending/queue/loaded tables and every stored environment
+  // (they reference the old state). Called by reload() BEFORE the state
+  // is rebuilt.
+  void reset_for_reload();
+
+  // The builtin directory the last load_all ran with (reload reuses
+  // it).
+  const std::string &builtin_dir() const { return builtin_dir_; }
+
+  // For tests: registry sizes.
+  std::size_t pending_count() const { return pending_.size(); }
+  std::size_t queued_count() const { return queue_.size(); }
+  bool is_loaded(const std::string &name) const {
+    return loaded_.contains(name);
+  }
+
+private:
+  // -- discovery ---------------------------------------------------------
+  // The user config path (OTTER_CONFIG wins, else config_dir/init.lua)
+  // and the plugins/ directory (config_dir/plugins).
+  std::string user_config_path() const;
+  std::filesystem::path plugins_dir() const;
+  // Scan plugins_dir(): *.lua files and */init.lua directories, name =
+  // file stem / directory name. Appends pending entries.
+  void scan_plugins();
+
+  // -- loading -----------------------------------------------------------
+  // Probe one plugin file in its fresh environment: records define
+  // attributes (sentinel abort) or runs the whole file (no define).
+  // Returns false (logged) when the file errors outside the sentinel.
+  bool probe(const std::string &name, const std::string &path);
+  // Load one pending plugin for real: force-loads its requires chain
+  // first, then the full file run under per-file rollback. Marks the
+  // plugin attempted either way (a failure is terminal this session).
+  bool load_pending(const std::string &name);
+
+  // Run one Lua file: global env when `env` is null (modal_vim,
+  // init.lua), the file-scoped environment otherwise. Rolls the
+  // snapshot back on failure and reports the script error.
+  [[nodiscard]] script::Result<void> run_file(const std::string &path,
+                                              const sol::environment *env);
+
+  // The engine whose registries every file mutates.
+  ScriptEngine &engine_;
+  // The define probe's recording slot + the mode flag.
+  bool probing_ = false;
+  sol::table probe_define_;
+  bool probe_define_seen_ = false;
+  // Sentinel error text the probe's pcall recognizes.
+  static constexpr std::string_view kDefineSentinel =
+      "otter:plugin.define probe sentinel";
+
+  std::map<std::string, Pending_plugin> pending_;
+  std::vector<Load_request> queue_;
+  std::unordered_set<std::string> loaded_;
+  // Names currently loading (the requires-chain cycle guard).
+  std::unordered_set<std::string> loading_;
+  bool draining_ = false;
+  // The builtin directory remembered from the last load_all (reload
+  // reuses it).
+  std::string builtin_dir_;
+};
+
+} // namespace otter::script

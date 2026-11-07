@@ -51,9 +51,54 @@ target("test_file_power_loss")
     add_deps("file")
     add_files("$(projectdir)/tests/file_power_loss.cpp")
 
--- Lua config layer: init.lua flattening + rollback (no window needed;
--- the Lua/sol2 packages arrive through the app dependency).
-otter_test("config", "app")
+-- Config layer: the legacy otter.* surface driven through App::load_config
+-- (no window needed; the Lua/sol2 packages arrive through the app
+-- dependency, sol2's include-root workaround below matches the app
+-- target's).
+target("test_config")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("app")
+    add_packages("doctest", "lua", "sol2")
+    add_files("$(projectdir)/tests/config_test.cpp")
+    add_tests("config")
+    on_config(function (target)
+        -- same workaround as the app target: sol2's compat header
+        -- includes <lua/lauxlib.h>, which lives one level up
+        for _, pkg in ipairs(target:orderpkgs()) do
+            if pkg:name() == "lua" then
+                target:add("sysincludedirs", path.join(pkg:installdir(), "include"))
+            end
+        end
+    end)
+
+-- Script engine (batch A1): registries + guards, no window needed.
+-- src/script compiles into BOTH the app library and this binary (the spec
+-- §2.2 arrangement: each target compiles its own copy); the lua/sol2
+-- packages and sol2's include-root workaround arrive here directly.
+target("test_script")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    -- The A4 loader + legacy surface compile app.h (App inline accessors)
+    -- and call LspManager/platform functions, so lsp and platform join
+    -- the dependency list; tree-sitter arrives for app.h's syntax chain.
+    add_deps("document", "editor", "keymap", "command", "key", "log",
+             "lsp", "platform")
+    add_packages("lua", "sol2", "doctest", "tree-sitter")
+    add_files("$(projectdir)/src/script/*.cpp")
+    add_files("$(projectdir)/tests/script_test.cpp")
+    add_tests("script")
+    on_config(function (target)
+        -- same workaround as the app target: sol2's compat header
+        -- includes <lua/lauxlib.h>, which lives one level up
+        for _, pkg in ipairs(target:orderpkgs()) do
+            if pkg:name() == "lua" then
+                target:add("sysincludedirs", path.join(pkg:installdir(), "include"))
+            end
+        end
+    end)
 
 -- Headless app loop (SDL dummy driver + pushed events).
 target("test_app")

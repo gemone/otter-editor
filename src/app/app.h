@@ -24,8 +24,8 @@
 #include "lsp/completion.h"
 #include "lsp/lsp_manager.h"
 #include "lsp/position.h"
-#include "lua/lua.h"
 #include "render/theme.h"
+#include "script/result.h"
 #include "sdl/sdl.h"
 #include "syntax/syntax.h"
 
@@ -37,8 +37,8 @@ namespace otter::render {
 class Backend;
 }
 
-namespace otter::lua {
-class Config;
+namespace otter::script {
+class ScriptEngine;
 }
 
 namespace otter::app {
@@ -89,15 +89,20 @@ public:
     return hover_panel_ ? hover_panel_->text : std::string{};
   }
 
+  // The script engine (null only when its initialize failed and Lua is
+  // absent this session).
+  script::ScriptEngine *script() { return script_.get(); }
+
   // Lua configuration: run an init.lua against the live keymaps. A broken
   // script is an error (logged, keymaps rolled back); a missing file is a
   // quiet success. The result is for callers that need it — failure is
-  // already logged and rolled back here.
-  lua::Result<void> load_config(const std::string &path);
+  // already logged and rolled back here. Both delegate to the script
+  // engine's per-file loader.
+  script::Result<void> load_config(const std::string &path);
   // A plugin .lua (same contract as load_config). Plugins ship next to
   // the executable and load BEFORE the user config, so init.lua can
   // override anything they define.
-  lua::Result<void> load_plugin(const std::string &path);
+  script::Result<void> load_plugin(const std::string &path);
 
   // Config-facing knobs (also handy for tests).
   void set_which_key(bool enabled, std::uint32_t delay_ms) {
@@ -283,10 +288,11 @@ private:
   std::size_t mouse_byte_ = 0;
 
   // -- keymap state --------------------------------------------------------
-  // The Lua runtime (null until load_config runs). Declared FIRST so it
-  // is destroyed LAST: command handlers and state hooks capture sol
+  // The script engine: owns the Lua state, the registries and the
+  // loader. Declared FIRST among the Lua-owning members so it is
+  // destroyed LAST: command handlers and state hooks capture sol
   // functions whose destructors still touch lua_State.
-  std::unique_ptr<lua::Config> config_;
+  std::unique_ptr<script::ScriptEngine> script_;
   command::CommandRegistry commands_;
   keymap::Keymap base_keymap_;
   keymap::state::StateRegistry states_;

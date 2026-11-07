@@ -6,12 +6,13 @@
 #include "log/log.h"
 #include "lsp/features.h"
 #include "lsp/position.h"
-#include "lua/lua.h"
 #include "platform/config.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
 #include "render/render.h"
 #include "render/segment.h"
+#include "script/loader.h"
+#include "script/script.h"
 
 #include <algorithm>
 #include <cctype>
@@ -71,16 +72,6 @@ sdl::Result<std::string> upper_font_path() {
 #else
 sdl::Result<std::string> upper_font_path() { return std::string(); }
 #endif
-
-// The default user-config path: $OTTER_CONFIG (a file path) overrides
-// outright; otherwise the platform config dir + init.lua.
-// OTTER_NO_CONFIG disables auto-loading for tests.
-std::string default_config_path() {
-  if (auto custom = platform::env_var("OTTER_CONFIG"))
-    return *custom;
-  const std::filesystem::path dir = platform::config_dir();
-  return dir.empty() ? std::string() : (dir / "init.lua").string();
-}
 
 // Diagnostics paint over syntax (priority 100 in the render property tree).
 // Theme style names mirror the LSP severities; an unknown style falls back
@@ -210,6 +201,16 @@ App::App() {
   lsp_.register_server("rust-analyzer", "rust", {".rs"}, "rust-analyzer");
 
   setup_keymap();
+
+  // The script engine (batch A1 skeleton): the Lua state exists from
+  // startup. A failed build means Lua is absent this session — log and
+  // keep the built-in behavior (batch A4 moves config/plugin loading
+  // through the engine's loader).
+  script_ = std::make_unique<script::ScriptEngine>(this);
+  if (!script_->initialize()) {
+    log_.warning("script engine: initialize failed; Lua is disabled");
+    script_.reset();
+  }
 }
 
 App::~App() { stop_save(); }
@@ -280,25 +281,17 @@ int App::run() {
   }
   update_title();
 
-  // built-in plugins ship next to the executable and load FIRST, so the
-  // user's init.lua overrides anything they define (OTTER_NO_PLUGIN is
-  // the test escape; a missing file means the pure-Emacs baseline)
-  if (!platform::env_var("OTTER_NO_PLUGIN")) {
-    if (auto base = sdl::base_path()) {
-      // failure is logged inside
-      [[maybe_unused]] const auto loaded = load_plugin(*base + "modal_vim.lua");
-    } else {
+  // The whole startup load sequence runs through the loader now
+  // (built-in modal_vim.lua -> user init.lua -> plugins/ scan; ruling 1
+  // keeps that order). The OTTER_NO_PLUGIN / OTTER_NO_CONFIG escapes
+  // and the OTTER_CONFIG override are read inside.
+  if (script_ && script_->loader() != nullptr) {
+    std::string builtin_dir;
+    if (auto base = sdl::base_path())
+      builtin_dir = *base;
+    else
       log_.warning(sdl::message(base.error()));
-    }
-  }
-  // the user's init.lua mutates the same keymaps the defaults loaded
-  // into (failures roll back inside; OTTER_NO_CONFIG is the test escape)
-  if (!platform::env_var("OTTER_NO_CONFIG")) {
-    const std::string cfg = default_config_path();
-    if (!cfg.empty()) {
-      // failure is logged and rolled back inside
-      [[maybe_unused]] const auto loaded = load_config(cfg);
-    }
+    script_->loader()->load_all(builtin_dir);
   }
   // The startup state may be modal (NORMAL): settle the IME before the loop.
   sync_text_input();
@@ -2391,6 +2384,11 @@ bool App::service_timers() {
   // here, outside the manager's client iteration.
   if (lsp_.tick())
     dirty = true;
+  // Script engine per-frame tick: the load queue drains, mergeable
+  // hooks fire, and (once a second) a memory verdict lands — the first
+  // hard one reloads Lua, a second disables it (ruling 10).
+  if (script_)
+    script_->tick();
   if (lsp_ui_dirty_) {
     lsp_ui_dirty_ = false;
     dirty = true;
@@ -2408,17 +2406,17 @@ bool App::service_timers() {
   return dirty;
 }
 
-lua::Result<void> App::load_plugin(const std::string &path) {
+script::Result<void> App::load_plugin(const std::string &path) {
   return load_config(path); // the same snapshot/rollback contract
 }
 
-lua::Result<void> App::load_config(const std::string &path) {
-  if (!config_)
-    config_ = std::make_unique<lua::Config>(*this);
-  auto loaded = config_->load(path);
+script::Result<void> App::load_config(const std::string &path) {
+  if (script_ == nullptr || script_->loader() == nullptr)
+    return std::unexpected(script::Error{"script engine unavailable", ""});
+  auto loaded = script_->loader()->load_file(path);
   if (!loaded)
     log_.warning("config failed, defaults retained: " +
-                 lua::message(loaded.error()));
+                 script::message(loaded.error()));
   return loaded;
 }
 

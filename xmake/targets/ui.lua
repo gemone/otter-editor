@@ -27,8 +27,8 @@ target("lsp")
     add_files("$(projectdir)/src/lsp/*.cpp")
 
 -- Application shell: event loop, editor wiring, window/backend ownership.
--- The Lua config bridge builds into the same library (it calls App-level
--- accessors, so a separate target would need a dependency cycle).
+-- The script engine (src/script) builds into the same library (it calls
+-- App-level accessors, so a separate target would need a dependency cycle).
 target("app")
     set_kind("static")
     set_languages("c++23")
@@ -38,7 +38,7 @@ target("app")
     -- app.h includes syntax/syntax.h, which includes <tree_sitter/api.h>:
     -- the include dirs must reach every dependent target.
     add_packages("tree-sitter", {public = true})
-    add_files("$(projectdir)/src/app/*.cpp", "$(projectdir)/src/lua/*.cpp")
+    add_files("$(projectdir)/src/app/*.cpp", "$(projectdir)/src/script/*.cpp")
     after_build(function (target)
         os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
         local themes = path.join(target:targetdir(), "themes")

@@ -1,0 +1,1637 @@
+// Script engine batch A1: the registries, dispatch contracts and guards.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
+
+#include "document/document.h"
+#include "env_helper.h"
+#include "script/config_store.h"
+#include "script/hook_dispatcher.h"
+#include "script/memory_guard.h"
+#include "script/mode_key.h"
+#include "script/mode_manager.h"
+#include "script/rule_registry.h"
+#include "script/script.h"
+#include "script/slot_registry.h"
+
+#include <sol/sol.hpp>
+
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+// Loader tests write into a private config dir; nothing here may touch
+// the developer's real init.lua or plugins/.
+const bool g_test_env = [] {
+  otter::test::set_env_var(
+      "OTTER_CONFIG_DIR",
+      otter::test::fresh_temp_dir("otter_script_test").c_str());
+  otter::test::unset_env_var("OTTER_CONFIG");
+  return true;
+}();
+
+std::string error_text(const sol::protected_function_result &r) {
+  const sol::error e = r;
+  return e.what();
+}
+
+// The lifecycle-order ledger the mode tests append labels into; reading
+// it back gives one comma-joined string that pins the exact sequence.
+std::string ledger(sol::state &lua) {
+  lua.script("result = table.concat(order, ',')");
+  return lua["result"].get<std::string>();
+}
+
+// A ModeManager plus the Lua state backing its lifecycle functions.
+struct Mode_fixture {
+  sol::state lua;
+  otter::script::HookDispatcher hooks;
+  otter::script::ModeManager modes{hooks};
+
+  Mode_fixture() {
+    lua.open_libraries(sol::lib::base, sol::lib::table);
+    lua.script("order = {}");
+  }
+
+  otter::script::ModeDef major(const std::string &name,
+                               const std::vector<std::string> &extensions) {
+    otter::script::ModeDef def;
+    def.name = name;
+    def.type = otter::script::ModeDef::Type::major;
+    def.extensions = extensions;
+    return def;
+  }
+
+  otter::script::ModeDef minor(const std::string &name) {
+    otter::script::ModeDef def;
+    def.name = name;
+    def.type = otter::script::ModeDef::Type::minor;
+    return def;
+  }
+};
+
+} // namespace
+
+TEST_CASE("mode key equality, hash and candidate order") {
+  using otter::script::ModeKey;
+  const ModeKey global{"on_save", ""};
+  const ModeKey mode{"on_save", "org"};
+  const ModeKey again{"on_save", ""};
+  CHECK(global == again);
+  CHECK_FALSE(global == mode);
+  CHECK_FALSE(global == ModeKey{"on_text", ""});
+
+  const otter::script::ModeKeyHash hash;
+  CHECK(hash(global) == hash(again));
+
+  std::unordered_map<ModeKey, int, otter::script::ModeKeyHash> map;
+  map[global] = 1;
+  map[mode] = 2;
+  CHECK(map.size() == 2);
+  CHECK(map.find(ModeKey{"on_save", "org"}) != map.end());
+  CHECK(map.find(ModeKey{"on_save", ""})->second == 1);
+
+  // Candidates walk the given stack in reverse (minors first, major
+  // last), then the global registration.
+  const std::vector<std::string> stack{"org", "markdown"};
+  const auto keys = otter::script::mode_key_candidates("on_save", stack);
+  REQUIRE(keys.size() == 3);
+  CHECK(keys[0] == ModeKey{"on_save", "markdown"});
+  CHECK(keys[1] == ModeKey{"on_save", "org"});
+  CHECK(keys[2] == ModeKey{"on_save", ""});
+}
+
+TEST_CASE("slot registry three-state contract") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base);
+  lua.script(R"(
+    function value_slot(offset)
+      return "answer"
+    end
+    function value_slot_org()
+      return "org answer"
+    end
+    function nil_slot()
+      return nil
+    end
+    function error_slot()
+      error("boom")
+    end
+  )");
+
+  otter::script::SlotRegistry slots;
+  slots.register_slot({"hover", ""}, lua["value_slot"]);
+  slots.register_slot({"hover", "org"}, lua["value_slot_org"]);
+
+  // A hit returns the value path carrying the Lua result.
+  otter::script::Slot_result hit =
+      slots.invoke("hover", {}, static_cast<std::size_t>(7));
+  REQUIRE(hit.status == otter::script::Slot_result::Status::value);
+  CHECK(hit.value.get<std::string>(0) == "answer");
+  CHECK(hit.error_text.empty());
+
+  // The mode-specific slot wins when the stack names the mode.
+  const std::vector<std::string> org_stack{"org"};
+  hit = slots.invoke("hover", org_stack, static_cast<std::size_t>(7));
+  REQUIRE(hit.status == otter::script::Slot_result::Status::value);
+  CHECK(hit.value.get<std::string>(0) == "org answer");
+
+  // An explicit nil is its own state (the caller's default chain runs).
+  slots.register_slot({"pick", ""}, lua["nil_slot"]);
+  hit = slots.invoke("pick", {});
+  CHECK(hit.status == otter::script::Slot_result::Status::nil);
+
+  // A raising slot is the error state, with the text carried through.
+  slots.register_slot({"fold", ""}, lua["error_slot"]);
+  hit = slots.invoke("fold", {});
+  REQUIRE(hit.status == otter::script::Slot_result::Status::error);
+  CHECK(hit.error_text.find("boom") != std::string::npos);
+
+  // Nothing registered: nil — the default chain continues.
+  hit = slots.invoke("nonesuch", {});
+  CHECK(hit.status == otter::script::Slot_result::Status::nil);
+
+  // Unregistering drops the slot; has_slot mirrors the table.
+  slots.unregister_slot({"hover", ""});
+  CHECK_FALSE(slots.has_slot({"hover", ""}));
+  CHECK(slots.has_slot({"hover", "org"}));
+  hit = slots.invoke("hover", {});
+  CHECK(hit.status == otter::script::Slot_result::Status::nil);
+}
+
+TEST_CASE("hook dispatcher fires major first and stops on boolean false") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base, sol::lib::table);
+  lua.script(R"(
+    order = {}
+    function major()
+      table.insert(order, "major")
+    end
+    function minor()
+      table.insert(order, "minor")
+    end
+    function global()
+      table.insert(order, "global")
+    end
+    function major_stop()
+      table.insert(order, "major_stop")
+      return false
+    end
+    function minor_stop()
+      table.insert(order, "minor_stop")
+      return false
+    end
+    function boom()
+      error("hook failed")
+    end
+  )");
+
+  otter::script::HookDispatcher hooks;
+  hooks.add({"on_save", "markdown"}, lua["major"]);
+  hooks.add({"on_save", "org"}, lua["minor"]);
+  hooks.add({"on_save", ""}, lua["global"]);
+
+  // The canonical stack is [major, minors...] (ruling 5); candidates walk
+  // it in reverse, so minors fire first (design 3.7), then the major
+  // mode's hook, then global.
+  const std::vector<std::string> stack{"markdown", "org"};
+  CHECK_FALSE(hooks.emit("on_save", stack));
+  lua.script("result = table.concat(order, ',')");
+  CHECK(lua["result"].get<std::string>() == "minor,major,global");
+
+  // Boolean false is the only stop signal; emit reports that it happened.
+  // Here the minor mode's hook vetoes: everything after it is skipped.
+  hooks.clear();
+  lua.script("order = {}");
+  hooks.add({"on_save", "org"}, lua["minor_stop"]);
+  hooks.add({"on_save", "markdown"}, lua["major"]);
+  hooks.add({"on_save", ""}, lua["global"]);
+  CHECK(hooks.emit("on_save", stack));
+  lua.script("result = table.concat(order, ',')");
+  CHECK(lua["result"].get<std::string>() == "minor_stop");
+
+  // A raising callback is logged and propagation CONTINUES (no veto).
+  hooks.clear();
+  lua.script("order = {}");
+  hooks.add({"on_save", "org"}, lua["minor"]);
+  hooks.add({"on_save", "markdown"}, lua["boom"]);
+  hooks.add({"on_save", ""}, lua["global"]);
+  CHECK_FALSE(hooks.emit("on_save", stack));
+  lua.script("result = table.concat(order, ',')");
+  CHECK(lua["result"].get<std::string>() == "minor,global");
+}
+
+TEST_CASE("hook dispatcher remove and clear") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base);
+  lua.script(R"(
+    fired = 0
+    function count()
+      fired = fired + 1
+    end
+    function other()
+      fired = fired + 10
+    end
+  )");
+
+  otter::script::HookDispatcher hooks;
+  const auto key = otter::script::ModeKey{"on_text", ""};
+  const sol::protected_function count = lua["count"];
+  hooks.add(key, count);
+  hooks.add(key, lua["other"]);
+
+  // remove() drops exactly the entry whose key AND function match.
+  CHECK(hooks.remove(key, lua["other"]));
+  CHECK_FALSE(hooks.remove(key, lua["other"])); // already gone
+  hooks.emit("on_text", {});
+  CHECK(lua["fired"].get<int>() == 1);
+
+  // clear(name) drops every mode of one event, leaving other events.
+  hooks.add({"on_save", ""}, lua["other"]);
+  hooks.clear("on_text");
+  hooks.emit("on_text", {});
+  CHECK(lua["fired"].get<int>() == 1); // unchanged
+  CHECK_FALSE(hooks.emit("on_save", {}));
+  CHECK(lua["fired"].get<int>() == 11);
+}
+
+TEST_CASE("mergeable hooks queue once per tick") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base);
+  lua.script(R"(
+    counter = 0
+    function merge()
+      counter = counter + 1
+    end
+  )");
+
+  otter::script::HookDispatcher hooks;
+  hooks.add({"tick_hook", ""}, lua["merge"]);
+  hooks.queue("tick_hook");
+  hooks.queue("tick_hook");
+  CHECK(hooks.pending_count() == 1);
+  hooks.tick_pending();
+  CHECK(lua["counter"].get<int>() == 1);
+
+  // Nothing is pending after the tick; a new queue fires on the next one.
+  hooks.queue("tick_hook");
+  hooks.tick_pending();
+  CHECK(lua["counter"].get<int>() == 2);
+  hooks.tick_pending();
+  CHECK(lua["counter"].get<int>() == 2);
+}
+
+TEST_CASE("rule registry orders by (order, name) and replaces by name") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base);
+  lua.script("function noop() end");
+
+  otter::script::RuleRegistry reg;
+  otter::script::RuleDef def;
+  def.name = "z_rule";
+  def.scope = "line";
+  def.language = "markdown";
+  def.order = 10;
+  def.match = lua["noop"];
+  def.apply = lua["noop"];
+
+  otter::script::RuleDef early = def;
+  early.name = "b_rule";
+  early.order = 0;
+  reg.register_rule(def);
+  reg.register_rule(early);
+  otter::script::RuleDef tie = early;
+  tie.name = "a_rule";
+  reg.register_rule(tie);
+  REQUIRE(reg.size() == 3);
+
+  // ordered(): (order, name) — z_rule(10) behind a_rule/b_rule (0, names
+  // ascending).
+  const auto sorted = reg.ordered();
+  REQUIRE(sorted.size() == 3);
+  CHECK(sorted[0]->name == "a_rule");
+  CHECK(sorted[1]->name == "b_rule");
+  CHECK(sorted[2]->name == "z_rule");
+
+  // list_rules() returns every rule.
+  CHECK(reg.list_rules().size() == 3);
+
+  // Same-name registration replaces (later wins) and reorder shows up.
+  otter::script::RuleDef moved = early;
+  moved.order = 5;
+  reg.register_rule(moved);
+  CHECK(reg.size() == 3);
+  const auto resorted = reg.ordered();
+  CHECK(resorted[1]->name == "b_rule");
+  CHECK(resorted[1]->order == 5);
+
+  CHECK(reg.unregister_rule("z_rule"));
+  CHECK_FALSE(reg.unregister_rule("z_rule"));
+  CHECK(reg.size() == 2);
+
+  // enable/disable flip the flag that should_run reads.
+  CHECK(reg.disable_rule("a_rule"));
+  CHECK_FALSE(reg.ordered()[0]->enabled);
+  CHECK(reg.enable_rule("a_rule"));
+  CHECK(reg.ordered()[0]->enabled);
+  CHECK_FALSE(reg.enable_rule("missing"));
+  CHECK_FALSE(reg.disable_rule("missing"));
+}
+
+TEST_CASE("should_run filters by enabled, language and modes") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base);
+  lua.script("function noop() end");
+
+  otter::script::RuleDef def;
+  def.name = "r";
+  def.language = "python";
+  def.modes = {"org"};
+  def.match = lua["noop"];
+  def.apply = lua["noop"];
+
+  // All three conditions met.
+  const std::vector<std::string> stack{"org", "python"};
+  CHECK(otter::script::should_run(def, "python", stack));
+  // Language must equal the major mode name.
+  CHECK_FALSE(otter::script::should_run(def, "rust", stack));
+  // Modes must intersect the stack.
+  const std::vector<std::string> only_markdown{"markdown"};
+  CHECK_FALSE(otter::script::should_run(def, "python", only_markdown));
+  const std::vector<std::string> only_org{"org"};
+  CHECK(otter::script::should_run(def, "python", only_org));
+  // Empty language = every document.
+  def.language.clear();
+  CHECK(otter::script::should_run(def, "rust", only_org));
+  // Empty modes = every mode stack.
+  def.modes.clear();
+  CHECK(otter::script::should_run(def, "rust", {}));
+  // Disabled beats everything.
+  def.enabled = false;
+  CHECK_FALSE(otter::script::should_run(def, "python", stack));
+}
+
+TEST_CASE("config store set/get/has/clear") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base);
+
+  otter::script::ConfigStore cfg;
+  CHECK_FALSE(cfg.has("tab"));
+
+  cfg.set("tab", sol::make_object(lua, 4));
+  CHECK(cfg.has("tab"));
+  CHECK(cfg.get("tab").as<int>() == 4);
+  // Overwrite.
+  cfg.set("tab", sol::make_object(lua, 8));
+  CHECK(cfg.get("tab").as<int>() == 8);
+  // The optional default answers when the key is missing.
+  const sol::object fallback = sol::make_object(lua, "auto");
+  CHECK(cfg.get("missing", fallback).as<std::string>() == "auto");
+
+  cfg.clear();
+  CHECK_FALSE(cfg.has("tab"));
+  // After the clear, the optional default answers again.
+  CHECK(cfg.get("missing", fallback).as<std::string>() == "auto");
+}
+
+TEST_CASE("memory guard latches warn and hard once each") {
+  std::size_t bytes = 0;
+  otter::script::MemoryGuard guard(nullptr, [&bytes] { return bytes; });
+
+  CHECK(guard.tick() == otter::script::MemoryGuard::Verdict::none);
+
+  bytes = 300ull << 20; // past the 256 MiB warn limit
+  CHECK(guard.tick() == otter::script::MemoryGuard::Verdict::warn);
+  CHECK(guard.tick() == otter::script::MemoryGuard::Verdict::none);
+
+  bytes = 3ull << 30; // past the 2 GiB hard limit
+  CHECK(guard.tick() == otter::script::MemoryGuard::Verdict::hard);
+  CHECK(guard.tick() == otter::script::MemoryGuard::Verdict::none);
+  CHECK(guard.over_hard_limit());
+
+  // reset_latches() re-arms only the hard verdict (the reload
+  // contract); the warn latch stays set for the whole session.
+  guard.reset_latches();
+  CHECK_FALSE(guard.over_hard_limit());
+  CHECK(guard.tick() == otter::script::MemoryGuard::Verdict::hard);
+
+  // disable() wins over everything, forever.
+  guard.disable();
+  CHECK(guard.disabled());
+  guard.reset_latches();
+  CHECK(guard.tick() == otter::script::MemoryGuard::Verdict::none);
+}
+
+TEST_CASE("count hook kills an endless loop past the time budget") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base);
+  otter::script::MemoryGuard guard(lua.lua_state());
+
+  // An endless loop trips the count hook once the budget is spent; the
+  // error surfaces through the protected call carrying "timeout".
+  lua.script("function loop_forever() while true do end end");
+  sol::protected_function loop = lua["loop_forever"];
+
+  guard.begin(10); // 10 ms budget
+  sol::protected_function_result r = loop();
+  CHECK_FALSE(r.valid());
+  CHECK_MESSAGE(error_text(r).find("timeout") != std::string::npos,
+                error_text(r));
+  guard.end();
+}
+
+TEST_CASE("script engine skeleton initializes, ticks and reloads") {
+  otter::script::ScriptEngine engine(nullptr);
+  CHECK(engine.initialize());
+  CHECK(engine.lua_state() != nullptr);
+  CHECK(engine.bindings() != nullptr);
+  CHECK(engine.mode_manager() != nullptr); // real since batch A2
+  CHECK(engine.loader() != nullptr);       // real since batch A4
+  CHECK_FALSE(engine.render_phase());
+  engine.set_render_phase(true);
+  CHECK(engine.render_phase());
+  engine.set_render_phase(false);
+
+  // A tick with no memory pressure does nothing and stays enabled.
+  engine.tick();
+  CHECK_FALSE(engine.memory_guard().disabled());
+
+  // reload() is the A1 shell: registries reset, state survives.
+  engine.config().set("kept_key",
+                      sol::make_object(engine.lua_state()->raw(), 1));
+  engine.reload();
+  CHECK_FALSE(engine.config().has("kept_key"));
+  CHECK(engine.lua_state() != nullptr);
+  engine.tick();
+}
+
+TEST_CASE("mode registry replaces by name and re-indexes extensions") {
+  Mode_fixture fx;
+  otter::script::ModeDef org = fx.major("org", {".org"});
+  fx.modes.register_mode(std::move(org));
+  // A dot-less extension normalizes; a second major claiming the same
+  // extension takes the mapping over (ruling 11: later-wins + warning).
+  otter::script::ModeDef org2 = fx.major("org2", {"org"});
+  fx.modes.register_mode(std::move(org2));
+
+  otter::document::Document doc;
+  fx.modes.on_document_opened(doc, "/tmp/notes.ORG");
+  REQUIRE(fx.modes.state_for(doc) != nullptr);
+  CHECK(fx.modes.state_for(doc)->major == "org2");
+  REQUIRE(fx.modes.mode_stack(doc).size() == 1);
+  CHECK(fx.modes.mode_stack(doc)[0] == "org2");
+
+  // unregister drops the mapping; a fresh open finds nothing (empty
+  // stack, no major) and state_for reports the entry as major-less.
+  CHECK(fx.modes.unregister_mode("org2"));
+  CHECK_FALSE(fx.modes.unregister_mode("org2"));
+  fx.modes.on_document_opened(doc, "/tmp/notes.org");
+  CHECK(fx.modes.state_for(doc)->major.empty());
+  CHECK(fx.modes.mode_stack(doc).empty());
+
+  // Unknown names stay unknown; a minor carries no extensions.
+  CHECK(fx.modes.mode_def("org") != nullptr);
+  CHECK(fx.modes.mode_def("nonesuch") == nullptr);
+  otter::script::ModeDef leaf = fx.minor("leaf");
+  fx.modes.register_mode(std::move(leaf));
+  fx.modes.on_document_opened(doc, "/tmp/notes.org");
+  CHECK(fx.modes.state_for(doc)->major.empty()); // minors never claim exts
+
+  // Same-name registration replaces the def itself (user config
+  // overrides built-ins) and re-indexes the extensions it claims.
+  fx.modes.register_mode(fx.major("org", {".md"}));
+  fx.modes.on_document_opened(doc, "/tmp/notes.md");
+  CHECK(fx.modes.state_for(doc)->major == "org");
+  fx.modes.on_document_opened(doc, "/tmp/notes.org");
+  CHECK(fx.modes.state_for(doc)->major.empty()); // the old ext is gone
+}
+
+TEST_CASE("document open detects the major and runs the auto_enable pass") {
+  Mode_fixture fx;
+  otter::script::ModeDef org = fx.major("org", {".org"});
+  otter::document::Document doc;
+
+  fx.lua.script(R"(
+    function note_setup_org() table.insert(order, "setup:org") end
+    function note_enable_fly() table.insert(order, "enable:fly") end
+    function note_disable_fly() table.insert(order, "disable:fly") end
+    function note_teardown_org() table.insert(order, "teardown:org") end
+  )");
+  org.setup = fx.lua["note_setup_org"];
+  org.teardown = fx.lua["note_teardown_org"];
+  fx.modes.register_mode(std::move(org));
+
+  otter::script::ModeDef fly = fx.minor("fly");
+  fly.auto_enable = [](const otter::document::Document &) { return true; };
+  fly.enable_fn = fx.lua["note_enable_fly"];
+  fly.disable_fn = fx.lua["note_disable_fly"];
+  fx.modes.register_mode(std::move(fly));
+
+  otter::script::ModeDef shy = fx.minor("shy");
+  shy.auto_enable = [](const otter::document::Document &) { return false; };
+  fx.modes.register_mode(std::move(shy));
+
+  fx.modes.on_document_opened(doc, "/x/notes.org");
+  const std::vector<std::string> canonical{"org", "fly"};
+  CHECK(fx.modes.mode_stack(doc) == canonical);
+  CHECK(fx.modes.active_minor_modes(doc) == std::vector<std::string>{"fly"});
+  CHECK(ledger(fx.lua) == "setup:org,enable:fly");
+
+  // Unknown extension: no major, empty stack, no auto_enable pass, no
+  // state beyond a major-less entry.
+  otter::document::Document plain;
+  fx.modes.on_document_opened(plain, "/x/notes.txt");
+  CHECK(fx.modes.state_for(plain) != nullptr);
+  CHECK(fx.modes.state_for(plain)->major.empty());
+  CHECK(fx.modes.mode_stack(plain).empty());
+  CHECK(fx.modes.active_minor_modes(plain).empty());
+
+  // Close unwinds minors first, then the major, then the state entry.
+  fx.modes.on_document_closed(doc);
+  CHECK(fx.modes.state_for(doc) == nullptr);
+  CHECK(ledger(fx.lua) == "setup:org,enable:fly,disable:fly,teardown:org");
+}
+
+TEST_CASE("minor enable runs the requires chain and refuses bad disables") {
+  Mode_fixture fx;
+  fx.lua.script(R"(
+    function note_a() table.insert(order, "enable:a") end
+    function note_b() table.insert(order, "enable:b") end
+    function note_c() table.insert(order, "enable:c") end
+    function count_enabled(mode) enabled_count = enabled_count + 1 end
+    function count_disabled(mode) disabled_count = disabled_count + 1 end
+  )");
+  fx.modes.register_mode(fx.major("org", {".org"}));
+
+  auto chain = [&](const std::string &name,
+                   const std::vector<std::string> &requires_) {
+    otter::script::ModeDef def = fx.minor(name);
+    def.requires_ = requires_;
+    def.enable_fn = fx.lua["note_" + name];
+    fx.modes.register_mode(std::move(def));
+  };
+  chain("a", {});
+  chain("b", {"a"});
+  chain("c", {"b"});
+  chain("e", {"f"});
+  chain("f", {"e"});
+  otter::script::ModeDef self = fx.minor("self");
+  self.requires_ = {"self"};
+  fx.modes.register_mode(std::move(self));
+
+  otter::document::Document doc;
+  fx.modes.on_document_opened(doc, "/x/n.org");
+
+  // The full chain enables bottom-up, in order; every enable fires one
+  // on_minor_mode_enabled along the growing canonical stack.
+  fx.lua.script("enabled_count = 0; disabled_count = 0");
+  fx.hooks.add({"on_minor_mode_enabled", ""}, fx.lua["count_enabled"]);
+  fx.hooks.add({"on_minor_mode_disabled", ""}, fx.lua["count_disabled"]);
+  CHECK(fx.modes.enable_minor_mode(doc, "c"));
+  CHECK(fx.modes.active_minor_modes(doc) ==
+        std::vector<std::string>{"a", "b", "c"});
+  CHECK(ledger(fx.lua) == "enable:a,enable:b,enable:c");
+  CHECK(fx.lua["enabled_count"].get<int>() == 3); // one per mode
+  CHECK(fx.lua["disabled_count"].get<int>() == 0);
+
+  // Idempotent: an already-enabled minor answers true and does nothing.
+  CHECK(fx.modes.enable_minor_mode(doc, "b"));
+  CHECK(ledger(fx.lua) == "enable:a,enable:b,enable:c");
+  CHECK(fx.lua["enabled_count"].get<int>() == 3); // unchanged
+
+  // Cycles (mutual and self) are rejected whole.
+  otter::document::Document other;
+  fx.modes.on_document_opened(other, "/x/n.org");
+  CHECK_FALSE(fx.modes.enable_minor_mode(other, "e"));
+  CHECK(fx.modes.active_minor_modes(other).empty());
+  CHECK_FALSE(fx.modes.enable_minor_mode(other, "self"));
+  CHECK_FALSE(fx.modes.enable_minor_mode(other, "missing"));
+  CHECK(fx.modes.active_minor_modes(other).empty());
+
+  // A minor another minor depends on cannot disable; disabling the
+  // dependent first unpins it.
+  CHECK_FALSE(fx.modes.disable_minor_mode(doc, "b"));
+  CHECK(fx.modes.active_minor_modes(doc) ==
+        std::vector<std::string>{"a", "b", "c"});
+  CHECK(fx.modes.disable_minor_mode(doc, "c"));
+  CHECK(fx.modes.disable_minor_mode(doc, "b"));
+  CHECK(fx.modes.active_minor_modes(doc) == std::vector<std::string>{"a"});
+  CHECK_FALSE(fx.modes.disable_minor_mode(doc, "b")); // no longer on
+  CHECK_FALSE(fx.modes.disable_minor_mode(doc, "nonesuch"));
+}
+
+TEST_CASE("switch major runs teardown, disable, setup, then auto_enable") {
+  Mode_fixture fx;
+  fx.lua.script(R"(
+    function n_setup_m1() table.insert(order, "setup:m1") end
+    function n_teardown_m1() table.insert(order, "teardown:m1") end
+    function n_setup_m2() table.insert(order, "setup:m2") end
+    function n_teardown_m2() table.insert(order, "teardown:m2") end
+    function n_enable_auto() table.insert(order, "enable:auto") end
+    function n_disable_auto() table.insert(order, "disable:auto") end
+    function count_enabled(mode) enabled_count = enabled_count + 1 end
+    function count_disabled(mode) disabled_count = disabled_count + 1 end
+  )");
+  fx.lua.script("enabled_count = 0; disabled_count = 0");
+  fx.hooks.add({"on_minor_mode_enabled", ""}, fx.lua["count_enabled"]);
+  fx.hooks.add({"on_minor_mode_disabled", ""}, fx.lua["count_disabled"]);
+
+  otter::script::ModeDef m1 = fx.major("m1", {".a"});
+  m1.setup = fx.lua["n_setup_m1"];
+  m1.teardown = fx.lua["n_teardown_m1"];
+  fx.modes.register_mode(std::move(m1));
+  otter::script::ModeDef m2 = fx.major("m2", {".b"});
+  m2.setup = fx.lua["n_setup_m2"];
+  m2.teardown = fx.lua["n_teardown_m2"];
+  fx.modes.register_mode(std::move(m2));
+
+  otter::script::ModeDef auto_mode = fx.minor("auto");
+  auto_mode.auto_enable = [](const otter::document::Document &) {
+    return true;
+  };
+  auto_mode.enable_fn = fx.lua["n_enable_auto"];
+  auto_mode.disable_fn = fx.lua["n_disable_auto"];
+  fx.modes.register_mode(std::move(auto_mode));
+
+  otter::document::Document doc;
+  fx.modes.on_document_opened(doc, "/w/file.a");
+  CHECK(ledger(fx.lua) == "setup:m1,enable:auto");
+  CHECK(fx.lua["enabled_count"].get<int>() == 1);
+
+  CHECK(fx.modes.switch_major_mode(doc, "m2"));
+  // teardown -> disable -> setup -> the fresh auto_enable pass; the mass
+  // disable fires no per-minor hook, the new enable does.
+  CHECK(ledger(fx.lua) == "setup:m1,enable:auto,teardown:m1,disable:auto,"
+                          "setup:m2,enable:auto");
+  CHECK(fx.lua["enabled_count"].get<int>() == 2);
+  CHECK(fx.lua["disabled_count"].get<int>() == 0);
+  const std::vector<std::string> after{"m2", "auto"};
+  CHECK(fx.modes.mode_stack(doc) == after);
+
+  // Refusals change nothing: unknown name, minor name.
+  CHECK_FALSE(fx.modes.switch_major_mode(doc, "nonesuch"));
+  CHECK_FALSE(fx.modes.switch_major_mode(doc, "auto"));
+  CHECK(fx.modes.mode_stack(doc) == after);
+
+  // Same-major switch is a no-op (no lifecycle steps run).
+  CHECK(fx.modes.switch_major_mode(doc, "m2"));
+  CHECK(ledger(fx.lua) == "setup:m1,enable:auto,teardown:m1,disable:auto,"
+                          "setup:m2,enable:auto");
+}
+
+TEST_CASE("mode stack stays canonical and key layers come reversed") {
+  Mode_fixture fx;
+  // m1's layer carries one real binding to prove the layers are live.
+  otter::script::ModeDef m1 = fx.minor("m1");
+  const otter::key::KeySequence seq{otter::key::Key{'x', otter::key::mod_none}};
+  static_cast<void>(m1.mode_keymap().bind(seq, 7));
+  fx.modes.register_mode(std::move(m1));
+  fx.modes.register_mode(fx.major("org", {".org"}));
+  fx.modes.register_mode(fx.minor("m2"));
+
+  otter::document::Document doc;
+  fx.modes.on_document_opened(doc, "/x/n.org");
+  CHECK(fx.modes.enable_minor_mode(doc, "m1"));
+  CHECK(fx.modes.enable_minor_mode(doc, "m2"));
+  CHECK(fx.modes.mode_stack(doc) ==
+        std::vector<std::string>{"org", "m1", "m2"});
+
+  // The key layers walk the stack in reverse: later-enabled minors
+  // first, the major's layer last (batch B probes them in this order).
+  const std::vector<const otter::keymap::Keymap *> layers =
+      fx.modes.mode_keymaps(doc);
+  REQUIRE(layers.size() == 3);
+  CHECK(layers[0] == fx.modes.keymap_for_mode("m2"));
+  CHECK(layers[1] == fx.modes.keymap_for_mode("m1"));
+  CHECK(layers[2] == fx.modes.keymap_for_mode("org"));
+
+  // Every ModeDef ships a live key layer; the binding made before
+  // registration answers through the registered mode's layer.
+  CHECK(fx.modes.keymap_for_mode("m1")->lookup(seq) == 7);
+  CHECK(fx.modes.keymap_for_mode("nonesuch") == nullptr);
+
+  // A document without a major has no stack and therefore no layers.
+  otter::document::Document plain;
+  fx.modes.on_document_opened(plain, "/x/n.txt");
+  CHECK(fx.modes.mode_stack(plain).empty());
+  CHECK(fx.modes.mode_keymaps(plain).empty());
+}
+
+TEST_CASE("script engine forwards mode events to its mode manager") {
+  otter::script::ScriptEngine engine(nullptr);
+  REQUIRE(engine.initialize());
+  otter::script::ModeManager *modes = engine.mode_manager();
+  REQUIRE(modes != nullptr);
+
+  otter::script::ModeDef org;
+  org.name = "org";
+  org.type = otter::script::ModeDef::Type::major;
+  org.extensions = {".org"};
+  modes->register_mode(std::move(org));
+
+  otter::document::Document doc;
+  engine.on_document_opened(doc, "/x/notes.org");
+  CHECK(modes->mode_stack(doc) == std::vector<std::string>{"org"});
+  engine.set_focused_doc(&doc);
+  CHECK(modes->focused_doc() == &doc);
+
+  // reload() clears the mode registry and the document states too.
+  engine.on_document_closed(doc);
+  CHECK(modes->state_for(doc) == nullptr);
+  engine.reload();
+  CHECK(modes->mode_def("org") == nullptr);
+  CHECK(modes->focused_doc() == nullptr);
+}
+
+// -- batch A3: doc usertype + the otter.* base bindings ----------------------
+
+#include "script/api_bindings.h"
+#include "script/buffer_bindings.h"
+#include "script/editor_bindings.h"
+#include "script/misc_bindings.h"
+#include "script/property_bindings.h"
+
+namespace {
+
+// Runs one chunk expecting success and returns its first return value.
+template <class T>
+T script_value(otter::script::ScriptEngine &engine, const char *code) {
+  const sol::protected_function_result r =
+      engine.lua_state()->sol().safe_script(code);
+  REQUIRE_MESSAGE(r.valid(), code);
+  return r.get<T>();
+}
+
+// Runs one chunk expecting failure and returns the error text.
+std::string script_error(otter::script::ScriptEngine &engine,
+                         const char *code) {
+  const sol::protected_function_result r =
+      engine.lua_state()->sol().safe_script(code, sol::script_pass_on_error);
+  REQUIRE_MESSAGE(!r.valid(), code);
+  return error_text(r);
+}
+
+// Runs one void statement expecting success.
+void script_ok(otter::script::ScriptEngine &engine, const char *code) {
+  const sol::protected_function_result r =
+      engine.lua_state()->sol().safe_script(code);
+  REQUIRE_MESSAGE(r.valid(), code);
+}
+
+// An engine plus a focused UTF-8 document ("héllo\nwörld\nthird", 19
+// bytes, 3 lines).
+struct Engine_fixture {
+  otter::script::ScriptEngine engine{nullptr};
+  otter::document::Document doc;
+
+  Engine_fixture() {
+    REQUIRE(engine.initialize());
+    doc.insert(0, "héllo\nwörld\nthird");
+    engine.set_focused_doc(&doc);
+  }
+};
+
+} // namespace
+
+TEST_CASE("doc methods read the focused document") {
+  Engine_fixture fx;
+
+  // otter.buffer sugar: reads over UTF-8 content (0-based lines, byte
+  // offsets). "héllo" is 6 bytes, "wörld" 6, "third" 5.
+  CHECK(script_value<std::string>(fx.engine, "return otter.buffer.line(0)") ==
+        "héllo");
+  CHECK(script_value<std::string>(fx.engine, "return otter.buffer.line(1)") ==
+        "wörld");
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.line_count()") == 3);
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.byte_length()") ==
+        19);
+  CHECK(script_value<int>(fx.engine,
+                          "return otter.buffer.line_start_byte(1)") == 7);
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.line_end_byte(0)") ==
+        6);
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.line_end_byte(2)") ==
+        19);
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.buffer.text_in_range(0, 6)") == "héllo");
+  CHECK(script_value<std::string>(fx.engine,
+                                  "return otter.buffer.text_in_range(6, 13)") ==
+        "\nwörld");
+
+  // A newline belongs to its own line: offset 6 (the first '\n') is line
+  // 0, offset 7 starts line 1.
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.line_of_offset(6)") ==
+        0);
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.line_of_offset(7)") ==
+        1);
+  CHECK(script_value<int>(fx.engine,
+                          "return otter.buffer.line_of_offset(14)") == 2);
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.offset_of_line(2)") ==
+        14);
+
+  // Focused but never opened: no path yet, no major mode.
+  CHECK(script_value<std::string>(fx.engine, "return otter.buffer.path()") ==
+        "");
+  CHECK(script_value<std::string>(fx.engine, "return otter.buffer.grammar()") ==
+        "");
+  CHECK(script_value<std::string>(fx.engine,
+                                  "return otter.buffer.language()") == "");
+
+  // The doc object from otter._internal answers the same questions.
+  CHECK(script_value<std::string>(
+            fx.engine,
+            "local d = otter._internal.focused_doc(); return d:line(1)") ==
+        "wörld");
+  CHECK(
+      script_value<int>(
+          fx.engine,
+          "local d = otter._internal.focused_doc(); return d:byte_length()") ==
+      19);
+  CHECK(script_value<bool>(
+      fx.engine,
+      "local d = otter._internal.focused_doc(); return d:is_dirty()"));
+}
+
+TEST_CASE("doc writes go through the document channel") {
+  Engine_fixture fx;
+
+  // The sugar writes land in the focused document.
+  script_ok(fx.engine, "otter.buffer.insert(0, 'X')");
+  CHECK(fx.doc.line_at(0) == "Xhéllo");
+  script_ok(fx.engine, "otter.buffer.erase(0, 1)");
+  CHECK(fx.doc.line_at(0) == "héllo");
+
+  // The doc object writes too — appending to the last line, UTF-8 safe.
+  script_ok(fx.engine,
+            "local d = otter._internal.focused_doc(); d:insert(19, '!')");
+  CHECK(fx.doc.line_at(2) == "third!");
+  script_ok(fx.engine,
+            "local d = otter._internal.focused_doc(); d:erase(19, 1)");
+  CHECK(fx.doc.line_at(2) == "third");
+
+  // Revision and dirty flag follow the edits.
+  const std::uint64_t before = fx.doc.revision();
+  script_ok(fx.engine, "otter.buffer.insert(19, 'ä')");
+  CHECK(fx.doc.revision() == before + 1);
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.byte_length()") ==
+        21);
+  script_ok(fx.engine, "otter.buffer.erase(19, 2)");
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.byte_length()") ==
+        19);
+
+  fx.doc.mark_clean();
+  CHECK(script_value<bool>(fx.engine, "return otter.buffer.is_dirty()") ==
+        false);
+}
+
+TEST_CASE("render phase guards buffer writes and admits properties") {
+  Engine_fixture fx;
+  fx.engine.set_render_phase(true);
+
+  // insert/erase refuse through both surfaces and change nothing.
+  CHECK(script_error(fx.engine, "otter.buffer.insert(0, 'x')")
+            .find("buffer is read-only during rendering") != std::string::npos);
+  CHECK(fx.doc.byte_length() == 19);
+  CHECK(script_error(fx.engine, "otter.buffer.erase(0, 6)")
+            .find("buffer is read-only during rendering") != std::string::npos);
+  CHECK(fx.doc.byte_length() == 19);
+  CHECK(
+      script_error(fx.engine,
+                   "local d = otter._internal.focused_doc(); d:insert(0, 'y')")
+          .find("buffer is read-only during rendering") != std::string::npos);
+  CHECK(script_error(fx.engine,
+                     "local d = otter._internal.focused_doc(); d:erase(0, 1)")
+            .find("buffer is read-only during rendering") != std::string::npos);
+  CHECK(fx.doc.byte_length() == 19);
+
+  // properties.add is legal during rendering and fills the collector.
+  script_ok(fx.engine, "otter.properties.add(0, 4, 'hl')");
+  REQUIRE(fx.engine.frame_properties().size() == 1);
+  CHECK(fx.engine.frame_properties()[0].start == 0);
+  CHECK(fx.engine.frame_properties()[0].finish == 4);
+  CHECK(fx.engine.frame_properties()[0].face == "hl");
+  CHECK(fx.engine.frame_properties()[0].rule_name.empty());
+  fx.engine.frame_properties().clear();
+
+  fx.engine.set_render_phase(false);
+  CHECK(script_error(fx.engine, "otter.properties.add(0, 4, 'hl')")
+            .find("otter.properties.add outside rendering") !=
+        std::string::npos);
+  CHECK(fx.engine.frame_properties().empty());
+}
+
+TEST_CASE("properties.add swaps bounds and rejects bad faces") {
+  Engine_fixture fx;
+  fx.engine.set_render_phase(true);
+
+  script_ok(fx.engine, "otter.properties.add(7, 2, 'hl')");
+  REQUIRE(fx.engine.frame_properties().size() == 1);
+  CHECK(fx.engine.frame_properties()[0].start == 2);
+  CHECK(fx.engine.frame_properties()[0].finish == 7);
+  fx.engine.frame_properties().clear();
+
+  CHECK(script_error(fx.engine, "otter.properties.add(-1, 2, 'hl')")
+            .find("must be non-negative") != std::string::npos);
+  CHECK(script_error(fx.engine, "otter.properties.add(0, 1, '')")
+            .find("face must be a non-empty string") != std::string::npos);
+  CHECK(script_error(fx.engine, "otter.properties.add(0, 1, nil)")
+            .find("face must be a non-empty string") != std::string::npos);
+
+  fx.engine.set_render_phase(false);
+}
+
+TEST_CASE("buffer sugar and editor bindings require a focused document") {
+  otter::script::ScriptEngine engine(nullptr);
+  REQUIRE(engine.initialize());
+  otter::document::Document doc;
+  doc.insert(0, "x");
+
+  // Nothing focused: sugar reads/writes and editor helpers all refuse.
+  CHECK(script_error(engine, "return otter.buffer.line(0)")
+            .find("no focused document") != std::string::npos);
+  CHECK(script_error(engine, "otter.buffer.insert(0, 'x')")
+            .find("no focused document") != std::string::npos);
+  CHECK(script_error(engine, "return otter.editor.path()")
+            .find("no focused document") != std::string::npos);
+  CHECK(script_error(engine, "return otter.editor.line_count()")
+            .find("no focused document") != std::string::npos);
+
+  // The focused_doc getters are queries: they answer nil, not an error.
+  CHECK(script_value<bool>(engine, "return otter.editor.focused_doc() == nil"));
+  CHECK(script_value<bool>(engine,
+                           "return otter._internal.focused_doc() == nil"));
+
+  // Focusing a document turns everything on.
+  engine.set_focused_doc(&doc);
+  CHECK(script_value<std::string>(engine, "return otter.buffer.line(0)") ==
+        "x");
+}
+
+TEST_CASE("editor bindings expose the focused document and its mode") {
+  Engine_fixture fx;
+
+  // Register a major and open the document under it: grammar/language
+  // answer the major mode name (batch A contract), path() the open path.
+  otter::script::ModeDef org;
+  org.name = "org";
+  org.type = otter::script::ModeDef::Type::major;
+  org.extensions = {".org"};
+  fx.engine.mode_manager()->register_mode(std::move(org));
+  fx.engine.on_document_opened(fx.doc, "/x/notes.org");
+
+  CHECK(script_value<std::string>(fx.engine, "return otter.buffer.grammar()") ==
+        "org");
+  CHECK(script_value<std::string>(fx.engine,
+                                  "return otter.buffer.language()") == "org");
+  CHECK(script_value<std::string>(fx.engine, "return otter.buffer.path()") ==
+        "/x/notes.org");
+  CHECK(script_value<std::string>(fx.engine, "return otter.editor.path()") ==
+        "/x/notes.org");
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.editor.focused_doc():grammar()") == "org");
+  CHECK(script_value<int>(fx.engine, "return otter.editor.line_count()") == 3);
+}
+
+TEST_CASE("config, log and time bindings forward to the engine") {
+  Engine_fixture fx;
+
+  script_ok(fx.engine, "otter.config.set('tab', 4)");
+  CHECK(fx.engine.config().has("tab"));
+  CHECK(script_value<int>(fx.engine, "return otter.config.get('tab')") == 4);
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.config.get('missing', 'auto')") == "auto");
+  CHECK(script_value<bool>(fx.engine, "return otter.config.has('tab')"));
+  script_ok(fx.engine, "otter.config.clear()");
+  CHECK_FALSE(fx.engine.config().has("tab"));
+
+  // time: a positive steady stamp; log: all four levels accept a message.
+  CHECK(script_value<long long>(fx.engine, "return otter.time.now_ms()") > 0);
+  script_ok(fx.engine, "otter.log.info('from lua')");
+  script_ok(fx.engine, "otter.log.warning('warned')");
+  script_ok(fx.engine, "otter.log.error('erred')");
+  script_ok(fx.engine, "otter.log.debug('debugged')");
+
+  // The manifest reader mirrors the C++ vector, rows of three strings.
+  CHECK(
+      script_value<int>(fx.engine, "return #otter._internal.api_manifest()") ==
+      static_cast<int>(fx.engine.bindings()->manifest().size()));
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter._internal.api_manifest()[1].name") ==
+        "buffer.line");
+  CHECK(script_value<bool>(
+      fx.engine,
+      "return type(otter._internal.api_manifest()[1].params) == 'string'"));
+}
+
+TEST_CASE("api manifest lists the batch A3 entries") {
+  Engine_fixture fx;
+  const std::vector<otter::script::ApiEntry> &manifest =
+      fx.engine.bindings()->manifest();
+  const auto has = [&](const std::string &name) {
+    for (const otter::script::ApiEntry &entry : manifest)
+      if (entry.name == name)
+        return true;
+    return false;
+  };
+
+  // The buffer sugar carries the full doc method set.
+  for (const char *name :
+       {"line", "line_count", "path", "byte_length", "line_start_byte",
+        "line_end_byte", "text_in_range", "insert", "erase", "line_of_offset",
+        "offset_of_line", "is_dirty", "revision", "grammar", "language"}) {
+    CAPTURE(name);
+    CHECK(has(std::string("buffer.") + name));
+  }
+  CHECK_FALSE(has("buffer.nonesuch"));
+
+  CHECK(has("editor.focused_doc"));
+  CHECK(has("editor.path"));
+  CHECK(has("editor.line_count"));
+  CHECK(has("properties.add"));
+  CHECK(has("log.info"));
+  CHECK(has("log.warning"));
+  CHECK(has("log.error"));
+  CHECK(has("log.debug"));
+  CHECK(has("time.now_ms"));
+  CHECK(has("config.set"));
+  CHECK(has("config.get"));
+  CHECK(has("config.has"));
+  CHECK(has("config.clear"));
+  CHECK(has("_internal.api_manifest"));
+  CHECK(has("_internal.focused_doc"));
+
+  // Every row carries a name.
+  for (const otter::script::ApiEntry &entry : manifest)
+    CHECK_FALSE(entry.name.empty());
+}
+
+// -- batch A4: legacy migration, loader, extended rollback -------------------
+
+#include "script/loader.h"
+#include "script/rollback.h"
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace {
+
+// A private config dir + the builtin phase off by default: loader cases
+// flip what they need inside their scope. Env is read by the loader at
+// load_all time, so the fixture just has to be alive (its dir must stay
+// the OTTER_CONFIG_DIR) while load_all runs.
+struct Loader_fixture {
+  std::string dir;
+
+  Loader_fixture() : dir(otter::test::fresh_temp_dir("otter_script_loader")) {
+    otter::test::set_env_var("OTTER_CONFIG_DIR", dir.c_str());
+    otter::test::unset_env_var("OTTER_CONFIG");
+    otter::test::unset_env_var("OTTER_NO_CONFIG");
+    // The builtin phase needs a real executable dir; loader cases pass
+    // "" and keep it off (the escapes case flips this explicitly).
+    otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  }
+};
+
+// Write a file with parents created on demand.
+void write_file(const std::string &path, const std::string &body) {
+  std::filesystem::create_directories(
+      std::filesystem::path(path).parent_path());
+  std::ofstream out(path, std::ios::binary);
+  out << body;
+}
+
+} // namespace
+
+TEST_CASE("legacy surface registers with manifest rows") {
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  const auto has = [&](const std::string &name) {
+    for (const otter::script::ApiEntry &entry : engine.bindings()->manifest())
+      if (entry.name == name)
+        return true;
+    return false;
+  };
+
+  // The legacy namespaces migrated API-shape for API-shape (the old
+  // otter::lua surface); mode.define and plugin.* are the A4 additions.
+  for (const char *name : {"key.alias",           "key.unalias",
+                           "key.aliases",         "key.set_leader",
+                           "key.leader",          "key.parse",
+                           "key.format",          "key.format_seq",
+                           "keymap.bind",         "keymap.unbind",
+                           "keymap.clear",        "keymap.lookup",
+                           "keymap.bindings",     "keymap.set_which_key",
+                           "state.define",        "state.switch",
+                           "state.remove",        "state.current",
+                           "state.list",          "state.keys",
+                           "state.unbind",        "command.register",
+                           "command.unregister",  "command.find_by_name",
+                           "command.execute",     "command.list",
+                           "mx.set_filter",       "mx.set_max_visible",
+                           "lsp.register_server", "lsp.client_for",
+                           "lsp.diagnostics",     "lsp.error_count",
+                           "lsp.warning_count",   "event.on",
+                           "event.off",           "mode.define",
+                           "plugin.load",         "plugin.define"}) {
+    CAPTURE(name);
+    CHECK(has(name));
+  }
+}
+
+TEST_CASE("otter.event.on/off forwards to the hooks registry") {
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  script_ok(engine, R"lua(
+fired = 0
+otter.event.on("ev_hook", function() fired = fired + 1 end)
+)lua");
+  // emit_hook (the wrapper every internal emitter goes through) fires
+  // the global registration; a plain hooks().emit does too.
+  (void)engine.emit_hook("ev_hook", std::span<const std::string>{});
+  CHECK(script_value<int>(engine, "return fired") == 1);
+
+  script_ok(engine, "otter.event.off(\"ev_hook\")");
+  (void)engine.emit_hook("ev_hook", std::span<const std::string>{});
+  CHECK(script_value<int>(engine, "return fired") == 1); // unchanged
+}
+
+TEST_CASE("otter.mode.define fills a ModeDef and its key layer") {
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  script_ok(engine, R"lua(
+otter.mode.define("org", { type = "major", extensions = {".org"} })
+)lua");
+  REQUIRE(engine.mode_manager()->mode_def("org") != nullptr);
+  CHECK(engine.mode_manager()->mode_def("org")->type ==
+        otter::script::ModeDef::Type::major);
+
+  // A minor with an auto_enable lambda: opens into every document.
+  script_ok(engine, R"lua(
+enabled_here = false
+otter.mode.define("tags", {
+  type = "minor",
+  auto_enable = function(doc) enabled_here = true; return true end,
+})
+)lua");
+  // The auto_enable pass belongs to a mode stack: the document opens
+  // under the registered major first (an unknown extension would skip
+  // the pass — ruling 11).
+  otter::document::Document doc;
+  engine.on_document_opened(doc, "/x/notes.org");
+  CHECK(script_value<bool>(engine, "return enabled_here"));
+  CHECK(engine.mode_manager()->mode_stack(doc) ==
+        std::vector<std::string>{"org", "tags"});
+
+  // The keys table flattens only with an editor session; without one it
+  // is a script error and the mode is not registered.
+  const std::string error = script_error(engine, R"lua(
+otter.mode.define("broken", { type = "major", extensions = {".broken"},
+  keys = { ["<f9>"] = "quit" } })
+)lua");
+  CHECK(error.find("editor session") != std::string::npos);
+  CHECK(engine.mode_manager()->mode_def("broken") == nullptr);
+}
+
+TEST_CASE(
+    "define probe: lazy plugins wait, eager plugins run through the queue") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  write_file(plugins + "/lazy_org.lua", R"lua(
+otter.plugin.define{ ["for"] = {".org"} }
+otter.config.set('lazy_ran', (otter.config.get('lazy_ran', 0)) + 1)
+)lua");
+  write_file(plugins + "/eager_def.lua", R"lua(
+otter.plugin.define{ priority = 90 }
+otter.config.set('eager_ran', (otter.config.get('eager_ran', 0)) + 1)
+)lua");
+  write_file(plugins + "/plain.lua", R"lua(
+otter.config.set('plain_ran', (otter.config.get('plain_ran', 0)) + 1)
+)lua");
+
+  loader->load_all("");
+
+  // lazy: probed only — the body waits (the config key is absent).
+  CHECK(loader->pending_count() == 1);
+  CHECK(script_value<bool>(
+      engine, "return otter.config.get('lazy_ran', false) == false"));
+
+  // Eager entries drained during load_all. The probe is a detection
+  // pass whose side effects roll back, so each body's effects come from
+  // the single FULL run — the no-define file re-runs after its probe,
+  // the define-header file skips its probed body entirely.
+  CHECK(script_value<int>(engine, "return otter.config.get('eager_ran')") == 1);
+  CHECK(script_value<int>(engine, "return otter.config.get('plain_ran')") == 1);
+  CHECK(script_value<bool>(engine,
+                           "return otter.config.get('eager_ran', 0) > 0"));
+
+  // Trigger the lazy plugin: `for` matches by extension on open.
+  otter::document::Document doc;
+  engine.on_document_opened(doc, "/x/notes.org");
+  engine.tick(); // the queue drains per tick
+  CHECK(script_value<int>(engine, "return otter.config.get('lazy_ran')") == 1);
+  CHECK(engine.loader()->pending_count() == 0);
+}
+
+TEST_CASE("on trigger loads through emit_hook; loaded handlers then fire") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  write_file(plugins + "/hooked.lua", R"lua(
+otter.plugin.define{ on = {"on_test_save"} }
+otter.config.set('hooked_ran', (otter.config.get('hooked_ran', 0)) + 1)
+otter.event.on("on_test_save", function() otter.config.set('hook_fired', (otter.config.get('hook_fired', 0)) + 1) end)
+)lua");
+
+  // The scan (load_all) probes the file into the pending table.
+  loader->load_all("");
+  REQUIRE(loader->pending_count() == 1);
+
+  // The emission BEFORE the plugin loads only enqueues (ruling 16: the
+  // trigger point enqueues; the queue drains per tick).
+  (void)engine.emit_hook("on_test_save", std::span<const std::string>{});
+  CHECK(loader->queued_count() == 1);
+  engine.tick();
+  CHECK(script_value<int>(engine, "return otter.config.get('hooked_ran')") ==
+        1);
+  CHECK(engine.loader()->queued_count() == 0);
+
+  // The plugin's own handler registered during the load now answers the
+  // same event.
+  (void)engine.emit_hook("on_test_save", std::span<const std::string>{});
+  CHECK(script_value<int>(engine, "return otter.config.get('hook_fired')") ==
+        1);
+}
+
+TEST_CASE("queue dedupes and loads by (priority, name)") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  write_file(plugins + "/z_slow.lua", R"lua(
+otter.plugin.define{ priority = 90 }
+otter.config.set('order', (otter.config.get('order', '')) .. ',z_slow')
+)lua");
+  write_file(plugins + "/b_fast.lua", R"lua(
+otter.plugin.define{ priority = 10 }
+otter.config.set('order', (otter.config.get('order', '')) .. ',b_fast')
+)lua");
+  write_file(plugins + "/a_fast.lua", R"lua(
+otter.plugin.define{ priority = 10 }
+otter.config.set('order', (otter.config.get('order', '')) .. ',a_fast')
+)lua");
+  // One plugin matching TWO triggers (extension open + hook emission):
+  // both enqueue, the body must run exactly once.
+  write_file(plugins + "/dedup.lua", R"lua(
+otter.plugin.define{ ["for"] = {".dedup"}, on = {"on_dedup"} }
+otter.config.set('dedup_ran', (otter.config.get('dedup_ran', 0)) + 1)
+)lua");
+
+  loader->load_all("");
+
+  // Eager priority order: 10-group first (name ascending), 90 after.
+  CHECK(script_value<std::string>(engine, "return otter.config.get('order')") ==
+        ",a_fast,b_fast,z_slow");
+
+  // Both dedup triggers fire; the queue merges on the name.
+  otter::document::Document doc;
+  engine.on_document_opened(doc, "/w/file.dedup");
+  (void)engine.emit_hook("on_dedup", std::span<const std::string>{});
+  engine.tick();
+  CHECK(script_value<int>(engine, "return otter.config.get('dedup_ran')") == 1);
+  engine.tick();
+  CHECK(script_value<int>(engine, "return otter.config.get('dedup_ran')") == 1);
+}
+
+TEST_CASE("a failing plugin is skipped, the rest still load") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  write_file(plugins + "/aaa_broken.lua", R"lua(
+otter.config.set('broken_side_effect', true)
+error("boom")
+)lua");
+  write_file(plugins + "/zzz_fine.lua", R"lua(
+otter.config.set('fine_ran', true)
+)lua");
+
+  loader->load_all("");
+
+  // The broken one rolled its own side effect back and was skipped.
+  CHECK(script_value<bool>(
+            engine, "return otter.config.get('broken_side_effect', false)") ==
+        false);
+  CHECK(
+      script_value<bool>(engine, "return otter.config.get('fine_ran', false)"));
+  CHECK(loader->is_loaded("zzz_fine"));
+  CHECK_FALSE(loader->is_loaded("aaa_broken"));
+}
+
+TEST_CASE("per-file rollback: a broken file leaves earlier files intact") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+
+  // File A: everything loads clean (hook + config + mode).
+  const std::string a = (std::filesystem::path(fx.dir) / "a.lua").string();
+  write_file(a, R"lua(
+otter.event.on("rb_hook", function() otter.config.set('rb_hook_fired', true) end)
+otter.config.set('rb_cfg_a', true)
+otter.mode.define("mode_a", { type = "major", extensions = {".a"} })
+)lua");
+  const auto loaded_a = loader->load_file(a);
+  REQUIRE(loaded_a);
+
+  // File B registers its own copies, then fails; only B's changes go.
+  const std::string b = (std::filesystem::path(fx.dir) / "b.lua").string();
+  write_file(b, R"lua(
+otter.event.on("rb_hook", function() otter.config.set('rb_hook_fired_b', true) end)
+otter.config.set('rb_cfg_b', true)
+otter.mode.define("mode_b", { type = "major", extensions = {".b"} })
+error("intentional failure")
+)lua");
+  const auto loaded_b = loader->load_file(b);
+  REQUIRE_FALSE(loaded_b);
+  CHECK(loaded_b.error().detail.find("intentional failure") !=
+        std::string::npos);
+
+  // A's registrations survive; B's are gone.
+  CHECK(script_value<bool>(engine, "return otter.config.has('rb_cfg_a')"));
+  CHECK(script_value<bool>(
+            engine, "return otter.config.get('rb_cfg_b', false)") == false);
+  CHECK(engine.mode_manager()->mode_def("mode_a") != nullptr);
+  CHECK(engine.mode_manager()->mode_def("mode_b") == nullptr);
+  script_ok(engine, "otter.config.set('probe', false)");
+  (void)engine.emit_hook("rb_hook", std::span<const std::string>{});
+  CHECK(script_value<bool>(engine,
+                           "return otter.config.get('rb_hook_fired', false)"));
+  CHECK(script_value<bool>(
+            engine, "return otter.config.get('rb_hook_fired_b', false)") ==
+        false);
+}
+
+TEST_CASE("extended rollback restores every registry") {
+  Loader_fixture fx; // env only; no files needed
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+
+  // The engine-side mutations a script could make.
+  script_ok(engine, R"lua(
+otter.event.on("rb_hook2", function() end)
+otter.config.set('rb_cfg2', 1)
+otter.key.alias("RBAL", "ctrl-s")
+otter.key.set_leader("g")
+otter.mode.define("mode_rb", { type = "major", extensions = {".rb"} })
+)lua");
+
+  // Plus the C++-side registries (slots/rules have no Lua surface in
+  // A4 — batch B wires their call sites).
+  script_ok(engine, "function noop() end");
+  sol::state &lua = engine.lua_state()->sol();
+  otter::script::SlotRegistry &slots = engine.slots();
+  slots.register_slot({"hover", "mode_rb"}, lua["noop"]);
+
+  const otter::script::Snapshot before = take_snapshot(engine);
+
+  // A second round of mutations AFTER the snapshot: everything a
+  // failing file could add or change.
+  script_ok(engine, R"lua(
+otter.event.on("rb_hook2", function() end)
+otter.config.set('rb_cfg3', 2)
+otter.key.set_leader("z")
+otter.mode.define("mode_rb2", { type = "major", extensions = {".rb2"} })
+)lua");
+  slots.register_slot({"hover", "mode_rb2"}, lua["noop"]);
+  otter::script::RuleDef rule;
+  rule.name = "rule_rb";
+  rule.match = lua["noop"];
+  rule.apply = lua["noop"];
+  engine.rules().register_rule(rule);
+
+  const std::string rollback = restore_snapshot(engine, before);
+  CHECK(rollback.empty());
+
+  // The snapshot's state is back: A4 additions and classic fields alike.
+  CHECK_FALSE(engine.config().has("rb_cfg3"));
+  CHECK(engine.config().has("rb_cfg2"));
+  CHECK(engine.rules().size() == 0);
+  CHECK(engine.mode_manager()->mode_def("mode_rb2") == nullptr);
+  CHECK(engine.mode_manager()->mode_def("mode_rb") != nullptr);
+  CHECK_FALSE(slots.has_slot({"hover", "mode_rb2"}));
+  CHECK(slots.has_slot({"hover", "mode_rb"}));
+  CHECK(otter::key::format_key(otter::key::leader_key()) == "g");
+  CHECK(engine.aliases().resolve("RBAL").has_value());
+}
+
+TEST_CASE("requires chains force-load dependencies in order") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  write_file(plugins + "/req_base.lua", R"lua(
+otter.config.set('order', (otter.config.get('order', '')) .. ',base')
+)lua");
+  write_file(plugins + "/req_child.lua", R"lua(
+otter.plugin.define{ on = {"on_req"}, requires = {"req_base"} }
+otter.config.set('order', (otter.config.get('order', '')) .. ',child')
+)lua");
+
+  // A cycle pair: rejected whole when triggered.
+  write_file(plugins + "/cyc_a.lua", R"lua(
+otter.plugin.define{ on = {"on_cyc"}, requires = {"cyc_b"} }
+otter.config.set('cyc_a_ran', true)
+)lua");
+  write_file(plugins + "/cyc_b.lua", R"lua(
+otter.plugin.define{ on = {"on_cyc"}, requires = {"cyc_a"} }
+otter.config.set('cyc_b_ran', true)
+)lua");
+
+  loader->load_all("");
+  (void)engine.emit_hook("on_req", std::span<const std::string>{});
+  (void)engine.emit_hook("on_cyc", std::span<const std::string>{});
+  engine.tick();
+
+  // The child pulled the base in first; the cycle pair loaded nothing.
+  CHECK(script_value<std::string>(engine, "return otter.config.get('order')") ==
+        ",base,child");
+  CHECK_FALSE(script_value<bool>(
+      engine, "return otter.config.get('cyc_a_ran', false)"));
+  CHECK_FALSE(script_value<bool>(
+      engine, "return otter.config.get('cyc_b_ran', false)"));
+}
+
+TEST_CASE("OTTER_NO_PLUGIN / OTTER_NO_CONFIG escapes hold") {
+  Loader_fixture fx;
+  // A fake builtin plugin (the real modal_vim ships next to the app
+  // binaries; the loader only sees a directory + file name).
+  const std::string builtin =
+      (std::filesystem::path(fx.dir) / "builtin" / "").string();
+  write_file(builtin + "modal_vim.lua",
+             "otter.config.set('builtin_ran', true)\n");
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  write_file(plugins + "/user_plug.lua",
+             "otter.config.set('user_ran', true)\n");
+
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  {
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    engine.loader()->load_all(builtin);
+    CHECK_FALSE(script_value<bool>(
+        engine, "return otter.config.get('builtin_ran', false)"));
+    CHECK_FALSE(script_value<bool>(
+        engine, "return otter.config.get('user_ran', false)"));
+  }
+  {
+    otter::test::unset_env_var("OTTER_NO_PLUGIN");
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    engine.loader()->load_all(builtin);
+    CHECK(script_value<bool>(engine,
+                             "return otter.config.get('builtin_ran', false)"));
+    CHECK_FALSE(script_value<bool>(
+        engine, "return otter.config.get('user_ran', false)"));
+  }
+  {
+    otter::test::unset_env_var("OTTER_NO_CONFIG");
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    engine.loader()->load_all(builtin);
+    CHECK(script_value<bool>(engine,
+                             "return otter.config.get('builtin_ran', false)"));
+    CHECK(script_value<bool>(engine,
+                             "return otter.config.get('user_ran', false)"));
+  }
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+}
+
+TEST_CASE(
+    "reload clears and rebuilds: init.lua re-runs, lazy pending returns") {
+  Loader_fixture fx;
+  const std::string cfg = (std::filesystem::path(fx.dir) / "init.lua").string();
+  write_file(cfg, R"lua(
+otter.config.set('init_ran', (otter.config.get('init_ran', 0)) + 1)
+otter.mode.define("init_mode", { type = "major", extensions = {".im"} })
+)lua");
+  otter::test::set_env_var("OTTER_CONFIG", cfg.c_str());
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  write_file(plugins + "/relazy.lua", R"lua(
+otter.plugin.define{ on = {"on_rel"} }
+otter.config.set('relazy_ran', (otter.config.get('relazy_ran', 0)) + 1)
+)lua");
+
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  engine.loader()->load_all("");
+  CHECK(script_value<int>(engine, "return otter.config.get('init_ran')") == 1);
+  CHECK(engine.mode_manager()->mode_def("init_mode") != nullptr);
+  REQUIRE(engine.loader()->pending_count() == 1);
+
+  engine.reload();
+
+  // init.lua re-ran against the rebuilt state (the store was cleared
+  // first, so the counter restarts); the mode registry was cleared and
+  // refilled by the re-run; the lazy plugin waits again.
+  CHECK(script_value<int>(engine, "return otter.config.get('init_ran')") == 1);
+  CHECK(engine.mode_manager()->mode_def("init_mode") != nullptr);
+  CHECK(engine.loader()->pending_count() == 1);
+  // A pending trigger still lands in the reloaded engine.
+  (void)engine.emit_hook("on_rel", std::span<const std::string>{});
+  engine.tick();
+  CHECK(script_value<int>(engine, "return otter.config.get('relazy_ran')") ==
+        1);
+}
+
+TEST_CASE("keys triggers are recorded but not evaluated in batch A") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  write_file(plugins + "/keyed.lua", R"lua(
+otter.plugin.define{ keys = {"<leader>ot"} }
+otter.config.set('keyed_ran', true)
+)lua");
+
+  loader->load_all("");
+  // Recorded in the pending table; nothing evaluates a keys trigger in
+  // batch A (dispatch_key wiring lands in batch B), so the plugin keeps
+  // waiting through ticks.
+  CHECK(loader->pending_count() == 1);
+  engine.tick();
+  engine.tick();
+  CHECK_FALSE(script_value<bool>(
+      engine, "return otter.config.get('keyed_ran', false)"));
+  CHECK(loader->pending_count() == 1);
+}
+
+TEST_CASE("mode lifecycle hooks route through emit_hook") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  // The plugin loads on the FIRST on_minor_mode_enabled hook emission
+  // — proof that the A2 mode lifecycle went through the engine's
+  // emit_hook wrapper (the A2 direct-dispatch path is gone).
+  write_file(plugins + "/modewatch.lua", R"lua(
+otter.plugin.define{ on = {"on_minor_mode_enabled"} }
+otter.config.set('modewatch_ran', true)
+)lua");
+  script_ok(engine, R"lua(
+otter.mode.define("watched", {
+  type = "minor",
+  auto_enable = function(doc) return true end,
+})
+)lua");
+  loader->load_all("");
+  REQUIRE(loader->pending_count() == 1);
+
+  otter::document::Document doc;
+  engine.on_document_opened(doc, "/x/notes.txt");
+  // The hook fired during the open (no major -> no auto_enable pass —
+  // ruling 11), so open a document WITH a major to make the pass run.
+  loader->load_all(""); // rescan: the same pending entry remains
+  otter::script::ModeDef org;
+  org.name = "org";
+  org.type = otter::script::ModeDef::Type::major;
+  org.extensions = {".org"};
+  engine.mode_manager()->register_mode(std::move(org));
+  otter::document::Document doc2;
+  engine.on_document_opened(doc2, "/x/notes.org");
+  // The enable hook enqueued the plugin mid-open (trigger points only
+  // enqueue — ruling 16); the tick drains it.
+  engine.tick();
+  CHECK(script_value<bool>(engine,
+                           "return otter.config.get('modewatch_ran', false)"));
+}

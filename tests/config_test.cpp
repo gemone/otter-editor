@@ -357,3 +357,229 @@ assert(otter.lsp.client_for("x.cpp") == "clangd")
   CHECK(app.lsp().server_for_path("x.cpp") == "clangd");
   CHECK(app.lsp().server_for_path("x.txt").empty());
 }
+// -- batch A4: loader/App integration ---------------------------------------
+// The 13 cases above are the migrated otter::lua contract (they drive
+// App::load_config, which now delegates to the script engine's loader
+// with the same rollback semantics). These cases cover what only an App
+// can: the cmd trigger's execute-miss path and the App-visible rollback
+// extensions.
+
+#include <filesystem>
+#include <fstream>
+
+#include "key/key.h"
+#include "script/loader.h"
+#include "script/script.h"
+
+namespace {
+
+// A fresh config dir for the loader phase. The user phase stays on
+// (OTTER_NO_CONFIG off) and the builtin phase off (OTTER_NO_PLUGIN on);
+// tests that need otherwise flip the env explicitly and restore it.
+struct Config_loader_fixture {
+  Config_loader_fixture() {
+    dir = otter::test::fresh_temp_dir("otter_config_loader");
+    otter::test::set_env_var("OTTER_CONFIG_DIR", dir.c_str());
+    otter::test::unset_env_var("OTTER_CONFIG");
+    otter::test::unset_env_var("OTTER_NO_CONFIG");
+    otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  }
+  ~Config_loader_fixture() {
+    // The dummy env's escapes stay in force for later cases.
+    otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  }
+
+  std::string dir;
+};
+
+// Run one Lua statement through the app's engine (asserting success).
+void run_lua(App &app, const char *code) {
+  const sol::protected_function_result r =
+      app.script()->lua_state()->sol().safe_script(code);
+  REQUIRE_MESSAGE(r.valid(), code);
+}
+
+} // namespace
+
+TEST_CASE("cmd triggers load through the execute miss point") {
+  Config_loader_fixture fx;
+  App app;
+  const std::string plugins_dir =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins_dir);
+  {
+    std::ofstream out(plugins_dir + "/org_plug.lua", std::ios::binary);
+    out << R"lua(
+otter.plugin.define{ cmd = {"org_jump"} }
+otter.command.register("org_jump", {
+  description = "jump around org documents",
+  handler = function()
+    otter.config.set('org_jump_ran', true)
+  end,
+})
+)lua";
+  }
+
+  // The scan: the plugin waits in the pending table (lazy, cmd only).
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->pending_count() == 1);
+
+  // The miss point: an unknown name checks the pending table, loads
+  // the declaring plugin, retries the lookup once.
+  run_lua(app, "assert(otter.command.execute('org_jump') == true)");
+  CHECK(app.script()->loader()->is_loaded("org_plug"));
+  CHECK(app.script()->config().has("org_jump_ran"));
+}
+
+TEST_CASE("a broken config rolls the A4 registries back too") {
+  App app;
+
+  // A good file loads first: its hook/config/alias stand.
+  const std::string good = write_config("rb_good", R"lua(
+otter.event.on("cfg_hook_good", function() otter.config.set('cfg_good_fired', true) end)
+otter.config.set('cfg_good', 1)
+otter.key.alias("CFGAL", "ctrl-s")
+)lua");
+  REQUIRE(app.load_config(good));
+
+  // A failing file adds its own copies, then dies; only its own go.
+  const std::string bad = write_config("rb_bad", R"lua(
+otter.event.on("cfg_hook_bad", function() otter.config.set('cfg_bad_fired', true) end)
+otter.config.set('cfg_bad', 1)
+otter.key.set_leader("g")
+error("intentional failure")
+)lua");
+  CHECK_FALSE(app.load_config(bad));
+
+  // The classic fields restored: leader back to the default, aliases
+  // from the failing file gone.
+  CHECK(otter::key::format_key(otter::key::leader_key()) == "<space>");
+  CHECK(app.script()->aliases().resolve("CFGAL").has_value());
+
+  // The good file's hook answers; the failing file's hook is gone.
+  app.script()->emit_hook("cfg_hook_good", std::span<const std::string>{});
+  app.script()->emit_hook("cfg_hook_bad", std::span<const std::string>{});
+  CHECK(app.script()->config().has("cfg_good_fired"));
+  CHECK_FALSE(app.script()->config().has("cfg_bad_fired"));
+
+  // The config store kept the good file's key, dropped the bad one's.
+  CHECK(app.script()->config().has("cfg_good"));
+  CHECK_FALSE(app.script()->config().has("cfg_bad"));
+}
+
+// The flattener must walk a nested binding table exactly once: every
+// pass over a function leaf resolves ANOTHER anonymous command, and the
+// second bind overwrites the first — leaving an orphan in the command
+// registry (visible in M-x) behind.
+TEST_CASE("nested binding tables flatten once: one anon command per leaf") {
+  App app;
+  const std::string path = write_config("nested_fn", R"lua(
+count = 0
+otter.keymap.bind({
+    ["ctrl-x"] = {
+        w = function() count = count + 1 end,
+        ["ctrl-s"] = "save_file",
+    },
+})
+)lua");
+  REQUIRE(app.load_config(path));
+
+  std::size_t anon_count = 0;
+  std::string anon_name;
+  for (const otter::command::Command *cmd : app.commands().all())
+    if (cmd->name.rfind("lua#", 0) == 0) {
+      ++anon_count;
+      anon_name = cmd->name;
+    }
+  CHECK(anon_count == 1);
+  CHECK(bound_command(app, "ctrl-x w") == anon_name);
+  // String leaves keep binding through the nested walk.
+  CHECK(bound_command(app, "ctrl-x ctrl-s") == "save_file");
+}
+
+// Ruling 10's reload rebuilds the whole Lua side; the App-side artifacts
+// of the dying generation must go with it, or the rebuilt generation's
+// re-runs collide (a duplicate-name failure rolls the whole file back —
+// resurrecting handlers of the destroyed state, a use-after-free on the
+// next keypress).
+TEST_CASE(
+    "reload sweeps the App registries: gen-2 re-registers, no dead handlers") {
+  Config_loader_fixture fx;
+  const std::string path = write_config("reload_cfg", R"lua(
+hits = 0
+otter.keymap.bind({ ["<f8>"] = function() hits = hits + 1 end })
+otter.key.alias("reload_key", "<f9>")
+otter.command.register("reload_bump", {
+    description = "reload survivor",
+    handler = function() hits = hits + 1 end,
+})
+otter.keymap.bind({ reload_key = "reload_bump" })
+)lua");
+  // reload()'s internal load_all re-runs this exact file (generation 2).
+  otter::test::set_env_var("OTTER_CONFIG", path.c_str());
+
+  App app;
+  REQUIRE(app.load_config(path));
+
+  // `hits` of whichever generation's state is alive right now.
+  const auto hits = [&app] {
+    sol::state_view view(app.script()->lua_state()->raw());
+    sol::object value = view["hits"];
+    return value.valid() ? value.as<int>() : -1;
+  };
+
+  // Gen 1: named command, anon command, alias and both keymap rows.
+  const otter::command::Command *bump =
+      app.commands().find_by_name("reload_bump");
+  REQUIRE(bump != nullptr);
+  const auto f8 = app.base_keymap().lookup(otter::test::seq_of("<f8>"));
+  REQUIRE(f8.has_value());
+  const otter::command::Command *anon = app.commands().get(*f8);
+  REQUIRE(anon != nullptr);
+  CHECK(anon->name.rfind("lua#", 0) == 0);
+  CHECK(app.script()->aliases().resolve("reload_key").has_value());
+
+  const otter::command::CommandId anon_id = anon->id;
+  const std::string anon_name = anon->name;
+  const otter::command::CommandId bump_id = bump->id;
+  REQUIRE(app.commands().execute(bump_id));
+  CHECK(hits() == 1);
+
+  app.script()->reload();
+
+  // Gen 2 re-ran the whole file against the rebuilt state: the named
+  // command came back (no duplicate failure, no rollback) and its
+  // handler answers on the NEW state — `hits` counts 1 again.
+  const otter::command::Command *fresh =
+      app.commands().find_by_name("reload_bump");
+  REQUIRE(fresh != nullptr);
+  CHECK(fresh->id != bump_id);
+  CHECK(app.commands().get(bump_id) == nullptr); // gen 1 swept
+  REQUIRE(app.commands().execute(fresh->id));
+  CHECK(hits() == 1);
+
+  // The gen-1 anon command is gone (its dead closure with it); <f8>
+  // points at the gen-2 anon command — a new id AND a new name, the
+  // anon counter kept minting across the generation switch.
+  CHECK(app.commands().get(anon_id) == nullptr);
+  CHECK(app.commands().find_by_name(anon_name) == nullptr);
+  const auto fresh_f8 = app.base_keymap().lookup(otter::test::seq_of("<f8>"));
+  REQUIRE(fresh_f8.has_value());
+  CHECK(*fresh_f8 != anon_id);
+  const otter::command::Command *fresh_anon = app.commands().get(*fresh_f8);
+  REQUIRE(fresh_anon != nullptr);
+  CHECK(fresh_anon->name.rfind("lua#", 0) == 0);
+  CHECK(app.commands().execute(*fresh_f8));
+  CHECK(hits() == 2);
+
+  // The alias re-registered (no duplicate failure) and the row it
+  // expanded to follows the fresh command.
+  CHECK(app.script()->aliases().resolve("reload_key").has_value());
+  const auto f9 = app.base_keymap().lookup(otter::test::seq_of("<f9>"));
+  REQUIRE(f9.has_value());
+  CHECK(*f9 == fresh->id);
+
+  // Leave the dummy env's escapes in force for the later cases.
+  otter::test::unset_env_var("OTTER_CONFIG");
+  otter::test::unset_env_var("OTTER_CONFIG_DIR");
+}

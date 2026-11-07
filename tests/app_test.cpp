@@ -14,6 +14,7 @@
 #include "app/app.h"
 #include "document/document.h"
 #include "env_helper.h"
+#include "file/file.h"
 #include "key/key.h"
 #include "key_helpers.h"
 #include "platform/uri.h"
@@ -566,7 +567,12 @@ TEST_CASE("a failed save keeps the document dirty and the file intact") {
     std::getline(in, on_disk);
   }
   CHECK(on_disk == "original");
-  CHECK_FALSE(std::ifstream(path + ".tmp").good());
+  bool temp_left = false;
+  for (const auto &entry : std::filesystem::directory_iterator(dir))
+    if (entry.path().filename().string().find(otter::file::kTemp_infix) !=
+        std::string::npos)
+      temp_left = true;
+  CHECK_FALSE(temp_left);
 }
 #endif
 

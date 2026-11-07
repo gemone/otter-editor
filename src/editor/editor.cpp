@@ -487,6 +487,10 @@ bool Editor::history_write_failed() const {
   return journal_ && journal_->write_failed();
 }
 
+bool Editor::history_degraded() const {
+  return journal_ && journal_->degraded();
+}
+
 history::Result<void> Editor::discard_unsaved_history() {
   group_ = Group{}; // an uncommitted burst was never in the journal
   pending_tag_.clear();

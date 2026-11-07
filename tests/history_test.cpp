@@ -246,7 +246,9 @@ TEST_CASE("anchor: a failed blocks write keeps the previous base seq") {
     // A directory where the blocks temp file must go fails the write.
     std::error_code ec;
     REQUIRE(std::filesystem::create_directory(
-        (std::filesystem::path(dir) / "blocks-000002.bin.tmp").string(), ec));
+        otter::file::temp_path_for(
+            (std::filesystem::path(dir) / "blocks-000002.bin").string()),
+        ec));
     REQUIRE_FALSE(ec);
 
     CHECK_FALSE((*opened)->mark_saved(anchor, 2).has_value());
@@ -276,7 +278,9 @@ TEST_CASE("anchor: a failed checkpoint keeps a reused blocks file") {
     // The manifest temp file cannot be created, so the checkpoint fails.
     std::error_code ec;
     REQUIRE(std::filesystem::create_directory(
-        (std::filesystem::path(dir) / "manifest.json.tmp").string(), ec));
+        otter::file::temp_path_for(
+            (std::filesystem::path(dir) / "manifest.json").string()),
+        ec));
     REQUIRE_FALSE(ec);
 
     // Re-saving at the same base seq reuses the blocks file name; the failed
@@ -302,7 +306,9 @@ TEST_CASE("anchor: a failed string save keeps the previous base seq") {
 
   std::error_code ec;
   REQUIRE(std::filesystem::create_directory(
-      (std::filesystem::path(dir) / "manifest.json.tmp").string(), ec));
+      otter::file::temp_path_for(
+          (std::filesystem::path(dir) / "manifest.json").string()),
+      ec));
   REQUIRE_FALSE(ec);
 
   CHECK_FALSE(journal->mark_saved(sha256_hex("next")).has_value());
@@ -477,6 +483,32 @@ TEST_CASE("record codec: round trip, CRC rejection, head moves") {
   CHECK(move_decoded->record.type == Record_type::head_move);
   CHECK(move_decoded->record.move_from == 5);
   CHECK(move_decoded->record.move_to == 2);
+}
+
+TEST_CASE("record: the payload cap matches the reader's limit") {
+  // the pure predicate, without allocating a cap-sized payload
+  CHECK(payload_fits(0));
+  CHECK(payload_fits(kMax_record_payload));
+  CHECK_FALSE(payload_fits(kMax_record_payload + 1));
+
+  // a normal transaction fits, and the cheap size matches the real encoding
+  Transaction txn;
+  txn.changes = {{1, "old", "new"}, {7, "", "x"}};
+  txn.tag = "paste";
+  Record record;
+  record.type = Record_type::changeset;
+  record.txn = txn;
+  CHECK(encoded_payload_size(record) ==
+        encode_record(record).size() - kRecordHeaderSize);
+  CHECK(payload_fits(encoded_payload_size(record)));
+
+  Record move;
+  move.type = Record_type::head_move;
+  move.move_from = 5;
+  move.move_to = 2;
+  CHECK(encoded_payload_size(move) == 2 * sizeof(std::uint64_t));
+  CHECK(encoded_payload_size(move) ==
+        encode_record(move).size() - kRecordHeaderSize);
 }
 
 TEST_CASE("manifest: JSON round trip and version rejection") {
@@ -1044,6 +1076,68 @@ TEST_CASE("journal: a refused save-as move leaves the anchor untouched") {
   }
   std::filesystem::remove_all(from);
   std::filesystem::remove_all(to);
+}
+
+TEST_CASE(
+    "journal: a failed checkpoint segment write degrades but keeps the WAL") {
+  const auto dir = fresh_temp_dir("otter_journal_ckpt_segment_fail");
+  auto journal = otter::test::open_journal(dir, sha256_hex(""));
+  REQUIRE(journal);
+  CHECK_FALSE(journal->write_failed());
+  Document doc;
+  insert_at(*journal, doc, 0, "a");
+
+  // the save folds seq 1 into seg-000002.undo; its temp file cannot be
+  // created because a directory sits in the way
+  std::error_code ec;
+  REQUIRE(std::filesystem::create_directory(
+      otter::file::temp_path_for(
+          (std::filesystem::path(dir) / "seg-000002.undo").string()),
+      ec));
+  REQUIRE_FALSE(ec);
+
+  CHECK_FALSE(journal->mark_saved(sha256_hex("a")).has_value());
+  CHECK(journal->degraded());
+  CHECK_FALSE(journal->write_failed()); // the WAL is intact and appendable
+  CHECK_FALSE(
+      std::filesystem::exists(dir + "/seg-000002.undo")); // no half segment
+  CHECK(journal->can_undo()); // the in-memory tree still works
+
+  // A checkpoint failure must not stop later edits from reaching the WAL.
+  const auto next = insert_at(*journal, doc, 1, "b");
+  CHECK(next == 2);
+  CHECK(journal->head_seq() == 2);
+  CHECK_FALSE(journal->write_failed());
+  journal.reset(); // Windows cannot delete the journal's open files
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("journal: a failed new WAL open degrades but keeps the old WAL") {
+  const auto dir = fresh_temp_dir("otter_journal_ckpt_wal_fail");
+  auto journal = otter::test::open_journal(dir, sha256_hex(""));
+  REQUIRE(journal);
+  Document doc;
+  insert_at(*journal, doc, 0, "a");
+
+  // the save writes seg-000002.undo, then opens wal-000002.log; a directory
+  // at that name makes the open fail
+  std::error_code ec;
+  REQUIRE(std::filesystem::create_directory(
+      (std::filesystem::path(dir) / "wal-000002.log").string(), ec));
+  REQUIRE_FALSE(ec);
+
+  CHECK_FALSE(journal->mark_saved(sha256_hex("a")).has_value());
+  CHECK(journal->degraded());
+  CHECK_FALSE(journal->write_failed()); // the old WAL is still appendable
+  auto manifest = read_manifest(dir + "/manifest.json");
+  REQUIRE(manifest);
+  CHECK(manifest->base_seq == 0); // the on-disk journal was not rewritten
+  CHECK(manifest->segments.empty());
+  const auto next = insert_at(*journal, doc, 1, "b");
+  CHECK(next == 2);
+  CHECK(journal->head_seq() == 2);
+  journal.reset();
+  std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("incremental sha256 matches the one-shot digest") {

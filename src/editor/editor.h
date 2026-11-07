@@ -261,6 +261,8 @@ public:
   // The journal hit a write error (disk full, device error): undo keeps
   // working in memory for this session, but nothing new is durable.
   bool history_write_failed() const;
+  // A checkpoint/anchor write failed while the WAL stayed appendable.
+  bool history_degraded() const;
 
   // quit_forget: drop the uncommitted burst and move the journal head back
   // to the save point so a reopen does not replay the abandoned edits. The

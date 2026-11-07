@@ -1,10 +1,12 @@
 #include "file/file.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -127,6 +129,19 @@ Result<void> replace_target(const std::string &tmp, const std::string &path,
 
 } // namespace
 
+std::string temp_path_for(const std::string &path) {
+  // Process + thread identity: two writers can never share an inode, and a
+  // caller can name the temp it is about to create.
+#ifdef _WIN32
+  const auto pid = ::GetCurrentProcessId();
+#else
+  const auto pid = ::getpid();
+#endif
+  const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+  return path + std::string(kTemp_infix) + std::to_string(pid) + "-" +
+         std::to_string(tid);
+}
+
 std::string message(const Error &error) {
   if (error.code == Error_code::no_path)
     return "no file path; use save_as";
@@ -140,13 +155,13 @@ std::string message(const Error &error) {
   return out;
 }
 
-// Atomic write: content lands in `path + ".tmp"` first, then renames over
-// `path`. The streaming form feeds the temp chunk by chunk, so no whole-file
-// buffer is built.
+// Atomic write: content lands in a unique temp next to `path` first, then
+// renames over `path`. The streaming form feeds the temp chunk by chunk, so
+// no whole-file buffer is built.
 Result<std::string>
 write_atomic_stream(const std::string &path,
                     const std::function<Result<void>(const Sink &)> &produce) {
-  const std::string tmp = path + ".tmp";
+  const std::string tmp = temp_path_for(path);
 #ifndef _WIN32
   // POSIX: fd-based so the tmp file can be fsync'd before the rename and
   // the directory after it; on any failure the tmp file never survives.
@@ -251,7 +266,37 @@ write_atomic_stream(const std::string &path,
 #endif
 }
 
+namespace {
+
+// A crashed save leaves its unique temp next to the target. Remove only
+// temps older than a generous save window: a live writer in another
+// instance (or one stalled on a slow disk) is never disturbed.
+void sweep_stale_temps(const std::string &path) {
+  std::error_code ec;
+  const std::filesystem::path target(path);
+  const std::filesystem::path dir = target.parent_path().empty()
+                                        ? std::filesystem::path(".")
+                                        : target.parent_path();
+  const std::string prefix =
+      target.filename().string() + std::string(kTemp_infix);
+  const auto now = std::filesystem::file_time_type::clock::now();
+  for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (!name.starts_with(prefix))
+      continue;
+    std::error_code time_ec;
+    const auto mtime = std::filesystem::last_write_time(entry.path(), time_ec);
+    if (time_ec || now - mtime < std::chrono::hours(1))
+      continue;
+    std::error_code remove_ec;
+    std::filesystem::remove(entry.path(), remove_ec);
+  }
+}
+
+} // namespace
+
 void recover_interrupted_save(const std::string &path) {
+  sweep_stale_temps(path);
 #ifndef _WIN32
   (void)path;
 #else

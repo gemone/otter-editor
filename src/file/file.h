@@ -44,10 +44,19 @@ std::string message(const Error &error);
 // A chunk sink for streaming writes. A failed call must stop the producer.
 using Sink = std::function<Result<void>(std::string_view)>;
 
-// Atomic replace: content lands in `path + ".tmp"`, is flushed (and, on
-// POSIX, fsync'd), then renamed over `path`. A crash leaves either the
-// whole old file or the whole new one. The tmp file never survives a
-// failure.
+// Infix every atomic-write temp name carries. Cleanup paths (the undo
+// journal's stale-file sweep) recognize crashed writes by it.
+inline constexpr std::string_view kTemp_infix = ".otter-tmp-";
+
+// Path of the temp file an atomic write to `path` uses on the calling
+// thread. It is unique per process and thread, so concurrent writers never
+// share an inode; tests occupy it to force a write failure.
+[[nodiscard]] std::string temp_path_for(const std::string &path);
+
+// Atomic replace: content lands in `temp_path_for(path)`, is flushed (and,
+// on POSIX, fsync'd), then renamed over `path`. A crash leaves either the
+// whole old file or the whole new one. A handled failure removes the temp;
+// a crash may leave it for recover_interrupted_save to sweep later.
 [[nodiscard]] Result<void> write_atomic(const std::string &path,
                                         std::string_view content);
 

@@ -61,6 +61,11 @@ enum class Journal_file { foreign, manifest, segment, wal, blocks, temp };
 Journal_file classify(std::string_view name) {
   if (name == "manifest.json")
     return Journal_file::manifest;
+  // A crash inside file::write_atomic leaves `<journal file><kTemp_infix>...`;
+  // the same constant keeps the name and its cleanup from drifting apart.
+  if (name.find(file::kTemp_infix) != std::string_view::npos)
+    return Journal_file::temp;
+  // Temps written before the infix was introduced still need sweeping.
   if (name.size() > 4 && name.ends_with(".tmp"))
     return Journal_file::temp;
   if (valid_journal_name(name, "seg-", ".undo"))
@@ -379,6 +384,15 @@ Result<void> UndoJournal::append(const Record &record) {
         io_error(path_of(wal_name_),
                  "WAL is not writable; a failed tail must not grow"));
   }
+  // The reader rejects a payload past the shared cap, so writing one would
+  // make the next replay stop here and truncate every later record.
+  if (!payload_fits(encoded_payload_size(record))) {
+    write_failed_ = true;
+    return std::unexpected(
+        io_error(path_of(wal_name_), "record payload exceeds the " +
+                                         std::to_string(kMax_record_payload) +
+                                         "-byte cap"));
+  }
   const std::string bytes = encode_record(record);
   if (std::fwrite(bytes.data(), 1, bytes.size(), wal_) != bytes.size()) {
     write_failed_ = true;
@@ -446,7 +460,7 @@ std::uint64_t UndoJournal::record(Transaction txn) {
   }
 
   if (persistent() && records_since_checkpoint_ >= checkpoint_threshold_)
-    (void)checkpoint(next_seq_ - 1); // failures latch write_failed_
+    (void)checkpoint(next_seq_ - 1); // failures latch degraded_
   return seq;
 }
 
@@ -647,12 +661,9 @@ Result<void> UndoJournal::write_manifest_now() {
   manifest.durable_seq = durable_seq_;
   manifest.segments = segment_files_;
   manifest.wals = wal_files_;
-  auto saved = save_manifest(path_of("manifest.json"), manifest);
-  if (!saved) {
-    write_failed_ = true;
-    return saved;
-  }
-  return {};
+  // A failed manifest write leaves the WAL and all segments intact; the
+  // caller decides whether that is a degraded anchor or a dead journal.
+  return save_manifest(path_of("manifest.json"), manifest);
 }
 
 std::vector<Record> UndoJournal::collect_records(std::uint64_t from,
@@ -681,6 +692,16 @@ Result<void> UndoJournal::write_segment_for(std::uint64_t from,
   auto records = collect_records(from, upto);
   if (records.empty())
     return std::unexpected(corrupt_error(dir_, "no records to fold"));
+  // A record the reader rejects must not reach a segment: the next open
+  // would fail read_segment and wipe the journal. Keep both sides on one cap.
+  for (const Record &record : records) {
+    if (payload_fits(encoded_payload_size(record)))
+      continue;
+    write_failed_ = true;
+    return std::unexpected(
+        io_error(dir_, "record payload exceeds the " +
+                           std::to_string(kMax_record_payload) + "-byte cap"));
+  }
   name = numbered("seg-", ".undo", generation_ + 1);
   return write_segment(path_of(name), records);
 }
@@ -722,15 +743,21 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
       segment_files_.size() <= kMaxSegments) {
     // nothing new to fold in: only the base anchor can have moved, so
     // refresh the manifest and leave the WAL generation alone
-    return write_manifest_now();
+    if (auto written = write_manifest_now(); !written) {
+      degraded_ = true; // the WAL is still valid; only the anchor lags
+      return written;
+    }
+    return {};
   }
   std::string new_segment;
   bool wrote_segment = false;
   if (covered > segment_seq_max_) {
     if (auto wrote =
             write_segment_for(segment_seq_max_ + 1, covered, new_segment);
-        !wrote)
-      return wrote; // keep the WAL; nothing is lost
+        !wrote) {
+      degraded_ = true; // the WAL is intact; only this checkpoint failed
+      return wrote;     // keep the WAL; nothing is lost
+    }
     wrote_segment = true;
   }
 
@@ -748,8 +775,10 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
   const std::uint64_t new_gen = generation_ + 1;
   const auto new_wal = numbered("wal-", ".log", new_gen);
   std::FILE *new_file = open_append(path_of(new_wal));
-  if (new_file == nullptr)
+  if (new_file == nullptr) {
+    degraded_ = true; // the old WAL is still valid and appendable
     return std::unexpected(io_error(path_of(new_wal), "cannot open new WAL"));
+  }
 
   const auto old_generation = generation_;
   const auto old_segments = segment_files_;
@@ -768,6 +797,7 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
     std::fclose(new_file);
     std::error_code ec;
     std::filesystem::remove(path_of(new_wal), ec);
+    degraded_ = true; // the WAL is intact; only the manifest update failed
     return written;
   }
 
@@ -868,7 +898,7 @@ Result<void> UndoJournal::mark_saved(const Save_anchor &anchor,
   const std::string old_digest = base_blocks_digest_;
   if (auto applied = apply_anchor(anchor); !applied) {
     base_seq_ = old_base_seq;
-    write_failed_ = true;
+    degraded_ = true; // the WAL stays appendable; the anchor did not land
     return applied;
   }
   const std::string new_blocks_file = base_blocks_file_;

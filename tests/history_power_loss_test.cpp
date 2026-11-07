@@ -16,6 +16,7 @@
 
 #include "document/document.h"
 #include "env_helper.h"
+#include "file/file.h"
 #include "history/sha256.h"
 #include "history/transaction.h"
 #include "history/undo_journal.h"
@@ -321,12 +322,16 @@ TEST_CASE("power loss: a broken checkpoint image never replays wrong bytes") {
     const std::string image =
         (std::filesystem::path(snaps) / "temp-leftovers").string();
     copy_journal(dir, image);
-    {
-      std::ofstream out(image + "/manifest.json.tmp", std::ios::binary);
-      out << "garbage";
-    }
-    {
-      std::ofstream out(image + "/seg-999999.undo.tmp", std::ios::binary);
+    // The real names a crash mid-write leaves behind (file::temp_path_for)
+    // for every journal file kind: manifest, blocks and segment.
+    const std::string manifest_tmp =
+        otter::file::temp_path_for(image + "/manifest.json");
+    const std::string blocks_tmp =
+        otter::file::temp_path_for(image + "/blocks-999999.bin");
+    const std::string segment_tmp =
+        otter::file::temp_path_for(image + "/seg-999999.undo");
+    for (const std::string &tmp : {manifest_tmp, blocks_tmp, segment_tmp}) {
+      std::ofstream out(tmp, std::ios::binary);
       out << "garbage";
     }
     auto journal = otter::test::open_journal(image, sha256_hex(base));
@@ -337,8 +342,9 @@ TEST_CASE("power loss: a broken checkpoint image never replays wrong bytes") {
     doc.insert(0, base);
     REQUIRE(journal->restore_to_head(doc));
     CHECK(sha256_hex(text_of(doc)) == state.at(500));
-    CHECK_FALSE(std::filesystem::exists(image + "/manifest.json.tmp"));
-    CHECK_FALSE(std::filesystem::exists(image + "/seg-999999.undo.tmp"));
+    CHECK_FALSE(std::filesystem::exists(manifest_tmp));
+    CHECK_FALSE(std::filesystem::exists(blocks_tmp));
+    CHECK_FALSE(std::filesystem::exists(segment_tmp));
     journal.reset();
   }
 

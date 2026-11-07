@@ -80,6 +80,12 @@ public:
   // journal's lifetime (the on-disk tail may already be torn).
   bool write_failed() const { return write_failed_; }
 
+  // True when a checkpoint or anchor write failed while the WAL itself
+  // stayed intact: appends and in-session undo keep working, but the
+  // on-disk journal lags behind until a later checkpoint succeeds. The
+  // caller surfaces a notice; this does not gate appends.
+  bool degraded() const { return degraded_; }
+
   // True when the base was accepted by Layer 2 rather than the O(1)
   // metadata check (the file changed but the checked blocks matched).
   bool weak_base() const { return weak_base_; }
@@ -194,6 +200,7 @@ private:
   std::string dir_;
   platform::File_lock lock_; // held for the journal's lifetime
   bool write_failed_ = false;
+  bool degraded_ = false;
   std::string doc_id_;
   std::string base_doc_hash_;
   platform::File_metadata base_meta_;

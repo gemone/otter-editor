@@ -2269,7 +2269,8 @@ bool App::service_timers() {
   editor_.flush_idle_history();
   // One honest notice per session: the journal keeps working in memory,
   // but the disk copy stopped at the failure point.
-  if (!history_error_noted_ && editor_.history_write_failed()) {
+  if (!history_error_noted_ &&
+      (editor_.history_write_failed() || editor_.history_degraded())) {
     history_error_noted_ = true;
     log_.error("undo history write failed; continuing in memory");
     status_notice_ = "Undo history could not be saved — check disk space";

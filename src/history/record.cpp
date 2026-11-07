@@ -14,8 +14,6 @@ constexpr std::uint16_t kRecordVersion = 1;
 constexpr char kSegmentMagic[4] = {'O', 'T', 'U', 'S'};
 constexpr std::uint16_t kSegmentVersion = 1;
 constexpr std::size_t kSegmentHeaderSize = 32;
-// a sanity cap: a corrupt length must not reserve gigabytes
-constexpr std::uint32_t kMaxPayload = 256u * 1024u * 1024u;
 
 void put_u16(std::string &out, std::uint16_t v) {
   out.append(reinterpret_cast<const char *>(&v), sizeof(v));
@@ -124,6 +122,19 @@ std::optional<Transaction> decode_payload(std::span<const std::byte> buf) {
 
 } // namespace
 
+std::size_t encoded_payload_size(const Record &record) {
+  if (record.type == Record_type::head_move)
+    return 2 * sizeof(std::uint64_t);
+  // keeps in step with encode_payload: tag/count fields plus per-change
+  // offset, both lengths, and both texts
+  std::size_t size = 3 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t) +
+                     record.txn.tag.size();
+  for (const Change &c : record.txn.changes)
+    size += sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t) +
+            c.del_text.size() + c.ins_text.size();
+  return size;
+}
+
 std::string encode_record(const Record &record) {
   const bool is_move = record.type == Record_type::head_move;
   std::string payload;
@@ -164,7 +175,7 @@ std::optional<Decoded_record> decode_record(std::span<const std::byte> buf) {
       !take_u64(buf, pos, parent) || !take_u16(buf, pos, type) ||
       !take_u32(buf, pos, len) || !take_u32(buf, pos, crc))
     return std::nullopt;
-  if (version != kRecordVersion || len > kMaxPayload || len > buf.size() - pos)
+  if (version != kRecordVersion || !payload_fits(len) || len > buf.size() - pos)
     return std::nullopt;
   const auto payload = buf.subspan(pos, len);
   if (crc32(payload) != crc)
@@ -194,6 +205,15 @@ std::optional<Decoded_record> decode_record(std::span<const std::byte> buf) {
 
 Result<void> write_segment(const std::string &path,
                            const std::vector<Record> &records) {
+  // Never write a record the reader would reject: one oversized record
+  // makes read_segment fail, which discards the whole journal on open.
+  for (const Record &record : records) {
+    if (!payload_fits(encoded_payload_size(record)))
+      return std::unexpected(Error{Error_code::io, path,
+                                   "record payload exceeds the " +
+                                       std::to_string(kMax_record_payload) +
+                                       "-byte cap"});
+  }
   std::uint64_t first = 0;
   std::uint64_t last = 0;
   if (!records.empty()) {

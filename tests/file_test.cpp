@@ -7,11 +7,13 @@
 #include "env_helper.h"
 #include "file/file.h"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -64,7 +66,7 @@ TEST_CASE("save and save_as write atomically and leave no temp behind") {
 
   REQUIRE(s.save("two\n")); // overwrite through tmp + rename
   CHECK(read_back(path) == "two\n");
-  CHECK_FALSE(exists(path + ".tmp"));
+  CHECK_FALSE(exists(otter::file::temp_path_for(path)));
 
   File_session fresh;
   const auto no_path = fresh.save("x"); // no path yet: save_as required
@@ -130,7 +132,7 @@ TEST_CASE("write_atomic_stream writes chunks atomically") {
   REQUIRE(written);
   CHECK(written->empty()); // no aside for an unmapped target
   CHECK(read_back(path) == "alpha\n第二行\nomega");
-  CHECK_FALSE(exists(path + ".tmp"));
+  CHECK_FALSE(exists(otter::file::temp_path_for(path)));
 
   // A producer failure leaves the previous content untouched, no temp file,
   // and propagates the producer's own error.
@@ -144,7 +146,7 @@ TEST_CASE("write_atomic_stream writes chunks atomically") {
   REQUIRE_FALSE(failed);
   CHECK(failed.error().detail == "boom");
   CHECK(read_back(path) == "alpha\n第二行\nomega");
-  CHECK_FALSE(exists(path + ".tmp"));
+  CHECK_FALSE(exists(otter::file::temp_path_for(path)));
   std::remove(path.c_str());
 }
 
@@ -173,4 +175,71 @@ TEST_CASE("streaming session saves adopt the path") {
   REQUIRE_FALSE(no_path);
   CHECK(no_path.error().code == otter::file::Error_code::no_path);
   std::remove(path.c_str());
+}
+
+TEST_CASE("concurrent write_atomic calls never mix two writers' bytes") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_fs_concurrent");
+  std::filesystem::create_directories(dir);
+  const std::string path = dir + "/shared.txt";
+  const std::string a(1024 * 1024, 'A');
+  const std::string b(1024 * 1024, 'B');
+
+  bool failed_a = false;
+  bool failed_b = false;
+  std::thread thread_a([&] {
+    for (int i = 0; i < 10; ++i)
+      failed_a = failed_a || !otter::file::write_atomic(path, a);
+  });
+  std::thread thread_b([&] {
+    for (int i = 0; i < 10; ++i)
+      failed_b = failed_b || !otter::file::write_atomic(path, b);
+  });
+  thread_a.join();
+  thread_b.join();
+  CHECK_FALSE(failed_a);
+  CHECK_FALSE(failed_b);
+
+  // Whatever the interleaving, the published file is one whole writer's
+  // buffer — never a mixture of the two temp streams.
+  const std::string content = read_back(path);
+  REQUIRE(content.size() == a.size());
+  CHECK((content == a || content == b));
+
+  for (const auto &entry : std::filesystem::directory_iterator(dir))
+    CHECK(entry.path().filename().string().find(".otter-tmp-") ==
+          std::string::npos);
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("recover_interrupted_save sweeps stale save temps") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_fs_sweep");
+  std::filesystem::create_directories(dir);
+  const std::string path = dir + "/doc.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "x";
+  }
+  // A crashed writer's temp (old) must go; a live writer's fresh temp stays.
+  const std::string stale = otter::file::temp_path_for(path);
+  const std::string live =
+      path + std::string(otter::file::kTemp_infix) + "live";
+  {
+    std::ofstream out(stale, std::ios::binary);
+    out << "stale";
+  }
+  {
+    std::ofstream out(live, std::ios::binary);
+    out << "live";
+  }
+  std::error_code ec;
+  std::filesystem::last_write_time(
+      stale,
+      std::filesystem::file_time_type::clock::now() - std::chrono::hours(2),
+      ec);
+  REQUIRE_FALSE(ec);
+
+  otter::file::recover_interrupted_save(path);
+  CHECK_FALSE(std::filesystem::exists(stale));
+  CHECK(std::filesystem::exists(live));
+  std::filesystem::remove_all(dir);
 }

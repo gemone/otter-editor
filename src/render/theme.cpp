@@ -84,34 +84,41 @@ bool load_theme(const std::string &path, ThemeDef &out) {
     return false;
 
   ThemeDef theme;
-  theme.name = json.value("name", std::string{});
-  if (const auto it = json.find("styles");
-      it != json.end() && it->is_object()) {
-    for (const auto &[name, node] : it->items()) {
-      if (!node.is_object())
-        continue;
-      ThemeStyleDef def;
-      if (const auto color = node.find("fg");
-          color != node.end() && color->is_string()) {
-        if (!parse_hex(color->get<std::string>(), def))
+  // A present-but-mistyped field ("r": "198", "bold": 1, "name": 5) makes
+  // nlohmann throw; a bad theme must not take the editor down before its
+  // window exists, so treat it like an unreadable file.
+  try {
+    theme.name = json.value("name", std::string{});
+    if (const auto it = json.find("styles");
+        it != json.end() && it->is_object()) {
+      for (const auto &[name, node] : it->items()) {
+        if (!node.is_object())
           continue;
-      } else {
-        def.r = static_cast<std::uint8_t>(node.value("r", 0));
-        def.g = static_cast<std::uint8_t>(node.value("g", 0));
-        def.b = static_cast<std::uint8_t>(node.value("b", 0));
-        def.a = static_cast<std::uint8_t>(node.value("a", 255));
+        ThemeStyleDef def;
+        if (const auto color = node.find("fg");
+            color != node.end() && color->is_string()) {
+          if (!parse_hex(color->get<std::string>(), def))
+            continue;
+        } else {
+          def.r = static_cast<std::uint8_t>(node.value("r", 0));
+          def.g = static_cast<std::uint8_t>(node.value("g", 0));
+          def.b = static_cast<std::uint8_t>(node.value("b", 0));
+          def.a = static_cast<std::uint8_t>(node.value("a", 255));
+        }
+        def.bold = node.value("bold", false);
+        def.italic = node.value("italic", false);
+        def.underline = node.value("underline", false);
+        theme.styles.emplace(name, def);
       }
-      def.bold = node.value("bold", false);
-      def.italic = node.value("italic", false);
-      def.underline = node.value("underline", false);
-      theme.styles.emplace(name, def);
     }
-  }
-  if (const auto it = json.find("captures");
-      it != json.end() && it->is_object()) {
-    for (const auto &[capture, style] : it->items())
-      if (style.is_string())
-        theme.captures.emplace(capture, style.get<std::string>());
+    if (const auto it = json.find("captures");
+        it != json.end() && it->is_object()) {
+      for (const auto &[capture, style] : it->items())
+        if (style.is_string())
+          theme.captures.emplace(capture, style.get<std::string>());
+    }
+  } catch (const nlohmann::json::exception &) {
+    return false;
   }
   out = std::move(theme);
   return true;

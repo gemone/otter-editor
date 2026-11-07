@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 using namespace otter::render;
 using otter::document::PropertyIntervalTree;
@@ -179,6 +180,52 @@ TEST_CASE("theme: JSON load and apply") {
   }
   ThemeDef broken;
   CHECK_FALSE(load_theme(path.string(), broken));
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("theme: mistyped JSON fields are rejected, not thrown") {
+  const auto path =
+      std::filesystem::temp_directory_path() / "otter_render_bad_theme.json";
+  const auto write = [&](std::string_view text) {
+    std::ofstream out(path, std::ios::trunc);
+    out << text;
+  };
+
+  ThemeDef theme;
+  theme.name = "keep";
+  const auto untouched = [&] {
+    CHECK(theme.name == "keep");
+    CHECK(theme.styles.empty());
+  };
+
+  // wrong-typed name
+  write(R"({"name": 5, "styles": {"keyword": {"fg": "#aabbcc"}}})");
+  CHECK_FALSE(load_theme(path.string(), theme));
+  untouched();
+
+  // wrong-typed channel
+  write(
+      R"({"name": "x", "styles": {"keyword": {"r": "198", "g": 1, "b": 2}}})");
+  CHECK_FALSE(load_theme(path.string(), theme));
+  untouched();
+
+  // wrong-typed flag
+  write(
+      R"({"name": "x", "styles": {"keyword": {"r": 1, "g": 2, "b": 3, "bold": 1}}})");
+  CHECK_FALSE(load_theme(path.string(), theme));
+  untouched();
+
+  // a well-formed theme still loads
+  write(R"({"name": "good", "styles": {"keyword": {"r": 198, "g": 120,
+            "b": 221, "bold": true}}})");
+  ThemeDef good;
+  REQUIRE(load_theme(path.string(), good));
+  CHECK(good.name == "good");
+  REQUIRE(good.styles.count("keyword") == 1);
+  CHECK(good.styles.at("keyword").r == 198);
+  CHECK(good.styles.at("keyword").bold);
 
   std::error_code ec;
   std::filesystem::remove(path, ec);

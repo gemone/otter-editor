@@ -247,24 +247,32 @@ void Syntax_engine::consume(const document::Change &c,
     }
   }
 
-  // Points: rows + byte columns (exactly what the document provides).
+  // Points: rows + byte columns (exactly what the document provides). A
+  // windowed tree is offset by its window start; the whole-document tree
+  // (base 0) is unchanged.
+  const std::size_t base = windowed_ ? window_start_byte_ : 0;
+  const auto base_lc = windowed_ ? doc.offset_to_line_col(window_start_byte_)
+                                 : std::pair<std::size_t, std::size_t>{0, 0};
+  const auto tree_point = [&](std::size_t row, std::size_t col) -> TSPoint {
+    return {static_cast<uint32_t>(row - base_lc.first),
+            static_cast<uint32_t>(row == base_lc.first ? col - base_lc.second
+                                                       : col)};
+  };
   const auto start = doc.offset_to_line_col(c.byte_offset);
-  const TSPoint start_point{static_cast<uint32_t>(start.first),
-                            static_cast<uint32_t>(start.second)};
+  const TSPoint start_point = tree_point(start.first, start.second);
   TSPoint old_end = start_point;
   TSPoint new_end = start_point;
   if (c.kind == document::Change::Kind::insert) {
     const auto p = doc.offset_to_line_col(c.byte_offset + c.new_len);
-    new_end = {static_cast<uint32_t>(p.first), static_cast<uint32_t>(p.second)};
+    new_end = tree_point(p.first, p.second);
   } else {
-    old_end = {static_cast<uint32_t>(c.old_end_line),
-               static_cast<uint32_t>(c.old_end_col)};
+    old_end = tree_point(c.old_end_line, c.old_end_col);
   }
 
   const TSInputEdit edit{
-      static_cast<uint32_t>(c.byte_offset),
-      static_cast<uint32_t>(c.byte_offset + c.old_len),
-      static_cast<uint32_t>(c.byte_offset + c.new_len),
+      static_cast<uint32_t>(c.byte_offset - base),
+      static_cast<uint32_t>(c.byte_offset + c.old_len - base),
+      static_cast<uint32_t>(c.byte_offset + c.new_len - base),
       start_point,
       old_end,
       new_end,
@@ -280,14 +288,17 @@ void Syntax_engine::consume(const document::Change &c,
 TSTree *Syntax_engine::parse(const document::Document &doc, TSTree *old) {
   // Read callback: a stable view into the mapped/heap leaf — no copy. The
   // pointer only has to live until the next callback (synchronous parse).
+  // Windowed trees are parsed in window-relative coordinates (see
+  // ensure_window), so the read offset is rebased onto the document here.
   struct Payload {
     const document::Document *doc;
-  } payload{&doc};
+    std::size_t base;
+  } payload{&doc, windowed_ ? window_start_byte_ : 0};
 
   const auto read = [](void *p, uint32_t byte_index, TSPoint,
                        uint32_t *bytes_read) -> const char * {
     const auto *pl = static_cast<Payload *>(p);
-    const std::string_view view = pl->doc->view_at(byte_index);
+    const std::string_view view = pl->doc->view_at(pl->base + byte_index);
     *bytes_read = static_cast<uint32_t>(view.size());
     return view.empty() ? "" : view.data();
   };
@@ -325,9 +336,9 @@ void Syntax_engine::ensure_window(std::size_t first_byte, std::size_t last_byte,
     window_valid_ = false;
     return;
   }
-  // tree-sitter addresses bytes with uint32; windows beyond 4 GiB are not
-  // representable (highlighting is skipped there).
-  if (end > 0xFFFFFFFFull) {
+  // A window longer than tree-sitter's uint32 byte coordinates cannot be
+  // represented; the margins keep real windows far below that.
+  if (end - start > 0xFFFFFFFFull) {
     window_valid_ = false;
     return;
   }
@@ -336,20 +347,30 @@ void Syntax_engine::ensure_window(std::size_t first_byte, std::size_t last_byte,
     ts_tree_delete(tree_);
     tree_ = nullptr;
   }
-  const auto sp = doc.offset_to_line_col(start);
-  const auto ep = doc.offset_to_line_col(end);
-  const TSRange range{TSPoint{static_cast<uint32_t>(sp.first),
-                              static_cast<uint32_t>(sp.second)},
-                      TSPoint{static_cast<uint32_t>(ep.first),
-                              static_cast<uint32_t>(ep.second)},
-                      static_cast<uint32_t>(start), static_cast<uint32_t>(end)};
+  // Rebase the window onto its start: positions become rows/byte-columns
+  // relative to window_start_byte_. A viewport past 4 GiB then still fits
+  // tree-sitter's uint32 coordinates, and parse() maps byte 0 back onto the
+  // document offset.
+  std::uint32_t rows = 0;
+  std::size_t last_row_start = start;
+  doc.for_each_span(start, end, [&](std::size_t off, std::string_view chunk) {
+    rows += static_cast<std::uint32_t>(
+        std::count(chunk.begin(), chunk.end(), '\n'));
+    if (const auto nl = chunk.rfind('\n'); nl != std::string_view::npos)
+      last_row_start = off + nl + 1;
+    return true;
+  });
+  const TSRange range{
+      TSPoint{0, 0},
+      TSPoint{rows, static_cast<std::uint32_t>(end - last_row_start)}, 0,
+      static_cast<std::uint32_t>(end - start)};
   if (!ts_parser_set_included_ranges(parser_, &range, 1)) {
     window_valid_ = false;
     return;
   }
-  tree_ = parse(doc, nullptr);
   window_start_byte_ = start;
   window_end_byte_ = end;
+  tree_ = parse(doc, nullptr);
   window_valid_ = tree_ != nullptr;
   ++generation_;
 }
@@ -358,7 +379,9 @@ std::pair<std::size_t, std::size_t> Syntax_engine::root_range() const {
   if (!tree_)
     return {0, 0};
   const TSNode root = ts_tree_root_node(tree_);
-  return {ts_node_start_byte(root), ts_node_end_byte(root)};
+  // Windowed trees are window-relative; report document offsets.
+  const std::size_t base = windowed_ ? window_start_byte_ : 0;
+  return {base + ts_node_start_byte(root), base + ts_node_end_byte(root)};
 }
 
 bool Syntax_engine::load_query(std::string_view lang) {
@@ -403,33 +426,38 @@ std::vector<Span> Syntax_engine::highlight_spans(std::size_t from,
                                                  std::size_t to) {
   if (!query_ || !tree_ || from >= to)
     return {};
+  const std::size_t base = windowed_ ? window_start_byte_ : 0;
   if (windowed_) {
     from = std::max(from, window_start_byte_);
     to = std::min(to, window_end_byte_);
     if (from >= to)
       return {};
   }
+  // Tree coordinates are window-relative; the cache is kept in that space.
+  const std::size_t tree_from = from - base;
+  const std::size_t tree_to = to - base;
 
   // memoized with over-fetch: while the tree is unchanged (wheel ticks,
   // window events), a request inside the cached range is a slice, not a
   // query re-run
-  if (generation_ != span_gen_ || from < span_from_ || to > span_to_) {
+  if (generation_ != span_gen_ || tree_from < span_from_ ||
+      tree_to > span_to_) {
     constexpr std::size_t kMargin = 4096; // bytes beyond the view
-    const std::size_t doc_end = ts_node_end_byte(ts_tree_root_node(tree_));
-    rebuild_span_cache(from > kMargin ? from - kMargin : 0,
-                       std::min(to + kMargin, doc_end));
+    const std::size_t tree_end = ts_node_end_byte(ts_tree_root_node(tree_));
+    rebuild_span_cache(tree_from > kMargin ? tree_from - kMargin : 0,
+                       std::min(tree_to + kMargin, tree_end));
     span_gen_ = generation_;
   }
 
   // clip the cached spans to the requested range
   std::vector<Span> out;
   for (const auto &s : span_cache_) {
-    if (s.end_byte <= from)
+    if (s.end_byte <= tree_from)
       continue;
-    if (s.start_byte >= to)
+    if (s.start_byte >= tree_to)
       break;
-    out.push_back(
-        {std::max(s.start_byte, from), std::min(s.end_byte, to), s.scope});
+    out.push_back({std::max(s.start_byte, tree_from) + base,
+                   std::min(s.end_byte, tree_to) + base, s.scope});
   }
   return out;
 }

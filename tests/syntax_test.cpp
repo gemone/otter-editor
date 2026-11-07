@@ -9,13 +9,45 @@
 #include "mapped_blob.h"
 #include "syntax/syntax.h"
 
+#include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
+#include <string_view>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h> // FSCTL_SET_SPARSE
+#endif
 
 using otter::document::Document;
 using otter::syntax::Syntax_engine;
 
 namespace {
+
+#ifdef _WIN32
+// NTFS allocates a hole only after this flag; without it the 4 GiB probe
+// would write real zeros to disk.
+bool make_sparse(const std::filesystem::path &path) {
+  HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE)
+    return false;
+  DWORD bytes = 0;
+  const BOOL ok = ::DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr,
+                                    0, &bytes, nullptr);
+  ::CloseHandle(file);
+  return ok != FALSE;
+}
+#endif
 
 // A small but real C translation unit: functions, types, comments, strings.
 const char *kCSource = "#include <stdio.h>\n"
@@ -356,6 +388,76 @@ TEST_CASE("streamed json parses and highlights only the viewport window") {
   CHECK(saw_number);
   CHECK(saw_constant);
   CHECK(engine.highlight_spans(end + 100000, end + 200000).empty());
+}
+
+// A streamed window past 4 GiB: tree-sitter addresses bytes with uint32, so
+// the engine must parse windows rebased onto their start. Sparse file: the
+// first 4 GiB are a hole, only the tail is real text.
+TEST_CASE("streamed window past 4 GiB parses and highlights") {
+  namespace fs = std::filesystem;
+  constexpr std::size_t kBase = 4ull * 1024 * 1024 * 1024; // past uint32
+
+  // Two MiB on each side of the marker so the +-1 MiB window lands on real
+  // code, not on the sparse hole's zeros.
+  std::string body;
+  body.reserve(2 * 1024 * 1024 + 64);
+  for (std::size_t i = 0; body.size() < 2 * 1024 * 1024; ++i)
+    body +=
+        "int filler_" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
+  const std::string marker = "/* finale_marker */\n";
+  const std::string fill = body + marker + body;
+  const std::size_t size = kBase + fill.size();
+  const std::size_t marker_off = kBase + body.size();
+
+  otter::test::Mapped_blob blob;
+  blob.path = fs::temp_directory_path() / "otter_syntax_window_4gib.c";
+#ifdef _WIN32
+  // NTFS writes real zeros for a hole unless the file is marked sparse.
+  if (!make_sparse(blob.path))
+    return; // skip: no sparse support on the temp filesystem
+#endif
+  std::error_code ec;
+  const auto space = fs::space(fs::temp_directory_path(), ec);
+  if (ec || space.available < fill.size() + (64ull << 20))
+    return; // skip: only the real tail is allocated
+
+  {
+    std::ofstream out(blob.path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out);
+    out.seekp(static_cast<std::streamoff>(kBase));
+    out.write(fill.data(), static_cast<std::streamsize>(fill.size()));
+  }
+  auto opened = otter::platform::Mapped_file::open(blob.path.string());
+  REQUIRE(opened.has_value());
+  blob.file =
+      std::make_shared<const otter::platform::Mapped_file>(std::move(*opened));
+
+  Document doc;
+  doc.open_mapped(blob.file, 64 * 1024 * 1024);
+  REQUIRE(doc.streaming());
+  REQUIRE(doc.byte_length() == size);
+
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+  engine.ensure_window(marker_off, marker_off + marker.size(), doc);
+
+  const auto [start, end] = engine.root_range();
+  CHECK(start > 0xFFFFFFFFull); // the window really sits past 4 GiB
+  CHECK(start <= marker_off);
+  CHECK(end >= marker_off + marker.size());
+  CHECK(end <= size);
+
+  const auto spans =
+      engine.highlight_spans(marker_off, marker_off + marker.size());
+  bool saw_comment = false;
+  for (const auto &sp : spans) {
+    if (sp.start_byte == marker_off &&
+        sp.scope.find("comment") != std::string_view::npos) {
+      saw_comment = true;
+      CHECK(sp.end_byte == marker_off + marker.size() - 1); // no newline
+    }
+  }
+  CHECK(saw_comment);
 }
 
 // Opt-in on a real large file: OTTER_BIG_JSON=/path/to/huge.json test_syntax

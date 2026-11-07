@@ -1915,7 +1915,6 @@ TEST_CASE("streamed files edit, save and reopen through the app") {
   std::filesystem::remove(path);
 }
 
-#ifndef _WIN32
 TEST_CASE("cpp documents are synced to a language server") {
   REQUIRE(g_dummy_env);
   if (std::getenv("OTTER_LSP") == nullptr)
@@ -1923,7 +1922,9 @@ TEST_CASE("cpp documents are synced to a language server") {
 
   const std::string path = otter::test::temp_path("otter_lsp_app.cpp");
   {
-    std::ofstream out(path);
+    // binary: Windows text mode would turn the LF into CRLF and shift every
+    // byte offset the assertions below compute from `text`.
+    std::ofstream out(path, std::ios::binary);
     out << "int main() { int x = ; return 0; }\n";
   }
 
@@ -1956,7 +1957,9 @@ TEST_CASE("completion, goto and hover work against clangd") {
                            "  return sum;\n"
                            "}\n";
   {
-    std::ofstream out(path);
+    // binary: Windows text mode would turn the LF into CRLF and shift every
+    // byte offset the assertions below compute from `text`.
+    std::ofstream out(path, std::ios::binary);
     out << text;
   }
 
@@ -2013,4 +2016,3 @@ TEST_CASE("completion, goto and hover work against clangd") {
   CHECK(app.hover_popup_text().find("add") != std::string::npos);
   std::filesystem::remove(path);
 }
-#endif

@@ -37,6 +37,11 @@ constexpr float kStatusHeight = 24.0f;
 constexpr float kBottomPad = 10.0f;
 // Line-number gutter: digits right-align at gutter_width - kGutterPad.
 constexpr float kGutterPad = 8.0f;
+// Long-line budget: one pathological line (a 1 GiB log line) must not be
+// parsed, laid out or measured whole every frame. A window is far narrower
+// than this, and a normal document's whole visible range fits the budget
+// (per-line prefix * visible rows), so ordinary lines are unchanged.
+constexpr std::size_t kLineDrawBytes = 4096;
 
 sdl::Result<std::string> default_font_path() {
   auto base = sdl::base_path();
@@ -757,37 +762,70 @@ void App::draw() {
       full_window ? rows
                   : (total_lines > first_line ? total_lines - first_line : 0);
 
-  // highlight spans for the visible byte range (empty when the engine is
-  // inactive; memoized while the tree is unchanged)
+  // Highlight every drawn row. A document whose visible lines fit the
+  // per-row draw prefix is one query; otherwise the drawn prefixes are
+  // queried per contiguous run, so the rows below the budget keep their
+  // colors and a pathological line's skipped middle is never parsed or
+  // highlighted. (Back-to-back runs may re-window the parser once each;
+  // only a file with multi-KiB lines pays that.)
   const std::size_t vis_last = first_line + visible;
   const std::size_t first_byte = viewport_.line_offset(first_line);
-  const std::size_t last_byte = doc_.line_exists(vis_last)
-                                    ? doc_.byte_offset_of_line(vis_last)
-                                    : doc_.byte_length();
-  // Windowed parsing: only a streamed document needs this (heap documents
-  // were parsed whole at open); it is a no-op inside the current window.
-  syntax_.ensure_window(first_byte, last_byte, doc_);
-  const auto spans = syntax_.highlight_spans(first_byte, last_byte);
+  const std::size_t visible_last_byte = doc_.line_exists(vis_last)
+                                            ? doc_.byte_offset_of_line(vis_last)
+                                            : doc_.byte_length();
 
   // Render properties: syntax now; LSP diagnostics (priority 100) will use
   // the same tree later. Rebuilt per frame by design.
   document::PropertyIntervalTree properties;
-  for (const syntax::Span &span : spans) {
-    document::PropertySpan prop;
-    prop.start_byte = span.start_byte;
-    prop.end_byte = span.end_byte;
-    prop.source = "tree-sitter";
-    prop.priority = 10;
-    prop.props.emplace("face",
-                       render::capture_style(applied_theme_, span.scope));
-    properties.insert(std::move(prop));
+  const auto add_syntax_spans = [&](std::size_t from, std::size_t to) {
+    // Windowed parsing: only a streamed document needs this (heap documents
+    // were parsed whole at open); it is a no-op inside the current window.
+    syntax_.ensure_window(from, to, doc_);
+    for (const syntax::Span &span : syntax_.highlight_spans(from, to)) {
+      document::PropertySpan prop;
+      prop.start_byte = span.start_byte;
+      prop.end_byte = span.end_byte;
+      prop.source = "tree-sitter";
+      prop.priority = 10;
+      prop.props.emplace("face",
+                         render::capture_style(applied_theme_, span.scope));
+      properties.insert(std::move(prop));
+    }
+  };
+  if (visible_last_byte <= first_byte ||
+      visible_last_byte - first_byte <= kLineDrawBytes * visible) {
+    add_syntax_spans(first_byte, visible_last_byte);
+  } else {
+    // A line drawn whole extends the run through its '\n'; a truncated line
+    // closes the run before its skipped middle, and the next whole line
+    // opens a new one.
+    std::size_t run_from = first_byte;
+    bool run_open = true;
+    for (std::size_t i = 0; i < visible; ++i) {
+      const std::size_t line = first_line + i;
+      const std::size_t ls = viewport_.line_offset(line);
+      const std::size_t line_bytes = viewport_.line_text(line).size();
+      if (line_bytes <= kLineDrawBytes) {
+        if (!run_open) {
+          run_from = ls;
+          run_open = true;
+        }
+        continue;
+      }
+      if (!run_open)
+        run_from = ls;
+      add_syntax_spans(run_from, ls + kLineDrawBytes);
+      run_open = false;
+    }
+    if (run_open)
+      add_syntax_spans(run_from, visible_last_byte);
   }
   // LSP diagnostics (priority 100) paint over syntax colors. A zero-width
   // range (e.g. "expected ;") gets one byte so it stays visible.
   const std::string lsp_uri = lsp_.uri_for(doc_);
   if (!lsp_uri.empty()) {
     for (const lsp::Diagnostic *diagnostic :
-         lsp_.diagnostics().query(lsp_uri, first_byte, last_byte)) {
+         lsp_.diagnostics().query(lsp_uri, first_byte, visible_last_byte)) {
       document::PropertySpan prop;
       prop.start_byte = diagnostic->start_byte;
       prop.end_byte =
@@ -840,7 +878,10 @@ void App::draw() {
 
   for (std::size_t i = 0; i < visible; ++i) {
     const float y = kMargin + static_cast<float>(i) * line_h;
-    const std::string_view text = viewport_.line_text(first_line + i);
+    // Draw a bounded prefix: the tail of a giant line is off-screen (and
+    // laying it out whole was the pathological cost).
+    const std::string_view text =
+        viewport_.line_text(first_line + i).substr(0, kLineDrawBytes);
     const std::size_t ls = viewport_.line_offset(first_line + i);
     const std::size_t le = ls + text.size();
     const auto line_props = properties.query(ls, le);
@@ -952,9 +993,10 @@ void App::draw() {
         if (caret_line_ != caret.line() || caret_byte_ != caret_byte) {
           caret_line_ = caret.line();
           caret_byte_ = caret_byte;
-          const auto line = viewport_.line_text(caret.line());
-          caret_width_ =
-              backend_->measure_text(line.substr(0, caret_byte - line_start));
+          const auto drawn =
+              viewport_.line_text(caret.line()).substr(0, kLineDrawBytes);
+          caret_width_ = backend_->measure_text(
+              drawn.substr(0, std::min(caret_byte - line_start, drawn.size())));
         }
         width = caret_width_;
         // the preedit is drawn before the caret block: keep the bar at the
@@ -962,8 +1004,10 @@ void App::draw() {
         if (!preedit_.empty())
           width += backend_->measure_text(preedit_.substr(0, preedit_cursor_));
       } else {
-        const auto line = viewport_.line_text(caret.line());
-        width = backend_->measure_text(line.substr(0, caret_byte - line_start));
+        const auto drawn =
+            viewport_.line_text(caret.line()).substr(0, kLineDrawBytes);
+        width = backend_->measure_text(
+            drawn.substr(0, std::min(caret_byte - line_start, drawn.size())));
       }
       const float caret_x = layout_.text_left + width;
       const float caret_y =

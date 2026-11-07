@@ -113,8 +113,16 @@ Viewport::Entry &Viewport::fetch(std::size_t line) {
     reset_window(line);
   Entry &e = entries_[line - base_];
   if (!e.valid) {
-    e.text = doc_.line_at(line);
     e.byte_start = doc_.byte_offset_of_line(line);
+    // Slice a bounded prefix instead of materializing the whole line: the
+    // end is the line's own end (the newline or EOF), never the next line.
+    const bool has_next = doc_.line_exists(line + 1);
+    std::size_t line_end =
+        has_next ? doc_.byte_offset_of_line(line + 1) : doc_.byte_length();
+    if (has_next && line_end > e.byte_start)
+      --line_end; // drop the '\n' (same end as Document::line_at)
+    e.text = doc_.text_in_range(
+        e.byte_start, std::min(line_end, e.byte_start + kLineTextCap));
     e.valid = true;
   }
   return e;

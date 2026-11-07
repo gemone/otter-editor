@@ -1449,24 +1449,52 @@ std::size_t Editor::snap_boundary(std::size_t byte) const {
 
 std::pair<std::size_t, std::size_t>
 Editor::word_span_at(std::size_t byte) const {
-  const auto [line, col] = doc_.offset_to_line_col(byte);
-  const std::string text = doc_.line_at(line);
+  // A line can be gigabytes long: materialize only a bounded window around
+  // the clicked byte and stop the run at the window's newline boundaries.
+  // For a normal line the window covers the whole line and the result is
+  // identical to scanning line_at().
+  constexpr std::size_t kWindow = 4096;
+  const std::size_t length = doc_.byte_length();
+  if (length == 0)
+    return {byte, byte};
+  const std::size_t at = std::min(byte, length);
+  const std::size_t start = at > kWindow ? at - kWindow : 0;
+  const std::size_t end = std::min(length, at + kWindow);
+  const std::string text = doc_.text_in_range(start, end);
   if (text.empty())
     return {byte, byte};
-  const std::size_t line_start = doc_.byte_offset_of_line(line);
-  std::size_t i = std::min(col, text.size() - 1);
+  // A click at EOF after a trailing newline lands on the empty last line:
+  // there is no run to build. Clamping onto the '\n' would walk back into
+  // the previous line's last word, so return an empty span instead.
+  if (at == length && text.back() == '\n')
+    return {length, length};
+  // Position inside the window; the historical col clamp puts a byte at
+  // EOF onto the last byte.
+  std::size_t i = std::min(at - start, text.size() - 1);
+  // Clip the run to the line containing the byte (the window can include
+  // the neighboring lines; '\n' is not part of a word run).
+  std::size_t line_start = i;
+  while (line_start > 0 && text[line_start - 1] != '\n')
+    --line_start;
+  std::size_t line_end = i;
+  while (line_end < text.size() && text[line_end] != '\n')
+    ++line_end;
+  if (line_start == line_end)
+    return {start + i, start + i}; // empty line: no run
+  if (i >= line_end)
+    i = line_end - 1; // the '\n' position belongs to this line's last char
   // start on a lead byte even if the offset fell mid-character
-  while (i > 0 && is_continuation(static_cast<unsigned char>(text[i])))
+  while (i > line_start && is_continuation(static_cast<unsigned char>(text[i])))
     --i;
   const Char_class cls = classify(static_cast<unsigned char>(text[i]));
   std::size_t b = i;
   std::size_t e = i + 1;
-  while (e < text.size() &&
-         classify(static_cast<unsigned char>(text[e])) == cls)
+  while (e < line_end && classify(static_cast<unsigned char>(text[e])) == cls)
     ++e;
-  while (b > 0 && classify(static_cast<unsigned char>(text[b - 1])) == cls)
+  while (b > line_start &&
+         classify(static_cast<unsigned char>(text[b - 1])) == cls)
     --b;
-  return {line_start + b, line_start + e};
+  return {start + b, start + e};
 }
 
 } // namespace otter::editor

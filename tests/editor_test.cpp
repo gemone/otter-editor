@@ -11,6 +11,7 @@
 #include "editor/viewport.h"
 #include "env_helper.h"
 #include "history/sha256.h"
+#include "mapped_blob.h"
 #include "string_shadow.h"
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include <iterator>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using otter::document::Document;
@@ -367,6 +369,22 @@ TEST_CASE("selection: double click picks word runs") {
   CHECK(editor.selection_range().second == 25);
 }
 
+TEST_CASE("selection: double click and word expand at EOF after a newline") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "abc\n");
+
+  // The empty last line is not a word: a plain caret, not the previous
+  // line's "abc" (the old byte clamp landed on the '\n').
+  CHECK(editor.on_double_click(doc.byte_length()));
+  CHECK(editor.selection_range() == std::pair<std::size_t, std::size_t>(4, 4));
+  CHECK_FALSE(editor.has_selection());
+
+  // Expanding to the word under the caret must not jump back either.
+  CHECK_FALSE(editor.select_word_next());
+  CHECK(editor.selection_range() == std::pair<std::size_t, std::size_t>(4, 4));
+}
+
 TEST_CASE("selection: triple click grabs the whole line") {
   Document doc;
   Editor editor(doc);
@@ -518,6 +536,42 @@ TEST_CASE("viewport scroll clamps and follows the cursor") {
   // scrolling past the end still clamps
   vp.scroll_by(100);
   CHECK(vp.first_line() == 58);
+}
+
+TEST_CASE("a mapped giant line is capped for the viewport and word spans") {
+  using otter::editor::Viewport;
+  const std::string long_line(256 * 1024, 'a');
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_giant_line.txt", long_line);
+  Document doc;
+  doc.open_mapped(blob.file, 16);
+  REQUIRE(doc.streaming());
+
+  Viewport vp(doc);
+  CHECK(vp.line_offset(0) == 0);
+  const std::string_view cached = vp.line_text(0);
+  CHECK(cached.size() == Viewport::kLineTextCap);
+  CHECK(cached == long_line.substr(0, Viewport::kLineTextCap));
+
+  Editor editor(doc);
+  // a click near the start lands on the exact byte
+  CHECK(editor.on_click(123));
+  CHECK(editor.cursor().byte_offset(doc) == 123);
+
+  // a click at the far end of what the viewport exposes (the furthest a
+  // real click inside a giant line can reach) stays within the cap
+  CHECK(editor.on_click(vp.line_offset(0) + cached.size()));
+  CHECK(editor.cursor().byte_offset(doc) <= Viewport::kLineTextCap);
+
+  // a word span far past the cap materializes a bounded window only: both
+  // endpoints stay within the cap distance of the clicked byte
+  const std::size_t probe = 200 * 1024;
+  CHECK(editor.on_double_click(probe));
+  const auto [first, second] = editor.selection_range();
+  CHECK(first <= probe);
+  CHECK(second > probe);
+  CHECK(probe - first <= Viewport::kLineTextCap);
+  CHECK(second - probe <= Viewport::kLineTextCap);
 }
 
 TEST_CASE("undo: typing bursts merge, enter breaks groups") {

@@ -17,6 +17,11 @@ namespace otter::editor {
 
 class Viewport {
 public:
+  // Cached line text cap. A single line can be gigabytes long; the cache
+  // keeps only a prefix (byte_start stays exact, and a normal line is far
+  // below the cap, so its text is unaffected).
+  static constexpr std::size_t kLineTextCap = 16384;
+
   explicit Viewport(const document::Document &doc);
 
   // Fold a document change into the cache: everything from the change's

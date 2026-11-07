@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -84,6 +85,9 @@ private:
   void handle_response(const JsonRpcMessage &message);
   void handle_notification(const JsonRpcMessage &message);
   void send_notification(std::string method, nlohmann::json params);
+  // Returns false after logging backpressure or marking the transport
+  // crashed; callers only handle their own aftermath.
+  bool send_json(const nlohmann::json &message, std::string_view what);
   // didOpen/didChange/didClose can arrive before the initialize response;
   // queue them and flush in order once the server is ready.
   void send_document_notification(std::string method, nlohmann::json params);

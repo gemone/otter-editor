@@ -148,7 +148,7 @@ public:
   }
   void stop() override { stopped = true; }
   bool send(std::string_view payload) override {
-    if (!alive_)
+    if (!alive_ || !send_ok)
       return false;
     sent.push_back(otter::lsp::encode_frame(payload));
     return true;
@@ -172,6 +172,7 @@ public:
   bool stopped = false;
   bool start_ok = true;
   bool alive_ = true;
+  bool send_ok = true; // simulates a full pipe while the child is healthy
 };
 
 std::string frame_payload(const std::string &frame) {
@@ -323,6 +324,128 @@ TEST_CASE("LSP client handshake, queueing, notifications and timeouts") {
   CHECK(fake->stopped == false); // the destructor stops it, not tick
 }
 
+TEST_CASE("queued didChange notifications coalesce per document") {
+  auto transport = std::make_unique<FakeTransport>();
+  FakeTransport *fake = transport.get();
+  otter::lsp::LspClient client(std::move(transport));
+  REQUIRE(client.start("fake-server", {}, "/tmp", "file:///tmp", "cpp"));
+
+  const std::string uri = "file:///tmp/coalesce.cpp";
+  client.did_open(uri, "version 0");
+  for (int i = 1; i <= 5; ++i)
+    client.did_change(uri, "version " + std::to_string(i));
+
+  fake->push(R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}})");
+  client.tick();
+
+  std::vector<std::string> methods;
+  std::string change;
+  for (const std::string &frame : fake->sent) {
+    const std::string payload = frame_payload(frame);
+    if (payload.find("\"method\":\"textDocument/didChange\"") !=
+        std::string::npos) {
+      methods.push_back("didChange");
+      change = payload;
+    } else if (payload.find("\"method\":\"textDocument/didOpen\"") !=
+               std::string::npos) {
+      methods.push_back("didOpen");
+    }
+  }
+  // Five edits collapse into one full-sync change carrying the newest text,
+  // still after the didOpen.
+  REQUIRE(methods.size() == 2);
+  CHECK(methods[0] == "didOpen");
+  CHECK(methods[1] == "didChange");
+  CHECK(change.find("\"text\":\"version 5\"") != std::string::npos);
+}
+
+TEST_CASE("a failed write on a live transport drops instead of crashing") {
+  auto transport = std::make_unique<FakeTransport>();
+  FakeTransport *fake = transport.get();
+  otter::lsp::LspClient client(std::move(transport));
+  REQUIRE(client.start("fake-server", {}, "/tmp", "file:///tmp", "cpp"));
+  fake->push(R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}})");
+  client.tick();
+  REQUIRE(client.state() == otter::lsp::LspClient::State::initialized);
+
+  fake->send_ok = false; // full pipe, child still alive
+  bool called = false;
+  bool empty = false;
+  const auto id = client.request(
+      "textDocument/hover", {{"textDocument", {{"uri", "file:///tmp/a.cpp"}}}},
+      [&](const nlohmann::json &result) {
+        called = true;
+        empty = result.is_null();
+      });
+  CHECK(id == 0);
+  CHECK(called);
+  CHECK(empty);
+  CHECK(client.state() == otter::lsp::LspClient::State::initialized);
+  CHECK_FALSE(client.crashed());
+
+  client.did_change("file:///tmp/a.cpp", "x");
+  CHECK(client.state() == otter::lsp::LspClient::State::initialized);
+}
+
+TEST_CASE("malformed JSON fields do not escape tick") {
+  FakeTransport *fake = nullptr;
+  otter::lsp::LspManager manager([&fake] {
+    auto transport = std::make_unique<FakeTransport>();
+    fake = transport.get();
+    return std::unique_ptr<otter::lsp::Transport>(std::move(transport));
+  });
+  manager.register_server("fake", "cpp", {".cpp"}, "fake-server");
+
+  Document doc;
+  doc.insert(0, "int main() {}\n");
+  const std::string path = "/tmp/otter_lsp_malformed_test.cpp";
+  REQUIRE(manager.on_document_opened(doc, path));
+  fake->push(R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}})");
+  manager.tick();
+  REQUIRE(manager.client_for(doc) != nullptr);
+  const std::string uri = otter::platform::path_to_uri(path);
+
+  // "severity" must be a number; a string used to throw out of tick().
+  fake->push(
+      "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+      "\"params\":{\"uri\":\"" +
+      uri +
+      "\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+      "\"end\":{\"line\":0,\"character\":3}},\"severity\":\"error\","
+      "\"message\":\"bad\"}]}}");
+  CHECK_NOTHROW(manager.tick());
+  otter::lsp::LspClient *client = manager.client_for(doc);
+  REQUIRE(client != nullptr);
+  CHECK(client->state() == otter::lsp::LspClient::State::initialized);
+
+  // A completion item label with the wrong type throws in
+  // parse_completion_items.
+  bool completion_ran = false;
+  const auto id = client->request(
+      "textDocument/completion", {{"textDocument", {{"uri", uri}}}},
+      [&](const nlohmann::json &result) {
+        completion_ran = true;
+        (void)otter::lsp::parse_completion_items(result);
+      });
+  REQUIRE(id != 0);
+  fake->push("{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(id) +
+             ",\"result\":[{\"label\":42}]}");
+  CHECK_NOTHROW(manager.tick());
+  CHECK(completion_ran);
+  CHECK(client->state() == otter::lsp::LspClient::State::initialized);
+
+  // The session still ingests well-formed diagnostics.
+  fake->push(
+      "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+      "\"params\":{\"uri\":\"" +
+      uri +
+      "\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+      "\"end\":{\"line\":0,\"character\":3}},\"severity\":2,"
+      "\"message\":\"warn\"}]}}");
+  CHECK(manager.tick());
+  CHECK(manager.diagnostics().warning_count(uri) == 1);
+}
+
 TEST_CASE("LSP manager routes documents, debounces changes and reaps crashes") {
   FakeTransport *fake = nullptr;
   otter::lsp::LspManager manager([&fake] {
@@ -449,4 +572,3 @@ TEST_CASE("pull diagnostics are requested and ingested") {
   CHECK(manager.tick());
   CHECK(manager.diagnostics().error_count(uri) == 1);
 }
-

@@ -135,15 +135,23 @@ void LspClient::tick() {
 
   if (transport_) {
     for (auto &payload : transport_->poll()) {
-      auto message = parse_message(payload);
-      if (message)
-        handle_message(*message);
-      else
-        log_.warning("dropping a non-JSON frame");
+      // A server can put anything in a well-formed frame; a wrong field type
+      // throws from json::value<T>() deep inside message handling. One bad
+      // frame must not take the editor down.
+      try {
+        auto message = parse_message(payload);
+        if (message)
+          handle_message(*message);
+        else
+          log_.warning("dropping a non-JSON frame");
+      } catch (const std::exception &error) {
+        log_.warning(std::string("dropping a malformed frame: ") +
+                     error.what());
+      }
     }
     if (state_ != State::crashed && !transport_->alive()) {
       log_.warning("language server exited (code " +
-               std::to_string(transport_->exit_code()) + ")");
+                   std::to_string(transport_->exit_code()) + ")");
       mark_crashed();
     }
   }
@@ -196,8 +204,7 @@ std::uint64_t LspClient::request(std::string method, nlohmann::json params,
                                   {"id", id},
                                   {"method", std::move(method)},
                                   {"params", std::move(params)}};
-  if (!transport_->send(message.dump())) {
-    mark_crashed();
+  if (!send_json(message, "request")) {
     if (handler)
       handler(nlohmann::json());
     return 0;
@@ -234,6 +241,18 @@ void LspClient::send_document_notification(std::string method,
   if (state_ == State::initialized) {
     send_notification(std::move(method), std::move(params));
   } else if (state_ == State::initializing) {
+    if (method == "textDocument/didChange") {
+      // Full-sync changes supersede each other: replace the queued one for
+      // this document in place so the queue stays bounded and ordered.
+      const auto &uri = params["textDocument"]["uri"];
+      for (auto &queued : queued_) {
+        if (queued.method == method &&
+            queued.params["textDocument"]["uri"] == uri) {
+          queued.params = std::move(params);
+          return;
+        }
+      }
+    }
     queued_.push_back(
         Queued_notification{std::move(method), std::move(params)});
   }
@@ -333,10 +352,20 @@ void LspClient::send_notification(std::string method, nlohmann::json params) {
   const nlohmann::json message = {{"jsonrpc", "2.0"},
                                   {"method", std::move(method)},
                                   {"params", std::move(params)}};
-  if (!transport_->send(message.dump())) {
-    log_.warning("notification write failed");
+  send_json(message, "notification");
+}
+
+bool LspClient::send_json(const nlohmann::json &message,
+                          std::string_view what) {
+  if (transport_->send(message.dump()))
+    return true;
+  // A full pipe/buffer is transient (Child::write reports a 2 s backpressure
+  // timeout); only a dead transport is a crash.
+  if (transport_->alive())
+    log_.warning("{} write failed; dropped", what);
+  else
     mark_crashed();
-  }
+  return false;
 }
 
 } // namespace otter::lsp

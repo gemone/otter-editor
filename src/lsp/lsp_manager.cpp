@@ -125,7 +125,8 @@ LspManager::session_for_equivalent_uri(const std::string &uri) {
     return nullptr;
   for (auto &[doc, session] : sessions_) {
     std::error_code ec;
-    if (std::filesystem::equivalent(incoming, platform::uri_to_path(session.uri), ec) &&
+    if (std::filesystem::equivalent(incoming,
+                                    platform::uri_to_path(session.uri), ec) &&
         !ec)
       return &session;
   }

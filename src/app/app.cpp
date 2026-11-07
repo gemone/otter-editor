@@ -1231,7 +1231,17 @@ void App::lsp_goto_definition() {
               session_.path(),
               lsp::to_lsp_position(doc_, editor_.cursor().byte_offset(doc_))});
         }
-        if (target == uri) {
+        // Servers may spell the same file's URI differently (Windows 8.3
+        // vs long paths): compare canonical files, not strings, so a
+        // same-file jump never reloads the buffer through load_file.
+        bool same_file = target == uri;
+        if (!same_file && session_.has_path()) {
+          std::error_code ec;
+          same_file = std::filesystem::equivalent(platform::uri_to_path(target),
+                                                  session_.path(), ec) &&
+                      !ec;
+        }
+        if (same_file) {
           editor_.select_range(lsp::from_lsp_position(doc_, start),
                                lsp::from_lsp_position(doc_, end));
           lsp_ui_dirty_ = true;

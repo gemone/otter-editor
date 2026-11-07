@@ -15,6 +15,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace otter::log {
+class Logger;
+}
+
 namespace otter::lsp {
 
 struct ServerCapabilities {
@@ -26,6 +30,8 @@ struct ServerCapabilities {
 };
 
 class LspClient {
+  static const otter::log::Logger log_;
+
 public:
   enum class State {
     uninitialized,

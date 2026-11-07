@@ -11,6 +11,7 @@ local function otter_test(name, deps)
         add_tests(name)
 end
 
+otter_test("log", "log")
 otter_test("core", "core")
 otter_test("process", {"process", "platform"})
 otter_test("rope", "document")
@@ -112,6 +113,16 @@ target("bench_stream")
     if is_plat("windows") then
         add_syslinks("psapi")
     end
+
+-- Manual log benchmark (not a test), kept as the logger's performance
+-- baseline:
+--   xmake run bench_log short 200000 2>/dev/null
+target("bench_log")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("log")
+    add_files("$(projectdir)/tests/bench_log.cpp")
 
 -- Manual full-edit benchmark (not a test): generate a fixture, run structured
 -- head/middle/tail edits, erase, undo/redo, save and reopen verification, and

@@ -20,9 +20,9 @@
 #include "sdl/sdl.h"
 
 #include "key/key.h"
+#include "log/log.h"
 #include "platform/config.h"
 
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -31,6 +31,12 @@
 #include <utility>
 
 namespace otter::sdl {
+
+namespace {
+const otter::log::Logger log_;
+}
+
+const otter::log::Logger Font::log_;
 
 // The key module's constants mirror SDL keycodes by value; this is the one
 // translation unit that can prove it. If SDL ever changes, the build breaks
@@ -137,10 +143,6 @@ Instance::~Instance() {
   SDL_Quit();
 }
 
-void log(std::string_view message) {
-  SDL_Log("%.*s", static_cast<int>(message.size()), message.data());
-}
-
 Result<std::string> base_path() {
   const char *base = SDL_GetBasePath();
   if (!base)
@@ -208,15 +210,18 @@ bool translate(const SDL_Event &in, Event &out) {
     fold_super_into_ctrl(out);
     out.key_shift = (out.key_mods & key::mod_shift) != 0;
     out.key_alt = (out.key_mods & key::mod_alt) != 0;
-    if (debug_keys())
-      std::fprintf(stderr, "[key_down] code=0x%08X mods=0x%02X\n", out.key_code,
-                   out.key_mods);
+    if (debug_keys()) {
+      log_.debug("[key_down] code=0x{:08X} mods=0x{:02X} scan=0x{:X}",
+                 out.key_code, static_cast<unsigned>(out.key_mods),
+                 static_cast<unsigned>(in.key.scancode));
+    }
     return true;
   case SDL_EVENT_TEXT_INPUT:
     out.type = Event_type::text_input;
     out.text = in.text.text;
-    if (debug_keys())
-      std::fprintf(stderr, "[text_input] \"%s\"\n", out.text.c_str());
+    if (debug_keys()) {
+      log_.debug("[text_input] \"{}\"", out.text);
+    }
     return true;
   case SDL_EVENT_TEXT_EDITING:
     out.type = Event_type::text_editing;
@@ -228,9 +233,10 @@ bool translate(const SDL_Event &in, Event &out) {
                          : static_cast<std::size_t>(in.edit.start);
     out.text_length =
         in.edit.length < 0 ? 0 : static_cast<std::size_t>(in.edit.length);
-    if (debug_keys())
-      std::fprintf(stderr, "[text_editing] \"%s\" start=%d len=%d\n",
-                   out.text.c_str(), in.edit.start, in.edit.length);
+    if (debug_keys()) {
+      log_.debug("[text_editing] \"{}\" start={} len={}", out.text,
+                 in.edit.start, in.edit.length);
+    }
     return true;
   case SDL_EVENT_MOUSE_WHEEL: {
     // Normalize direction here, once: FLIPPED means the platform's
@@ -581,13 +587,13 @@ Font::~Font() { release(); }
 void Font::add_fallback(const std::string &path) {
   TTF_Font *fb = TTF_OpenFont(path.c_str(), pixel_size_);
   if (!fb) {
-    log("TTF_OpenFont failed for fallback '" + path +
-        "': " + std::string(SDL_GetError()));
+    log_.warning("TTF_OpenFont failed for fallback '" + path +
+                 "': " + std::string(SDL_GetError()));
     return;
   }
   if (!TTF_AddFallbackFont(font_, fb)) {
-    log("TTF_AddFallbackFont failed for '" + path +
-        "': " + std::string(SDL_GetError()));
+    log_.warning("TTF_AddFallbackFont failed for '" + path +
+                 "': " + std::string(SDL_GetError()));
     TTF_CloseFont(fb);
     return;
   }

@@ -1,7 +1,7 @@
 #include "lsp/lsp_manager.h"
 
 #include "document/document.h"
-#include "lsp/log.h"
+#include "log/log.h"
 #include "lsp/position.h"
 #include "platform/uri.h"
 
@@ -11,6 +11,8 @@
 #include <utility>
 
 namespace otter::lsp {
+
+const otter::log::Logger LspManager::log_;
 
 namespace {
 
@@ -139,7 +141,7 @@ bool LspManager::on_document_opened(document::Document &doc,
   if (config == nullptr)
     return false;
   if (doc.byte_length() > kMaxSyncBytes) {
-    log_line("not syncing " + path + ": file exceeds the LSP size limit");
+    log_.info("not syncing " + path + ": file exceeds the LSP size limit");
     return false;
   }
 
@@ -170,7 +172,7 @@ bool LspManager::on_document_opened(document::Document &doc,
     if (!client->start(config->command, config->args,
                        parent.empty() ? std::string{} : parent.string(),
                        platform::path_to_uri(root), config->language_id)) {
-      log_line("cannot start " + config->command + " for " + path);
+      log_.warning("cannot start " + config->command + " for " + path);
       clients_.erase(config->name);
       return false;
     }
@@ -309,7 +311,7 @@ void LspManager::ingest_diagnostics(const std::string &uri,
   if (session == nullptr)
     session = session_for_equivalent_uri(uri);
   if (session == nullptr || session->doc == nullptr) {
-    log_line("diagnostics for unknown uri " + uri);
+    log_.debug("diagnostics for unknown uri " + uri);
     return; // the document closed before the notification arrived
   }
   const document::Document &doc = *session->doc;

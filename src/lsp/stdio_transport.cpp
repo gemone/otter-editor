@@ -1,9 +1,9 @@
 #include "lsp/stdio_transport.h"
 
+#include "log/log.h"
 #include "lsp/json_rpc.h"
 #include "process/process.h"
 
-#include <cstdio>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -12,6 +12,8 @@
 #include <vector>
 
 namespace otter::lsp {
+
+const otter::log::Logger StdioTransport::log_;
 
 struct StdioTransport::Impl {
   std::unique_ptr<process::Child> child;
@@ -40,8 +42,7 @@ bool StdioTransport::start(const std::string &command,
     }
   };
   options.on_stderr = [](std::string_view bytes) {
-    std::fprintf(stderr, "lsp[stderr]: %.*s", static_cast<int>(bytes.size()),
-                 bytes.data());
+    log_.debug("lsp[stderr]: {}", bytes);
   };
   impl_->child = process::spawn(std::move(options));
   return impl_->child != nullptr;

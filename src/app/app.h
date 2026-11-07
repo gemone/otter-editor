@@ -29,6 +29,10 @@
 #include "sdl/sdl.h"
 #include "syntax/syntax.h"
 
+namespace otter::log {
+class Logger;
+}
+
 namespace otter::render {
 class Backend;
 }
@@ -40,6 +44,8 @@ class Config;
 namespace otter::app {
 
 class App {
+  static const otter::log::Logger log_;
+
 public:
   App();
   ~App();

@@ -3,12 +3,13 @@
 #include "history/blake3.h"
 #include "history/paths.h"
 #include "keymap/default_bindings.h"
+#include "log/log.h"
 #include "lsp/features.h"
 #include "lsp/position.h"
-#include "platform/uri.h"
 #include "lua/lua.h"
 #include "platform/config.h"
 #include "platform/mmap.h"
+#include "platform/uri.h"
 #include "render/render.h"
 #include "render/segment.h"
 
@@ -23,6 +24,8 @@
 #include <vector>
 
 namespace otter::app {
+
+const otter::log::Logger App::log_;
 
 namespace {
 
@@ -182,12 +185,12 @@ App::App() {
   theme_ = render::default_theme();
   if (auto custom = platform::env_var("OTTER_THEME")) {
     if (!render::load_theme(*custom, theme_))
-      sdl::log("theme: cannot read " + *custom);
+      log_.warning("theme: cannot read " + *custom);
   } else if (auto dir = platform::executable_dir(); !dir.empty()) {
     const std::string path = (dir / "themes" / "dark.json").string();
     std::error_code ec;
     if (std::filesystem::exists(path, ec) && !render::load_theme(path, theme_))
-      sdl::log("theme: cannot read " + path);
+      log_.warning("theme: cannot read " + path);
   }
   render::apply_theme(theme_, applied_theme_);
 
@@ -208,10 +211,12 @@ App::~App() { stop_save(); }
 
 namespace {
 
+const otter::log::Logger log_;
+
 // Log and report a startup step's failure; the message already names the
 // failing operation.
 int startup_failed(const sdl::Error &error) {
-  sdl::log("startup failed: " + sdl::message(error));
+  log_.error("startup failed: " + sdl::message(error));
   return 1;
 }
 
@@ -276,7 +281,7 @@ int App::run() {
       // failure is logged inside
       [[maybe_unused]] const auto loaded = load_plugin(*base + "modal_vim.lua");
     } else {
-      sdl::log(sdl::message(base.error()));
+      log_.warning(sdl::message(base.error()));
     }
   }
   // the user's init.lua mutates the same keymaps the defaults loaded
@@ -360,7 +365,7 @@ bool App::load_file(const std::string &path) {
     auto opened = platform::Mapped_file::open(path);
     if (!opened) {
       const std::string why = platform::message(opened.error());
-      sdl::log("open failed: " + why);
+      log_.warning("open failed: " + why);
       status_notice_ = "Open failed — " + why;
       return false;
     }
@@ -369,7 +374,7 @@ bool App::load_file(const std::string &path) {
     auto loaded = session_.load(path);
     if (!loaded) {
       const std::string why = file::message(loaded.error());
-      sdl::log("open failed: " + why);
+      log_.warning("open failed: " + why);
       status_notice_ = "Open failed — " + why;
       return false;
     }
@@ -440,8 +445,8 @@ bool App::load_file(const std::string &path) {
     // Streamed documents defer their first parse to the viewport window;
     // heap documents parse fully here.
     if (auto opened = syntax_.open(lang, doc_); !opened)
-      sdl::log("syntax highlighting unavailable: " +
-               syntax::message(opened.error()));
+      log_.warning("syntax highlighting unavailable: " +
+                   syntax::message(opened.error()));
   }
   // The manager matches the extension itself and declines quietly when no
   // server is configured for this file type.
@@ -453,7 +458,7 @@ bool App::load_file(const std::string &path) {
     if (anchor_discarded)
       status_notice_ = "Disk file changed outside Otter — undo history reset";
     else if (weak_base)
-      sdl::log(
+      log_.warning(
           "undo history: weak base (identity differs, checked blocks match)");
   }
   update_title();
@@ -579,7 +584,7 @@ bool App::service_save() {
 
   if (!outcome->written) {
     const std::string why = file::message(outcome->written.error());
-    sdl::log("save failed: " + why);
+    log_.error("save failed for " + path + ": " + why);
     status_notice_ = "Save failed — " + why;
   } else {
     if (!outcome->written->empty())
@@ -603,7 +608,7 @@ bool App::service_save() {
             !moved) {
           // the bytes are saved; the old path's history stays behind (a
           // live instance owns the target, or the target is not writable)
-          sdl::log("save-as: " + history::message(moved.error()));
+          log_.warning("save-as: " + history::message(moved.error()));
           status_notice_ = "Saved — undo history did not move to the new path";
           history_deferred_dir_ = undo_dir; // retry on the next save
         } else {
@@ -626,7 +631,7 @@ bool App::service_save() {
       // The anchor (if the write succeeded) is the new base: discarding
       // now moves the journal to the saved bytes, not their predecessor.
       if (auto discarded = editor_.discard_unsaved_history(); !discarded)
-        sdl::log("quit_forget: " + history::message(discarded.error()));
+        log_.warning("quit_forget: " + history::message(discarded.error()));
       quit_requested_ = true;
     } else {
       request_quit();
@@ -657,7 +662,8 @@ void App::finish_save_history(const history::Save_anchor &anchor,
     if (auto attached =
             editor_.relocate_history(history_deferred_dir_, anchor, token);
         !attached) {
-      sdl::log("history attach failed: " + history::message(attached.error()));
+      log_.warning("history attach failed: " +
+                   history::message(attached.error()));
       status_notice_ = "Saved — undo history did not attach to this path";
       return; // retried on the next save
     }
@@ -671,7 +677,7 @@ void App::note_history_error(const std::optional<history::Error> &error) {
   if (!error)
     return;
   // editing still works, only persistence is lost
-  sdl::log("undo history unavailable: " + history::message(*error));
+  log_.warning("undo history unavailable: " + history::message(*error));
   status_notice_ = error->code == history::Error_code::locked
                        ? "Undo history in use by another instance"
                        : "Undo history unavailable — see log";
@@ -1552,7 +1558,8 @@ void App::handle_event(const sdl::Event &event) {
     case keymap::state::Text_input_policy::redirect:
       if (st->on_text_input) {
         if (auto fed = st->on_text_input(event.text); !fed)
-          sdl::log("text input hook failed: " + command::message(fed.error()));
+          log_.warning("text input hook failed: " +
+                       command::message(fed.error()));
       }
       return;
     }
@@ -1717,18 +1724,19 @@ void App::add_command(std::string name, std::string description,
   cmd.category = std::move(category);
   cmd.handler = std::move(handler);
   if (auto added = commands_.register_command(std::move(cmd)); !added)
-    sdl::log("command registration failed: " + command::message(added.error()));
+    log_.error("command registration failed: " +
+               command::message(added.error()));
 }
 
 void App::switch_state_back() {
   if (auto switched = states_.switch_back(); !switched)
-    sdl::log("state switch failed: " +
-             keymap::state::message(switched.error()));
+    log_.warning("state switch failed: " +
+                 keymap::state::message(switched.error()));
 }
 
 void App::switch_state_off() {
   if (auto left = states_.switch_to_none(); !left)
-    sdl::log("state exit failed: " + keymap::state::message(left.error()));
+    log_.warning("state exit failed: " + keymap::state::message(left.error()));
 }
 
 void App::setup_keymap() {
@@ -1874,7 +1882,7 @@ void App::setup_keymap() {
   // -- clipboard -------------------------------------------------------------
   const auto copy_to_clipboard = [this](const std::string &text) {
     if (auto copied = sdl::set_clipboard_text(text); !copied)
-      sdl::log(sdl::message(copied.error()));
+      log_.warning(sdl::message(copied.error()));
   };
   add_command("copy_selection", "Copy the selection to the clipboard",
               "clipboard", [this, copy_to_clipboard] {
@@ -1932,7 +1940,7 @@ void App::setup_keymap() {
           return;
         }
         if (auto discarded = editor_.discard_unsaved_history(); !discarded)
-          sdl::log("quit_forget: " + history::message(discarded.error()));
+          log_.warning("quit_forget: " + history::message(discarded.error()));
         quit_requested_ = true;
       });
   // Esc's base rung: dismiss inward-out — selection, then a status
@@ -1949,8 +1957,8 @@ void App::setup_keymap() {
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
     if (states_.find("mx")) {
       if (auto switched = states_.switch_to("mx"); !switched)
-        sdl::log("mx switch failed: " +
-                 keymap::state::message(switched.error()));
+        log_.warning("mx switch failed: " +
+                     keymap::state::message(switched.error()));
     }
   });
   add_command("exit_state", "Leave the active mode (back to typing)", "app",
@@ -2051,8 +2059,8 @@ void App::setup_keymap() {
     mx_refilter();
   });
   if (auto added = states_.register_state(std::move(mx)); !added)
-    sdl::log("mx state registration failed: " +
-             keymap::state::message(added.error()));
+    log_.error("mx state registration failed: " +
+               keymap::state::message(added.error()));
 
   // -- default bindings: data, loaded with validation -------------------------
   for (const keymap::Default_binding &b : keymap::k_default_bindings) {
@@ -2064,20 +2072,20 @@ void App::setup_keymap() {
     }
     const command::Command *cmd = commands_.find_by_name(b.command);
     if (!km || !cmd) {
-      sdl::log("default binding skipped: layer=" + std::string(b.layer) +
-               " seq=" + std::string(b.seq) +
-               " command=" + std::string(b.command));
+      log_.error("default binding skipped: layer=" + std::string(b.layer) +
+                 " seq=" + std::string(b.seq) +
+                 " command=" + std::string(b.command));
       continue;
     }
     auto seq = key::parse_seq(b.seq);
     if (!seq) {
-      sdl::log("default binding failed: " + std::string(b.seq) + ": " +
-               key::message(seq.error()));
+      log_.error("default binding failed: " + std::string(b.seq) + ": " +
+                 key::message(seq.error()));
       continue;
     }
     if (auto bound = km->bind(*seq, cmd->id); !bound)
-      sdl::log("default binding failed: " + std::string(b.seq) + ": " +
-               keymap::message(bound.error()));
+      log_.error("default binding failed: " + std::string(b.seq) + ": " +
+                 keymap::message(bound.error()));
   }
 
   // the wheel pagers by id: no per-tick name lookups
@@ -2114,7 +2122,7 @@ void App::cancel_pending() {
 
 void App::execute(command::CommandId id) {
   if (auto ran = commands_.execute(id); !ran)
-    sdl::log("command failed: " + command::message(ran.error()));
+    log_.warning("command failed: " + command::message(ran.error()));
   // Motions and edits both end here; keeping the caret in view covers
   // both (a no-op when it never left). View commands own the scroll
   // position themselves — pulling the caret back would undo the scroll
@@ -2263,7 +2271,7 @@ bool App::service_timers() {
   // but the disk copy stopped at the failure point.
   if (!history_error_noted_ && editor_.history_write_failed()) {
     history_error_noted_ = true;
-    sdl::log("undo history write failed; continuing in memory");
+    log_.error("undo history write failed; continuing in memory");
     status_notice_ = "Undo history could not be saved — check disk space";
     dirty = true;
   }
@@ -2319,8 +2327,8 @@ lua::Result<void> App::load_config(const std::string &path) {
     config_ = std::make_unique<lua::Config>(*this);
   auto loaded = config_->load(path);
   if (!loaded)
-    sdl::log("config failed, defaults retained: " +
-             lua::message(loaded.error()));
+    log_.warning("config failed, defaults retained: " +
+                 lua::message(loaded.error()));
   return loaded;
 }
 

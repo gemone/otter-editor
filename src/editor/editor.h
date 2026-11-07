@@ -17,6 +17,10 @@
 #include "history/error.h"
 #include "history/transaction.h"
 
+namespace otter::log {
+class Logger;
+}
+
 namespace otter::history {
 class UndoJournal;
 }
@@ -100,6 +104,8 @@ struct Editor_state {
 };
 
 class Editor {
+  static const otter::log::Logger log_;
+
 public:
   explicit Editor(document::Document &doc);
   ~Editor();

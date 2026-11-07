@@ -13,6 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace otter::log {
+class Logger;
+}
+
 namespace otter::document {
 class Document;
 }
@@ -20,6 +24,8 @@ class Document;
 namespace otter::lsp {
 
 class LspManager {
+  static const otter::log::Logger log_;
+
 public:
   using Transport_factory = std::function<std::unique_ptr<Transport>()>;
 

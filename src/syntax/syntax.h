@@ -16,6 +16,10 @@
 
 #include <tree_sitter/api.h>
 
+namespace otter::log {
+class Logger;
+}
+
 namespace otter::syntax {
 
 enum class Error_code {
@@ -78,6 +82,8 @@ struct Span {
 
 // Incremental parse state for one document.
 class Syntax_engine {
+  static const otter::log::Logger log_;
+
 public:
   Syntax_engine() = default;
   ~Syntax_engine();

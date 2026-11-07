@@ -1,5 +1,6 @@
 #include "syntax/syntax.h"
 
+#include "log/log.h"
 #include "platform/config.h"
 
 // The dynamic-loading path is POSIX-only; Windows builds compile but stay
@@ -14,6 +15,8 @@
 #include <sstream>
 
 namespace otter::syntax {
+
+const otter::log::Logger Syntax_engine::log_;
 
 namespace {
 
@@ -361,13 +364,12 @@ std::pair<std::size_t, std::size_t> Syntax_engine::root_range() const {
 bool Syntax_engine::load_query(std::string_view lang) {
   const auto path = find_runtime_query(lang);
   if (!path) {
-    std::fprintf(stderr, "syntax: no highlight query for %.*s\n",
-                 static_cast<int>(lang.size()), lang.data());
+    log_.warning("syntax: no highlight query for {}", lang);
     return false;
   }
   std::ifstream in(*path);
   if (!in) {
-    std::fprintf(stderr, "syntax: cannot read %s\n", path->c_str());
+    log_.warning("syntax: cannot read {}", path->string());
     return false;
   }
   std::ostringstream buffer;
@@ -380,10 +382,7 @@ bool Syntax_engine::load_query(std::string_view lang) {
                         static_cast<uint32_t>(query_source_.size()),
                         &err_offset, &err_type);
   if (!query_) {
-    std::fprintf(stderr,
-                 "syntax: %.*s highlight query failed (type %d, "
-                 "offset %u)\n",
-                 static_cast<int>(lang.size()), lang.data(),
+    log_.warning("syntax: {} highlight query failed (type {}, offset {})", lang,
                  static_cast<int>(err_type), err_offset);
     return false;
   }

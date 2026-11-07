@@ -4,9 +4,15 @@
 
 #include <memory>
 
+namespace otter::log {
+class Logger;
+}
+
 namespace otter::lsp {
 
 class StdioTransport final : public Transport {
+  static const otter::log::Logger log_;
+
 public:
   StdioTransport();
   ~StdioTransport() override;

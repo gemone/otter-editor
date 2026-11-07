@@ -1,11 +1,15 @@
 #include "render/render.h"
 
+#include "log/log.h"
+
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace otter::render {
+
+const otter::log::Logger TextRenderer::log_;
 
 // Internal to this translation unit: nothing outside names it.
 class FallbackBackend final : public Backend {
@@ -81,18 +85,18 @@ bool TextRenderer::draw_text(float x, float y, std::string_view text,
   if (!text_) {
     auto created = sdl::Text::create(engine_, font_, text);
     if (!created) {
-      sdl::log(sdl::message(created.error()));
+      log_.warning(sdl::message(created.error()));
       return false;
     }
     text_ = std::move(*created);
   } else if (auto updated = text_->set_text(text); !updated) {
-    sdl::log(sdl::message(updated.error()));
+    log_.warning(sdl::message(updated.error()));
     text_.reset(); // recreate on the next frame
     return false;
   }
   if (auto colored = text_->set_color({color.r, color.g, color.b, color.a});
       !colored) {
-    sdl::log(sdl::message(colored.error()));
+    log_.warning(sdl::message(colored.error()));
     return false;
   }
   text_->draw(x, y);

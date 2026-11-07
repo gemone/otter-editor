@@ -1,10 +1,13 @@
 #include "lsp/lsp_client.h"
 
-#include "lsp/log.h"
+#include "log/log.h"
 
+#include <exception>
 #include <utility>
 
 namespace otter::lsp {
+
+const otter::log::Logger LspClient::log_;
 
 namespace {
 
@@ -77,7 +80,7 @@ bool LspClient::start(const std::string &command, std::vector<std::string> args,
       "initialize", initialize_params(root_uri),
       [this](const nlohmann::json &result) {
         if (!result.is_object()) {
-          log_line("initialize failed");
+          log_.warning("initialize failed");
           mark_crashed();
           return;
         }
@@ -136,10 +139,10 @@ void LspClient::tick() {
       if (message)
         handle_message(*message);
       else
-        log_line("dropping a non-JSON frame");
+        log_.warning("dropping a non-JSON frame");
     }
     if (state_ != State::crashed && !transport_->alive()) {
-      log_line("language server exited (code " +
+      log_.warning("language server exited (code " +
                std::to_string(transport_->exit_code()) + ")");
       mark_crashed();
     }
@@ -264,7 +267,7 @@ void LspClient::handle_message(const JsonRpcMessage &message) {
     break;
   }
   case JsonRpcMessage::Kind::invalid:
-    log_line("dropping an invalid JSON-RPC message");
+    log_.warning("dropping an invalid JSON-RPC message");
     break;
   }
 }
@@ -279,7 +282,7 @@ void LspClient::handle_response(const JsonRpcMessage &message) {
   if (message.has_error) {
     if (message.error_code != ErrorCode::RequestCancelled &&
         message.error_code != ErrorCode::ContentModified)
-      log_line(method + " failed: " + message.error_message);
+      log_.warning(method + " failed: " + message.error_message);
     if (handler)
       handler(nlohmann::json());
     return;
@@ -300,8 +303,27 @@ void LspClient::handle_notification(const JsonRpcMessage &message) {
   if (message.method == "window/logMessage" ||
       message.method == "window/showMessage") {
     const auto text = message.params.find("message");
-    if (text != message.params.end() && text->is_string())
-      log_line(text->get<std::string>());
+    if (text == message.params.end() || !text->is_string())
+      return;
+    const std::string &line = text->get<std::string>();
+    // LSP MessageType: 1 Error, 2 Warning, 3 Info, 4 Log.
+    const auto type = message.params.find("type");
+    switch (type != message.params.end() && type->is_number_integer()
+                ? type->get<int>()
+                : 3) {
+    case 1:
+      log_.error(line);
+      break;
+    case 2:
+      log_.warning(line);
+      break;
+    case 4:
+      log_.debug(line);
+      break;
+    default:
+      log_.info(line);
+      break;
+    }
   }
 }
 
@@ -312,7 +334,7 @@ void LspClient::send_notification(std::string method, nlohmann::json params) {
                                   {"method", std::move(method)},
                                   {"params", std::move(params)}};
   if (!transport_->send(message.dump())) {
-    log_line("notification write failed");
+    log_.warning("notification write failed");
     mark_crashed();
   }
 }

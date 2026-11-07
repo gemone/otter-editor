@@ -13,6 +13,10 @@
 
 #include "sdl/sdl.h"
 
+namespace otter::log {
+class Logger;
+}
+
 namespace otter::render {
 
 // Construction failures are the SDL boundary's errors, passed through
@@ -46,6 +50,8 @@ protected:
 };
 
 class TextRenderer {
+  static const otter::log::Logger log_;
+
 public:
   // `fallback_font_paths` (optional, tried in order) cover glyphs the
   // primary font lacks: Unifont for CJK in the BMP, Unifont Upper for

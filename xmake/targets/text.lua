@@ -45,7 +45,7 @@ target("document")
 target("editor")
     set_kind("static")
     set_languages("c++23")
-    add_deps("document", "history")
+    add_deps("document", "history", "log")
     add_files("$(projectdir)/src/editor/*.cpp")
 
 -- Undo journal + linear histories: SDL-free, layered on document + file.
@@ -100,7 +100,7 @@ option_end()
 target("syntax")
     set_kind("static")
     set_languages("c++23")
-    add_deps("document", "platform")
+    add_deps("document", "platform", "log")
     add_options("static-grammars")
     -- runtime lib header + the grammar libs (link info propagates to the
     -- binaries that link syntax; the registry references their symbols)

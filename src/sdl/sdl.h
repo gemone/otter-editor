@@ -21,6 +21,10 @@ struct TTF_Font;
 struct TTF_TextEngine;
 struct TTF_Text;
 
+namespace otter::log {
+class Logger;
+}
+
 namespace otter::sdl {
 
 // The SDL boundary reports failures as values: constructors are private,
@@ -59,8 +63,6 @@ public:
 private:
   Instance() = default;
 };
-
-void log(std::string_view message);
 
 [[nodiscard]] Result<std::string> base_path();
 
@@ -262,6 +264,8 @@ private:
 };
 
 class Font {
+  static const otter::log::Logger log_;
+
 public:
   [[nodiscard]] static Result<Font> create(const std::string &path,
                                            float pixel_size);

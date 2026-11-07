@@ -3,13 +3,15 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
-#include <cstdio>
 #include <string_view>
 #include <utility>
 
 #include "history/undo_journal.h"
+#include "log/log.h"
 
 namespace otter::editor {
+
+const otter::log::Logger Editor::log_;
 
 namespace {
 
@@ -1275,9 +1277,9 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
         static bool warned = false;
         if (!warned) {
           warned = true;
-          std::fprintf(stderr,
-                       "[editor] overlapping edits carry different insert "
-                       "text; keeping the first\n");
+          log_.warning(
+              "[editor] overlapping edits carry different insert text; "
+              "keeping the first");
         }
       }
       run.carets.emplace_back(intent.index, rel);

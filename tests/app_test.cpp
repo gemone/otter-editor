@@ -21,6 +21,7 @@
 #include "sdl/sdl.h"
 #include "string_shadow.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -505,6 +506,22 @@ TEST_CASE("load_file replaces the document and skips the demo seed") {
       app2.load_file(otter::test::temp_path("otter_no_such_file_zz.txt")));
 }
 
+TEST_CASE("an empty file loaded before run is not seeded with the demo text") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_empty_seed.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+  }
+
+  App app;
+  REQUIRE(app.load_file(path)); // main.cpp adopted an empty file
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.document().byte_length() == 0);
+  CHECK_FALSE(app.document().modified());
+}
+
 TEST_CASE("load_file refuses to replace a dirty buffer") {
   REQUIRE(g_dummy_env);
   const std::string path_a = otter::test::temp_path("otter_dirty_load_a.txt");
@@ -557,8 +574,20 @@ TEST_CASE("a failed save keeps the document dirty and the file intact") {
 
   otter::sdl::push_text_input("X"); // dirty
   push_save();                      // C-x C-s: the write fails
-  push_forget();                    // quit, discarding the unsaved edit
+  push_forget();                    // the failed write re-asks, not quits
+  // Once the save has failed the guard re-asks; a quit_forget with no save
+  // in flight then discards the edit and exits.
+  std::atomic<bool> done{false};
+  std::thread reissue([&] {
+    while (!done.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      if (!done.load(std::memory_order_relaxed))
+        push_forget();
+    }
+  });
   REQUIRE(app.run() == 0);
+  done = true;
+  reissue.join();
 
   CHECK(app.document().modified());
   std::string on_disk;
@@ -589,8 +618,20 @@ TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
   otter::sdl::push_text_input("X"); // part of the snapshot
   push_save();                      // starts the background write
   otter::sdl::push_text_input("Y"); // lands after the snapshot
-  push_forget();                    // discard + quit once the save is done
+  push_forget();                    // re-asks: the buffer is not the snapshot
+  // Once the save lands the guard re-asks, so keep issuing quit_forget
+  // until one arrives with no save in flight (the loop is busy until then).
+  std::atomic<bool> done{false};
+  std::thread reissue([&] {
+    while (!done.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      if (!done.load(std::memory_order_relaxed))
+        push_forget();
+    }
+  });
   REQUIRE(app.run() == 0);
+  done = true;
+  reissue.join();
 
   // the buffer kept the later edit; the file holds only the snapshot
   CHECK(full_text(app.document()) == "XYoriginal\n");
@@ -607,6 +648,49 @@ TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
     REQUIRE(reopened.load_file(path));
     CHECK(full_text(reopened.document()) == "Xoriginal\n");
   }
+}
+
+TEST_CASE("an edit made after quit_forget is saved, not lost with the race") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_forget_race.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "base\n";
+  }
+
+  App app;
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_text_input("A"); // part of the sealed snapshot
+  push_save();                      // the background write starts here
+  push_forget();                    // quit_forget names that snapshot
+  // Queued behind the chord above, so it lands while the write is still in
+  // flight: the snapshot cannot carry it. The app must not exit when the
+  // write lands (that would silently lose this edit), so reissue the save
+  // until it carries the edit; the quit then exits once that save is clean.
+  otter::sdl::push_text_input("B");
+  std::atomic<bool> done{false};
+  std::thread reissue([&] {
+    while (!done.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      if (done.load(std::memory_order_relaxed))
+        break;
+      push_save();     // C-x C-s: refused while the previous write runs
+      push_quit_cmd(); // C-x C-c: exits after the reissued save completes
+    }
+  });
+  REQUIRE(app.run() == 0);
+  done = true;
+  reissue.join();
+
+  CHECK(full_text(app.document()) == "ABbase\n");
+  CHECK_FALSE(app.document().modified());
+  std::string on_disk;
+  {
+    std::ifstream in(path, std::ios::binary);
+    std::getline(in, on_disk);
+  }
+  // pre-fix the app quit at the first save's completion: disk held "Abase"
+  CHECK(on_disk == "ABbase");
 }
 
 TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
@@ -960,8 +1044,20 @@ TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
     push_save();
     otter::sdl::push_text_input("junk");
     otter::sdl::push_key(Key::enter); // closes the burst
-    push_forget();                    // M-x quit_forget
+    push_forget(); // M-x quit_forget: re-asks, the burst is past the snapshot
+    // Once the save lands the guard re-asks, so keep issuing quit_forget
+    // until one arrives with no save in flight (the loop is busy until then).
+    std::atomic<bool> done{false};
+    std::thread reissue([&] {
+      while (!done.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        if (!done.load(std::memory_order_relaxed))
+          push_forget();
+      }
+    });
     REQUIRE(app.run() == 0);
+    done = true;
+    reissue.join();
   }
 
   std::string on_disk;

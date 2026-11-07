@@ -356,6 +356,10 @@ private:
   std::optional<Hover_panel> hover_panel_;
   std::uint64_t completion_request_ = 0;
   std::uint64_t hover_request_ = 0;
+  // Bumped whenever the buffer is replaced. Async LSP responses carry the
+  // generation they were requested for; a stale one is dropped instead of
+  // landing in the new document with an anchor from the old one.
+  std::uint64_t document_generation_ = 0;
   // An async LSP response changed UI state: the next service_timers asks
   // for a redraw.
   bool lsp_ui_dirty_ = false;

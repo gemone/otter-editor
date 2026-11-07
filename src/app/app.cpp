@@ -268,7 +268,9 @@ int App::run() {
     lsp_.on_document_changed(doc_);
   });
 
-  if (doc_.byte_length() == 0) {
+  // Seed only a fresh untitled buffer: an empty FILE opened by main() is a
+  // real buffer, and saving it must not write the demo text into it.
+  if (doc_.byte_length() == 0 && !session_.has_path()) {
     doc_.insert(0,
                 "Otter — an SDL3 code editor in the making.\n"
                 "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
@@ -403,6 +405,14 @@ bool App::load_file(const std::string &path) {
   } else {
     doc_.set_text(content);
   }
+  // Requests for the old buffer may still be in flight; their responses
+  // carry the old anchor and must not reach the new document. The panels
+  // belong to the old buffer too.
+  ++document_generation_;
+  completion_panel_.reset();
+  hover_panel_.reset();
+  completion_request_ = 0;
+  hover_request_ = 0;
   // The old document released its mapping with the buffer swap; a file an
   // earlier save renamed aside can now be removed (stale ones too).
   try_remove_aside();
@@ -633,11 +643,19 @@ bool App::service_save() {
     quit_after_save_ = false;
     if (quit_forget_after_save_) {
       quit_forget_after_save_ = false;
-      // The anchor (if the write succeeded) is the new base: discarding
-      // now moves the journal to the saved bytes, not their predecessor.
-      if (auto discarded = editor_.discard_unsaved_history(); !discarded)
-        log_.warning("quit_forget: " + history::message(discarded.error()));
-      quit_requested_ = true;
+      // quit_forget named the snapshot the worker is writing, not the edits
+      // that landed after it (or a failed write, which saved nothing).
+      // Discarding now would lose those silently, so re-ask through the
+      // normal unsaved guard.
+      if (!outcome->written || doc_.revision() != revision) {
+        request_quit();
+      } else {
+        // The anchor (if the write succeeded) is the new base: discarding
+        // now moves the journal to the saved bytes, not their predecessor.
+        if (auto discarded = editor_.discard_unsaved_history(); !discarded)
+          log_.warning("quit_forget: " + history::message(discarded.error()));
+        quit_requested_ = true;
+      }
     } else {
       request_quit();
     }
@@ -1138,9 +1156,15 @@ void App::lsp_request_completion() {
       {"position", {{"line", pos.line}, {"character", pos.character}}},
       {"context", {{"triggerKind", 1}}},
   };
+  const std::uint64_t generation = document_generation_;
   completion_request_ = client->request(
       "textDocument/completion", params,
-      [this, start](const nlohmann::json &result) {
+      [this, start, caret, generation](const nlohmann::json &result) {
+        // A response for a replaced buffer, or one whose caret moved while
+        // the request was in flight, would replace the wrong bytes.
+        if (generation != document_generation_ ||
+            editor_.cursor().byte_offset(doc_) != caret)
+          return;
         completion_request_ = 0;
         auto items = lsp::parse_completion_items(result);
         if (items.empty()) {
@@ -1188,9 +1212,12 @@ void App::lsp_goto_definition() {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
   };
+  const std::uint64_t generation = document_generation_;
   client->request(
       "textDocument/definition", params,
-      [this, uri](const nlohmann::json &result) {
+      [this, uri, generation](const nlohmann::json &result) {
+        if (generation != document_generation_)
+          return; // the buffer was replaced while the request ran
         std::string target;
         lsp::Position start;
         lsp::Position end;
@@ -1299,9 +1326,12 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
   };
   if (hover_request_ != 0)
     client->cancel(hover_request_);
+  const std::uint64_t generation = document_generation_;
   hover_request_ = client->request(
       "textDocument/hover", params,
-      [this, x, y](const nlohmann::json &result) {
+      [this, x, y, generation](const nlohmann::json &result) {
+        if (generation != document_generation_)
+          return; // the buffer was replaced while the request ran
         hover_request_ = 0;
         const auto contents = result.find("contents");
         const std::string text = contents == result.end()

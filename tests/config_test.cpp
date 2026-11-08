@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include "app/app.h"
+#include "document/property.h"
 #include "env_helper.h"
 #include "key/key.h"
 #include "key_helpers.h"
@@ -15,6 +16,7 @@
 #include "script/script.h"
 #include "sdl/sdl.h"
 
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -50,6 +52,39 @@ void push_alt_x() {
   otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
   if (otter::sdl::composes_alt())
     otter::sdl::push_text_input("≈");
+}
+
+// The face name (a script rule style name) at one byte of a rule tree.
+std::string face_at(const otter::document::PropertyIntervalTree &tree,
+                    std::size_t byte) {
+  const otter::document::PropertyMap props = tree.props_at(byte);
+  const auto it = props.find("face");
+  if (it == props.end())
+    return "";
+  if (const auto *name = std::get_if<std::string>(&it->second))
+    return *name;
+  return "";
+}
+
+// Load the built-in Lua assets shipped next to this binary (the loader's
+// built-in phase) and return their directory.
+std::filesystem::path load_builtin_assets(App &app) {
+  const auto exe_dir = otter::platform::executable_dir();
+  REQUIRE_FALSE(exe_dir.empty());
+  app.script()->loader()->load_all(exe_dir.string() + "/");
+  return exe_dir;
+}
+
+// Run one rule pass over the whole focused document.
+otter::document::PropertyIntervalTree rule_pass(App &app) {
+  otter::document::PropertyIntervalTree tree;
+  app.script()->run_visible_rules(app.document(), 0,
+                                  app.document().byte_length(), tree);
+  return tree;
+}
+
+std::string document_text(App &app) {
+  return app.document().text_in_range(0, app.document().byte_length());
 }
 
 } // namespace
@@ -415,6 +450,127 @@ otter.command.execute("insert_tab")
   CHECK(app.document().line_at(2) == "end");
 }
 
+// The built-in markdown mode (modes/markdown.lua): the rules attach to
+// *.md documents and the mode's checkbox command edits the caret's line.
+TEST_CASE("the built-in markdown mode highlights and toggles checkboxes") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const auto exe_dir = load_builtin_assets(app);
+  REQUIRE(std::filesystem::exists(exe_dir / "modes" / "markdown.lua"));
+
+  const std::string path = otter::test::temp_path("otter_markdown_demo.md");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "# Title\n";
+  }
+  app.script()->on_document_opened(app.document(), path);
+  REQUIRE(app.script()->mode_manager()->mode_def("markdown") != nullptr);
+  REQUIRE_FALSE(
+      app.script()->mode_manager()->mode_stack(app.document()).empty());
+  CHECK(app.script()->mode_manager()->mode_stack(app.document()).front() ==
+        "markdown");
+
+  app.document().insert(
+      0, "# Title\n**bold** *it* `code` [link](url)\n- [ ] task\n");
+  const auto tree = rule_pass(app);
+  const std::string text = document_text(app);
+  // "#" is a keyword, the title a type, and every inline construct its
+  // rule face; the unchecked box is a constant.
+  CHECK(face_at(tree, text.find('#')) == "keyword");
+  CHECK(face_at(tree, text.find("Title")) == "type");
+  CHECK(face_at(tree, text.find("bold")) == "type");
+  CHECK(face_at(tree, text.find("*it*") + 1) == "operator");
+  CHECK(face_at(tree, text.find("code")) == "string");
+  CHECK(face_at(tree, text.find("link")) == "function");
+  CHECK(face_at(tree, text.find("url")) == "string");
+  CHECK(face_at(tree, text.find("[ ]")) == "constant");
+
+  // The mode command toggles the box on the caret's line (0 with no
+  // selection).
+  app.document().erase(0, app.document().byte_length());
+  app.document().insert(0, "- [ ] task\n");
+  const std::string cfg = write_config(
+      "markdown_toggle",
+      R"lua(otter.command.execute("markdown-toggle-checkbox"))lua");
+  REQUIRE(app.load_config(cfg));
+  CHECK(app.document().line_at(0) == "- [x] task");
+}
+
+// The command-line file is opened before run() loads the built-in assets,
+// so its first mode selection sees an empty extension table. Once the
+// assets land, notify_open_documents re-runs the open flow and the file
+// picks up its major mode (and therefore its highlight rules).
+TEST_CASE("a file opened before the built-in assets selects its mode") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const std::string path = otter::test::temp_path("otter_cli_demo.md");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "# Title\n";
+  }
+  // main()'s order: open the file first, load the assets afterwards.
+  app.script()->on_document_opened(app.document(), path);
+  CHECK(app.script()->mode_manager()->mode_stack(app.document()).empty());
+
+  const auto exe_dir = load_builtin_assets(app);
+  REQUIRE(std::filesystem::exists(exe_dir / "modes" / "markdown.lua"));
+  app.script()->notify_open_documents();
+  REQUIRE_FALSE(
+      app.script()->mode_manager()->mode_stack(app.document()).empty());
+  CHECK(app.script()->mode_manager()->mode_stack(app.document()).front() ==
+        "markdown");
+
+  app.document().erase(0, app.document().byte_length());
+  app.document().insert(0, "# Title\n");
+  const auto tree = rule_pass(app);
+  const std::string text = document_text(app);
+  CHECK(face_at(tree, text.find('#')) == "keyword");
+  CHECK(face_at(tree, text.find("Title")) == "type");
+}
+
+// The built-in org mode (modes/org.lua): headline faces plus the TODO
+// cycle command (none -> TODO -> NEXT -> DONE -> none).
+TEST_CASE("the built-in org mode highlights headlines and cycles keywords") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const auto exe_dir = load_builtin_assets(app);
+  REQUIRE(std::filesystem::exists(exe_dir / "modes" / "org.lua"));
+
+  const std::string path = otter::test::temp_path("otter_org_demo.org");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "* TODO first\n";
+  }
+  app.script()->on_document_opened(app.document(), path);
+  REQUIRE(app.script()->mode_manager()->mode_def("org") != nullptr);
+
+  app.document().insert(
+      0,
+      "* TODO first\n* /italic/ and =code= line\n#+TITLE: Demo\n- [ ] task\n");
+  const auto tree = rule_pass(app);
+  const std::string text = document_text(app);
+  CHECK(face_at(tree, text.find('*')) == "keyword"); // the headline star
+  CHECK(face_at(tree, text.find("TODO")) == "constant");
+  CHECK(face_at(tree, text.find("first")) == "type");
+  CHECK(face_at(tree, text.find("italic")) == "operator");
+  CHECK(face_at(tree, text.find("code")) == "string");
+  CHECK(face_at(tree, text.find("TITLE")) == "keyword");
+  CHECK(face_at(tree, text.find("[ ]")) == "constant");
+
+  app.document().erase(0, app.document().byte_length());
+  app.document().insert(0, "* TODO first\n");
+  const std::string cfg = write_config(
+      "org_cycle", R"lua(otter.command.execute("org-todo-cycle"))lua");
+  REQUIRE(app.load_config(cfg));
+  CHECK(app.document().line_at(0) == "* NEXT first");
+
+  // The caret stays on line 0, so the same command keeps cycling.
+  REQUIRE(app.load_config(cfg));
+  CHECK(app.document().line_at(0) == "* DONE first");
+  REQUIRE(app.load_config(cfg));
+  CHECK(app.document().line_at(0) == "* first");
+}
+
 // The init.lua failure fallback (ruling 1, the batch-A skipped point):
 // a broken init.lua rolls back and the loader re-asserts the shipped
 // Lua twin of the C++ default keymap. The shipped asset sits next to
@@ -716,5 +872,79 @@ otter.keymap.bind({ reload_key = "reload_bump" })
 
   // Leave the dummy env's escapes in force for the later cases.
   otter::test::unset_env_var("OTTER_CONFIG");
+  otter::test::unset_env_var("OTTER_CONFIG_DIR");
+}
+
+// The shipped examples/ tree is demo material AND the end-to-end probe of
+// the plugin story: the lazy `for` plugin must load when its file opens,
+// attach the new major to the ALREADY-OPEN buffer, register the command
+// its mode keys reference, and the mode key must resolve to it. Kept as a
+// test so the examples cannot drift from the API again.
+TEST_CASE("the shipped example config drives a .todo buffer end to end") {
+  REQUIRE(g_dummy_env);
+  const std::filesystem::path examples =
+      otter::platform::executable_dir() / "examples";
+  REQUIRE(std::filesystem::exists(examples / "init.lua"));
+  otter::test::set_env_var("OTTER_CONFIG_DIR", examples.string().c_str());
+  otter::test::unset_env_var("OTTER_CONFIG");
+  otter::test::unset_env_var("OTTER_NO_CONFIG");
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1"); // built-ins out of the way
+
+  // The App constructor brings the script engine up; no window or event
+  // loop is needed for this contract, so the load sequence runs directly.
+  App app;
+  REQUIRE(app.script() != nullptr);
+  REQUIRE(app.script()->loader() != nullptr);
+  app.script()->loader()->load_all("");
+
+  // The config half: its Lua command and base binding are live, and the
+  // todo plugin is probed into the pending table (not run yet).
+  REQUIRE(app.commands().find_by_name("insert-timestamp") != nullptr);
+  CHECK(bound_command(app, "<leader> w") == "save_file");
+  CHECK(app.script()->loader()->pending_count() == 1);
+
+  const std::string path = otter::test::temp_path("otter_examples_demo.todo");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "- [ ] first\n- [x] second\n";
+  }
+  REQUIRE(app.load_file(path));
+  // The open enqueued the lazy plugin; one tick loads it and re-attaches
+  // the open buffer to the major it just registered.
+  app.script()->tick();
+  const auto *state = app.script()->mode_manager()->state_for(app.document());
+  REQUIRE(state != nullptr);
+  CHECK(state->major == "todo");
+
+  const otter::script::ModeDef *def =
+      app.script()->mode_manager()->mode_def("todo");
+  REQUIRE(def != nullptr);
+  REQUIRE(def->keymap() != nullptr);
+  const auto bound = def->keymap()->lookup(otter::test::seq_of("<leader> t t"));
+  REQUIRE(bound.has_value());
+  const otter::command::Command *toggle = app.commands().get(*bound);
+  REQUIRE(toggle != nullptr);
+  CHECK(toggle->name == "todo-toggle");
+
+  // The rule half: the mode setup registered it and the render pass turns
+  // both checkboxes into spans with the built-in theme faces.
+  otter::document::PropertyIntervalTree tree;
+  app.script()->run_visible_rules(app.document(), 0,
+                                  app.document().byte_length(), tree);
+  const auto spans = tree.query(0, app.document().byte_length());
+  REQUIRE(spans.size() == 2);
+  CHECK(spans[0].start_byte == 0);
+  CHECK(spans[0].end_byte == 5);
+  CHECK(spans[1].start_byte == 12);
+  CHECK(spans[1].end_byte == 17);
+  CHECK(face_at(tree, spans[0].start_byte) == "constant");
+
+  // The command itself edits the caret line — the example's behaviour,
+  // not a stub (the lazy load registered the handler before this call).
+  REQUIRE(app.commands().execute(*bound));
+  CHECK(app.document().line_at(0) == "- [x] first");
+
+  // Leave the dummy env's escapes in force for the later cases.
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
   otter::test::unset_env_var("OTTER_CONFIG_DIR");
 }

@@ -5,7 +5,7 @@
 
 -- -- keys ------------------------------------------------------------------
 -- Bind into the base layer (state and mode layers outrank it).
-otter.keymap.bind("<leader>w", "save_file")
+otter.keymap.bind("<leader> w", "save_file")
 otter.keymap.bind("ctrl-alt-n", "insert_newline")
 
 -- A command written in Lua, searchable in M-x.
@@ -18,7 +18,7 @@ otter.command.register("insert-timestamp", {
     doc:insert(off, os.date("%Y-%m-%d %H:%M") .. " ")
   end,
 })
-otter.keymap.bind("<leader>t", "insert-timestamp")
+otter.keymap.bind("<leader> t", "insert-timestamp")
 
 -- -- hooks -----------------------------------------------------------------
 -- One-shot per-frame merged events take no arguments.

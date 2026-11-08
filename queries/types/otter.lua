@@ -380,7 +380,7 @@ function otter.properties.add(start, finish, face, rule_name) end
 -- otter.rules: read-only render rules (rulings 2/3).
 
 ---@param name string
----@param spec table -- {match = function, apply = function, scope = "line"|"buffer", language = string|{}?, modes = string|{}?, order = integer?}
+---@param spec table -- {match = fun(text: string): iterator|true|nil, apply = fun(m: any, line_start: integer, rule_name: string, text: string), scope = "line"|"buffer", language = string|{}?, modes = string|{}?, order = integer?}
 function otter.rules.register(name, spec) end
 
 ---@param name string

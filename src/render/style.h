@@ -4,9 +4,9 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace otter::render {
@@ -32,7 +32,9 @@ public:
   // Out-of-range ids fall back to the default style.
   const Style &get(std::uint32_t id) const;
 
-  // kDefaultStyleId when unknown.
+  // kDefaultStyleId when unknown. Transparent lookup: the renderer's
+  // per-span face resolution passes a string_view without building a
+  // temporary std::string.
   std::uint32_t find(std::string_view name) const;
 
   // Keeps the default style, drops every named one.
@@ -40,7 +42,10 @@ public:
 
 private:
   std::vector<Style> styles_{Style{}};
-  std::unordered_map<std::string, std::uint32_t> name_to_id_;
+  // std::less<> makes find/define accept a string_view directly (no
+  // per-lookup temporary); the table holds a dozen names, so the tree's
+  // log n is irrelevant.
+  std::map<std::string, std::uint32_t, std::less<>> name_to_id_;
 };
 
 } // namespace otter::render

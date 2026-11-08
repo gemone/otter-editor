@@ -2111,9 +2111,11 @@ TEST_CASE("load_file turns old doc objects inert and re-opens the engine") {
   sol::protected_function_result dead =
       view.safe_script("return D:line(0)", sol::script_pass_on_error);
   REQUIRE_FALSE(dead.valid());
-  CHECK(
-      std::string(sol::error(dead).what()).find("doc object has no document") !=
-      std::string::npos);
+  // Copy-initialize the error (MSVC rejects the functional cast: the
+  // result converts to several sol::error constructors).
+  const sol::error dead_error = dead;
+  CHECK(std::string(dead_error.what()).find("doc object has no document") !=
+        std::string::npos);
   sol::protected_function_result fresh =
       view.safe_script("return otter.buffer.line_count()");
   REQUIRE(fresh.valid());
@@ -2175,6 +2177,7 @@ TEST_CASE("pending owner: a mode-layer sequence feeds only its owner") {
   App app;
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
+    BASE_G = 0
     otter.mode.define("probe", {
       extensions = {".txt"},
       keys = { g = { g = "move_doc_start" } },

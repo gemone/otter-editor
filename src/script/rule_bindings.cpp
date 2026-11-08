@@ -69,10 +69,13 @@ RuleDef rule_def_from_spec(const std::string &name, const sol::table &spec) {
 // The execution loop (spec §1): forward line iteration over the focused
 // buffer, rules in registry order, each match handed to apply with the
 // line's start byte (plus the rule's name as an extra argument, so spans
-// land attributed without the rule author naming themselves). A failed
-// match, a broken iterator or a failing apply is reported through
-// rule_error and the loop continues; the whole chunk runs under the C++
-// driver's 50 ms budget, so a runaway rule cannot outlive its frame.
+// land attributed without the rule author naming themselves). `match` may
+// answer an iterator (apply per yielded value) or plain `true` (apply
+// once for the line); every apply also receives the line text, so a rule
+// never re-reads the buffer it just matched. A failed match, a broken
+// iterator or a failing apply is reported through rule_error and the loop
+// continues; the whole chunk runs under the C++ driver's 50 ms budget, so
+// a runaway rule cannot outlive its frame.
 // Every payload goes through tostring first: rule_error's detail is a
 // bound std::string, and a raw non-string error value (a bare error(),
 // a number, a table) would raise a SECOND error at the call site — the
@@ -94,11 +97,17 @@ function otter._internal.run_all_rules(first_byte, last_byte)
       local matched, iter = pcall(rule.match, text)
       if not matched then
         report(rule, "match", iter)
+      elseif iter == true then
+        local applied, apply_err =
+            pcall(rule.apply, nil, line_start, rule.name, text)
+        if not applied then
+          report(rule, "apply", apply_err)
+        end
       elseif iter ~= nil then
         local ok, iter_err = pcall(function()
           for m in iter do
             local applied, apply_err =
-                pcall(rule.apply, m, line_start, rule.name)
+                pcall(rule.apply, m, line_start, rule.name, text)
             if not applied then
               report(rule, "apply", apply_err)
             end

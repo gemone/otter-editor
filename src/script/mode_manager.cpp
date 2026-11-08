@@ -88,6 +88,11 @@ const ModeDef *ModeManager::mode_def(const std::string &name) const {
   return it == modes_.end() ? nullptr : &it->second;
 }
 
+std::string ModeManager::major_for_path(const std::string &path) const {
+  const auto it = ext_to_major_.find(normalized_extension(path));
+  return it == ext_to_major_.end() ? std::string() : it->second;
+}
+
 std::vector<Mode_snapshot> ModeManager::snapshot() const {
   std::vector<Mode_snapshot> rows;
   rows.reserve(modes_.size());
@@ -174,14 +179,16 @@ void ModeManager::on_document_opened(document::Document &doc,
   DocModeState &state = doc_states_[&doc];
   state.minors.clear();
 
-  const auto it = ext_to_major_.find(normalized_extension(path));
-  if (it == ext_to_major_.end()) {
+  // One extension→major resolution, shared with the engine's predicate
+  // (major_for_path) so the two can never disagree.
+  const std::string major = major_for_path(path);
+  if (major.empty()) {
     // Ruling 11: unknown extension = no major, empty stack; the
     // auto_enable pass belongs to a mode stack and is skipped.
     state.major.clear();
     return;
   }
-  state.major = it->second;
+  state.major = major;
   if (const ModeDef *major = mode_def(state.major))
     run_lifecycle("setup", *major, major->setup);
   run_auto_enable(doc);

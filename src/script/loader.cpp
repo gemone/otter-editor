@@ -245,11 +245,12 @@ bool ScriptLoader::note_keys_trigger(const key::Key &key) {
   return queued;
 }
 
-void ScriptLoader::drain() {
+bool ScriptLoader::drain() {
   if (draining_)
-    return; // a nested call re-enters from a plugin body; the outer
-            // loop keeps going until the queue is empty
+    return false; // a nested call re-enters from a plugin body; the
+                  // outer loop keeps going until the queue is empty
   draining_ = true;
+  bool loaded_any = false;
   while (!queue_.empty()) {
     // The next request is the smallest (priority, name) pair: ruling
     // 16's eager order and same-event trigger order. Stale names (no
@@ -269,9 +270,11 @@ void ScriptLoader::drain() {
     queue_.erase(best);
     if (loaded_.contains(request.name) || !pending_.contains(request.name))
       continue;
-    (void)load_pending(request.name);
+    if (load_pending(request.name))
+      loaded_any = true;
   }
   draining_ = false;
+  return loaded_any;
 }
 
 bool ScriptLoader::request_load(const std::string &name) {

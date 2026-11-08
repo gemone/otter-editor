@@ -255,8 +255,9 @@ fs::path grammar_fixture() {
 // this box even carries a 32-bit /usr/lib/libm.so.6).
 std::optional<fs::path> system_library() {
 #ifdef _WIN32
-  return fs::path(
-      "kernel32.dll"); // bare names resolve through the search order
+  // kernel32 does not export C-runtime names; msvcrt does (and always
+  // ships with Windows).
+  return fs::path("msvcrt.dll");
 #elif defined(__APPLE__)
   return fs::path("/usr/lib/libSystem.B.dylib");
 #else
@@ -274,7 +275,7 @@ TEST_CASE("Dynamic_library opens a system library and resolves symbols") {
   }
   otter::platform::Dynamic_library lib;
   REQUIRE(lib.open(*library).has_value());
-  // strlen lives in libc; kernel32 exports GetProcAddress-able symbols.
+  // strlen lives in the C runtime on every platform (msvcrt on Windows).
   void *sym = lib.symbol("strlen");
   REQUIRE(sym != nullptr);
   const auto strlen_fn = reinterpret_cast<std::size_t (*)(const char *)>(sym);
@@ -317,8 +318,14 @@ TEST_CASE("find_c_compiler probes CC first and the fallback chain after") {
   CHECK(otter::platform::message(probe.error()).find("CC is set") !=
         std::string::npos);
 
-  // CC pointing at a real program resolves it directly.
-  restore(saved_cc.empty() ? "cc" : saved_cc);
+  // CC pointing at a real program resolves it directly. Windows has no
+  // "cc"; the toolchain there is clang (ruling 12's fallback chain).
+#ifdef _WIN32
+  const char *kRealCompiler = "clang";
+#else
+  const char *kRealCompiler = "cc";
+#endif
+  restore(saved_cc.empty() ? kRealCompiler : saved_cc);
   probe = otter::platform::find_c_compiler();
   REQUIRE(probe.has_value());
   CHECK(probe->found());
@@ -357,6 +364,7 @@ TEST_CASE("compile_shared_lib builds the fixture grammar") {
 
 TEST_CASE("compile_shared_lib reports a failing compile") {
   const std::string dir = otter::test::fresh_temp_dir("otter_toolchain_bad");
+  fs::create_directories(dir); // fresh_temp_dir only clears the path
   const fs::path bad = fs::path(dir) / "broken.c";
   {
     std::ofstream out(bad, std::ios::binary);
@@ -365,8 +373,8 @@ TEST_CASE("compile_shared_lib reports a failing compile") {
   const auto built =
       otter::platform::compile_shared_lib(fs::path(dir) / "out.so", {bad}, {});
   REQUIRE_FALSE(built.has_value());
-  CHECK(otter::platform::message(built.error()).find("exited") !=
-        std::string::npos);
+  const std::string why = otter::platform::message(built.error());
+  CHECK_MESSAGE(why.find("exited") != std::string::npos, why);
   fs::remove_all(dir);
 }
 

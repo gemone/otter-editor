@@ -1,22 +1,22 @@
 -- Test binaries (one per suite) and the rope micro-benchmark.
 
--- The runtime-grammar compile fixture (the vendored hosts grammar): copied
--- next to the test binary so the tests resolve it through
--- platform::executable_dir()/grammar_fixtures/hosts.
-local function ship_grammar_fixture(target)
+-- Asset shipping: xmake keeps only ONE after_build script per target (a
+-- later after_build() replaces the earlier one), so a target that needs
+-- several asset sets ships them from a single closure. The hook body
+-- calls os/import directly: xmake runs the hook in a sandboxed
+-- environment, where helper-function calls are not reliably available.
+local function ship_assets(target, lua, grammar)
     after_build(function (target)
-        os.cp("$(projectdir)/tests/fixtures/grammars", target:targetdir() .. "/grammar_fixtures")
-    end)
-end
-
--- The built-in Lua assets, next to binaries whose tests exercise the
--- loader's built-in phase (test_app: App::run loads them) or read the
--- LuaLS meta for the manifest consistency check (test_script,
--- test_config: test_config's App::run flows also load the fallback
--- keymap asset).
-local function ship_lua_assets(target)
-    after_build(function (target)
-        import("lua_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship(target)
+        if grammar then
+            -- The runtime-grammar compile fixture (the vendored hosts
+            -- grammar), resolved through executable_dir()/grammar_fixtures.
+            os.cp("$(projectdir)/tests/fixtures/grammars", target:targetdir() .. "/grammar_fixtures")
+        end
+        if lua then
+            -- The built-in Lua assets: the loader's built-in phase and
+            -- the LuaLS meta the manifest consistency test reads.
+            import("lua_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship(target)
+        end
     end)
 end
 
@@ -39,12 +39,12 @@ otter_test("document", "document")
 otter_test("property", "document")
 otter_test("render", {"render", "document"})
 otter_test("lsp", {"lsp", "document"})
-ship_lua_assets(target("test_lsp"))
+ship_assets(target("test_lsp"), true, false)
 otter_test("file", "file")
 -- The platform suite drives compile_shared_lib, whose implementation
 -- compiles into the process target (see platform.lua).
 otter_test("platform", {"platform", "process"})
-ship_grammar_fixture(target("test_platform"))
+ship_assets(target("test_platform"), false, true)
 otter_test("command", "command")
 otter_test("key", "key")
 otter_test("alias", "key")
@@ -87,7 +87,16 @@ target("test_config")
     add_packages("doctest", "lua", "sol2")
     add_files("$(projectdir)/tests/config_test.cpp")
     add_tests("config")
-    ship_lua_assets(target("test_config"))
+    -- One after_build for both asset sets: the built-in Lua assets the
+    -- loader phase reads, plus the shipped example config the end-to-end
+    -- example test loads.
+    after_build(function (target)
+        import("lua_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship(target)
+        -- Replace wholesale: os.cp would nest a second examples/ inside
+        -- the existing one.
+        os.rm(target:targetdir() .. "/examples")
+        os.cp("$(projectdir)/examples", target:targetdir() .. "/examples")
+    end)
     on_config(function (target)
         -- same workaround as the app target: sol2's compat header
         -- includes <lua/lauxlib.h>, which lives one level up
@@ -125,8 +134,8 @@ target("test_script")
     add_files("$(projectdir)/src/script/*.cpp")
     add_files("$(projectdir)/tests/script_test.cpp")
     add_tests("script")
-    ship_grammar_fixture()
-    ship_lua_assets(target("test_script"))
+    -- The grammar fixture and the built-in Lua assets (see ship_assets).
+    ship_assets(target("test_script"), true, true)
     on_config(function (target)
         -- same workaround as the app target: sol2's compat header
         -- includes <lua/lauxlib.h>, which lives one level up
@@ -149,7 +158,7 @@ target("test_app")
     add_tests("app")
     after_build(function (target)
         os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
-        ship_lua_assets(target)
+        import("lua_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship(target)
         import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
     end)
     on_config(function (target)

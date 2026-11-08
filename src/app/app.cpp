@@ -373,6 +373,10 @@ int App::run() {
     else
       log_.warning(sdl::message(base.error()));
     script_->loader()->load_all(builtin_dir);
+    // The startup file opened before this scan, so its `for` trigger ran
+    // against an empty pending table; re-evaluate it (and any document
+    // opened through the App earlier) now that plugins are known.
+    script_->notify_open_documents();
   }
   // Re-apply the startup theme AFTER the load sequence: the config may
   // register on_theme_changed, and the re-application is idempotent —
@@ -1068,7 +1072,8 @@ void App::draw() {
     const std::size_t ls = viewport_.line_offset(first_line + i);
     const std::size_t le = ls + text.size();
     const auto line_props = properties.query(ls, le);
-    const auto segments = render::build_segments(text, ls, line_props);
+    const auto segments =
+        render::build_segments(text, ls, line_props, &applied_theme_.styles);
 
     // line number, right-aligned in the gutter; the caret's line is
     // brighter so the gutter and the current-line band echo each other

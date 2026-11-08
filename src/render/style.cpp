@@ -3,8 +3,7 @@
 namespace otter::render {
 
 std::uint32_t StyleTable::define(std::string_view name, Style style) {
-  if (const auto it = name_to_id_.find(std::string(name));
-      it != name_to_id_.end()) {
+  if (const auto it = name_to_id_.find(name); it != name_to_id_.end()) {
     styles_[it->second] = style;
     return it->second;
   }
@@ -21,7 +20,7 @@ const Style &StyleTable::get(std::uint32_t id) const {
 }
 
 std::uint32_t StyleTable::find(std::string_view name) const {
-  const auto it = name_to_id_.find(std::string(name));
+  const auto it = name_to_id_.find(name);
   return it == name_to_id_.end() ? kDefaultStyleId : it->second;
 }
 

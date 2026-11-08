@@ -118,8 +118,10 @@ public:
   // Drain the load queue: smallest priority first, ties by name; a
   // failing plugin is skipped (logged), the rest still load. Safe to
   // call re-entrantly (a nested call returns immediately; the outer
-  // loop keeps going until the queue is empty).
-  void drain();
+  // loop keeps going until the queue is empty). True when at least one
+  // plugin loaded: a lazy `for` load can register the major a document
+  // that is ALREADY open needs (the engine re-evaluates its stack then).
+  bool drain();
 
   // The user escape hatch (ruling 16): load a pending plugin right
   // now. False when no such plugin is pending (or it fails).

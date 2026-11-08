@@ -87,8 +87,8 @@ void ScriptEngine::tick() {
     return;
   // The load queue drains every frame; a trigger enqueued since the
   // last tick loads here. Mergeable hooks fire once per tick.
-  if (loader_ != nullptr)
-    loader_->drain();
+  if (loader_ != nullptr && loader_->drain())
+    reconcile_open_documents();
   hooks_.tick_pending();
   // Finished grammar compile jobs land here: the registry insert and the
   // on_language_loaded emission (or the failure notice) run on the main
@@ -124,6 +124,49 @@ void ScriptEngine::tick() {
       memory_.disable();
     }
     break;
+  }
+}
+
+void ScriptEngine::reconcile_open_documents() {
+  if (modes_ == nullptr)
+    return;
+  // A document opened while its mode did not exist yet — the file main()
+  // opens before run() loads the built-in assets, or one opened before a
+  // lazy `for` plugin registered the mode — still has an empty stack and
+  // every language-filtered rule stays silent. Re-run the open flow now
+  // that the extension table can resolve it; on_document_opened attaches
+  // the major, runs its setup and re-notes the `for` triggers. A document
+  // with a major (or of manual minors) is left alone, and an absent state
+  // (after reload() clears the mode manager) counts as empty.
+  for (const auto &[doc, path] : doc_paths_) {
+    if (doc == nullptr)
+      continue;
+    const DocModeState *state = modes_->state_for(*doc);
+    if (state != nullptr && (!state->major.empty() || !state->minors.empty()))
+      continue;
+    if (modes_->major_for_path(path).empty())
+      continue;
+    on_document_opened(const_cast<document::Document &>(*doc), path);
+  }
+}
+
+void ScriptEngine::notify_open_documents() {
+  if (loader_ == nullptr)
+    return;
+  reconcile_open_documents();
+  // The load sequence re-scans the plugin table, so every open document
+  // re-evaluates its `for` triggers against the fresh pending entries —
+  // including the documents reconcile just attached (their triggers
+  // would otherwise only fire on the next open).
+  for (const auto &[doc, path] : doc_paths_) {
+    if (doc == nullptr)
+      continue;
+    std::string major;
+    if (modes_ != nullptr) {
+      if (const auto *state = modes_->state_for(*doc))
+        major = state->major;
+    }
+    loader_->note_for_triggers(path, major);
   }
 }
 
@@ -380,8 +423,12 @@ void ScriptEngine::reload() {
   // tracker. warned_ stays as well: the 256 MiB warning fires once per
   // session (ruling 10).
   memory_.reset_latches();
-  if (loader_ != nullptr)
+  if (loader_ != nullptr) {
     loader_->load_all(loader_->builtin_dir());
+    // Documents stay open across a reload; their `for` triggers must be
+    // re-evaluated against the rebuilt pending table.
+    notify_open_documents();
+  }
 }
 
 } // namespace otter::script

@@ -20,8 +20,10 @@ Result<void> Dynamic_library::open(const std::filesystem::path &path) {
   // A replace-open: the old handle goes first so a failing open cannot
   // leave two handles behind.
   close();
-  handle_ = reinterpret_cast<void *>(
-      static_cast<std::intptr_t>(::LoadLibraryW(path.c_str())));
+  // HMODULE is a pointer type under STRICT (the SDK default): cast it
+  // straight to void* — pointer-to-integer static_cast does not compile
+  // under MSVC.
+  handle_ = reinterpret_cast<void *>(::LoadLibraryW(path.c_str()));
   if (handle_ == nullptr)
     return std::unexpected(
         Error{Error_code::library, path, static_cast<int>(::GetLastError())});

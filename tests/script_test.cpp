@@ -1086,10 +1086,10 @@ TEST_CASE("hook bindings register, emit and stop on boolean false") {
     end)
   )lua");
 
-  CHECK(script_value<bool>(fx.engine, "return otter.hook.emit('on_ping', 'a')"));
-  CHECK(script_value<std::string>(fx.engine,
-                                  "return otter.config.get('seen', '')") ==
-        "a!");
+  CHECK(
+      script_value<bool>(fx.engine, "return otter.hook.emit('on_ping', 'a')"));
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.config.get('seen', '')") == "a!");
 
   // clear() removes every registration of the name: emit finds none.
   script_ok(fx.engine, "otter.hook.clear('on_ping')");
@@ -1103,10 +1103,10 @@ TEST_CASE("hook bindings register, emit and stop on boolean false") {
       otter.config.set('scoped', true)
     end, {mode = 'nosuch'})
   )lua");
-  CHECK_FALSE(script_value<bool>(
-      fx.engine, "return otter.hook.emit('on_scoped')"));
-  CHECK_FALSE(script_value<bool>(fx.engine,
-                                 "return otter.config.has('scoped')"));
+  CHECK_FALSE(
+      script_value<bool>(fx.engine, "return otter.hook.emit('on_scoped')"));
+  CHECK_FALSE(
+      script_value<bool>(fx.engine, "return otter.config.has('scoped')"));
 }
 
 TEST_CASE("api manifest lists the batch A3 entries") {
@@ -1381,6 +1381,39 @@ otter.config.set('plain_ran', (otter.config.get('plain_ran', 0)) + 1)
   engine.tick(); // the queue drains per tick
   CHECK(script_value<int>(engine, "return otter.config.get('lazy_ran')") == 1);
   CHECK(engine.loader()->pending_count() == 0);
+}
+
+TEST_CASE(
+    "a lazy for-load attaches its major mode to the already-open document") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  write_file(plugins + "/notes.lua", R"lua(
+otter.plugin.define{ ["for"] = {".notes"} }
+otter.mode.define("notes", {
+  type = "major",
+  extensions = { ".notes" },
+  setup = function() otter.config.set('notes_setup', true) end,
+})
+)lua");
+  loader->load_all("");
+
+  otter::document::Document doc;
+  engine.on_document_opened(doc, "/x/plan.notes");
+  // The plugin did not exist when the document opened: no major yet.
+  const auto *before = engine.mode_manager()->state_for(doc);
+  REQUIRE(before != nullptr);
+  CHECK(before->major.empty());
+  engine.tick(); // loads the plugin, then re-evaluates the open documents
+  const auto *after = engine.mode_manager()->state_for(doc);
+  REQUIRE(after != nullptr);
+  CHECK(after->major == "notes");
+  CHECK(script_value<bool>(engine,
+                           "return otter.config.get('notes_setup') == true"));
 }
 
 TEST_CASE("on trigger loads through emit_hook; loaded handlers then fire") {
@@ -2270,6 +2303,34 @@ TEST_CASE("otter.rules.register drives the render chain end to end") {
             fx.engine, "return otter.rules.list()[1].language") == "");
 }
 
+TEST_CASE("a true match applies once and hands apply the line text") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+  lua.safe_script(R"(
+    HITS = 0
+    SEEN = nil
+    function any_line(text) return true end
+    function record_line(m, line_start, name, text)
+      HITS = HITS + 1
+      SEEN = text
+      otter.properties.add(line_start, line_start + 1, "hl", name)
+    end
+  )");
+  script_ok(fx.engine, R"(
+    otter.rules.register("true_match",
+      {match = any_line, apply = record_line})
+  )");
+  fx.doc.erase(0, fx.doc.byte_length());
+  fx.doc.insert(0, "aa\nbb");
+
+  otter::document::PropertyIntervalTree tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), tree);
+  // `true` means one apply per line, and each call sees that line's text.
+  CHECK(script_value<int>(fx.engine, "return HITS") == 2);
+  CHECK(script_value<std::string>(fx.engine, "return SEEN") == "bb");
+  CHECK(tree.span_count() == 2);
+}
+
 TEST_CASE("statusline_text answers, falls back and survives errors") {
   Engine_fixture fx;
   sol::state &lua = fx.engine.lua_state()->sol();
@@ -2490,9 +2551,12 @@ TEST_CASE("otter.language.register compiles a grammar and serves spans end "
       extensions = {'.hosts'},
     })
   )");
-  REQUIRE_MESSAGE(wait_until_loaded(fx.engine, "return LOADED == 'hosts'",
-                                    std::chrono::seconds(30)),
-                  "on_language_loaded never fired");
+  const bool loaded = wait_until_loaded(fx.engine, "return LOADED == 'hosts'",
+                                        std::chrono::seconds(30));
+  std::string why = "on_language_loaded never fired";
+  if (!notices.empty())
+    why += ": " + notices.front();
+  REQUIRE_MESSAGE(loaded, why);
   CHECK(notices.empty());
 
   // The registry knows the language and its extension (dot stripped).
@@ -2553,8 +2617,8 @@ TEST_CASE("otter.language.register validates the spec up front") {
   // Unknown name shape, missing src/parser.c, wrong field types: each
   // rejection names its reason (script_error expects the failure).
   const auto check_err = [&](const std::string &code, const char *needle) {
-    CHECK(script_error(fx.engine, code.c_str()).find(needle) !=
-          std::string::npos);
+    const std::string err = script_error(fx.engine, code.c_str());
+    CHECK_MESSAGE(err.find(needle) != std::string::npos, err);
   };
   check_err("otter.language.register('bad name!', {})",
             "letters, digits or underscores");
@@ -2567,11 +2631,13 @@ TEST_CASE("otter.language.register validates the spec up front") {
   check_err("otter.language.register('nope3', {source = FIXTURE_Q .. "
             "'/highlights.scm', extensions = {'x'}})",
             "not a directory");
-  check_err(std::string("otter.language.register('nope4', {source = '") +
-                fixture + "'})",
+  // The fixture path rides in as a long-bracket string: a Windows path
+  // contains backslashes, which a quoted Lua literal would eat as escapes.
+  check_err(std::string("otter.language.register('nope4', {source = [[") +
+                fixture + "]]})",
             "extensions");
-  check_err(std::string("otter.language.register('nope5', {source = '") +
-                fixture + "', extensions = {'ok', 42}})",
+  check_err(std::string("otter.language.register('nope5', {source = [[") +
+                fixture + "]], extensions = {'ok', 42}})",
             "table of strings");
 }
 

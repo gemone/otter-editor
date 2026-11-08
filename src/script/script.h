@@ -117,6 +117,20 @@ public:
   // disables it for the rest of the session.
   void tick();
 
+  // Re-evaluate the `for` triggers of every open document. The startup
+  // file opens BEFORE App::run's plugin scan (and a reload re-scans with
+  // documents still open), so its trigger point ran against an empty
+  // pending table; the loader cannot know those documents, the engine
+  // can. Queued loads drain on the next tick, which also re-attaches a
+  // freshly registered major to the open buffer.
+  void notify_open_documents();
+
+  // Re-run the open flow for documents whose mode stack is still empty
+  // (an absent state counts as empty): the command-line file, or a file
+  // opened before a lazy `for` plugin registered its major. Called after
+  // a load batch and by notify_open_documents().
+  void reconcile_open_documents();
+
   // The render chain's rule pass (rulings 2/3): set the render phase,
   // hand the rules one 50 ms budget, and let the embedded Lua driver
   // (rule_bindings.cpp) fill `out` with lua-rule spans. Failures and

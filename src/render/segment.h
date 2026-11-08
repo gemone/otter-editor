@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "document/property.h"
+#include "render/style.h"
 
 namespace otter::render {
 
@@ -26,9 +27,13 @@ struct LineData {
 };
 
 // Splits one line at property boundaries and assigns the highest-priority
-// covering property's "face" to each run. Invisible runs are omitted.
+// covering property's "face" to each run. A numeric face is a style id
+// (syntax, diagnostics); a string face is a style NAME (script rules) and
+// resolves through `styles` — null leaves it at the default style.
+// Invisible runs are omitted.
 std::vector<Segment>
 build_segments(std::string_view text, std::size_t line_start_byte,
-               const std::vector<document::PropertySpan> &props);
+               const std::vector<document::PropertySpan> &props,
+               const StyleTable *styles = nullptr);
 
 } // namespace otter::render

@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include "platform/c_toolchain.h"
+#include "platform/win32/win32_string.h"
 
 #include <chrono>
 #include <stop_token>
@@ -130,7 +131,7 @@ Result<C_compiler> find_c_compiler() {
   // user's explicit configuration and is reported as such.
   if (const std::optional<std::string> cc = env_var("CC"); cc && !cc->empty()) {
     if (auto found = find_on_path(*cc))
-      return C_compiler{std::string(*found), false};
+      return C_compiler{utf16_to_utf8(found->wstring()), false};
     return std::unexpected(
         Error{Error_code::toolchain,
               {},
@@ -140,7 +141,7 @@ Result<C_compiler> find_c_compiler() {
   }
   for (const std::string &name : fallback_chain()) {
     if (auto found = find_on_path(name))
-      return C_compiler{std::string(*found), name == "clang-cl"};
+      return C_compiler{utf16_to_utf8(found->wstring()), name == "clang-cl"};
   }
   return std::unexpected(Error{Error_code::toolchain,
                                {},
@@ -190,8 +191,9 @@ compile_shared_lib(const std::filesystem::path &out_path,
   } else {
     for (const auto &dir : include_dirs)
       args.push_back("-I" + abs(dir).string());
+    // clang targets *-windows-msvc here: -fPIC is a POSIX-only flag and
+    // the driver rejects it. -shared alone produces the DLL.
     args.push_back("-shared");
-    args.push_back("-fPIC");
     args.push_back("-o");
     args.push_back(temp.string());
   }
@@ -238,7 +240,7 @@ std::optional<std::filesystem::path> find_on_path(std::string_view program) {
       if (dir.back() != L'\\' && dir.back() != L'/')
         dir.push_back(L'\\');
       for (const wchar_t *extension : kExtensions) {
-        const std::wstring candidate = dir + std::wstring(program) + extension;
+        const std::wstring candidate = dir + utf8_to_utf16(program) + extension;
         if (executable_file(candidate))
           return {std::filesystem::path(candidate)};
       }

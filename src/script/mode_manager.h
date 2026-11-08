@@ -155,6 +155,12 @@ public:
   // The registered mode, or null when unknown.
   const ModeDef *mode_def(const std::string &name) const;
 
+  // The major a path's extension maps to, or an empty string when no
+  // registered major claims it (ruling 11). A lazy `for` plugin can add
+  // the mapping AFTER its document opened; the engine re-checks with
+  // this before re-running the open flow.
+  std::string major_for_path(const std::string &path) const;
+
   // The registry as rollback rows (defs + key-layer bindings); the
   // document states snapshot separately (snapshot_doc_states).
   [[nodiscard]] std::vector<Mode_snapshot> snapshot() const;

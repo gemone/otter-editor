@@ -20,7 +20,8 @@ best_cover(const std::vector<document::PropertySpan> &props, std::size_t start,
   return best;
 }
 
-std::uint32_t face_of(const document::PropertySpan *prop) {
+std::uint32_t face_of(const document::PropertySpan *prop,
+                      const StyleTable *styles) {
   if (prop == nullptr)
     return 0;
   const auto it = prop->props.find("face");
@@ -28,6 +29,12 @@ std::uint32_t face_of(const document::PropertySpan *prop) {
     return 0;
   if (const auto *id = std::get_if<std::uint32_t>(&it->second))
     return *id;
+  // Script rules name faces ("keyword", "comment"): the caller's style
+  // table resolves them, and an unknown name falls back to the default.
+  if (styles == nullptr)
+    return 0;
+  if (const auto *name = std::get_if<std::string>(&it->second))
+    return styles->find(*name);
   return 0;
 }
 
@@ -46,7 +53,8 @@ bool invisible(const document::PropertySpan *prop) {
 
 std::vector<Segment>
 build_segments(std::string_view text, std::size_t line_start_byte,
-               const std::vector<document::PropertySpan> &props) {
+               const std::vector<document::PropertySpan> &props,
+               const StyleTable *styles) {
   std::vector<std::size_t> bounds{0, text.size()};
   bounds.reserve(2 + props.size() * 2);
   for (const auto &prop : props) {
@@ -74,7 +82,7 @@ build_segments(std::string_view text, std::size_t line_start_byte,
       continue;
     Segment segment;
     segment.text = std::string(text.substr(from, to - from));
-    segment.style_id = face_of(prop);
+    segment.style_id = face_of(prop, styles);
     segment.doc_offset = line_start_byte + from;
     out.push_back(std::move(segment));
   }

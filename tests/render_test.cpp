@@ -116,6 +116,28 @@ TEST_CASE("build_segments: coverage, overlaps, invisibility, clamping") {
     CHECK(segments[1].text == "ef");
   }
 
+  SUBCASE("a string face resolves through the style table") {
+    PropertyIntervalTree tree;
+    PropertySpan named = prop(102, 104, 0);
+    named.props.insert_or_assign("face", std::string("warn"));
+    tree.insert(std::move(named));
+    StyleTable styles;
+    const std::uint32_t warn = styles.define("warn", Style{200, 40, 40, 255});
+    const auto props = line_props(tree, kLine, kLine + 6);
+    const auto resolved = build_segments(text, kLine, props, &styles);
+    REQUIRE(resolved.size() == 3);
+    CHECK(resolved[1].style_id == warn);
+    // Without a table the name is inert; an unknown name resolves to the
+    // default style either way.
+    const auto bare = build_segments(text, kLine, props);
+    REQUIRE(bare.size() == 3);
+    CHECK(bare[1].style_id == StyleTable::kDefaultStyleId);
+    StyleTable empty;
+    const auto missing = build_segments(text, kLine, props, &empty);
+    REQUIRE(missing.size() == 3);
+    CHECK(missing[1].style_id == StyleTable::kDefaultStyleId);
+  }
+
   SUBCASE("properties outside the line are clamped or ignored") {
     PropertyIntervalTree tree;
     tree.insert(prop(90, 96, 4));   // entirely before the line

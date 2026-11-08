@@ -56,11 +56,14 @@ must_parse_seq(std::string_view s,
     throw std::invalid_argument(key::message(parsed.error()));
   return std::move(*parsed);
 }
+} // namespace
 
-// One key-name from a binding-table key. The table KEY carries the same
-// expressive power as the string form: "ctrl-x" is one chord (the dash
-// only means modifiers), while bare multi-key names split — ["g g"] and
-// [gg] and nested g={g=...} all preprocess to the same sequence.
+// One key-name from a binding-table key (or a plugin `keys` trigger):
+// "ctrl-x" is one chord (the dash only means modifiers), aliases expand
+// whole, and bare multi-key names split — ["g g"] and [gg] and the
+// nested g={g=...} tables preprocess to the same sequence. An <...>
+// group glued to a bare run ("<leader>ot") is the plugin keys-trigger
+// spelling: the group is one key, the run splits per character.
 key::KeySequence expand_key_name(const std::string &name,
                                  const key::alias::Name_registry &aliases) {
   if (name == "leader")
@@ -69,8 +72,22 @@ key::KeySequence expand_key_name(const std::string &name,
     return *expansion;
   if (name.find(' ') != std::string::npos)
     return must_parse_seq(name, &aliases);
+  // An <...> group glued to a bare run ("<leader>ot"): the group is one
+  // key, the run splits per character — the plugin `keys` trigger
+  // spelling (ruling 16's example).
+  if (name.front() == '<' && name.back() != '>') {
+    const std::size_t gt = name.find('>');
+    if (gt != std::string::npos) {
+      key::KeySequence seq;
+      seq.push_back(must_parse_key(name.substr(0, gt + 1)));
+      for (const char c : name.substr(gt + 1))
+        seq.push_back(must_parse_key(std::string(1, c)));
+      return seq;
+    }
+  }
   // bare consecutive keys ("gg", "dj"): every char is one key — a dash
-  // would mean a modifier and <...> a special name, both handled below
+  // would mean a modifier and <...> a special mouse/f-key name, both
+  // handled below
   if (name.size() > 1 && name.find('-') == std::string::npos &&
       name.front() != '<') {
     key::KeySequence seq;
@@ -81,6 +98,8 @@ key::KeySequence expand_key_name(const std::string &name,
   }
   return {must_parse_key(name)};
 }
+
+namespace {
 
 // The five settings a State spec carries; binding-table flattening must
 // skip exactly these (a single list — the lockstep duplicate died here).

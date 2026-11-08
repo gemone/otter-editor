@@ -188,6 +188,22 @@ bool ScriptLoader::note_cmd_trigger(const std::string &name) {
   return queued;
 }
 
+bool ScriptLoader::note_keys_trigger(const key::Key &key) {
+  bool queued = false;
+  for (const auto &[plugin_name, plugin] : pending_) {
+    if (loaded_.contains(plugin_name))
+      continue;
+    for (const key::KeySequence &seq : plugin.key_sequences) {
+      if (seq.empty() || seq.front() != key)
+        continue;
+      queue_.push_back({plugin_name});
+      queued = true;
+      break;
+    }
+  }
+  return queued;
+}
+
 void ScriptLoader::drain() {
   if (draining_)
     return; // a nested call re-enters from a plugin body; the outer
@@ -252,7 +268,8 @@ bool ScriptLoader::probe(const std::string &name, const std::string &path) {
   // effects roll back whatever happens, the full run re-applies them.
   sol::state &lua = engine_.lua_state()->sol();
   sol::environment env(lua, sol::create, lua.globals());
-  pending_.insert_or_assign(name, Pending_plugin{name, path, 50, {}, {}, env});
+  pending_.insert_or_assign(name,
+                            Pending_plugin{name, path, 50, {}, {}, {}, env});
   Snapshot snapshot = take_snapshot(engine_);
 
   probing_ = true;
@@ -292,6 +309,20 @@ bool ScriptLoader::probe(const std::string &name, const std::string &path) {
   read_names("cmd", plugin.triggers.cmd);
   read_names("keys", plugin.triggers.keys);
   read_names("requires", plugin.requires_);
+
+  // Batch B: the `keys` trigger strings pre-parse here, so a keystroke
+  // never parses (the alias registry as of the probe: a trigger naming
+  // an alias defined later never matches). A bad string logs once and
+  // never matches — expand_key_name is the binding-table spelling (the
+  // "<leader>ot" mixed group form included).
+  for (const std::string &spec : plugin.triggers.keys) {
+    try {
+      plugin.key_sequences.push_back(expand_key_name(spec, engine_.aliases()));
+    } catch (const std::invalid_argument &e) {
+      log_.warning("plugin '" + name + "': bad keys trigger '" + spec +
+                   "': " + e.what());
+    }
+  }
 
   const bool lazy =
       !plugin.triggers.for_.empty() || !plugin.triggers.on.empty() ||

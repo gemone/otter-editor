@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,7 +34,8 @@ class Logger;
 
 namespace otter::document {
 class Document;
-}
+class PropertyIntervalTree;
+} // namespace otter::document
 
 namespace otter::script {
 
@@ -43,16 +45,41 @@ class LuaState;
 class ApiBindings;
 class ModeManager;
 class ScriptLoader;
+// The doc usertype payload (doc_usertype.h, included by script.cpp): the
+// engine tracks every live one so a closed document nulls them out.
+struct Doc_handle;
 struct Snapshot; // rollback.h, included by script.cpp
 
 // One collected text property (ruling 3): the half-open byte range a rule
-// wants a face applied to, with the face name. rule_name is stamped by
-// batch B's rule driver; direct adds carry "".
+// wants a face applied to, with the face name. rule_name carries the
+// rule that produced the span when the caller names itself through the
+// optional fourth properties.add argument; direct adds carry "".
 struct Property_span {
   std::size_t start = 0;
   std::size_t finish = 0;
   std::string face;
   std::string rule_name;
+};
+
+// One {start, finish, text} row of the format-before-save batch: the
+// pre-edit byte range [start, finish) becomes `text`.
+struct Format_edit {
+  std::size_t start = 0;
+  std::size_t finish = 0;
+  std::string text;
+};
+
+// The statusline material the App hands statusline.render (ruling 9).
+// sol types stay out of the App: the engine turns this into the `ed`
+// table. `line`/`col` arrive 1-based, `path` is "" for an untitled
+// buffer.
+struct Statusline_material {
+  std::string mode_badge;
+  std::size_t line = 1;
+  std::size_t col = 1;
+  std::size_t line_count = 1;
+  std::string path;
+  bool dirty = false;
 };
 
 // The engine owns the Lua state and every registry. Construction never
@@ -85,22 +112,72 @@ public:
   // disables it for the rest of the session.
   void tick();
 
-  // Batch B wires these; the bodies below are empty (or store only).
+  // The render chain's rule pass (rulings 2/3): set the render phase,
+  // hand the rules one 50 ms budget, and let the embedded Lua driver
+  // (rule_bindings.cpp) fill `out` with lua-rule spans. Failures and
+  // budget overruns log (rate limited) and never break the frame.
   void run_visible_rules(document::Document &doc, std::size_t first_byte,
-                         std::size_t last_byte);
+                         std::size_t last_byte,
+                         document::PropertyIntervalTree &out);
+
+  // -- (B3) the four ask-points (ruling 13) ---------------------------------
+  // Every one walks the slot registry along the focused mode stack under
+  // a per-slot budget. A slot VALUE yields the parsed answer; nil, an
+  // error, a wrong-typed value or no slot at all yields the default
+  // chain (the caller's built-in behavior), with the error logged
+  // (rate-limited) by the slot registry itself.
+
+  // indent.compute(line, prev_line, doc) -> number. -1 when the slot does
+  // not answer (the Editor's built-in default then applies). 0-based
+  // lines, like every doc method.
+  int indent_columns(document::Document &doc, std::size_t line,
+                     std::size_t prev_line);
+
+  // format.before_save(doc) -> { {start, finish, text}, ... }. nullopt =
+  // skip formatting and save as-is: no slot, nil, an error, an empty
+  // table, or any row missing a field or carrying a wrong type (no
+  // partial application).
+  [[nodiscard]] std::optional<std::vector<Format_edit>>
+  format_before_save(document::Document &doc);
+
+  // statusline.render(ed) -> string. Empty = the App draws its built-in
+  // status bar this frame (no slot, nil, an error, a non-string return).
+  std::string statusline_text(const Statusline_material &material);
+
+  // hover.content(doc, byte) -> string. nullopt = the LSP hover pipeline
+  // continues unchanged (no slot, nil, an error, a non-string return).
+  [[nodiscard]] std::optional<std::string>
+  hover_content(document::Document &doc, std::size_t byte);
   void on_document_opened(document::Document &doc, const std::string &path);
+  // Marks the document closed: every live doc object pointing at it
+  // renders inert (its methods throw "doc object has no document"), so a
+  // Lua-held handle can never see the replacement buffer's bytes.
   void on_document_closed(document::Document &doc);
   void set_focused_doc(document::Document *doc);
 
-  // Rendering read-only phase (ruling 3): while set, Lua buffer writes
-  // throw and otter.properties.add is legal (batch B consumes the
-  // collected spans in App::draw).
+  // Rendering read-only phase (rule-driver only): while set, Lua buffer
+  // writes throw and otter.properties.add is legal (the driver moves the
+  // collected spans into the frame's property tree).
   bool render_phase() const { return render_phase_; }
   void set_render_phase(bool on) { render_phase_ = on; }
+
+  // -- doc object lifecycle (doc_usertype.h) -------------------------------
+  // Registration points for Doc_handle's ctor/dtor. Raw pointers, tiny
+  // population (one per Lua-held doc object). Called with null-engine
+  // handles allowed to no-op.
+  void track_doc_handle(Doc_handle *handle);
+  void untrack_doc_handle(Doc_handle *handle);
+  // Nulls the doc pointer of every live handle pointing at `doc`.
+  void null_doc_handles_for(const document::Document *doc);
 
   // The focused document (null = none) — what the otter.buffer sugar and
   // editor bindings resolve at every call.
   document::Document *focused_doc() const { return focused_doc_; }
+
+  // The focused document's canonical mode stack (empty when Lua is
+  // absent, no document is focused, or no mode matched). Render hooks
+  // fire along it; sol stays out of the caller's translation unit.
+  [[nodiscard]] std::vector<std::string> focused_mode_stack() const;
 
   // The path a document was opened under ("" when unknown — a document
   // focused without on_document_opened has none).
@@ -168,9 +245,16 @@ private:
   // Shared by initialize() and reload().
   [[nodiscard]] bool build_state();
 
+  // One rate-limited warning per long window (rule-driver failure spam).
+  void warn_limited(std::string_view message);
+
   // Member order IS the destruction contract (destroyed in reverse): the
   // Lua state is declared first so every sol handle in the registries
-  // dies before the state does.
+  // dies before the state does. The ONE exception is the doc-handle
+  // registry below: declared before lua_, destroyed LAST, so the
+  // Doc_handle destructors that run while the Lua state closes (GC
+  // finalizers) can still unregister themselves from a living vector.
+  std::vector<Doc_handle *> doc_handles_;
   std::unique_ptr<LuaState> lua_;
   std::unique_ptr<ApiBindings> bindings_;
   std::unique_ptr<ModeManager> modes_;
@@ -191,6 +275,8 @@ private:
   // The render-phase property collector (ruling 3).
   std::vector<Property_span> frame_properties_;
   bool render_phase_ = false;
+  // Rate-limit latch behind warn_limited (rule-driver failures).
+  std::chrono::steady_clock::time_point last_rule_warn_{};
   // The 1 s tick cadence for the memory verdicts.
   std::chrono::steady_clock::time_point last_tick_{};
   // The binding-time key alias registry.

@@ -1,7 +1,9 @@
 #include "script/script.h"
 
 #include "app/app.h"
+#include "document/property.h"
 #include "script/api_bindings.h"
+#include "script/doc_usertype.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/rollback.h"
@@ -20,6 +22,19 @@ ScriptEngine::ScriptEngine(app::App *app) : app_(app) {}
 // Out of line: the unique_ptr members delete through types completed in
 // this file (and, for the loader, through its header).
 ScriptEngine::~ScriptEngine() = default;
+
+// One rate-limited warning per 60 s window: the first failure logs, the
+// next repeats only after a minute (the same cadence HookDispatcher
+// applies to hook callback failures).
+void ScriptEngine::warn_limited(std::string_view message) {
+  const std::chrono::steady_clock::time_point now =
+      std::chrono::steady_clock::now();
+  if (last_rule_warn_ != std::chrono::steady_clock::time_point{} &&
+      now - last_rule_warn_ < std::chrono::seconds(60))
+    return;
+  last_rule_warn_ = now;
+  log_.warning(message);
+}
 
 bool ScriptEngine::build_state() {
   auto state = std::make_unique<LuaState>();
@@ -101,9 +116,173 @@ void ScriptEngine::tick() {
   }
 }
 
-// Batch B wires these; the bodies below are empty (or store only).
-void ScriptEngine::run_visible_rules(document::Document &, std::size_t,
-                                     std::size_t) {}
+// The render chain's rule pass (rulings 2/3): one budgeted protected
+// call into the embedded Lua driver, then the collected spans move into
+// the frame's property tree. Nothing here can break the frame: a failed
+// call (script error, budget overrun) logs rate-limited and the render
+// chain continues with whatever spans landed before the failure.
+void ScriptEngine::run_visible_rules(document::Document &doc,
+                                     std::size_t first_byte,
+                                     std::size_t last_byte,
+                                     document::PropertyIntervalTree &out) {
+  if (lua_ == nullptr || memory_.disabled() || rules_.size() == 0)
+    return;
+  // The Lua driver reads the buffer through the otter.buffer sugar,
+  // which resolves the FOCUSED document; a range asked for another
+  // document cannot be served consistently, so the pass is skipped.
+  if (focused_doc_ != &doc)
+    return;
+  set_render_phase(true);
+  frame_properties_.clear();
+  memory_.begin(MemoryGuard::kRuleTimeout);
+  bool failed = false;
+  std::string failure;
+  if (const sol::protected_function run_all =
+          lua_->sol()["otter"]["_internal"]["run_all_rules"];
+      run_all.valid()) {
+    const sol::protected_function_result result = run_all(
+        static_cast<long long>(first_byte), static_cast<long long>(last_byte));
+    if (!result.valid())
+      failure = static_cast<const sol::error &>(result).what();
+    failed = !result.valid();
+  } else {
+    failed = true;
+    failure = "otter._internal.run_all_rules is missing";
+  }
+  memory_.end();
+  set_render_phase(false);
+  if (failed)
+    warn_limited("rule driver failed: " + failure);
+  // Collected spans become lua-rule properties (priority 10: on the
+  // syntax pass's level, below the LSP diagnostics' 100). Partial output
+  // from a failed frame still counts — a broken rule must not erase its
+  // siblings' work.
+  for (Property_span &span : frame_properties_) {
+    document::PropertySpan prop;
+    prop.start_byte = span.start;
+    prop.end_byte = span.finish;
+    prop.source = "lua-rule";
+    prop.priority = 10;
+    prop.props.emplace("face", span.face);
+    out.insert(std::move(prop));
+  }
+  frame_properties_.clear();
+}
+
+// -- (B3) the four ask-points ----------------------------------------------
+// The shared shape: guard the engine, walk the slot registry along the
+// focused mode stack under the slot's budget, then parse the answer (or
+// hand the default chain back). Slot errors were already logged (rate
+// limited) by the registry.
+
+int ScriptEngine::indent_columns(document::Document &doc, std::size_t line,
+                                 std::size_t prev_line) {
+  if (lua_ == nullptr || memory_.disabled() || focused_doc_ != &doc)
+    return -1;
+  const std::vector<std::string> stack = focused_mode_stack();
+  memory_.begin(MemoryGuard::kCommandTimeout);
+  Slot_result hit =
+      slots_.invoke("indent.compute", stack, static_cast<long long>(line),
+                    static_cast<long long>(prev_line),
+                    sol::make_object(lua_->sol(), Doc_handle{this, &doc}));
+  memory_.end();
+  if (hit.status != Slot_result::Status::value ||
+      hit.value.get_type(0) != sol::type::number)
+    return -1; // nil / error / a non-number answer: the default applies
+  return hit.value.get<int>(0);
+}
+
+std::optional<std::vector<Format_edit>>
+ScriptEngine::format_before_save(document::Document &doc) {
+  if (lua_ == nullptr || memory_.disabled() || focused_doc_ != &doc)
+    return std::nullopt;
+  const std::vector<std::string> stack = focused_mode_stack();
+  memory_.begin(MemoryGuard::kFormatTimeout);
+  Slot_result hit =
+      slots_.invoke("format.before_save", stack,
+                    sol::make_object(lua_->sol(), Doc_handle{this, &doc}));
+  memory_.end();
+  if (hit.status != Slot_result::Status::value ||
+      hit.value.get_type(0) != sol::type::table)
+    return std::nullopt; // nil / error / a non-table return: skip
+  const sol::table batch = hit.value.get<sol::table>(0);
+  const std::size_t count = batch.size();
+  if (count == 0)
+    return std::nullopt; // an empty batch is a skip, not a no-op save
+  // One wrong row drops the whole batch (no partial application).
+  std::vector<Format_edit> rows;
+  rows.reserve(count);
+  for (std::size_t i = 1; i <= count; ++i) {
+    const sol::object entry = batch[i];
+    if (entry.get_type() != sol::type::table)
+      return std::nullopt;
+    const sol::table row = entry;
+    if (row["start"].get_type() != sol::type::number ||
+        row["finish"].get_type() != sol::type::number ||
+        row["text"].get_type() != sol::type::string)
+      return std::nullopt;
+    const long long start = row.get<long long>("start");
+    const long long finish = row.get<long long>("finish");
+    if (start < 0 || finish < 0)
+      return std::nullopt;
+    rows.push_back(Format_edit{static_cast<std::size_t>(start),
+                               static_cast<std::size_t>(finish),
+                               row.get<std::string>("text")});
+  }
+  return rows;
+}
+
+std::string ScriptEngine::statusline_text(const Statusline_material &material) {
+  if (lua_ == nullptr || memory_.disabled())
+    return {};
+  const std::vector<std::string> stack = focused_mode_stack();
+  memory_.begin(MemoryGuard::kStatuslineTimeout);
+  sol::state_view view(lua_->sol());
+  sol::table ed = view.create_table();
+  ed["mode_badge"] = material.mode_badge;
+  ed["line"] = material.line;
+  ed["col"] = material.col;
+  ed["line_count"] = material.line_count;
+  ed["path"] = material.path;
+  ed["dirty"] = material.dirty;
+  Slot_result hit = slots_.invoke("statusline.render", stack, ed);
+  memory_.end();
+  if (hit.status != Slot_result::Status::value ||
+      hit.value.get_type(0) != sol::type::string)
+    return {}; // the App falls back to its built-in status bar
+  return hit.value.get<std::string>(0);
+}
+
+std::optional<std::string> ScriptEngine::hover_content(document::Document &doc,
+                                                       std::size_t byte) {
+  if (lua_ == nullptr || memory_.disabled() || focused_doc_ != &doc)
+    return std::nullopt;
+  const std::vector<std::string> stack = focused_mode_stack();
+  memory_.begin(MemoryGuard::kCommandTimeout);
+  Slot_result hit =
+      slots_.invoke("hover.content", stack,
+                    sol::make_object(lua_->sol(), Doc_handle{this, &doc}),
+                    static_cast<long long>(byte));
+  memory_.end();
+  if (hit.status != Slot_result::Status::value ||
+      hit.value.get_type(0) != sol::type::string)
+    return std::nullopt; // the LSP hover pipeline continues
+  return hit.value.get<std::string>(0);
+}
+
+void ScriptEngine::track_doc_handle(Doc_handle *handle) {
+  doc_handles_.push_back(handle);
+}
+
+void ScriptEngine::untrack_doc_handle(Doc_handle *handle) {
+  std::erase(doc_handles_, handle);
+}
+
+void ScriptEngine::null_doc_handles_for(const document::Document *doc) {
+  for (Doc_handle *handle : doc_handles_)
+    if (handle->doc == doc)
+      handle->doc = nullptr;
+}
 
 void ScriptEngine::on_document_opened(document::Document &doc,
                                       const std::string &path) {
@@ -122,6 +301,10 @@ void ScriptEngine::on_document_opened(document::Document &doc,
 }
 
 void ScriptEngine::on_document_closed(document::Document &doc) {
+  // Doc objects held by Lua go inert BEFORE the buffer is replaced: any
+  // method on them now throws "doc object has no document" instead of
+  // reading (or writing) the replacement buffer's bytes.
+  null_doc_handles_for(&doc);
   doc_paths_.erase(&doc);
   if (modes_ != nullptr)
     modes_->on_document_closed(doc);
@@ -130,6 +313,12 @@ void ScriptEngine::on_document_closed(document::Document &doc) {
 std::string_view ScriptEngine::path_of(const document::Document *doc) const {
   const auto found = doc_paths_.find(doc);
   return found == doc_paths_.end() ? std::string_view{} : found->second;
+}
+
+std::vector<std::string> ScriptEngine::focused_mode_stack() const {
+  if (modes_ == nullptr || focused_doc_ == nullptr)
+    return {};
+  return modes_->mode_stack(*focused_doc_);
 }
 
 void ScriptEngine::set_focused_doc(document::Document *doc) {
@@ -156,26 +345,25 @@ void ScriptEngine::reload() {
   // go before the state does (load_all rebuilds them).
   if (loader_ != nullptr)
     loader_->reset_for_reload();
-  // The active state exits while its on_exit closure still runs on the
-  // living state: after lua_.reset() it would be a dead handler call.
+  // The dying generation's App-side artifacts all go WHILE the state can
+  // still free them: script commands whose handlers are closures of the
+  // dying state (and their keymap rows), script states, aliases — the
+  // baseline replaces them so load_all re-registers everything fresh
+  // (without this sweep the first gen-2 re-registration fails and the
+  // per-file rollback resurrects dead handlers). The Command destructors
+  // luaL_unref through the dying state, so this MUST run before
+  // lua_.reset(); restore_snapshot's switch_to_none also exits the
+  // active state while its on_exit closure still runs on the living
+  // state. It also wholesale-replaces the five registries and the mode
+  // set with the C++ baseline rows (cleared above, while the dying state
+  // could still free them).
+  restore_snapshot(*this, *baseline_);
   if (app_ != nullptr)
-    static_cast<void>(app_->states().switch_to_none());
+    app_->set_mx_filter({}); // the old filter is a dead-state closure too
   lua_.reset();
   // A rebuild failure leaves Lua absent (the same contract as the first
   // initialize); the caller sees the outcome through tick behavior.
   static_cast<void>(build_state());
-  // The dying generation's App-side artifacts all go: script commands
-  // whose handlers are closures of the dead state (and their keymap
-  // rows), script states, aliases and the mx filter. restore_snapshot
-  // puts the C++ baseline back so load_all re-registers everything
-  // fresh — without this sweep the first gen-2 re-registration fails
-  // and the per-file rollback resurrects dead handlers (a
-  // use-after-free on the next keypress). It also wholesale-replaces
-  // the five registries and the mode set with the C++ baseline rows
-  // (cleared above, while the dying state could still free them).
-  restore_snapshot(*this, *baseline_);
-  if (app_ != nullptr)
-    app_->set_mx_filter({}); // the old filter is a dead-state closure too
   // The latches reset so the next epoch can deliver the second hard
   // verdict (ruling 10); hard_reloaded_ stays — it IS the first/second
   // tracker. warned_ stays as well: the 256 MiB warning fires once per

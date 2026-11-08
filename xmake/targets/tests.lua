@@ -107,12 +107,21 @@ target("test_app")
     set_languages("c++23")
     add_deps("app")
     add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont",
-                 "ttf-unifont-upper", "doctest")
+                 "ttf-unifont-upper", "doctest", "lua", "sol2")
     add_files("$(projectdir)/tests/app_test.cpp")
     add_tests("app")
     after_build(function (target)
         os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
         import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
+    end)
+    on_config(function (target)
+        -- same workaround as the app target: sol2's compat header
+        -- includes <lua/lauxlib.h>, which lives one level up
+        for _, pkg in ipairs(target:orderpkgs()) do
+            if pkg:name() == "lua" then
+                target:add("sysincludedirs", path.join(pkg:installdir(), "include"))
+            end
+        end
     end)
 
 -- tree-sitter grammars + queries ship next to this binary so the dlopen

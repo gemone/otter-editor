@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -88,6 +89,21 @@ enum class Key_action {
   del,
   enter,
   tab,
+};
+
+// (B3, ruling 7) The indent ask-point: answers enter's new-line indent and
+// tab's target columns. Returns the indent in columns; negative = no
+// opinion (the built-in default copies the previous line's leading
+// blanks). Lines are 0-based, `prev_line` is `line - 1` (0 on line 0).
+using Indent_provider =
+    std::function<int(std::size_t line, std::size_t prev_line)>;
+
+// One external replacement row (the format-before-save slot's batch):
+// replace the pre-edit byte range [start, finish) with `text`.
+struct Text_replacement {
+  std::size_t start = 0;
+  std::size_t finish = 0;
+  std::string text;
 };
 
 // Editor snapshot for display surfaces (status bar now, the Lua facade
@@ -184,6 +200,21 @@ public:
   // blanks go; one space separates the halves unless one side ends/starts
   // with blank). A final-line join is a no-op.
   bool join_lines();
+  // (B3, ruling 7) Set the line's leading blanks to exactly `columns`
+  // space characters (pad or trim in one non-mergeable undo group). The
+  // caret rides: inside/at the end of the old blanks it lands after the
+  // new blanks, past them it shifts by the delta. False when the line is
+  // absent or already at `columns` (negative columns are a no-op too).
+  bool set_line_indent(std::size_t line, int columns);
+  // External batch replacement (the format-before-save slot): every row
+  // replaces its pre-edit range [start, finish) with `text`, all rows in
+  // ONE non-mergeable undo group under `tag`. Rows must be in bounds and
+  // pairwise disjoint; out-of-bounds, overlapping or empty batches are
+  // dropped whole (no partial application). The primary caret keeps its
+  // byte (shift-mapped, landing at a replaced range's end when inside
+  // one); other selections collapse onto their carets.
+  bool apply_replacements(std::vector<Text_replacement> rows,
+                          std::string_view tag);
   // X's mark: the char before the caret, no wrap past column 0.
   bool select_char_backward();
 
@@ -305,6 +336,14 @@ public:
   // by the idle tick (which deliberately keeps the run alive).
   void end_typing_run();
 
+  // (B3, ruling 7) Install the indent ask-point (the App wires the Lua
+  // slot here). Absent or negative answer = the built-in default: copy
+  // the previous line's leading blanks (nothing above line 0 or an empty
+  // line above means 0).
+  void set_indent_provider(Indent_provider fn) {
+    indent_provider_ = std::move(fn);
+  }
+
   document::Document &document() { return doc_; }
   const document::Document &document() const { return doc_; }
   // The primary caret (index 0).
@@ -387,6 +426,9 @@ private:
   // The merge-window predicate shared by record() and the idle tick, so
   // the two close points can never drift apart.
   bool group_expired(std::uint64_t now) const;
+  // The built-in indent answer: the previous line's leading blank run in
+  // characters (line 0 and a blank line above both mean 0).
+  std::size_t default_indent(std::size_t line) const;
   // Seal the open group and write it to the journal as one record.
   // boundary=false is the idle WAL flush (or a merge-window expiry): the
   // next typing group continues the same user-visible undo step. A real
@@ -403,6 +445,8 @@ private:
   // The previous group was a typing burst sealed only for WAL durability,
   // so the next typing group joins the same undo step (tag "typing+").
   bool typing_continues_ = false;
+  // The indent ask-point (ruling 7); null = the built-in default.
+  Indent_provider indent_provider_;
 };
 
 } // namespace otter::editor

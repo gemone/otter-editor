@@ -6,6 +6,7 @@
 #include "script/legacy_bindings.h"
 #include "script/misc_bindings.h"
 #include "script/property_bindings.h"
+#include "script/rule_bindings.h"
 
 namespace otter::script {
 
@@ -23,6 +24,7 @@ void ApiBindings::bind_all(LuaState &state) {
   Buffer_bindings(engine_, &manifest_).bind_all(lua);
   Editor_bindings(engine_, &manifest_).bind_all(lua);
   Property_bindings(engine_, &manifest_).bind_all(lua);
+  Rule_bindings(engine_, &manifest_).bind_all(lua);
   Misc_bindings(engine_, &manifest_).bind_all(lua);
   Legacy_bindings(engine_, &manifest_).bind_all(lua);
 }

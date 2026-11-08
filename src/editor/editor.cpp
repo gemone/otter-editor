@@ -114,6 +114,16 @@ std::size_t line_smart_start_of(const document::Document &doc,
   return first + col;
 }
 
+// The line's leading blank run in characters (the indent unit: space and
+// tab are one column each). Blanks are ASCII, so bytes and columns agree.
+std::size_t leading_blanks(const document::Document &doc, std::size_t line) {
+  const std::string text = doc.line_at(line);
+  std::size_t n = 0;
+  while (n < text.size() && (text[n] == ' ' || text[n] == '\t'))
+    ++n;
+  return n;
+}
+
 } // namespace
 
 // -- Cursor -----------------------------------------------------------------
@@ -429,14 +439,132 @@ bool Editor::on_key_action(Key_action key, bool extend) {
     return true;
   }
 
-  case Key_action::enter:
+  case Key_action::enter: {
+    // (B3, ruling 7) auto-indent: the new line starts at the computed
+    // columns. One text input call = one undo group; the caret lands
+    // after the inserted blanks (the first non-blank position).
+    const std::size_t line = primary().caret.line();
+    const std::size_t prev = line == 0 ? 0 : line - 1;
+    int columns = -1;
+    if (indent_provider_)
+      columns = indent_provider_(line, prev);
+    if (columns < 0)
+      columns = static_cast<int>(default_indent(line));
+    const std::string text =
+        "\n" + std::string(static_cast<std::size_t>(columns), ' ');
     // a selection (if any) is replaced by the newline via the text path
-    return on_text_input("\n");
-  case Key_action::tab:
-    // spaces for now; configurable tab stops arrive with the settings layer
-    return on_text_input("    ");
+    return on_text_input(text);
+  }
+  case Key_action::tab: {
+    // (B3, ruling 7) tab SETS the current line's indent to the computed
+    // columns (pad or trim the leading blanks); typing spaces is gone.
+    const std::size_t line = primary().caret.line();
+    const std::size_t prev = line == 0 ? 0 : line - 1;
+    int columns = -1;
+    if (indent_provider_)
+      columns = indent_provider_(line, prev);
+    if (columns < 0)
+      columns = static_cast<int>(default_indent(line));
+    return set_line_indent(line, columns);
+  }
   }
   return false;
+}
+
+std::size_t Editor::default_indent(std::size_t line) const {
+  return line == 0 ? 0 : leading_blanks(doc_, line - 1);
+}
+
+bool Editor::set_line_indent(std::size_t line, int columns) {
+  if (columns < 0 || !doc_.line_exists(line))
+    return false;
+  const std::size_t target = static_cast<std::size_t>(columns);
+  const std::size_t line_start = doc_.byte_offset_of_line(line);
+  const std::size_t old = leading_blanks(doc_, line);
+  if (old == target)
+    return false; // already there: no edit, no undo step
+  Edit_intent intent;
+  intent.index = 0; // the primary selection rides the change
+  intent.start = line_start;
+  intent.del_len = old;
+  intent.ins = std::string(target, ' ');
+  // The caret follows the blanks: inside or at their end it lands after
+  // the new run; past them it shifts by the delta.
+  const std::size_t caret_at = primary().caret.byte_offset(doc_);
+  intent.caret = caret_at <= line_start + old ? line_start + target
+                                              : caret_at + target - old;
+  apply_edits({std::move(intent)}, "indent", false);
+  return true;
+}
+
+bool Editor::apply_replacements(std::vector<Text_replacement> rows,
+                                std::string_view tag) {
+  if (rows.empty())
+    return false;
+  // The batch must be ascending, in bounds and pairwise disjoint in the
+  // pre-edit coordinates — a violation drops it whole (no partial apply).
+  std::stable_sort(rows.begin(), rows.end(),
+                   [](const Text_replacement &a, const Text_replacement &b) {
+                     return a.start < b.start;
+                   });
+  std::size_t previous_finish = 0;
+  for (const Text_replacement &row : rows) {
+    if (row.finish < row.start || row.finish > doc_.byte_length())
+      return false;
+    if (row.start < previous_finish)
+      return false; // overlaps the previous range
+    previous_finish = row.finish;
+  }
+  close_group(); // the batch is its own undo step
+  begin_record(tag);
+  const std::size_t caret_before = primary().caret.byte_offset(doc_);
+  std::ptrdiff_t delta = 0;
+  for (const Text_replacement &row : rows) {
+    const std::size_t length = doc_.byte_length();
+    const std::size_t at =
+        std::min(static_cast<std::size_t>(
+                     static_cast<std::ptrdiff_t>(row.start) + delta),
+                 length);
+    const std::size_t removed = std::min(row.finish - row.start, length - at);
+    std::string deleted =
+        removed != 0 ? doc_.text_in_range(at, at + removed) : std::string{};
+    if (removed != 0)
+      doc_.erase(at, removed);
+    if (!row.text.empty())
+      doc_.insert(at, row.text);
+    push_change(at, std::move(deleted), row.text);
+    delta += static_cast<std::ptrdiff_t>(row.text.size()) -
+             static_cast<std::ptrdiff_t>(removed);
+  }
+  // The primary caret: before the next replaced range keeps its byte;
+  // inside or at the start of one lands at that replacement's end; past
+  // all of them rides the net shift. Extra selections collapse onto their
+  // carets (a reformat invalidates their ranges).
+  std::size_t mapped = static_cast<std::size_t>(
+      static_cast<std::ptrdiff_t>(caret_before) + delta);
+  std::ptrdiff_t shift = 0;
+  for (const Text_replacement &row : rows) {
+    if (caret_before < row.start) {
+      mapped = static_cast<std::size_t>(
+          static_cast<std::ptrdiff_t>(caret_before) + shift);
+      break;
+    }
+    if (caret_before <= row.finish) {
+      mapped = static_cast<std::size_t>(
+          static_cast<std::ptrdiff_t>(row.start) + shift +
+          static_cast<std::ptrdiff_t>(row.text.size()));
+      break;
+    }
+    shift += static_cast<std::ptrdiff_t>(row.text.size()) -
+             static_cast<std::ptrdiff_t>(row.finish - row.start);
+  }
+  const std::size_t length = doc_.byte_length();
+  place_cursor(primary().caret, doc_, std::min(mapped, length));
+  for (Selection &sel : selections_)
+    collapse(sel);
+  dedupe_selections();
+  close_group();
+  return true;
 }
 
 void Editor::reset() {

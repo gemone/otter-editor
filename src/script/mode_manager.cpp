@@ -346,6 +346,22 @@ ModeManager::mode_keymaps(const document::Document &doc) const {
   return layers;
 }
 
+std::vector<std::pair<std::string, keymap::Keymap *>>
+ModeManager::mutable_mode_keymaps(document::Document &doc) {
+  const std::vector<std::string> stack = mode_stack(doc);
+  std::vector<std::pair<std::string, keymap::Keymap *>> layers;
+  layers.reserve(stack.size());
+  // Reversed like mode_keymaps: later-enabled minors first, the major's
+  // layer last.
+  for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+    const auto found = modes_.find(*it);
+    if (found == modes_.end())
+      continue;
+    layers.emplace_back(found->first, &found->second.mode_keymap());
+  }
+  return layers;
+}
+
 const keymap::Keymap *
 ModeManager::keymap_for_mode(const std::string &name) const {
   const ModeDef *def = mode_def(name);

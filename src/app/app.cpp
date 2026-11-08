@@ -12,6 +12,7 @@
 #include "render/render.h"
 #include "render/segment.h"
 #include "script/loader.h"
+#include "script/mode_manager.h"
 #include "script/script.h"
 
 #include <algorithm>
@@ -188,7 +189,11 @@ App::App() {
     if (std::filesystem::exists(path, ec) && !render::load_theme(path, theme_))
       log_.warning("theme: cannot read " + path);
   }
-  render::apply_theme(theme_, applied_theme_);
+  // The one theme application path (see apply_theme); the emission is a
+  // no-op here — the script engine does not exist yet — so the startup
+  // application notifies Lua through run()'s post-load_all re-application
+  // below.
+  apply_theme();
 
   // Built-in language servers. Missing executables are not an error: the
   // matching document simply opens without LSP features. Registered here
@@ -211,6 +216,19 @@ App::App() {
     log_.warning("script engine: initialize failed; Lua is disabled");
     script_.reset();
   }
+  // The buffer is the focused document from the first frame: the
+  // otter.buffer sugar, hooks and the rule driver all resolve through
+  // it (load_file re-notifies open + focus when a file replaces it).
+  if (script_)
+    script_->set_focused_doc(&doc_);
+
+  // (B3, ruling 7) The Editor's indent ask-point: the slot answers along
+  // the focused mode stack; no engine, nil or an error → -1 → the
+  // Editor's built-in default (copy the previous line's blanks).
+  editor_.set_indent_provider([this](std::size_t line, std::size_t prev_line) {
+    return script_ == nullptr ? -1
+                              : script_->indent_columns(doc_, line, prev_line);
+  });
 }
 
 App::~App() { stop_save(); }
@@ -267,6 +285,9 @@ int App::run() {
     viewport_.on_change(c);
     syntax_.consume(c, doc_);
     lsp_.on_document_changed(doc_);
+    // The mergeable edit hook (ruling 4): no arguments, once per frame.
+    if (script_)
+      script_->hooks().queue("on_text_change");
   });
 
   // Seed only a fresh untitled buffer: an empty FILE opened by main() is a
@@ -293,6 +314,10 @@ int App::run() {
       log_.warning(sdl::message(base.error()));
     script_->loader()->load_all(builtin_dir);
   }
+  // Re-apply the startup theme AFTER the load sequence: the config may
+  // register on_theme_changed, and the re-application is idempotent —
+  // this is the first application the hook can actually hear.
+  apply_theme();
   // The startup state may be modal (NORMAL): settle the IME before the loop.
   sync_text_input();
 
@@ -306,7 +331,7 @@ int App::run() {
   while (!quit_requested_) {
     // While a save runs, wake often enough to advance its progress bar.
     std::optional<sdl::Event> waiting =
-        sdl::wait(save_ ? 33u : (base_keymap_.has_pending() ? 50u : 250u));
+        sdl::wait(save_ ? 33u : (pending_keymap() != nullptr ? 50u : 250u));
 
     // geometry first: scroll clamping needs the current row count
     // (resize events refresh it again below)
@@ -389,6 +414,12 @@ bool App::load_file(const std::string &path) {
   // its change events; the extension-selected grammar opens afterwards
   syntax_.close();
   lsp_.on_document_closed(doc_);
+  // The buffer identity swap runs the script engine's close flow too:
+  // mode teardown for the outgoing buffer and — the point of B1's
+  // lifecycle — every Lua-held doc object for the old buffer goes inert
+  // BEFORE the bytes are replaced.
+  if (script_)
+    script_->on_document_closed(doc_);
   history_deferred_dir_.clear();
 
   if (stream_open) {
@@ -459,6 +490,17 @@ bool App::load_file(const std::string &path) {
   // The manager matches the extension itself and declines quietly when no
   // server is configured for this file type.
   lsp_.on_document_opened(doc_, path);
+  // The script engine re-opens the (same-object) buffer under its new
+  // identity: mode selection by extension, `for` triggers, and the
+  // focused-document pointer the otter.buffer sugar resolves through.
+  if (script_) {
+    script_->on_document_opened(doc_, path);
+    script_->set_focused_doc(&doc_);
+    // (B2) The open/load hooks (path argument), after the engine's own
+    // open flow (mode selection, `for` triggers) — the task's order.
+    static_cast<void>(emit_script_hook("on_open", path));
+    static_cast<void>(emit_script_hook("on_load", path));
+  }
   status_notice_.clear();
   history_error_noted_ = false; // a new buffer, a new journal
   note_history_error(history_error);
@@ -498,9 +540,32 @@ void App::save_file_as(const std::string &path) {
 bool App::start_save(const std::string &path, bool save_as) {
   if (save_)
     return false;
+  // (B2) The veto hook: any callback returning boolean false abandons
+  // this save with a status notice — the write (and the typing-run seal
+  // below it) never happens.
+  if (emit_script_hook("on_before_save", path)) {
+    status_notice_ = "save canceled by hook";
+    return false;
+  }
   // Seal the open typing burst first: the snapshot seq must name a journal
   // node, and the saved bytes include that burst.
   editor_.end_typing_run();
+  // (B3, ruling 8) format-before-save: the slot's replacement batch
+  // applies as ONE undo group before the snapshot, so the saved bytes are
+  // the formatted ones (and one undo step brings the user back). Any
+  // failure — no slot, nil, an error, an empty or malformed batch — skips
+  // formatting and saves as-is. This runs after the veto hook, on both
+  // the save and save-as paths (they share start_save).
+  if (script_ != nullptr) {
+    if (auto edits = script_->format_before_save(doc_)) {
+      std::vector<editor::Text_replacement> rows;
+      rows.reserve(edits->size());
+      for (script::Format_edit &edit : *edits)
+        rows.push_back(editor::Text_replacement{edit.start, edit.finish,
+                                                std::move(edit.text)});
+      editor_.apply_replacements(std::move(rows), "format-before-save");
+    }
+  }
   const std::optional<std::uint64_t> token = editor_.save_point();
   document::Document_snapshot snapshot = doc_.snapshot();
 
@@ -631,6 +696,10 @@ bool App::service_save() {
       finish_save_history(anchor, token);
     }
     update_title();
+    // (B2) The save hooks (path argument), once the write landed and the
+    // history anchor settled — save and save-as both pass here.
+    static_cast<void>(emit_script_hook("on_save", path));
+    static_cast<void>(emit_script_hook("on_after_save", path));
   }
   if (quit_after_save_) {
     quit_after_save_ = false;
@@ -718,6 +787,14 @@ void App::update_title() {
   title_dirty_ = doc_dirty();
 }
 
+void App::apply_theme() {
+  render::apply_theme(theme_, applied_theme_);
+  // (B2) The theme hook: after the style table rebuilt. Null-safe — the
+  // constructor's first application has no engine yet, so Lua hears the
+  // startup theme through run()'s post-load_all re-application.
+  static_cast<void>(emit_script_hook("on_theme_changed"));
+}
+
 void App::sync_text_input() {
   if (!window_)
     return;
@@ -772,6 +849,23 @@ void App::draw() {
   const std::size_t visible =
       full_window ? rows
                   : (total_lines > first_line ? total_lines - first_line : 0);
+
+  // The render chain lives here (ruling 15): on_before_render fires at
+  // draw entry along the focused document's canonical mode stack.
+  std::vector<std::string> mode_stack = script_ != nullptr
+                                            ? script_->focused_mode_stack()
+                                            : std::vector<std::string>{};
+  if (script_ != nullptr)
+    static_cast<void>(script_->emit_hook(
+        "on_before_render", std::span<const std::string>(mode_stack)));
+
+  // Mergeable render edges (ruling 4): the visible window's (first line,
+  // row count) pair queues on_visible_range_changed on change.
+  if (const std::pair<std::size_t, std::size_t> range{first_line, visible};
+      range != last_visible_range_) {
+    last_visible_range_ = range;
+    queue_script_hook("on_visible_range_changed");
+  }
 
   // Highlight every drawn row. A document whose visible lines fit the
   // per-row draw prefix is one query; otherwise the drawn prefixes are
@@ -831,6 +925,11 @@ void App::draw() {
     if (run_open)
       add_syntax_spans(run_from, visible_last_byte);
   }
+  // Script rules (rulings 2/3) join between syntax and diagnostics: one
+  // 50 ms budgeted pass; failures log rate-limited and never break the
+  // frame. Collected spans enter as lua-rule (priority 10) properties.
+  if (script_ != nullptr)
+    script_->run_visible_rules(doc_, first_byte, visible_last_byte, properties);
   // LSP diagnostics (priority 100) paint over syntax colors. A zero-width
   // range (e.g. "expected ;") gets one byte so it stays visible.
   const std::string lsp_uri = lsp_.uri_for(doc_);
@@ -858,6 +957,19 @@ void App::draw() {
   // scrolled out of view while a selection is not. Ranges are computed
   // once per frame, not once per line.
   const auto selections = editor_.selections();
+  // Selection edge (ruling 4): an integer-only signature (no rope walks)
+  // detects change between frames; a difference queues the mergeable
+  // on_selection_change.
+  std::vector<Selection_sig> selection_sig;
+  selection_sig.reserve(selections.size());
+  for (const editor::Selection &sel : selections)
+    selection_sig.push_back({sel.anchor.line(), sel.anchor.char_col(),
+                             sel.caret.line(), sel.caret.char_col(),
+                             sel.linewise, sel.selecting});
+  if (selection_sig != last_selection_sig_) {
+    last_selection_sig_ = selection_sig;
+    queue_script_hook("on_selection_change");
+  }
   struct Highlight {
     std::size_t first;
     std::size_t second;
@@ -1004,6 +1116,9 @@ void App::draw() {
         if (caret_line_ != caret.line() || caret_byte_ != caret_byte) {
           caret_line_ = caret.line();
           caret_byte_ = caret_byte;
+          // The mergeable cursor hook (ruling 4) rides the cache edge:
+          // the primary caret moved since the last frame.
+          queue_script_hook("on_cursor_move");
           const auto drawn =
               viewport_.line_text(caret.line()).substr(0, kLineDrawBytes);
           caret_width_ = backend_->measure_text(
@@ -1038,25 +1153,75 @@ void App::draw() {
     }
   }
 
-  // status bar: cursor position on the left, line count on the right
+  // status bar: the statusline slot owns the whole line while it answers
+  // (ruling 9); otherwise the built-ins draw. Saving N% and the notice
+  // ALWAYS overlay, no matter which segment drew the left side.
   backend_->draw_rect(0.0f, layout_.status_top,
                       static_cast<float>(window_->size().first), kStatusHeight,
                       kPanelBg);
   const editor::Editor_state st = editor_.state();
-  const std::string pos = "Ln " + std::to_string(st.cursor_line + 1) +
-                          ", Col " + std::to_string(st.cursor_char_col + 1);
+  const float status_y = layout_.status_top + (kStatusHeight - line_h) / 2.0f;
+  const float window_width = static_cast<float>(window_->size().first);
+  // The slot's whole-line string (empty = the built-in segments below).
+  // The material carries everything ruling 9 listed; sol stays here.
+  std::string statusline;
+  if (script_ != nullptr) {
+    script::Statusline_material material;
+    material.mode_badge = states_.active() != nullptr
+                              ? states_.active()->display_name
+                              : std::string{};
+    material.line = st.cursor_line + 1;
+    material.col = st.cursor_char_col + 1;
+    material.line_count = st.line_count;
+    material.path = session_.has_path() ? session_.path() : std::string{};
+    material.dirty = doc_dirty();
+    statusline = script_->statusline_text(material);
+  }
   const std::string total = std::to_string(st.line_count) +
                             (st.line_count_complete ? " lines" : "+ lines");
-  const float status_y = layout_.status_top + (kStatusHeight - line_h) / 2.0f;
-  const float pos_w = backend_->measure_text(pos);
-  backend_->draw_text(kMargin, status_y, pos, kStatusFg);
-  float left = kMargin + pos_w + 24.0f;
-  // mode indicator: whatever state is active names itself here — plugin
-  // modes get the badge for free (nothing shows in the pure-Emacs shape)
-  if (const auto *active = states_.active();
-      active != nullptr && !active->display_name.empty()) {
-    backend_->draw_text(left, status_y, active->display_name, kLineNoCurFg);
-    left += backend_->measure_text(active->display_name) + 24.0f;
+  float left = kMargin;
+  float total_w = 0.0f;
+  constexpr float kNoticePadding = 16.0f;
+  if (!statusline.empty()) {
+    // The slot owns the line, but the mandatory overlays keep their room
+    // (ruling 9): a whole-window Lua bar must not push "Saving... N%" or
+    // the notice off-window. Fit the string to the space the overlays
+    // reserve (their worst-case widths plus the gaps they travel with);
+    // nothing surviving the fit falls back to the built-in segments, the
+    // same single-frame fallback an errored slot takes.
+    float reserved = 0.0f;
+    if (save_)
+      reserved += backend_->measure_text("Saving... 100%") + 24.0f;
+    if (!status_notice_.empty())
+      reserved += 2.0f * kNoticePadding + backend_->measure_text("...") + 24.0f;
+    statusline = fit_status_text(
+        *backend_, statusline,
+        std::max(0.0f, window_width - 2.0f * kMargin - reserved));
+  }
+  if (!statusline.empty()) {
+    // the whole line belongs to the slot: it replaces the built-in left
+    // segment and the right-aligned line count (both are in the material)
+    const float width = backend_->measure_text(statusline);
+    backend_->draw_text(kMargin, status_y, statusline, kStatusFg);
+    left = kMargin + width + 24.0f;
+    drawn_statusline_ = statusline;
+  } else {
+    drawn_statusline_.clear();
+    const std::string pos = "Ln " + std::to_string(st.cursor_line + 1) +
+                            ", Col " + std::to_string(st.cursor_char_col + 1);
+    const float pos_w = backend_->measure_text(pos);
+    backend_->draw_text(kMargin, status_y, pos, kStatusFg);
+    left = kMargin + pos_w + 24.0f;
+    // mode indicator: whatever state is active names itself here — plugin
+    // modes get the badge for free (nothing shows in the pure-Emacs shape)
+    if (const auto *active = states_.active();
+        active != nullptr && !active->display_name.empty()) {
+      backend_->draw_text(left, status_y, active->display_name, kLineNoCurFg);
+      left += backend_->measure_text(active->display_name) + 24.0f;
+    }
+    total_w = backend_->measure_text(total);
+    backend_->draw_text(window_width - kMargin - total_w, status_y, total,
+                        kStatusFg);
   }
   // a background save owns no dialog: progress lives inline
   if (save_) {
@@ -1065,15 +1230,10 @@ void App::draw() {
     backend_->draw_text(left, status_y, saving, kStatusFg);
     left += backend_->measure_text(saving) + 24.0f;
   }
-  const float window_width = static_cast<float>(window_->size().first);
-  const float total_w = backend_->measure_text(total);
-  backend_->draw_text(window_width - kMargin - total_w, status_y, total,
-                      kStatusFg);
   // transient warning (blocked close, I/O errors): center it in the free
   // span only. On narrow windows it is ellipsized instead of colliding
   // with the position/mode text or the line count.
   if (!status_notice_.empty()) {
-    constexpr float kNoticePadding = 16.0f;
     const float gap =
         window_width - kMargin - total_w - left - 2.0f * kNoticePadding;
     if (gap > 0.0f) {
@@ -1107,7 +1267,29 @@ void App::draw() {
       status_notice_.clear(); // the warning dies with the dirty state
     update_title();
   }
+  if (script_ != nullptr)
+    static_cast<void>(script_->emit_hook(
+        "on_after_render", std::span<const std::string>(mode_stack)));
   backend_->present();
+}
+
+void App::queue_script_hook(std::string_view name) {
+  if (script_ != nullptr)
+    script_->hooks().queue(name);
+}
+
+bool App::emit_script_hook(std::string_view name) {
+  if (script_ == nullptr)
+    return false;
+  const std::vector<std::string> stack = script_->focused_mode_stack();
+  return script_->emit_hook(name, std::span<const std::string>(stack));
+}
+
+bool App::emit_script_hook(std::string_view name, const std::string &arg) {
+  if (script_ == nullptr)
+    return false;
+  const std::vector<std::string> stack = script_->focused_mode_stack();
+  return script_->emit_hook(name, std::span<const std::string>(stack), arg);
 }
 
 // -- floating panels ---------------------------------------------------------
@@ -1311,6 +1493,17 @@ void App::lsp_hover_or_diagnostic() {
 }
 
 void App::request_hover_at(std::size_t byte, float x, float y) {
+  // (B3, ruling 13) the hover.content slot answers first: its string
+  // takes the existing Hover_panel path (the same panel, coordinates and
+  // dismissal flow as LSP hovers). nil / error / non-string falls through
+  // to the LSP pipeline below, which behaves exactly as before.
+  if (script_ != nullptr) {
+    if (auto content = script_->hover_content(doc_, byte)) {
+      hover_panel_ = Hover_panel{std::move(*content), x, y};
+      lsp_ui_dirty_ = true;
+      return;
+    }
+  }
   lsp::LspClient *client = lsp_.client_for(doc_);
   if (client == nullptr ||
       client->state() != lsp::LspClient::State::initialized ||
@@ -1530,7 +1723,13 @@ void App::draw_mx_panel(float line_h) {
 
   for (std::size_t i = 0; i < rows; ++i) {
     const float y = query_y + static_cast<float>(i + 1) * line_h + 2.0f;
-    const auto &[cmd, name_w] = mx_.filtered[i]; // width measured at refilter
+    // Widths are measured at refilter; the command resolves by id so a
+    // candidate unregistered while the palette is open renders inert
+    // instead of dereferencing a dangling pointer.
+    const command::Command *cmd = commands_.get(mx_.filtered[i].id);
+    if (cmd == nullptr)
+      continue;
+    const float name_w = mx_.filtered[i].name_width;
     if (i == mx_.selected)
       backend_->draw_rect(panel_x + 1.0f, y, panel_w - 2.0f, line_h,
                           kCurrentLineBg);
@@ -1990,10 +2189,14 @@ void App::setup_keymap() {
               [this] { editor_.clear_selection(); });
 
   // -- history ----------------------------------------------------------------
-  add_command("undo", "Undo the last edit", "history",
-              [this] { editor_.undo(); });
-  add_command("redo", "Redo the undone edit", "history",
-              [this] { editor_.redo(); });
+  add_command("undo", "Undo the last edit", "history", [this] {
+    editor_.undo();
+    static_cast<void>(emit_script_hook("on_undo"));
+  });
+  add_command("redo", "Redo the undone edit", "history", [this] {
+    editor_.redo();
+    static_cast<void>(emit_script_hook("on_redo"));
+  });
 
   // -- files ------------------------------------------------------------------
   add_command("save_file", "Save the current file", "file",
@@ -2114,7 +2317,7 @@ void App::setup_keymap() {
       switch_state_off(); // nothing to run: just leave
       return;
     }
-    const command::CommandId id = mx_.filtered[mx_.selected].cmd->id;
+    const command::CommandId id = mx_.filtered[mx_.selected].id;
     // exit BEFORE executing: the command may switch modes itself
     switch_state_back();
     execute(id);
@@ -2184,22 +2387,86 @@ void App::mx_refilter() {
   mx_.filtered.clear();
   mx_.filtered.reserve(hits.size());
   for (const command::Command *cmd : hits)
-    mx_.filtered.push_back({cmd, backend_->measure_text(cmd->name)});
+    mx_.filtered.push_back({cmd->id, backend_->measure_text(cmd->name)});
   mx_.selected = 0;
 }
 
 keymap::Keymap *App::pending_keymap() {
-  // derived, never stored: dispatch order guarantees at most one live
-  // pending — the active state's keymap, else base
-  if (auto *st = states_.active(); st != nullptr && st->keymap.has_pending())
-    return &st->keymap;
-  return base_keymap_.has_pending() ? &base_keymap_ : nullptr;
+  if (pending_owner_ == nullptr)
+    return nullptr;
+  // A mode owner re-resolves by NAME: a re-registered mode replaces the
+  // Keymap object (ModeDef's unique_ptr), so a pointer alone can dangle —
+  // the layer the name now resolves to is the sequence's owner.
+  if (!pending_owner_mode_.empty()) {
+    script::ModeManager *modes =
+        script_ != nullptr ? script_->mode_manager() : nullptr;
+    if (modes == nullptr ||
+        modes->keymap_for_mode(pending_owner_mode_) != pending_owner_) {
+      pending_owner_ = nullptr;
+      pending_owner_mode_.clear();
+      return nullptr;
+    }
+  }
+  // A state owner re-resolves by name the same way: otter.state.remove,
+  // an overriding re-registration and the reload sweep each destroy the
+  // State (its Keymap is a by-value member) — the pointer alone dangles
+  // exactly like a mode layer's would.
+  if (!pending_owner_state_.empty()) {
+    const keymap::state::State *st = states_.find(pending_owner_state_);
+    if (st == nullptr || &st->keymap != pending_owner_) {
+      pending_owner_ = nullptr;
+      pending_owner_state_.clear();
+      return nullptr;
+    }
+  }
+  // The sequence ended (matched/not_found reset the layer's pending; esc
+  // or a state switch reset it too): the memory is stale — drop it.
+  if (!pending_owner_->has_pending()) {
+    pending_owner_ = nullptr;
+    pending_owner_mode_.clear();
+    pending_owner_state_.clear();
+    return nullptr;
+  }
+  return pending_owner_;
+}
+
+// The test-visible owner accessor: same resolution the which-key panel
+// uses (the panel draws the pending's candidates from this keymap).
+const keymap::Keymap *App::pending_owner() const {
+  if (pending_owner_ == nullptr)
+    return nullptr;
+  if (!pending_owner_mode_.empty()) {
+    script::ModeManager *modes =
+        script_ != nullptr ? script_->mode_manager() : nullptr;
+    if (modes == nullptr ||
+        modes->keymap_for_mode(pending_owner_mode_) != pending_owner_)
+      return nullptr;
+  }
+  if (!pending_owner_state_.empty()) {
+    const keymap::state::State *st = states_.find(pending_owner_state_);
+    if (st == nullptr || &st->keymap != pending_owner_)
+      return nullptr;
+  }
+  return pending_owner_->has_pending() ? pending_owner_ : nullptr;
 }
 
 void App::cancel_pending() {
+  // The memory goes first: layers below reset defensively (a sequence
+  // may only ever live in the owner, but a mode re-registration or a
+  // rollback could have left residue in a replaced layer object).
+  pending_owner_ = nullptr;
+  pending_owner_mode_.clear();
+  pending_owner_state_.clear();
   base_keymap_.reset_pending();
   if (auto *st = states_.active())
     st->keymap.reset_pending();
+  // The mode layers can hold the sequence too (the owner memory made
+  // them first-class dispatch layers): they reset along.
+  if (script_ != nullptr) {
+    if (auto *modes = script_->mode_manager(); modes != nullptr)
+      for (const auto &layer : modes->mutable_mode_keymaps(doc_))
+        layer.second->reset_pending();
+  }
 }
 
 void App::execute(command::CommandId id) {
@@ -2228,7 +2495,7 @@ bool App::text_would_insert() const {
          st->text_input_policy == keymap::state::Text_input_policy::insert;
 }
 
-void App::dispatch_key(const key::Key &k) {
+void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // Holding a modifier to start a chord delivers key_downs for the
   // modifier ITSELF (scancodes) — those are never chords and must not
   // kill a pending sequence or reach any keymap. The chord is judged
@@ -2244,8 +2511,8 @@ void App::dispatch_key(const key::Key &k) {
   if (handle_lsp_popup_key(k))
     return;
   // Esc cancels a half-typed sequence before anything else — the esc
-  // bindings must not fire mid-sequence. Derived: a pending sequence
-  // exists iff pending_keymap() is non-null.
+  // bindings must not fire mid-sequence. The B2 owner memory answers:
+  // a pending exists iff pending_keymap() is non-null.
   if (k.code == key::kEsc && k.mods == key::mod_none &&
       pending_keymap() != nullptr) {
     cancel_pending();
@@ -2263,8 +2530,14 @@ void App::dispatch_key(const key::Key &k) {
     return;
   }
 
+  // (B2) The on_key_press hook: any callback returning boolean false
+  // swallows the key — it reaches no layer, no policy and no hook.
+  if (emit_script_hook("on_key_press"))
+    return;
+
   // 1. a pending sequence only continues in the keymap it started in
-  // (the owner is DERIVED — at most one keymap can hold a pending)
+  // (the B2 owner memory): the first key picked the owner, so later keys
+  // feed ONLY that layer — lower layers never see the continuation.
   if (keymap::Keymap *km = pending_keymap()) {
     const auto r = km->feed(k);
     if (r.prefix_fired)
@@ -2303,6 +2576,9 @@ void App::dispatch_key(const key::Key &k) {
       return;
     }
     if (r.status == keymap::Keymap::Status::pending) {
+      pending_owner_ = &st->keymap;
+      pending_owner_state_ = st->name;
+      pending_owner_mode_.clear();
       pending_since_ = sdl::ticks_ms();
       return;
     }
@@ -2310,11 +2586,38 @@ void App::dispatch_key(const key::Key &k) {
     // key path only ever SWALLOWS (text_input is the single text source)
     if (st->text_input_policy == keymap::state::Text_input_policy::redirect)
       return;
-    // swallow/insert states fall through to base on purpose: the Emacs
-    // chords stay available inside normal/insert
+    // swallow/insert states fall through to the mode layers and base on
+    // purpose: the Emacs chords stay available inside normal/insert
   }
 
-  // 3. base
+  // 3. the focused document's mode layers (minors first, ruling 5): the
+  // first layer that recognizes the key owns any pending it starts —
+  // recorded by name so a re-registration invalidates the pointer.
+  if (script_ != nullptr) {
+    if (auto *modes = script_->mode_manager(); modes != nullptr) {
+      for (const auto &[mode, layer] : modes->mutable_mode_keymaps(doc_)) {
+        const auto r = layer->feed(k);
+        if (r.prefix_fired)
+          execute(r.prefix_fired);
+        if (r.status == keymap::Keymap::Status::matched) {
+          swallow_next_text_ = text_producing(k);
+          execute(r.command);
+          return;
+        }
+        if (r.status == keymap::Keymap::Status::pending) {
+          pending_owner_ = layer;
+          pending_owner_mode_ = mode;
+          pending_owner_state_.clear();
+          pending_since_ = sdl::ticks_ms();
+          return;
+        }
+        // not_found: the next layer (or base) sees the key
+      }
+    }
+  }
+
+  // 4. base — a pending it starts makes base the owner (the pointer
+  // alone suffices: the base keymap outlives every dispatch).
   const auto r = base_keymap_.feed(k);
   if (r.prefix_fired)
     execute(r.prefix_fired);
@@ -2326,12 +2629,38 @@ void App::dispatch_key(const key::Key &k) {
     return;
   }
   if (r.status == keymap::Keymap::Status::pending) {
+    pending_owner_ = &base_keymap_;
+    pending_owner_mode_.clear();
+    pending_owner_state_.clear();
     pending_since_ = sdl::ticks_ms();
     return;
   }
 
-  // 4. unbound with no owning state: character production itself arrives
-  // as a text_input event, which applies the policy — nothing to do here
+  // 5. every layer missed: the `keys` trigger evaluation point (ruling
+  // 16) — first-key only (a pending continuation returned above) and the
+  // replay cannot re-enter (evaluate_triggers=false there). A hit loads
+  // the plugin now and the same key re-dispatches once, so its fresh
+  // binding answers immediately.
+  if (evaluate_triggers && script_ != nullptr && script_->loader() != nullptr) {
+    if (script_->loader()->note_keys_trigger(k)) {
+      script_->loader()->drain();
+      // The load can leave a stale owner; the replay starts clean — and
+      // the replayed dispatch cannot re-enter the trigger branch.
+      pending_owner_ = nullptr;
+      pending_owner_mode_.clear();
+      pending_owner_state_.clear();
+      dispatch_key(k, /*evaluate_triggers=*/false);
+      return;
+    }
+  }
+
+  // 6. nothing handled the key: character production arrives as a
+  // text_input event (which applies the policy), so a text-producing key
+  // under an insert policy IS handled. Everything else — an unbound <f5>,
+  // a printable under a swallow state — is unhandled; the hook fires (it
+  // never stops the chain; nothing follows it anyway).
+  if (!text_producing(k) || !text_would_insert())
+    static_cast<void>(emit_script_hook("on_key_unhandled"));
 }
 
 bool App::service_timers() {

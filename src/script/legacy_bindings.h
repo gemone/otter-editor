@@ -33,6 +33,12 @@ class ScriptEngine;
 sol::table diagnostics_table(app::App &app, sol::state_view lua,
                              const std::string &uri);
 
+// One key-name from a binding table (or a plugin `keys` trigger): the
+// shared expansion the rest of src/script references. See the cpp for
+// the accepted shapes — including the "<leader>ot" mixed group form.
+key::KeySequence expand_key_name(const std::string &name,
+                                 const key::alias::Name_registry &aliases);
+
 // Binds the legacy otter.* tables onto one state. Registered LAST in
 // ApiBindings::bind_all so `otter` already carries the A3 tables.
 class Legacy_bindings {

@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "key/key.h"
 #include "script/legacy_bindings.h"
 #include "script/result.h"
 
@@ -34,7 +35,8 @@ class ScriptEngine;
 //              extension, a bare name matches the major mode name
 //   on       — {"on_save"}: the first emission of that hook
 //   cmd      — {"org_todo_cycle"}: the first otter.command.execute miss
-//   keys     — {"<leader>ot"}: recorded only (batch B wires dispatch_key)
+//   keys     — {"<leader>ot"}: the first key press a keymap layer
+//              misses that opens the sequence (the dispatcher replays)
 //   requires — {"org_core"}: forced-load chain when this plugin loads
 // Triggers present = lazy (the body waits); none = eager.
 struct Plugin_triggers {
@@ -50,6 +52,11 @@ struct Pending_plugin {
   std::string path;
   int priority = 50;
   Plugin_triggers triggers;
+  // The `keys` trigger strings pre-parsed at probe time (the alias
+  // registry as of the probe: a trigger naming an alias defined later
+  // never matches). A string that fails to parse logs once at probe and
+  // never matches.
+  std::vector<key::KeySequence> key_sequences;
   std::vector<std::string> requires_;
   sol::environment env; // the file-scoped environment the body runs in
 };
@@ -99,6 +106,12 @@ public:
   // list names the command; true when one did (the caller drains and
   // retries the lookup once).
   bool note_cmd_trigger(const std::string &name);
+
+  // A key press every keymap layer missed (App::dispatch_key, batch B):
+  // enqueue pending plugins whose `keys` list opens with this key; true
+  // when one did (the caller drains and re-dispatches the same key once
+  // so the freshly loaded bindings answer it immediately).
+  bool note_keys_trigger(const key::Key &key);
 
   // Drain the load queue: smallest priority first, ties by name; a
   // failing plugin is skipped (logged), the rest still load. Safe to

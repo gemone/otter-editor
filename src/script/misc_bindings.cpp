@@ -68,6 +68,39 @@ void Misc_bindings::bind_all(sol::state &lua) {
   config.set_function("clear", [&engine]() { engine.config().clear(); });
   record_api_entry(manifest, "config.clear", "", "");
 
+  // otter.slots: the ask-point registration (ruling 13). register
+  // REPLACES the (name, mode) point; {mode="org"} targets one mode's
+  // layer, no opts = the global registration. The slot names Otter asks
+  // today: indent.compute, format.before_save, statusline.render,
+  // hover.content (search.highlight / fold.compute arrive with those
+  // features).
+  const auto opts_mode = [](sol::variadic_args va) {
+    std::string mode;
+    for (const sol::object item : va) {
+      if (item.is<sol::table>()) {
+        mode = item.as<sol::table>().get_or("mode", std::string{});
+        break;
+      }
+    }
+    return mode;
+  };
+  sol::table slots_table = otter["slots"].get_or_create<sol::table>();
+  slots_table.set_function(
+      "register",
+      [&engine, opts_mode](const std::string &name, sol::protected_function fn,
+                           sol::variadic_args va) {
+        engine.slots().register_slot({name, opts_mode(std::move(va))},
+                                     std::move(fn));
+      });
+  record_api_entry(manifest, "slots.register",
+                   "name:string, fn:function, {mode?}=", "");
+  slots_table.set_function(
+      "unregister",
+      [&engine, opts_mode](const std::string &name, sol::variadic_args va) {
+        engine.slots().unregister_slot({name, opts_mode(std::move(va))});
+      });
+  record_api_entry(manifest, "slots.unregister", "name:string, {mode?}=", "");
+
   // otter._internal: the manifest reader and the doc-object getter the
   // tests (and batch B) resolve doc objects through.
   sol::table internal = otter["_internal"].get_or_create<sol::table>();

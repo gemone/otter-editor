@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "command/command.h"
@@ -88,6 +89,9 @@ public:
   std::string hover_popup_text() const {
     return hover_panel_ ? hover_panel_->text : std::string{};
   }
+  // The statusline the last drawn frame used (empty = the built-in
+  // segments drew). Tests assert the slot's fit/truncation through it.
+  const std::string &drawn_statusline() const { return drawn_statusline_; }
 
   // The script engine (null only when its initialize failed and Lua is
   // absent this session).
@@ -118,6 +122,18 @@ public:
       const std::string &, std::vector<const command::Command *>)>;
   void set_mx_filter(Mx_filter f) { mx_filter_ = std::move(f); }
 
+  // Re-apply the theme (the startup application; the path a future
+  // runtime theme switch would take too) and fire on_theme_changed along
+  // the focused mode stack (null-safe: no engine, no hook). Public so
+  // tests can re-apply after registering a hook.
+  void apply_theme();
+
+  // The owner a pending sequence lives in, resolved the way the
+  // dispatcher and the which-key panel resolve it (tests assert the B2
+  // owner memory through it; the panel reads the same source). Null =
+  // no pending sequence anywhere.
+  const keymap::Keymap *pending_owner() const;
+
 private:
   // Window layout: the content area (gutter + text) between the top
   // margin and the status bar. Recomputed each loop iteration, before
@@ -131,6 +147,18 @@ private:
   };
 
   void handle_event(const sdl::Event &event);
+  // Queues a mergeable hook (ruling 4: no arguments, at most once per
+  // frame — the engine's tick fires the queued set). Null-safe: a
+  // session without Lua queues nothing.
+  void queue_script_hook(std::string_view name);
+  // Fire one hook along the focused document's canonical mode stack
+  // (ruling 5) through the engine's emit_hook (the loader's `on`
+  // triggers evaluate first). Null-safe: a session without Lua emits
+  // nothing. Returns the dispatcher's boolean-false stop signal. The
+  // two overloads are every shape B2 emits: argument-less and one
+  // string argument (the path hooks).
+  bool emit_script_hook(std::string_view name);
+  bool emit_script_hook(std::string_view name, const std::string &arg);
   void draw();
   void update_geometry();
   // Pixel position -> byte offset of the caret position under it (the
@@ -142,9 +170,13 @@ private:
   // the default bindings table. Invalid rows (unknown state/command)
   // are skipped with a log line, never fatal.
   void setup_keymap();
-  // The 6.2 dispatch: pending continuation first, then the active state,
-  // then base; unbound keys fall to the text-input policy.
-  void dispatch_key(const key::Key &k);
+  // The dispatch chain (ruling 5's order, batch B): the structural
+  // guards, the on_key_press hook, the pending owner's continuation, the
+  // active state, the mode layers (minors first) and base; an unbound
+  // first key may load a pending plugin through its `keys` trigger (the
+  // same key re-dispatches once with triggers disabled); unbound keys
+  // fall to the text-input policy and the on_key_unhandled hook.
+  void dispatch_key(const key::Key &k, bool evaluate_triggers = true);
   // True while an unmatched printable's text_input lands in the document
   // (no state, or an insert-policy state); swallow and redirect policies
   // already own their text.
@@ -266,6 +298,10 @@ private:
   // Transient status-bar warning (unsaved-changes close block, I/O
   // errors); cleared by a successful open/save.
   std::string status_notice_;
+  // The statusline string the last frame actually drew (empty when the
+  // built-in segments drew): the fitted slot answer, so tests can assert
+  // the ruling-9 fit/truncation without pixel access.
+  std::string drawn_statusline_;
   // One "history is not durable" notice per session (the journal's
   // write_failed latch stays set once tripped).
   bool history_error_noted_ = false;
@@ -282,6 +318,23 @@ private:
   std::size_t caret_line_ = static_cast<std::size_t>(-1);
   std::size_t caret_byte_ = 0;
   float caret_width_ = 0.0f;
+  // Mergeable hook edges (ruling 4: argument-less, once per frame —
+  // App::draw queues, the engine's tick fires). Each keeps the previous
+  // frame's value to detect change.
+  std::pair<std::size_t, std::size_t> last_visible_range_{
+      static_cast<std::size_t>(-1), static_cast<std::size_t>(-1)};
+  // One row per selection: anchor (line, char_col) + caret (line,
+  // char_col) + shape flags — integers only, no per-frame rope walks.
+  struct Selection_sig {
+    std::size_t anchor_line;
+    std::size_t anchor_col;
+    std::size_t caret_line;
+    std::size_t caret_col;
+    bool linewise;
+    bool selecting;
+    bool operator==(const Selection_sig &) const = default;
+  };
+  std::vector<Selection_sig> last_selection_sig_;
   // Byte under the last pointer gesture. Mouse bindings are keymap
   // entries (<mouse-left>, ctrl-<mouse-left>, <mouse-drag>, ...) whose
   // commands read this instead of taking an argument.
@@ -297,6 +350,16 @@ private:
   keymap::Keymap base_keymap_;
   keymap::state::StateRegistry states_;
   std::uint32_t pending_since_ = 0;
+  // The B2 owner memory: the keymap a pending sequence lives in (the
+  // first layer whose feed started one). The dispatcher's continuation
+  // and the which-key panel both read it; cancel_pending clears it. The
+  // companion names guard the mode and state cases: a re-registered
+  // mode, otter.state.remove, an overriding re-registration and the
+  // reload sweep all replace or destroy the owning object, so the NAME
+  // re-resolves and invalidates a stale pointer (see pending_keymap).
+  keymap::Keymap *pending_owner_ = nullptr;
+  std::string pending_owner_mode_;
+  std::string pending_owner_state_;
   // One-shot: the next text_input dies because its key_down was consumed
   // by the keymap layer (a sequence that matched or died, or a bound bare
   // printable). Real SDL pairs every printable press with a text_input —
@@ -312,9 +375,12 @@ private:
     std::string query;
     std::size_t caret = 0;
     // filtered candidates with their name widths, measured ONCE at
-    // refilter (names are immutable; per-redraw shaping was the waste)
+    // refilter (names are immutable; per-redraw shaping was the waste).
+    // Candidates hold CommandIds, resolved through commands_.get() at
+    // use — a command unregistered while the palette is open renders
+    // inert instead of leaving a dangling Command pointer in the panel.
     struct Hit {
-      const command::Command *cmd;
+      command::CommandId id;
       float name_width;
     };
     std::vector<Hit> filtered;

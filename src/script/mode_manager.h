@@ -229,6 +229,14 @@ public:
   // layers in this order. Layers of unregistered names are skipped.
   std::vector<const keymap::Keymap *>
   mode_keymaps(const document::Document &doc) const;
+  // The FEEDABLE layers in the same order, each with its mode NAME: the
+  // dispatcher feeds these and records the name as the pending owner's
+  // identity (the pointer can dangle on a re-registration; see the
+  // App's owner memory). Non-const like ModeDef::mode_keymap: a mode
+  // registered without keys materializes its (empty) layer on demand,
+  // so every registered mode contributes one.
+  std::vector<std::pair<std::string, keymap::Keymap *>>
+  mutable_mode_keymaps(document::Document &doc);
 
   // One mode's key layer, or null when the mode is unknown.
   const keymap::Keymap *keymap_for_mode(const std::string &name) const;

@@ -719,6 +719,49 @@ TEST_CASE("mode stack stays canonical and key layers come reversed") {
   CHECK(fx.modes.mode_keymaps(plain).empty());
 }
 
+TEST_CASE("mutable_mode_keymaps pairs each layer with its mode name") {
+  Mode_fixture fx;
+  const otter::key::KeySequence x_seq{
+      otter::key::Key{'x', otter::key::mod_none}};
+  otter::script::ModeDef m1 = fx.minor("m1");
+  static_cast<void>(m1.mode_keymap().bind(x_seq, 7));
+  fx.modes.register_mode(std::move(m1));
+  fx.modes.register_mode(fx.major("org", {".org"}));
+  fx.modes.register_mode(fx.minor("m2"));
+
+  otter::document::Document doc;
+  fx.modes.on_document_opened(doc, "/x/n.org");
+  CHECK(fx.modes.enable_minor_mode(doc, "m1"));
+  CHECK(fx.modes.enable_minor_mode(doc, "m2"));
+
+  // The feedable layers walk the stack in reverse like mode_keymaps,
+  // each carrying its mode NAME (the dispatcher records it as the
+  // pending owner's identity).
+  const auto layers = fx.modes.mutable_mode_keymaps(doc);
+  REQUIRE(layers.size() == 3);
+  CHECK(layers[0].first == "m2");
+  CHECK(layers[0].second == fx.modes.keymap_for_mode("m2"));
+  CHECK(layers[1].first == "m1");
+  CHECK(layers[1].second == fx.modes.keymap_for_mode("m1"));
+  CHECK(layers[2].first == "org");
+  CHECK(layers[2].second == fx.modes.keymap_for_mode("org"));
+
+  // The returned layers are feedable: a sequence started in one lives
+  // there (this is the pending-owner mechanism the App rides on).
+  otter::keymap::Keymap *layer = layers[1].second;
+  const auto fed = layer->feed(otter::key::Key{'x', otter::key::mod_none});
+  CHECK(fed.status == otter::keymap::Keymap::Status::matched);
+  CHECK(layer->lookup(x_seq) == 7);
+
+  // A keys-less mode still contributes (its empty layer materializes on
+  // demand): the major's layer is a live, feedable object.
+  otter::keymap::Keymap *major_layer = layers[2].second;
+  REQUIRE(major_layer != nullptr);
+  const auto miss =
+      major_layer->feed(otter::key::Key{'x', otter::key::mod_none});
+  CHECK(miss.status == otter::keymap::Keymap::Status::not_found);
+}
+
 TEST_CASE("script engine forwards mode events to its mode manager") {
   otter::script::ScriptEngine engine(nullptr);
   REQUIRE(engine.initialize());
@@ -1634,4 +1677,343 @@ otter.mode.define("watched", {
   engine.tick();
   CHECK(script_value<bool>(engine,
                            "return otter.config.get('modewatch_ran', false)"));
+}
+
+// -- batch B1: the rule driver + doc handle lifecycle -------------------------
+
+#include "document/property.h"
+
+namespace {
+
+// Registers a TODO-highlight rule built from Lua helpers: match yields
+// one {start, finish, face} per "TODO" occurrence in the line (0-based,
+// line-relative), apply adds the span through properties.add with the
+// rule's name as the fourth argument. Returns the registry entry count.
+void register_todo_rule(otter::script::ScriptEngine &engine, const char *name,
+                        sol::state &lua) {
+  lua.safe_script(R"(
+    function todo_iter(text)
+      if not text:find("TODO") then return nil end
+      local pos = 0
+      return function()
+        local from, to = text:find("TODO", pos + 1)
+        if not from then return nil end
+        pos = to
+        return {start = from - 1, finish = to, face = "todo_face"}
+      end
+    end
+    function todo_apply(m, line_start, name)
+      otter.properties.add(line_start + m.start, line_start + m.finish,
+                           m.face, name)
+    end
+  )");
+  otter::script::RuleDef def;
+  def.name = name;
+  def.match = lua["todo_iter"];
+  def.apply = lua["todo_apply"];
+  engine.rules().register_rule(std::move(def));
+}
+
+} // namespace
+
+TEST_CASE("the rule driver turns rule matches into lua-rule spans") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+  register_todo_rule(fx.engine, "todo_rule", lua);
+  // Give the buffer a TODO on two lines: "TODO a\nplain\nTODO b".
+  fx.doc.erase(0, fx.doc.byte_length());
+  fx.doc.insert(0, "TODO a\nplain\nTODO b");
+
+  otter::document::PropertyIntervalTree tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), tree);
+
+  // The pass leaves no collector residue and restores the writable phase.
+  CHECK_FALSE(fx.engine.render_phase());
+  CHECK(fx.engine.frame_properties().empty());
+  // Both TODOs highlighted: line 0 [0,4), line 2 [13,17) — priority 10,
+  // source "lua-rule", and the rule's face string rides as the "face"
+  // property for App::draw to resolve against the theme.
+  std::vector<otter::document::PropertySpan> spans =
+      tree.query(0, fx.doc.byte_length());
+  REQUIRE(spans.size() == 2);
+  CHECK(spans[0].start_byte == 0);
+  CHECK(spans[0].end_byte == 4);
+  CHECK(spans[0].source == "lua-rule");
+  CHECK(spans[0].priority == 10);
+  const auto face = spans[0].props.find("face");
+  REQUIRE(face != spans[0].props.end());
+  CHECK(std::get<std::string>(face->second) == "todo_face");
+  CHECK(spans[1].start_byte == 13);
+  CHECK(spans[1].end_byte == 17);
+}
+
+TEST_CASE("the rule pass filters rules and survives rule errors") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+  lua.safe_script(R"(
+    COUNT = 0
+    function broken_match(text) error("boom") end
+    function quiet_match(text) return nil end
+    function count_apply(m, ls, name) COUNT = COUNT + 1 end
+    function counting_iter(text)
+      local n = 0
+      return function()
+        n = n + 1
+        if n > 2 then return nil end
+        return {start = 0, finish = 1, face = "f"}
+      end
+    end
+  )");
+
+  // The working rule: its apply counts every match the loop delivers.
+  otter::script::RuleDef counter;
+  counter.name = "counter";
+  counter.match = lua["counting_iter"];
+  counter.apply = lua["count_apply"];
+  fx.engine.rules().register_rule(std::move(counter));
+
+  // A rule whose match throws must not stop the others.
+  otter::script::RuleDef boom;
+  boom.name = "boom";
+  boom.match = lua["broken_match"];
+  boom.apply = lua["count_apply"];
+  fx.engine.rules().register_rule(std::move(boom));
+
+  // match returning nil contributes nothing, cleanly.
+  otter::script::RuleDef quiet;
+  quiet.name = "quiet";
+  quiet.match = lua["quiet_match"];
+  quiet.apply = lua["count_apply"];
+  fx.engine.rules().register_rule(std::move(quiet));
+
+  // A rule for another language never enters the loop (rulings 2/11 via
+  // the should_run filter in _internal.rules).
+  otter::script::RuleDef foreign;
+  foreign.name = "foreign";
+  foreign.language = "some-other-language";
+  foreign.match = lua["counting_iter"];
+  fx.engine.rules().register_rule(std::move(foreign));
+
+  // A disabled rule skips the loop too.
+  otter::script::RuleDef off_rule;
+  off_rule.name = "off_rule";
+  off_rule.match = lua["counting_iter"];
+  off_rule.apply = lua["count_apply"];
+  off_rule.enabled = false;
+  fx.engine.rules().register_rule(std::move(off_rule));
+
+  otter::document::PropertyIntervalTree tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), tree);
+
+  // The counting rule's apply saw its matches: 2 per line, 3 lines.
+  CHECK(script_value<int>(fx.engine, "return COUNT") == 6);
+  // boom/quiet/foreign/off_rule contributed nothing (boom's match errors
+  // were reported and the frame continued; the filters held).
+  CHECK(tree.span_count() == 0);
+  CHECK_FALSE(fx.engine.render_phase());
+  CHECK(fx.engine.frame_properties().empty());
+}
+
+TEST_CASE("a non-string rule error payload still reports and continues") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+  lua.safe_script(R"(
+    COUNT = 0
+    function numeric_error(text) error(42) end
+    function table_apply(m, ls, name) error({code = 1}) end
+    function count_apply(m, ls, name) COUNT = COUNT + 1 end
+    function counting_iter(text)
+      local n = 0
+      return function()
+        n = n + 1
+        if n > 2 then return nil end
+        return {start = 0, finish = 1, face = "f"}
+      end
+    end
+    function single_iter(text)
+      local n = 0
+      return function()
+        n = n + 1
+        if n > 1 then return nil end
+        return {start = 0, finish = 1, face = "f"}
+      end
+    end
+  )");
+
+  // The working rule must keep counting across the odd payloads.
+  otter::script::RuleDef counter;
+  counter.name = "counter";
+  counter.match = lua["counting_iter"];
+  counter.apply = lua["count_apply"];
+  fx.engine.rules().register_rule(std::move(counter));
+
+  // error(42): the numeric payload reaches rule_error (tostring'd by the
+  // driver), not a second binding type error that aborts the frame.
+  otter::script::RuleDef boom_number;
+  boom_number.name = "boom_number";
+  boom_number.match = lua["numeric_error"];
+  fx.engine.rules().register_rule(std::move(boom_number));
+
+  // error({code = 1}) in apply: a table payload, same contract — and the
+  // sibling rule's later matches still land.
+  otter::script::RuleDef boom_table;
+  boom_table.name = "boom_table";
+  boom_table.match = lua["single_iter"];
+  boom_table.apply = lua["table_apply"];
+  fx.engine.rules().register_rule(std::move(boom_table));
+
+  otter::document::PropertyIntervalTree tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), tree);
+
+  // The counting rule saw all its matches (2 per line, 3 lines): the
+  // non-string payloads were reported through rule_error and the frame
+  // continued (ruling 3's continue contract). Neither boom rule landed a
+  // span, and the render phase is restored.
+  CHECK(script_value<int>(fx.engine, "return COUNT") == 6);
+  CHECK(tree.span_count() == 0);
+  CHECK_FALSE(fx.engine.render_phase());
+  CHECK(fx.engine.frame_properties().empty());
+}
+
+TEST_CASE("properties.add names rules through the optional fourth argument") {
+  Engine_fixture fx;
+  fx.engine.set_render_phase(true);
+  script_ok(fx.engine, "otter.properties.add(0, 1, 'f', 'my_rule')");
+  REQUIRE(fx.engine.frame_properties().size() == 1);
+  CHECK(fx.engine.frame_properties()[0].rule_name == "my_rule");
+  // nil (or absent) keeps the empty name; the driver's apply wrapper
+  // always passes a name, so spans carry it end to end.
+  script_ok(fx.engine, "otter.properties.add(1, 2, 'f', nil)");
+  REQUIRE(fx.engine.frame_properties().size() == 2);
+  CHECK(fx.engine.frame_properties()[1].rule_name.empty());
+  CHECK(script_error(fx.engine, "otter.properties.add(2, 3, 'f', 42)")
+            .find("rule_name must be a string") != std::string::npos);
+  fx.engine.set_render_phase(false);
+}
+
+TEST_CASE("closing a document turns its Lua doc objects inert") {
+  Engine_fixture fx;
+  script_ok(fx.engine, "D = otter._internal.focused_doc()");
+  CHECK(script_value<std::string>(fx.engine, "return D:line(0)") == "héllo");
+  fx.engine.on_document_closed(fx.doc);
+  CHECK(script_error(fx.engine, "return D:line_count()")
+            .find("doc object has no document") != std::string::npos);
+  CHECK(script_error(fx.engine, "D:insert(0, 'x')")
+            .find("doc object has no document") != std::string::npos);
+  // The buffer itself stays reachable for the still-open session: a
+  // FRESH handle (the sugar, a new focused_doc call) works again.
+  CHECK(script_value<int>(fx.engine, "return otter.buffer.line_count()") == 3);
+}
+
+TEST_CASE("the rule pass skips quietly without focus, rules or driver") {
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::document::Document doc;
+  doc.insert(0, "some text");
+  otter::document::PropertyIntervalTree tree;
+  // No rules registered, no focused document: a quiet no-op, no crash.
+  engine.run_visible_rules(doc, 0, doc.byte_length(), tree);
+  CHECK(tree.span_count() == 0);
+  CHECK_FALSE(engine.render_phase());
+}
+
+TEST_CASE("the rule pass survives a driver that throws") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+  register_todo_rule(fx.engine, "todo_rule", lua);
+  // Sabotage the driver: the pass must swallow the failure (rate-limited
+  // log), restore the writable phase and still keep it a no-op for the
+  // frame's property tree.
+  fx.engine.lua_state()->sol()["otter"]["_internal"]["run_all_rules"] =
+      sol::lua_nil;
+  otter::document::PropertyIntervalTree tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), tree);
+  CHECK_FALSE(fx.engine.render_phase());
+  CHECK(tree.span_count() == 0);
+}
+
+// -- batch B3: the ask-point engines (ruling 13's three-state contract) -----
+
+TEST_CASE("statusline_text answers, falls back and survives errors") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+  otter::script::Statusline_material material;
+  material.mode_badge = "NORMAL";
+  material.line = 3;
+  material.col = 7;
+  material.line_count = 42;
+  material.path = "/tmp/x.txt";
+  material.dirty = true;
+
+  // No slot: empty (the App draws its built-in status bar).
+  CHECK(fx.engine.statusline_text(material).empty());
+
+  // A value slot receives the material as the ed table.
+  lua.script(R"(
+    otter.slots.register("statusline.render", function(ed)
+      return ed.mode_badge .. " " .. ed.line .. ":" .. ed.col .. " " ..
+             ed.line_count .. " " .. tostring(ed.dirty) .. " " .. ed.path
+    end)
+  )");
+  CHECK(fx.engine.statusline_text(material) == "NORMAL 3:7 42 true /tmp/x.txt");
+
+  // An explicit nil falls back; a wrong-typed answer too.
+  lua.script(R"(otter.slots.register("statusline.render", function(ed)
+    return nil
+  end))");
+  CHECK(fx.engine.statusline_text(material).empty());
+  lua.script(R"(otter.slots.register("statusline.render", function(ed)
+    return 42
+  end))");
+  CHECK(fx.engine.statusline_text(material).empty());
+
+  // An erroring slot degrades to empty (and keeps the engine alive).
+  lua.script(R"(otter.slots.register("statusline.render", function(ed)
+    error("boom")
+  end))");
+  CHECK(fx.engine.statusline_text(material).empty());
+  CHECK(fx.engine.statusline_text(material).empty());
+
+  // A mode-registered slot answers only on its own layer.
+  lua.script(R"(
+    otter.slots.register("statusline.render", function(ed)
+      return "org line"
+    end, { mode = "org" })
+  )");
+  CHECK(fx.engine.statusline_text(material).empty()); // no mode: global miss
+}
+
+TEST_CASE("indent_columns and hover_content walk the slot registry") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+
+  // No slot: the built-in defaults apply.
+  CHECK(fx.engine.indent_columns(fx.doc, 1, 0) == -1);
+  CHECK_FALSE(fx.engine.hover_content(fx.doc, 4).has_value());
+
+  lua.script(R"(
+    otter.slots.register("indent.compute", function(line, prev_line, doc)
+      return line * 2
+    end)
+    otter.slots.register("hover.content", function(doc, byte)
+      return "h:" .. byte
+    end)
+  )");
+  CHECK(fx.engine.indent_columns(fx.doc, 3, 2) == 6);
+  CHECK(fx.engine.hover_content(fx.doc, 4).value() == "h:4");
+
+  // nil / error / non-number answers drop to the defaults.
+  lua.script(R"(otter.slots.register("indent.compute", function()
+    return nil
+  end))");
+  CHECK(fx.engine.indent_columns(fx.doc, 3, 2) == -1);
+  lua.script(R"(otter.slots.register("indent.compute", function()
+    error("bad")
+  end))");
+  CHECK(fx.engine.indent_columns(fx.doc, 3, 2) == -1);
+
+  // An unfocused document is served by the defaults alone.
+  otter::document::Document other;
+  CHECK(fx.engine.indent_columns(other, 1, 0) == -1);
+  CHECK_FALSE(fx.engine.hover_content(other, 0).has_value());
 }

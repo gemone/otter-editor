@@ -259,12 +259,125 @@ TEST_CASE("vertical moves remember the wanted column") {
   compare(editor, "abcdef\nx\nabcdef", 4);
 }
 
-TEST_CASE("tab inserts spaces") {
+TEST_CASE("enter copies the previous line's indentation by default") {
   Document doc;
   Editor editor(doc);
+  doc.insert(0, "    alpha\nbeta\n");
+  editor.on_click(14); // end of "beta" (line 1); line 0 carries 4 blanks
+  editor.on_key_action(Key_action::enter);
+  compare(editor, "    alpha\nbeta\n    \n", 19); // "\n" + 4 copied blanks
+  editor.on_text_input("gamma");
+  compare(editor, "    alpha\nbeta\n    gamma\n", 24);
+}
+
+TEST_CASE("enter on line 0 and after a blank line indents by zero") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "    alpha\n\nbeta\n");
+  editor.on_click(0); // line 0: no previous line
+  editor.on_key_action(Key_action::enter);
+  compare(editor, "\n    alpha\n\nbeta\n", 1); // nothing to copy: 0 columns
+
+  editor.on_click(16); // end of "beta": the line above is empty
+  editor.on_key_action(Key_action::enter);
+  compare(editor, "\n    alpha\n\nbeta\n\n", 17);
+}
+
+TEST_CASE("the indent provider answers enter and tab") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "  two\n        eight");
+  editor.set_indent_provider([](std::size_t, std::size_t) { return 3; });
+  editor.on_click(8); // inside line 1's blanks
   editor.on_key_action(Key_action::tab);
-  compare(editor, "    ", 4);
-  CHECK(editor.document().line_at(0) == "    ");
+  // the provider's 3 columns replace the 8-blank run
+  compare(editor, "  two\n   eight", 9);
+
+  editor.on_click(5); // end of "  two"
+  editor.on_key_action(Key_action::enter);
+  // "\n" + the provider's 3 blanks, one text input, caret after them
+  compare(editor, "  two\n   \n   eight", 9);
+
+  // a negative answer = no opinion: the built-in default applies (line 0
+  // has no previous line, so the trim goes to 0)
+  editor.set_indent_provider([](std::size_t, std::size_t) { return -1; });
+  editor.on_click(2); // inside line 0's two blanks
+  editor.on_key_action(Key_action::tab);
+  compare(editor, "two\n   \n   eight", 0);
+}
+
+TEST_CASE("set_line_indent pads and trims as one undo step") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("x\n        deep\n  ok\n"); // the seeding burst
+  editor.end_typing_run();
+
+  // pad an empty leading run (the caret at the line start follows it)
+  editor.on_click(2); // line 1 start, caret byte 2 inside the 8 blanks
+  CHECK(editor.set_line_indent(1, 12));
+  compare(editor, "x\n            deep\n  ok\n", 14);
+
+  // trim: 12 blanks -> 2; the caret stays past the run, shifted by -10
+  CHECK(editor.set_line_indent(1, 2));
+  compare(editor, "x\n  deep\n  ok\n", 4);
+
+  // a caret inside the trimmed run lands after the new blanks
+  editor.on_click(3); // inside "  deep"'s blanks (bytes 2..4)
+  CHECK(editor.set_line_indent(1, 5));
+  compare(editor, "x\n     deep\n  ok\n", 7);
+
+  // already at the target: a no-op (no edit, no undo step)
+  CHECK_FALSE(editor.set_line_indent(1, 5));
+  compare(editor, "x\n     deep\n  ok\n", 7);
+
+  // unknown line / negative columns: no-op
+  CHECK_FALSE(editor.set_line_indent(9, 2));
+  CHECK_FALSE(editor.set_line_indent(1, -1));
+  compare(editor, "x\n     deep\n  ok\n", 7);
+
+  // undo walks the changes back one step at a time, caret following
+  REQUIRE(editor.undo());
+  compare(editor, "x\n  deep\n  ok\n", 3);
+  REQUIRE(editor.undo());
+  compare(editor, "x\n            deep\n  ok\n", 14);
+  REQUIRE(editor.undo());
+  compare(editor, "x\n        deep\n  ok\n", 2);
+  REQUIRE(editor.undo()); // the seeding burst is the last step
+  compare(editor, "", 0);
+  CHECK_FALSE(editor.undo());
+}
+
+TEST_CASE("apply_replacements batches rows in one undo group") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("alpha beta gamma delta"); // the seeding burst
+  editor.end_typing_run();
+  editor.on_click(17); // caret inside "delta"
+
+  std::vector<otter::editor::Text_replacement> rows;
+  rows.push_back({0, 5, "ALPHA"});
+  rows.push_back({11, 16, "GAMMA"});
+  REQUIRE(editor.apply_replacements(std::move(rows), "format-before-save"));
+  compare(editor, "ALPHA beta GAMMA delta", 17); // caret landed at GAMMA's end
+
+  // one undo step restores the original bytes and the caret
+  REQUIRE(editor.undo());
+  compare(editor, "alpha beta gamma delta", 17);
+  REQUIRE(editor.redo());
+  compare(editor, "ALPHA beta GAMMA delta", 17);
+
+  // an out-of-bounds row drops the whole batch
+  rows.clear();
+  rows.push_back({0, 5, "x"});
+  rows.push_back({100, 200, "y"});
+  CHECK_FALSE(editor.apply_replacements(std::move(rows), "format-before-save"));
+  compare(editor, "ALPHA beta GAMMA delta", 17);
+  // an overlapping batch drops too
+  rows.clear();
+  rows.push_back({0, 8, "x"});
+  rows.push_back({5, 10, "y"});
+  CHECK_FALSE(editor.apply_replacements(std::move(rows), "format-before-save"));
+  compare(editor, "ALPHA beta GAMMA delta", 17);
 }
 
 TEST_CASE("click places the caret at a byte offset") {
@@ -1318,24 +1431,66 @@ TEST_CASE("fuzzy against string shadow") {
         sclose();
         break;
       }
-      case Key_action::enter:
+      case Key_action::enter: {
         sclose();
+        // (B3) auto-indent: "\n" + the previous line's leading blanks (the
+        // built-in default; no provider injected in this soak). The indent
+        // is computed from the CARET's line before the selection erases.
+        const std::size_t caret_line = shadow::line_of(shadow, cursor);
+        std::size_t blanks = 0;
+        if (caret_line > 0) {
+          const std::size_t prev = shadow::line_start(shadow, caret_line - 1);
+          const std::string prev_text =
+              shadow.substr(prev, shadow::line_len(shadow, caret_line - 1));
+          std::size_t n = 0;
+          while (n < prev_text.size() &&
+                 (prev_text[n] == ' ' || prev_text[n] == '\t'))
+            ++n;
+          blanks = n;
+        }
+        const std::string text = "\n" + std::string(blanks, ' ');
         sel_erase();
         selecting = false;
         want = std::string::npos;
-        srec(true, cursor, "\n");
-        shadow.insert(cursor, "\n");
-        ++cursor;
+        srec(true, cursor, text);
+        shadow.insert(cursor, text);
+        cursor += 1 + blanks;
         sclose();
         break;
-      case Key_action::tab: // merges like typing: no close
-        sel_erase();
-        selecting = false;
-        want = std::string::npos;
-        srec(true, cursor, "    ");
-        shadow.insert(cursor, "    ");
-        cursor += 4;
+      }
+      case Key_action::tab: {
+        // (B3, ruling 7): tab SETS the caret line's indent to the default
+        // answer (the previous line's blank run). A no-op (the line is
+        // already there) changes nothing at all — no close, no collapse.
+        const std::size_t caret_line = shadow::line_of(shadow, cursor);
+        const auto blanks_of = [&](std::size_t line) {
+          const std::size_t at = shadow::line_start(shadow, line);
+          const std::string text =
+              shadow.substr(at, shadow::line_len(shadow, line));
+          std::size_t n = 0;
+          while (n < text.size() && (text[n] == ' ' || text[n] == '\t'))
+            ++n;
+          return n;
+        };
+        const std::size_t target =
+            caret_line == 0 ? 0 : blanks_of(caret_line - 1);
+        const std::size_t start = shadow::line_start(shadow, caret_line);
+        const std::size_t old = blanks_of(caret_line);
+        if (old != target) {
+          sclose();
+          srec(false, start, shadow.substr(start, old));
+          shadow.erase(start, old);
+          srec(true, start, std::string(target, ' '));
+          shadow.insert(start, std::string(target, ' '));
+          cursor =
+              cursor <= start + old ? start + target : cursor + target - old;
+          sclose();
+          selecting = false; // apply_edits collapses the selection
+          anchor = cursor;
+          want = std::string::npos;
+        }
         break;
+      }
       }
     } else if (what < 9) {
       // undo (return values must agree: stack depths stay in lockstep)

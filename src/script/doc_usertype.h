@@ -2,12 +2,12 @@
 // in a variable. Every object carries a Doc_handle — which engine it
 // answers to (the render-phase write guard and the mode name come from
 // there) plus the document it operates on — and every method goes through
-// document::Document's own change pipeline (undo wiring swaps the channel
-// in batch B).
+// document::Document's own change pipeline.
 //
-// A3 limitation, on purpose: a document closed while a Lua object still
-// refers to it leaves the handle dangling (the null-doc case throws; the
-// closed-doc case is batch B's lifecycle wiring).
+// Lifecycle: a document closed while a Lua object still refers to it is
+// nulled out (engine::on_document_closed walks the live handles), so the
+// old object throws "doc object has no document" instead of touching the
+// replacement buffer.
 
 #pragma once
 
@@ -24,10 +24,41 @@
 namespace otter::script {
 
 // The payload every doc usertype object carries. `doc` is null only for a
-// handle constructed without a document; every method rejects it.
+// handle constructed without a document — or one whose document CLOSED
+// (on_document_closed nulls it out), which every method then rejects, so
+// a Lua-held object can never touch a replaced buffer.
+// Registration: every constructed handle joins its engine's live list
+// (track_doc_handle) and leaves it in its destructor (untrack), so the
+// engine can null them in bulk when a document closes.
 struct Doc_handle {
   ScriptEngine *engine = nullptr;
   document::Document *doc = nullptr;
+
+  Doc_handle() = default;
+  Doc_handle(ScriptEngine *owner, document::Document *document)
+      : engine(owner), doc(document) {
+    if (engine != nullptr)
+      engine->track_doc_handle(this);
+  }
+  Doc_handle(const Doc_handle &other) : engine(other.engine), doc(other.doc) {
+    if (engine != nullptr)
+      engine->track_doc_handle(this);
+  }
+  Doc_handle &operator=(const Doc_handle &other) {
+    if (this == &other)
+      return *this;
+    if (engine != nullptr)
+      engine->untrack_doc_handle(this);
+    engine = other.engine;
+    doc = other.doc;
+    if (engine != nullptr)
+      engine->track_doc_handle(this);
+    return *this;
+  }
+  ~Doc_handle() {
+    if (engine != nullptr)
+      engine->untrack_doc_handle(this);
+  }
 };
 
 // -- the pinned method set (spec §4) ---------------------------------------

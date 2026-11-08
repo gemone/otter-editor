@@ -431,6 +431,41 @@ otter.command.register("org_jump", {
   CHECK(app.script()->config().has("org_jump_ran"));
 }
 
+TEST_CASE(
+    "keys triggers: the loader matches the first key of a pending plugin") {
+  Config_loader_fixture fx;
+  App app;
+  const std::string plugins_dir =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins_dir);
+  {
+    std::ofstream out(plugins_dir + "/org_plug.lua", std::ios::binary);
+    out << R"lua(
+otter.plugin.define{ keys = {"<leader>ot", "gz"} }
+)lua";
+  }
+
+  // The scan: the plugin waits in the pending table (lazy, keys only).
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->pending_count() == 1);
+
+  // Non-matching keys miss — the trigger's SECOND key alone never
+  // matches, only a sequence's first key enqueues.
+  CHECK_FALSE(
+      app.script()->loader()->note_keys_trigger(otter::test::key_of("t")));
+  CHECK_FALSE(
+      app.script()->loader()->note_keys_trigger(otter::test::key_of("z")));
+  CHECK(app.script()->loader()->queued_count() == 0);
+  // The first keys match: <leader> (= space) and the bare g of "gz".
+  CHECK(app.script()->loader()->note_keys_trigger(
+      otter::test::key_of("<space>")));
+  CHECK(app.script()->loader()->queued_count() == 1);
+  CHECK(app.script()->loader()->note_keys_trigger(otter::test::key_of("g")));
+  app.script()->loader()->drain();
+  CHECK(app.script()->loader()->is_loaded("org_plug"));
+  CHECK(app.script()->loader()->pending_count() == 0);
+}
+
 TEST_CASE("a broken config rolls the A4 registries back too") {
   App app;
 

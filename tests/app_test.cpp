@@ -18,6 +18,8 @@
 #include "key/key.h"
 #include "key_helpers.h"
 #include "platform/uri.h"
+#include "script/loader.h"
+#include "script/mode_manager.h"
 #include "sdl/sdl.h"
 #include "string_shadow.h"
 
@@ -2015,4 +2017,700 @@ TEST_CASE("completion, goto and hover work against clangd") {
   REQUIRE(app.hover_popup_open());
   CHECK(app.hover_popup_text().find("add") != std::string::npos);
   std::filesystem::remove(path);
+}
+
+TEST_CASE("render hooks fire around every draw") {
+  REQUIRE(g_dummy_env);
+  App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"(
+    BEFORE, AFTER = 0, 0
+    otter.event.on("on_before_render", function() BEFORE = BEFORE + 1 end)
+    otter.event.on("on_after_render", function() AFTER = AFTER + 1 end)
+  )");
+  // quit arrives a few frames in, so several draws happen
+  std::atomic<bool> done{false};
+  std::thread reissue([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    otter::sdl::push_quit();
+  });
+  REQUIRE(app.run() == 0);
+  done.store(true);
+  reissue.join();
+  const int before = view["BEFORE"].get<int>();
+  const int after = view["AFTER"].get<int>();
+  CHECK(before >= 1);
+  CHECK(before == after); // every draw runs both, in order
+}
+
+TEST_CASE("mergeable hooks fire once per frame, without arguments") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_hooks_file.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 400; ++i)
+      out << "hook line " << i << "\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"(
+    TEXT, CURSOR, SEL, VIS = 0, 0, 0, 0
+    otter.event.on("on_text_change", function(...) TEXT = TEXT + 1 end)
+    otter.event.on("on_cursor_move", function(...) CURSOR = CURSOR + 1 end)
+    otter.event.on("on_selection_change", function(...) SEL = SEL + 1 end)
+    otter.event.on("on_visible_range_changed", function(...) VIS = VIS + 1 end)
+  )");
+  otter::sdl::push_text_input("a"); // one-frame batch of two edits
+  otter::sdl::push_text_input("b");
+  otter::sdl::push_wheel(-2.0f);   // the visible window moves
+  otter::sdl::push_key(Key::down); // the caret moves
+  push_save(); // the close guard lets quit through once the bytes land
+  // The quit arrives a few frames in: the mergeable set needs one
+  // service_timers pass between the event batch and the exit.
+  std::atomic<bool> done{false};
+  std::thread reissue([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    otter::sdl::push_quit();
+  });
+  REQUIRE(app.run() == 0);
+  done.store(true);
+  reissue.join();
+  const int text_count = view["TEXT"].get<int>();
+  const int cursor_count = view["CURSOR"].get<int>();
+  const int sel_count = view["SEL"].get<int>();
+  const int vis_count = view["VIS"].get<int>();
+  // Both edits landed in one frame: the hook queued twice, fired once.
+  CHECK(text_count == 1);
+  CHECK(cursor_count >= 1);
+  CHECK(sel_count >= 1);
+  CHECK(vis_count >= 1);
+}
+
+TEST_CASE("load_file turns old doc objects inert and re-opens the engine") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_lifecycle.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\nbeta\n";
+  }
+  App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  // The handle is captured BEFORE run() seeds the demo text; the same
+  // object must see the seed and then die at the buffer swap.
+  view.safe_script("D = otter._internal.focused_doc()");
+  otter::sdl::push_quit(); // the seed buffer is clean: quit passes
+  REQUIRE(app.run() == 0);
+  sol::protected_function_result seeded = view.safe_script("return D:line(0)");
+  REQUIRE(seeded.valid());
+  CHECK(seeded.get<std::string>().find("Otter") == 0);
+  REQUIRE(app.load_file(path));
+  // The pre-open object is inert; a fresh sugar call answers again.
+  sol::protected_function_result dead =
+      view.safe_script("return D:line(0)", sol::script_pass_on_error);
+  REQUIRE_FALSE(dead.valid());
+  CHECK(
+      std::string(sol::error(dead).what()).find("doc object has no document") !=
+      std::string::npos);
+  sol::protected_function_result fresh =
+      view.safe_script("return otter.buffer.line_count()");
+  REQUIRE(fresh.valid());
+  CHECK(fresh.get<int>() == 3); // "alpha\nbeta\n" = two newlines, 3 lines
+  CHECK(app.script()->path_of(&app.document()) == path);
+}
+
+TEST_CASE("dispatch order: state beats mode layers, mode layers beat base") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_mode_dispatch.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    STATE_Z = 0
+    otter.mode.define("probe", {
+      extensions = {".txt"},
+      keys = { z = "move_doc_end" },
+    })
+    otter.keymap.bind({ z = "move_doc_start" })
+    otter.state.define("shadow", {
+      z = function() STATE_Z = STATE_Z + 1 end,
+      ["<esc>"] = "exit_state",
+    })
+    otter.keymap.bind({
+      ["ctrl-q"] = function() otter.state.switch("shadow") end,
+    })
+  )lua");
+  REQUIRE(view["STATE_Z"].get_or(0) == 0);
+  REQUIRE(app.load_file(path)); // the major mode attaches to the .txt path
+  const std::size_t end_line = app.document().line_count() - 1;
+
+  // 1. no state: the mode layer answers, base's z never fires
+  otter::sdl::push_raw_key('z');
+  // 2. switch to the shadow state, press z: the STATE's binding answers
+  //    (bare ctrl-q — the anon base binding switches the state)
+  otter::sdl::push_raw_key('q', false, true);
+  otter::sdl::push_raw_key('z');
+  // 3. esc leaves the state (its binding)
+  otter::sdl::push_key(Key::escape);
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == end_line); // mode layer beat base
+  CHECK(view["STATE_Z"].get<int>() == 1);          // the state beat the mode
+}
+
+TEST_CASE("pending owner: a mode-layer sequence feeds only its owner") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_owner_seq.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.mode.define("probe", {
+      extensions = {".txt"},
+      keys = { g = { g = "move_doc_start" } },
+    })
+    otter.keymap.bind({ g = function() BASE_G = BASE_G + 1 end })
+  )lua");
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('g'); // the continuation feeds the owner only
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // "g g" completed through the mode layer (doc start), and base's g —
+  // the lower layer that would have matched the first key — never saw
+  // either key: the owner memory kept the sequence in its layer.
+  CHECK(app.editor().cursor().line() == 0);
+  CHECK(view["BASE_G"].get<int>() == 0);
+}
+
+TEST_CASE("pending owner: the which-key panel reads the owner layer") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_owner_panel.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.mode.define("probe", {
+      extensions = {".txt"},
+      keys = { g = { g = "move_doc_start" } },
+    })
+  )lua");
+  REQUIRE(app.load_file(path));
+
+  push_save();                   // clean the loaded buffer so the quit passes
+  otter::sdl::push_raw_key('g'); // the sequence starts in the mode layer
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // The pending lives in the mode layer, and the owner pointer — the
+  // same source the which-key panel draws from — says so.
+  const otter::keymap::Keymap *owner = app.pending_owner();
+  REQUIRE(owner != nullptr);
+  CHECK(owner == app.script()->mode_manager()->keymap_for_mode("probe"));
+  CHECK(owner->has_pending());
+  CHECK(owner->pending() == otter::test::seq_of("g"));
+}
+
+TEST_CASE("pending owner: removing the owning state drops the memory") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_owner_state.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    GONE = false
+    otter.state.define("probe", {
+      g = {
+        g = "move_doc_start",
+        ["ctrl-r"] = function()
+          otter.state.remove("probe")
+          GONE = otter.state.current() == nil
+        end,
+      },
+    })
+    otter.keymap.bind({ g = "move_doc_end", ["ctrl-q"] = function()
+      otter.state.switch("probe")
+    end })
+  )lua");
+  REQUIRE(app.load_file(path));
+
+  // Arm a pending in the probe state's keymap, then remove the state out
+  // from under it: the owner memory must drop by NAME (the State and its
+  // by-value Keymap died), or the next loop iteration dereferences freed
+  // memory (see pending_keymap's state guard).
+  otter::sdl::push_raw_key('q', false, true); // ctrl-q -> the probe state
+  otter::sdl::push_raw_key('g');              // "g" arms the pending there
+  // "g ctrl-r" matches IN the owner layer: the command erases the state
+  // (the active one exits first, then the State object is destroyed)
+  otter::sdl::push_raw_key('r', false, true);
+  // the memory dropped: this fresh key dispatches from the chain top
+  otter::sdl::push_raw_key('g'); // base's g -> move_doc_end
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(view["GONE"].get<bool>());       // the removal ran and exited it
+  CHECK(app.pending_owner() == nullptr); // the stale memory did not survive
+  CHECK(app.editor().cursor().line() ==
+        app.document().line_count() - 1); // the trailing g reached base
+}
+
+TEST_CASE(
+    "keys trigger: the first press loads the plugin and replays the key") {
+  REQUIRE(g_dummy_env);
+  const std::string config_dir =
+      otter::test::fresh_temp_dir("otter_b2_keys_trigger");
+  otter::test::set_env_var("OTTER_CONFIG_DIR", config_dir.c_str());
+  otter::test::unset_env_var(
+      "OTTER_NO_CONFIG"); // the scan lives behind this escape
+  const std::string plugins_dir =
+      (std::filesystem::path(config_dir) / "plugins").string();
+  std::filesystem::create_directories(plugins_dir);
+  {
+    std::ofstream out(plugins_dir + "/trigger_plug.lua", std::ios::binary);
+    out << R"lua(
+otter.plugin.define{ keys = {"z"} }
+otter.keymap.bind({ z = "move_doc_end" })
+)lua";
+  }
+  const std::string path = otter::test::temp_path("otter_b2_keys_trigger.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+
+  // The first press misses every keymap layer: the keys trigger loads
+  // the plugin, and the SAME key re-dispatches so its fresh binding
+  // answers the very press that loaded it.
+  otter::sdl::push_raw_key('z');
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.script()->loader()->is_loaded("trigger_plug"));
+  CHECK(app.script()->loader()->pending_count() == 0);
+  CHECK(app.editor().cursor().line() ==
+        app.document().line_count() - 1); // the replayed key moved the caret
+  otter::test::unset_env_var("OTTER_CONFIG_DIR");
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+}
+
+TEST_CASE("on_key_press returning false swallows the key") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_key_press.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    PRESSED, RAN = 0, 0
+    otter.event.on("on_key_press", function()
+      PRESSED = PRESSED + 1
+      if PRESSED == 1 then return false end
+    end)
+    otter.keymap.bind({ z = function() RAN = RAN + 1 end })
+  )lua");
+
+  otter::sdl::push_raw_key('z');
+  otter::sdl::push_raw_key('z');
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(view["PRESSED"].get<int>() == 4);
+  CHECK(view["RAN"].get<int>() == 1);
+}
+
+TEST_CASE(
+    "on_key_unhandled fires when no layer and no policy handled the key") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_unhandled.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    UNHANDLED = 0
+    otter.event.on("on_key_unhandled", function() UNHANDLED = UNHANDLED + 1 end)
+  )lua");
+
+  // Two bare <f5> presses: bound nowhere, they are unhandled. The save
+  // chord (C-x C-s) is bound, and ctrl-a is bound — neither counts.
+  otter::sdl::push_raw_key(otter::key::f_key(5));
+  otter::sdl::push_raw_key(otter::key::f_key(5));
+  otter::sdl::push_raw_key('a', false, true);
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(view["UNHANDLED"].get<int>() == 2);
+}
+
+TEST_CASE("on_undo and on_redo fire from their commands") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_undo_redo.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    UNDO, REDO = 0, 0
+    otter.event.on("on_undo", function() UNDO = UNDO + 1 end)
+    otter.event.on("on_redo", function() REDO = REDO + 1 end)
+  )lua");
+
+  app.editor().on_text_input("X"); // one edit to undo
+  const auto *undo = app.commands().find_by_name("undo");
+  const auto *redo = app.commands().find_by_name("redo");
+  REQUIRE(undo != nullptr);
+  REQUIRE(redo != nullptr);
+  REQUIRE(app.commands().execute(undo->id).has_value());
+  CHECK(view["UNDO"].get<int>() == 1);
+  REQUIRE(app.commands().execute(redo->id).has_value());
+  CHECK(view["REDO"].get<int>() == 1);
+  CHECK(full_text(app.document()) == "Xone\ntwo\nthree\n"); // redo restored
+}
+
+TEST_CASE("on_open and on_load fire on a successful load_file, with the path") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_open_load.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPEN, LOAD = "", ""
+    otter.event.on("on_open", function(p) OPEN = p end)
+    otter.event.on("on_load", function(p) LOAD = p end)
+  )lua");
+  REQUIRE(app.load_file(path));
+
+  CHECK(view["OPEN"].get<std::string>() == path);
+  CHECK(view["LOAD"].get<std::string>() == path);
+}
+
+TEST_CASE("on_before_save vetoes once; on_save/on_after_save carry the path") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b2_save_hooks.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    VETO, SAVED, AFTER = 0, 0, 0
+    SAVED_PATH, AFTER_PATH = "", ""
+    otter.event.on("on_before_save", function(p)
+      VETO = VETO + 1
+      if VETO == 1 then return false end
+    end)
+    otter.event.on("on_save", function(p)
+      SAVED = SAVED + 1
+      SAVED_PATH = p
+    end)
+    otter.event.on("on_after_save", function(p)
+      AFTER = AFTER + 1
+      AFTER_PATH = p
+    end)
+  )lua");
+
+  otter::sdl::push_text_input("X"); // one edit: the buffer is dirty
+  push_save();                      // vetoed: no write, notice, dirty stays
+  push_save();                      // allowed: the write lands
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(view["VETO"].get<int>() == 2);
+  CHECK(view["SAVED"].get<int>() == 1);
+  CHECK(view["SAVED_PATH"].get<std::string>() == path);
+  CHECK(view["AFTER"].get<int>() == 1);
+  CHECK(view["AFTER_PATH"].get<std::string>() == path);
+  std::ifstream in(path, std::ios::binary);
+  std::string on_disk((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+  CHECK(on_disk == "Xone\ntwo\nthree\n");
+}
+
+TEST_CASE("on_theme_changed fires on re-application") {
+  REQUIRE(g_dummy_env);
+  App app;
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    THEME = 0
+    otter.event.on("on_theme_changed", function() THEME = THEME + 1 end)
+  )lua");
+  app.apply_theme();
+  CHECK(view["THEME"].get<int>() == 1);
+}
+
+// -- batch B3: the four ask-points (indent / format / statusline / hover) --
+
+TEST_CASE("indent slot drives Tab and Enter; one undo step per action") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b3_indent.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "    deep\nflat\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.slots.register("indent.compute", function(line, prev_line, doc)
+      return 3
+    end)
+  )lua");
+
+  // Tab on "flat" (line 1, byte 9): the slot's 3 columns replace the
+  // 0-blank run; the caret follows the new blanks.
+  app.editor().select_range(9, 9);
+  otter::sdl::push_key(Key::tab);
+  otter::sdl::push_key(Key::enter);
+  push_undo();
+  push_save(); // the close guard lets quit through once the bytes land
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // the enter landed as "\n" + the slot's three blanks and undoes as one
+  // step, leaving the tab's re-indent in place
+  CHECK(full_text(app.document()) == "    deep\n   flat\n");
+}
+
+TEST_CASE("a nil indent slot falls to the built-in default") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b3_indent_nil.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "  one\nflat\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.slots.register("indent.compute", function()
+      return nil
+    end)
+  )lua");
+
+  // the default copies the previous line's blanks: "flat" gains the two
+  app.editor().select_range(6, 6);
+  otter::sdl::push_key(Key::tab);
+  push_save(); // the close guard lets quit through once the bytes land
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "  one\n  flat\n");
+}
+
+TEST_CASE("format.before_save applies as one undo step and writes formatted") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b3_format.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\nbeta\ngamma\n";
+  }
+  App app;
+  REQUIRE(app.load_file(path));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.slots.register("format.before_save", function(doc)
+      local s = doc:text_in_range(0, doc:byte_length())
+      local i = s:find("beta")
+      return { { start = i - 1, finish = i - 1 + 4, text = "BETA" } }
+    end)
+  )lua");
+
+  otter::sdl::push_text_input("X"); // dirty the buffer
+  push_save();                      // the slot rewrites "beta" pre-snapshot
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  std::ifstream in(path, std::ios::binary);
+  std::string on_disk((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+  CHECK(on_disk == "Xalpha\nBETA\ngamma\n"); // the snapshot carried the format
+
+  // the whole format batch is ONE undo step (the typing before it is the
+  // second), verified directly on the exited app
+  REQUIRE(app.editor().undo());
+  CHECK(full_text(app.document()) == "Xalpha\nbeta\ngamma\n");
+  REQUIRE(app.editor().undo());
+  CHECK(full_text(app.document()) == "alpha\nbeta\ngamma\n");
+}
+
+TEST_CASE("a failing or nil format slot still saves the file unchanged") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b3_format_err.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\nbeta\n";
+  }
+  {
+    App app; // the slot raises: the save must proceed unformatted
+    REQUIRE(app.load_file(path));
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script(R"lua(
+      otter.slots.register("format.before_save", function(doc)
+        error("boom")
+      end)
+    )lua");
+    otter::sdl::push_text_input("X");
+    push_save();
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+  }
+  {
+    App app2; // a nil answer skips the same way
+    REQUIRE(app2.load_file(path));
+    sol::state_view view2(app2.script()->lua_state()->raw());
+    view2.safe_script(R"lua(
+      otter.slots.register("format.before_save", function(doc)
+        return nil
+      end)
+    )lua");
+    otter::sdl::push_text_input("Y");
+    push_save();
+    otter::sdl::push_quit();
+    REQUIRE(app2.run() == 0);
+  }
+  std::ifstream in(path, std::ios::binary);
+  std::string on_disk((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+  CHECK(on_disk == "YXalpha\nbeta\n"); // both saves landed, neither formatted
+}
+
+TEST_CASE("statusline slot feeds every draw and errors fall back") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b3_statusline.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\n";
+  }
+  {
+    App app;
+    REQUIRE(app.load_file(path));
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script(R"lua(
+    SEEN_BADGE, SEEN_DIRTY, CALLS = "", nil, 0
+    otter.slots.register("statusline.render", function(ed)
+      CALLS = CALLS + 1
+      SEEN_BADGE = ed.mode_badge
+      SEEN_DIRTY = ed.dirty
+      -- a whole-window powerline bar (ruling 9's target user): the frame
+      -- must FIT it, never draw it raw off-window
+      return string.rep("SL", 2000) .. " " .. ed.line .. ":" .. ed.col
+    end)
+  )lua");
+    std::atomic<bool> done{false};
+    std::thread reissue([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      otter::sdl::push_quit();
+    });
+    REQUIRE(app.run() == 0);
+    done.store(true);
+    reissue.join();
+    const int calls = view["CALLS"].get<int>();
+    CHECK(calls >= 1); // the draw path asked the slot
+    // ruling 9's truncation contract: the drawn string is the FITTED
+    // answer (bounded by the window width, ellipsized), never the raw
+    // whole-window bar
+    const std::string &drawn = app.drawn_statusline();
+    CHECK_FALSE(drawn.empty());
+    CHECK(drawn.size() < 4004); // truncated: the slot returned 4004 chars
+    CHECK(drawn.compare(drawn.size() - 3, 3, "...") == 0); // ellipsized
+  }
+  {
+    // an erroring slot degrades to the built-in bar: the frame survives
+    App app2;
+    REQUIRE(app2.load_file(path));
+    sol::state_view view2(app2.script()->lua_state()->raw());
+    view2.safe_script(R"lua(
+      CALLS = 0
+      otter.slots.register("statusline.render", function(ed)
+        CALLS = CALLS + 1
+        error("boom")
+      end)
+    )lua");
+    std::atomic<bool> done2{false};
+    std::thread reissue2([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      otter::sdl::push_quit();
+    });
+    REQUIRE(app2.run() == 0);
+    done2.store(true);
+    reissue2.join();
+    CHECK(view2["CALLS"].get<int>() >= 1);  // still consulted, still safe
+    CHECK(app2.drawn_statusline().empty()); // the built-in bar drew
+  }
+}
+
+TEST_CASE("hover.content answers before the LSP pipeline") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_b3_hover.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "hover me\n";
+  }
+  {
+    App app; // the slot's string takes the existing hover panel
+    REQUIRE(app.load_file(path));
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script(R"lua(
+      otter.slots.register("hover.content", function(doc, byte)
+        return "lua hover " .. byte
+      end)
+    )lua");
+    auto *hover = app.commands().find_by_name("lsp_hover");
+    REQUIRE(hover != nullptr);
+    CHECK(app.commands().execute(hover->id).has_value());
+    REQUIRE(app.hover_popup_open());
+    CHECK(app.hover_popup_text().find("lua hover") != std::string::npos);
+  }
+  {
+    App app2; // nil falls through to LSP: no server for .txt, no panel
+    REQUIRE(app2.load_file(path));
+    sol::state_view view2(app2.script()->lua_state()->raw());
+    view2.safe_script(R"lua(
+      otter.slots.register("hover.content", function(doc, byte)
+        return nil
+      end)
+    )lua");
+    auto *hover2 = app2.commands().find_by_name("lsp_hover");
+    REQUIRE(hover2 != nullptr);
+    CHECK(app2.commands().execute(hover2->id).has_value());
+    CHECK_FALSE(app2.hover_popup_open());
+  }
 }

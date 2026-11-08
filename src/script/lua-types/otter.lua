@@ -1,6 +1,6 @@
 ---@meta
 -- otter.lua: the LuaLS type definitions for the Otter editor scripting
--- API (batch C3). Ships next to the executable under queries/types/ and
+-- API (batch C3). Ships next to the executable under types/ and
 -- reaches lua-language-server through its --doc argument; the one file
 -- is the whole type surface, kept in lockstep with the C++ bindings by
 -- the CI consistency test in test_script (declaration names extracted

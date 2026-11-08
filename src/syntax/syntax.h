@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -144,6 +145,9 @@ private:
   // Capture names are query-owned and live as long as query_; collected
   // once per query instead of per frame.
   std::vector<std::string_view> capture_names_;
+  // Languages already reported as lacking a highlight query: one warning
+  // per language per session, however many documents open.
+  std::unordered_set<std::string> warned_languages_;
   // Span cache: valid while generation_ == span_gen_ and the requested
   // range falls inside [span_from_, span_to_). generation_ bumps on every
   // tree change (edit, close, reopen).

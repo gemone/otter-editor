@@ -1686,7 +1686,7 @@ TEST_CASE("OTTER_NO_PLUGIN / OTTER_NO_CONFIG escapes hold") {
     otter::test::unset_env_var("OTTER_NO_PLUGIN");
     otter::script::ScriptEngine engine{nullptr};
     REQUIRE(engine.initialize());
-    engine.loader()->load_all(builtin);
+    engine.loader()->load_all(fx.dir);
     CHECK(script_value<bool>(engine,
                              "return otter.config.get('builtin_ran', false)"));
     CHECK_FALSE(script_value<bool>(
@@ -1696,7 +1696,7 @@ TEST_CASE("OTTER_NO_PLUGIN / OTTER_NO_CONFIG escapes hold") {
     otter::test::unset_env_var("OTTER_NO_CONFIG");
     otter::script::ScriptEngine engine{nullptr};
     REQUIRE(engine.initialize());
-    engine.loader()->load_all(builtin);
+    engine.loader()->load_all(fx.dir);
     CHECK(script_value<bool>(engine,
                              "return otter.config.get('builtin_ran', false)"));
     CHECK(script_value<bool>(engine,
@@ -1727,14 +1727,14 @@ TEST_CASE("built-in modes load through the built-in phase; OTTER_NO_PLUGIN "
   {
     otter::script::ScriptEngine engine{nullptr};
     REQUIRE(engine.initialize());
-    engine.loader()->load_all(builtin);
+    engine.loader()->load_all(fx.dir);
     CHECK(engine.mode_manager()->mode_def("testmode") != nullptr);
   }
   otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
   {
     otter::script::ScriptEngine engine{nullptr};
     REQUIRE(engine.initialize());
-    engine.loader()->load_all(builtin);
+    engine.loader()->load_all(fx.dir);
     CHECK(engine.mode_manager()->mode_def("testmode") == nullptr);
   }
   // Restore the fixture default so later cases stay quiet.
@@ -1756,10 +1756,9 @@ TEST_CASE("built-in modes load through the built-in phase; OTTER_NO_PLUGIN "
 TEST_CASE("the shipped otter.lua matches the api manifest") {
   const auto exe_dir = otter::platform::executable_dir();
   REQUIRE_FALSE(exe_dir.empty());
-  const auto meta_path = exe_dir / "queries" / "types" / "otter.lua";
+  const auto meta_path = exe_dir / "types" / "otter.lua";
   REQUIRE_MESSAGE(std::filesystem::exists(meta_path),
-                  "queries/types/otter.lua was not shipped next to the "
-                  "binary");
+                  "types/otter.lua was not shipped next to the binary");
 
   std::ifstream in(meta_path, std::ios::binary);
   REQUIRE(in);

@@ -47,7 +47,7 @@ std::vector<Discovered> discover(const std::filesystem::path &dir) {
   return found;
 }
 
-bool file_exists(const std::string &path) {
+bool file_exists(const std::filesystem::path &path) {
   std::error_code ec;
   return !path.empty() && std::filesystem::exists(path, ec);
 }
@@ -64,19 +64,33 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
   queue_.clear();
   loaded_.clear();
 
-  // 1. the built-in assets ship next to the executable: the modal
-  // plugin loads FIRST so the user's config overrides anything it
-  // defines; then every modes/*.lua beside it. OTTER_NO_PLUGIN is the
-  // test escape; missing files are quiet (a barebones binary).
+  // 1. the built-in assets ship under <base>/builtin/: the modal plugin
+  // loads FIRST so the user's config overrides anything it defines; then
+  // shared.lua (the helper module the modes import) and finally every
+  // builtin/modes/*.lua. OTTER_NO_PLUGIN is the test escape; a barebones
+  // binary (empty root) stays quiet about the missing files, while an
+  // explicit root that lacks them is a packaging error worth one line
+  // each.
   if (!platform::env_var("OTTER_NO_PLUGIN")) {
-    const std::string path = builtin_dir.empty()
-                                 ? std::string("modal_vim.lua")
-                                 : builtin_dir + "modal_vim.lua";
-    if (file_exists(path)) {
-      auto loaded = load_file(path);
+    const std::filesystem::path modal = builtin_asset("modal_vim.lua");
+    if (file_exists(modal)) {
+      auto loaded = load_file(modal.string());
       if (!loaded)
         log_.warning("builtin plugin failed, defaults retained: " +
                      script::message(loaded.error()));
+    } else {
+      warn_missing_asset(modal);
+    }
+    // The modes call into this helper module through their own import;
+    // preloading it keeps a mode from depending on directory order.
+    const std::filesystem::path shared = builtin_asset("shared.lua");
+    if (file_exists(shared)) {
+      auto loaded = load_file(shared.string());
+      if (!loaded)
+        log_.warning("builtin helpers failed, modes may degrade: " +
+                     script::message(loaded.error()));
+    } else {
+      warn_missing_asset(shared);
     }
     load_builtin_assets();
   }
@@ -105,13 +119,15 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
   }
 }
 
-// The built-in mode assets: <builtin>/modes/*.lua, name-sorted so the
+// The built-in mode assets: <base>/builtin/modes/*.lua, name-sorted so the
 // registration order is stable regardless of directory order. Each runs
 // under per-file rollback with its failure logged (one broken mode file
 // must not keep the others from loading).
 void ScriptLoader::load_builtin_assets() {
-  const std::string modes_dir =
-      builtin_dir_.empty() ? std::string("modes") : builtin_dir_ + "modes";
+  const std::filesystem::path modes_dir = builtin_asset("modes");
+  std::error_code ec;
+  if (!std::filesystem::is_directory(modes_dir, ec))
+    warn_missing_asset(modes_dir);
   for (const Discovered &found : discover(modes_dir)) {
     auto loaded = load_file(found.path);
     if (!loaded)
@@ -124,20 +140,37 @@ void ScriptLoader::load_builtin_assets() {
 // The shipped fallback keymap: loaded once right after a failed
 // init.lua so the base layer re-asserts the C++ defaults through the
 // Lua path (ruling 1). OTTER_NO_PLUGIN gates it like every built-in
-// asset; a missing file is quiet — the rollback already restored the
-// C++ defaults.
+// asset; a missing file is quiet only for a barebones root — the
+// rollback already restored the C++ defaults there.
 void ScriptLoader::load_default_keymap() {
   if (platform::env_var("OTTER_NO_PLUGIN"))
     return;
-  const std::string path = builtin_dir_.empty()
-                               ? std::string("queries/default_keymap.lua")
-                               : builtin_dir_ + "queries/default_keymap.lua";
-  if (!file_exists(path))
+  const std::filesystem::path path = builtin_asset("default_keymap.lua");
+  if (!file_exists(path)) {
+    warn_missing_asset(path);
     return;
-  auto loaded = load_file(path);
+  }
+  auto loaded = load_file(path.string());
   if (!loaded)
     log_.warning("fallback keymap failed, C++ defaults retained: " +
                  script::message(loaded.error()));
+}
+
+std::filesystem::path
+ScriptLoader::builtin_asset(std::string_view relative) const {
+  const std::filesystem::path rel =
+      std::filesystem::path("builtin") / std::filesystem::path(relative);
+  return builtin_dir_.empty() ? rel : std::filesystem::path(builtin_dir_) / rel;
+}
+
+void ScriptLoader::warn_missing_asset(
+    const std::filesystem::path &asset) const {
+  // Empty root = a barebones binary: the C++ defaults ARE the intended
+  // behavior, so nobody needs a warning. An explicit root missing an
+  // asset expected under builtin/ is a packaging error.
+  if (builtin_dir_.empty())
+    return;
+  log_.warning("builtin asset missing: {}", asset.string());
 }
 
 std::string ScriptLoader::user_config_path() const {

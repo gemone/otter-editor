@@ -92,7 +92,7 @@ void push_paste() { otter::sdl::push_ctrl_key('y'); }
 const char *plugin_path() {
   // dummy-driver tests always have a base path; a failure would surface
   // as the plugin load REQUIRE below failing
-  static std::string path = *otter::sdl::base_path() + "modal_vim.lua";
+  static std::string path = *otter::sdl::base_path() + "builtin/modal_vim.lua";
   return path.c_str();
 }
 
@@ -1330,7 +1330,7 @@ TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
   CHECK(app.viewport().first_line() == 0); // the body never scrolled
 }
 
-// -- modal plugin (loads plugins/modal_vim.lua shipped beside this binary) ---
+// -- modal plugin (loads builtin/modal_vim.lua shipped beside this binary) --
 
 TEST_CASE("modal plugin: normal is the default state with the full vim face") {
   REQUIRE(g_dummy_env);

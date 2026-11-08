@@ -1,7 +1,7 @@
 -- Otter's built-in Org mode: the major mode for *.org documents. Ships as
--- a built-in asset next to the executable (modes/org.lua); the loader
--- runs modes/*.lua right after the built-in modal plugin, so a user
--- config can override everything written here.
+-- a built-in asset next to the executable (builtin/modes/org.lua); the
+-- loader runs builtin/modes/*.lua right after the built-in modal plugin,
+-- so a user config can override everything written here.
 --
 -- Highlighting is rule-based (no tree-sitter grammar ships with the
 -- editor): every rule scans one line, carries `language = "org"`, and

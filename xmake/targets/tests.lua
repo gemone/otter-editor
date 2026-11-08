@@ -13,7 +13,7 @@ local function ship_assets(target, lua, grammar, examples)
             assets.ship_grammar_fixture(target)
         end
         if lua then
-            assets.ship_lua_assets(target)
+            assets.ship_script_assets(target)
         end
         if examples then
             assets.ship_examples(target)
@@ -152,8 +152,7 @@ target("test_app")
     add_files("$(projectdir)/tests/app_test.cpp")
     add_tests("app")
     after_build(function (target)
-        os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
-        import("test_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_lua_assets(target)
+        import("test_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_script_assets(target)
         import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
     end)
     on_config(function (target)

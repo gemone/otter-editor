@@ -408,7 +408,10 @@ bool Syntax_engine::load_query(std::string_view lang) {
   else
     path = find_runtime_query(lang);
   if (!path) {
-    log_.warning("syntax: no highlight query for {}", lang);
+    // Once per language per session: every document of an unsupported
+    // language opens through here, and the absence is not news.
+    if (warned_languages_.insert(std::string(lang)).second)
+      log_.warning("syntax: no highlight query for {}", lang);
     return false;
   }
   std::ifstream in(*path);

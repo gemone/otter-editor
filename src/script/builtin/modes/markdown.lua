@@ -1,7 +1,8 @@
 -- Otter's built-in Markdown mode: the major mode for *.md / *.markdown.
--- Ships as a built-in asset next to the executable (modes/markdown.lua);
--- the loader runs modes/*.lua right after the built-in modal plugin, so
--- a user config can override everything written here.
+-- Ships as a built-in asset next to the executable
+-- (builtin/modes/markdown.lua); the loader runs builtin/modes/*.lua right
+-- after the built-in modal plugin, so a user config can override
+-- everything written here.
 --
 -- Highlighting is rule-based (no tree-sitter grammar ships with the
 -- editor): each rule scans one line and paints spans through

@@ -13,12 +13,13 @@ function ship_grammar_fixture(target)
           target:targetdir() .. "/grammar_fixtures")
 end
 
--- The built-in Lua assets: the loader's built-in phase and the LuaLS
--- meta the manifest consistency test reads.
-function ship_lua_assets(target)
-    import("lua_assets",
-           {rootdir = path.join(os.projectdir(), "xmake", "modules")})
-        .ship(target)
+-- The built-in Lua assets: the loader's built-in phase (builtin/) and the
+-- LuaLS meta the manifest consistency test reads (types/).
+function ship_script_assets(target)
+    local assets = import("script_assets",
+                          {rootdir = path.join(os.projectdir(), "xmake", "modules")})
+    assets.ship_builtin(target)
+    assets.ship_types(target)
 end
 
 -- The shipped example config the end-to-end example test loads. Replace

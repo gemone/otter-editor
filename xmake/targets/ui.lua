@@ -41,17 +41,14 @@ target("app")
     add_files("$(projectdir)/src/app/*.cpp",
               "$(projectdir)/src/script/*.cpp")
     after_build(function (target)
-        os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
-        -- The built-in Lua assets: modes/ loads through the loader's
-        -- built-in phase, queries/default_keymap.lua is the init.lua
-        -- failure fallback, queries/types/otter.lua is the LuaLS meta
-        -- the lua-language-server's --doc points at.
-        import("lua_assets",
-               {rootdir = path.join(os.projectdir(), "xmake", "modules")})
-            .ship(target)
-        local themes = path.join(target:targetdir(), "themes")
-        os.mkdir(themes)
-        os.cp("$(projectdir)/themes/*.json", themes)
+        -- The script module's own assets: builtin/ (the loader's built-in
+        -- phase) and types/ (the LuaLS --doc meta). The render module
+        -- ships its theme palette alongside.
+        local modules = path.join(os.projectdir(), "xmake", "modules")
+        local script_assets = import("script_assets", {rootdir = modules})
+        script_assets.ship_builtin(target)
+        script_assets.ship_types(target)
+        import("render_assets", {rootdir = modules}).ship_themes(target)
     end)
     on_config(function (target)
         -- sol2's compat header includes <lua/lauxlib.h>; the lua package

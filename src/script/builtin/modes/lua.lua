@@ -1,8 +1,8 @@
 -- Otter's built-in Lua mode: the major mode for *.lua documents. Ships as
--- a built-in asset next to the executable (modes/lua.lua); the loader
--- runs modes/*.lua right after the built-in modal plugin -- both under
--- the OTTER_NO_PLUGIN escape -- so a user config can override everything
--- written here.
+-- a built-in asset next to the executable (builtin/modes/lua.lua); the
+-- loader runs builtin/modes/*.lua right after the built-in modal plugin
+-- -- both under the OTTER_NO_PLUGIN escape -- so a user config can
+-- override everything written here.
 
 -- One line's block-token ledger: +1 per block opener (then/do/function),
 -- -1 per closer (end/until). %f word frontiers keep "ending" out of the

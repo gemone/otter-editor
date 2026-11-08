@@ -76,14 +76,15 @@ public:
   ScriptLoader &operator=(const ScriptLoader &) = delete;
 
   // The startup load sequence (ruling 1): the built-in assets
-  // (modal_vim.lua, then modes/*.lua), then user init.lua — whose
-  // failure rolls back and re-asserts the shipped default keymap —
-  // then the plugins/ scan (eager entries drain in priority order;
-  // lazy entries wait). `builtin_dir` is the executable directory the
-  // built-in assets ship next to ("" skips the builtin phase); it is
-  // remembered for reload(). Reads OTTER_NO_PLUGIN / OTTER_NO_CONFIG
-  // (the test escapes) and OTTER_CONFIG (an explicit init.lua path)
-  // itself.
+  // (builtin/modal_vim.lua, builtin/shared.lua, then builtin/modes/*.lua),
+  // then user init.lua — whose failure rolls back and re-asserts the
+  // shipped default keymap — then the plugins/ scan (eager entries drain
+  // in priority order; lazy entries wait). `builtin_dir` is the
+  // executable directory whose builtin/ subtree holds the shipped assets
+  // ("" resolves them relative to the working directory and stays quiet
+  // about missing ones); it is remembered for reload(). Reads
+  // OTTER_NO_PLUGIN / OTTER_NO_CONFIG (the test escapes) and
+  // OTTER_CONFIG (an explicit init.lua path) itself.
   void load_all(const std::string &builtin_dir);
 
   // One file with per-file snapshot/rollback: a missing file is a quiet
@@ -157,14 +158,24 @@ private:
   std::string user_config_path() const;
   std::filesystem::path plugins_dir() const;
   // The built-in phase (OTTER_NO_PLUGIN gates it all): modal_vim.lua,
-  // then every modes/*.lua next to it (name-sorted), each under per-file
-  // rollback with its failure logged (the C++ defaults stand).
+  // then shared.lua (the helper module the modes import), then every
+  // builtin/modes/*.lua (name-sorted), each under per-file rollback with
+  // its failure logged (the C++ defaults stand).
   void load_builtin_assets();
   // The init.lua fallback (ruling 1): the shipped Lua twin of the C++
   // default keymap, loaded once right after a FAILED init.lua. Gated by
   // OTTER_NO_PLUGIN like every built-in asset; a missing file is quiet
-  // (the rollback already restored the C++ defaults).
+  // only when builtin_dir_ is empty (the rollback already restored the
+  // C++ defaults there).
   void load_default_keymap();
+  // <builtin_dir>/builtin/<relative>, or builtin/<relative> relative to
+  // the working directory when builtin_dir_ is empty.
+  [[nodiscard]] std::filesystem::path
+  builtin_asset(std::string_view relative) const;
+  // One warning for an asset expected under an explicit root; silent for
+  // the empty root (a barebones binary, where the C++ defaults are the
+  // intended behavior).
+  void warn_missing_asset(const std::filesystem::path &asset) const;
   // Scan plugins_dir(): *.lua files and */init.lua directories, name =
   // file stem / directory name. Appends pending entries.
   void scan_plugins();

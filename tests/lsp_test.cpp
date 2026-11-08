@@ -570,8 +570,8 @@ TEST_CASE("integration: lua-language-server serves the shipped types") {
 
   const auto exe_dir = otter::platform::executable_dir();
   REQUIRE_FALSE(exe_dir.empty());
-  REQUIRE(std::filesystem::exists(exe_dir / "queries" / "types" / "otter.lua"));
-  const std::string types = (exe_dir / "queries" / "types").generic_string();
+  REQUIRE(std::filesystem::exists(exe_dir / "types" / "otter.lua"));
+  const std::string types = (exe_dir / "types").generic_string();
 
   otter::lsp::LspManager manager; // the real stdio transport
   manager.register_server(

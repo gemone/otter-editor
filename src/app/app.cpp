@@ -187,7 +187,7 @@ bool write_luals_config(const std::string &types_dir) {
   if (!out)
     return false;
   out << "-- LuaLS fallback configuration: the built-in editor API type\n"
-      << "-- definitions (queries/types/otter.lua). Rewritten by the editor\n"
+      << "-- definitions (types/otter.lua). Rewritten by the editor\n"
       << "-- at the configpath restart with the runtime path.\n"
       << "return {\n"
       << "    workspace = { library = { '" << types_dir << "' } },\n"
@@ -236,23 +236,34 @@ App::App() {
                        {"--stdio"});
   lsp_.register_server("rust-analyzer", "rust", {".rs"}, "rust-analyzer");
   // The Lua language server rides on the built-in type definitions:
-  // --doc serves queries/types/ (otter.lua completes and type-checks
-  // out of the box). A server that cannot start or initialize on --doc
-  // gets ONE restart on the generated config file instead. Missing
-  // executable: the same "cannot start" warning as the other built-ins.
+  // --doc serves types/ (otter.lua completes and type-checks out of the
+  // box). A server that cannot start or initialize on --doc gets ONE
+  // restart on the generated config file instead. Missing executable:
+  // the same "cannot start" warning as the other built-ins. Missing
+  // otter.lua: register without --doc and say so once — the server
+  // still works, just without the otter.* completions.
   if (!builtin_base_.empty()) {
-    const std::string types =
-        (std::filesystem::path(builtin_base_) / "queries" / "types")
-            .generic_string();
-    lsp_.register_server(
-        "lua-language-server", "lua", {".lua"}, "lua-language-server",
-        [types]() -> std::vector<std::string> { return {"--doc=" + types}; },
-        [types]() -> std::vector<std::string> {
-          (void)write_luals_config(types);
-          return {
-              "--configpath=" +
-              (std::filesystem::path(types) / "config.lua").generic_string()};
-        });
+    const std::filesystem::path types_dir =
+        std::filesystem::path(builtin_base_) / "types";
+    std::error_code ec;
+    if (std::filesystem::exists(types_dir / "otter.lua", ec)) {
+      const std::string types = types_dir.generic_string();
+      lsp_.register_server(
+          "lua-language-server", "lua", {".lua"}, "lua-language-server",
+          [types]() -> std::vector<std::string> { return {"--doc=" + types}; },
+          [types]() -> std::vector<std::string> {
+            (void)write_luals_config(types);
+            return {
+                "--configpath=" +
+                (std::filesystem::path(types) / "config.lua").generic_string()};
+          });
+    } else {
+      log_.warning("lua-language-server: type definitions missing (" +
+                   (types_dir / "otter.lua").string() +
+                   "); registering without --doc");
+      lsp_.register_server("lua-language-server", "lua", {".lua"},
+                           "lua-language-server");
+    }
   } else {
     lsp_.register_server("lua-language-server", "lua", {".lua"},
                          "lua-language-server");
@@ -2391,7 +2402,8 @@ void App::setup_keymap() {
               [this] { switch_state_back(); });
 
   // -- state skeleton: only mx is engine-owned (the echo line mechanism).
-  // normal/insert/visual are PLUGIN territory — see plugins/modal_vim.lua.
+  // normal/insert/visual are PLUGIN territory — see
+  // src/script/builtin/modal_vim.lua.
   // None is active by default: zero states is the pure-Emacs baseline.
   keymap::state::State mx;
   mx.name = "mx";

@@ -1,7 +1,7 @@
 -- Shared helpers for the built-in line-oriented modes (Markdown, Org).
--- The loader runs modes/*.lua in name order and "_shared.lua" sorts
--- first, so every mode file can read `otter._shared` at load time. This
--- file registers no mode or command of its own: it only fills the table.
+-- The loader preloads builtin/shared.lua right before builtin/modes/, so
+-- every mode file can read `otter._shared` at load time. This file
+-- registers no mode or command of its own: it only fills the table.
 
 local shared = {}
 otter._shared = shared

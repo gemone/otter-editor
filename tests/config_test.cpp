@@ -71,7 +71,7 @@ std::string face_at(const otter::document::PropertyIntervalTree &tree,
 std::filesystem::path load_builtin_assets(App &app) {
   const auto exe_dir = otter::platform::executable_dir();
   REQUIRE_FALSE(exe_dir.empty());
-  app.script()->loader()->load_all(exe_dir.string() + "/");
+  app.script()->loader()->load_all(exe_dir.string());
   return exe_dir;
 }
 
@@ -402,9 +402,9 @@ assert(otter.lsp.client_for("a.lua") == "lua-language-server")
 
 // -- batch C3 ----------------------------------------------------------------
 
-// The built-in lua mode (modes/lua.lua, loaded by the loader's built-in
-// phase) registers the indent.compute slot for its layer; an App-level
-// insert_tab on a .lua document takes the Lua answer, not the C++
+// The built-in lua mode (builtin/modes/lua.lua, loaded by the loader's
+// built-in phase) registers the indent.compute slot for its layer; an
+// App-level insert_tab on a .lua document takes the Lua answer, not the C++
 // copy-previous-line default. The engine notification runs directly (not
 // through App::load_file, whose LSP open path would try to start the
 // lua-language-server in the test environment).
@@ -413,11 +413,10 @@ TEST_CASE("the built-in lua mode drives Tab through the indent slot") {
   App app;
   const auto exe_dir = otter::platform::executable_dir();
   REQUIRE_FALSE(exe_dir.empty());
-  REQUIRE(std::filesystem::exists(exe_dir / "modes" / "lua.lua"));
-  // The loader's builtin phase (modal_vim.lua is not shipped next to
-  // this binary: it skips quietly). run() is not entered, so this is
-  // the whole load sequence the test needs.
-  app.script()->loader()->load_all(exe_dir.string() + "/");
+  REQUIRE(std::filesystem::exists(exe_dir / "builtin" / "modes" / "lua.lua"));
+  // The loader's builtin phase. run() is not entered, so this is the
+  // whole load sequence the test needs.
+  app.script()->loader()->load_all(exe_dir.string());
 
   // Opening the .lua document lands the lua major mode; its setup
   // registers the indent slot. The script engine is notified directly
@@ -456,7 +455,8 @@ TEST_CASE("the built-in markdown mode highlights and toggles checkboxes") {
   REQUIRE(g_dummy_env);
   App app;
   const auto exe_dir = load_builtin_assets(app);
-  REQUIRE(std::filesystem::exists(exe_dir / "modes" / "markdown.lua"));
+  REQUIRE(
+      std::filesystem::exists(exe_dir / "builtin" / "modes" / "markdown.lua"));
 
   const std::string path = otter::test::temp_path("otter_markdown_demo.md");
   {
@@ -513,7 +513,8 @@ TEST_CASE("a file opened before the built-in assets selects its mode") {
   CHECK(app.script()->mode_manager()->mode_stack(app.document()).empty());
 
   const auto exe_dir = load_builtin_assets(app);
-  REQUIRE(std::filesystem::exists(exe_dir / "modes" / "markdown.lua"));
+  REQUIRE(
+      std::filesystem::exists(exe_dir / "builtin" / "modes" / "markdown.lua"));
   app.script()->notify_open_documents();
   REQUIRE_FALSE(
       app.script()->mode_manager()->mode_stack(app.document()).empty());
@@ -534,7 +535,7 @@ TEST_CASE("the built-in org mode highlights headlines and cycles keywords") {
   REQUIRE(g_dummy_env);
   App app;
   const auto exe_dir = load_builtin_assets(app);
-  REQUIRE(std::filesystem::exists(exe_dir / "modes" / "org.lua"));
+  REQUIRE(std::filesystem::exists(exe_dir / "builtin" / "modes" / "org.lua"));
 
   const std::string path = otter::test::temp_path("otter_org_demo.org");
   {
@@ -602,7 +603,7 @@ error("intentional failure")
   REQUIRE(app.run() == 0);
 
   // The rollback + fallback chain ends on the shipped base layer.
-  CHECK(std::filesystem::exists(otter::platform::executable_dir() / "queries" /
+  CHECK(std::filesystem::exists(otter::platform::executable_dir() / "builtin" /
                                 "default_keymap.lua"));
   CHECK(bound_command(app, "ctrl-x ctrl-s") == "save_file");
   CHECK(bound_command(app, "ctrl-/") == "undo");
@@ -947,4 +948,30 @@ TEST_CASE("the shipped example config drives a .todo buffer end to end") {
   // Leave the dummy env's escapes in force for the later cases.
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
   otter::test::unset_env_var("OTTER_CONFIG_DIR");
+}
+
+// A load_all root without the builtin/ subtree is a packaging error, not
+// a startup failure: the loader warns about each missing asset and the
+// C++ defaults stand. The empty root is the barebones contract — builtin/
+// resolves relative to the working directory and the phase skips
+// quietly (OTTER_NO_PLUGIN here keeps the assertion independent of
+// whatever happens to sit in the working directory).
+TEST_CASE("load_all tolerates a root without built-in assets") {
+  Config_loader_fixture fx;
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  App app;
+
+  // An explicit root that has no builtin/ subtree: the warnings fire,
+  // nothing throws, and the base keymap is untouched.
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  const std::string root = otter::test::fresh_temp_dir("otter_empty_root");
+  app.script()->loader()->load_all(root);
+  CHECK(bound_command(app, "ctrl-x ctrl-s") == "save_file");
+  CHECK(bound_command(app, "ctrl-/") == "undo");
+
+  // The empty root (barebones binary): same contract, no crash.
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  app.script()->loader()->load_all("");
+  CHECK(bound_command(app, "ctrl-x ctrl-s") == "save_file");
+  CHECK(bound_command(app, "ctrl-/") == "undo");
 }

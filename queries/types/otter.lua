@@ -125,6 +125,19 @@ function otter.editor.path() end
 ---@return integer
 function otter.editor.line_count() end
 
+---The caret as a byte offset in the focused document.
+---@return integer
+function otter.editor.caret() end
+
+---The first live selection as {start=..., finish=...}; nil when nothing
+---is selected.
+---@return {start: integer, finish: integer}?
+function otter.editor.selection() end
+
+---The active editing state name (normal/insert/...); nil when none.
+---@return string?
+function otter.editor.mode() end
+
 -- otter.command: the command registry (names resolve to opaque ids).
 
 ---@param name string
@@ -202,6 +215,33 @@ function otter.event.on(name, fn) end
 ---Removes every handler of the event.
 ---@param name string
 function otter.event.off(name) end
+
+-- otter.hook: the same hook surface as otter.event, plus mode-scoped
+-- registration and a Lua-side emitter (ruling 4: returning boolean false
+-- stops propagation; mergeable hooks fire once per frame without args).
+
+---Registers a hook callback at the global point or one mode layer.
+---@param name string
+---@param fn function
+---@param opts table? -- {mode = string?}
+function otter.hook.add(name, fn, opts) end
+
+---Removes the first matching registration; false when nothing matched.
+---@param name string
+---@param fn function
+---@param opts table? -- {mode = string?}
+---@return boolean
+function otter.hook.remove(name, fn, opts) end
+
+---Removes every registration of one event name, all modes.
+---@param name string
+function otter.hook.clear(name) end
+
+---Emits a hook through the same dispatcher the engine uses.
+---@param name string
+---@param payload any?
+---@return boolean
+function otter.hook.emit(name, payload) end
 
 -- otter.key: key parsing, formatting, aliases, the leader key.
 

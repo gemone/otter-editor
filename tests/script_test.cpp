@@ -1067,6 +1067,48 @@ TEST_CASE("config, log and time bindings forward to the engine") {
       "return type(otter._internal.api_manifest()[1].params) == 'string'"));
 }
 
+TEST_CASE("hook bindings register, emit and stop on boolean false") {
+  Engine_fixture fx;
+
+  // Two global callbacks appending into a config key: emit runs them in
+  // registration order, and the boolean-false stop signal ends the walk.
+  script_ok(fx.engine, "otter.config.set('seen', '')");
+  script_ok(fx.engine, R"lua(
+    otter.hook.add('on_ping', function(v)
+      otter.config.set('seen', otter.config.get('seen', '') .. v)
+    end)
+    otter.hook.add('on_ping', function()
+      otter.config.set('seen', otter.config.get('seen', '') .. '!')
+      return false
+    end)
+    otter.hook.add('on_ping', function()
+      otter.config.set('seen', otter.config.get('seen', '') .. '?')
+    end)
+  )lua");
+
+  CHECK(script_value<bool>(fx.engine, "return otter.hook.emit('on_ping', 'a')"));
+  CHECK(script_value<std::string>(fx.engine,
+                                  "return otter.config.get('seen', '')") ==
+        "a!");
+
+  // clear() removes every registration of the name: emit finds none.
+  script_ok(fx.engine, "otter.hook.clear('on_ping')");
+  CHECK_FALSE(
+      script_value<bool>(fx.engine, "return otter.hook.emit('on_ping', 'b')"));
+
+  // mode-scoped registration only fires along that mode stack: the
+  // focused fixture document has no mode, so a {mode='x'} hook is silent.
+  script_ok(fx.engine, R"lua(
+    otter.hook.add('on_scoped', function()
+      otter.config.set('scoped', true)
+    end, {mode = 'nosuch'})
+  )lua");
+  CHECK_FALSE(script_value<bool>(
+      fx.engine, "return otter.hook.emit('on_scoped')"));
+  CHECK_FALSE(script_value<bool>(fx.engine,
+                                 "return otter.config.has('scoped')"));
+}
+
 TEST_CASE("api manifest lists the batch A3 entries") {
   Engine_fixture fx;
   const std::vector<otter::script::ApiEntry> &manifest =
@@ -1091,6 +1133,13 @@ TEST_CASE("api manifest lists the batch A3 entries") {
   CHECK(has("editor.focused_doc"));
   CHECK(has("editor.path"));
   CHECK(has("editor.line_count"));
+  CHECK(has("editor.caret"));
+  CHECK(has("editor.selection"));
+  CHECK(has("editor.mode"));
+  CHECK(has("hook.add"));
+  CHECK(has("hook.remove"));
+  CHECK(has("hook.clear"));
+  CHECK(has("hook.emit"));
   CHECK(has("properties.add"));
   CHECK(has("log.info"));
   CHECK(has("log.warning"));

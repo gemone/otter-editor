@@ -67,8 +67,10 @@ public:
           continue;
         }
         if (r.return_count() >= 1 && r.get_type(0) == sol::type::boolean &&
-            !r.get<bool>(0))
+            !r.get<bool>(0)) {
           stopped = true;
+          break; // false ends the whole walk, same-point callbacks included
+        }
       }
       if (stopped)
         break;

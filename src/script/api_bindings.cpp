@@ -3,6 +3,7 @@
 #include "script/buffer_bindings.h"
 #include "script/doc_usertype.h"
 #include "script/editor_bindings.h"
+#include "script/hook_bindings.h"
 #include "script/language_bindings.h"
 #include "script/legacy_bindings.h"
 #include "script/misc_bindings.h"
@@ -25,6 +26,7 @@ void ApiBindings::bind_all(LuaState &state) {
 
   Buffer_bindings(engine_, &manifest_).bind_all(lua);
   Editor_bindings(engine_, &manifest_).bind_all(lua);
+  Hook_bindings(engine_, &manifest_).bind_all(lua);
   Property_bindings(engine_, &manifest_).bind_all(lua);
   Rule_bindings(engine_, &manifest_).bind_all(lua);
   Language_bindings(engine_, &manifest_).bind_all(lua);

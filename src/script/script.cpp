@@ -127,47 +127,46 @@ void ScriptEngine::tick() {
   }
 }
 
-void ScriptEngine::reconcile_open_documents() {
+bool ScriptEngine::mode_attach_pending(const document::Document &doc,
+                                       const std::string &path) const {
   if (modes_ == nullptr)
-    return;
+    return false;
+  // A document with a major (or of manual minors) is left alone, and an
+  // absent state (after reload() clears the mode manager) counts as
+  // empty.
+  const DocModeState *state = modes_->state_for(doc);
+  if (state != nullptr && (!state->major.empty() || !state->minors.empty()))
+    return false;
+  return !modes_->major_for_path(path).empty();
+}
+
+void ScriptEngine::reconcile_open_documents(bool note_attached) {
   // A document opened while its mode did not exist yet — the file main()
   // opens before run() loads the built-in assets, or one opened before a
   // lazy `for` plugin registered the mode — still has an empty stack and
   // every language-filtered rule stays silent. Re-run the open flow now
   // that the extension table can resolve it; on_document_opened attaches
-  // the major, runs its setup and re-notes the `for` triggers. A document
-  // with a major (or of manual minors) is left alone, and an absent state
-  // (after reload() clears the mode manager) counts as empty.
+  // the major, runs its setup and re-notes the `for` triggers. Documents
+  // left alone re-note directly when the caller asks (the post-load scan,
+  // which must refresh every open document against the rebuilt table).
   for (const auto &[doc, path] : doc_paths_) {
     if (doc == nullptr)
       continue;
-    const DocModeState *state = modes_->state_for(*doc);
-    if (state != nullptr && (!state->major.empty() || !state->minors.empty()))
-      continue;
-    if (modes_->major_for_path(path).empty())
-      continue;
-    on_document_opened(const_cast<document::Document &>(*doc), path);
+    if (mode_attach_pending(*doc, path))
+      on_document_opened(const_cast<document::Document &>(*doc), path);
+    else if (note_attached)
+      note_for_triggers(*doc, path);
   }
 }
 
 void ScriptEngine::notify_open_documents() {
   if (loader_ == nullptr)
     return;
-  reconcile_open_documents();
   // The load sequence re-scans the plugin table, so every open document
-  // re-evaluates its `for` triggers against the fresh pending entries —
-  // including the documents reconcile just attached (their triggers
-  // would otherwise only fire on the next open).
-  for (const auto &[doc, path] : doc_paths_) {
-    if (doc == nullptr)
-      continue;
-    std::string major;
-    if (modes_ != nullptr) {
-      if (const auto *state = modes_->state_for(*doc))
-        major = state->major;
-    }
-    loader_->note_for_triggers(path, major);
-  }
+  // re-evaluates its `for` triggers against the fresh pending entries; a
+  // document whose stack is still empty first re-runs the open flow
+  // (which notes its triggers itself).
+  reconcile_open_documents(/*note_attached=*/true);
 }
 
 // The render chain's rule pass (rulings 2/3): one budgeted protected
@@ -338,20 +337,24 @@ void ScriptEngine::null_doc_handles_for(const document::Document *doc) {
       handle->doc = nullptr;
 }
 
+void ScriptEngine::note_for_triggers(const document::Document &doc,
+                                     const std::string &path) {
+  if (loader_ == nullptr)
+    return;
+  std::string major;
+  if (modes_ != nullptr) {
+    if (const auto *state = modes_->state_for(doc))
+      major = state->major;
+  }
+  loader_->note_for_triggers(path, major);
+}
+
 void ScriptEngine::on_document_opened(document::Document &doc,
                                       const std::string &path) {
   doc_paths_[&doc] = path;
   if (modes_ != nullptr)
     modes_->on_document_opened(doc, path);
-  // The `for` trigger evaluation point (ruling 16): pending plugins
-  // whose `for` list matches this document's extension or major mode
-  // name enqueue here.
-  if (loader_ != nullptr) {
-    std::string major;
-    if (const auto *state = modes_->state_for(doc))
-      major = state->major;
-    loader_->note_for_triggers(path, major);
-  }
+  note_for_triggers(doc, path);
 }
 
 void ScriptEngine::on_document_closed(document::Document &doc) {

@@ -2,20 +2,21 @@
 
 -- Asset shipping: xmake keeps only ONE after_build script per target (a
 -- later after_build() replaces the earlier one), so a target that needs
--- several asset sets ships them from a single closure. The hook body
--- calls os/import directly: xmake runs the hook in a sandboxed
--- environment, where helper-function calls are not reliably available.
-local function ship_assets(target, lua, grammar)
+-- several asset sets ships them from a single closure. The closure calls
+-- the helpers in xmake/modules/test_assets.lua through import(): a
+-- script-local helper called from the sandboxed hook body loses `os` and
+-- `import`, while an imported module keeps them.
+local function ship_assets(target, lua, grammar, examples)
     after_build(function (target)
+        local assets = import("test_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")})
         if grammar then
-            -- The runtime-grammar compile fixture (the vendored hosts
-            -- grammar), resolved through executable_dir()/grammar_fixtures.
-            os.cp("$(projectdir)/tests/fixtures/grammars", target:targetdir() .. "/grammar_fixtures")
+            assets.ship_grammar_fixture(target)
         end
         if lua then
-            -- The built-in Lua assets: the loader's built-in phase and
-            -- the LuaLS meta the manifest consistency test reads.
-            import("lua_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship(target)
+            assets.ship_lua_assets(target)
+        end
+        if examples then
+            assets.ship_examples(target)
         end
     end)
 end
@@ -90,13 +91,7 @@ target("test_config")
     -- One after_build for both asset sets: the built-in Lua assets the
     -- loader phase reads, plus the shipped example config the end-to-end
     -- example test loads.
-    after_build(function (target)
-        import("lua_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship(target)
-        -- Replace wholesale: os.cp would nest a second examples/ inside
-        -- the existing one.
-        os.rm(target:targetdir() .. "/examples")
-        os.cp("$(projectdir)/examples", target:targetdir() .. "/examples")
-    end)
+    ship_assets(target("test_config"), true, false, true)
     on_config(function (target)
         -- same workaround as the app target: sol2's compat header
         -- includes <lua/lauxlib.h>, which lives one level up
@@ -158,7 +153,7 @@ target("test_app")
     add_tests("app")
     after_build(function (target)
         os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
-        import("lua_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship(target)
+        import("test_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_lua_assets(target)
         import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
     end)
     on_config(function (target)

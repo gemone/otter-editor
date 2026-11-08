@@ -138,9 +138,7 @@ local function add_span(line_start, from, finish, face)
 end
 
 -- True when `pos` (1-based) holds a word character.
-local function word_at(text, pos)
-    return pos >= 1 and pos <= #text and text:find("%w", pos) == pos
-end
+local word_at = shared.word_at
 
 local function scan(text, line_start, pattern, face, guard)
     local init = 1

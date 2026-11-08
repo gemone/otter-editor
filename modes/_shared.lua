@@ -6,6 +6,12 @@
 local shared = {}
 otter._shared = shared
 
+-- True when `pos` (1-based) holds a word character. Both modes' emphasis
+-- rules call this per match, so they localize it at load time.
+function shared.word_at(text, pos)
+    return pos >= 1 and pos <= #text and text:find("%w", pos) == pos
+end
+
 -- Toggles the first task checkbox on the caret's line. The accepted
 -- marks are the union of Markdown ("[ ]"/"[x]") and Org
 -- ("[ ]"/"[x]"/"[-]").

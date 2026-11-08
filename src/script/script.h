@@ -128,8 +128,10 @@ public:
   // Re-run the open flow for documents whose mode stack is still empty
   // (an absent state counts as empty): the command-line file, or a file
   // opened before a lazy `for` plugin registered its major. Called after
-  // a load batch and by notify_open_documents().
-  void reconcile_open_documents();
+  // a load batch in the tick pass, and by notify_open_documents(), which
+  // passes `note_attached` so the documents left alone also re-note
+  // their `for` triggers against the rebuilt pending table.
+  void reconcile_open_documents(bool note_attached = false);
 
   // The render chain's rule pass (rulings 2/3): set the render phase,
   // hand the rules one 50 ms budget, and let the embedded Lua driver
@@ -285,6 +287,20 @@ private:
 
   // One rate-limited warning per long window (rule-driver failure spam).
   void warn_limited(std::string_view message);
+
+  // The `for` trigger evaluation point (ruling 16): pending plugins
+  // whose `for` list matches this document's extension or major mode
+  // name enqueue here. Shared by the open flow and
+  // notify_open_documents(), which re-runs it against a fresh table.
+  void note_for_triggers(const document::Document &doc,
+                         const std::string &path);
+
+  // True when the document's mode stack is still empty (an absent state
+  // counts as empty) and a registered major now claims its path, so
+  // on_document_opened() would attach one. Shared by the reconcile pass
+  // and notify_open_documents()'s post-load re-scan.
+  [[nodiscard]] bool mode_attach_pending(const document::Document &doc,
+                                         const std::string &path) const;
 
   // Member order IS the destruction contract (destroyed in reverse): the
   // Lua state is declared first so every sol handle in the registries

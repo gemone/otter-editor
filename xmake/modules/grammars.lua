@@ -11,6 +11,15 @@ function manifest()
 end
 
 local function highlight_query(target, lang)
+    -- A repo-owned query (queries/<lang>/highlights.scm) wins over the
+    -- package's: the repo file's capture names are aligned with the
+    -- editor's capture map and predicate-free (the engine evaluates no
+    -- predicates, so a package query with #eq?/#match? rows would color
+    -- every candidate).
+    local repo = path.join(os.projectdir(), "queries", lang, "highlights.scm")
+    if os.isfile(repo) then
+        return repo
+    end
     local pkg = target:pkgs()["tree-sitter-" .. lang]
     if not pkg then
         return nil

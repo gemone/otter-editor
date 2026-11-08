@@ -8,7 +8,9 @@
 #include <doctest/doctest.h>
 
 #include "env_helper.h"
+#include "platform/c_toolchain.h"
 #include "platform/config.h"
+#include "platform/dynamic_library.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
 #ifdef _WIN32
@@ -231,6 +233,141 @@ TEST_CASE("Mapped_file opens a UTF-8 path") {
   REQUIRE(mapped.has_value());
   CHECK(mapped->view(0, 4) == "utf8");
   fs::remove(file_path);
+}
+
+// -- C2: dynamic loading + the C toolchain ------------------------------------
+
+namespace {
+
+// The vendored hosts grammar (the compile fixture shipped next to the
+// binary), or an empty path when the ship step did not run.
+fs::path grammar_fixture() {
+  const fs::path dir = otter::platform::executable_dir() / "grammar_fixtures";
+  std::error_code ec;
+  if (!fs::is_directory(dir / "hosts", ec))
+    return {};
+  return dir / "hosts";
+}
+
+// The system library each platform opens for the Dynamic_library probe:
+// a library every installation carries. The Linux entry is a soname —
+// dlopen's search finds it (absolute libm paths differ across distros;
+// this box even carries a 32-bit /usr/lib/libm.so.6).
+std::optional<fs::path> system_library() {
+#ifdef _WIN32
+  return fs::path(
+      "kernel32.dll"); // bare names resolve through the search order
+#elif defined(__APPLE__)
+  return fs::path("/usr/lib/libSystem.B.dylib");
+#else
+  return fs::path("libc.so.6");
+#endif
+}
+
+} // namespace
+
+TEST_CASE("Dynamic_library opens a system library and resolves symbols") {
+  const auto library = system_library();
+  if (!library) {
+    MESSAGE("no system library found; skipping the open probe");
+    return;
+  }
+  otter::platform::Dynamic_library lib;
+  REQUIRE(lib.open(*library).has_value());
+  // strlen lives in libc; kernel32 exports GetProcAddress-able symbols.
+  void *sym = lib.symbol("strlen");
+  REQUIRE(sym != nullptr);
+  const auto strlen_fn = reinterpret_cast<std::size_t (*)(const char *)>(sym);
+  CHECK(strlen_fn("abc") == 3);
+
+  // A replace-open and a close-then-reopen stay clean.
+  REQUIRE(lib.open(*library).has_value());
+  lib.close();
+  CHECK_FALSE(static_cast<bool>(lib));
+  lib.close(); // no-op on the empty handle
+  CHECK(lib.symbol("strlen") == nullptr);
+
+  // A missing library is an error naming the path.
+  const fs::path missing = otter::test::temp_path("otter_no_such_lib.so");
+  fs::remove(missing);
+  const auto failed = lib.open(missing);
+  CHECK_FALSE(failed.has_value());
+  CHECK(otter::platform::message(failed.error()).find("otter_no_such_lib") !=
+        std::string::npos);
+}
+
+TEST_CASE("find_c_compiler probes CC first and the fallback chain after") {
+  // The fixture must be present for the compile probe; cases run in
+  // declaration order, so this also pins the ship step.
+  REQUIRE_MESSAGE(!grammar_fixture().empty(),
+                  "the grammar fixture was not shipped next to the binary");
+
+  const std::string saved_cc = otter::platform::env_var("CC").value_or("");
+  const auto restore = [&](const std::string &value) {
+    if (value.empty())
+      otter::test::unset_env_var("CC");
+    else
+      otter::test::set_env_var("CC", value.c_str());
+  };
+
+  // A set-but-unresolvable CC is a configuration error, reported as such.
+  restore("/no/such/compiler-xyz");
+  auto probe = otter::platform::find_c_compiler();
+  REQUIRE_FALSE(probe.has_value());
+  CHECK(otter::platform::message(probe.error()).find("CC is set") !=
+        std::string::npos);
+
+  // CC pointing at a real program resolves it directly.
+  restore(saved_cc.empty() ? "cc" : saved_cc);
+  probe = otter::platform::find_c_compiler();
+  REQUIRE(probe.has_value());
+  CHECK(probe->found());
+  CHECK_FALSE(probe->clang_cl);
+  CHECK(!probe->program.empty());
+
+  // CC unset (the usual shape): the dev box has cc/clang one way or the
+  // other (ruling 12's fallback chain).
+  restore("");
+  probe = otter::platform::find_c_compiler();
+  REQUIRE_MESSAGE(probe.has_value(),
+                  "no C compiler on PATH; ruling 12 requires one for the "
+                  "runtime grammar loader");
+  restore(saved_cc);
+}
+
+TEST_CASE("compile_shared_lib builds the fixture grammar") {
+  const fs::path fixture = grammar_fixture();
+  REQUIRE(!fixture.empty());
+  const fs::path dir = otter::test::fresh_temp_dir("otter_toolchain_test");
+  fs::create_directories(dir);
+  const fs::path out = dir / (std::string("hosts") +
+                              std::string(otter::platform::shared_lib_ext()));
+  const auto built = otter::platform::compile_shared_lib(
+      out, {fixture / "src" / "parser.c"}, {fixture / "src"});
+  REQUIRE_MESSAGE(built.has_value(), otter::platform::message(built.error()));
+
+  // The exported entry point resolves in the built library (the symbol
+  // the runtime grammar loader resolves at load time).
+  otter::platform::Dynamic_library lib;
+  REQUIRE(lib.open(out).has_value());
+  CHECK(lib.symbol("tree_sitter_hosts") != nullptr);
+  lib.close();
+  fs::remove_all(out.parent_path());
+}
+
+TEST_CASE("compile_shared_lib reports a failing compile") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_toolchain_bad");
+  const fs::path bad = fs::path(dir) / "broken.c";
+  {
+    std::ofstream out(bad, std::ios::binary);
+    out << "this is not C\n";
+  }
+  const auto built =
+      otter::platform::compile_shared_lib(fs::path(dir) / "out.so", {bad}, {});
+  REQUIRE_FALSE(built.has_value());
+  CHECK(otter::platform::message(built.error()).find("exited") !=
+        std::string::npos);
+  fs::remove_all(dir);
 }
 
 TEST_CASE("file URIs round-trip and escape") {

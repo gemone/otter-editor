@@ -4,6 +4,7 @@
 #include "document/property.h"
 #include "script/api_bindings.h"
 #include "script/doc_usertype.h"
+#include "script/language_bindings.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/rollback.h"
@@ -65,6 +66,11 @@ bool ScriptEngine::initialize() {
       p->note_on_trigger(name);
     };
   }
+  // The runtime grammar loader (spec §2): created with the other
+  // engine-owned subsystems, before the state (its enqueue entry point is
+  // reachable from the very first bind pass).
+  if (grammar_loader_ == nullptr)
+    grammar_loader_ = std::make_unique<Grammar_loader>(*this);
   if (lua_ != nullptr)
     return true;
   // The C++-only baseline, captured before the first Lua ran (the App's
@@ -84,6 +90,11 @@ void ScriptEngine::tick() {
   if (loader_ != nullptr)
     loader_->drain();
   hooks_.tick_pending();
+  // Finished grammar compile jobs land here: the registry insert and the
+  // on_language_loaded emission (or the failure notice) run on the main
+  // thread, between frames.
+  if (grammar_loader_ != nullptr)
+    grammar_loader_->drain();
 
   // Ruling 10: verdicts at most once per second. The first hard verdict
   // reloads Lua wholesale; a second one (the reload did not relieve the

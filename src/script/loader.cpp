@@ -64,10 +64,10 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
   queue_.clear();
   loaded_.clear();
 
-  // 1. the built-in plugin ships next to the executable and loads
-  // FIRST, so the user's config overrides anything it defines
-  // (OTTER_NO_PLUGIN is the test escape; a missing file means the
-  // pure-Emacs baseline).
+  // 1. the built-in assets ship next to the executable: the modal
+  // plugin loads FIRST so the user's config overrides anything it
+  // defines; then every modes/*.lua beside it. OTTER_NO_PLUGIN is the
+  // test escape; missing files are quiet (a barebones binary).
   if (!platform::env_var("OTTER_NO_PLUGIN")) {
     const std::string path = builtin_dir.empty()
                                  ? std::string("modal_vim.lua")
@@ -78,18 +78,24 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
         log_.warning("builtin plugin failed, defaults retained: " +
                      script::message(loaded.error()));
     }
+    load_builtin_assets();
   }
 
   // 2. the user's init.lua mutates the same keymaps the defaults loaded
-  // into (OTTER_NO_CONFIG skips the whole user phase — the test escape;
-  // OTTER_CONFIG names an explicit init.lua path).
+  // into. A failure rolls back (inside load_file) and lands on the
+  // shipped Lua twin of the C++ default keymap (ruling 1's fallback —
+  // batch A skipped it, C3 fills it in). OTTER_NO_CONFIG skips the
+  // whole user phase — the test escape; OTTER_CONFIG names an explicit
+  // init.lua path.
   if (!platform::env_var("OTTER_NO_CONFIG")) {
     const std::string cfg = user_config_path();
     if (!cfg.empty()) {
       auto loaded = load_file(cfg);
-      if (!loaded)
+      if (!loaded) {
         log_.warning("config failed, defaults retained: " +
                      script::message(loaded.error()));
+        load_default_keymap();
+      }
     }
     // 3. the plugins/ scan: probe each discovered file; lazy entries
     // wait in the pending table, eager ones load right away (in
@@ -97,6 +103,41 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
     scan_plugins();
     drain();
   }
+}
+
+// The built-in mode assets: <builtin>/modes/*.lua, name-sorted so the
+// registration order is stable regardless of directory order. Each runs
+// under per-file rollback with its failure logged (one broken mode file
+// must not keep the others from loading).
+void ScriptLoader::load_builtin_assets() {
+  const std::string modes_dir =
+      builtin_dir_.empty() ? std::string("modes") : builtin_dir_ + "modes";
+  for (const Discovered &found : discover(modes_dir)) {
+    auto loaded = load_file(found.path);
+    if (!loaded)
+      log_.warning(
+          "builtin mode '" + found.name +
+          "' failed, defaults retained: " + script::message(loaded.error()));
+  }
+}
+
+// The shipped fallback keymap: loaded once right after a failed
+// init.lua so the base layer re-asserts the C++ defaults through the
+// Lua path (ruling 1). OTTER_NO_PLUGIN gates it like every built-in
+// asset; a missing file is quiet — the rollback already restored the
+// C++ defaults.
+void ScriptLoader::load_default_keymap() {
+  if (platform::env_var("OTTER_NO_PLUGIN"))
+    return;
+  const std::string path = builtin_dir_.empty()
+                               ? std::string("queries/default_keymap.lua")
+                               : builtin_dir_ + "queries/default_keymap.lua";
+  if (!file_exists(path))
+    return;
+  auto loaded = load_file(path);
+  if (!loaded)
+    log_.warning("fallback keymap failed, C++ defaults retained: " +
+                 script::message(loaded.error()));
 }
 
 std::string ScriptLoader::user_config_path() const {

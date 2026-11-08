@@ -17,6 +17,7 @@
 namespace otter::syntax {
 
 const otter::log::Logger Syntax_engine::log_;
+const otter::log::Logger Language_registry::log_;
 
 namespace {
 
@@ -120,8 +121,18 @@ Result<void> Grammar::load(std::string_view name) {
   language_ = nullptr;
   const std::string lang(name);
 
-  // Embedded grammars win (default mode); the shared-library path below is
-  // the fallback for languages not compiled in.
+  // Runtime languages first: the explicit otter.language.register
+  // registration is the freshest one and was ABI-checked at registration
+  // (a registration named like a built-in overrides it — ruling 11's
+  // later-wins). The registry holds its own dlopen handle, so nothing to
+  // open here.
+  if (const auto *runtime = Language_registry::instance().find(lang)) {
+    language_ = runtime->language;
+    return {};
+  }
+
+  // Embedded grammars next (default mode); the shared-library path below
+  // is the fallback for languages not compiled in.
   bool builtin_incompatible = false;
   if (const TSLanguage *builtin = builtin_grammar(name)) {
     if (compatible(builtin)) {
@@ -385,7 +396,17 @@ std::pair<std::size_t, std::size_t> Syntax_engine::root_range() const {
 }
 
 bool Syntax_engine::load_query(std::string_view lang) {
-  const auto path = find_runtime_query(lang);
+  // A runtime-registered language carries its query path in the registry
+  // (the explicit registration is authoritative: an empty highlights
+  // entry stays empty — no fall-through to the shipped queries). Built-in
+  // and dlopen'd languages keep the shipped runtime/queries search.
+  std::optional<std::filesystem::path> path;
+  if (const auto *runtime = Language_registry::instance().find(lang))
+    path = runtime->highlights.empty()
+               ? std::nullopt
+               : std::optional<std::filesystem::path>(runtime->highlights);
+  else
+    path = find_runtime_query(lang);
   if (!path) {
     log_.warning("syntax: no highlight query for {}", lang);
     return false;
@@ -508,10 +529,88 @@ std::string_view language_for_path(std::string_view path) {
   if (dot == std::string_view::npos)
     return {};
   const std::string_view ext = path.substr(dot + 1);
+  // Runtime registrations first (ruling 11: the later one wins — a
+  // runtime registration is by definition later than the built-in table).
+  if (const std::string_view runtime =
+          Language_registry::instance().language_for_extension(ext);
+      !runtime.empty())
+    return runtime;
   for (const auto &[extension, language] : builtin_extension_map())
     if (ext == extension)
       return language;
   return {};
+}
+
+// -- Language_registry ------------------------------------------------------
+
+Language_registry &Language_registry::instance() {
+  static Language_registry registry;
+  return registry;
+}
+
+Result<void> Language_registry::register_runtime(
+    std::string name, const TSLanguage *language,
+    std::vector<std::string> extensions, std::string highlights_path,
+    platform::Dynamic_library handle) {
+  if (name.empty() || language == nullptr)
+    return std::unexpected(
+        Error{Error_code::parser_failed, name, "invalid registration"});
+  // ABI gate: a language built against an incompatible tree-sitter would
+  // read its parse tables out of bounds — the same check Grammar::load
+  // applies to embedded and dlopen'd grammars.
+  if (!compatible(language))
+    return std::unexpected(
+        Error{Error_code::abi_incompatible, name, "runtime language"});
+
+  auto [slot, inserted] = languages_.try_emplace(std::move(name));
+  Entry &entry = slot->second;
+  if (inserted) {
+    entry.language.name = slot->first;
+  } else {
+    log_.warning("syntax: runtime language '{}' replaced the previous "
+                 "registration",
+                 entry.language.name);
+    // The old grammar stays open (parsers may still point into it); the
+    // handle moves to the retired set, closed when the process exits.
+    retired_.push_back(std::move(entry.library));
+    // The previous registration's extension rows go before the new ones
+    // are written, so a replacement that drops extensions leaves no
+    // stale mappings behind.
+    std::erase_if(extension_to_language_, [&slot](const auto &row) {
+      return row.second == slot->first;
+    });
+    entry.language.extensions.clear();
+  }
+  entry.language.language = language;
+  entry.language.extensions = std::move(extensions);
+  entry.language.highlights = std::move(highlights_path);
+  entry.library = std::move(handle);
+
+  // Extension map: later-wins per extension, conflicts warn (ruling 11).
+  for (const std::string &extension : entry.language.extensions) {
+    if (extension.empty())
+      continue;
+    if (const auto existing = extension_to_language_.find(extension);
+        existing != extension_to_language_.end() &&
+        existing->second != slot->first)
+      log_.warning("syntax: extension '{}' moved to runtime language '{}'",
+                   extension, slot->first);
+    extension_to_language_.insert_or_assign(extension, slot->first);
+  }
+  return {};
+}
+
+const Language_registry::Runtime_language *
+Language_registry::find(std::string_view name) const {
+  const auto found = languages_.find(std::string(name));
+  return found == languages_.end() ? nullptr : &found->second.language;
+}
+
+std::string_view
+Language_registry::language_for_extension(std::string_view extension) const {
+  const auto found = extension_to_language_.find(std::string(extension));
+  return found == extension_to_language_.end() ? std::string_view{}
+                                               : found->second;
 }
 
 } // namespace otter::syntax

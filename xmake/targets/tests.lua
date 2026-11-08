@@ -1,5 +1,25 @@
 -- Test binaries (one per suite) and the rope micro-benchmark.
 
+-- The runtime-grammar compile fixture (the vendored hosts grammar): copied
+-- next to the test binary so the tests resolve it through
+-- platform::executable_dir()/grammar_fixtures/hosts.
+local function ship_grammar_fixture(target)
+    after_build(function (target)
+        os.cp("$(projectdir)/tests/fixtures/grammars", target:targetdir() .. "/grammar_fixtures")
+    end)
+end
+
+-- The built-in Lua assets, next to binaries whose tests exercise the
+-- loader's built-in phase (test_app: App::run loads them) or read the
+-- LuaLS meta for the manifest consistency check (test_script,
+-- test_config: test_config's App::run flows also load the fallback
+-- keymap asset).
+local function ship_lua_assets(target)
+    after_build(function (target)
+        import("lua_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship(target)
+    end)
+end
+
 local function otter_test(name, deps)
     target("test_" .. name)
         set_kind("binary")
@@ -19,8 +39,12 @@ otter_test("document", "document")
 otter_test("property", "document")
 otter_test("render", {"render", "document"})
 otter_test("lsp", {"lsp", "document"})
+ship_lua_assets(target("test_lsp"))
 otter_test("file", "file")
-otter_test("platform", "platform")
+-- The platform suite drives compile_shared_lib, whose implementation
+-- compiles into the process target (see platform.lua).
+otter_test("platform", {"platform", "process"})
+ship_grammar_fixture(target("test_platform"))
 otter_test("command", "command")
 otter_test("key", "key")
 otter_test("alias", "key")
@@ -63,6 +87,7 @@ target("test_config")
     add_packages("doctest", "lua", "sol2")
     add_files("$(projectdir)/tests/config_test.cpp")
     add_tests("config")
+    ship_lua_assets(target("test_config"))
     on_config(function (target)
         -- same workaround as the app target: sol2's compat header
         -- includes <lua/lauxlib.h>, which lives one level up
@@ -84,12 +109,24 @@ target("test_script")
     -- The A4 loader + legacy surface compile app.h (App inline accessors)
     -- and call LspManager/platform functions, so lsp and platform join
     -- the dependency list; tree-sitter arrives for app.h's syntax chain.
+    -- C2: otter.language/ts reach the Syntax_engine and the runtime
+    -- registry, so syntax (and its grammar registry) joins the list.
     add_deps("document", "editor", "keymap", "command", "key", "log",
-             "lsp", "platform")
+             "lsp", "platform", "syntax")
     add_packages("lua", "sol2", "doctest", "tree-sitter")
+    -- grammar packages derive from the manifest (single source of truth):
+    -- the built-in registry must stay intact next to the runtime path.
+    for _, g in ipairs(grammar_manifest()) do
+        add_packages("tree-sitter-" .. g.name)
+    end
+    if has_config("static-grammars") then
+        add_options("static-grammars")
+    end
     add_files("$(projectdir)/src/script/*.cpp")
     add_files("$(projectdir)/tests/script_test.cpp")
     add_tests("script")
+    ship_grammar_fixture()
+    ship_lua_assets(target("test_script"))
     on_config(function (target)
         -- same workaround as the app target: sol2's compat header
         -- includes <lua/lauxlib.h>, which lives one level up
@@ -112,6 +149,7 @@ target("test_app")
     add_tests("app")
     after_build(function (target)
         os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
+        ship_lua_assets(target)
         import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
     end)
     on_config(function (target)

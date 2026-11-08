@@ -9,6 +9,10 @@
 #include "env_helper.h"
 #include "key/key.h"
 #include "key_helpers.h"
+#include "platform/config.h"
+#include "script/loader.h"
+#include "script/mode_manager.h"
+#include "script/script.h"
 #include "sdl/sdl.h"
 
 #include <fstream>
@@ -351,12 +355,108 @@ otter.lsp.register_server("mycpp", {
 })
 assert(otter.lsp.client_for("x.foo") == "mycpp")
 assert(otter.lsp.client_for("x.cpp") == "clangd")
+-- the built-in Lua server rides on the shipped type definitions
+assert(otter.lsp.client_for("a.lua") == "lua-language-server")
 )lua");
   REQUIRE(app.load_config(path));
   CHECK(app.lsp().server_for_path("x.foo") == "mycpp");
   CHECK(app.lsp().server_for_path("x.cpp") == "clangd");
+  CHECK(app.lsp().server_for_path("a.lua") == "lua-language-server");
   CHECK(app.lsp().server_for_path("x.txt").empty());
 }
+
+// -- batch C3 ----------------------------------------------------------------
+
+// The built-in lua mode (modes/lua.lua, loaded by the loader's built-in
+// phase) registers the indent.compute slot for its layer; an App-level
+// insert_tab on a .lua document takes the Lua answer, not the C++
+// copy-previous-line default. The engine notification runs directly (not
+// through App::load_file, whose LSP open path would try to start the
+// lua-language-server in the test environment).
+TEST_CASE("the built-in lua mode drives Tab through the indent slot") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const auto exe_dir = otter::platform::executable_dir();
+  REQUIRE_FALSE(exe_dir.empty());
+  REQUIRE(std::filesystem::exists(exe_dir / "modes" / "lua.lua"));
+  // The loader's builtin phase (modal_vim.lua is not shipped next to
+  // this binary: it skips quietly). run() is not entered, so this is
+  // the whole load sequence the test needs.
+  app.script()->loader()->load_all(exe_dir.string() + "/");
+
+  // Opening the .lua document lands the lua major mode; its setup
+  // registers the indent slot. The script engine is notified directly
+  // (App::load_file's LSP open path would try to start the
+  // lua-language-server in the test environment).
+  const std::string path = otter::test::temp_path("otter_indent_demo.lua");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed";
+  }
+  app.script()->on_document_opened(app.document(), path);
+  REQUIRE(app.script()->mode_manager()->mode_def("lua") != nullptr);
+
+  // The App-level Tab: the insert_tab command through the Lua command
+  // surface, exactly what a dispatched <tab> runs.
+  // The end line starts mis-indented so the closer's dedent is visible.
+  app.document().insert(0, "local function f()\n\n  end\n");
+  const std::string cfg = write_config("indent_tab", R"lua(
+otter.command.execute("move_line_down")
+otter.command.execute("insert_tab")
+otter.command.execute("move_line_down")
+otter.command.execute("insert_tab")
+)lua");
+  REQUIRE(app.load_config(cfg));
+
+  // Line 1 after "local function f()": the ledger (+1 opener) adds a
+  // step over the previous line's 0 columns. The closing end dedents
+  // back to the block opener's column.
+  CHECK(app.document().line_at(1) == "  ");
+  CHECK(app.document().line_at(2) == "end");
+}
+
+// The init.lua failure fallback (ruling 1, the batch-A skipped point):
+// a broken init.lua rolls back and the loader re-asserts the shipped
+// Lua twin of the C++ default keymap. The shipped asset sits next to
+// this binary; the full startup sequence runs through App::run.
+TEST_CASE("a broken init.lua lands on the shipped default keymap") {
+  REQUIRE(g_dummy_env);
+  otter::test::set_env_var(
+      "OTTER_CONFIG_DIR",
+      otter::test::fresh_temp_dir("otter_fallback").c_str());
+  otter::test::unset_env_var("OTTER_CONFIG");
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  otter::test::unset_env_var("OTTER_NO_CONFIG");
+  // The loader reads <OTTER_CONFIG_DIR>/init.lua.
+  {
+    const std::string init =
+        (std::filesystem::path(otter::platform::config_dir()) / "init.lua")
+            .string();
+    std::ofstream out(init, std::ios::binary);
+    out << R"lua(
+otter.keymap.clear()
+otter.keymap.bind({ ["ctrl-s"] = "quit" })
+error("intentional failure")
+)lua";
+  }
+
+  // SDL lives on the App instance: the quit event goes out after it.
+  App app;
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // The rollback + fallback chain ends on the shipped base layer.
+  CHECK(std::filesystem::exists(otter::platform::executable_dir() / "queries" /
+                                "default_keymap.lua"));
+  CHECK(bound_command(app, "ctrl-x ctrl-s") == "save_file");
+  CHECK(bound_command(app, "ctrl-/") == "undo");
+  CHECK(bound_command(app, "alt-x") == "open_mx");
+  CHECK(bound_command(app, "ctrl-y") == "paste");
+
+  // Restore the suite's baseline escapes.
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+}
+
 // -- batch A4: loader/App integration ---------------------------------------
 // The 13 cases above are the migrated otter::lua contract (they drive
 // App::load_config, which now delegates to the script engine's loader

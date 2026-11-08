@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <exception>
 #include <filesystem>
 #include <utility>
 
@@ -16,6 +17,8 @@ const otter::log::Logger LspManager::log_;
 
 namespace {
 
+const otter::log::Logger log_;
+
 constexpr std::size_t kMaxSyncBytes = 32 * 1024 * 1024;
 constexpr auto kChangeDebounce = std::chrono::milliseconds(100);
 
@@ -24,6 +27,28 @@ std::string lowercase(std::string text) {
     return static_cast<char>(std::tolower(c));
   });
   return text;
+}
+
+// The launch list of one registration: a fixed vector answers as it is;
+// a provider runs now (a throw is logged and answered with an empty
+// list — a bad provider degrades the launch, not the session).
+std::vector<std::string> resolve_args(const LspManager::Args_source &source) {
+  if (const auto *list = std::get_if<std::vector<std::string>>(&source))
+    return *list;
+  if (const auto *provider = std::get_if<LspManager::Args_provider>(&source)) {
+    if (*provider == nullptr)
+      return {};
+    try {
+      return (*provider)();
+    } catch (const std::exception &error) {
+      log_.warning("server args provider failed: {}", error.what());
+    }
+  }
+  return {};
+}
+
+bool source_is_provider(const LspManager::Args_source &source) {
+  return std::holds_alternative<LspManager::Args_provider>(source);
 }
 
 std::string normalized_extension(const std::string &path) {
@@ -70,16 +95,20 @@ LspManager::~LspManager() = default;
 
 void LspManager::register_server(std::string name, std::string language_id,
                                  std::vector<std::string> extensions,
-                                 std::string command,
-                                 std::vector<std::string> args) {
+                                 std::string command, Args_source args,
+                                 Args_source fallback_args) {
   for (auto &ext : extensions) {
     ext = lowercase(std::move(ext));
     if (!ext.empty() && ext.front() != '.')
       ext.insert(ext.begin(), '.');
   }
-  Server_config config{std::move(name), std::move(language_id),
-                       std::move(extensions), std::move(command),
-                       std::move(args)};
+  Server_config config;
+  config.name = std::move(name);
+  config.language_id = std::move(language_id);
+  config.extensions = std::move(extensions);
+  config.command = std::move(command);
+  config.args = std::move(args);
+  config.fallback_args = std::move(fallback_args);
   // A later registration (Lua overriding a built-in) replaces the config.
   for (Server_config &existing : configs_) {
     if (existing.name == config.name) {
@@ -90,6 +119,18 @@ void LspManager::register_server(std::string name, std::string language_id,
   configs_.push_back(std::move(config));
 }
 
+// The plain-vector spelling: wraps into the Args_source overload (a
+// braced argument list only ever matches this overload, so the existing
+// call sites keep compiling unchanged).
+void LspManager::register_server(std::string name, std::string language_id,
+                                 std::vector<std::string> extensions,
+                                 std::string command,
+                                 std::vector<std::string> args) {
+  register_server(std::move(name), std::move(language_id),
+                  std::move(extensions), std::move(command),
+                  Args_source{std::move(args)}, Args_source{});
+}
+
 std::string LspManager::server_for_path(const std::string &path) const {
   const Server_config *config = find_config(normalized_extension(path));
   return config == nullptr ? std::string{} : config->name;
@@ -98,6 +139,16 @@ std::string LspManager::server_for_path(const std::string &path) const {
 const LspManager::Server_config *
 LspManager::find_config(const std::string &extension) const {
   for (const Server_config &config : configs_) {
+    if (std::find(config.extensions.begin(), config.extensions.end(),
+                  extension) != config.extensions.end())
+      return &config;
+  }
+  return nullptr;
+}
+
+LspManager::Server_config *
+LspManager::find_config(const std::string &extension) {
+  for (Server_config &config : configs_) {
     if (std::find(config.extensions.begin(), config.extensions.end(),
                   extension) != config.extensions.end())
       return &config;
@@ -138,7 +189,7 @@ bool LspManager::on_document_opened(document::Document &doc,
   on_document_closed(doc);
 
   const std::string ext = normalized_extension(path);
-  const Server_config *config = ext.empty() ? nullptr : find_config(ext);
+  Server_config *config = ext.empty() ? nullptr : find_config(ext);
   if (config == nullptr)
     return false;
   if (doc.byte_length() > kMaxSyncBytes) {
@@ -156,6 +207,20 @@ bool LspManager::on_document_opened(document::Document &doc,
   if (existing != clients_.end()) {
     client = existing->second.get();
   } else {
+    // The launch list: a latched fallback (a previous provider launch
+    // died) answers once, then never again.
+    std::vector<std::string> args;
+    if (config->fallback_pending) {
+      config->fallback_pending = false;
+      config->fallback_used = true;
+      config->launched_from_provider = false;
+      log_.info("restarting " + config->command + " with fallback arguments");
+      args = resolve_args(config->fallback_args);
+    } else {
+      args = resolve_args(config->args);
+      config->launched_from_provider = source_is_provider(config->args);
+    }
+
     auto transport = factory_ ? factory_() : make_stdio_transport();
     auto owned = std::make_unique<LspClient>(std::move(transport));
     owned->set_diagnostics_handler(
@@ -170,10 +235,11 @@ bool LspManager::on_document_opened(document::Document &doc,
     std::error_code ec;
     const std::filesystem::path root =
         parent.empty() ? std::filesystem::current_path(ec) : parent;
-    if (!client->start(config->command, config->args,
+    if (!client->start(config->command, args,
                        parent.empty() ? std::string{} : parent.string(),
                        platform::path_to_uri(root), config->language_id)) {
-      log_.warning("cannot start " + config->command + " for " + path);
+      log_.warning("cannot start " + config->command + " for " + path +
+                   " (install the server binary to enable its features)");
       clients_.erase(config->name);
       return false;
     }
@@ -276,6 +342,9 @@ bool LspManager::tick() {
   return changed;
 }
 
+// A provider-backed client just died (crash or handshake timeout): the
+// config's one fallback restart arms here, so the next launch of the
+// server runs with the fallback arguments instead of the failed ones.
 void LspManager::cleanup_client(const std::string &name) {
   std::vector<const document::Document *> stale;
   for (const auto &[doc, session] : sessions_) {
@@ -286,6 +355,11 @@ void LspManager::cleanup_client(const std::string &name) {
   }
   for (const document::Document *doc : stale)
     sessions_.erase(doc);
+  for (Server_config &config : configs_) {
+    if (config.name == name && config.launched_from_provider &&
+        !config.fallback_used)
+      config.fallback_pending = true;
+  }
   clients_.erase(name);
 }
 

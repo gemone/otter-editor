@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -14,6 +15,56 @@ namespace otter::script {
 const otter::log::Logger Rule_bindings::log_ = {};
 
 namespace {
+
+// Fills a RuleDef from one otter.rules.register spec (spec §1): match and
+// apply are required functions; scope is "line" (default) or "buffer";
+// language is a string or nil; modes is a string array or nil/empty
+// (every element must be a string); order (a number, default 0) sorts the
+// run order. Anything else throws std::invalid_argument, which sol2
+// surfaces as a script error.
+RuleDef rule_def_from_spec(const std::string &name, const sol::table &spec) {
+  if (!spec["match"].is<sol::function>())
+    throw std::invalid_argument("register: match = function required");
+  if (!spec["apply"].is<sol::function>())
+    throw std::invalid_argument("register: apply = function required");
+
+  RuleDef def;
+  def.name = name;
+  def.match = spec.get<sol::protected_function>("match");
+  def.apply = spec.get<sol::protected_function>("apply");
+  def.order = spec.get_or("order", 0);
+
+  const sol::object scope = spec["scope"];
+  if (scope.get_type() == sol::type::string) {
+    def.scope = scope.as<std::string>();
+    if (def.scope != "line" && def.scope != "buffer")
+      throw std::invalid_argument(
+          "register: scope must be \"line\" or \"buffer\"");
+  } else if (scope.get_type() != sol::type::lua_nil) {
+    throw std::invalid_argument("register: scope must be a string");
+  }
+
+  const sol::object language = spec["language"];
+  if (language.get_type() == sol::type::string)
+    def.language = language.as<std::string>();
+  else if (language.get_type() != sol::type::lua_nil)
+    throw std::invalid_argument("register: language must be a string or nil");
+
+  const sol::object modes = spec["modes"];
+  if (modes.get_type() == sol::type::table) {
+    for (const auto &entry : modes.as<sol::table>()) {
+      (void)entry.first;
+      if (!entry.second.is<std::string>())
+        throw std::invalid_argument(
+            "register: modes must be a table of strings");
+    }
+    def.modes = modes.as<std::vector<std::string>>();
+  } else if (modes.get_type() != sol::type::lua_nil) {
+    throw std::invalid_argument("register: modes must be a table of strings");
+  }
+
+  return def;
+}
 
 // The execution loop (spec §1): forward line iteration over the focused
 // buffer, rules in registry order, each match handed to apply with the
@@ -139,6 +190,50 @@ void Rule_bindings::bind_all(sol::state &lua) {
       });
   record_api_entry(manifest, "_internal.rule_error",
                    "name:string, phase:string, detail:string", "");
+
+  // otter.rules: the user-facing registration surface (spec §1). register
+  // fills a RuleDef from the spec table (rule_def_from_spec validates it)
+  // and forwards to the registry — the replace-by-name contract is the
+  // registry's own, warning log included. enable/disable/unregister
+  // answer false for an unknown name; list() answers every registered
+  // rule WITHOUT the functions (inspection, not execution).
+  sol::table rules = otter["rules"].get_or_create<sol::table>();
+  rules.set_function(
+      "register", [&engine](const std::string &name, sol::table spec) {
+        engine.rules().register_rule(rule_def_from_spec(name, std::move(spec)));
+      });
+  record_api_entry(manifest, "rules.register", "name:string, spec:table", "");
+  rules.set_function("unregister", [&engine](const std::string &name) {
+    return engine.rules().unregister_rule(name);
+  });
+  record_api_entry(manifest, "rules.unregister", "name:string", "boolean");
+  rules.set_function("enable", [&engine](const std::string &name) {
+    return engine.rules().enable_rule(name);
+  });
+  record_api_entry(manifest, "rules.enable", "name:string", "boolean");
+  rules.set_function("disable", [&engine](const std::string &name) {
+    return engine.rules().disable_rule(name);
+  });
+  record_api_entry(manifest, "rules.disable", "name:string", "boolean");
+  rules.set_function(
+      "list", [view = sol::state_view(lua.lua_state()), &engine]() mutable {
+        sol::table out = view.create_table();
+        for (const RuleDef *def : engine.rules().list_rules()) {
+          sol::table row = view.create_table();
+          row["name"] = def->name;
+          row["scope"] = def->scope;
+          row["language"] = def->language;
+          sol::table modes = view.create_table();
+          for (std::size_t i = 0; i < def->modes.size(); ++i)
+            modes[i + 1] = def->modes[i];
+          row["modes"] = modes;
+          row["order"] = def->order;
+          row["enabled"] = def->enabled;
+          out.add(row);
+        }
+        return out;
+      });
+  record_api_entry(manifest, "rules.list", "", "table");
 
   // The chunk runs once per rebuild; it only defines run_all_rules, so a
   // failure is an engine bug (logged, the rule pass degrades to no-ops).

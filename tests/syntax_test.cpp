@@ -155,6 +155,50 @@ TEST_CASE("lua grammar parses") {
   CHECK(end == doc.byte_length());
 }
 
+TEST_CASE("lua highlights keywords, strings, comments and numbers") {
+  const std::string text = "-- greet\n"
+                           "local function greet(name)\n"
+                           "  if x then\n"
+                           "    return 'a'\n"
+                           "  end\n"
+                           "  return 42\n"
+                           "end\n";
+  Document doc;
+  doc.insert(0, text);
+
+  Syntax_engine engine;
+  REQUIRE(engine.open("lua", doc));
+  const auto spans = engine.highlight_spans(0, doc.byte_length());
+  REQUIRE(!spans.empty());
+
+  bool saw_keyword = false, saw_string = false, saw_comment = false,
+       saw_number = false;
+  for (const auto &sp : spans) {
+    const std::string chunk =
+        text.substr(sp.start_byte, sp.end_byte - sp.start_byte);
+    if (sp.scope.find("keyword") != std::string_view::npos) {
+      saw_keyword = true;
+      const bool known = chunk == "local" || chunk == "function" ||
+                         chunk == "if" || chunk == "then" ||
+                         chunk == "return" || chunk == "end";
+      CHECK(known);
+    } else if (sp.scope.find("string") != std::string_view::npos) {
+      saw_string = true;
+      CHECK(chunk == "'a'");
+    } else if (sp.scope.find("comment") != std::string_view::npos) {
+      saw_comment = true;
+      CHECK(chunk == "-- greet");
+    } else if (sp.scope.find("number") != std::string_view::npos) {
+      saw_number = true;
+      CHECK(chunk == "42");
+    }
+  }
+  CHECK(saw_keyword);
+  CHECK(saw_string);
+  CHECK(saw_comment);
+  CHECK(saw_number);
+}
+
 TEST_CASE("highlight spans map captures to byte ranges") {
   Document doc;
   doc.insert(0, kCSource);

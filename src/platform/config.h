@@ -20,9 +20,11 @@
 namespace otter::platform {
 
 enum class Error_code {
-  io,              // directory/file operation failed
-  lock_busy,       // another owner holds the lock
-  lock_unavailable // the lock file cannot be opened/created
+  io,               // directory/file operation failed
+  lock_busy,        // another owner holds the lock
+  lock_unavailable, // the lock file cannot be opened/created
+  library,          // a shared library failed to load (Dynamic_library)
+  toolchain         // a C compiler probe or compile failed (c_toolchain)
 };
 
 struct Error {
@@ -45,6 +47,13 @@ inline std::string message(const Error &error) {
   case Error_code::lock_unavailable:
     what = "cannot lock: ";
     break;
+  case Error_code::library:
+    what = "cannot load: ";
+    break;
+  case Error_code::toolchain:
+    // The detail carries the full sentence (probe failure, compiler
+    // output); no path prefix fits.
+    return error.detail;
   }
   std::string out = what;
   out += error.path.string();

@@ -3,10 +3,12 @@
 #include "script/buffer_bindings.h"
 #include "script/doc_usertype.h"
 #include "script/editor_bindings.h"
+#include "script/language_bindings.h"
 #include "script/legacy_bindings.h"
 #include "script/misc_bindings.h"
 #include "script/property_bindings.h"
 #include "script/rule_bindings.h"
+#include "script/ts_bindings.h"
 
 namespace otter::script {
 
@@ -19,12 +21,14 @@ void ApiBindings::bind_all(LuaState &state) {
   // tables (and the loader tables it forwards to exist).
   manifest_.clear();
   sol::state &lua = state.sol();
-  register_doc_usertype(lua);
+  register_doc_usertype(lua, &manifest_);
 
   Buffer_bindings(engine_, &manifest_).bind_all(lua);
   Editor_bindings(engine_, &manifest_).bind_all(lua);
   Property_bindings(engine_, &manifest_).bind_all(lua);
   Rule_bindings(engine_, &manifest_).bind_all(lua);
+  Language_bindings(engine_, &manifest_).bind_all(lua);
+  Ts_bindings(engine_, &manifest_).bind_all(lua);
   Misc_bindings(engine_, &manifest_).bind_all(lua);
   Legacy_bindings(engine_, &manifest_).bind_all(lua);
 }

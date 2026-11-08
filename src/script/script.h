@@ -37,6 +37,10 @@ class Document;
 class PropertyIntervalTree;
 } // namespace otter::document
 
+namespace otter::syntax {
+class Syntax_engine;
+} // namespace otter::syntax
+
 namespace otter::script {
 
 // LuaState, ApiBindings (api_bindings.h), ModeManager (mode_manager.h)
@@ -45,6 +49,7 @@ class LuaState;
 class ApiBindings;
 class ModeManager;
 class ScriptLoader;
+class Grammar_loader; // language_bindings.h, included by script.cpp
 // The doc usertype payload (doc_usertype.h, included by script.cpp): the
 // engine tracks every live one so a closed document nulls them out.
 struct Doc_handle;
@@ -174,6 +179,24 @@ public:
   // editor bindings resolve at every call.
   document::Document *focused_doc() const { return focused_doc_; }
 
+  // The syntax engine serving the focused document (App installs its own
+  // at startup; script tests install a local one). Null = otter.ts
+  // degrades to an empty span table.
+  void set_syntax(syntax::Syntax_engine *syntax) { syntax_ = syntax; }
+  syntax::Syntax_engine *syntax() const { return syntax_; }
+
+  // The one-shot status-bar notice channel (compile failures land here;
+  // ruling 9's notice lane). App installs a forwarder to its status bar;
+  // null = the notice is dropped.
+  void set_notice_channel(std::function<void(const std::string &)> channel) {
+    notice_channel_ = std::move(channel);
+  }
+  // Fires the channel; a no-op when none is installed.
+  void show_notice(const std::string &text) {
+    if (notice_channel_)
+      notice_channel_(text);
+  }
+
   // The focused document's canonical mode stack (empty when Lua is
   // absent, no document is focused, or no mode matched). Render hooks
   // fire along it; sol stays out of the caller's translation unit.
@@ -191,12 +214,13 @@ public:
   }
 
   // Subsystem accessors. lua_state()/bindings() return null until
-  // initialize() ran; mode_manager() exists from initialize(), loader()
-  // from A4 (a real ScriptLoader).
+  // initialize() ran; mode_manager()/loader()/grammar_loader() exist from
+  // initialize().
   LuaState *lua_state() { return lua_.get(); }
   ApiBindings *bindings() { return bindings_.get(); }
   ModeManager *mode_manager() { return modes_.get(); }
   ScriptLoader *loader() { return loader_.get(); }
+  Grammar_loader *grammar_loader() { return grammar_loader_.get(); }
   HookDispatcher &hooks() { return hooks_; }
   SlotRegistry &slots() { return slots_; }
   RuleRegistry &rules() { return rules_; }
@@ -264,6 +288,15 @@ private:
   MemoryGuard memory_;
   ConfigStore config_;
   std::unique_ptr<ScriptLoader> loader_;
+  // The runtime grammar loader (spec §2): background compile jobs and
+  // their main-thread completions. Holds no sol state, so it survives a
+  // reload() (its completions then fire into the rebuilt state). Declared
+  // after loader_: destroyed before it.
+  std::unique_ptr<Grammar_loader> grammar_loader_;
+  // The syntax engine behind otter.ts (see set_syntax).
+  syntax::Syntax_engine *syntax_ = nullptr;
+  // The status-bar notice channel (see set_notice_channel).
+  std::function<void(const std::string &)> notice_channel_;
   // The App pointer: stored only at construction; the legacy bindings
   // reach the editor state through it (degrading to script errors when
   // null).

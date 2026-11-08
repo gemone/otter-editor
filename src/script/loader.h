@@ -75,13 +75,15 @@ public:
   ScriptLoader(const ScriptLoader &) = delete;
   ScriptLoader &operator=(const ScriptLoader &) = delete;
 
-  // The startup load sequence (ruling 1): built-in modal_vim.lua, then
-  // user init.lua, then the plugins/ scan (eager entries drain in
-  // priority order; lazy entries wait). `builtin_dir` is the executable
-  // directory the built-in plugin ships next to ("" skips the builtin
-  // phase); it is remembered for reload(). Reads OTTER_NO_PLUGIN /
-  // OTTER_NO_CONFIG (the test escapes) and OTTER_CONFIG (an explicit
-  // init.lua path) itself.
+  // The startup load sequence (ruling 1): the built-in assets
+  // (modal_vim.lua, then modes/*.lua), then user init.lua — whose
+  // failure rolls back and re-asserts the shipped default keymap —
+  // then the plugins/ scan (eager entries drain in priority order;
+  // lazy entries wait). `builtin_dir` is the executable directory the
+  // built-in assets ship next to ("" skips the builtin phase); it is
+  // remembered for reload(). Reads OTTER_NO_PLUGIN / OTTER_NO_CONFIG
+  // (the test escapes) and OTTER_CONFIG (an explicit init.lua path)
+  // itself.
   void load_all(const std::string &builtin_dir);
 
   // One file with per-file snapshot/rollback: a missing file is a quiet
@@ -152,6 +154,15 @@ private:
   // and the plugins/ directory (config_dir/plugins).
   std::string user_config_path() const;
   std::filesystem::path plugins_dir() const;
+  // The built-in phase (OTTER_NO_PLUGIN gates it all): modal_vim.lua,
+  // then every modes/*.lua next to it (name-sorted), each under per-file
+  // rollback with its failure logged (the C++ defaults stand).
+  void load_builtin_assets();
+  // The init.lua fallback (ruling 1): the shipped Lua twin of the C++
+  // default keymap, loaded once right after a FAILED init.lua. Gated by
+  // OTTER_NO_PLUGIN like every built-in asset; a missing file is quiet
+  // (the rollback already restored the C++ defaults).
+  void load_default_keymap();
   // Scan plugins_dir(): *.lua files and */init.lua directories, name =
   // file stem / directory name. Appends pending entries.
   void scan_plugins();

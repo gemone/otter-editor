@@ -118,6 +118,14 @@ public:
   // Lowering it is the test seam for exercising the streaming flow on small
   // fixtures; the production default is 1 MiB.
   void set_stream_threshold(std::uintmax_t bytes) { stream_threshold_ = bytes; }
+
+  // The transient status-bar warning lane (blocked close, I/O errors, a
+  // failed runtime grammar compile — the script engine forwards through
+  // its notice channel). Drawn centered in the free span until the next
+  // open/save clears it.
+  void show_status_notice(std::string text) {
+    status_notice_ = std::move(text);
+  }
   using Mx_filter = std::function<std::vector<const command::Command *>(
       const std::string &, std::vector<const command::Command *>)>;
   void set_mx_filter(Mx_filter f) { mx_filter_ = std::move(f); }
@@ -412,6 +420,11 @@ private:
   // Language servers: opened documents are synced on every edit and the
   // main loop polls for diagnostics.
   lsp::LspManager lsp_;
+  // The executable directory (sdl::base_path, "" when the platform
+  // cannot report it): where the built-in assets ship — the Lua
+  // language server's --doc pointer and the loader's builtin_dir both
+  // resolve through it.
+  std::string builtin_base_;
   // LSP UI: completion and hover are App-drawn panels (no generic popup
   // layer yet). While completion is open it owns Up/Down/Enter/Esc.
   struct Lsp_completion_panel {

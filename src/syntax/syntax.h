@@ -7,12 +7,15 @@
 
 #include <cstddef>
 #include <expected>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "document/document.h"
+#include "platform/dynamic_library.h"
 
 #include <tree_sitter/api.h>
 
@@ -154,5 +157,65 @@ private:
 // File extension -> language id ("" = no grammar). Built-in table for now;
 // the languages.toml equivalent comes with more languages.
 std::string_view language_for_path(std::string_view path);
+
+// -- runtime languages (spec §2) -------------------------------------------
+// Languages registered while the editor runs (otter.language.register):
+// grammars compiled by the script engine from a user checkout. The
+// registry owns the TSLanguage pointer AND the loaded Dynamic_library
+// forever — a parser keeps pointers into its grammar, so the library can
+// never be unloaded under a live engine. Replacements keep the previous
+// handle open too (retired): whether any parser still references the old
+// language is unknowable cheaply, and dlopen's refcount makes holding it
+// free.
+class Language_registry {
+  static const otter::log::Logger log_;
+
+public:
+  // The process-wide registry: the builtin side is generated data with
+  // process scope, and the script engine's compile completions must land
+  // on whatever engine instance opens the language next.
+  static Language_registry &instance();
+
+  Language_registry(const Language_registry &) = delete;
+  Language_registry &operator=(const Language_registry &) = delete;
+
+  // Registers (or replaces) a runtime language. The ABI version of
+  // `language` must sit inside the compatible range — an out-of-range
+  // version is rejected (Error_code::abi_incompatible) and nothing is
+  // stored. Replacement warns (ruling 11's later-wins) and every
+  // extension that moves from another runtime language warns too.
+  [[nodiscard]] Result<void>
+  register_runtime(std::string name, const TSLanguage *language,
+                   std::vector<std::string> extensions,
+                   std::string highlights_path,
+                   platform::Dynamic_library handle);
+
+  // One runtime language's entry, nullptr when the name is unknown.
+  struct Runtime_language {
+    std::string name;
+    const TSLanguage *language = nullptr;
+    std::vector<std::string> extensions; // dot-less ("hosts", not ".hosts")
+    std::string highlights;              // file path, empty = none
+  };
+  const Runtime_language *find(std::string_view name) const;
+
+  // The runtime extension -> language mapping, consulted by
+  // language_for_path BEFORE the built-in table (a runtime registration
+  // is by definition the later one; ruling 11: later wins). Empty when
+  // the extension is unknown.
+  std::string_view language_for_extension(std::string_view extension) const;
+
+private:
+  Language_registry() = default;
+
+  struct Entry {
+    Runtime_language language;
+    platform::Dynamic_library library; // held open for the process lifetime
+  };
+  std::unordered_map<std::string, Entry> languages_;
+  // Handles of replaced registrations: kept open (see the class comment).
+  std::vector<platform::Dynamic_library> retired_;
+  std::unordered_map<std::string, std::string> extension_to_language_;
+};
 
 } // namespace otter::syntax

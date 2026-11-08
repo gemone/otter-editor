@@ -12,6 +12,7 @@
 #include "lsp/lsp_manager.h"
 #include "lsp/position.h"
 #include "lsp/transport.h"
+#include "platform/config.h"
 #include "platform/uri.h"
 
 #include <chrono>
@@ -141,9 +142,10 @@ namespace {
 
 class FakeTransport : public otter::lsp::Transport {
 public:
-  bool start(const std::string &, const std::vector<std::string> &,
+  bool start(const std::string &, const std::vector<std::string> &args,
              const std::string &) override {
     started = true;
+    start_args = args;
     return start_ok;
   }
   void stop() override { stopped = true; }
@@ -168,6 +170,7 @@ public:
 
   std::vector<std::string> sent;
   std::deque<std::string> incoming;
+  std::vector<std::string> start_args; // the launch list LspManager passed
   bool started = false;
   bool stopped = false;
   bool start_ok = true;
@@ -503,6 +506,116 @@ TEST_CASE("LSP manager routes documents, debounces changes and reaps crashes") {
   CHECK(manager.client_count() == 0);
   CHECK(manager.diagnostics().query(uri, 0, 100).empty());
   CHECK_FALSE(manager.has_client_for(doc));
+}
+
+TEST_CASE("provider args answer at launch; a dead provider launch falls "
+          "back once") {
+  FakeTransport *fake = nullptr;
+  otter::lsp::LspManager manager([&fake] {
+    auto transport = std::make_unique<FakeTransport>();
+    fake = transport.get();
+    return std::unique_ptr<otter::lsp::Transport>(std::move(transport));
+  });
+  int provider_calls = 0, fallback_calls = 0;
+  manager.register_server(
+      "fake", "cpp", {".cpp"}, "fake-server",
+      [&] {
+        ++provider_calls;
+        return std::vector<std::string>{"--doc=/types"};
+      },
+      [&] {
+        ++fallback_calls;
+        return std::vector<std::string>{"--configpath=/types/config.lua"};
+      });
+  // The plain-vector spelling keeps compiling unchanged.
+  manager.register_server("plain", "c", {".c"}, "plain-server",
+                          std::vector<std::string>{"--stdio"});
+
+  Document doc;
+  doc.insert(0, "int main() {}\n");
+  REQUIRE(manager.on_document_opened(doc, "/tmp/otter_doc_test.cpp"));
+  CHECK(provider_calls == 1);
+  CHECK(fallback_calls == 0);
+  CHECK(fake->start_args == std::vector<std::string>{"--doc=/types"});
+
+  // The provider launch dies: the next launch takes the fallback, once.
+  fake->alive_ = false;
+  CHECK(manager.tick()); // the reap arms the fallback
+  CHECK(manager.client_count() == 0);
+  REQUIRE(manager.on_document_opened(doc, "/tmp/otter_doc_test.cpp"));
+  CHECK(fake->start_args ==
+        std::vector<std::string>{"--configpath=/types/config.lua"});
+  CHECK(fallback_calls == 1);
+
+  // The restart is spent: the provider answers again.
+  fake->alive_ = false;
+  CHECK(manager.tick());
+  REQUIRE(manager.on_document_opened(doc, "/tmp/otter_doc_test.cpp"));
+  CHECK(fake->start_args == std::vector<std::string>{"--doc=/types"});
+  CHECK(provider_calls == 1 + 1);
+  CHECK(fallback_calls == 1);
+}
+
+TEST_CASE("integration: lua-language-server serves the shipped types") {
+  if (std::getenv("OTTER_LSP") == nullptr)
+    return; // opt-in: needs lua-language-server and a working subprocess
+  int rc = 0;
+#ifdef _WIN32
+  rc = std::system("where /q lua-language-server");
+#else
+  rc = std::system("command -v lua-language-server >/dev/null 2>&1");
+#endif
+  if (rc != 0)
+    return; // installed check: the gated case stays silent without it
+
+  const auto exe_dir = otter::platform::executable_dir();
+  REQUIRE_FALSE(exe_dir.empty());
+  REQUIRE(std::filesystem::exists(exe_dir / "queries" / "types" / "otter.lua"));
+  const std::string types = (exe_dir / "queries" / "types").generic_string();
+
+  otter::lsp::LspManager manager; // the real stdio transport
+  manager.register_server(
+      "lua-language-server", "lua", {".lua"}, "lua-language-server",
+      [types] { return std::vector<std::string>{"--doc=" + types}; },
+      [types] {
+        return std::vector<std::string>{
+            "--configpath=" +
+            (std::filesystem::path(types) / "config.lua").generic_string()};
+      });
+
+  const auto path =
+      std::filesystem::temp_directory_path() / "otter_lsp_types.lua";
+  {
+    std::ofstream out(path);
+    out << "local otter = 1\n";
+  }
+  Document doc;
+  doc.insert(0, "local otter = 1\n");
+  REQUIRE(manager.on_document_opened(doc, path.string()));
+
+  // The --doc launch initializes (or, if the server rejected --doc, the
+  // armed fallback restart answers on the re-open).
+  auto initialized = [&] {
+    for (int i = 0; i < 200; ++i) {
+      manager.tick();
+      const auto *client = manager.client_for(doc);
+      if (client != nullptr &&
+          client->state() == otter::lsp::LspClient::State::initialized)
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+  };
+  bool ok = initialized();
+  if (!ok) {
+    manager.tick(); // reap -> the fallback arms
+    REQUIRE(manager.on_document_opened(doc, path.string()));
+    ok = initialized();
+  }
+  CHECK(ok);
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
 }
 
 TEST_CASE("integration: clangd publishes diagnostics") {

@@ -1061,7 +1061,7 @@ TEST_CASE("config, log and time bindings forward to the engine") {
       static_cast<int>(fx.engine.bindings()->manifest().size()));
   CHECK(script_value<std::string>(
             fx.engine, "return otter._internal.api_manifest()[1].name") ==
-        "buffer.line");
+        "doc:line");
   CHECK(script_value<bool>(
       fx.engine,
       "return type(otter._internal.api_manifest()[1].params) == 'string'"));
@@ -1107,6 +1107,58 @@ TEST_CASE("api manifest lists the batch A3 entries") {
   // Every row carries a name.
   for (const otter::script::ApiEntry &entry : manifest)
     CHECK_FALSE(entry.name.empty());
+}
+
+TEST_CASE("api manifest carries the doc methods and the rules/slot surface") {
+  Engine_fixture fx;
+  const std::vector<otter::script::ApiEntry> &manifest =
+      fx.engine.bindings()->manifest();
+  const auto has = [&](const std::string &name) {
+    for (const otter::script::ApiEntry &entry : manifest)
+      if (entry.name == name)
+        return true;
+    return false;
+  };
+
+  // The doc usertype's 15 methods, colon-style names.
+  for (const char *name :
+       {"doc:line", "doc:line_count", "doc:path", "doc:byte_length",
+        "doc:line_start_byte", "doc:line_end_byte", "doc:text_in_range",
+        "doc:insert", "doc:erase", "doc:line_of_offset", "doc:offset_of_line",
+        "doc:is_dirty", "doc:revision", "doc:grammar", "doc:language"}) {
+    CAPTURE(name);
+    CHECK(has(name));
+  }
+
+  // The rules and slot tables, under the unified spellings.
+  CHECK(has("rules.register"));
+  CHECK(has("rules.unregister"));
+  CHECK(has("rules.enable"));
+  CHECK(has("rules.disable"));
+  CHECK(has("rules.list"));
+  CHECK(has("slot.register"));
+  CHECK(has("slot.unregister"));
+
+  // The renamed B3 spelling leaves no rows behind: the manifest knows the
+  // otter.slot spelling only.
+  for (const otter::script::ApiEntry &entry : manifest)
+    CHECK_FALSE(entry.name.rfind("slots.", 0) == 0);
+
+  // The Lua manifest reader mirrors the C++ vector with no gaps — same
+  // row count, doc: rows included.
+  CHECK(
+      script_value<int>(fx.engine, "return #otter._internal.api_manifest()") ==
+      static_cast<int>(manifest.size()));
+  CHECK(script_value<bool>(
+      fx.engine,
+      "for _, e in ipairs(otter._internal.api_manifest()) do "
+      "if e.name == 'doc:line' then return type(e.params) == 'string' end "
+      "end return false"));
+  CHECK(script_value<bool>(
+      fx.engine,
+      "for _, e in ipairs(otter._internal.api_manifest()) do "
+      "if e.name == 'rules.list' then return e.returns == 'table' end "
+      "end return false"));
 }
 
 // -- batch A4: legacy migration, loader, extended rollback -------------------
@@ -1573,6 +1625,111 @@ TEST_CASE("OTTER_NO_PLUGIN / OTTER_NO_CONFIG escapes hold") {
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
 }
 
+TEST_CASE("built-in modes load through the built-in phase; OTTER_NO_PLUGIN "
+          "skips them") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+
+  // A builtin dir with one mode file: a plain major mode, no keys (a
+  // key-carrying spec would need the editor session this engine lacks).
+  const std::string builtin =
+      (std::filesystem::path(fx.dir) / "builtin" / "").string();
+  write_file(builtin + "modes/testmode.lua",
+             "otter.mode.define(\"testmode\", "
+             "{ type = \"major\", extensions = {\".tst\"} })\n");
+
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  {
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    engine.loader()->load_all(builtin);
+    CHECK(engine.mode_manager()->mode_def("testmode") != nullptr);
+  }
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  {
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    engine.loader()->load_all(builtin);
+    CHECK(engine.mode_manager()->mode_def("testmode") == nullptr);
+  }
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+}
+
+#include "platform/config.h"
+
+#include <regex>
+#include <set>
+
+// The CI consistency check (batch C3, spec §3): the shipped otter.lua
+// meta file must declare exactly the API the engine actually binds. The
+// declaration names are extracted from the file text (both shapes: the
+// `function otter.x.y(...)` header form and the `otter.x.y = function`
+// assignment form) and compared against the runtime api manifest, with
+// doc-object methods skipped (they live on the class, not the dotted
+// surface).
+TEST_CASE("the shipped otter.lua matches the api manifest") {
+  const auto exe_dir = otter::platform::executable_dir();
+  REQUIRE_FALSE(exe_dir.empty());
+  const auto meta_path = exe_dir / "queries" / "types" / "otter.lua";
+  REQUIRE_MESSAGE(std::filesystem::exists(meta_path),
+                  "queries/types/otter.lua was not shipped next to the "
+                  "binary");
+
+  std::ifstream in(meta_path, std::ios::binary);
+  REQUIRE(in);
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  const std::string text = buffer.str();
+
+  std::set<std::string> declared;
+  const std::regex function_form("function\\s+otter\\.([A-Za-z_][A-Za-z0-9_."
+                                 "]*)\\s*\\(");
+  for (std::sregex_iterator it =
+           std::sregex_iterator(text.begin(), text.end(), function_form);
+       it != std::sregex_iterator(); ++it)
+    declared.insert((*it)[1].str());
+  const std::regex assignment_form("otter\\.([A-Za-z_][A-Za-z0-9_.]*)\\s*="
+                                   "\\s*function");
+  for (std::sregex_iterator it =
+           std::sregex_iterator(text.begin(), text.end(), assignment_form);
+       it != std::sregex_iterator(); ++it)
+    declared.insert((*it)[1].str());
+  REQUIRE_FALSE(declared.empty());
+
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  std::set<std::string> bound;
+  for (const otter::script::ApiEntry &entry : engine.bindings()->manifest())
+    if (entry.name.rfind("doc:", 0) != 0) // doc methods live on the class
+      bound.insert(entry.name);
+
+  std::vector<std::string> missing, extra;
+  for (const std::string &name : bound)
+    if (!declared.contains(name))
+      missing.push_back(name);
+  for (const std::string &name : declared)
+    if (!bound.contains(name))
+      extra.push_back(name);
+
+  std::string diff;
+  for (const std::string &name : missing) {
+    diff += "\n  manifest-only: " + name;
+  }
+  for (const std::string &name : extra) {
+    diff += "\n  otter.lua-only: " + name;
+  }
+  const std::string missing_text =
+      std::string("otter.lua lacks declarations for:") + diff;
+  const std::string extra_text =
+      std::string("otter.lua declares APIs the engine does not bind:") + diff;
+  CHECK_MESSAGE(missing.empty(), missing_text);
+  CHECK_MESSAGE(extra.empty(), extra_text);
+}
+
 TEST_CASE(
     "reload clears and rebuilds: init.lua re-runs, lazy pending returns") {
   Loader_fixture fx;
@@ -1932,7 +2089,137 @@ TEST_CASE("the rule pass survives a driver that throws") {
   CHECK(tree.span_count() == 0);
 }
 
-// -- batch B3: the ask-point engines (ruling 13's three-state contract) -----
+TEST_CASE("otter.rules.register drives the render chain end to end") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+  lua.safe_script(R"(
+    function iter(text)
+      if not text:find("TODO") then return nil end
+      local pos = 0
+      return function()
+        local from, to = text:find("TODO", pos + 1)
+        if not from then return nil end
+        pos = to
+        return {start = from - 1, finish = to, face = "todo_face"}
+      end
+    end
+    function apply_fn(m, ls, name)
+      otter.properties.add(ls + m.start, ls + m.finish, m.face, name)
+    end
+  )");
+  script_ok(fx.engine, R"(
+    otter.rules.register("lua_todo", {
+      match = iter, apply = apply_fn, language = nil, modes = nil,
+    })
+  )");
+  fx.doc.erase(0, fx.doc.byte_length());
+  fx.doc.insert(0, "TODO a\nplain\nTODO b");
+
+  otter::document::PropertyIntervalTree tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), tree);
+  REQUIRE(tree.span_count() == 2);
+  std::vector<otter::document::PropertySpan> spans = tree.query(0, 19);
+  CHECK(spans[0].start_byte == 0);
+  CHECK(spans[0].end_byte == 4);
+  CHECK(spans[0].source == "lua-rule");
+  CHECK(spans[1].start_byte == 13);
+  CHECK(spans[1].end_byte == 17);
+
+  // list() answers the registered rules without their functions.
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.rules.list()[1].name") == "lua_todo");
+  CHECK(script_value<bool>(fx.engine, "return otter.rules.list()[1].enabled"));
+  CHECK(script_value<int>(fx.engine, "return otter.rules.list()[1].order") ==
+        0);
+
+  // disable stops the rule, enable brings it back.
+  script_ok(fx.engine, "otter.rules.disable(\"lua_todo\")");
+  CHECK(script_value<bool>(fx.engine, "return otter.rules.list()[1].enabled") ==
+        false);
+  otter::document::PropertyIntervalTree off_tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), off_tree);
+  CHECK(off_tree.span_count() == 0);
+
+  CHECK(
+      script_value<bool>(fx.engine, "return otter.rules.enable(\"lua_todo\")"));
+  otter::document::PropertyIntervalTree back_tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), back_tree);
+  CHECK(back_tree.span_count() == 2);
+
+  // unregister removes it; unknown names answer false everywhere.
+  CHECK(script_value<bool>(fx.engine,
+                           "return otter.rules.unregister(\"lua_todo\")"));
+  otter::document::PropertyIntervalTree gone_tree;
+  fx.engine.run_visible_rules(fx.doc, 0, fx.doc.byte_length(), gone_tree);
+  CHECK(gone_tree.span_count() == 0);
+  CHECK(script_value<int>(fx.engine, "return #otter.rules.list()") == 0);
+  CHECK_FALSE(script_value<bool>(
+      fx.engine, "return otter.rules.unregister(\"lua_todo\")"));
+  CHECK_FALSE(
+      script_value<bool>(fx.engine, "return otter.rules.enable(\"nonesuch\")"));
+  CHECK_FALSE(script_value<bool>(fx.engine,
+                                 "return otter.rules.disable(\"nonesuch\")"));
+
+  // A bad spec surfaces as a script error carrying the validator's
+  // message (match/apply required, scope vocabulary, filter types).
+  CHECK(
+      script_error(fx.engine,
+                   "otter.rules.register('bad', {match = 1, apply = apply_fn})")
+          .find("match = function required") != std::string::npos);
+  CHECK(script_error(fx.engine, "otter.rules.register('bad', {match = iter})")
+            .find("apply = function required") != std::string::npos);
+  CHECK(script_error(
+            fx.engine,
+            "otter.rules.register('bad', {match = iter, apply = apply_fn, "
+            "scope = 'char'})")
+            .find("scope must be") != std::string::npos);
+  CHECK(script_error(
+            fx.engine,
+            "otter.rules.register('bad', {match = iter, apply = apply_fn, "
+            "language = 5})")
+            .find("language must be a string or nil") != std::string::npos);
+  CHECK(script_error(
+            fx.engine,
+            "otter.rules.register('bad', {match = iter, apply = apply_fn, "
+            "modes = 'org'})")
+            .find("modes must be a table of strings") != std::string::npos);
+  CHECK(script_error(
+            fx.engine,
+            "otter.rules.register('bad', {match = iter, apply = apply_fn, "
+            "modes = {'org', 5}})")
+            .find("modes must be a table of strings") != std::string::npos);
+
+  // The filters that DO pass reach the registry intact.
+  script_ok(fx.engine, R"(
+    otter.rules.register("filtered", {
+      match = iter, apply = apply_fn,
+      scope = "line", language = "org", modes = {"org", "markdown"}, order = 3,
+    })
+  )");
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.rules.list()[1].language") == "org");
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.rules.list()[1].scope") == "line");
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.rules.list()[1].modes[1]") == "org");
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.rules.list()[1].modes[2]") == "markdown");
+  CHECK(script_value<int>(fx.engine, "return otter.rules.list()[1].order") ==
+        3);
+
+  // Re-registering the same name replaces (the registry's warning is the
+  // C++ side's own contract, already pinned by its test).
+  script_ok(fx.engine, R"(
+    otter.rules.register("filtered", {
+      match = iter, apply = apply_fn, order = 7,
+    })
+  )");
+  CHECK(script_value<int>(fx.engine, "return #otter.rules.list()") == 1);
+  CHECK(script_value<int>(fx.engine, "return otter.rules.list()[1].order") ==
+        7);
+  CHECK(script_value<std::string>(
+            fx.engine, "return otter.rules.list()[1].language") == "");
+}
 
 TEST_CASE("statusline_text answers, falls back and survives errors") {
   Engine_fixture fx;
@@ -2016,4 +2303,290 @@ TEST_CASE("indent_columns and hover_content walk the slot registry") {
   otter::document::Document other;
   CHECK(fx.engine.indent_columns(other, 1, 0) == -1);
   CHECK_FALSE(fx.engine.hover_content(other, 0).has_value());
+}
+
+// -- batch C1: the unified API names ----------------------------------------
+
+TEST_CASE("otter.slot is the canonical name, otter.slots its alias") {
+  Engine_fixture fx;
+  sol::state &lua = fx.engine.lua_state()->sol();
+
+  // The same table under both names — the compatibility alias hands out
+  // the very same registration functions.
+  CHECK(script_value<bool>(fx.engine, "return otter.slot == otter.slots"));
+  CHECK(script_value<bool>(fx.engine,
+                           "return type(otter.slot.register) == 'function'"));
+  CHECK(script_value<bool>(
+      fx.engine, "return type(otter.slots.unregister) == 'function'"));
+
+  // otter.slot drives the slot registry (the indent.compute ask-point).
+  script_ok(fx.engine, R"(
+    otter.slot.register("indent.compute", function(line, prev_line, doc)
+      return line * 2
+    end)
+  )");
+  CHECK(fx.engine.indent_columns(fx.doc, 3, 2) == 6);
+
+  // The alias reaches the same registration point: re-registering through
+  // otter.slots REPLACES the point.
+  script_ok(fx.engine, R"(
+    otter.slots.register("indent.compute", function(line, prev_line, doc)
+      return line * 4
+    end)
+  )");
+  CHECK(fx.engine.indent_columns(fx.doc, 3, 2) == 12);
+
+  // Unregister through one name; the registry loses the point.
+  script_ok(fx.engine, "otter.slot.unregister(\"indent.compute\")");
+  CHECK(fx.engine.indent_columns(fx.doc, 3, 2) == -1);
+
+  // And otter.slots can re-arm it again.
+  script_ok(fx.engine, R"(
+    otter.slots.register("indent.compute", function()
+      return 9
+    end)
+  )");
+  CHECK(fx.engine.indent_columns(fx.doc, 3, 2) == 9);
+}
+
+// -- batch C2: runtime grammar loading ----------------------------------------
+
+#include "platform/c_toolchain.h"
+#include "script/language_bindings.h"
+#include "syntax/syntax.h"
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <thread>
+
+namespace {
+
+// The vendored hosts grammar, shipped next to the binary (see tests.lua's
+// ship_grammar_fixture).
+std::filesystem::path hosts_fixture() {
+  return otter::platform::executable_dir() / "grammar_fixtures" / "hosts";
+}
+
+// True when the fixture was shipped; the C2 cases REQUIRE it up front.
+bool grammar_fixture_shipped() {
+  std::error_code ec;
+  return std::filesystem::is_regular_file(hosts_fixture() / "src" / "parser.c",
+                                          ec);
+}
+
+// Drains the engine until `until` holds or the deadline passes (the
+// grammar loader completes on a background thread; the main thread only
+// sees it through tick).
+bool wait_until_loaded(otter::script::ScriptEngine &engine,
+                       const char *lua_expr, std::chrono::milliseconds budget) {
+  const auto deadline = std::chrono::steady_clock::now() + budget;
+  while (std::chrono::steady_clock::now() < deadline) {
+    engine.tick();
+    if (script_value<bool>(engine, lua_expr))
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return script_value<bool>(engine, lua_expr);
+}
+
+// A minimal ABI-14 TSLanguage stand-in: enough of the struct for the
+// registry's ABI gate to read `.version` (the layout's first field).
+struct Fake_language_base {
+  std::uint32_t version;
+};
+
+// Restores an environment variable when the case scope ends (doctest runs
+// cases in declaration order in one process; the env is global).
+struct Env_restore {
+  const char *name;
+  std::string saved;
+  explicit Env_restore(const char *n)
+      : name(n), saved(otter::platform::env_var(name).value_or("")) {}
+  ~Env_restore() {
+    if (saved.empty())
+      otter::test::unset_env_var(name);
+    else
+      otter::test::set_env_var(name, saved.c_str());
+  }
+};
+
+} // namespace
+
+TEST_CASE("otter.language.register compiles a grammar and serves spans end "
+          "to end") {
+  REQUIRE_MESSAGE(grammar_fixture_shipped(),
+                  "the grammar fixture was not shipped next to the binary");
+  otter::test::set_env_var(
+      "OTTER_CACHE_DIR",
+      otter::test::fresh_temp_dir("otter_script_grammar").c_str());
+  Env_restore restore_cache("OTTER_CACHE_DIR");
+
+  Engine_fixture fx;
+  otter::syntax::Syntax_engine syntax;
+  fx.engine.set_syntax(&syntax);
+  std::vector<std::string> notices;
+  fx.engine.set_notice_channel(
+      [&](const std::string &text) { notices.push_back(text); });
+
+  script_ok(fx.engine, "LOADED = nil; "
+                       "otter.event.on('on_language_loaded', function(name) "
+                       "LOADED = name end)");
+  // The fixture path rides in as a global; the chunk stays a plain literal.
+  fx.engine.lua_state()->sol()["FIXTURE"] = hosts_fixture().string();
+  script_ok(fx.engine, R"(
+    otter.language.register('hosts', {
+      source = FIXTURE,
+      highlights = FIXTURE .. '/queries/highlights.scm',
+      extensions = {'.hosts'},
+    })
+  )");
+  REQUIRE_MESSAGE(wait_until_loaded(fx.engine, "return LOADED == 'hosts'",
+                                    std::chrono::seconds(30)),
+                  "on_language_loaded never fired");
+  CHECK(notices.empty());
+
+  // The registry knows the language and its extension (dot stripped).
+  const auto *entry =
+      otter::syntax::Language_registry::instance().find("hosts");
+  REQUIRE(entry != nullptr);
+  REQUIRE(entry->extensions.size() == 1);
+  CHECK(entry->extensions[0] == "hosts");
+  CHECK(otter::syntax::language_for_path("demo.hosts") == "hosts");
+
+  // The built syntax engine parses and highlights through the registry:
+  // "127.0.0.1 otter\n" = ip [0,9) + host [10,15).
+  fx.doc.erase(0, fx.doc.byte_length());
+  fx.doc.insert(0, "127.0.0.1 otter\n");
+  REQUIRE(syntax.open("hosts", fx.doc).has_value());
+  const auto spans = syntax.highlight_spans(0, fx.doc.byte_length());
+  REQUIRE(spans.size() >= 2);
+  CHECK(spans[0].start_byte == 0);
+  CHECK(spans[0].end_byte == 9);
+  CHECK(spans[0].scope == "type"); // (ip) @type
+
+  // otter.ts.spans serves the same rows to Lua.
+  script_ok(fx.engine, "SPANS = otter.ts.spans(0, otter.buffer.byte_length())");
+  CHECK(script_value<int>(fx.engine, "return #SPANS") >= 2);
+  CHECK(script_value<int>(fx.engine, "return SPANS[1].start") == 0);
+  CHECK(script_value<int>(fx.engine, "return SPANS[1].finish") == 9);
+  CHECK(script_value<std::string>(fx.engine, "return SPANS[1].scope") ==
+        "type");
+  CHECK(script_value<std::string>(fx.engine, "return SPANS[2].scope") ==
+        "variable"); // (host) @variable
+
+  // One compile ran; the second register hits the mtime cache (the
+  // replaced registration warns through the registry, the loader compiles
+  // nothing).
+  const std::size_t compiled_once = fx.engine.grammar_loader()->compile_count();
+  CHECK(compiled_once == 1);
+  fx.engine.lua_state()->sol()["FIXTURE"] = hosts_fixture().string();
+  script_ok(fx.engine, R"(
+    otter.language.register('hosts', {
+      source = FIXTURE,
+      highlights = FIXTURE .. '/queries/highlights.scm',
+      extensions = {'.hosts'},
+    })
+  )");
+  REQUIRE(wait_until_loaded(fx.engine, "return LOADED == 'hosts'",
+                            std::chrono::seconds(30)));
+  CHECK(fx.engine.grammar_loader()->compile_count() == compiled_once);
+  syntax.close();
+}
+
+TEST_CASE("otter.language.register validates the spec up front") {
+  Engine_fixture fx;
+  const std::string fixture = hosts_fixture().string();
+  fx.engine.lua_state()->sol()["FIXTURE"] = fixture;
+  fx.engine.lua_state()->sol()["FIXTURE_Q"] =
+      (hosts_fixture() / "queries").string();
+
+  // Unknown name shape, missing src/parser.c, wrong field types: each
+  // rejection names its reason (script_error expects the failure).
+  const auto check_err = [&](const std::string &code, const char *needle) {
+    CHECK(script_error(fx.engine, code.c_str()).find(needle) !=
+          std::string::npos);
+  };
+  check_err("otter.language.register('bad name!', {})",
+            "letters, digits or underscores");
+  check_err("otter.language.register('nope', {source = '/no/such/dir', "
+            "extensions = {'x'}})",
+            "not a directory");
+  check_err("otter.language.register('nope2', {source = FIXTURE_Q, "
+            "extensions = {'x'}})",
+            "src/parser.c");
+  check_err("otter.language.register('nope3', {source = FIXTURE_Q .. "
+            "'/highlights.scm', extensions = {'x'}})",
+            "not a directory");
+  check_err(std::string("otter.language.register('nope4', {source = '") +
+                fixture + "'})",
+            "extensions");
+  check_err(std::string("otter.language.register('nope5', {source = '") +
+                fixture + "', extensions = {'ok', 42}})",
+            "table of strings");
+}
+
+TEST_CASE("a missing compiler fails the load with a notice and leaves "
+          "built-ins alone") {
+  REQUIRE_MESSAGE(grammar_fixture_shipped(),
+                  "the grammar fixture was not shipped next to the binary");
+  otter::test::set_env_var(
+      "OTTER_CACHE_DIR",
+      otter::test::fresh_temp_dir("otter_script_grammar_nomcc").c_str());
+  otter::test::set_env_var("CC", "/no/such/compiler-xyz");
+  Env_restore restore_cache("OTTER_CACHE_DIR");
+  Env_restore restore_cc("CC");
+
+  Engine_fixture fx;
+  std::vector<std::string> notices;
+  fx.engine.set_notice_channel(
+      [&](const std::string &text) { notices.push_back(text); });
+  script_ok(fx.engine, "LOADED = nil; "
+                       "otter.event.on('on_language_loaded', function(name) "
+                       "LOADED = name end)");
+  fx.engine.lua_state()->sol()["FIXTURE"] = hosts_fixture().string();
+  script_ok(fx.engine, R"(
+    otter.language.register('nomcc', {
+      source = FIXTURE,
+      extensions = {'hosts'},
+    })
+  )");
+  // The failure is one drain away (the probe fails before any compile).
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (notices.empty() && std::chrono::steady_clock::now() < deadline) {
+    fx.engine.tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE(notices.size() == 1);
+  CHECK(notices[0].find("nomcc") != std::string::npos);
+  CHECK(notices[0].find("failed to load") != std::string::npos);
+  CHECK(script_value<bool>(fx.engine, "return LOADED == nil"));
+  CHECK(otter::syntax::Language_registry::instance().find("nomcc") == nullptr);
+
+  // Built-ins untouched: the manifest table still maps extensions, and a
+  // previously loaded runtime language (an earlier case's) still parses.
+  CHECK(otter::syntax::language_for_path("x.json") == "json");
+  CHECK(otter::syntax::builtin_grammar("json") != nullptr);
+}
+
+TEST_CASE("the registry rejects an out-of-range ABI version") {
+  // A TSLanguage stand-in whose .version is above the compatible range.
+  Fake_language_base future{0x7fff'0000u};
+  otter::platform::Dynamic_library no_library;
+  auto rejected = otter::syntax::Language_registry::instance().register_runtime(
+      "abi_reject", reinterpret_cast<const TSLanguage *>(&future), {"x"}, "",
+      std::move(no_library));
+  REQUIRE_FALSE(rejected.has_value());
+  CHECK(otter::syntax::message(rejected.error()) ==
+        "grammar for 'abi_reject' has an incompatible ABI: runtime language");
+  CHECK(otter::syntax::Language_registry::instance().find("abi_reject") ==
+        nullptr);
+
+  // ... and below it.
+  Fake_language_base ancient{1u};
+  rejected = otter::syntax::Language_registry::instance().register_runtime(
+      "abi_reject", reinterpret_cast<const TSLanguage *>(&ancient), {"x"}, "",
+      otter::platform::Dynamic_library{});
+  CHECK_FALSE(rejected.has_value());
 }

@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -169,6 +170,31 @@ std::string fit_status_text(const render::Backend &backend,
   return {};
 }
 
+// LuaLS fallback configuration (the configpath restart): workspace.library
+// pinned at the shipped type definitions. The build drops a template next
+// to otter.lua; this runtime refresh rewrites it with the absolute path —
+// LuaLS resolves relative library entries against the workspace root, not
+// the config file's directory, so a relative entry would land on the
+// opened file's folder instead of the types dir. Best-effort: on failure
+// the restart still passes --configpath at the build-time template.
+bool write_luals_config(const std::string &types_dir) {
+  std::error_code ec;
+  std::filesystem::create_directories(types_dir, ec);
+  if (ec)
+    return false;
+  std::ofstream out(std::filesystem::path(types_dir) / "config.lua",
+                    std::ios::binary | std::ios::trunc);
+  if (!out)
+    return false;
+  out << "-- LuaLS fallback configuration: the built-in editor API type\n"
+      << "-- definitions (queries/types/otter.lua). Rewritten by the editor\n"
+      << "-- at the configpath restart with the runtime path.\n"
+      << "return {\n"
+      << "    workspace = { library = { '" << types_dir << "' } },\n"
+      << "}\n";
+  return out.good();
+}
+
 } // namespace
 
 App::App() {
@@ -176,6 +202,11 @@ App::App() {
     sdl_ = std::move(*instance);
   else
     sdl_startup_error_ = instance.error();
+
+  // The built-in asset root, resolved once: the Lua language server's
+  // --doc pointer and the loader's builtin_dir both derive from it.
+  if (auto base = sdl::base_path())
+    builtin_base_ = *base;
 
   // Built-in palette first; an explicit OTTER_THEME wins, otherwise the
   // shipped themes/dark.json. A missing file is fine — defaults stand.
@@ -204,6 +235,28 @@ App::App() {
   lsp_.register_server("pyright", "python", {".py"}, "pyright-langserver",
                        {"--stdio"});
   lsp_.register_server("rust-analyzer", "rust", {".rs"}, "rust-analyzer");
+  // The Lua language server rides on the built-in type definitions:
+  // --doc serves queries/types/ (otter.lua completes and type-checks
+  // out of the box). A server that cannot start or initialize on --doc
+  // gets ONE restart on the generated config file instead. Missing
+  // executable: the same "cannot start" warning as the other built-ins.
+  if (!builtin_base_.empty()) {
+    const std::string types =
+        (std::filesystem::path(builtin_base_) / "queries" / "types")
+            .generic_string();
+    lsp_.register_server(
+        "lua-language-server", "lua", {".lua"}, "lua-language-server",
+        [types]() -> std::vector<std::string> { return {"--doc=" + types}; },
+        [types]() -> std::vector<std::string> {
+          (void)write_luals_config(types);
+          return {
+              "--configpath=" +
+              (std::filesystem::path(types) / "config.lua").generic_string()};
+        });
+  } else {
+    lsp_.register_server("lua-language-server", "lua", {".lua"},
+                         "lua-language-server");
+  }
 
   setup_keymap();
 
@@ -219,8 +272,15 @@ App::App() {
   // The buffer is the focused document from the first frame: the
   // otter.buffer sugar, hooks and the rule driver all resolve through
   // it (load_file re-notifies open + focus when a file replaces it).
-  if (script_)
+  if (script_) {
     script_->set_focused_doc(&doc_);
+    // otter.ts.spans reads the focused document's syntax chain; the
+    // App-owned engine serves App::doc_ (the single document).
+    script_->set_syntax(&syntax_);
+    // Compile failures surface through the status bar's notice lane.
+    script_->set_notice_channel(
+        [this](const std::string &text) { show_status_notice(text); });
+  }
 
   // (B3, ruling 7) The Editor's indent ask-point: the slot answers along
   // the focused mode stack; no engine, nil or an error → -1 → the

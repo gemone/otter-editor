@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace otter::log {
@@ -29,15 +30,34 @@ class LspManager {
 public:
   using Transport_factory = std::function<std::unique_ptr<Transport>()>;
 
+  // Launch arguments: a fixed list, or computed at launch time (the
+  // built-in lua-language-server points --doc at the shipped type
+  // definitions, whose path is only known once the executable location
+  // is). A provider that throws is logged and answered with an empty
+  // list — a bad provider degrades the launch, not the session.
+  using Args_provider = std::function<std::vector<std::string>()>;
+  using Args_source = std::variant<std::vector<std::string>, Args_provider>;
+
   explicit LspManager(Transport_factory factory = {});
   ~LspManager();
 
   LspManager(const LspManager &) = delete;
   LspManager &operator=(const LspManager &) = delete;
 
+  // `args` accepts a plain vector (every existing call site keeps
+  // compiling unchanged through the vector overload below) or an
+  // Args_provider. `fallback_args` (optional) answers ONCE, when a
+  // provider-backed launch failed to initialize (the client crashed or
+  // the handshake timed out): the next start of that server runs with
+  // the fallback instead, and never again (the latch keeps a broken
+  // server from doc/configpath flip-flopping).
   void register_server(std::string name, std::string language_id,
                        std::vector<std::string> extensions, std::string command,
-                       std::vector<std::string> args = {});
+                       Args_source args = {}, Args_source fallback_args = {});
+  // The plain-vector spelling.
+  void register_server(std::string name, std::string language_id,
+                       std::vector<std::string> extensions, std::string command,
+                       std::vector<std::string> args);
 
   // False when no server matches the path, the file is too large, or the
   // server cannot be started. The document stays usable either way.
@@ -69,7 +89,14 @@ private:
     std::string language_id;
     std::vector<std::string> extensions; // lowercase, leading dot
     std::string command;
-    std::vector<std::string> args;
+    Args_source args;
+    Args_source fallback_args;
+    // Fallback bookkeeping (see register_server): armed when a
+    // provider-backed client died, consumed by the next launch, spent
+    // after the one restart.
+    bool launched_from_provider = false;
+    bool fallback_pending = false;
+    bool fallback_used = false;
   };
 
   struct Session {
@@ -85,6 +112,9 @@ private:
   };
 
   const Server_config *find_config(const std::string &extension) const;
+  // The mutable overload serves the launch path (the fallback latch
+  // mutates the config).
+  Server_config *find_config(const std::string &extension);
   Session *session_for(const document::Document &doc);
   Session *session_for_uri(const std::string &uri);
   // Some servers canonicalize the URI they report (clangd expands Windows

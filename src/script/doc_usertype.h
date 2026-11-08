@@ -89,9 +89,11 @@ std::uint64_t doc_revision(const Doc_handle &self);
 std::string doc_grammar(const Doc_handle &self);
 std::string doc_language(const Doc_handle &self);
 
-// Registers the "doc" usertype binding the pinned method set. Called by
+// Registers the "doc" usertype binding the pinned method set, recording
+// each method as a "doc:method" manifest row (params list the explicit
+// arguments — colon calls pass the object itself). Called by
 // ApiBindings::bind_all before any binder that pushes Doc_handle objects.
-void register_doc_usertype(sol::state &lua);
+void register_doc_usertype(sol::state &lua, std::vector<ApiEntry> *manifest);
 
 // The focused document as a handle; throws "no focused document" when
 // none. Shared by the otter.buffer sugar, editor bindings and the

@@ -38,9 +38,17 @@ target("app")
     -- app.h includes syntax/syntax.h, which includes <tree_sitter/api.h>:
     -- the include dirs must reach every dependent target.
     add_packages("tree-sitter", {public = true})
-    add_files("$(projectdir)/src/app/*.cpp", "$(projectdir)/src/script/*.cpp")
+    add_files("$(projectdir)/src/app/*.cpp",
+              "$(projectdir)/src/script/*.cpp")
     after_build(function (target)
         os.cp("$(projectdir)/plugins/modal_vim.lua", target:targetdir())
+        -- The built-in Lua assets: modes/ loads through the loader's
+        -- built-in phase, queries/default_keymap.lua is the init.lua
+        -- failure fallback, queries/types/otter.lua is the LuaLS meta
+        -- the lua-language-server's --doc points at.
+        import("lua_assets",
+               {rootdir = path.join(os.projectdir(), "xmake", "modules")})
+            .ship(target)
         local themes = path.join(target:targetdir(), "themes")
         os.mkdir(themes)
         os.cp("$(projectdir)/themes/*.json", themes)

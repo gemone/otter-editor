@@ -50,10 +50,9 @@ otter.ts = {}
 
 ---@class otter.doc
 -- One open document. A doc value is a userdata handle: methods run with
--- the colon syntax (d:line(0));
-any method on a closed document
-        throws-- "doc object has no document".Lines and byte offsets are 0 -
-    based-- everywhere; byte offsets are UTF-8 byte positions.
+-- the colon syntax (d:line(0)); any method on a closed document throws
+-- "doc object has no document". Lines and byte offsets are 0-based
+-- everywhere; byte offsets are UTF-8 byte positions.
 ---@field line fun(self: otter.doc, line: integer):string
 ---@field line_count fun(self: otter.doc):integer
 ---@field path fun(self: otter.doc):string
@@ -490,8 +489,7 @@ function otter.hook.add(name, fn, opts) end
 ---Removes the first matching registration; false when nothing matched.
 ---@param name string
 ---@param fn function
----@param opts table? -- {
-  mode = string ?}
+---@param opts table? -- { mode: string? }
 ---@return boolean
 function otter.hook.remove(name, fn, opts) end
 
@@ -569,9 +567,7 @@ function otter.keymap.set_which_key(enabled, delay) end
 -- background from a user checkout; on_language_loaded fires on success).
 
 ---@param name string
----@param spec table -- {
-  source = dir - with - src / parser.c, highlights = query - file ?,
-  extensions = {".x"}}
+---@param spec table -- { source: string, highlights: string?, extensions: string[] }
 function otter.language.register(name, spec) end
 
 -- otter.log: the editor's logger.
@@ -626,10 +622,7 @@ function otter.mx.set_max_visible(count) end
 -- otter.plugin: lazy plugin machinery (ruling 16).
 
 ---Declares the file's plugin attributes (triggers present = lazy).
----@param spec table -- {
-  priority = integer ?, for = {} ?, on = {} ?, cmd = {} ?, keys = {} ?,
-  requires
-  = {} ?}
+---@param spec table -- { priority: integer?, for: string[]?, on: string[]?, cmd: string[]?, keys: string[]?, requires: string[]? }
 function otter.plugin.define(spec) end
 
 ---The user escape hatch: loads a pending plugin right now.

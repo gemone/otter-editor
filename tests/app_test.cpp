@@ -4282,6 +4282,29 @@ TEST_CASE("fuzzy: ctrl-shift-p opens the popup and typing narrows it") {
   CHECK(app.fuzzy_popup_size() <= app.fuzzy_finder().search("", 50).size());
 }
 
+TEST_CASE("C-x C-f opens the internal finder, not the system dialog") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_open_file_internal");
+  tree.file("alpha.txt", "ALPHA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+
+  const auto *open = app.commands().find_by_name("open_file");
+  REQUIRE(open != nullptr);
+  const auto bound =
+      app.base_keymap().lookup(otter::test::seq_of("ctrl-x ctrl-f"));
+  REQUIRE(bound.has_value());
+  CHECK(*bound == open->id);
+
+  // The internal finder opens without a window; the OS dialog would need
+  // one, so this also proves C-x C-f stopped taking the system path.
+  REQUIRE(app.commands().execute(open->id).has_value());
+  CHECK(app.fuzzy_popup_open());
+  CHECK(app.states().active_name() == "fuzzy");
+  CHECK(app.commands().find_by_name("open_file_dialog") != nullptr);
+}
+
 TEST_CASE("fuzzy: Enter opens the selected file and closes the popup") {
   REQUIRE(g_dummy_env);
   Temp_tree tree("otter_fuzzy_app_accept");

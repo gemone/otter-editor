@@ -3405,10 +3405,16 @@ void App::setup_keymap() {
     dialog_intent_ = Dialog_intent::save_as;
     dialog_.show_save(*window_);
   });
-  add_command("open_file", "Open a file", "file", [this] {
-    dialog_intent_ = Dialog_intent::open;
-    dialog_.show_open(*window_);
-  });
+  // C-x C-f opens the editor's own file manager (the fuzzy finder over the
+  // tree root): searching and opening stay inside Otter. The OS dialog is
+  // still reachable as open_file_dialog (M-x), and save-as keeps using it.
+  add_command("open_file", "Open a file (internal finder)", "file",
+              [this] { open_fuzzy(); });
+  add_command("open_file_dialog", "Open a file (system dialog)", "file",
+              [this] {
+                dialog_intent_ = Dialog_intent::open;
+                dialog_.show_open(*window_);
+              });
 
   // -- app / modes
   // --------------------------------------------------------------

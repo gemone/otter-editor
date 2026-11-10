@@ -187,6 +187,7 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
 | `ctrl-shift-b` | `toggle_files_panel` | 显示/隐藏文件树并聚焦（显示时） |
 | `ctrl-shift-o` | `toggle_output_panel` | 显示/隐藏输出面板（显示时聚焦） |
 | `ctrl-shift-p` | `fuzzy_find` | 模糊文件查找 |
+| `ctrl-x ctrl-f` | `open_file` | 打开文件：走内置模糊查找（系统对话框仅 `open_file_dialog`，M-x） |
 | `<f6>` / `shift-<f6>` | `focus_next_panel` / `focus_prev_panel` | 焦点下一个/上一个面板 |
 | `ctrl-b` / `ctrl-p` | `move_char_left` / `move_line_up` | 保留 Emacs 语义，未被侧栏或查找占用 |
 

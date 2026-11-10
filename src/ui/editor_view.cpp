@@ -338,11 +338,39 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       }
       const float caret_x = text_left_ + width;
       const float caret_y = content_top_ + static_cast<float>(index) * line_h;
-      backend.draw_rect(caret_x, caret_y, 2.0f, line_h,
-                        is_primary ? kCaretPrimary : kCaretSecondary);
+      // Bar by default; block/underline are view settings configured from
+      // Lua (otter.editor.set_caret). A block covers one character cell, so
+      // it measures the glyph under the caret (or one mono cell at EOL) and
+      // stays translucent enough to keep the glyph readable.
+      float caret_w = 2.0f;
+      if (caret_style_ != Caret_style::bar) {
+        std::size_t end = caret_in_row;
+        if (end < row_text.size()) {
+          ++end;
+          while (end < row_text.size() &&
+                 (static_cast<unsigned char>(row_text[end]) & 0xC0) == 0x80)
+            ++end;
+        }
+        const float glyph = end > caret_in_row
+                                ? backend.measure_text(row_text.substr(
+                                      caret_in_row, end - caret_in_row))
+                                : 0.0f;
+        caret_w = glyph > 0.0f ? glyph : backend.measure_text("M");
+        if (caret_w <= 0.0f)
+          caret_w = 2.0f;
+      }
+      render::Color caret_color = is_primary ? kCaretPrimary : kCaretSecondary;
+      if (caret_style_ == Caret_style::block)
+        caret_color.a = is_primary ? 120 : 90;
+      if (caret_style_ == Caret_style::underline) {
+        backend.draw_rect(caret_x, caret_y + line_h - 2.0f, caret_w, 2.0f,
+                          caret_color);
+      } else {
+        backend.draw_rect(caret_x, caret_y, caret_w, line_h, caret_color);
+      }
 
       if (is_primary)
-        caret_rect_ = Rect{caret_x, caret_y, 2.0f, line_h};
+        caret_rect_ = Rect{caret_x, caret_y, caret_w, line_h};
     }
   }
 

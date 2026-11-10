@@ -16,6 +16,7 @@
 #include "script/mode_manager.h"
 #include "script/script.h"
 #include "sdl/sdl.h"
+#include "ui/editor_view.h"
 #include "ui/file_tree_view.h"
 #include "ui/output_view.h"
 
@@ -1619,4 +1620,20 @@ for i = 1, #values do assert(values[i] ~= nil) end
   run_lua(app, bad_args);
   run_lua(app, "assert(otter.filetree.selected() == '')");
   run_lua(app, "assert(otter.file.current_path() == '')");
+}
+
+TEST_CASE("editor caret style is configured from Lua") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app, R"lua(
+assert(otter.editor.caret_style() == "bar")
+assert(otter.editor.set_caret("block") == true)
+assert(otter.editor.caret_style() == "block")
+assert(otter.editor.set_caret("nonsense") == false)
+assert(otter.editor.caret_style() == "block")
+assert(otter.editor.set_caret("underline") == true)
+)lua");
+  CHECK(app.editor_panel().caret_style() ==
+        otter::ui::Editor_view::Caret_style::underline);
 }

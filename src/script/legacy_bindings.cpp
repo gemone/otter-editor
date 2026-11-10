@@ -101,8 +101,8 @@ key::KeySequence expand_key_name(const std::string &name,
 
 namespace {
 
-// The five settings a State spec carries; binding-table flattening must
-// skip exactly these (a single list — the lockstep duplicate died here).
+// The settings a State spec carries; binding-table flattening must skip
+// exactly these (a single list — the lockstep duplicate died here).
 constexpr std::string_view k_state_settings[] = {
     "display_name", "text_input", "on_text_input", "on_enter", "on_exit"};
 

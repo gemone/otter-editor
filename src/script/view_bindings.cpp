@@ -485,6 +485,53 @@ void View_bindings::bind_all(sol::state &lua) {
     });
   });
   record_api_entry(manifest, "editor.wrap", "", "boolean");
+
+  // -- otter.editor caret shape ----------------------------------------
+  // A view setting: modal configs call this from their state hooks instead
+  // of the view inspecting the state registry.
+  editor.set_function("set_caret", [app](sol::object style) {
+    return guarded("otter.editor.set_caret", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.editor.set_caret", "no editor session");
+      if (!style.is<std::string>())
+        return warn_false(
+            "otter.editor.set_caret",
+            "set_caret needs \"bar\", \"block\" or \"underline\"");
+      const std::string name = style.as<std::string>();
+      ui::Editor_view::Caret_style parsed = ui::Editor_view::Caret_style::bar;
+      if (name == "bar") {
+        parsed = ui::Editor_view::Caret_style::bar;
+      } else if (name == "block") {
+        parsed = ui::Editor_view::Caret_style::block;
+      } else if (name == "underline") {
+        parsed = ui::Editor_view::Caret_style::underline;
+      } else {
+        return warn_false("otter.editor.set_caret",
+                          "unknown caret style '" + name + "'");
+      }
+      app->editor_panel().set_caret_style(parsed);
+      return true;
+    });
+  });
+  record_api_entry(manifest, "editor.set_caret", "style:string", "boolean");
+
+  editor.set_function("caret_style", [app]() -> std::string {
+    return guarded("otter.editor.caret_style", std::string{},
+                   [&]() -> std::string {
+                     if (app == nullptr)
+                       return {};
+                     switch (app->editor_panel().caret_style()) {
+                     case ui::Editor_view::Caret_style::bar:
+                       return "bar";
+                     case ui::Editor_view::Caret_style::block:
+                       return "block";
+                     case ui::Editor_view::Caret_style::underline:
+                       return "underline";
+                     }
+                     return "bar";
+                   });
+  });
+  record_api_entry(manifest, "editor.caret_style", "", "string");
 }
 
 } // namespace otter::script

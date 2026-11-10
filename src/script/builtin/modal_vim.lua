@@ -27,6 +27,9 @@ end
 otter.state.define("normal", {
   display_name = "NORMAL",
   text_input = "swallow",
+  -- vim shows a block while a command state owns the keyboard; the view
+  -- setting is script-driven so any config can choose its own shapes.
+  on_enter = function() otter.editor.set_caret("block") end,
 
   h = "move_char_left",
   j = "move_line_down",
@@ -125,6 +128,7 @@ otter.state.define("normal", {
 otter.state.define("insert", {
   display_name = "INSERT",
   text_input = "insert",
+  on_enter = function() otter.editor.set_caret("bar") end,
   -- vim: every exit lands in normal, unconditionally. switch_back would
   -- only pop one level, so a visual change (v c) could never escape the
   -- visual<->insert ping-pong by esc
@@ -152,6 +156,7 @@ end
 otter.state.define("visual", {
   display_name = "VISUAL",
   text_input = "swallow",
+  on_enter = function() otter.editor.set_caret("block") end,
 
   h = "extend_char_left",
   j = "extend_line_down",

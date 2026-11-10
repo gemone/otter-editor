@@ -46,6 +46,14 @@ public:
     std::size_t preedit_sel_end = 0; // byte end of the composed selection
   };
 
+  // How the caret is painted. It is a view setting, configured from Lua
+  // (otter.editor.set_caret) — modal configs flip it to "block" from their
+  // own on_enter hooks, the view does not inspect states.
+  enum class Caret_style : std::uint8_t { bar, block, underline };
+
+  void set_caret_style(Caret_style style) { caret_style_ = style; }
+  Caret_style caret_style() const { return caret_style_; }
+
   Editor_view(const document::Document &doc, const editor::Editor &editor,
               editor::Viewport &viewport);
 
@@ -185,6 +193,7 @@ private:
   std::optional<Rect> caret_rect_;
   float caret_width_ = 0.0f;
   bool caret_moved_ = false;
+  Caret_style caret_style_ = Caret_style::bar;
   // Soft wrap is on by default; the horizontal bar is unreachable while it
   // is on (Display_map also clamps left_column to 0 in set_rules).
   bool wrap_enabled_ = true;

@@ -20,6 +20,7 @@
 #include "document/document.h"
 #include "editor/editor.h"
 #include "editor/viewport.h"
+#include "file/browser.h"
 #include "file/file.h"
 #include "file/fuzzy.h"
 #include "file/tree.h"
@@ -261,6 +262,12 @@ public:
     return fuzzy_->results[fuzzy_->selected].path;
   }
   file::Fuzzy_finder &fuzzy_finder() { return fuzzy_finder_; }
+  // The internal file manager (C-x C-f / C-x C-d). The listing model is
+  // public for tests; the popup state asserts the redirect + navigation.
+  bool browser_popup_open() const { return browser_.has_value(); }
+  std::string browser_dir() const;
+  std::string browser_selected() const;
+  std::size_t browser_visible_size() const;
   // The statusline the last drawn frame used (empty = the built-in
   // segments drew). Tests assert the slot's fit/truncation through it.
   const std::string &drawn_statusline() const { return drawn_statusline_; }
@@ -732,6 +739,25 @@ private:
   // The index model. Declared next to file_tree_ so the destructor can stop
   // its worker alongside the other background jobs.
   file::Fuzzy_finder fuzzy_finder_;
+  // -- internal file manager (C-x C-f / C-x C-d) ---------------------------
+  // Browses the whole filesystem: the Browser model owns the directory
+  // listing, `visible` is the filtered view the popup draws/navigates and
+  // typing edits `filter` at `caret` (case-insensitive substring on names).
+  struct Browser_popup {
+    file::Browser model;
+    std::vector<const file::Browser_entry *> visible;
+    std::size_t selected = 0;
+    std::string filter;
+    std::size_t caret = 0;
+    std::string return_state;
+  };
+  std::optional<Browser_popup> browser_;
+  void open_browser(const std::filesystem::path &dir);
+  void browser_refilter();
+  void browser_enter();
+  void browser_up();
+  void browser_backspace();
+  void draw_browser(float line_h);
   void open_fuzzy();
   void fuzzy_refilter();
   void fuzzy_accept_selected();

@@ -257,6 +257,19 @@ std::optional<std::string> path_string(const std::filesystem::path &path) {
   }
 }
 
+// The whole-filesystem entry point for C-x C-f: the root of the current drive
+// (POSIX "/", Windows "C:\"). "/" is the fallback when the CWD is gone.
+std::filesystem::path filesystem_root() {
+  std::error_code ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  if (!ec) {
+    const std::filesystem::path root = cwd.root_path();
+    if (!root.empty())
+      return root;
+  }
+  return std::filesystem::path("/");
+}
+
 // Absolute form of `path` when it is relative. Every prompt prefill and
 // resolve_typed_path() join must agree on ONE stable base: a document opened
 // as "src/foo.txt" otherwise looks like a relative base and its own parent is
@@ -1024,7 +1037,7 @@ void App::clear_superseded_redirect(std::string_view target) {
   // predates the prompt/confirm/fuzzy triad. Only these names are cleared; a
   // mode or plugin state is legitimately something to return to.
   if (active == "mx" || active == "prompt" || active == "confirm" ||
-      active == "fuzzy")
+      active == "fuzzy" || active == "browser")
     // Return to the state the redirect was opened FROM (normal/visual), not
     // to none: clearing to none would silently turn a modal config into
     // plain insert after the popup closes.
@@ -1245,6 +1258,259 @@ void App::draw_fuzzy(float line_h) {
   if (fuzzy_->results.size() > rows) {
     const std::string more =
         "+" + std::to_string(fuzzy_->results.size() - rows) + " more";
+    const float more_w = backend_->measure_text(more);
+    backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
+  }
+}
+
+// -- internal file manager (C-x C-f / C-x C-d) -------------------------------
+
+namespace {
+
+// ASCII case-insensitive substring test: the filter is a name search, not a
+// Unicode collation (matching the fuzzy scorer's byte model).
+bool contains_ci(std::string_view haystack, std::string_view needle) {
+  if (needle.empty())
+    return true;
+  if (needle.size() > haystack.size())
+    return false;
+  const auto lower = [](unsigned char c) {
+    return static_cast<unsigned char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+  };
+  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < needle.size(); ++j) {
+      if (lower(static_cast<unsigned char>(haystack[i + j])) !=
+          lower(static_cast<unsigned char>(needle[j]))) {
+        match = false;
+        break;
+      }
+    }
+    if (match)
+      return true;
+  }
+  return false;
+}
+
+// The filter is edited like the fuzzy query: byte offsets never split a UTF-8
+// sequence. `continuation(c)` is the keymap's lead-byte test.
+void erase_before_caret(std::string &text, std::size_t &caret,
+                        const auto &continuation) {
+  if (caret == 0 || caret > text.size())
+    return;
+  std::size_t b = caret - 1;
+  while (b > 0 && continuation(text[b]))
+    --b;
+  text.erase(b, caret - b);
+  caret = b;
+}
+
+void erase_at_caret(std::string &text, std::size_t &caret,
+                    const auto &continuation) {
+  if (caret >= text.size())
+    return;
+  std::size_t e = caret + 1;
+  while (e < text.size() && continuation(text[e]))
+    ++e;
+  text.erase(caret, e - caret);
+}
+
+} // namespace
+
+void App::open_browser(const std::filesystem::path &dir) {
+  // One redirect surface at a time: route the outgoing cancel/no exactly like
+  // open_fuzzy/open_prompt do, then switch states.
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  if (confirm_) {
+    Confirm outgoing = std::move(*confirm_);
+    confirm_.reset();
+    if (outgoing.no)
+      outgoing.no();
+  }
+  if (fuzzy_) {
+    fuzzy_.reset();
+  }
+  completion_panel_.reset();
+  hover_panel_.reset();
+  cancel_pending();
+  clear_preedit();
+
+  Browser_popup popup;
+  if (!popup.model.set_dir(dir)) {
+    show_status_notice("Cannot open " +
+                       path_string(dir).value_or("<unrepresentable path>"));
+    return;
+  }
+  browser_ = std::move(popup);
+  browser_refilter();
+  clear_superseded_redirect("browser");
+  if (auto switched = states_.switch_to("browser"); !switched) {
+    log_.warning("browser switch failed: " +
+                 keymap::state::message(switched.error()));
+    browser_.reset();
+  } else {
+    browser_->return_state = states_.previous_mode();
+  }
+}
+
+void App::browser_refilter() {
+  if (!browser_)
+    return;
+  browser_->visible.clear();
+  const bool filtering = !browser_->filter.empty();
+  std::vector<const file::Browser_entry *> parents;
+  for (const file::Browser_entry &entry : browser_->model.entries()) {
+    if (entry.name == "..") {
+      // Unfiltered, ".." keeps its place at the top of the listing. While a
+      // filter is active it moves to the END, so selection 0 is the first
+      // real match and "type a name, Enter" opens that entry instead of
+      // silently climbing out of the directory.
+      if (filtering)
+        parents.push_back(&entry);
+      else
+        browser_->visible.push_back(&entry);
+      continue;
+    }
+    if (contains_ci(entry.name, browser_->filter))
+      browser_->visible.push_back(&entry);
+  }
+  browser_->visible.insert(browser_->visible.end(), parents.begin(),
+                           parents.end());
+  // Any filter change re-anchors the selection on the first match; the typed
+  // character is the intent, not where the selection happened to be.
+  browser_->selected = 0;
+}
+
+void App::browser_enter() {
+  if (!browser_ || browser_->visible.empty() ||
+      browser_->selected >= browser_->visible.size())
+    return;
+  const file::Browser_entry entry = *browser_->visible[browser_->selected];
+  if (entry.is_dir) {
+    if (!browser_->model.set_dir(entry.path)) {
+      show_status_notice("Cannot open " +
+                         path_string(entry.path).value_or(entry.name));
+      return;
+    }
+    browser_->filter.clear();
+    browser_->caret = 0;
+    browser_refilter();
+    return;
+  }
+  // Capture the exit target and path BEFORE load_file: its mode/open hooks may
+  // switch states, and the browser state's on_exit clears browser_ on the way
+  // out. The popup stays open when the load is refused (dirty/saving/IO), so
+  // the user can pick another path.
+  const std::string return_to = browser_->return_state;
+  const std::optional<std::string> narrow = path_string(entry.path);
+  if (!narrow) {
+    show_status_notice("Cannot open: unrepresentable path");
+    return;
+  }
+  if (!load_file(*narrow))
+    return;
+  browser_.reset();
+  if (states_.active_name() == "browser") {
+    if (return_to.empty()) {
+      switch_state_off();
+    } else if (auto switched = states_.switch_to(return_to); !switched) {
+      log_.warning("browser return failed: " +
+                   keymap::state::message(switched.error()));
+      switch_state_off();
+    }
+  }
+  if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
+    focus_manager_.set_focus(editor->id());
+}
+
+void App::browser_up() {
+  if (!browser_)
+    return;
+  if (!browser_->model.up()) {
+    show_status_notice("Already at the filesystem root");
+    return;
+  }
+  browser_->filter.clear();
+  browser_->caret = 0;
+  browser_refilter();
+}
+
+void App::browser_backspace() {
+  if (!browser_)
+    return;
+  if (browser_->filter.empty()) {
+    // Nothing to erase: Backspace is the "climb out" key, so an empty
+    // directory is never a dead end.
+    browser_up();
+    return;
+  }
+  const auto continuation = [](char c) {
+    return (static_cast<unsigned char>(c) & 0xC0) == 0x80;
+  };
+  erase_before_caret(browser_->filter, browser_->caret, continuation);
+  browser_refilter();
+}
+
+std::string App::browser_dir() const {
+  if (!browser_)
+    return {};
+  return path_string(browser_->model.dir()).value_or("");
+}
+
+std::string App::browser_selected() const {
+  if (!browser_ || browser_->selected >= browser_->visible.size())
+    return {};
+  return browser_->visible[browser_->selected]->name;
+}
+
+std::size_t App::browser_visible_size() const {
+  return browser_ ? browser_->visible.size() : 0;
+}
+
+void App::draw_browser(float line_h) {
+  if (!browser_)
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  const std::size_t rows = std::min(browser_->visible.size(), std::size_t{12});
+  const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
+  const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
+
+  // Directory line: "<path>: <filter>" with the caret in the filter.
+  const std::string dir_label =
+      fit_status_text(*backend_, browser_dir() + ": ", win_w * 0.6f);
+  const float text_y = y + 5.0f;
+  draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->filter,
+                 browser_->caret);
+
+  if (rows == 0) {
+    backend_->draw_text(kMargin, text_y + line_h + 2.0f,
+                        browser_->model.entries().empty() ? "empty directory"
+                                                          : "no matches",
+                        kStatusFg);
+    return;
+  }
+  const std::size_t selected = browser_->selected;
+  const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    const std::size_t index = first_row + i;
+    const file::Browser_entry &entry = *browser_->visible[index];
+    const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    if (index == selected)
+      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+    std::string label = entry.name;
+    if (entry.is_dir)
+      label += "/";
+    backend_->draw_text(kMargin, row_y, label,
+                        index == selected ? kLineNoCurFg : kStatusFg);
+  }
+  if (browser_->visible.size() > rows) {
+    const std::string more =
+        "+" + std::to_string(browser_->visible.size() - rows) + " more";
     const float more_w = backend_->measure_text(more);
     backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
   }
@@ -2156,6 +2422,8 @@ void App::draw() {
                         layout_.status_top, {0, 0, 0, 130});
   if (fuzzy_)
     draw_fuzzy(line_h);
+  else if (browser_)
+    draw_browser(line_h);
   else if (prompt_ || confirm_)
     draw_dialog(line_h);
   else if (echo_active())
@@ -3408,11 +3676,29 @@ void App::setup_keymap() {
     dialog_intent_ = Dialog_intent::save_as;
     dialog_.show_save(*window_);
   });
-  // C-x C-f opens the editor's own file manager (the fuzzy finder over the
-  // tree root): searching and opening stay inside Otter. The OS dialog is
-  // still reachable as open_file_dialog (M-x), and save-as keeps using it.
-  add_command("open_file", "Open a file (internal finder)", "file",
-              [this] { open_fuzzy(); });
+  // C-x C-f is the editor's own file manager rooted at the filesystem root:
+  // searching and opening stay inside Otter, and every drive/directory is
+  // reachable by walking the listing. C-x C-d opens the same manager at the
+  // current document's directory instead. The OS dialog is still reachable as
+  // open_file_dialog (M-x), and save-as keeps using it.
+  add_command("open_file", "Open the file manager at the filesystem root",
+              "file", [this] { open_browser(filesystem_root()); });
+  add_command("file_manager_here",
+              "Open the file manager at the current directory", "file", [this] {
+                std::filesystem::path dir;
+                if (!session_.path().empty())
+                  dir = absolute_path(std::filesystem::path(session_.path()))
+                            .parent_path();
+                else if (!file_tree_.root().empty())
+                  dir = file_tree_.root();
+                if (dir.empty()) {
+                  std::error_code ec;
+                  dir = std::filesystem::current_path(ec);
+                  if (ec)
+                    dir = filesystem_root();
+                }
+                open_browser(dir);
+              });
   add_command("open_file_dialog", "Open a file (system dialog)", "file",
               [this] {
                 dialog_intent_ = Dialog_intent::open;
@@ -3801,6 +4087,97 @@ void App::setup_keymap() {
       });
   if (auto added = states_.register_state(std::move(fuzzy)); !added)
     log_.error("fuzzy state registration failed: " +
+               keymap::state::message(added.error()));
+
+  // -- file manager commands and state ---------------------------------------
+  // Same redirect contract as the fuzzy finder: the popup owns the keyboard,
+  // and every command guards on browser_ because an overridden binding may
+  // fire after the popup closed.
+  add_command("browser_accept",
+              "File manager: enter the directory / open the file", "browser",
+              [this] { browser_enter(); });
+  add_command("browser_cancel", "File manager: dismiss without opening",
+              "browser", [this] { switch_state_back(); });
+  add_command("browser_up", "File manager: go to the parent directory",
+              "browser", [this] { browser_up(); });
+  add_command("browser_backspace", "File manager: erase the filter (or go up)",
+              "browser", [this] { browser_backspace(); });
+  add_command("browser_next", "File manager: select the next entry", "browser",
+              [this] {
+                if (browser_ && !browser_->visible.empty())
+                  browser_->selected =
+                      (browser_->selected + 1) % browser_->visible.size();
+              });
+  add_command("browser_prev", "File manager: select the previous entry",
+              "browser", [this] {
+                if (!browser_ || browser_->visible.empty())
+                  return;
+                if (browser_->selected > 0)
+                  --browser_->selected;
+                else
+                  browser_->selected = browser_->visible.size() - 1;
+              });
+  add_command("browser_delete",
+              "File manager: erase the character at the caret", "browser",
+              [this, mx_cont] {
+                if (!browser_ || browser_->caret >= browser_->filter.size())
+                  return;
+                erase_at_caret(browser_->filter, browser_->caret, mx_cont);
+                browser_refilter();
+              });
+  add_command("browser_left", "File manager: move the filter caret left",
+              "browser", [this, mx_cont] {
+                if (!browser_ || browser_->caret == 0)
+                  return;
+                std::size_t &caret = browser_->caret;
+                --caret;
+                while (caret > 0 && mx_cont(browser_->filter[caret]))
+                  --caret;
+              });
+  add_command("browser_right", "File manager: move the filter caret right",
+              "browser", [this, mx_cont] {
+                if (!browser_ || browser_->caret >= browser_->filter.size())
+                  return;
+                std::size_t &caret = browser_->caret;
+                ++caret;
+                while (caret < browser_->filter.size() &&
+                       mx_cont(browser_->filter[caret]))
+                  ++caret;
+              });
+  add_command("browser_home", "File manager: filter caret to start", "browser",
+              [this] {
+                if (browser_)
+                  browser_->caret = 0;
+              });
+  add_command("browser_end", "File manager: filter caret to end", "browser",
+              [this] {
+                if (browser_)
+                  browser_->caret = browser_->filter.size();
+              });
+  add_command("browser_kill_to_end",
+              "File manager: erase from the caret to the end", "browser",
+              [this] {
+                if (!browser_)
+                  return;
+                browser_->filter.erase(browser_->caret);
+                browser_refilter();
+              });
+
+  keymap::state::State browser;
+  browser.name = "browser";
+  browser.display_name = "FILES";
+  browser.text_input_policy = keymap::state::Text_input_policy::redirect;
+  browser.on_exit = keymap::state::as_hook([this] { browser_.reset(); });
+  browser.on_text_input =
+      keymap::state::as_text_hook([this](std::string_view text) {
+        if (!browser_)
+          return;
+        browser_->filter.insert(browser_->caret, text);
+        browser_->caret += text.size();
+        browser_refilter(); // synchronous: local directory listing
+      });
+  if (auto added = states_.register_state(std::move(browser)); !added)
+    log_.error("browser state registration failed: " +
                keymap::state::message(added.error()));
 
   // -- default bindings: data, loaded with validation -------------------------

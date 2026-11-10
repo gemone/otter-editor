@@ -4323,12 +4323,138 @@ TEST_CASE("C-x C-f opens the file manager at the filesystem root") {
   REQUIRE(bound.has_value());
   CHECK(*bound == open->id);
 
-  // The internal finder opens without a window; the OS dialog would need
+  // The internal manager opens without a window; the OS dialog would need
   // one, so this also proves C-x C-f stopped taking the system path.
   REQUIRE(app.commands().execute(open->id).has_value());
-  CHECK(app.fuzzy_popup_open());
-  CHECK(app.states().active_name() == "fuzzy");
+  CHECK(app.browser_popup_open());
+  CHECK_FALSE(app.fuzzy_popup_open());
+  CHECK(app.states().active_name() == "browser");
+  CHECK(app.browser_dir() ==
+        std::filesystem::current_path().root_path().string());
   CHECK(app.commands().find_by_name("open_file_dialog") != nullptr);
+}
+
+TEST_CASE("C-x C-d opens the file manager at the current document") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_file_manager_here");
+  tree.file("alpha.txt", "ALPHA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string path = (tree.root / "alpha.txt").string();
+  REQUIRE(app.load_file(path));
+
+  const auto *here = app.commands().find_by_name("file_manager_here");
+  REQUIRE(here != nullptr);
+  const auto bound =
+      app.base_keymap().lookup(otter::test::seq_of("ctrl-x ctrl-d"));
+  REQUIRE(bound.has_value());
+  CHECK(*bound == here->id);
+
+  REQUIRE(app.commands().execute(here->id).has_value());
+  CHECK(app.browser_popup_open());
+  CHECK(app.states().active_name() == "browser");
+  CHECK(app.browser_dir() == tree.root.lexically_normal().string());
+  CHECK(app.browser_visible_size() >= 2); // ".." plus alpha.txt
+}
+
+TEST_CASE("browser: typing filters, Enter opens and restores the state") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_browser_accept");
+  tree.file("alpha.txt", "ALPHA\n");
+  tree.file("beta.txt", "BETA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+
+  const auto *here = app.commands().find_by_name("file_manager_here");
+  REQUIRE(here != nullptr);
+  REQUIRE(app.commands().execute(here->id).has_value());
+  REQUIRE(app.browser_popup_open());
+
+  otter::sdl::push_text_input("alpha");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "ALPHA\n");
+  CHECK_FALSE(app.browser_popup_open());
+  CHECK(app.states().active_name().empty());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+}
+
+TEST_CASE("browser: Enter descends into the selected directory") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_browser_navigate");
+  tree.dir("sub");
+  tree.file("sub/inner.txt", "INNER\n");
+  tree.file("top.txt", "TOP\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+
+  const auto *here = app.commands().find_by_name("file_manager_here");
+  REQUIRE(here != nullptr);
+  REQUIRE(app.commands().execute(here->id).has_value());
+  // Listing is "..", then the directory "sub", then "top.txt".
+  REQUIRE(app.browser_visible_size() == 3);
+  CHECK(app.browser_selected() == "..");
+
+  otter::sdl::push_key(Key::down);
+  otter::sdl::push_key(Key::enter); // descend into "sub"
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.browser_popup_open());
+  CHECK(app.browser_dir() == (tree.root / "sub").lexically_normal().string());
+  CHECK(app.browser_selected() == ".."); // reset to the top of the new listing
+}
+
+TEST_CASE("browser: Backspace on an empty filter climbs to the parent") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_browser_climb");
+  tree.dir("sub");
+  tree.file("sub/inner.txt", "INNER\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file((tree.root / "sub" / "inner.txt").string()));
+
+  const auto *here = app.commands().find_by_name("file_manager_here");
+  REQUIRE(here != nullptr);
+  REQUIRE(app.commands().execute(here->id).has_value());
+  CHECK(app.browser_dir() == (tree.root / "sub").lexically_normal().string());
+
+  otter::sdl::push_key(Key::backspace);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.browser_popup_open());
+  CHECK(app.browser_dir() == tree.root.lexically_normal().string());
+}
+
+TEST_CASE("browser: Esc closes without opening a file") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_browser_esc.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  Temp_tree tree("otter_browser_esc");
+  tree.file("alpha.txt", "ALPHA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.load_file(path));
+
+  const auto *here = app.commands().find_by_name("file_manager_here");
+  REQUIRE(here != nullptr);
+  REQUIRE(app.commands().execute(here->id).has_value());
+
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "seed\n");
+  CHECK_FALSE(app.browser_popup_open());
+  CHECK(app.states().active_name().empty());
 }
 
 TEST_CASE("fuzzy: Enter opens the selected file and closes the popup") {

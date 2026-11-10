@@ -153,6 +153,19 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
   `append` 不再自动显示（共享 `output_auto_shown_` 闩锁）。`ctrl-shift-o` 或 `otter.panel.hide` 关闭。
 - 面板键层：`j/k/方向/滚轮`、`g g` 顶部、`G` 底部、`Esc` 回编辑器。
 
+### 4.6 内置文件管理器（C-x C-f / C-x C-d）
+
+- `ctrl-x ctrl-f`（命令 `open_file`）在**文件系统根**打开管理器（POSIX `/`，Windows 当前盘根）；
+  `ctrl-x ctrl-d`（`file_manager_here`）在**当前文档所在目录**打开（无文档时依次回退到文件树根、CWD）。
+  整个文件系统都可浏览：`Enter` 进入目录/打开文件，`Backspace`（空过滤时）或 `Alt-↑` 上到父目录，
+  `..` 始终在列表中（过滤时移到末尾，保证 `Enter` 永远作用于键入的匹配项）。
+- 同一条带内两行式弹层：首行 `<目录>: <过滤串>`，下面是至多 12 行列表；输入即做大小写不敏感的子串
+  过滤（ASCII 折叠），`↑/↓`（或 `ctrl-n/p`、滚轮）选择，`Enter` 打开，`Esc`/`C-g` 关闭。
+- 打开文件走与模糊查找相同的 `load_file` 保护路径（脏/保存中/不可读会拒绝并保持弹层），成功后回到
+  打开弹层前的模式状态与编辑器焦点。
+- 模型（`file::Browser`）是纯文件系统代码：目录绝对化+规范化、目录优先排序、不可读目录只保留父项，
+  与项目文件树解耦（树只服务一个工作区，管理器遍历全盘）。
+
 ## 5. Lua API
 
 约定：数组从 1 开始；预期误用返回 `false` / `""` / 空表并写一条 warning，不向 Lua 抛错；
@@ -187,13 +200,15 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
 | `ctrl-shift-b` | `toggle_files_panel` | 显示/隐藏文件树并聚焦（显示时） |
 | `ctrl-shift-o` | `toggle_output_panel` | 显示/隐藏输出面板（显示时聚焦） |
 | `ctrl-shift-p` | `fuzzy_find` | 模糊文件查找 |
-| `ctrl-x ctrl-f` | `open_file` | 打开文件：走内置模糊查找（系统对话框仅 `open_file_dialog`，M-x） |
+| `ctrl-x ctrl-f` | `open_file` | 内置文件管理器：从文件系统根浏览并打开（系统对话框仅 `open_file_dialog`，M-x） |
+| `ctrl-x ctrl-d` | `file_manager_here` | 内置文件管理器：从当前文档目录打开 |
 | `<f6>` / `shift-<f6>` | `focus_next_panel` / `focus_prev_panel` | 焦点下一个/上一个面板 |
 | `ctrl-b` / `ctrl-p` | `move_char_left` / `move_line_up` | 保留 Emacs 语义，未被侧栏或查找占用 |
 
 面板键层（文件树/输出）见 §4.1、§4.5；`Esc` 在任一非编辑器面板中返回编辑器。
 面板命令还包括 `focus_files`、`focus_editor`、`output_scroll_up/down/top/bottom`、
-`list_next/prev/activate/expand/collapse/parent/scroll_up/scroll_down`，均可经 M-x 或
+`list_next/prev/activate/expand/collapse/parent/scroll_up/scroll_down`，以及文件管理器的
+`browser_accept/cancel/up/backspace/next/prev/delete/left/right/home/end/kill_to_end`，均可经 M-x 或
 `otter.keymap.bind` 重新绑定。
 
 ## 7. 环境变量

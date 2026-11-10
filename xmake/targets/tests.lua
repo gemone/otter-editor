@@ -51,6 +51,8 @@ otter_test("file", "file")
 otter_test("tree", "file")
 -- Fuzzy file finder: background index, generation guard, ranking (SDL-free).
 otter_test("fuzzy", "file")
+-- Internal file manager model: listing order, parent hop, bad paths.
+otter_test("browser", "file")
 -- File-tree operations: create/rename/remove/copy contracts and messages.
 otter_test("file_operations", "file")
 -- File watcher backends: polling snapshots and (Linux) inotify events.

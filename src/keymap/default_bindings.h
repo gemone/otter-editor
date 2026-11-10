@@ -103,6 +103,7 @@ inline constexpr Default_binding k_default_bindings[] = {
     // ---- base: the C-x prefix (which-key hints after 300ms) -------------
     {"base", "ctrl-x ctrl-s", "save_file"},
     {"base", "ctrl-x ctrl-f", "open_file"},
+    {"base", "ctrl-x ctrl-d", "file_manager_here"},
     {"base", "ctrl-x ctrl-w", "save_file_as"},
     {"base", "ctrl-x ctrl-c", "quit"},
 
@@ -196,6 +197,34 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"fuzzy", "<end>", "fuzzy_end"},
     {"fuzzy", "ctrl-a", "fuzzy_home"},
     {"fuzzy", "ctrl-e", "fuzzy_end"},
+
+    // ---- browser: the file manager (C-x C-f / C-x C-d) --------------------
+    // The same echo-line vocabulary; Up/Down move the listing selection,
+    // Enter descends/opens, Backspace erases the filter then climbs out.
+    {"browser", "<up>", "browser_prev"},
+    {"browser", "<down>", "browser_next"},
+    {"browser", "<wheel-up>", "browser_prev"},
+    {"browser", "<wheel-down>", "browser_next"},
+    {"browser", "ctrl-n", "browser_next"},
+    {"browser", "ctrl-p", "browser_prev"},
+    {"browser", "<ret>", "browser_accept"},
+    {"browser", "<esc>", "browser_cancel"},
+    {"browser", "ctrl-g", "browser_cancel"},
+    {"browser", "<bspc>", "browser_backspace"},
+    {"browser", "<del>", "browser_delete"},
+    {"browser", "ctrl-d", "browser_delete"},
+    {"browser", "ctrl-k", "browser_kill_to_end"},
+    {"browser", "<left>", "browser_left"},
+    {"browser", "<right>", "browser_right"},
+    {"browser", "ctrl-f", "browser_right"},
+    {"browser", "ctrl-b", "browser_left"},
+    {"browser", "<home>", "browser_home"},
+    {"browser", "<end>", "browser_end"},
+    {"browser", "ctrl-a", "browser_home"},
+    {"browser", "ctrl-e", "browser_end"},
+    // C-u (or Alt-Up) is the explicit parent-directory hop, mirroring how
+    // Backspace behaves on an empty filter.
+    {"browser", "alt-<up>", "browser_up"},
 };
 
 } // namespace otter::keymap

@@ -92,6 +92,11 @@ void Viewport::scroll_by(int lines) {
   clamp_window_end();
 }
 
+void Viewport::set_first_line(std::size_t line) {
+  first_line_ = line;
+  clamp_window_end();
+}
+
 void Viewport::center_on(std::size_t line) {
   // center the line, then pull the view back only if it runs past EOF
   const std::size_t rows = visible_rows_;
@@ -134,6 +139,10 @@ std::string_view Viewport::line_text(std::size_t line) {
 
 std::size_t Viewport::line_offset(std::size_t line) {
   return fetch(line).byte_start;
+}
+
+bool Viewport::line_exists(std::size_t line) const {
+  return doc_.line_exists(line);
 }
 
 } // namespace otter::editor

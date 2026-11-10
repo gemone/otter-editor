@@ -1,0 +1,203 @@
+// The editor body: gutter, current-line band, wrapped visual rows, text,
+// selection backgrounds, IME preedit and carets. A widget over state it does
+// not own: Document/Editor/Viewport stay in App, so the body can be rendered
+// from a rect without taking over the application shell.
+//
+// Vertical scrolling is a visual-row concern now: Display_map owns the
+// anchor, the view mirrors it onto Viewport::first_line so the rest of the
+// App (and its tests) still observe the same first line.
+
+#pragma once
+
+#include <cstddef>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+#include "editor/display_map.h"
+#include "render/render.h"
+#include "ui/scrollbar.h"
+#include "ui/widget.h"
+
+namespace otter::document {
+class PropertyIntervalTree;
+}
+
+namespace otter::render {
+class Backend;
+} // namespace otter::render
+
+namespace otter::editor {
+class Editor;
+struct Visual_row;
+} // namespace otter::editor
+
+namespace otter::ui {
+
+class Editor_view final : public Widget {
+public:
+  // Persistent per-frame inputs App owns: IME composition and modal routing.
+  // The style table and property tree are borrowed for a single render call
+  // instead (see the four-argument render overload).
+  struct Frame {
+    bool echo_mode = false;          // redirect state owns the keyboard
+    std::string_view preedit;        // emptied when no IME composition
+    std::size_t preedit_cursor = 0;  // byte offset into preedit
+    std::size_t preedit_sel_end = 0; // byte end of the composed selection
+  };
+
+  Editor_view(const document::Document &doc, const editor::Editor &editor,
+              editor::Viewport &viewport);
+
+  Widget_kind kind() const override { return Widget_kind::editor; }
+  void render(render::Backend &backend, const Rect &rect,
+              const Chrome &chrome) override;
+  // App's render path: the theme's style table and the property tree are
+  // App-owned per-frame inputs, valid only for the duration of this call.
+  void render(render::Backend &backend, const Rect &rect, const Chrome &chrome,
+              const document::PropertyIntervalTree *properties);
+
+  // Repaint only the overlay scrollbars. App calls this once after the panel
+  // seams so a 1px seam on the editor's leading pixel cannot clip the bar's
+  // corner. Requires render() to have run against the same frame first.
+  void render_overlay(render::Backend &backend);
+
+  // Geometry pass, called by App::update_geometry after the container placed
+  // the rectangle and before events. Computes the gutter width, row count and
+  // wrap columns and pushes both to Viewport and Display_map.
+  void update_metrics(render::Backend &backend, const Rect &rect);
+
+  // -- scrolling (visual rows; the only vertical scroll authority) --------
+  void scroll_rows(int delta);    // clamps to the last full page
+  void center_on_caret();         // vim zz semantics
+  void ensure_caret_visible();    // primary caret
+  std::size_t first_line() const; // document line of the anchor row
+  // Document line of the last drawn visual row (== first_line() when the
+  // window is empty). Wrapping makes this smaller than the row count: a
+  // page of rows may span fewer document lines.
+  std::size_t last_visible_line();
+  std::size_t visible_rows() const; // rows_ (visual rows in window)
+
+  // Pixel -> absolute byte. Uses the same fill as the last render.
+  std::size_t byte_at(float x, float y);
+
+  void on_document_change(const document::Change &change); // wrap cache only
+  void drop_all();                                         // buffer replaced
+
+  void set_frame(Frame frame) { frame_ = frame; }
+  // Primary caret bar after the last render; nullopt when not drawn
+  // (scrolled out of view, or an echo line owns the keyboard).
+  const std::optional<Rect> &caret_rect() const { return caret_rect_; }
+  // Prefix width inside the caret's visual row, EXCLUDING IME preedit
+  // (the LSP popup anchors here exactly as before).
+  float caret_width() const { return caret_width_; }
+  // True when the primary caret's (line, absolute byte) changed during the
+  // last render — App queues the mergeable on_cursor_move hook on this
+  // edge.
+  bool caret_moved() const { return caret_moved_; }
+
+  // -- geometry outputs (App's overlays align with the body) ----------------
+  float text_left() const { return text_left_; }
+
+  // -- overlay scrollbars ---------------------------------------------------
+  // Axis under (x, y), or none when neither bar is visible there.
+  Scroll_axis scrollbar_hit(float x, float y);
+  // Bar gesture entry points: press jumps the thumb under the pointer, drag
+  // follows it, release only clears the highlight. App owns and routes the
+  // axis; scrollbar_press pushes the panel's copy so the drag mapping and
+  // the thumb highlight stay on it.
+  void scrollbar_press(Scroll_axis axis, float x, float y);
+  void scrollbar_drag(float x, float y);
+  void scrollbar_release();
+  // App owns the gesture axis (it also routes motion); this mirrors it here.
+  void set_dragging_axis(Scroll_axis axis) { dragging_axis_ = axis; }
+
+  // Horizontal scroll (wrap off only; Display_map clamps at column 0).
+  void scroll_columns(int delta);
+  void scroll_columns_to(std::int32_t column);
+  // The horizontal bar exists only while wrapping is off.
+  void set_wrap_enabled(bool on) { wrap_enabled_ = on; }
+  bool wrap_enabled() const { return wrap_enabled_; }
+
+private:
+  void sync_viewport();
+  void clamp_last_page();
+  // Absolute document byte -> offset inside `line` (0 when it precedes it).
+  // The caret/segment mapping uses this in four places.
+  std::size_t byte_in_line(std::size_t line, std::size_t absolute_byte);
+  // A visual row's clamped text slice plus its document-relative bounds.
+  // Wrapping never splits a code point; the clamp only guards a line whose
+  // cached prefix is shorter than the wrap cache remembers.
+  struct Row_span {
+    std::string_view text;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+  };
+  Row_span row_span(const editor::Visual_row &row) const;
+  // Widest visible row in columns (the horizontal bar's content width; a
+  // documented approximation — Viewport caps line text, so a pathological
+  // line measures only its drawn prefix).
+  std::uint32_t horizontal_content();
+  // Bars plus the metrics that produced them, so drag need not recompute the
+  // geometry. `refresh` false reuses the rows_scratch_ the caller just filled
+  // (render) instead of filling it again.
+  struct Bar_state {
+    Scrollbar_input input;
+    Scrollbar_geometry geo;
+  };
+  Bar_state bar_state(bool refresh = true);
+  // Shared by render() and render_overlay(): paints both overlay bars from the
+  // metrics and chrome colors the last render pass cached.
+  void paint_scrollbars(render::Backend &backend);
+  // Metrics here are BYTE proportions over the document (vertical) and
+  // left_column/content (horizontal, wrap off only).
+  Scrollbar_input scrollbar_input(bool refresh);
+  Scrollbar_geometry scrollbar_geometry();
+
+  static constexpr std::size_t kNoCaret = static_cast<std::size_t>(-1);
+
+  // The rectangle the last geometry/render pass drew against. Content-owned:
+  // the scrollbar math reads it between frames, while the Panel keeps its own
+  // copy for slot queries.
+  Rect rect_;
+  const document::Document &doc_;
+  const editor::Editor &editor_;
+  editor::Viewport &viewport_;
+  editor::Display_map display_;                  // owns the anchor + wrap cache
+  std::vector<editor::Visual_row> rows_scratch_; // reused per frame
+
+  std::size_t rows_ = 1;
+  std::size_t gutter_capacity_ = 9; // 9 -> 99 -> 999 growth, never shrinks
+  float gutter_width_ = 0.0f;
+  float content_top_ = 0.0f;
+  float content_bottom_ = 0.0f;
+  float text_left_ = 0.0f;
+  float line_h_ = 1.0f;
+  // Borrowed for pixel measurement only; App owns the backend for the whole
+  // session. Refreshed on every geometry pass and render.
+  render::Backend *backend_ = nullptr;
+  // Scrollbar chrome resolved in render(), reused by render_overlay() so the
+  // second bar pass never queries the theme again.
+  render::Color scrollbar_track_{0, 0, 0, 0};
+  render::Color scrollbar_thumb_{0, 0, 0, 0};
+
+  Frame frame_;
+  std::optional<Rect> caret_rect_;
+  float caret_width_ = 0.0f;
+  bool caret_moved_ = false;
+  // Soft wrap is on by default; the horizontal bar is unreachable while it
+  // is on (Display_map also clamps left_column to 0 in set_rules).
+  bool wrap_enabled_ = true;
+  Scroll_axis dragging_axis_ = Scroll_axis::none;
+  // Content width (columns) cached by the last scrollbar_input, so a
+  // horizontal drag step does not sweep every visible line again.
+  std::uint32_t scrollbar_content_columns_ = 0;
+  // Primary-caret prefix cache: same (line, absolute byte) key as App used,
+  // plus the horizontal offset (scrolling changes the drawn prefix even when
+  // the caret byte is unchanged).
+  std::size_t caret_line_ = kNoCaret;
+  std::size_t caret_byte_ = 0;
+  std::uint32_t caret_left_column_ = 0;
+};
+
+} // namespace otter::ui

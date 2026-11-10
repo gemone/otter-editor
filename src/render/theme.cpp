@@ -17,6 +17,13 @@ ThemeStyleDef rgb(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
   return out;
 }
 
+ThemeStyleDef rgba(std::uint8_t r, std::uint8_t g, std::uint8_t b,
+                   std::uint8_t a) {
+  ThemeStyleDef out = rgb(r, g, b);
+  out.a = a;
+  return out;
+}
+
 bool parse_hex(std::string_view text, ThemeStyleDef &out) {
   if (!text.empty() && text.front() == '#')
     text.remove_prefix(1);
@@ -50,13 +57,44 @@ ThemeDef default_theme() {
   ThemeDef theme;
   theme.name = "otter-dark";
   theme.styles = {
-      {"default", rgb(208, 208, 208)},      {"keyword", rgb(198, 120, 221)},
-      {"string", rgb(152, 195, 121)},       {"comment", rgb(92, 110, 125)},
-      {"number", rgb(209, 154, 102)},       {"function", rgb(97, 175, 239)},
-      {"type", rgb(229, 192, 123)},         {"constant", rgb(209, 154, 102)},
-      {"operator", rgb(86, 182, 194)},      {"diag.error", rgb(224, 108, 117)},
-      {"diag.warning", rgb(229, 192, 123)}, {"diag.info", rgb(97, 175, 239)},
+      {"default", rgb(208, 208, 208)},
+      {"keyword", rgb(198, 120, 221)},
+      {"string", rgb(152, 195, 121)},
+      {"comment", rgb(92, 110, 125)},
+      {"number", rgb(209, 154, 102)},
+      {"function", rgb(97, 175, 239)},
+      {"type", rgb(229, 192, 123)},
+      {"constant", rgb(209, 154, 102)},
+      {"operator", rgb(86, 182, 194)},
+      {"diag.error", rgb(224, 108, 117)},
+      {"diag.warning", rgb(229, 192, 123)},
+      {"diag.info", rgb(97, 175, 239)},
       {"diag.hint", rgb(86, 182, 194)},
+      // Chrome palette. Widgets resolve these BY NAME and keep their
+      // pre-theme constants as fallbacks, so a theme that omits one still
+      // renders exactly as before. Both gutter tints stay clear of the tree
+      // rows (the panels used to blend together): normal numbers are dim, the
+      // caret line is near-white, and the tree text sits between them. The
+      // tree selection band is a translucent blue unlike the gutter tint.
+      {"line.number", rgb(120, 120, 120)},
+      {"line.number.current", rgb(240, 240, 240)},
+      {"tree.text", rgb(176, 176, 176)},
+      {"tree.selection", rgba(64, 96, 200, 90)},
+      {"panel.separator", rgb(90, 90, 90)},
+      // Overlay scrollbar palette; the panel falls back to the chrome
+      // separator/line-number colors when a theme omits these.
+      {"scrollbar.track", rgb(52, 52, 52)},
+      {"scrollbar.thumb", rgb(120, 120, 120)},
+      // File-tree icon palette. Each id maps to one icon category; a theme
+      // that omits an id falls back to the default text colour (the panel
+      // resolves the name, not a baked-in colour).
+      {"icon.dir", rgb(97, 175, 239)},
+      {"icon.source", rgb(152, 195, 121)},
+      {"icon.doc", rgb(198, 120, 221)},
+      {"icon.config", rgb(209, 154, 102)},
+      {"icon.image", rgb(86, 182, 194)},
+      {"icon.binary", rgb(140, 140, 140)},
+      {"icon.unknown", rgb(120, 120, 120)},
   };
   // Diagnostics underline their range (the renderer draws the line when
   // the style asks for it); themes/dark.json carries the same flags.

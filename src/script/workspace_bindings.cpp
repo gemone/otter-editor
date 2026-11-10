@@ -1,0 +1,520 @@
+#include "script/workspace_bindings.h"
+
+#include "app/app.h"
+#include "file/fuzzy.h"
+#include "file/operations.h"
+#include "script/binding_support.h"
+#include "script/script.h"
+#include "ui/file_tree_view.h"
+#include "ui/output_view.h"
+
+#include <sol/sol.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace otter::script {
+
+namespace {
+
+// Lua strings are UTF-8. path(std::string) would use the ANSI code page on
+// Windows (and path.string() has the reverse problem), so every hop between a
+// Lua string and a filesystem::path goes through u8string.
+std::optional<std::filesystem::path> path_from_utf8(std::string_view text) {
+  try {
+    const auto *bytes = reinterpret_cast<const char8_t *>(text.data());
+    return std::filesystem::path(std::u8string(bytes, bytes + text.size()));
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
+
+std::optional<std::string> path_to_utf8(const std::filesystem::path &path) {
+  try {
+    const std::u8string text = path.u8string();
+    return std::string(reinterpret_cast<const char *>(text.data()),
+                       text.size());
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
+
+// Resolve one path argument: "" and non-strings are misuse (one warning).
+// A relative path joins the file-tree root — the base a script's file
+// references should be independent of — except for set_root, which reports a
+// path in the process's own coordinates (`from_cwd`).
+std::optional<std::filesystem::path> resolve_path(app::App *app,
+                                                  std::string_view where,
+                                                  sol::object value,
+                                                  bool from_cwd = false) {
+  if (app == nullptr)
+    return (log_.warning("{}: no editor session", where), std::nullopt);
+  const auto text = read_string(where, value);
+  if (!text)
+    return std::nullopt;
+  if (text->empty()) {
+    log_.warning("{}: path must not be empty", where);
+    return std::nullopt;
+  }
+  auto path = path_from_utf8(*text);
+  if (!path) {
+    log_.warning("{}: path is not representable", where);
+    return std::nullopt;
+  }
+  if (path->is_relative()) {
+    std::filesystem::path base;
+    if (from_cwd) {
+      std::error_code ec;
+      base = std::filesystem::current_path(ec);
+      if (ec) {
+        log_.warning("{}: cannot resolve a relative path", where);
+        return std::nullopt;
+      }
+    } else {
+      base = app->file_tree().root();
+      if (base.empty()) {
+        log_.warning("{}: no file tree root", where);
+        return std::nullopt;
+      }
+    }
+    *path = base / *path;
+  }
+  return path->lexically_normal();
+}
+
+// The panel every otter.filetree entry point drives; null + one warning when
+// the session has no view layer.
+ui::File_tree_view *file_tree_panel_for(app::App *app, std::string_view where) {
+  if (app == nullptr) {
+    log_.warning("{}: no editor session", where);
+    return nullptr;
+  }
+  ui::File_tree_view *panel = app->file_tree_panel();
+  if (panel == nullptr)
+    log_.warning("{}: no file tree panel", where);
+  return panel;
+}
+
+// Shared preamble of every path-driven panel entry point: resolve the panel,
+// then the path against the tree root. One helper keeps the lookup order and
+// its messages from drifting across reveal/open/expand/collapse.
+std::optional<std::pair<ui::File_tree_view *, std::filesystem::path>>
+resolve_panel_path(app::App *app, std::string_view where,
+                   sol::object path_obj) {
+  ui::File_tree_view *panel = file_tree_panel_for(app, where);
+  if (panel == nullptr)
+    return std::nullopt;
+  const auto path = resolve_path(app, where, path_obj);
+  if (!path)
+    return std::nullopt;
+  return std::make_pair(panel, *path);
+}
+
+// The log view every otter.output entry point drives; null + one warning when
+// the session has no view layer. output_panel() returns a reference, so only
+// the missing session can fail the lookup.
+ui::Output_view *output_panel_for(app::App *app, std::string_view where) {
+  if (app == nullptr) {
+    log_.warning("{}: no editor session", where);
+    return nullptr;
+  }
+  return &app->output_panel();
+}
+
+// Does the published fuzzy index belong to the current tree root? set_root
+// does not rebuild, so a stale index's relative paths would point into the
+// wrong tree. One predicate keeps search (empty) and ready (false) agreeing
+// when the readiness rule changes.
+bool index_matches_root(app::App &app) {
+  const auto root = app.file_tree().root();
+  file::Fuzzy_finder &finder = app.fuzzy_finder();
+  return !root.empty() && finder.root() == root && finder.has_index();
+}
+
+// Parse one set_icons VALUE: a glyph string or {glyph = string, style =
+// string?}. Malformed rows reject the whole table (the caller validates every
+// row before the panel applies any).
+bool read_icon_value(std::string_view key, sol::object value,
+                     ui::File_tree_view::Icon_override &out,
+                     std::string &error) {
+  out.key = std::string(key);
+  if (value.get_type() == sol::type::string) {
+    out.icon.glyph = value.as<std::string>();
+    out.style_given = false;
+  } else if (value.get_type() == sol::type::table) {
+    const sol::table spec = value.as<sol::table>();
+    const sol::object glyph = spec["glyph"];
+    if (!glyph.valid() || glyph.get_type() != sol::type::string) {
+      error = "icon '" + out.key + "' needs a glyph string";
+      return false;
+    }
+    out.icon.glyph = glyph.as<std::string>();
+    const sol::object style = spec["style"];
+    if (style.valid()) {
+      if (style.get_type() != sol::type::string) {
+        error = "icon '" + out.key + "' style must be a string";
+        return false;
+      }
+      out.icon.style = style.as<std::string>();
+      out.style_given = true;
+    }
+  } else {
+    error = "icon '" + out.key + "' must be a glyph string or table";
+    return false;
+  }
+  if (out.icon.glyph.empty()) {
+    error = "icon '" + out.key + "' needs a non-empty glyph";
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+
+Workspace_bindings::Workspace_bindings(ScriptEngine &engine,
+                                       std::vector<ApiEntry> *manifest)
+    : engine_(engine), manifest_(manifest) {}
+
+void Workspace_bindings::bind_all(sol::state &lua) {
+  // Closures capture the engine/App by pointer — never `this`.
+  ScriptEngine &engine = engine_;
+  std::vector<ApiEntry> *manifest = manifest_;
+  app::App *app = engine.app();
+
+  sol::table otter = lua["otter"].get_or_create<sol::table>();
+
+  // -- otter.filetree ---------------------------------------------------
+  sol::table filetree = otter["filetree"].get_or_create<sol::table>();
+
+  filetree.set_function("set_root", [app](sol::object path_obj) {
+    return guarded("otter.filetree.set_root", false, [&]() {
+      // Validate before touching the live tree: App::set_file_tree_root
+      // replaces the root with an empty tree on a bad path, which would
+      // destroy the current root for a call that reports failure.
+      const auto path =
+          resolve_path(app, "otter.filetree.set_root", path_obj, true);
+      if (!path)
+        return false;
+      std::error_code ec;
+      if (!std::filesystem::is_directory(*path, ec) || ec)
+        return warn_false("otter.filetree.set_root",
+                          "not a readable directory");
+      app->set_file_tree_root(*path);
+      // set_root reads the top level immediately; the refresh keeps the
+      // expanded/selection state coherent with the new root.
+      app->file_tree().refresh();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "filetree.set_root", "path:string", "boolean");
+
+  filetree.set_function("refresh", [app]() {
+    return guarded("otter.filetree.refresh", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.filetree.refresh", "no editor session");
+      app->file_tree().refresh();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "filetree.refresh", "", "boolean");
+
+  filetree.set_function("selected", [app]() -> std::string {
+    return guarded(
+        "otter.filetree.selected", std::string{}, [&]() -> std::string {
+          if (app == nullptr)
+            return {};
+          return path_to_utf8(app->file_tree().selected()).value_or("");
+        });
+  });
+  record_api_entry(manifest, "filetree.selected", "", "string");
+
+  filetree.set_function("reveal", [app](sol::object path_obj) {
+    return guarded("otter.filetree.reveal", false, [&]() {
+      const auto resolved =
+          resolve_panel_path(app, "otter.filetree.reveal", path_obj);
+      if (!resolved)
+        return false;
+      return resolved->first->reveal(resolved->second);
+    });
+  });
+  record_api_entry(manifest, "filetree.reveal", "path:string", "boolean");
+
+  filetree.set_function("open", [app](sol::object path_obj) {
+    return guarded("otter.filetree.open", false, [&]() {
+      const auto resolved =
+          resolve_panel_path(app, "otter.filetree.open", path_obj);
+      if (!resolved)
+        return false;
+      // A directory toggles inside the panel; a file goes through the
+      // session's unsaved/IO guard (open_path focuses the editor on success).
+      std::error_code ec;
+      if (std::filesystem::is_directory(resolved->second, ec) && !ec)
+        return resolved->first->toggle_path(resolved->second);
+      return app->open_path(resolved->second);
+    });
+  });
+  record_api_entry(manifest, "filetree.open", "path:string", "boolean");
+
+  filetree.set_function("expand", [app](sol::object path_obj) {
+    return guarded("otter.filetree.expand", false, [&]() {
+      const auto resolved =
+          resolve_panel_path(app, "otter.filetree.expand", path_obj);
+      if (!resolved)
+        return false;
+      return resolved->first->expand_path(resolved->second);
+    });
+  });
+  record_api_entry(manifest, "filetree.expand", "path:string", "boolean");
+
+  filetree.set_function("collapse", [app](sol::object path_obj) {
+    return guarded("otter.filetree.collapse", false, [&]() {
+      const auto resolved =
+          resolve_panel_path(app, "otter.filetree.collapse", path_obj);
+      if (!resolved)
+        return false;
+      return resolved->first->collapse_path(resolved->second);
+    });
+  });
+  record_api_entry(manifest, "filetree.collapse", "path:string", "boolean");
+
+  filetree.set_function("set_icons", [app](sol::object table_obj) {
+    return guarded("otter.filetree.set_icons", false, [&]() {
+      ui::File_tree_view *panel =
+          file_tree_panel_for(app, "otter.filetree.set_icons");
+      if (panel == nullptr)
+        return false;
+      if (table_obj.get_type() != sol::type::table)
+        return warn_false("otter.filetree.set_icons",
+                          "set_icons needs a table");
+      // Validate EVERY row first; the panel then applies the whole batch
+      // atomically, so one bad row leaves the previous map intact.
+      std::vector<ui::File_tree_view::Icon_override> rows;
+      std::string error;
+      for (const auto &entry : table_obj.as<sol::table>()) {
+        const sol::object key = entry.first;
+        if (key.get_type() != sol::type::string) {
+          return warn_false("otter.filetree.set_icons",
+                            "icon keys must be strings");
+        }
+        ui::File_tree_view::Icon_override row;
+        if (!read_icon_value(key.as<std::string>(), entry.second, row, error))
+          return warn_false("otter.filetree.set_icons", error);
+        rows.push_back(std::move(row));
+      }
+      if (!panel->set_icons(rows, &error))
+        return warn_false("otter.filetree.set_icons", error);
+      return true;
+    });
+  });
+  record_api_entry(manifest, "filetree.set_icons", "icons:table", "boolean");
+
+  // -- otter.file -------------------------------------------------------
+  sol::table file = otter["file"].get_or_create<sol::table>();
+
+  file.set_function("new", [app](sol::object path_obj) {
+    return guarded("otter.file.new", false, [&]() {
+      const auto path = resolve_path(app, "otter.file.new", path_obj);
+      if (!path)
+        return false;
+      return app->apply_file_new(*path, /*directory=*/false);
+    });
+  });
+  record_api_entry(manifest, "file.new", "path:string", "boolean");
+
+  file.set_function("rename", [app](sol::object old_obj, sol::object new_obj) {
+    return guarded("otter.file.rename", false, [&]() {
+      const auto old_path = resolve_path(app, "otter.file.rename", old_obj);
+      if (!old_path)
+        return false;
+      const auto new_path = resolve_path(app, "otter.file.rename", new_obj);
+      if (!new_path)
+        return false;
+      return app->apply_file_rename(*old_path, *new_path);
+    });
+  });
+  record_api_entry(manifest, "file.rename", "old:string, new:string",
+                   "boolean");
+
+  file.set_function("delete", [app](sol::object path_obj) {
+    return guarded("otter.file.delete", false, [&]() {
+      const auto path = resolve_path(app, "otter.file.delete", path_obj);
+      if (!path)
+        return false;
+      return app->apply_file_delete(*path);
+    });
+  });
+  record_api_entry(manifest, "file.delete", "path:string", "boolean");
+
+  file.set_function(
+      "copy", [app](sol::object source_obj, sol::object destination_obj) {
+        return guarded("otter.file.copy", false, [&]() {
+          const auto source = resolve_path(app, "otter.file.copy", source_obj);
+          if (!source)
+            return false;
+          const auto destination =
+              resolve_path(app, "otter.file.copy", destination_obj);
+          if (!destination)
+            return false;
+          return app->apply_file_copy(*source, *destination);
+        });
+      });
+  record_api_entry(manifest, "file.copy", "src:string, dst:string", "boolean");
+
+  file.set_function(
+      "move", [app](sol::object source_obj, sol::object destination_obj) {
+        return guarded("otter.file.move", false, [&]() {
+          const auto source = resolve_path(app, "otter.file.move", source_obj);
+          if (!source)
+            return false;
+          const auto destination =
+              resolve_path(app, "otter.file.move", destination_obj);
+          if (!destination)
+            return false;
+          return app->apply_file_move(*source, *destination);
+        });
+      });
+  record_api_entry(manifest, "file.move", "src:string, dst:string", "boolean");
+
+  file.set_function("current_path", [app]() -> std::string {
+    return guarded(
+        "otter.file.current_path", std::string{}, [&]() -> std::string {
+          if (app == nullptr)
+            return {};
+          const std::string narrow = app->session_path();
+          if (narrow.empty())
+            return {};
+          return path_to_utf8(std::filesystem::path(narrow)).value_or(narrow);
+        });
+  });
+  record_api_entry(manifest, "file.current_path", "", "string");
+
+  // -- otter.output -----------------------------------------------------
+  sol::table output = otter["output"].get_or_create<sol::table>();
+
+  output.set_function("append", [app](sol::object line_obj) {
+    return guarded("otter.output.append", false, [&]() {
+      // append_output is the public write path (it shows the panel on the
+      // first line); the lookup only enforces the session guard.
+      if (output_panel_for(app, "otter.output.append") == nullptr)
+        return false;
+      const auto line = read_string("otter.output.append", line_obj);
+      if (!line)
+        return false;
+      app->append_output(*line);
+      return true;
+    });
+  });
+  record_api_entry(manifest, "output.append", "line:string", "boolean");
+
+  output.set_function("clear", [app]() {
+    return guarded("otter.output.clear", false, [&]() {
+      ui::Output_view *panel = output_panel_for(app, "otter.output.clear");
+      if (panel == nullptr)
+        return false;
+      panel->clear();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "output.clear", "", "boolean");
+
+  output.set_function("scroll_to_top", [app]() {
+    return guarded("otter.output.scroll_to_top", false, [&]() {
+      ui::Output_view *panel =
+          output_panel_for(app, "otter.output.scroll_to_top");
+      if (panel == nullptr)
+        return false;
+      panel->scroll_to_top();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "output.scroll_to_top", "", "boolean");
+
+  output.set_function("scroll_to_bottom", [app]() {
+    return guarded("otter.output.scroll_to_bottom", false, [&]() {
+      ui::Output_view *panel =
+          output_panel_for(app, "otter.output.scroll_to_bottom");
+      if (panel == nullptr)
+        return false;
+      panel->scroll_to_bottom();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "output.scroll_to_bottom", "", "boolean");
+
+  // -- otter.fuzzy ------------------------------------------------------
+  sol::table fuzzy = otter["fuzzy"].get_or_create<sol::table>();
+
+  fuzzy.set_function("search", [view = sol::state_view(lua.lua_state()),
+                                app](sol::object query_obj,
+                                     sol::object max_obj) mutable {
+    return guarded("otter.fuzzy.search", view.create_table(), [&]() mutable {
+      sol::table out = view.create_table();
+      if (app == nullptr)
+        return out;
+      const auto query = read_string("otter.fuzzy.search", query_obj);
+      if (!query)
+        return out;
+      std::size_t max_results = 50;
+      if (max_obj.valid()) {
+        if (max_obj.get_type() != sol::type::number) {
+          log_.warning("otter.fuzzy.search: max_results must be a "
+                       "number");
+          return out;
+        }
+        const double raw = max_obj.as<double>();
+        if (!std::isfinite(raw) || raw < 0.0) {
+          log_.warning("otter.fuzzy.search: max_results must be "
+                       "non-negative");
+          return out;
+        }
+        max_results = static_cast<std::size_t>(std::min(raw, 1000.0));
+      }
+      // Never block: a stale index (set_root does not rebuild it) or an
+      // unready one is an empty answer.
+      if (!index_matches_root(*app))
+        return out;
+      file::Fuzzy_finder &finder = app->fuzzy_finder();
+      for (const file::Fuzzy_match &hit :
+           finder.search(*query, max_results,
+                         /*want_positions=*/false)) {
+        sol::table row = view.create_table();
+        row["path"] = hit.path;
+        row["score"] = hit.score;
+        out.add(row);
+      }
+      return out;
+    });
+  });
+  record_api_entry(manifest, "fuzzy.search",
+                   "query:string, max_results:number?", "table");
+
+  fuzzy.set_function("ready", [app]() {
+    return guarded("otter.fuzzy.ready", false, [&]() {
+      if (app == nullptr)
+        return false;
+      return index_matches_root(*app) && !app->fuzzy_finder().building();
+    });
+  });
+  record_api_entry(manifest, "fuzzy.ready", "", "boolean");
+
+  fuzzy.set_function("rebuild", [app]() {
+    return guarded("otter.fuzzy.rebuild", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.fuzzy.rebuild", "no editor session");
+      const auto root = app->file_tree().root();
+      if (root.empty())
+        return warn_false("otter.fuzzy.rebuild", "no file tree root");
+      app->fuzzy_finder().rebuild_index(root);
+      return true;
+    });
+  });
+  record_api_entry(manifest, "fuzzy.rebuild", "", "boolean");
+}
+
+} // namespace otter::script

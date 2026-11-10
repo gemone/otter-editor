@@ -1136,6 +1136,23 @@ TEST_CASE("api manifest lists the batch A3 entries") {
   CHECK(has("editor.caret"));
   CHECK(has("editor.selection"));
   CHECK(has("editor.mode"));
+  // The view-control surface (panel/layout/editor wrap).
+  CHECK(has("panel.focus"));
+  CHECK(has("panel.focused"));
+  CHECK(has("panel.list"));
+  CHECK(has("panel.kind"));
+  CHECK(has("panel.show"));
+  CHECK(has("panel.hide"));
+  CHECK(has("panel.visible"));
+  CHECK(has("panel.bind"));
+  CHECK(has("layout.set"));
+  CHECK(has("layout.toggle"));
+  CHECK(has("layout.show"));
+  CHECK(has("layout.hide"));
+  CHECK(has("layout.resize"));
+  CHECK(has("layout.panels"));
+  CHECK(has("editor.set_wrap"));
+  CHECK(has("editor.wrap"));
   CHECK(has("hook.add"));
   CHECK(has("hook.remove"));
   CHECK(has("hook.clear"));

@@ -27,6 +27,17 @@ enum class Error_code {
   rename_failed,
   no_path,
   invalid_stream,
+  // File-tree operations (operations.h). The UI prints message(error), so
+  // each of these reads as a sentence on the status bar.
+  already_exists,
+  not_found,
+  not_a_file,      // a file operation met a directory
+  not_a_directory, // a directory operation met a file
+  not_empty,       // remove_directory refuses non-empty directories
+  invalid_path,    // empty path
+  create_failed,
+  remove_failed,
+  copy_failed,
 };
 
 struct Error {

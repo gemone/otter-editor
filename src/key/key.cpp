@@ -54,6 +54,10 @@ constexpr SpecialName kSpecials[] = {
     {"wheel-down", kMouseWheelDown},
     {"mouse-wheel-up", kMouseWheelUp},
     {"mouse-wheel-down", kMouseWheelDown},
+    {"mouse-release", kMouseRelease},
+    {"scrollbar-vertical", kScrollbarVertical},
+    {"scrollbar-horizontal", kScrollbarHorizontal},
+    {"scrollbar-drag", kScrollbarDrag},
 };
 
 std::uint32_t code_key(std::string_view name) {

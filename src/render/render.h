@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "render/style.h"
 #include "sdl/sdl.h"
 
 namespace otter::log {
@@ -27,6 +28,12 @@ template <class T> using Result = std::expected<T, Error>;
 struct Color {
   std::uint8_t r, g, b, a;
 };
+
+// The one Style -> Color conversion every chrome surface uses; duplicating
+// the {s.r, s.g, s.b, s.a} literal is how the panels drifted apart before.
+inline Color color_of(const Style &style) {
+  return {style.r, style.g, style.b, style.a};
+}
 
 class Backend {
 public:

@@ -10,6 +10,8 @@
 #include "script/property_bindings.h"
 #include "script/rule_bindings.h"
 #include "script/ts_bindings.h"
+#include "script/view_bindings.h"
+#include "script/workspace_bindings.h"
 
 namespace otter::script {
 
@@ -32,6 +34,8 @@ void ApiBindings::bind_all(LuaState &state) {
   Language_bindings(engine_, &manifest_).bind_all(lua);
   Ts_bindings(engine_, &manifest_).bind_all(lua);
   Misc_bindings(engine_, &manifest_).bind_all(lua);
+  View_bindings(engine_, &manifest_).bind_all(lua);
+  Workspace_bindings(engine_, &manifest_).bind_all(lua);
   Legacy_bindings(engine_, &manifest_).bind_all(lua);
 }
 

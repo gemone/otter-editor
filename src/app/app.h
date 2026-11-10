@@ -5,7 +5,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,16 +21,23 @@
 #include "editor/editor.h"
 #include "editor/viewport.h"
 #include "file/file.h"
+#include "file/fuzzy.h"
+#include "file/tree.h"
+#include "file/watcher.h"
 #include "history/anchor.h"
 #include "keymap/keymap.h"
 #include "keymap/state.h"
 #include "lsp/completion.h"
 #include "lsp/lsp_manager.h"
 #include "lsp/position.h"
+#include "render/render.h"
 #include "render/theme.h"
 #include "script/result.h"
 #include "sdl/sdl.h"
 #include "syntax/syntax.h"
+#include "ui/focus_manager.h"
+#include "ui/layout.h"
+#include "ui/scrollbar.h"
 
 namespace otter::log {
 class Logger;
@@ -42,7 +51,32 @@ namespace otter::script {
 class ScriptEngine;
 }
 
+namespace otter::ui {
+class Editor_view;
+class File_tree_view;
+class Output_view;
+} // namespace otter::ui
+
 namespace otter::app {
+
+// The client size the shell opens (and the headless tests drive). One source
+// of truth: a test targeting the overlay scrollbar strips derives its pointer
+// position from these, so changing the window size does not silently aim at
+// the wrong pixel.
+inline constexpr int kWindowWidth = 1280;
+inline constexpr int kWindowHeight = 720;
+// Status bar strip height. The content area ends here; the headless layout
+// helpers also use it to derive the fallback bounds before a window exists.
+inline constexpr float kStatusBarHeight = 24.0f;
+
+// The C++ default panel tree: file sidebar 1 / main column 4, and within the
+// main column the editor 3 / output 1 (the editor keeps 75% of the main
+// column while output is visible). The sidebar leaf is VISIBLE by default
+// (the editor keeps 80% of the content width); callers that need a full-width
+// editor hide it through set_panel_visible (the Lua otter.panel API). A hidden
+// leaf reserves no space, so with the default-hidden output the editor fills
+// the whole main column.
+ui::Layout_node make_default_panel_layout();
 
 class App {
   static const otter::log::Logger log_;
@@ -63,10 +97,132 @@ public:
   // would be discarded or the file is unreadable.
   bool load_file(const std::string &path);
 
+  // -- open-document watching (test seams) --------------------------------
+  // The watcher services events from the main loop, but the policy is a
+  // pure function of (event, monotonic time) so tests can drive it without
+  // real I/O. handle_watch_event applies self-write suppression and queues
+  // the event through the 150 ms trailing debounce; watch_events_due drains
+  // due entries through the policy and returns whether a redraw is due.
+  void handle_watch_event(const file::Watch_event &event, std::uint64_t now_ms);
+  bool watch_events_due(std::uint64_t now_ms);
+  // Record a completed save for self-write suppression (events for this
+  // path inside the 500 ms window are ignored).
+  void note_save_for_watch(const std::string &path, std::uint64_t now_ms);
+  // The session's path ("" after the open file was deleted on disk).
+  const std::string &session_path() const { return session_.path(); }
+
   // Text state (status display and tests read through these).
   document::Document &document() { return doc_; }
   editor::Editor &editor() { return editor_; }
   editor::Viewport &viewport() { return viewport_; }
+  // The editor body content; tests and the shell query its scrollbar hit test
+  // and geometry. It owns no document state of its own.
+  ui::Editor_view &editor_panel() { return *editor_view_; }
+  // The file sidebar's model (the content widget is a view over it). Tests and
+  // the future Lua binding re-root it; set_root reads the top level
+  // immediately and a missing/unreadable path leaves the tree empty.
+  file::Tree &file_tree() { return file_tree_; }
+  void set_file_tree_root(const std::filesystem::path &path);
+
+  // -- file operations (tree prompt handlers + otter.file) -----------------
+  // The shared operation bodies: each refreshes the tree (and selects what it
+  // produced), keeps the session plus watcher coherent when they touched the
+  // open document, and returns false with file::message in the status notice
+  // on failure. No prompting — the Lua caller owns its own UX.
+  bool apply_file_new(const std::filesystem::path &target, bool directory);
+  bool apply_file_rename(const std::filesystem::path &old_path,
+                         const std::filesystem::path &new_path);
+  bool apply_file_delete(const std::filesystem::path &target);
+  bool apply_file_copy(const std::filesystem::path &source,
+                       const std::filesystem::path &destination);
+  bool apply_file_move(const std::filesystem::path &source,
+                       const std::filesystem::path &destination);
+  // The output log content (otter.output's target). append_output is the
+  // public write path: it appends and, the first time output appears while the
+  // panel is hidden, shows the panel without stealing focus.
+  ui::Output_view &output_panel();
+  void append_output(std::string line);
+  // The file sidebar content (otter.filetree's target). The model above is the
+  // data; this is the widget the Lua binding drives (reveal, expand, icons).
+  ui::File_tree_view *file_tree_panel() { return file_tree_view_; }
+  const ui::File_tree_view *file_tree_panel() const { return file_tree_view_; }
+  // The watcher's registered key (absolute, normalized); "" when nothing is
+  // watched or the platform has no watcher. A test seam for retargeting.
+  const std::string &watched_path() const { return watched_path_; }
+  // Open a FILE path through the session's unsaved/IO guard and hand the
+  // keyboard to the editor on success. The tree panel's activate callback and
+  // otter.filetree.open share this one body.
+  bool open_path(const std::filesystem::path &path);
+  // The panel registry: focus cycling and panel key layers. Exposed so tests
+  // and the shell can show/hide panels without a friend declaration.
+  ui::Focus_manager &focus_manager() { return focus_manager_; }
+  // Show/hide a panel through the App so focus stays consistent: hiding the
+  // focused panel moves focus to the next visible one (and the change hook
+  // re-syncs SDL text input). Returns false for an unknown id. The shell,
+  // tests and the view-control bindings use this instead of poking
+  // Panel::set_visible directly, so no caller can leave focus on a hidden
+  // panel. Inline because the visibility bookkeeping is cheap and the view
+  // binders call it without needing a friend declaration.
+  bool set_panel_visible(std::string_view id, bool visible) {
+    ui::Panel *panel = focus_manager_.find(id);
+    if (panel == nullptr)
+      return false;
+    if (panel->visible() == visible)
+      return true;
+    panel->set_visible(visible);
+    // A hide drops the rect immediately: until the geometry pass recomputes,
+    // the panel is not on screen, so a pointer hit must not land on its stale
+    // slot (a hide and a click can share one event drain).
+    if (!visible)
+      panel->set_rect({});
+    // Visibility is a Focus_manager-private concern: hiding the FOCUSED panel
+    // has to move focus (and fire the change hook) in one step. Showing a
+    // panel never steals focus.
+    if (!visible && focus_manager_.focus() == panel)
+      focus_manager_.sync_focus_after_visibility_change();
+    // A mid-event toggle happens after this frame's geometry pass: re-derive
+    // the rectangles now (so a Lua query sees the new split) and flag the
+    // run loop for the full metrics pass before the next draw.
+    layout_dirty_ = true;
+    recompute_layout_rects();
+    return true;
+  }
+
+  // -- panel layout (otter.layout) ------------------------------------------
+  // The tree the App drives. otter.layout.set replaces it wholesale and the
+  // helpers keep the derived rectangles coherent; a failed parse never
+  // reaches here.
+  ui::Layout_node &panel_layout() { return panel_layout_; }
+  const ui::Layout_node &panel_layout() const { return panel_layout_; }
+
+  // Replace the tree (the caller validated every leaf), re-derive the rects
+  // immediately when the geometry is known, and keep focus untouched.
+  void set_panel_layout(ui::Layout_node layout) {
+    panel_layout_ = std::move(layout);
+    layout_dirty_ = true;
+    recompute_layout_rects();
+  }
+
+  // Resize one leaf's share of its direct parent (the Layout_node contract;
+  // false for an unknown id or a ratio outside the allowed band).
+  bool resize_panel(std::string_view id, float ratio) {
+    if (!panel_layout_.set_panel_ratio(id, ratio))
+      return false;
+    layout_dirty_ = true;
+    recompute_layout_rects();
+    return true;
+  }
+
+  // Current rects in focus-cycle order (every registered panel; a hidden one
+  // carries an empty rect). This is the data behind otter.layout.panels().
+  std::vector<ui::Panel_rect> panel_rects() const {
+    std::vector<ui::Panel_rect> out;
+    out.reserve(focus_manager_.all_panels().size());
+    for (ui::Panel *panel : focus_manager_.all_panels())
+      out.push_back(ui::Panel_rect{std::string(panel->id()), panel->rect()});
+    return out;
+  }
+
   // IME composition text currently drawn at the primary caret (empty when
   // no composition is active); it never enters the document. The cursor is
   // its byte offset (the hidden char->byte conversion, observable here).
@@ -89,6 +245,22 @@ public:
   std::string hover_popup_text() const {
     return hover_panel_ ? hover_panel_->text : std::string{};
   }
+  // Fuzzy finder popup state (tests assert the redirect + ranking pipeline
+  // without a window). The finder itself is exposed so tests can seed an
+  // index and poll index_ready().
+  bool fuzzy_popup_open() const { return fuzzy_.has_value(); }
+  std::size_t fuzzy_popup_size() const {
+    return fuzzy_ ? fuzzy_->results.size() : 0;
+  }
+  std::string fuzzy_popup_query() const {
+    return fuzzy_ ? fuzzy_->query : std::string{};
+  }
+  std::string fuzzy_popup_selected_path() const {
+    if (!fuzzy_ || fuzzy_->selected >= fuzzy_->results.size())
+      return {};
+    return fuzzy_->results[fuzzy_->selected].path;
+  }
+  file::Fuzzy_finder &fuzzy_finder() { return fuzzy_finder_; }
   // The statusline the last drawn frame used (empty = the built-in
   // segments drew). Tests assert the slot's fit/truncation through it.
   const std::string &drawn_statusline() const { return drawn_statusline_; }
@@ -126,6 +298,8 @@ public:
   void show_status_notice(std::string text) {
     status_notice_ = std::move(text);
   }
+  // The current notice (tests assert operation failures land here).
+  const std::string &status_notice() const { return status_notice_; }
   using Mx_filter = std::function<std::vector<const command::Command *>(
       const std::string &, std::vector<const command::Command *>)>;
   void set_mx_filter(Mx_filter f) { mx_filter_ = std::move(f); }
@@ -143,15 +317,19 @@ public:
   const keymap::Keymap *pending_owner() const;
 
 private:
-  // Window layout: the content area (gutter + text) between the top
-  // margin and the status bar. Recomputed each loop iteration, before
-  // events, so clicks and rendering share one geometry.
+  // Derived window geometry: the status bar's top edge plus the visible
+  // leaves in paint order. Recomputed each loop iteration, before events,
+  // so clicks and rendering share one geometry. The per-panel rectangles
+  // live on the panels themselves (Panel::rect); this list only fixes IDs
+  // to a paint order.
   struct Layout {
-    float gutter_width = 0.0f; // line-number gutter, [0, gutter_width)
-    float content_top = 0.0f;  // first text row's y
-    float content_bottom = 0.0f;
     float status_top = 0.0f; // status bar's top y
-    float text_left = 0.0f;  // first text column's x (gutter + margin)
+    // Visible leaves from the layout tree, in paint order (first painted
+    // first). Hidden panels are absent and get an empty rect.
+    std::vector<ui::Panel_rect> panels;
+    // 1px seams between adjacent visible panels, derived by the same
+    // placement pass that produced `panels` (so they cannot drift apart).
+    std::vector<ui::Rect> separators;
   };
 
   void handle_event(const sdl::Event &event);
@@ -169,6 +347,45 @@ private:
   bool emit_script_hook(std::string_view name, const std::string &arg);
   void draw();
   void update_geometry();
+  // Re-derive layout_.panels and every panel's rect from the current tree and
+  // visibility (hidden panels get an empty rect so a stale slot is never
+  // clickable). update_geometry sets the content bounds first and then runs
+  // the metrics pass; the layout helpers call it between frames so a Lua
+  // query observes the new split immediately.
+  void recompute_layout_rects() {
+    // Before the first geometry pass (no window yet) the client size is not
+    // known; derive the rects from the shell's nominal size so a Lua query
+    // still observes the split. The run loop overwrites both with the real
+    // window size on its first pass.
+    float width = layout_width_;
+    float height = layout_.status_top;
+    if (width <= 0.0f) {
+      width = static_cast<float>(kWindowWidth);
+      height = static_cast<float>(kWindowHeight) - kStatusBarHeight;
+    }
+    const ui::Rect bounds{0.0f, 0.0f, width, height};
+    const ui::Layout_node::Visible visible = [this](std::string_view id) {
+      const ui::Panel *panel = focus_manager_.find(id);
+      return panel != nullptr && panel->visible();
+    };
+    for (ui::Panel *panel : focus_manager_.all_panels())
+      panel->set_rect({});
+    panel_layout_.compute_panels(bounds, visible, layout_.panels);
+    // Same call site as the rects: clicks, Lua queries and paint all read one
+    // geometry, so a mid-frame visibility/ratio change can never leave a seam
+    // through empty space.
+    panel_layout_.separators(bounds, visible, layout_.separators);
+    for (const ui::Panel_rect &entry : layout_.panels)
+      if (ui::Panel *panel = focus_manager_.find(entry.id))
+        panel->set_rect(entry.rect);
+  }
+  // The topmost visible panel whose rect contains the point, or nullptr.
+  // Iterates the layout's paint-ordered list in reverse (last painted is
+  // topmost), so overlapping panels resolve exactly as they render.
+  ui::Panel *panel_at(float x, float y) const;
+  // Drops any in-progress scrollbar drag (off-bar press, pointer leave, and
+  // the scrollbar_release command).
+  void end_scrollbar_drag();
   // Pixel position -> byte offset of the caret position under it (the
   // shared math behind clicks, double/triple picks and drag motion).
   std::size_t byte_at(float x, float y);
@@ -189,10 +406,31 @@ private:
   // (no state, or an insert-policy state); swallow and redirect policies
   // already own their text.
   bool text_would_insert() const;
+  // A non-editor panel owns the keyboard (and the echo line does not):
+  // printable keys never reach the document and SDL text input/IME is off.
+  bool panel_owns_keyboard() const;
+  // The focused panel that owns the keyboard, or nullptr when the editor is
+  // focused, nothing is focused, or the echo line holds the keyboard.
+  ui::Panel *keyboard_panel() const;
+  // The focused panel when it is the file tree (the list commands' guard),
+  // else nullptr: every list command no-ops outside the sidebar.
+  ui::File_tree_view *focused_file_tree() const;
+  // Feed one dispatch layer with the shared prefix/match/pending semantics.
+  // The owner names record which registry a pending sequence must re-resolve
+  // through. True when the layer consumed the key, false on not_found so the
+  // next layer can try.
+  bool feed_layer(const key::Key &k, keymap::Keymap &layer,
+                  std::string_view owner_mode = {},
+                  std::string_view owner_state = {},
+                  std::string_view owner_panel = {});
   // Run a command: execute + post-hooks (pending consistency, view).
   void execute(command::CommandId id);
   // The keymap a pending sequence lives in (nullptr = stale source).
   keymap::Keymap *pending_keymap();
+  // The live layer a recorded pending owner re-resolves to, or nullptr when
+  // its mode/state/panel no longer names the same object or the sequence has
+  // ended. Shared by pending_keymap() and pending_owner().
+  const keymap::Keymap *resolved_pending_owner() const;
   void cancel_pending();
   // Pending timeout + which-key visibility; true when something changed
   // and a redraw is due.
@@ -225,6 +463,14 @@ private:
   // back atomically. Failures land in the status bar, not dialogs.
   void save_file();
   void save_file_as(const std::string &path);
+  // Point the watcher at the open document's path (unwatch old, watch new).
+  // Lazily creates the backend on the first successful open; a platform
+  // without a watcher simply keeps watcher_ null.
+  void retarget_watch(const std::string &path);
+  // Drop the current registration and any queued events (open doc deleted).
+  void clear_watch();
+  // The policy for one debounced event; true when the UI changed.
+  bool apply_watch_event(const file::Watch_event &event);
   // Background save: the document is snapshotted on this thread, a worker
   // writes + hashes it. The buffer stays editable; open/save/quit wait.
   struct Save_outcome {
@@ -268,11 +514,39 @@ private:
   void clear_preedit();
 
   Layout layout_;
-  // Lines the gutter can number with its current digit count; grows only
-  // (crossing 9->10, 99->100 widens it once, it never narrows back).
-  std::size_t gutter_capacity_ = 9;
+  // Set when panel visibility changes mid-frame (after update_geometry ran);
+  // the run loop recomputes the rects before the next draw so a toggle never
+  // paints one frame of stale geometry.
+  bool layout_dirty_ = false;
+  // The content width the last geometry pass used. The inline layout helpers
+  // re-derive rectangles between frames without reaching the window.
+  float layout_width_ = 0.0f;
+
+  // The panel tree App drives: the value of make_default_panel_layout() (the
+  // sidebar is visible by default there). Named apart from `layout_`, the
+  // derived geometry above.
+  ui::Layout_node panel_layout_ = make_default_panel_layout();
 
   file::File_session session_;
+  // Open-document watcher (null until the first successful open, or on a
+  // platform without one). watched_path_ is the absolute key of the file
+  // currently registered; pending_watch_ is the App-owned trailing
+  // debounce (path key -> last event + due time).
+  std::unique_ptr<file::File_watcher> watcher_;
+  std::string watched_path_;
+  struct Pending_watch_event {
+    file::Watch_event event;
+    std::uint64_t due_ms = 0;
+  };
+  std::map<std::string, Pending_watch_event> pending_watch_;
+  // Self-write suppression: the saved path and the monotonic time the
+  // save completed. Events for it inside kWatchSelfWriteMs are our own.
+  std::string last_save_path_;
+  std::uint64_t last_save_ms_ = 0;
+  bool watch_degraded_seen_ = false;
+  // Throttles polling-backend polls to kWatchPollMs (native backends are
+  // drained every iteration).
+  std::uint64_t last_watch_poll_ms_ = 0;
   // At or above this size the file opens as a mapped streaming skeleton.
   // 1 MiB keeps the 1/2/4 MiB experience on one line: the heap read+copy
   // path costs ~17-27 ms while the mapped path opens in microseconds.
@@ -321,11 +595,6 @@ private:
   // wheel_y; whole lines scroll, the remainder persists across events
   // (never clear it between events or slow trackpad scrolls stall).
   float pending_scroll_ = 0.0f;
-  // Caret prefix-width cache: valid while the caret sits at the same
-  // (line, byte) pair.
-  std::size_t caret_line_ = static_cast<std::size_t>(-1);
-  std::size_t caret_byte_ = 0;
-  float caret_width_ = 0.0f;
   // Mergeable hook edges (ruling 4: argument-less, once per frame —
   // App::draw queues, the engine's tick fires). Each keeps the previous
   // frame's value to detect change.
@@ -347,6 +616,14 @@ private:
   // entries (<mouse-left>, ctrl-<mouse-left>, <mouse-drag>, ...) whose
   // commands read this instead of taking an argument.
   std::size_t mouse_byte_ = 0;
+  // Scrollbar drag state: the pointer the bar commands read (a press stores
+  // it, motion refreshes it). App owns and routes the axis below; the panel
+  // mirrors it for drawing.
+  float pointer_x_ = 0.0f;
+  float pointer_y_ = 0.0f;
+  // Active bar axis (none when no drag): the bar commands read and write it,
+  // and motion routes on it.
+  ui::Scroll_axis dragging_axis_ = ui::Scroll_axis::none;
 
   // -- keymap state --------------------------------------------------------
   // The script engine: owns the Lua state, the registries and the
@@ -368,6 +645,11 @@ private:
   keymap::Keymap *pending_owner_ = nullptr;
   std::string pending_owner_mode_;
   std::string pending_owner_state_;
+  // Panel owner: the id of the panel whose key layer started the pending
+  // sequence ("" when the owner is base or another non-panel layer). Like
+  // the mode/state names, it re-resolves by id so a replaced layer is
+  // invalidated instead of leaving a dangling pointer.
+  std::string pending_owner_panel_;
   // One-shot: the next text_input dies because its key_down was consumed
   // by the keymap layer (a sequence that matched or died, or a bound bare
   // printable). Real SDL pairs every printable press with a text_input —
@@ -402,6 +684,110 @@ private:
   Mx_filter mx_filter_;
   void mx_refilter();
 
+  // -- prompt / confirm dialogs --------------------------------------------
+  // Both reuse the M-x machinery: a keymap::state::State with the redirect
+  // text policy ("prompt" edits a line, "confirm" is yes/no). One redirect
+  // state owns the keyboard ahead of every panel layer, so the dialog stays
+  // typable while a non-editor panel holds focus. The two STATE NAMES keep
+  // the keymaps minimal; this storage and draw_dialog() are shared.
+  //
+  // Lifecycle: submit/yes move the optional out and reset it BEFORE
+  // switch_state_back(), so the state's on_exit only routes the cancel/no
+  // callback for a dialog that is still open (Esc, C-g, a focus click).
+  struct Prompt {
+    std::string title;
+    std::string buffer;    // UTF-8
+    std::size_t caret = 0; // byte offset into buffer
+    std::function<void(const std::string &)> submit;
+    std::function<void()> cancel;
+  };
+  struct Confirm {
+    std::string message;
+    bool default_yes = false; // [Y/n] vs [y/N]
+    std::function<void()> yes;
+    std::function<void()> no;
+  };
+  std::optional<Prompt> prompt_;
+  std::optional<Confirm> confirm_;
+
+  // -- fuzzy file finder ----------------------------------------------------
+  // A third redirect surface: the "fuzzy" state owns typing (like M-x and the
+  // prompt), the popup draws a query line plus the ranked paths. Opening it
+  // supersedes an open prompt/confirm (and vice versa), so at most one of the
+  // three optionals is ever set.
+  struct Fuzzy_popup {
+    std::string query;
+    std::size_t caret = 0; // byte offset into query
+    std::vector<file::Fuzzy_match> results;
+    std::size_t selected = 0;
+    std::filesystem::path root;   // root the results belong to
+    std::uint64_t index_seen = 0; // index_ready() at the last refilter
+    // The state active before the finder opened ("" = none). Accept exits to
+    // THIS state, captured at open: load_file runs mode/open hooks that may
+    // switch states, and switch_back() would then return into an emptied
+    // "fuzzy" surface instead of the state the user actually came from.
+    std::string return_state;
+  };
+  std::optional<Fuzzy_popup> fuzzy_;
+  // The index model. Declared next to file_tree_ so the destructor can stop
+  // its worker alongside the other background jobs.
+  file::Fuzzy_finder fuzzy_finder_;
+  void open_fuzzy();
+  void fuzzy_refilter();
+  void fuzzy_accept_selected();
+  // The full-width band above the status bar: query line + up to 10 rows.
+  void draw_fuzzy(float line_h);
+
+  void open_prompt(Prompt prompt);
+  void open_confirm(Confirm confirm);
+  // One keyboard-owning redirect surface (M-x, prompt, confirm, fuzzy) may be
+  // open at a time. Opening a new one supersedes the old; clear the old state
+  // FIRST so switch_to() records "" as its return target. Otherwise
+  // switch_state_back() would later re-enter the emptied surface and its Esc
+  // would ping-pong between the two.
+  void clear_superseded_redirect(std::string_view target);
+  // One chrome grey for every 1px seam and band edge: resolves panel.separator
+  // (kSeparator when a theme omits it) so the surfaces cannot drift apart.
+  render::Color separator_color() const;
+  // Shared full-width band scaffold above the status bar: fill plus the top
+  // separator. Returns the band's top y, clamped into the viewport.
+  float draw_band(float height);
+  // Shared one-line editable field: `prefix` then `text` with the IME preedit
+  // spliced at the byte-offset caret, plus the caret bar and text-input area
+  // anchored at that offset. Used by the prompt and the fuzzy query line.
+  void draw_edit_line(float x, float y, float line_h, std::string_view prefix,
+                      std::string_view text, std::size_t caret);
+  // The band above the status bar: label + buffer + caret (prompt) or the
+  // message + [y/N] (confirm).
+  void draw_dialog(float line_h);
+
+  // -- file operations (tree panel commands) -------------------------------
+  // The default target is the focused tree selection, else the open document.
+  // The prompt is prefilled from that target: the base directory for a new
+  // entry, the current name to rename, the current path to copy/move.
+  void start_file_new(bool directory);
+  void start_file_rename();
+  void start_file_delete();
+  void start_file_copy(bool move);
+  // The focused tree's selected path, else the open document's path.
+  std::optional<std::filesystem::path> file_selection() const;
+  // True when `path` names the open document. Compared by file identity, so a
+  // relative session path still matches an absolute panel path; falls back to
+  // a lexical compare of the absolute forms when the target is already gone.
+  bool open_document_is(const std::filesystem::path &path) const;
+  // The directory an operation applies in: the selected directory itself, the
+  // selected file's parent, the open document's parent, or the tree root.
+  // Null when there is neither a selection, a document nor a valid tree root.
+  std::optional<std::filesystem::path> file_base_dir() const;
+  // Resolve a prompt buffer against `base`: an absolute path is taken as-is,
+  // a relative one is joined to the base. Empty buffer -> empty optional.
+  static std::optional<std::filesystem::path>
+  resolve_typed_path(const std::filesystem::path &base,
+                     const std::string &typed);
+  // Refresh the tree (whole-tree; a create/rename/delete can touch any
+  // expanded node) and select the path an operation produced.
+  void refresh_tree_after_operation(const std::filesystem::path &select);
+
   // SDL starts with the App (the event queue exists before run() so tests
   // can push synthetic events ahead of it); the window and backend are
   // created in run(). A failed SDL init is kept here and reported by run(),
@@ -416,6 +802,27 @@ private:
   document::Document doc_;
   editor::Editor editor_{doc_};
   editor::Viewport viewport_{doc_};
+  // The sidebar model. Declared BEFORE the panel registry: the registered
+  // file tree panel borrows it, so the panel (destroyed with focus_manager_
+  // first) never outlives the tree.
+  file::Tree file_tree_;
+  // The view layer owns the editor body and the file-tree/output content;
+  // each is hosted by a registered Panel owned by focus_manager_. Declared
+  // AFTER the state they reference (doc_/editor_/viewport_/file_tree_) so the
+  // panels (and their widgets) are destroyed first. The container pointers
+  // drive slot operations (rect/visibility/focus); the view pointers are the
+  // content APIs above, resolved once at construction.
+  ui::Focus_manager focus_manager_;
+  ui::Panel *editor_container_ = nullptr;
+  ui::Panel *file_tree_container_ = nullptr;
+  ui::Panel *output_container_ = nullptr;
+  ui::Editor_view *editor_view_ = nullptr;
+  ui::File_tree_view *file_tree_view_ = nullptr;
+  ui::Output_view *output_view_ = nullptr;
+  // One-shot auto-reveal latch. Output arriving while the log has never been
+  // shown reveals it; after that (or after any user toggle) new lines must not
+  // undo an explicit hide.
+  bool output_auto_shown_ = false;
   syntax::Syntax_engine syntax_;
   // Language servers: opened documents are synced on every edit and the
   // main loop polls for diagnostics.

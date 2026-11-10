@@ -360,6 +360,26 @@ void define_mode(ScriptEngine &engine, const std::string &name,
 
 } // namespace
 
+// The one shared flatten entry point for binders outside this file
+// (otter.panel.bind installs into a panel key layer). The anonymous-namespace
+// `flatten` above stays the implementation; the empty prefix starts a fresh
+// (non-nested) table. The single-row {seq=..., command=...} form that
+// otter.keymap.bind also accepts is handled here: `flatten` would read those
+// fields as key names.
+void flatten_bindings(app::App &app, ScriptEngine &engine, sol::table table,
+                      keymap::Keymap &km) {
+  if (table["seq"].valid() && table["command"].valid()) {
+    auto bound = km.bind(
+        must_parse_seq(table.get<std::string>("seq"), &engine.aliases()),
+        resolve_command(app, engine, table["command"], "bind"));
+    if (!bound)
+      throw std::invalid_argument(keymap::message(bound.error()));
+    return;
+  }
+  key::KeySequence prefix;
+  flatten(app, engine, table, prefix, km);
+}
+
 // ------------------------------------------------------------------
 // The binder pass: one Legacy_bindings call binds the legacy otter.*
 // tables. Closures capture the engine (by pointer), the App pointer

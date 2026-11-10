@@ -73,6 +73,14 @@ inline constexpr std::uint32_t kMouseDrag = kMouseBase | 4;
 // One wheel notch (the app folds fractional trackpad motion first).
 inline constexpr std::uint32_t kMouseWheelUp = kMouseBase | 5;
 inline constexpr std::uint32_t kMouseWheelDown = kMouseBase | 6;
+// Scrollbar gestures share this space: the App hit-tests the overlay bars
+// on a press and dispatches the bar's pseudo key instead of <mouse-left>.
+// A press enters the bar; motion while dragging becomes <scrollbar-drag>;
+// the button release is its own event (<mouse-release>).
+inline constexpr std::uint32_t kMouseRelease = kMouseBase | 7;
+inline constexpr std::uint32_t kScrollbarVertical = kMouseBase | 8;
+inline constexpr std::uint32_t kScrollbarHorizontal = kMouseBase | 9;
+inline constexpr std::uint32_t kScrollbarDrag = kMouseBase | 10;
 
 inline constexpr bool is_modifier_key(std::uint32_t code) {
   switch (code) {

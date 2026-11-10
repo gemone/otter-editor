@@ -161,3 +161,26 @@ TEST_CASE("wheel notches are keymap keys") {
   CHECK(otter::key::format_key(key_of("shift-<wheel-up>")) ==
         "shift-<wheel-up>");
 }
+
+TEST_CASE("scrollbar and release pseudo keys parse and format") {
+  struct Case {
+    const char *name;
+    std::uint32_t code;
+  };
+  const Case cases[] = {
+      {"<mouse-release>", otter::key::kMouseRelease},
+      {"<scrollbar-vertical>", otter::key::kScrollbarVertical},
+      {"<scrollbar-horizontal>", otter::key::kScrollbarHorizontal},
+      {"<scrollbar-drag>", otter::key::kScrollbarDrag},
+  };
+  for (const Case &c : cases) {
+    const otter::key::Key k = key_of(c.name);
+    CHECK(k.code == c.code);
+    CHECK(k.mods == otter::key::mod_none);
+    CHECK(otter::key::format_key(k) == c.name);
+    // round trip: format -> parse -> identical key
+    CHECK(key_of(otter::key::format_key(k)) == k);
+  }
+  // Modifiers stack on the pseudo keys like any other special key.
+  CHECK(key_of("ctrl-<scrollbar-vertical>").mods == otter::key::mod_ctrl);
+}

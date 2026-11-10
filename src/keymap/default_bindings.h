@@ -61,14 +61,32 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "<mouse-double>", "mouse_select_word"},
     {"base", "<mouse-triple>", "mouse_select_line"},
     {"base", "<mouse-drag>", "mouse_extend_selection"},
+    // Overlay scrollbar gestures: the App dispatches these instead of the
+    // pointer keys when a press/drag lands on a bar (rebindable like any
+    // gesture; the horizontal keyboard scrolling is intentionally unbound).
+    {"base", "<mouse-release>", "scrollbar_release"},
+    {"base", "<scrollbar-vertical>", "scrollbar_press_vertical"},
+    {"base", "<scrollbar-horizontal>", "scrollbar_press_horizontal"},
+    {"base", "<scrollbar-drag>", "scrollbar_drag"},
     {"base", "<wheel-up>", "scroll_line_up"},
     {"base", "<wheel-down>", "scroll_line_down"},
 
     // ---- base: Emacs chords -----------------------------------------------
     {"base", "ctrl-f", "move_char_right"},
+    // Ctrl-b stays the Emacs backward-char chord: taking it away would
+    // silently change existing behaviour. The sidebar toggle lives on
+    // Ctrl-Shift-B (the design's own example binding).
     {"base", "ctrl-b", "move_char_left"},
+    {"base", "ctrl-shift-b", "toggle_files_panel"},
+    // Ctrl-O stays Emacs' open-line slot; the output toggle takes the shift
+    // chord (files keeps Ctrl-Shift-B).
+    {"base", "ctrl-shift-o", "toggle_output_panel"},
     {"base", "ctrl-n", "move_line_down"},
     {"base", "ctrl-p", "move_line_up"},
+    // Ctrl-P stays Emacs move_line_up (same reasoning as Ctrl-B below): the
+    // fuzzy file finder takes Ctrl-Shift-P instead of rewriting a chord the
+    // Emacs-first base already owns.
+    {"base", "ctrl-shift-p", "fuzzy_find"},
     {"base", "ctrl-a", "move_line_start"},
     {"base", "ctrl-e", "move_line_end"},
     {"base", "alt-f", "move_word_forward"},
@@ -90,6 +108,12 @@ inline constexpr Default_binding k_default_bindings[] = {
 
     {"base", "<esc>", "cancel"},
     {"base", "alt-x", "open_mx"},
+
+    // ---- base: panel focus -------------------------------------------------
+    // F6 cycles focus through the visible panels; Shift+F6 walks back. With
+    // only the editor visible both are no-ops (hidden panels are skipped).
+    {"base", "<f6>", "focus_next_panel"},
+    {"base", "shift-<f6>", "focus_prev_panel"},
 
     // ---- mx: the echo line speaks the SAME vocabulary as base ------------
     // C-n/C-p pick candidates, C-f/b/a/e ride the query caret, C-d and
@@ -116,6 +140,62 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"mx", "<end>", "mx_end"},
     {"mx", "ctrl-a", "mx_home"},
     {"mx", "ctrl-e", "mx_end"},
+
+    // ---- prompt: the same echo-line editing vocabulary --------------------
+    // A prompt is a one-line UTF-8 editor; text_input is the single text
+    // source, so these keys only move/erase. Esc and C-g cancel through the
+    // dispatcher's redirect early-exit (they never reach this layer).
+    {"prompt", "<ret>", "prompt_submit"},
+    {"prompt", "<esc>", "prompt_cancel"},
+    {"prompt", "ctrl-g", "prompt_cancel"},
+    {"prompt", "<bspc>", "prompt_backspace"},
+    {"prompt", "<del>", "prompt_delete"},
+    {"prompt", "ctrl-d", "prompt_delete"},
+    {"prompt", "ctrl-k", "prompt_kill_to_end"},
+    {"prompt", "<left>", "prompt_left"},
+    {"prompt", "<right>", "prompt_right"},
+    {"prompt", "ctrl-f", "prompt_right"},
+    {"prompt", "ctrl-b", "prompt_left"},
+    {"prompt", "<home>", "prompt_home"},
+    {"prompt", "<end>", "prompt_end"},
+    {"prompt", "ctrl-a", "prompt_home"},
+    {"prompt", "ctrl-e", "prompt_end"},
+
+    // ---- confirm: y/Y accept, n/N decline, Enter takes the default ---------
+    // [y/N] (the delete confirmation) needs an explicit y; Enter declines.
+    {"confirm", "y", "confirm_yes"},
+    {"confirm", "Y", "confirm_yes"},
+    {"confirm", "n", "confirm_no"},
+    {"confirm", "N", "confirm_no"},
+    {"confirm", "<ret>", "confirm_accept"},
+    {"confirm", "<esc>", "confirm_no"},
+    {"confirm", "ctrl-g", "confirm_no"},
+
+    // ---- fuzzy: the echo-line vocabulary plus the result navigation --------
+    // Esc/C-g also exit through the dispatcher's redirect early-exit; these
+    // rows only exist for a rebindable record. Up/Down (and C-n/C-p) move
+    // the selected result; Enter opens it.
+    {"fuzzy", "<up>", "fuzzy_prev"},
+    {"fuzzy", "<down>", "fuzzy_next"},
+    {"fuzzy", "<wheel-up>", "fuzzy_prev"},
+    {"fuzzy", "<wheel-down>", "fuzzy_next"},
+    {"fuzzy", "ctrl-n", "fuzzy_next"},
+    {"fuzzy", "ctrl-p", "fuzzy_prev"},
+    {"fuzzy", "<ret>", "fuzzy_accept"},
+    {"fuzzy", "<esc>", "fuzzy_cancel"},
+    {"fuzzy", "ctrl-g", "fuzzy_cancel"},
+    {"fuzzy", "<bspc>", "fuzzy_backspace"},
+    {"fuzzy", "<del>", "fuzzy_delete"},
+    {"fuzzy", "ctrl-d", "fuzzy_delete"},
+    {"fuzzy", "ctrl-k", "fuzzy_kill_to_end"},
+    {"fuzzy", "<left>", "fuzzy_left"},
+    {"fuzzy", "<right>", "fuzzy_right"},
+    {"fuzzy", "ctrl-f", "fuzzy_right"},
+    {"fuzzy", "ctrl-b", "fuzzy_left"},
+    {"fuzzy", "<home>", "fuzzy_home"},
+    {"fuzzy", "<end>", "fuzzy_end"},
+    {"fuzzy", "ctrl-a", "fuzzy_home"},
+    {"fuzzy", "ctrl-e", "fuzzy_end"},
 };
 
 } // namespace otter::keymap

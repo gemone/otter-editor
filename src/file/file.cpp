@@ -66,6 +66,24 @@ const char *describe(Error_code code) {
     return "no file path";
   case Error_code::invalid_stream:
     return "invalid stream";
+  case Error_code::already_exists:
+    return "already exists";
+  case Error_code::not_found:
+    return "not found";
+  case Error_code::not_a_file:
+    return "not a file";
+  case Error_code::not_a_directory:
+    return "not a directory";
+  case Error_code::not_empty:
+    return "directory is not empty";
+  case Error_code::invalid_path:
+    return "invalid path";
+  case Error_code::create_failed:
+    return "cannot create";
+  case Error_code::remove_failed:
+    return "cannot remove";
+  case Error_code::copy_failed:
+    return "cannot copy";
   }
   return "file error";
 }

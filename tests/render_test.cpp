@@ -4,6 +4,7 @@
 #include <doctest/doctest.h>
 
 #include "document/property.h"
+#include "platform/config.h"
 #include "render/segment.h"
 #include "render/style.h"
 #include "render/theme.h"
@@ -166,6 +167,56 @@ TEST_CASE("theme: default palette and capture resolution") {
         applied.styles.find("function"));
   CHECK(capture_style(applied, "unknown.capture") ==
         StyleTable::kDefaultStyleId);
+
+  // The file-tree panel and the editor gutter resolve these names through the
+  // applied theme; a missing one would silently paint with a fallback constant.
+  for (const std::string_view icon_style :
+       {"icon.dir", "icon.source", "icon.doc", "icon.config", "icon.image",
+        "icon.binary", "icon.unknown"})
+    CHECK(applied.styles.find(icon_style) != StyleTable::kDefaultStyleId);
+
+  // Chrome names: layout seams, gutter numbers and tree rows. The gutter must
+  // be distinguishable from the tree text (the panels used to blend), and the
+  // tree selection band is translucent and unlike the gutter tint.
+  for (const std::string_view chrome_style :
+       {"line.number", "line.number.current", "tree.text", "tree.selection",
+        "panel.separator"})
+    CHECK(applied.styles.find(chrome_style) != StyleTable::kDefaultStyleId);
+
+  const Style &line_number =
+      applied.styles.get(applied.styles.find("line.number"));
+  const Style &line_number_current =
+      applied.styles.get(applied.styles.find("line.number.current"));
+  const Style &tree_text = applied.styles.get(applied.styles.find("tree.text"));
+  const Style &tree_selection =
+      applied.styles.get(applied.styles.find("tree.selection"));
+  const Style &separator =
+      applied.styles.get(applied.styles.find("panel.separator"));
+  CHECK(line_number != tree_text);
+  // The caret-line gutter number must stand out from the tree rows too, not
+  // just the dim normal numbers (the panels used to blend together).
+  CHECK(line_number_current.r > tree_text.r + 32);
+  CHECK(tree_selection.a < 255); // translucent band
+  CHECK(tree_selection != line_number);
+  // Mid-grey, not the dark panel background (kPanelBg = 24,24,24).
+  CHECK(separator != Style{24, 24, 24, 255});
+}
+
+TEST_CASE("theme: shipped dark.json carries the icon and chrome styles") {
+  // The built-in default above is only a fallback; the App actually loads the
+  // shipped themes/dark.json, so assert the authored file keeps every icon.*
+  // and chrome id too (an edit dropping one would otherwise fall back
+  // silently).
+  const std::filesystem::path dir = otter::platform::executable_dir();
+  REQUIRE_FALSE(dir.empty());
+  const std::string path = (dir / "themes" / "dark.json").string();
+  ThemeDef theme;
+  REQUIRE(load_theme(path, theme));
+  for (const std::string_view style :
+       {"icon.dir", "icon.source", "icon.doc", "icon.config", "icon.image",
+        "icon.binary", "icon.unknown", "line.number", "line.number.current",
+        "tree.text", "tree.selection", "panel.separator"})
+    CHECK(theme.styles.count(std::string(style)) == 1);
 }
 
 TEST_CASE("theme: JSON load and apply") {

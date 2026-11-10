@@ -5,6 +5,10 @@ add_rules("mode.debug", "mode.release")
 -- survive `xmake clean --all` (which wipes .xmake/config).
 if is_plat("windows") then
     set_toolchains("msvc")
+    -- The tree is UTF-8: tests and asset strings carry UTF-8 bytes. Without
+    -- /utf-8 MSVC decodes sources with the system code page, turning those
+    -- literals into mojibake (fuzzy matching of non-ASCII file names broke).
+    add_cxflags("/utf-8", {force = true})
 else
     set_toolchains("clang")
 end

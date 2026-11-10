@@ -38,10 +38,23 @@ otter_test("process", {"process", "platform"})
 otter_test("rope", "document")
 otter_test("document", "document")
 otter_test("property", "document")
-otter_test("render", {"render", "document"})
+otter_test("render", {"render", "document", "platform"})
+-- Ship the authored palette so the test can assert the shipped dark.json still
+-- carries the icon.* style ids (not just the built-in default_theme()).
+after_build(function (target)
+    import("render_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_themes(target)
+end)
 otter_test("lsp", {"lsp", "document"})
 ship_assets(target("test_lsp"), true, false)
 otter_test("file", "file")
+-- File tree data model: lazy loading, filtering, ordering, selection.
+otter_test("tree", "file")
+-- Fuzzy file finder: background index, generation guard, ranking (SDL-free).
+otter_test("fuzzy", "file")
+-- File-tree operations: create/rename/remove/copy contracts and messages.
+otter_test("file_operations", "file")
+-- File watcher backends: polling snapshots and (Linux) inotify events.
+otter_test("watcher", "file")
 -- The platform suite drives compile_shared_lib, whose implementation
 -- compiles into the process target (see platform.lua).
 otter_test("platform", {"platform", "process"})
@@ -51,6 +64,24 @@ otter_test("key", "key")
 otter_test("alias", "key")
 otter_test("keymap", "keymap")
 otter_test("editor", {"editor", "document"})
+-- Soft wrap: the column model and the visual-row display map (no window).
+otter_test("display_map", {"editor", "document"})
+-- Layout tree maths: weights, visibility, integer edges (no window).
+otter_test("layout", "ui")
+-- List rows: hit testing, scroll clamping and reveal math (no window).
+otter_test("list_view", "ui")
+-- File-tree icons: name/extension/category priority and theme style names
+-- (no window).
+otter_test("icons", "ui")
+-- Overlay scrollbar geometry: tracks, thumbs, hit-test, fraction (no window).
+otter_test("scrollbar", "ui")
+-- Panel registry + focus cycling (no window).
+otter_test("focus", "ui")
+-- Output log: model (cap eviction, follow-the-tail, UTF-8 truncation) plus the
+-- render pass against a recording Backend fake. The output view lives in the
+-- SDL-free ui target (render::Backend is a header-only interface), so this
+-- suite links no SDL/freetype and opens no window.
+otter_test("output_view", "ui")
 otter_test("history", "history")
 otter_test("history_integration", "editor")
 otter_test("history_power_loss", "history")
@@ -115,9 +146,19 @@ target("test_script")
     -- the dependency list; tree-sitter arrives for app.h's syntax chain.
     -- C2: otter.language/ts reach the Syntax_engine and the runtime
     -- registry, so syntax (and its grammar registry) joins the list.
-    add_deps("document", "editor", "keymap", "command", "key", "log",
-             "lsp", "platform", "syntax")
-    add_packages("lua", "sol2", "doctest", "tree-sitter")
+    -- The view-control binder (otter.panel/otter.layout) reaches the panel
+    -- registry and layout tree through App's INLINE accessors only.
+    -- The workspace binder (otter.filetree/file/output/fuzzy) calls
+    -- out-of-line App methods (load_file, append_output, the shared file
+    -- operations) and the file-tree panel, so the App archive and its
+    -- SDL/render dependency chain join here; this target's own copies of
+    -- src/script/*.cpp still define the script symbols, so the archive's
+    -- duplicate members are never pulled.
+    add_deps("app", "document", "editor", "keymap", "command", "key", "log",
+             "lsp", "platform", "syntax", "ui")
+    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono",
+                 "ttf-unifont", "ttf-unifont-upper",
+                 "lua", "sol2", "doctest", "tree-sitter")
     -- grammar packages derive from the manifest (single source of truth):
     -- the built-in registry must stay intact next to the runtime path.
     for _, g in ipairs(grammar_manifest()) do

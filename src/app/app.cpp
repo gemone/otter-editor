@@ -1,7 +1,10 @@
 #include "app/app.h"
 #include "document/property.h"
+#include "editor/wrap.h"
+#include "file/operations.h"
 #include "history/blake3.h"
 #include "history/paths.h"
+#include "history/transaction.h"
 #include "keymap/default_bindings.h"
 #include "log/log.h"
 #include "lsp/features.h"
@@ -10,41 +13,65 @@
 #include "platform/mmap.h"
 #include "platform/uri.h"
 #include "render/render.h"
-#include "render/segment.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/script.h"
+#include "ui/editor_view.h"
+#include "ui/file_tree_view.h"
+#include "ui/metrics.h"
+#include "ui/output_view.h"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace otter::app {
 
 const otter::log::Logger App::log_;
 
+ui::Layout_node make_default_panel_layout() {
+  // Editor 3 / output 1 inside the main column (75/25 of its height). Built
+  // as a value and weighted so the whole column competes with the sidebar at
+  // 4:1 in the outer row: row{ files(1), column{ editor(3), output(1) }(4) }.
+  ui::Layout_node column = ui::Layout_node::split(
+      ui::Split_direction::column, {ui::Layout_node::leaf("editor", 3.0f),
+                                    ui::Layout_node::leaf("output", 1.0f)});
+  column.set_weight(4.0f);
+  return ui::Layout_node::split(
+      ui::Split_direction::row,
+      {ui::Layout_node::leaf("files", 1.0f), std::move(column)});
+}
+
 namespace {
 
-// Blank space around the text on all sides (draw + row-count math).
-constexpr float kMargin = 40.0f;
+// Blank space around the text on all sides (draw + row-count math). The
+// editor body and the overlays share the ui panel metrics.
+constexpr float kMargin = ui::kMargin;
 // Status bar: a fixed-height strip at the bottom; the content area ends
 // a little above it so the last row does not touch it.
-constexpr float kStatusHeight = 24.0f;
-constexpr float kBottomPad = 10.0f;
-// Line-number gutter: digits right-align at gutter_width - kGutterPad.
-constexpr float kGutterPad = 8.0f;
+constexpr float kStatusHeight = kStatusBarHeight;
+// Open-document watching timers. Self-writes are our own save temp+rename
+// landing as events; the debounce folds that burst (and repeated MODIFY
+// events) into the one outcome. The polling backend's stat sweep is cheap
+// but not free, so App runs it once a second while native events drain
+// every loop iteration.
+constexpr std::uint64_t kWatchSelfWriteMs = 500;
+constexpr std::uint64_t kWatchDebounceMs = 150;
+constexpr std::uint64_t kWatchPollMs = 1000;
 // Long-line budget: one pathological line (a 1 GiB log line) must not be
 // parsed, laid out or measured whole every frame. A window is far narrower
 // than this, and a normal document's whole visible range fits the budget
 // (per-line prefix * visible rows), so ordinary lines are unchanged.
-constexpr std::size_t kLineDrawBytes = 4096;
+constexpr std::size_t kLineDrawBytes = editor::kMaxWrapBytes;
 
 sdl::Result<std::string> default_font_path() {
   auto base = sdl::base_path();
@@ -74,6 +101,30 @@ sdl::Result<std::string> upper_font_path() {
 #else
 sdl::Result<std::string> upper_font_path() { return std::string(); }
 #endif
+
+// A cheap font-file probe for OTTER_ICON_FONT. is_regular_file() only stats,
+// so an unreadable or non-font file would still reach sdl::Font::add_fallback,
+// whose TTF_OpenFont failure logs at WARNING on every launch. Reading the
+// first four bytes and matching a known sfnt/WOFF signature keeps mistyped
+// paths (a directory, a text/image file) on the silent debug path.
+bool looks_like_font_file(const std::string &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return false; // missing, unreadable, or a directory
+  unsigned char magic[4] = {};
+  in.read(reinterpret_cast<char *>(magic), sizeof magic);
+  if (in.gcount() != static_cast<std::streamsize>(sizeof magic))
+    return false;
+  const auto matches = [&](const char *signature) {
+    return std::equal(magic, magic + 4,
+                      reinterpret_cast<const unsigned char *>(signature));
+  };
+  // 0x00010000 is TrueType/OpenType; "true"/"typ1" Apple, "ttcf" collections,
+  // "OTTO" OpenType CFF, "wOFF"/"wOF2" web fonts. SDL_ttf opens all of them.
+  return matches("\x00\x01\x00\x00") || matches("true") || matches("typ1") ||
+         matches("ttcf") || matches("OTTO") || matches("wOFF") ||
+         matches("wOF2");
+}
 
 // Diagnostics paint over syntax (priority 100 in the render property tree).
 // Theme style names mirror the LSP severities; an unknown style falls back
@@ -122,15 +173,14 @@ std::size_t utf8_byte_at(std::string_view text, std::size_t chars) {
   return byte;
 }
 
-// Chrome colors: panels (gutter, status bar) sit slightly darker than
-// the text background; the current line gets a solid, slightly brighter
-// band (no translucency needed).
-constexpr render::Color kPanelBg{24, 24, 24, 255};
-constexpr render::Color kCurrentLineBg{45, 45, 45, 255};
-constexpr render::Color kLineNoFg{120, 120, 120, 255};
-constexpr render::Color kLineNoCurFg{208, 208, 208, 255};
+// Chrome colors: the editor view owns the body palette; the overlays
+// reuse the same shared constants so the two cannot drift apart.
+constexpr render::Color kPanelBg = ui::kPanelBg;
+constexpr render::Color kCurrentLineBg = ui::kCurrentLineBg;
+constexpr render::Color kLineNoFg = ui::kLineNoFg;
+constexpr render::Color kLineNoCurFg = ui::kLineNoCurFg;
 constexpr render::Color kStatusFg{170, 170, 170, 255};
-constexpr render::Color kSeparator{52, 52, 52, 255};
+constexpr render::Color kSeparator = ui::kSeparator;
 constexpr render::Color kNoticeFg{230, 192, 100, 255}; // warnings, amber
 
 std::string_view diagnostic_severity_name(lsp::DiagnosticSeverity severity) {
@@ -195,9 +245,105 @@ bool write_luals_config(const std::string &types_dir) {
   return out.good();
 }
 
+// std::filesystem::path::string() throws std::system_error on Windows when the
+// name is not representable in the active code page. Every path that reaches
+// a status notice or a file operation goes through this guard (the tree
+// model's to_name() guards the same conversion).
+std::optional<std::string> path_string(const std::filesystem::path &path) {
+  try {
+    return path.string();
+  } catch (const std::system_error &) {
+    return std::nullopt;
+  }
+}
+
+// Absolute form of `path` when it is relative. Every prompt prefill and
+// resolve_typed_path() join must agree on ONE stable base: a document opened
+// as "src/foo.txt" otherwise looks like a relative base and its own parent is
+// appended a second time (src/src/foo.txt). Best-effort — an absolute()
+// failure keeps the original path so the operation surfaces the OS error.
+std::filesystem::path absolute_path(const std::filesystem::path &path) {
+  if (!path.is_relative())
+    return path;
+  std::error_code ec;
+  const auto absolute = std::filesystem::absolute(path, ec);
+  return ec ? path : absolute;
+}
+
+// Stable compare key for watched paths: absolute + lexical normalization so
+// "src/foo.txt" and "/cwd/src/foo.txt" name the same registration. Empty
+// when the narrow conversion or absolute() fails (the event is then
+// ignored, never fatal).
+std::string watch_key(const std::filesystem::path &path) {
+  return path_string(absolute_path(path).lexically_normal()).value_or("");
+}
+
 } // namespace
 
 App::App() {
+  // The file tree root: OTTER_ROOT when set (tests and launchers pin it),
+  // else the process cwd. An unreadable or non-directory path leaves the
+  // tree empty rather than failing construction.
+  if (auto root = platform::env_var("OTTER_ROOT"); root && !root->empty()) {
+    file_tree_.set_root(*root);
+  } else {
+    std::error_code ec;
+    if (const auto cwd = std::filesystem::current_path(ec); !ec)
+      file_tree_.set_root(cwd);
+  }
+
+  // Registration order IS the focus cycle order, so register in layout
+  // pre-order: "files" first, then "editor". Each Panel is a container; the
+  // File_tree_view/Editor_view/Output_view it hosts owns only content state.
+  // The sidebar keeps Panel's visible default; callers that want a full-width
+  // editor hide it through set_panel_visible (no env escape).
+  auto file_tree_view = std::make_unique<ui::File_tree_view>(file_tree_);
+  file_tree_view_ = file_tree_view.get();
+  auto file_tree_panel =
+      std::make_unique<ui::Panel>("files", std::move(file_tree_view));
+  file_tree_container_ =
+      focus_manager_.register_panel(std::move(file_tree_panel));
+  // A FILE activation opens through the session (unsaved-changes guard
+  // included) and hands the keyboard to the editor only on success; a
+  // directory toggles inside the widget and never reaches here. The same
+  // body backs otter.filetree.open.
+  file_tree_view_->set_activate(
+      [this](const std::filesystem::path &path) { return open_path(path); });
+  // The editor body is a view over the state App keeps: doc_, editor_ and
+  // viewport_ are already constructed by member order.
+  auto editor_view =
+      std::make_unique<ui::Editor_view>(doc_, editor_, viewport_);
+  editor_view_ = editor_view.get();
+  editor_container_ = focus_manager_.register_panel(
+      std::make_unique<ui::Panel>("editor", std::move(editor_view)));
+  // The output log starts HIDDEN, so it reserves no space and is never
+  // focused. The first append_output shows it without stealing focus;
+  // toggle_output_panel and a future otter.output binding drive it
+  // explicitly.
+  auto output_view = std::make_unique<ui::Output_view>();
+  output_view_ = output_view.get();
+  auto output_panel =
+      std::make_unique<ui::Panel>("output", std::move(output_view));
+  output_panel->set_visible(false);
+  output_container_ = focus_manager_.register_panel(std::move(output_panel));
+  // Startup focus is the editor, NOT the first visible panel: the sidebar
+  // registers first and is visible by default, so first-visible auto-focus
+  // would land there. Set it now, after every panel exists and BEFORE the
+  // change hook, so this transition fires only the content's no-op
+  // on_focus_changed and never the hook that touches SDL/IME before
+  // sdl::Instance::create(). A test that hides the sidebar after construction
+  // finds the editor already focused, so this is a no-op for it too.
+  focus_manager_.set_focus(editor_container_->id());
+  // Any focus move changes who owns the keyboard: drop a stale composition
+  // and half-typed sequence, then re-sync SDL text input/IME. The editor's
+  // state, cursor, selection and scroll are untouched — focus is not a
+  // modal state.
+  focus_manager_.set_change_hook([this](std::string_view, std::string_view) {
+    clear_preedit();
+    cancel_pending();
+    sync_text_input();
+  });
+
   if (auto instance = sdl::Instance::create())
     sdl_ = std::move(*instance);
   else
@@ -302,7 +448,13 @@ App::App() {
   });
 }
 
-App::~App() { stop_save(); }
+App::~App() {
+  stop_save();
+  // Deterministic teardown: the finder's worker must be joined before the
+  // members it reads are destroyed (it is independent, but a join here keeps
+  // shutdown free of a background scan's last publish).
+  fuzzy_finder_.stop();
+}
 
 namespace {
 
@@ -321,7 +473,7 @@ int App::run() {
   if (sdl_startup_error_)
     return startup_failed(*sdl_startup_error_);
 
-  auto window = sdl::Window::create("Otter", 1280, 720);
+  auto window = sdl::Window::create("Otter", kWindowWidth, kWindowHeight);
   if (!window)
     return startup_failed(window.error());
   window_ = std::move(*window);
@@ -335,8 +487,21 @@ int App::run() {
   auto upper = upper_font_path();
   if (!upper)
     return startup_failed(upper.error());
+  std::vector<std::string> fallbacks{*fallback, *upper};
+  // An optional icon font joins LAST so PUA/Nerd glyphs (file-tree icons, a
+  // user's prompt symbols) resolve without widening the default coverage for
+  // everyone. A missing or unreadable path is ignored: the bundled fonts
+  // still cover the built-in icon set, and a typo must not spam a warning on
+  // every launch.
+  if (auto icon_font = platform::env_var("OTTER_ICON_FONT");
+      icon_font && !icon_font->empty()) {
+    if (looks_like_font_file(*icon_font))
+      fallbacks.push_back(*icon_font);
+    else
+      log_.debug("OTTER_ICON_FONT is not a readable font file: " + *icon_font);
+  }
   auto backend = render::BackendFactory::create(window_->renderer(), *font_path,
-                                                {*fallback, *upper});
+                                                fallbacks);
   if (!backend)
     return startup_failed(backend.error());
   backend_ = std::move(*backend);
@@ -354,6 +519,9 @@ int App::run() {
 
   doc_.set_change_listener([this](const document::Change &c) {
     viewport_.on_change(c);
+    // The editor view owns the wrap cache over the same viewport; both see the
+    // edit before anything queries line text again.
+    editor_view_->on_document_change(c);
     syntax_.consume(c, doc_);
     lsp_.on_document_changed(doc_);
     // The mergeable edit hook (ruling 4): no arguments, once per frame.
@@ -402,11 +570,14 @@ int App::run() {
   // a future caret blink. A half-typed key sequence shortens the sleep so
   // its timeout and the which-key panel stay responsive.
   update_geometry();
+  layout_dirty_ = false;
   draw();
   while (!quit_requested_) {
-    // While a save runs, wake often enough to advance its progress bar.
-    std::optional<sdl::Event> waiting =
-        sdl::wait(save_ ? 33u : (pending_keymap() != nullptr ? 50u : 250u));
+    // While a save runs, wake often enough to advance its progress bar. The
+    // fuzzy popup wants the same cadence: a late index has to repopulate the
+    // list within ~50 ms rather than a quarter second.
+    std::optional<sdl::Event> waiting = sdl::wait(
+        save_ ? 33u : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u));
 
     // geometry first: scroll clamping needs the current row count
     // (resize events refresh it again below)
@@ -422,6 +593,15 @@ int App::run() {
       dirty = true;
     }
     while (waiting) {
+      // A visibility toggle earlier in this same drain left the panel rects
+      // stale; recompute before the next event so its pointer hit test sees
+      // the layout the user will actually be looking at (not the slot from
+      // before the toggle).
+      if (layout_dirty_) {
+        update_geometry();
+        layout_dirty_ = false;
+        dirty = true;
+      }
       handle_event(*waiting);
       // the state-change hook already ended the typing run; keep the policy
       // sync as a cheap net for in-place policy edits
@@ -434,6 +614,13 @@ int App::run() {
     }
     if (!quit_requested_ && service_timers())
       dirty = true;
+    // A visibility toggle inside the drained events changed the layout after
+    // this iteration's update_geometry: recompute before painting.
+    if (!quit_requested_ && layout_dirty_) {
+      update_geometry();
+      layout_dirty_ = false;
+      dirty = true;
+    }
     if (!quit_requested_ && dirty)
       draw();
   }
@@ -484,7 +671,8 @@ bool App::load_file(const std::string &path) {
   pending_scroll_ = 0.0f;
   viewport_.drop_all();
   editor_.reset();
-  caret_line_ = static_cast<std::size_t>(-1); // force a caret re-measure
+  // The body's visual anchor and wrap cache belong to the old buffer too.
+  editor_view_->drop_all();
   // the old grammar must not parse the new content while set_text streams
   // its change events; the extension-selected grammar opens afterwards
   syntax_.close();
@@ -586,7 +774,30 @@ bool App::load_file(const std::string &path) {
       log_.warning(
           "undo history: weak base (identity differs, checked blocks match)");
   }
+  // The buffer now names this file: watch it (replacing the previous
+  // registration, if any). The session adopted the path above on both the
+  // heap and the streaming open path.
+  retarget_watch(path);
   update_title();
+  return true;
+}
+
+bool App::open_path(const std::filesystem::path &path) {
+  // path::string() can throw std::system_error on Windows when the native
+  // path is not representable in the narrow encoding; the tree model's
+  // to_name() guards the same conversion, so fail into a notice instead of
+  // letting an exception escape the event loop.
+  std::string name;
+  try {
+    name = path.string();
+  } catch (const std::system_error &) {
+    show_status_notice("Cannot open file: unrepresentable path");
+    return false;
+  }
+  if (!load_file(name))
+    return false;
+  if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
+    focus_manager_.set_focus(editor->id());
   return true;
 }
 
@@ -610,6 +821,743 @@ void App::save_file_as(const std::string &path) {
     return;
   }
   start_save(path, /*save_as=*/true);
+}
+
+// -- open-document watching -------------------------------------------------
+
+void App::retarget_watch(const std::string &path) {
+  // Lazily create the backend on the first successful open. Null means the
+  // platform has no watcher: the editor behaves exactly as before.
+  if (!watcher_) {
+    watcher_ = file::File_watcher::create();
+    if (!watcher_)
+      return;
+  }
+  if (!watched_path_.empty())
+    watcher_->unwatch(watched_path_);
+  // Queue entries name the old path; a retarget makes them meaningless.
+  pending_watch_.clear();
+  watched_path_ = watch_key(std::filesystem::path(path));
+  if (watched_path_.empty())
+    return;
+  if (!watcher_->watch_file(watched_path_))
+    watched_path_.clear(); // an unreadable parent is not an error worth a UI
+}
+
+void App::clear_watch() {
+  if (watcher_ && !watched_path_.empty())
+    watcher_->unwatch(watched_path_);
+  watched_path_.clear();
+  pending_watch_.clear();
+}
+
+void App::note_save_for_watch(const std::string &path, std::uint64_t now_ms) {
+  last_save_path_ = watch_key(std::filesystem::path(path));
+  last_save_ms_ = now_ms;
+}
+
+void App::handle_watch_event(const file::Watch_event &event,
+                             std::uint64_t now_ms) {
+  const std::string key = watch_key(event.path);
+  // Only the open document is watched in this detail; tree directories are
+  // the next one.
+  if (key.empty() || key != watched_path_)
+    return;
+  // Our own save's temp+rename shows up as an event for the target. Ignore
+  // events for the saved path inside the suppression window (a save that
+  // finishes just before the event drains is still covered).
+  if (!last_save_path_.empty() && key == last_save_path_ &&
+      now_ms >= last_save_ms_ && now_ms - last_save_ms_ < kWatchSelfWriteMs)
+    return;
+  // Trailing debounce: the latest event for a path supersedes any older
+  // one, so a temp+rename save (or modify-then-delete) reports its final
+  // state exactly once.
+  pending_watch_[key] = Pending_watch_event{event, now_ms + kWatchDebounceMs};
+}
+
+bool App::watch_events_due(std::uint64_t now_ms) {
+  // Apply in due order; only one path can be watched, but the map form
+  // keeps this future-proof for directory watching.
+  std::vector<std::pair<std::uint64_t, std::string>> due;
+  for (const auto &[key, pending] : pending_watch_)
+    if (pending.due_ms <= now_ms)
+      due.emplace_back(pending.due_ms, key);
+  if (due.empty())
+    return false;
+  std::sort(due.begin(), due.end());
+  bool dirty = false;
+  for (const auto &[due_ms, key] : due) {
+    const auto it = pending_watch_.find(key);
+    if (it == pending_watch_.end())
+      continue;
+    const file::Watch_event event = it->second.event;
+    pending_watch_.erase(it);
+    if (apply_watch_event(event))
+      dirty = true;
+  }
+  return dirty;
+}
+
+bool App::apply_watch_event(const file::Watch_event &event) {
+  const std::string key = watch_key(event.path);
+  // A retarget or a deletion since queueing makes the event stale.
+  if (key.empty() || key != watched_path_)
+    return false;
+  switch (event.kind) {
+  case file::Watch_kind::created:
+  case file::Watch_kind::renamed:
+    return false; // open-document watching ignores these for now
+  case file::Watch_kind::deleted:
+    // Keep the buffer (and its undo history) exactly as it is; only the
+    // session path and the watch go away, so a later save asks for a name
+    // instead of recreating the deleted file.
+    status_notice_ = "file deleted on disk";
+    clear_watch();
+    session_.adopt("");
+    update_title();
+    return true;
+  case file::Watch_kind::modified: {
+    if (save_)
+      return false; // a save is in flight; its own events are expected
+    if (doc_dirty()) {
+      // Local edits are newer than the disk copy: never discard them
+      // silently, just say the file changed.
+      status_notice_ = "file changed on disk";
+      return true;
+    }
+    // Clean buffer: adopt the disk content silently and put the caret back
+    // where it was when the position still exists.
+    const editor::Cursor saved = editor_.cursor();
+    const std::string path = path_string(event.path).value_or(session_.path());
+    if (!load_file(path))
+      return false; // load_file already set the notice; keep the buffer
+    const std::size_t lines = doc_.line_count();
+    const std::size_t line = lines == 0 ? 0 : std::min(saved.line(), lines - 1);
+    const std::size_t byte = doc_.char_to_byte_on_line(
+        doc_.byte_offset_of_line(line), saved.char_col());
+    editor_.select_range(byte, byte);
+    viewport_.ensure_cursor_visible(line);
+    return true;
+  }
+  }
+  return false;
+}
+
+// -- prompt / confirm dialogs ------------------------------------------------
+
+void App::open_prompt(Prompt prompt) {
+  // A new dialog supersedes whatever is open. Route the outgoing dialog's
+  // decline/cancel EXPLICITLY and reset it first: switch_to() is idempotent
+  // ("prompt" over "prompt" skips on_exit), so relying on on_exit would drop
+  // the callback for a nested/Lua open. Resetting first also keeps on_exit
+  // from running it a second time when the states differ.
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  if (confirm_) {
+    Confirm outgoing = std::move(*confirm_);
+    confirm_.reset();
+    if (outgoing.no)
+      outgoing.no();
+  }
+  // At most one redirect surface may be open; the fuzzy popup is superseded
+  // like the other dialog (its on_exit only clears the storage).
+  fuzzy_.reset();
+  // An LSP popup (completion list, hover tooltip) is consulted BEFORE the
+  // redirect layer in dispatch_key; left open it could eat the prompt's
+  // Esc/Enter. A dialog owns the keyboard: drop them.
+  completion_panel_.reset();
+  hover_panel_.reset();
+  prompt_ = std::move(prompt);
+  // A half-typed chord (or a stale which-key) must not survive the switch.
+  cancel_pending();
+  clear_preedit();
+  // The previous surface (if any) was already reset above; clear its STATE too
+  // so switch_to does not record an emptied dialog as the return target.
+  clear_superseded_redirect("prompt");
+  if (auto switched = states_.switch_to("prompt"); !switched) {
+    log_.warning("prompt switch failed: " +
+                 keymap::state::message(switched.error()));
+    prompt_.reset(); // never leave a dialog with no state to submit it
+  }
+}
+
+void App::open_confirm(Confirm confirm) {
+  // Same supersede rule as open_prompt: an already-open dialog is declined
+  // (its no/cancel runs once) before it is replaced.
+  if (confirm_) {
+    Confirm outgoing = std::move(*confirm_);
+    confirm_.reset();
+    if (outgoing.no)
+      outgoing.no();
+  }
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  fuzzy_.reset();
+  completion_panel_.reset();
+  hover_panel_.reset();
+  confirm_ = std::move(confirm);
+  cancel_pending();
+  clear_preedit();
+  clear_superseded_redirect("confirm");
+  if (auto switched = states_.switch_to("confirm"); !switched) {
+    log_.warning("confirm switch failed: " +
+                 keymap::state::message(switched.error()));
+    confirm_.reset();
+  }
+}
+
+void App::clear_superseded_redirect(std::string_view target) {
+  const std::string &active = states_.active_name();
+  if (active.empty() || active == target)
+    return;
+  // "mx" is a redirect surface too (its echo line owns typing), even though it
+  // predates the prompt/confirm/fuzzy triad. Only these names are cleared; a
+  // mode or plugin state is legitimately something to return to.
+  if (active == "mx" || active == "prompt" || active == "confirm" ||
+      active == "fuzzy")
+    switch_state_off();
+}
+
+render::Color App::separator_color() const {
+  // Every 1px chrome edge (panel seams, band tops, overlay frames) shares
+  // panel.separator; the legacy kSeparator keeps a theme that omits the name
+  // looking as before.
+  return ui::resolve_color(&applied_theme_.styles, "panel.separator",
+                           kSeparator);
+}
+
+float App::draw_band(float height) {
+  const float win_w = static_cast<float>(window_->size().first);
+  // A full-width band immediately above the status bar: these surfaces are
+  // their own strip, never a floating card that could cover the tree. The
+  // clamp keeps a tall band (the fuzzy rows) on screen in a short window.
+  const float y = std::max(0.0f, layout_.status_top - height);
+  backend_->draw_rect(0.0f, y, win_w, height, kPanelBg);
+  backend_->draw_rect(0.0f, y, win_w, 1.0f, separator_color());
+  return y;
+}
+
+void App::draw_edit_line(float x, float y, float line_h,
+                         std::string_view prefix, std::string_view text,
+                         std::size_t caret) {
+  // The IME composition renders between the caret's neighbours, like the
+  // editor does; without it a CJK input is invisible until the commit arrives.
+  const std::size_t caret_in_preedit =
+      std::min(preedit_cursor_, preedit_.size());
+  const std::string before(text.substr(0, caret));
+  const std::string after(text.substr(caret));
+  backend_->draw_text(x, y, std::string(prefix) + before + preedit_ + after,
+                      kNoticeFg);
+  // The caret bar sits at the byte offset, never just at the end; the same
+  // prefix measure also anchors the IME candidates.
+  const float caret_x = backend_->measure_text(
+      std::string(prefix) + before + preedit_.substr(0, caret_in_preedit));
+  backend_->draw_rect(x + caret_x, y, 2.0f, line_h, {235, 235, 120, 255});
+  window_->set_text_input_area(static_cast<int>(x + caret_x),
+                               static_cast<int>(y), 2,
+                               static_cast<int>(backend_->text_ascent()));
+}
+
+void App::draw_dialog(float line_h) {
+  const float y = draw_band(line_h + 10.0f);
+  const float text_y = y + 5.0f;
+  if (prompt_) {
+    draw_edit_line(kMargin, text_y, line_h, prompt_->title, prompt_->buffer,
+                   prompt_->caret);
+    return;
+  }
+  if (confirm_) {
+    // The default answer is visible in the hint: [Y/n] vs [y/N]. A caller may
+    // bake the hint into its message; only add one when it is absent.
+    std::string line = confirm_->message;
+    if (line.find("[y/N]") == std::string::npos &&
+        line.find("[Y/n]") == std::string::npos)
+      line += confirm_->default_yes ? " [Y/n]" : " [y/N]";
+    backend_->draw_text(kMargin, text_y, line, kNoticeFg);
+  }
+}
+
+// -- fuzzy file finder --------------------------------------------------------
+
+void App::open_fuzzy() {
+  const std::filesystem::path root = file_tree_.root();
+  if (root.empty()) {
+    show_status_notice("Fuzzy find: no file tree root");
+    return;
+  }
+  // Supersede an open dialog the same way open_prompt/open_confirm do: route
+  // the outgoing cancel/no once, then switch states (whose on_exit no longer
+  // sees the storage).
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  if (confirm_) {
+    Confirm outgoing = std::move(*confirm_);
+    confirm_.reset();
+    if (outgoing.no)
+      outgoing.no();
+  }
+  // An LSP popup is consulted BEFORE the redirect layer in dispatch_key and
+  // would steal Esc/Up/Down/Enter; the finder owns the keyboard now.
+  completion_panel_.reset();
+  hover_panel_.reset();
+  cancel_pending();
+  clear_preedit();
+
+  Fuzzy_popup popup;
+  popup.root = root;
+  fuzzy_ = std::move(popup);
+  // Rebuild when the root changed, no index exists yet, or a published index
+  // is empty (an empty tree that later gains files must not stay stale until
+  // restart). A rebuild while the popup is open is safe: the finder publishes
+  // an immutable snapshot under a generation guard, and service_timers
+  // refilters when the new generation lands. Skip while one is in flight so a
+  // second open does not cancel a scan that is already running.
+  if (!fuzzy_finder_.has_index() || fuzzy_finder_.root() != root ||
+      (!fuzzy_finder_.building() && fuzzy_finder_.index_size() == 0))
+    fuzzy_finder_.rebuild_index(root);
+  fuzzy_->index_seen = fuzzy_finder_.index_ready();
+  fuzzy_refilter();
+  // Same supersede rule as the dialogs: an open prompt/confirm/M-x was reset
+  // above, so clear its state before switching (otherwise switch_back would
+  // return into the emptied surface). A mode state is left as the return.
+  clear_superseded_redirect("fuzzy");
+  if (auto switched = states_.switch_to("fuzzy"); !switched) {
+    log_.warning("fuzzy switch failed: " +
+                 keymap::state::message(switched.error()));
+    fuzzy_.reset(); // never leave storage with no state to dismiss it
+  } else {
+    // Capture the state to return to now, while it is still well defined.
+    fuzzy_->return_state = states_.previous_mode();
+  }
+}
+
+void App::fuzzy_refilter() {
+  if (!fuzzy_)
+    return;
+  // search() copies the published snapshot under its own mutex and scores
+  // outside it, so this stays synchronous and never blocks a rebuild. The
+  // popup renders plain paths, so it skips the offset pass.
+  fuzzy_->results = fuzzy_finder_.search(fuzzy_->query, 50, false);
+  fuzzy_->selected = 0;
+}
+
+void App::fuzzy_accept_selected() {
+  if (!fuzzy_ || fuzzy_->selected >= fuzzy_->results.size())
+    return;
+  const std::filesystem::path absolute =
+      fuzzy_->root /
+      std::filesystem::path(fuzzy_->results[fuzzy_->selected].path);
+  // Capture the exit target and path BEFORE load_file: its mode/open hooks may
+  // switch states, and the fuzzy state's on_exit clears fuzzy_ on the way out.
+  const std::string return_to = fuzzy_->return_state;
+  std::string narrow;
+  try {
+    narrow = absolute.string();
+  } catch (const std::system_error &) {
+    show_status_notice("Cannot open: unrepresentable path");
+    return;
+  }
+  // The existing load_file guard applies verbatim: dirty/saving/unreadable
+  // buffers refuse and leave their own notice, and the popup stays open so
+  // the user can pick another path.
+  if (!load_file(narrow))
+    return;
+  // Mirror mx_confirm's exit rule: leave the finder deterministically. Only
+  // unwind when it still owns the keyboard (a hook may already have moved to
+  // another state), and go to the state captured at open — switch_back()'s
+  // target could now be this emptied "fuzzy" surface.
+  fuzzy_.reset();
+  if (states_.active_name() == "fuzzy") {
+    if (return_to.empty()) {
+      switch_state_off();
+    } else if (auto switched = states_.switch_to(return_to); !switched) {
+      log_.warning("fuzzy return failed: " +
+                   keymap::state::message(switched.error()));
+      switch_state_off();
+    }
+  }
+  if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
+    focus_manager_.set_focus(editor->id());
+}
+
+void App::draw_fuzzy(float line_h) {
+  if (!fuzzy_)
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  // One query line plus up to ten result rows, in the same full-width band
+  // above the status bar as the prompt/confirm dialog (draw_dialog). With no
+  // results the "indexing.../no matches" line still needs a row of its own.
+  const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
+  const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
+  const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
+
+  // Query line: "Find in <root>: <before><preedit><after>". The root label is
+  // fitted so a deep root can never push the caret (and the IME anchor) off
+  // screen.
+  std::string root_label;
+  try {
+    root_label = fuzzy_->root.filename().string();
+    if (root_label.empty())
+      root_label = fuzzy_->root.generic_string();
+  } catch (const std::system_error &) {
+    root_label = "<unrepresentable root>";
+  }
+  const std::string label =
+      fit_status_text(*backend_, "Find in " + root_label + ": ", win_w * 0.5f);
+  const float text_y = y + 5.0f;
+  draw_edit_line(kMargin, text_y, line_h, label, fuzzy_->query, fuzzy_->caret);
+
+  if (rows == 0) {
+    // Distinguish a scan still running from a finished, empty answer.
+    const std::string message =
+        fuzzy_finder_.building() ? "indexing..." : "no matches";
+    backend_->draw_text(kMargin, text_y + line_h + 2.0f, message, kStatusFg);
+    return;
+  }
+  // Keep the selection inside the visible window (the list_view reveal rule).
+  const std::size_t selected = fuzzy_->selected;
+  const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    const std::size_t index = first_row + i;
+    const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    if (index == selected)
+      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+    backend_->draw_text(kMargin, row_y, fuzzy_->results[index].path,
+                        index == selected ? kLineNoCurFg : kStatusFg);
+  }
+  if (fuzzy_->results.size() > rows) {
+    const std::string more =
+        "+" + std::to_string(fuzzy_->results.size() - rows) + " more";
+    const float more_w = backend_->measure_text(more);
+    backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
+  }
+}
+
+// -- file operations ---------------------------------------------------------
+
+std::optional<std::filesystem::path> App::file_selection() const {
+  // A focused sidebar OWNS the target: with nothing selected it has no answer
+  // and must not silently fall back to the open document (`d` would delete a
+  // file the user never picked).
+  if (focused_file_tree() != nullptr) {
+    if (file_tree_.selected().empty())
+      return std::nullopt;
+    return absolute_path(file_tree_.selected());
+  }
+  if (session_.has_path()) {
+    try {
+      // Absolute so file_base_dir and resolve_typed_path() join onto one base
+      // even when the document was opened with a relative path.
+      return absolute_path(std::filesystem::path(session_.path()));
+    } catch (const std::exception &) {
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+bool App::open_document_is(const std::filesystem::path &path) const {
+  if (!session_.has_path())
+    return false;
+  std::error_code ec;
+  // equivalent() compares the underlying file, so a relative session path
+  // ("src/foo.txt") still matches the absolute panel path.
+  if (std::filesystem::equivalent(session_.path(), path, ec))
+    return true;
+  // The target may already be gone (a move's source runs this first, but be
+  // defensive): compare the absolute forms lexically.
+  if (ec)
+    return absolute_path(std::filesystem::path(session_.path())) ==
+           absolute_path(path);
+  return false;
+}
+
+std::optional<std::filesystem::path> App::file_base_dir() const {
+  std::error_code ec;
+  if (const auto selection = file_selection()) {
+    // A selected directory is its own base; a selected file's parent is.
+    if (std::filesystem::is_directory(*selection, ec) && !ec)
+      return *selection;
+    return selection->parent_path();
+  }
+  // No selection and no document: fall back to the tree root itself, but only
+  // when a valid root exists (an empty root must surface as a notice).
+  if (file_tree_.root_node() != nullptr && !file_tree_.root().empty())
+    return absolute_path(file_tree_.root());
+  return std::nullopt;
+}
+
+std::optional<std::filesystem::path>
+App::resolve_typed_path(const std::filesystem::path &base,
+                        const std::string &typed) {
+  if (typed.empty())
+    return std::nullopt;
+  std::filesystem::path path(typed);
+  // A prefill carries the absolute base, so most submits are already
+  // absolute; a bare name typed over it resolves inside the base directory.
+  if (path.is_relative())
+    path = base / path;
+  return path.lexically_normal();
+}
+
+void App::refresh_tree_after_operation(const std::filesystem::path &select) {
+  // Whole-tree refresh: create/rename/delete can touch any expanded node, and
+  // this model's refresh preserves the expanded set and the selection.
+  file_tree_.refresh();
+  if (!select.empty())
+    static_cast<void>(file_tree_.select_path(select));
+}
+
+bool App::apply_file_new(const std::filesystem::path &target, bool directory) {
+  const auto text = path_string(target);
+  if (!text) {
+    status_notice_ = "Cannot use this path";
+    return false;
+  }
+  const file::Result<void> created =
+      directory ? file::create_directory(*text) : file::create_file(*text);
+  if (!created) {
+    status_notice_ = file::message(created.error());
+    return false;
+  }
+  refresh_tree_after_operation(target);
+  status_notice_ = (directory ? "Created directory " : "Created file ") + *text;
+  return true;
+}
+
+bool App::apply_file_rename(const std::filesystem::path &old_path,
+                            const std::filesystem::path &new_path) {
+  // Decide "is this the open document" BEFORE the rename: equivalent() needs
+  // both paths to still exist.
+  const bool open_before = open_document_is(old_path);
+  const auto old_text = path_string(old_path);
+  const auto new_text = path_string(new_path);
+  if (!old_text || !new_text) {
+    status_notice_ = "Cannot use this path";
+    return false;
+  }
+  if (auto renamed = file::rename(*old_text, *new_text); !renamed) {
+    status_notice_ = file::message(renamed.error());
+    return false;
+  }
+  // Renaming the open document must move the session with it: otherwise a
+  // later save writes the OLD name and the buffer is orphaned from the tree.
+  if (open_before) {
+    session_.adopt(*new_text);
+    retarget_watch(*new_text);
+    update_title();
+  }
+  refresh_tree_after_operation(new_path);
+  status_notice_ = "Renamed to " + *new_text;
+  return true;
+}
+
+bool App::apply_file_delete(const std::filesystem::path &target) {
+  const auto text = path_string(target);
+  if (!text) {
+    status_notice_ = "Cannot use this path";
+    return false;
+  }
+  // Decide "is this the open document" BEFORE removing: equivalent() needs
+  // both paths to still exist.
+  const bool deletes_open_document = open_document_is(target);
+  // symlink_status, not is_directory: is_directory follows the link and would
+  // send a symlink-to-directory to remove_directory, which rejects it as
+  // not_a_directory. A link is removed as the link (remove_file).
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(target, ec);
+  const bool is_dir =
+      !ec && status.type() == std::filesystem::file_type::directory;
+  // Empty-directory-only by design: remove_directory refuses a populated
+  // directory and the notice says why.
+  const file::Result<void> removed =
+      is_dir ? file::remove_directory(*text) : file::remove_file(*text);
+  if (!removed) {
+    status_notice_ = file::message(removed.error());
+    return false;
+  }
+  // Deleting the open document leaves a live buffer naming a missing path;
+  // drop the path so a later save prompts for a name instead of silently
+  // recreating the file just deleted.
+  if (deletes_open_document) {
+    session_.adopt("");
+    clear_watch();
+    update_title();
+  }
+  refresh_tree_after_operation({});
+  status_notice_ = "Deleted " + *text;
+  return true;
+}
+
+bool App::apply_file_copy(const std::filesystem::path &source,
+                          const std::filesystem::path &destination) {
+  const auto source_text = path_string(source);
+  const auto destination_text = path_string(destination);
+  if (!source_text || !destination_text) {
+    status_notice_ = "Cannot use this path";
+    return false;
+  }
+  if (auto copied = file::copy_file(*source_text, *destination_text); !copied) {
+    status_notice_ = file::message(copied.error());
+    return false;
+  }
+  // A copy leaves the original as the document's path.
+  refresh_tree_after_operation(destination);
+  status_notice_ = "Copied to " + *destination_text;
+  return true;
+}
+
+bool App::apply_file_move(const std::filesystem::path &source,
+                          const std::filesystem::path &destination) {
+  const bool open_before = open_document_is(source);
+  const auto source_text = path_string(source);
+  const auto destination_text = path_string(destination);
+  if (!source_text || !destination_text) {
+    status_notice_ = "Cannot use this path";
+    return false;
+  }
+  if (auto moved = file::rename(*source_text, *destination_text); !moved) {
+    status_notice_ = file::message(moved.error());
+    return false;
+  }
+  // A MOVE renames the open document on disk; keep the session in step so a
+  // later save writes the new name.
+  if (open_before) {
+    session_.adopt(*destination_text);
+    retarget_watch(*destination_text);
+    update_title();
+  }
+  refresh_tree_after_operation(destination);
+  status_notice_ = "Moved to " + *destination_text;
+  return true;
+}
+
+void App::start_file_new(bool directory) {
+  const auto base = file_base_dir();
+  if (!base) {
+    status_notice_ = "No directory to create in";
+    return;
+  }
+  const auto base_text = path_string(*base);
+  if (!base_text) {
+    status_notice_ = "Cannot use this path";
+    return;
+  }
+  // Prefill with the base directory plus a separator: the user types the
+  // name straight after it, and an absolute typed path still overrides it.
+  std::filesystem::path prefill = *base;
+  if (base_text->empty() ||
+      (base_text->back() != '/' && base_text->back() != '\\'))
+    prefill += std::filesystem::path::preferred_separator;
+  const auto prefill_text = path_string(prefill);
+
+  Prompt prompt;
+  prompt.title = directory ? "New directory: " : "New file: ";
+  prompt.buffer = prefill_text.value_or(*base_text);
+  prompt.caret = prompt.buffer.size();
+  prompt.cancel = [] {};
+  const bool as_directory = directory;
+  prompt.submit = [this, base = *base, as_directory](const std::string &typed) {
+    const auto target = resolve_typed_path(base, typed);
+    if (!target) {
+      status_notice_ = "No path given";
+      return;
+    }
+    static_cast<void>(apply_file_new(*target, as_directory));
+  };
+  open_prompt(std::move(prompt));
+}
+
+void App::start_file_rename() {
+  const auto selection = file_selection();
+  if (!selection) {
+    status_notice_ = "No file selected";
+    return;
+  }
+  const auto name = path_string(selection->filename());
+  if (!name) {
+    status_notice_ = "Cannot use this path";
+    return;
+  }
+  Prompt prompt;
+  prompt.title = "Rename to: ";
+  prompt.buffer = *name;
+  prompt.caret = prompt.buffer.size();
+  prompt.cancel = [] {};
+  prompt.submit = [this, old_path = *selection,
+                   base = selection->parent_path()](const std::string &typed) {
+    const auto target = resolve_typed_path(base, typed);
+    if (!target) {
+      status_notice_ = "No path given";
+      return;
+    }
+    static_cast<void>(apply_file_rename(old_path, *target));
+  };
+  open_prompt(std::move(prompt));
+}
+
+void App::start_file_delete() {
+  const auto selection = file_selection();
+  if (!selection) {
+    status_notice_ = "No file selected";
+    return;
+  }
+  const auto text = path_string(*selection);
+  if (!text) {
+    status_notice_ = "Cannot use this path";
+    return;
+  }
+  Confirm confirm;
+  // The draw path appends " [y/N]" (the default is no), so the confirmation
+  // reads "Delete <path>? [y/N]".
+  confirm.message = "Delete " + *text + "?";
+  confirm.default_yes = false;
+  confirm.yes = [this, path = *selection] {
+    static_cast<void>(apply_file_delete(path));
+  };
+  confirm.no = [] {};
+  open_confirm(std::move(confirm));
+}
+
+void App::start_file_copy(bool move) {
+  const auto selection = file_selection();
+  if (!selection) {
+    status_notice_ = "No file selected";
+    return;
+  }
+  const auto source_text = path_string(*selection);
+  if (!source_text) {
+    status_notice_ = "Cannot use this path";
+    return;
+  }
+  Prompt prompt;
+  prompt.title = move ? "Move to: " : "Copy to: ";
+  prompt.buffer = *source_text;
+  prompt.caret = prompt.buffer.size();
+  prompt.cancel = [] {};
+  prompt.submit = [this, source = *selection, base = selection->parent_path(),
+                   move](const std::string &typed) {
+    const auto target = resolve_typed_path(base, typed);
+    if (!target) {
+      status_notice_ = "No path given";
+      return;
+    }
+    static_cast<void>(move ? apply_file_move(source, *target)
+                           : apply_file_copy(source, *target));
+  };
+  open_prompt(std::move(prompt));
 }
 
 bool App::start_save(const std::string &path, bool save_as) {
@@ -737,8 +1685,16 @@ bool App::service_save() {
   } else {
     if (!outcome->written->empty())
       deferred_unlink_ = *outcome->written; // Windows: old file moved aside
-    if (save_as)
+    if (save_as) {
       session_.adopt(path);
+      // The buffer changed identity: watch the new name, not the old one.
+      // Do this before the suppression note so the fresh registration is
+      // what the note applies to.
+      retarget_watch(path);
+    }
+    // Our own temp+rename save lands as events; suppress them for a short
+    // window so a subsequent external change is not lost behind them.
+    note_save_for_watch(path, history::now_ms());
     history::Save_anchor anchor;
     anchor.blocks = std::move(outcome->blocks);
     if (auto meta = platform::file_metadata(path); meta)
@@ -874,11 +1830,20 @@ void App::sync_text_input() {
   if (!window_)
     return;
   const keymap::state::State *active = states_.active();
-  // insert (no state) and redirect (M-x) want text/IME input; swallow
-  // (NORMAL/VISUAL) must keep the IME from stealing the alphabet.
-  const bool want =
+  // insert (no state) and redirect-with-a-line (M-x, a prompt) want text/IME
+  // input; swallow (NORMAL/VISUAL) must keep the IME from stealing the
+  // alphabet. A redirect state with NO text hook is a yes/no confirm: it has
+  // no field to compose into, and an active IME would otherwise swallow y/n
+  // before the keymap saw them. A non-editor panel focus stops input
+  // regardless: its keys are commands, and a printable must never reach the
+  // document.
+  const bool wants_text =
       active == nullptr ||
-      active->text_input_policy != keymap::state::Text_input_policy::swallow;
+      active->text_input_policy == keymap::state::Text_input_policy::insert ||
+      (active->text_input_policy ==
+           keymap::state::Text_input_policy::redirect &&
+       active->on_text_input);
+  const bool want = !panel_owns_keyboard() && wants_text;
   if (want == text_input_on_)
     return;
   text_input_on_ = want;
@@ -914,16 +1879,15 @@ void App::clear_preedit() {
 
 void App::draw() {
   const float line_h = backend_->line_height();
-  const editor::Cursor &cur = editor_.cursor();
-  const std::size_t first_line = viewport_.first_line();
-  const std::size_t rows = viewport_.visible_rows();
-  // A full window only needs the last row checked; a short last page needs
-  // the total, and the failed line_exists scan already reached EOF (free).
-  const bool full_window = doc_.line_exists(first_line + rows - 1);
-  const std::size_t total_lines = full_window ? 0 : doc_.line_count();
+  // The editor body reports the document-line span it draws. Visual rows are
+  // the scroll unit, so a wrapped window must not feed a row count into the
+  // property pass or the visible-range edge below (wrapping would inflate
+  // the range, not shrink it).
+  const std::size_t first_line = editor_view_->first_line();
+  const std::size_t last_line = editor_view_->last_visible_line();
   const std::size_t visible =
-      full_window ? rows
-                  : (total_lines > first_line ? total_lines - first_line : 0);
+      last_line >= first_line ? last_line - first_line + 1 : 0;
+  const bool echo_mode = echo_active();
 
   // The render chain lives here (ruling 15): on_before_render fires at
   // draw entry along the focused document's canonical mode stack.
@@ -935,7 +1899,7 @@ void App::draw() {
         "on_before_render", std::span<const std::string>(mode_stack)));
 
   // Mergeable render edges (ruling 4): the visible window's (first line,
-  // row count) pair queues on_visible_range_changed on change.
+  // document-line count) pair queues on_visible_range_changed on change.
   if (const std::pair<std::size_t, std::size_t> range{first_line, visible};
       range != last_visible_range_) {
     last_visible_range_ = range;
@@ -1021,16 +1985,9 @@ void App::draw() {
       properties.insert(std::move(prop));
     }
   }
-  // IME composition: a cool tint with a hairline underline, distinct from
-  // document text but not as loud as syntax colors.
-  constexpr render::Color kPreeditFg{200, 220, 255, 255};
-  constexpr render::Color kPreeditUnderline{235, 235, 120, 255};
-  // selection background, translucent (the renderer blend mode is set
-  // once at renderer creation)
-  constexpr render::Color kSelectionColor{64, 96, 200, 90};
-  // every selection paints its own range; the caret block below may be
-  // scrolled out of view while a selection is not. Ranges are computed
-  // once per frame, not once per line.
+  // Every selection paints its own range in the panel; the caret block may
+  // be scrolled out of view while a selection is not. The signature edge
+  // below only needs the integer fields.
   const auto selections = editor_.selections();
   // Selection edge (ruling 4): an integer-only signature (no rope walks)
   // detects change between frames; a difference queues the mergeable
@@ -1045,188 +2002,51 @@ void App::draw() {
     last_selection_sig_ = selection_sig;
     queue_script_hook("on_selection_change");
   }
-  struct Highlight {
-    std::size_t first;
-    std::size_t second;
-    bool linewise;
-  };
-  std::vector<Highlight> highlights;
-  highlights.reserve(selections.size());
-  for (const editor::Selection &sel : selections) {
-    const auto [first, second] = sel.range(doc_);
-    if (second > first)
-      highlights.push_back({first, second, sel.linewise});
-  }
 
   backend_->clear({30, 30, 30, 255});
 
-  // chrome under the text: gutter panel + separator, then the current
-  // line's band (text area only — the gutter keeps its own background)
-  const float win_w = static_cast<float>(window_->size().first);
-  backend_->draw_rect(0.0f, 0.0f, layout_.gutter_width, layout_.status_top,
-                      kPanelBg);
-  backend_->draw_rect(layout_.gutter_width, 0.0f, 1.0f, layout_.status_top,
-                      kSeparator);
-  if (cur.line() >= first_line && cur.line() - first_line < visible) {
-    const float hl_y = layout_.content_top +
-                       static_cast<float>(cur.line() - first_line) * line_h;
-    backend_->draw_rect(layout_.text_left, hl_y, win_w - layout_.text_left,
-                        line_h, kCurrentLineBg);
+  // Panels paint in the layout's PRE-ORDER (first painted first, so the
+  // last entry is topmost). Every panel forwards to its content widget; the
+  // editor body paints itself (gutter, band, wrapped rows, selections, IME
+  // preedit and carets), and App supplies only the per-frame state it owns
+  // (theme, property tree, composition, echo) through Chrome. Hidden leaves
+  // are absent from the list entirely, so nothing paints outside its slot.
+  editor_view_->set_frame(
+      {echo_mode, preedit_, preedit_cursor_, preedit_sel_end_});
+  const ui::Chrome chrome{&applied_theme_.styles};
+  for (const ui::Panel_rect &entry : layout_.panels) {
+    ui::Panel *panel = focus_manager_.find(entry.id);
+    if (panel == nullptr)
+      continue;
+    // Paint from the panel's own rect (the single geometry source), not the
+    // ordered list's copy: the two are written together in update_geometry,
+    // and the editor's byte mapping and scrollbar math read that rect anyway.
+    if (panel == editor_container_)
+      editor_view_->render(*backend_, panel->rect(), chrome, &properties);
+    else
+      panel->render(*backend_, panel->rect(), chrome);
   }
-
-  for (std::size_t i = 0; i < visible; ++i) {
-    const float y = kMargin + static_cast<float>(i) * line_h;
-    // Draw a bounded prefix: the tail of a giant line is off-screen (and
-    // laying it out whole was the pathological cost).
-    const std::string_view text =
-        viewport_.line_text(first_line + i).substr(0, kLineDrawBytes);
-    const std::size_t ls = viewport_.line_offset(first_line + i);
-    const std::size_t le = ls + text.size();
-    const auto line_props = properties.query(ls, le);
-    const auto segments =
-        render::build_segments(text, ls, line_props, &applied_theme_.styles);
-
-    // line number, right-aligned in the gutter; the caret's line is
-    // brighter so the gutter and the current-line band echo each other
-    const std::string number = std::to_string(first_line + i + 1);
-    const float number_w = backend_->measure_text(number);
-    backend_->draw_text(layout_.gutter_width - kGutterPad - number_w, y, number,
-                        first_line + i == cur.line() ? kLineNoCurFg
-                                                     : kLineNoFg);
-
-    // selection background under the text; the trailing '\n' of a
-    // full-line selection is deliberately not painted, but a line mark
-    // reaches the window edge so empty lines are visible too
-    for (const Highlight &sel : highlights) {
-      const std::size_t ss = sel.first;
-      const std::size_t se = sel.second;
-      if (sel.linewise) {
-        if (se > ls && ss <= le)
-          backend_->draw_rect(layout_.text_left, y, win_w - layout_.text_left,
-                              line_h, kSelectionColor);
-        continue;
-      }
-      if (se > ls && ss < le) {
-        const std::size_t cs = std::max(ss, ls);
-        const std::size_t ce = std::min(se, le);
-        const float x0 =
-            layout_.text_left + backend_->measure_text(text.substr(0, cs - ls));
-        const float x1 =
-            x0 + backend_->measure_text(text.substr(cs - ls, ce - cs));
-        backend_->draw_rect(x0, y, x1 - x0, line_h, kSelectionColor);
-      }
-    }
-
-    // draw the line as colored segments; uncovered gaps in default color.
-    // With an IME composition on the primary caret's line the preedit is
-    // drawn inline at the caret and the tail shifts right by its width.
-    const bool caret_line = first_line + i == cur.line();
-    std::size_t caret_in_line = 0;
-    if (caret_line) {
-      const std::size_t cb = cur.byte_offset(doc_);
-      caret_in_line = cb <= ls ? 0 : std::min(cb, le) - ls;
-    }
-    float x = layout_.text_left;
-    auto draw_range = [&](std::size_t from, std::size_t to) {
-      for (const render::Segment &segment : segments) {
-        const std::size_t seg_start = segment.doc_offset;
-        const std::size_t seg_end = seg_start + segment.text.size();
-        const std::size_t start = std::max(seg_start, from);
-        const std::size_t end = std::min(seg_end, to);
-        if (end <= start)
-          continue;
-        const std::string_view part(segment.text.data() + (start - seg_start),
-                                    end - start);
-        const render::Style &style =
-            applied_theme_.styles.get(segment.style_id);
-        const render::Color color{style.r, style.g, style.b, style.a};
-        const float part_w = backend_->measure_text(part);
-        backend_->draw_text(x, y, part, color);
-        if (style.underline)
-          backend_->draw_rect(x, y + line_h - 2.0f, part_w, 1.0f, color);
-        x += part_w;
-      }
-    };
-    if (caret_line && !preedit_.empty()) {
-      draw_range(ls, ls + caret_in_line);
-      const float pre_x = x;
-      const float sel_x =
-          pre_x + backend_->measure_text(preedit_.substr(0, preedit_cursor_));
-      const float sel_w = backend_->measure_text(
-          preedit_.substr(preedit_cursor_, preedit_sel_end_ - preedit_cursor_));
-      if (preedit_sel_end_ > preedit_cursor_)
-        backend_->draw_rect(sel_x, y, sel_w, line_h, kSelectionColor);
-      backend_->draw_text(pre_x, y, preedit_, kPreeditFg);
-      const float pre_w = backend_->measure_text(preedit_);
-      backend_->draw_rect(pre_x, y + line_h - 2.0f, pre_w, 1.0f,
-                          kPreeditUnderline);
-      x += pre_w;
-      draw_range(ls + caret_in_line, le);
-    } else {
-      draw_range(ls, le);
-    }
-  }
-
-  // caret: 2px bar at the cursor's line and column. Skipped while scrolled
-  // out of view (wheel browsing past the caret): the size_t row difference
-  // would wrap, and the float->int casts feeding the IME area would be UB.
-  // Also skipped while a redirect state (M-x) owns the keyboard: the echo
-  // line draws its own caret and takes the IME anchor with it.
-  const bool echo_mode = states_.active() != nullptr &&
-                         states_.active()->text_input_policy ==
-                             keymap::state::Text_input_policy::redirect;
+  // Panel seams paint AFTER the panels (so no panel overpaints them) and
+  // BEFORE the status bar and overlays (which stay on top). Every 1px seam in
+  // a frame shares panel.separator.
+  const render::Color seam_color = separator_color();
+  for (const ui::Rect &seam : layout_.separators)
+    backend_->draw_rect(seam.x, seam.y, seam.w, seam.h, seam_color);
+  // A seam sits on the FOLLOWING child's leading pixel, so it would clip the
+  // editor's own scrollbar corner; repaint the overlay bars above the seams.
+  if (editor_container_->visible())
+    editor_view_->render_overlay(*backend_);
   if (!echo_mode) {
-    for (const editor::Selection &sel : selections) {
-      const editor::Cursor &caret = sel.caret;
-      // rows scrolled out of view are skipped: the size_t difference
-      // would wrap, and the float->int casts feeding the IME area would
-      // be UB
-      if (caret.line() < first_line || caret.line() - first_line >= visible)
-        continue;
-      const std::size_t line_start = viewport_.line_offset(caret.line());
-      const std::size_t caret_byte = caret.byte_offset(doc_);
-      const bool is_primary = &sel == &selections.front();
-      float width = 0.0f;
-      if (is_primary) {
-        // caret prefix width: cached while (line, byte) is unchanged
-        if (caret_line_ != caret.line() || caret_byte_ != caret_byte) {
-          caret_line_ = caret.line();
-          caret_byte_ = caret_byte;
-          // The mergeable cursor hook (ruling 4) rides the cache edge:
-          // the primary caret moved since the last frame.
-          queue_script_hook("on_cursor_move");
-          const auto drawn =
-              viewport_.line_text(caret.line()).substr(0, kLineDrawBytes);
-          caret_width_ = backend_->measure_text(
-              drawn.substr(0, std::min(caret_byte - line_start, drawn.size())));
-        }
-        width = caret_width_;
-        // the preedit is drawn before the caret block: keep the bar at the
-        // IME cursor inside the composition
-        if (!preedit_.empty())
-          width += backend_->measure_text(preedit_.substr(0, preedit_cursor_));
-      } else {
-        const auto drawn =
-            viewport_.line_text(caret.line()).substr(0, kLineDrawBytes);
-        width = backend_->measure_text(
-            drawn.substr(0, std::min(caret_byte - line_start, drawn.size())));
-      }
-      const float caret_x = layout_.text_left + width;
-      const float caret_y =
-          kMargin + static_cast<float>(caret.line() - first_line) * line_h;
-      backend_->draw_rect(caret_x, caret_y, 2.0f, line_h,
-                          is_primary ? render::Color{235, 235, 120, 255}
-                                     : render::Color{210, 210, 210, 140});
-
-      if (is_primary) {
-        // IME candidates anchor at the rect's bottom edge (SDL maps the
-        // area to the XIM spot at y + h); ending the rect at the text
-        // baseline removes the descent + line-gap offset.
-        window_->set_text_input_area(static_cast<int>(caret_x),
-                                     static_cast<int>(caret_y), 2,
-                                     static_cast<int>(backend_->text_ascent()));
-      }
-    }
+    // The mergeable cursor hook rides the panel's caret-cache edge.
+    if (editor_view_->caret_moved())
+      queue_script_hook("on_cursor_move");
+    // IME candidates anchor at the rect's bottom edge (SDL maps the area to
+    // the XIM spot at y + h); ending the rect at the text baseline removes
+    // the descent + line-gap offset.
+    if (const auto &caret = editor_view_->caret_rect(); caret.has_value())
+      window_->set_text_input_area(static_cast<int>(caret->x),
+                                   static_cast<int>(caret->y), 2,
+                                   static_cast<int>(backend_->text_ascent()));
   }
 
   // status bar: the statusline slot owns the whole line while it answers
@@ -1329,7 +2149,11 @@ void App::draw() {
   if (echo_mode)
     backend_->draw_rect(0.0f, 0.0f, static_cast<float>(window_->size().first),
                         layout_.status_top, {0, 0, 0, 130});
-  if (echo_active())
+  if (fuzzy_)
+    draw_fuzzy(line_h);
+  else if (prompt_ || confirm_)
+    draw_dialog(line_h);
+  else if (echo_active())
     draw_mx_panel(line_h);
   else if (which_key_visible_)
     draw_which_key(line_h);
@@ -1681,14 +2505,15 @@ void App::service_pending_jump() {
 void App::draw_lsp_panels(float line_h) {
   const float win_w = static_cast<float>(window_->size().first);
   const float max_w = win_w - 2.0f * kMargin;
-  const editor::Cursor &cur = editor_.cursor();
-  const std::size_t first_line = viewport_.first_line();
-  const bool caret_visible = cur.line() >= first_line &&
-                             cur.line() - first_line < viewport_.visible_rows();
+  // Hover and completion share the themed chrome edge instead of the raw
+  // kSeparator constant, so a theme that overrides panel.separator recolours
+  // them too.
+  const render::Color frame = separator_color();
+  // The popup anchors at the caret body's bottom edge; a caret scrolled out
+  // of view falls back to the top margin exactly like the old cache did.
   float caret_y = kMargin;
-  if (caret_visible)
-    caret_y =
-        kMargin + static_cast<float>(cur.line() - first_line + 1) * line_h;
+  if (const auto &caret = editor_view_->caret_rect(); caret.has_value())
+    caret_y = caret->y + caret->h;
 
   if (hover_panel_) {
     const std::string &text = hover_panel_->text;
@@ -1709,7 +2534,7 @@ void App::draw_lsp_panels(float line_h) {
     const float panel_w = std::min(max_w, text_w + 24.0f);
     const float panel_h = static_cast<float>(rows) * line_h + 12.0f;
     float y = caret_y;
-    float x = layout_.text_left;
+    float x = editor_view_->text_left();
     if (hover_panel_->x >= 0.0f) {
       x = hover_panel_->x + 14.0f;
       y = hover_panel_->y + 18.0f;
@@ -1718,7 +2543,7 @@ void App::draw_lsp_panels(float line_h) {
       y = std::max(kMargin, caret_y - panel_h - line_h);
     y = std::min(y, std::max(kMargin, layout_.status_top - panel_h));
     x = std::min(std::max(kMargin, x), win_w - panel_w - kMargin);
-    backend_->draw_rect(x, y, panel_w, panel_h, kSeparator);
+    backend_->draw_rect(x, y, panel_w, panel_h, frame);
     backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
                         kPanelBg);
     for (std::size_t i = 0; i < rows; ++i)
@@ -1744,10 +2569,10 @@ void App::draw_lsp_panels(float line_h) {
     float y = caret_y;
     if (y + panel_h > layout_.status_top)
       y = std::max(kMargin, caret_y - panel_h - line_h);
-    const float x =
-        std::min(std::max(kMargin, layout_.text_left + caret_width_),
-                 win_w - panel_w - kMargin);
-    backend_->draw_rect(x, y, panel_w, panel_h, kSeparator);
+    const float x = std::min(std::max(kMargin, editor_view_->text_left() +
+                                                   editor_view_->caret_width()),
+                             win_w - panel_w - kMargin);
+    backend_->draw_rect(x, y, panel_w, panel_h, frame);
     backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
                         kPanelBg);
     for (std::size_t i = 0; i < rows; ++i) {
@@ -1775,19 +2600,27 @@ void App::draw_mx_panel(float line_h) {
   const std::size_t rows = std::min(mx_.filtered.size(), mx_max_visible_);
   const float panel_h = (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
   const float text_x = panel_x + 12.0f;
+  // The palette's frame and input hairline share the themed chrome edge.
+  const render::Color frame = separator_color();
 
   // 1px frame from two nested rects
-  backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, kSeparator);
+  backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, frame);
   backend_->draw_rect(panel_x + 1.0f, panel_y + 1.0f, panel_w - 2.0f,
                       panel_h - 2.0f, kPanelBg);
 
-  const std::string query_line = "M-x " + mx_.query;
+  // Compose the query with the IME preedit at the caret (same as the prompt
+  // and the editor) so a CJK composition is visible before it commits.
+  const std::string query_before = mx_.query.substr(0, mx_.caret);
+  const std::string query_after = mx_.query.substr(mx_.caret);
+  const std::string query_line = "M-x " + query_before + preedit_ + query_after;
   const float query_y = panel_y + 6.0f;
   backend_->draw_text(text_x, query_y, query_line, kNoticeFg);
   // the palette owns the caret and the IME anchor while mx is up; the
   // bar sits AT the caret's byte offset, not just at the end
-  const float prefix_w =
-      backend_->measure_text(query_line.substr(0, 4 + mx_.caret));
+  const std::size_t caret_in_preedit =
+      std::min(preedit_cursor_, preedit_.size());
+  const float prefix_w = backend_->measure_text(
+      "M-x " + query_before + preedit_.substr(0, caret_in_preedit));
   backend_->draw_rect(text_x + prefix_w, query_y, 2.0f, line_h,
                       {235, 235, 120, 255});
   window_->set_text_input_area(static_cast<int>(text_x + prefix_w),
@@ -1795,7 +2628,7 @@ void App::draw_mx_panel(float line_h) {
                                static_cast<int>(backend_->text_ascent()));
   // a hairline under the query separates input from the candidates
   backend_->draw_rect(panel_x + 1.0f, query_y + line_h + 1.0f, panel_w - 2.0f,
-                      1.0f, kSeparator);
+                      1.0f, frame);
 
   for (std::size_t i = 0; i < rows; ++i) {
     const float y = query_y + static_cast<float>(i + 1) * line_h + 2.0f;
@@ -1845,8 +2678,10 @@ void App::draw_which_key(float line_h) {
     return;
   const float panel_h = static_cast<float>(cands.size()) * line_h + 8.0f;
   const float panel_y = layout_.status_top - panel_h - 4.0f;
+  // The candidate card's top hairline uses the themed chrome edge.
+  const render::Color edge = separator_color();
   backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, panel_h, kPanelBg);
-  backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, 1.0f, kSeparator);
+  backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, 1.0f, edge);
   for (std::size_t i = 0; i < cands.size(); ++i) {
     const float y = panel_y + 4.0f + static_cast<float>(i) * line_h;
     const std::string key_str = key::format_key(cands[i].next_key); // once
@@ -1877,11 +2712,21 @@ void App::handle_event(const sdl::Event &event) {
     dispatch_key(key::Key{event.key_code, event.key_mods});
     return;
   case sdl::Event_type::text_editing: {
+    // A focused non-editor panel owns the keyboard: no IME composition is
+    // drawn or recorded for it.
+    if (panel_owns_keyboard())
+      return;
     // composition update: draw only, never part of the document
     const auto *st = states_.active();
     const auto policy =
         st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
-    if (policy == keymap::state::Text_input_policy::insert)
+    // The editor inserts, and a redirect line (M-x, prompt) composes into its
+    // buffer; a confirm has no text field and draws no composition.
+    const bool edits_line =
+        policy == keymap::state::Text_input_policy::insert ||
+        (policy == keymap::state::Text_input_policy::redirect &&
+         st->on_text_input);
+    if (edits_line)
       set_preedit(event.text, event.text_start, event.text_length);
     return;
   }
@@ -1897,13 +2742,17 @@ void App::handle_event(const sdl::Event &event) {
       swallow_next_text_ = false;
       return;
     }
+    // A focused non-editor panel never inserts: a printable key and its
+    // text die at the panel instead of reaching the document.
+    if (panel_owns_keyboard())
+      return;
     const auto *st = states_.active();
     const auto policy =
         st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
     switch (policy) {
     case keymap::state::Text_input_policy::insert:
       editor_.on_text_input(event.text);
-      viewport_.ensure_cursor_visible(editor_.cursor().line());
+      editor_view_->ensure_caret_visible();
       return;
     case keymap::state::Text_input_policy::swallow:
       return;
@@ -1918,14 +2767,17 @@ void App::handle_event(const sdl::Event &event) {
     return;
   }
   case sdl::Event_type::mouse_wheel: {
+    // The focused panel owns the wheel too: it becomes a panel-layer key
+    // (<wheel-up>/<wheel-down> -> the list commands) and never scrolls the
+    // body behind it. Enter and the echo line page one unit per notch; the
+    // body scrolls its usual three lines.
+    const bool panel_scroll = panel_owns_keyboard();
     // Accumulate fractional motion (trackpads); scroll whole notches only.
     // wheel_y > 0 = view earlier content. Each notch is a keymap event:
     // <wheel-up>/<wheel-down> (and ctrl-/alt- variants) are rebindable,
     // and the mx state binds them to its own pagers.
     constexpr float kLinesPerUnit = 3.0f;
-    // the echo line pages one candidate per unit (its old feel); the body
-    // scrolls three text lines per unit
-    const float scale = echo_active() ? 1.0f : kLinesPerUnit;
+    const float scale = (echo_active() || panel_scroll) ? 1.0f : kLinesPerUnit;
     pending_scroll_ += event.wheel_y * scale;
     const int whole = static_cast<int>(pending_scroll_);
     if (whole == 0)
@@ -1939,11 +2791,85 @@ void App::handle_event(const sdl::Event &event) {
     return;
   }
   case sdl::Event_type::mouse_button: {
-    if (!event.mouse_down)
-      return;        // release: the press/drag own the selection state
-    clear_preedit(); // clicking cancels an IME composition
+    pointer_x_ = event.mouse_x;
+    pointer_y_ = event.mouse_y;
+    if (!event.mouse_down) {
+      // Release: a scrollbar drag ends (no hit test — the press owned the
+      // axis), otherwise the gesture layer hears <mouse-release>. The bound
+      // command (scrollbar_release) clears the panel's active axis. A
+      // focused non-editor panel owns the pointer, so the body hears no
+      // gesture — but clear any drag armed before the focus move so a later
+      // body drag cannot inherit it.
+      if (panel_owns_keyboard()) {
+        end_scrollbar_drag();
+        return;
+      }
+      dispatch_key(key::Key{key::kMouseRelease, key::mod_none});
+      return;
+    }
+    clear_preedit();           // clicking cancels an IME composition
     completion_panel_.reset(); // a click leaves any LSP panel
     hover_panel_.reset();
+
+    // Click-to-focus BEFORE the editor's scrollbar hit test: the topmost
+    // visible panel under the pointer owns the press. A press in a
+    // non-editor panel only moves focus and returns — it must never reach
+    // the body's caret mapping or text input, so the caret stays put.
+    //
+    // A click outside the content band (the status bar, or above it) is not
+    // a body click: without this guard it would fall through to byte_at,
+    // whose y clamp lands on the last line and moves the caret.
+    if (event.mouse_y < 0.0f || event.mouse_y >= layout_.status_top)
+      return;
+    // Horizontal overflow means "past the end of the line": clamp x to the
+    // content edge so the hit test still resolves to the panel owning that
+    // row and byte_at keeps its end-of-line mapping.
+    const float hit_x = std::clamp(
+        event.mouse_x, 0.0f, static_cast<float>(window_->size().first) - 1.0f);
+    ui::Panel *hit = panel_at(hit_x, event.mouse_y);
+    if (hit == nullptr) {
+      // Inside the content band but in a layout gap between panels: nothing
+      // to focus and no caret to move.
+      return;
+    }
+    if (hit != editor_container_) {
+      if (echo_active())
+        switch_state_off();
+      focus_manager_.set_focus(hit->id());
+      end_scrollbar_drag();
+      // The focused panel now owns the press: hand it RECT-LOCAL coordinates
+      // so it can hit-test its own rows without knowing where it sits. The
+      // file tree selects the row first and activates it (single click).
+      // Only the first click acts: a second click of a double click would
+      // toggle a directory twice (a no-op) or re-run load_file on a file.
+      if (event.mouse_clicks < 2)
+        static_cast<void>(hit->on_mouse_press(event.mouse_x - hit->rect().x,
+                                              event.mouse_y - hit->rect().y));
+      return;
+    }
+    // A press in the editor hands the keyboard back and continues below
+    // (scrollbar, byte mapping, pseudo-key dispatch).
+    focus_manager_.set_focus(editor_container_->id());
+
+    // Overlay scrollbars are hit-tested FIRST: a bar click dispatches the
+    // bar's pseudo key instead of <mouse-left>, so the pointer bindings
+    // never see it. The keymap stays the single dispatch path.
+    const ui::Scroll_axis axis =
+        editor_view_->scrollbar_hit(event.mouse_x, event.mouse_y);
+    if (axis != ui::Scroll_axis::none) {
+      if (echo_active())
+        switch_state_off();
+      const std::uint32_t code = axis == ui::Scroll_axis::vertical
+                                     ? key::kScrollbarVertical
+                                     : key::kScrollbarHorizontal;
+      // Bar presses are unconditional: key mods must not turn a plain
+      // click into an unbound ctrl-<scrollbar-vertical> chord. The bound
+      // command (scrollbar_press_*) owns the axis and the pointer jump.
+      dispatch_key(key::Key{code, key::mod_none});
+      return;
+    }
+    // A press off the bars ends any stale drag before it becomes a click.
+    end_scrollbar_drag();
 
     // a click in the document is focus moving back to the body: any
     // echo-line state (M-x) yields before the caret lands
@@ -1961,16 +2887,36 @@ void App::handle_event(const sdl::Event &event) {
     return;
   }
   case sdl::Event_type::mouse_motion:
-    mouse_byte_ = byte_at(event.mouse_x, event.mouse_y);
+    pointer_x_ = event.mouse_x;
+    pointer_y_ = event.mouse_y;
     if (event.mouse_down) {
       // drag: the press set the anchor; the caret follows the pointer and
-      // extends the selection (the binding is <mouse-drag>)
+      // extends the selection (the binding is <mouse-drag>) — unless a
+      // scrollbar owns the drag, in which case the bar follows instead.
       hover_panel_.reset();
+      // A focused non-editor panel owns the pointer: a body drag would move
+      // a caret the user cannot see (behind the panel).
+      if (panel_owns_keyboard())
+        return;
+      if (dragging_axis_ != ui::Scroll_axis::none) {
+        dispatch_key(key::Key{key::kScrollbarDrag, key::mod_none});
+        return;
+      }
+      // Only a text drag needs the byte under the pointer (byte_at fills the
+      // row cache and measures glyphs), so it runs after the bar branch.
+      mouse_byte_ = byte_at(event.mouse_x, event.mouse_y);
       dispatch_key(key::Key{key::kMouseDrag, event.key_mods});
       return;
     }
     // Bare motion only feeds hover tracking; service_timers fires the
     // request once the pointer has been still for 300 ms.
+    // The pointer is over the focused panel, not the body, so there is no
+    // editor hover to track (mouse_byte_ still maps the body).
+    if (panel_owns_keyboard()) {
+      mouse_present_ = false;
+      hover_panel_.reset();
+      return;
+    }
     mouse_present_ = true;
     hover_x_ = event.mouse_x;
     hover_y_ = event.mouse_y;
@@ -1980,6 +2926,9 @@ void App::handle_event(const sdl::Event &event) {
   case sdl::Event_type::mouse_leave:
     mouse_present_ = false;
     hover_panel_.reset();
+    // A release outside the window never arrives; drop the drag so the
+    // next press starts clean.
+    end_scrollbar_drag();
     return;
   case sdl::Event_type::window:
   case sdl::Event_type::other:
@@ -1987,72 +2936,79 @@ void App::handle_event(const sdl::Event &event) {
   }
 }
 
-std::size_t App::byte_at(float x, float y) {
-  // pixel -> line: rows are line_h tall under the top margin (truncation
-  // is fine: negative rows clamp to 0 anyway); rows past the content
-  // clamp onto the last line, so bottom-margin clicks land there
-  const float line_h = backend_->line_height();
-  const auto row =
-      static_cast<std::ptrdiff_t>((y - layout_.content_top) / line_h);
-  const std::size_t first_line = viewport_.first_line();
-  const std::size_t rows = viewport_.visible_rows();
-  const std::size_t visible =
-      doc_.line_exists(first_line + rows - 1)
-          ? rows
-          : (doc_.line_count() > first_line ? doc_.line_count() - first_line
-                                            : 0);
-  const auto max_row =
-      static_cast<std::ptrdiff_t>(visible > 1 ? visible - 1 : 0);
-  const std::size_t line =
-      first_line +
-      static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(row, 0, max_row));
+ui::Output_view &App::output_panel() { return *output_view_; }
 
-  // pixel -> byte column: walk UTF-8 characters (continuation bytes stay
-  // with their lead byte); the caret goes on the left edge of the glyph
-  // whose left half was clicked, past the end it sits at end-of-line
-  const std::size_t ls = viewport_.line_offset(line);
-  const std::string_view text = viewport_.line_text(line);
-  // clicks left of the text (gutter or the gap behind the text) clamp to
-  // column 0 naturally: a non-positive offset stops the walk immediately
-  float px = x - layout_.text_left;
-  std::size_t byte = 0;
-  while (px > 0.0f && byte < text.size()) {
-    std::size_t next = byte + 1;
-    while (next < text.size() &&
-           (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80)
-      ++next;
-    const float w = backend_->measure_text(text.substr(byte, next - byte));
-    if (px < w / 2.0f)
-      break; // left half of the glyph: caret before it
-    px -= w;
-    byte = next;
+void App::append_output(std::string line) {
+  if (output_view_ == nullptr)
+    return;
+  output_view_->append(std::move(line));
+  // The FIRST line of output reveals a log that has never been shown, but
+  // never focuses it: set_panel_visible(show) only flags the layout, so the
+  // keyboard stays where it was. The latch makes it one-shot -- otherwise the
+  // next line would un-hide a panel the user deliberately toggled off.
+  if (!output_container_->visible() && !output_auto_shown_) {
+    output_auto_shown_ = true;
+    set_panel_visible(output_container_->id(), true);
   }
-  return ls + byte;
+}
+
+void App::set_file_tree_root(const std::filesystem::path &path) {
+  // set_root clears the selection; the panel re-clamps its scroll offset on
+  // its next geometry/render pass, so no stale row index survives the swap.
+  file_tree_.set_root(path);
+}
+
+std::size_t App::byte_at(float x, float y) {
+  // The panel maps through the same visual rows it drew; the gutter and
+  // gap clamps and the UTF-8 walk live there now.
+  return editor_view_->byte_at(x, y);
+}
+
+ui::Panel *App::panel_at(float x, float y) const {
+  // Reverse paint order: the last painted panel is topmost, so it wins a
+  // point two overlapping panels both contain (none overlap today, but the
+  // hit test must match what the user sees as panels start to float).
+  for (auto it = layout_.panels.rbegin(); it != layout_.panels.rend(); ++it) {
+    ui::Panel *panel = focus_manager_.find(it->id);
+    // A visible-but-stale layout entry (a toggle that has not been recomputed
+    // yet) must not win a hit; only what is on screen is clickable.
+    if (panel != nullptr && panel->visible() && panel->rect().contains(x, y))
+      return panel;
+  }
+  return nullptr;
+}
+
+void App::end_scrollbar_drag() {
+  dragging_axis_ = ui::Scroll_axis::none;
+  editor_view_->scrollbar_release();
 }
 
 void App::update_geometry() {
-  const float line_h = backend_->line_height();
-  const int win_h = window_->size().second;
-  // the gutter tracks the line count's digit count and only ever grows:
-  // crossing 9->10 or 99->100 widens it once, never back
-  // Known lines only: a streamed document discovers lines on demand, and
-  // the gutter is allowed to grow when the index finds more.
-  while (doc_.known_line_count() > gutter_capacity_)
-    gutter_capacity_ *= 10;
-  std::size_t digits = 1;
-  for (std::size_t cap = gutter_capacity_; cap >= 10; cap /= 10)
-    ++digits;
-  // measure_text("0") + breathing room on both sides
-  layout_.gutter_width =
-      static_cast<float>(digits) * backend_->measure_text("0") + kGutterPad +
-      4.0f;
-  layout_.content_top = kMargin;
-  layout_.status_top = static_cast<float>(win_h) - kStatusHeight;
-  layout_.content_bottom = layout_.status_top - kBottomPad;
-  layout_.text_left = layout_.gutter_width + kMargin;
-  const auto rows = static_cast<std::size_t>(
-      std::max(0.0f, (layout_.content_bottom - layout_.content_top) / line_h));
-  viewport_.set_geometry(rows);
+  layout_.status_top =
+      static_cast<float>(window_->size().second) - kStatusHeight;
+  layout_width_ = static_cast<float>(window_->size().first);
+  // A visible leaf must be a registered, visible panel; everything else is
+  // hidden to the layout and reserves no space (hiding "files" hands the
+  // editor the full width). Every panel starts with an empty rect so a
+  // panel absent from the tree or hidden can never be clicked. The same
+  // pass backs the inline layout helpers (otter.layout), so they cannot
+  // disagree with a frame.
+  recompute_layout_rects();
+  // The body owns the gutter width, row count and wrap columns now; App
+  // keeps only the text origin its floating overlays align to. A hidden
+  // editor has an empty rect — measuring it would derive overlays and byte
+  // mapping from a zero-sized body, so leave the last visible metrics in
+  // place and let the next visible pass refresh them.
+  if (!editor_container_->rect().empty())
+    editor_view_->update_metrics(*backend_, editor_container_->rect());
+  // The sidebar derives its row count from the same rect pass; a resize is
+  // what re-reveals the selection (wheel scrolling must survive redraws).
+  if (file_tree_view_ != nullptr && !file_tree_container_->rect().empty())
+    file_tree_view_->update_metrics(*backend_, file_tree_container_->rect());
+  // The output log derives its viewport row count the same way; a shrink
+  // clamps a scrolled-away view, a growth keeps a follower on the tail.
+  if (output_view_ != nullptr && !output_container_->rect().empty())
+    output_view_->update_metrics(*backend_, output_container_->rect());
 }
 
 // -- key dispatch -----------------------------------------------------------
@@ -2214,20 +3170,186 @@ void App::setup_keymap() {
               [this] { editor_.on_triple_click(mouse_byte_); });
   add_command("switch_back", "Return to the previous mode", "app",
               [this] { switch_state_back(); });
+  // -- panel focus ------------------------------------------------------------
+  // Category "panel": execute() must not drag the careted body into view
+  // while the keyboard belongs to another panel.
+  add_command("focus_editor", "Focus the editor body", "panel", [this] {
+    if (ui::Panel *panel = focus_manager_.find_by_kind(ui::Widget_kind::editor))
+      focus_manager_.set_focus(panel->id());
+  });
+  add_command("focus_next_panel", "Focus the next visible panel", "panel",
+              [this] { focus_manager_.focus_next(); });
+  add_command("focus_prev_panel", "Focus the previous visible panel", "panel",
+              [this] { focus_manager_.focus_prev(); });
+  // -- file tree list -------------------------------------------------------
+  // Category "list": like "panel", execute() must not pull the editor caret
+  // for a list move (the keyboard belongs to the sidebar). Every list
+  // command resolves the FOCUSED panel and no-ops unless it is the tree.
+  add_command("list_next", "Select the next file-tree row", "list", [this] {
+    if (auto *panel = focused_file_tree())
+      panel->list_next();
+  });
+  add_command("list_prev", "Select the previous file-tree row", "list", [this] {
+    if (auto *panel = focused_file_tree())
+      panel->list_prev();
+  });
+  add_command("list_activate", "Open the selected file or toggle a directory",
+              "list", [this] {
+                if (auto *panel = focused_file_tree())
+                  panel->list_activate();
+              });
+  add_command("list_expand", "Expand the selected directory", "list", [this] {
+    if (auto *panel = focused_file_tree())
+      panel->list_expand();
+  });
+  add_command("list_collapse",
+              "Collapse the selected directory, or jump to its parent", "list",
+              [this] {
+                if (auto *panel = focused_file_tree())
+                  panel->list_collapse();
+              });
+  add_command("list_parent", "Select the parent directory", "list", [this] {
+    if (auto *panel = focused_file_tree())
+      panel->list_parent();
+  });
+  add_command("list_scroll_up", "Scroll the file tree up one row", "list",
+              [this] {
+                if (auto *panel = focused_file_tree())
+                  panel->list_scroll_up();
+              });
+  add_command("list_scroll_down", "Scroll the file tree down one row", "list",
+              [this] {
+                if (auto *panel = focused_file_tree())
+                  panel->list_scroll_down();
+              });
+  // -- file operations --------------------------------------------------------
+  // Category "panel": like a focus move, an operation must not drag the body
+  // caret into view. Defaults come from the focused tree selection or the
+  // open document; a missing target is a notice, never a crash.
+  add_command("file_new", "Create a file next to the selection", "panel",
+              [this] { start_file_new(/*directory=*/false); });
+  add_command("file_new_dir", "Create a directory next to the selection",
+              "panel", [this] { start_file_new(/*directory=*/true); });
+  add_command("file_rename", "Rename the selected file or directory", "panel",
+              [this] { start_file_rename(); });
+  add_command("file_delete", "Delete the selected file (with confirmation)",
+              "panel", [this] { start_file_delete(); });
+  add_command("file_copy", "Copy the selected file", "panel",
+              [this] { start_file_copy(/*move=*/false); });
+  add_command("file_move", "Move or rename the selected file", "panel",
+              [this] { start_file_copy(/*move=*/true); });
+  add_command("focus_files", "Focus the file tree", "panel", [this] {
+    // The container is cached at construction; its own id is the focus key,
+    // so there is no need to look "files" up in the focus manager first.
+    if (file_tree_container_ == nullptr)
+      return;
+    if (set_panel_visible(file_tree_container_->id(), true))
+      focus_manager_.set_focus(file_tree_container_->id());
+  });
+  add_command(
+      "toggle_files_panel", "Show or hide the file tree", "panel", [this] {
+        if (file_tree_container_ == nullptr)
+          return;
+        if (file_tree_container_->visible()) {
+          set_panel_visible(file_tree_container_->id(), false);
+        } else if (set_panel_visible(file_tree_container_->id(), true)) {
+          focus_manager_.set_focus(file_tree_container_->id());
+        }
+      });
+  // -- output log -------------------------------------------------------------
+  // "panel"/"list" categories keep execute() from pulling the editor caret:
+  // scrolling the log must never move the body view. The scroll commands act
+  // on the content directly (the log is a singleton, not selection-driven);
+  // visibility and the focus key belong to the container.
+  add_command("toggle_output_panel", "Show or hide the output panel", "panel",
+              [this] {
+                if (output_container_ == nullptr)
+                  return;
+                // Any explicit toggle takes ownership of visibility: a later
+                // append must not auto-reveal (and undo) the user's choice.
+                output_auto_shown_ = true;
+                if (output_container_->visible()) {
+                  set_panel_visible(output_container_->id(), false);
+                } else if (set_panel_visible(output_container_->id(), true)) {
+                  focus_manager_.set_focus(output_container_->id());
+                }
+              });
+  add_command("output_clear", "Clear the output panel", "list", [this] {
+    if (output_view_ != nullptr)
+      output_view_->clear();
+  });
+  add_command("output_scroll_up", "Scroll the output panel up one row", "list",
+              [this] {
+                if (output_view_ != nullptr)
+                  output_view_->scroll_rows(-1);
+              });
+  add_command("output_scroll_down", "Scroll the output panel down one row",
+              "list", [this] {
+                if (output_view_ != nullptr)
+                  output_view_->scroll_rows(1);
+              });
+  add_command("output_scroll_top", "Scroll the output panel to the top", "list",
+              [this] {
+                if (output_view_ != nullptr)
+                  output_view_->scroll_to_top();
+              });
+  add_command("output_scroll_bottom", "Scroll the output panel to the tail",
+              "list", [this] {
+                if (output_view_ != nullptr)
+                  output_view_->scroll_to_bottom();
+              });
   add_command("scroll_line_up", "Scroll the view up one line", "view",
-              [this] { viewport_.scroll_by(-1); });
+              [this] { editor_view_->scroll_rows(-1); });
   add_command("scroll_line_down", "Scroll the view down one line", "view",
-              [this] { viewport_.scroll_by(1); });
-  add_command(
-      "scroll_half_up", "Scroll the view half a page up", "view", [this] {
-        viewport_.scroll_by(-static_cast<int>(viewport_.visible_rows() / 2));
-      });
-  add_command(
-      "scroll_half_down", "Scroll the view half a page down", "view", [this] {
-        viewport_.scroll_by(static_cast<int>(viewport_.visible_rows() / 2));
-      });
+              [this] { editor_view_->scroll_rows(1); });
+  add_command("scroll_half_up", "Scroll the view half a page up", "view",
+              [this] {
+                editor_view_->scroll_rows(
+                    -static_cast<int>(editor_view_->visible_rows() / 2));
+              });
+  add_command("scroll_half_down", "Scroll the view half a page down", "view",
+              [this] {
+                editor_view_->scroll_rows(
+                    static_cast<int>(editor_view_->visible_rows() / 2));
+              });
   add_command("view_center", "Keep the cursor line centered in the view",
-              "view", [this] { viewport_.center_on(editor_.cursor().line()); });
+              "view", [this] { editor_view_->center_on_caret(); });
+  // -- overlay scrollbar (view commands own the scroll position) -------------
+  // Both press commands differ only in the axis; the App-owned pointer state
+  // they jump to is read here.
+  auto press_bar = [this](ui::Scroll_axis axis) {
+    dragging_axis_ = axis;
+    editor_view_->scrollbar_press(axis, pointer_x_, pointer_y_);
+  };
+  add_command("scrollbar_press_vertical",
+              "Jump the vertical bar thumb to the pointer", "view",
+              [press_bar] { press_bar(ui::Scroll_axis::vertical); });
+  add_command("scrollbar_press_horizontal",
+              "Jump the horizontal bar thumb to the pointer", "view",
+              [press_bar] { press_bar(ui::Scroll_axis::horizontal); });
+  add_command("scrollbar_drag", "Drag the active scrollbar thumb", "view",
+              [this] {
+                if (dragging_axis_ == ui::Scroll_axis::none)
+                  return;
+                editor_view_->scrollbar_drag(pointer_x_, pointer_y_);
+              });
+  add_command("scrollbar_release", "End a scrollbar drag", "view",
+              [this] { end_scrollbar_drag(); });
+  // Horizontal keyboard scrolling (wrap off only); no default bindings,
+  // but Lua can bind scroll_left/scroll_right/scroll_to_left.
+  add_command("scroll_left", "Scroll left one column (no wrap)", "view",
+              [this] { editor_view_->scroll_columns(-1); });
+  add_command("scroll_right", "Scroll right one column (no wrap)", "view",
+              [this] { editor_view_->scroll_columns(1); });
+  add_command("scroll_to_left", "Scroll back to column 0 (no wrap)", "view",
+              [this] { editor_view_->scroll_columns_to(0); });
+  // The horizontal bar only exists with soft wrap off, so this is the
+  // reachable way in (M-x / Lua; intentionally no default chord). Setting
+  // the flag is enough: update_geometry re-derives the wrap rules next frame
+  // and Display_map clamps left_column to 0 when wrapping comes back.
+  add_command("toggle_wrap", "Toggle soft wrap", "view", [this] {
+    editor_view_->set_wrap_enabled(!editor_view_->wrap_enabled());
+  });
   add_command("delete_to_line_end",
               "Delete to end of line (join at end of line)", "edit",
               [this] { editor_.delete_to_line_end(); });
@@ -2401,6 +3523,102 @@ void App::setup_keymap() {
   add_command("mx_cancel", "M-x: dismiss without running", "app",
               [this] { switch_state_back(); });
 
+  // -- prompt / confirm dialog commands --------------------------------------
+  // Prompt editing mirrors the M-x caret math (UTF-8 aware, byte offsets).
+  // Every command guards on prompt_: an overridden binding may fire late.
+  add_command("prompt_backspace",
+              "Prompt: erase the character before the caret", "app",
+              [this, mx_cont] {
+                if (!prompt_ || prompt_->caret == 0)
+                  return;
+                Prompt &p = *prompt_;
+                std::size_t b = p.caret;
+                while (b > 0 && mx_cont(p.buffer[b - 1]))
+                  --b;
+                if (b > 0)
+                  --b; // the lead byte
+                p.buffer.erase(b, p.caret - b);
+                p.caret = b;
+              });
+  add_command("prompt_delete", "Prompt: erase the character at the caret",
+              "app", [this, mx_cont] {
+                if (!prompt_ || prompt_->caret >= prompt_->buffer.size())
+                  return;
+                Prompt &p = *prompt_;
+                std::size_t e = p.caret + 1;
+                while (e < p.buffer.size() && mx_cont(p.buffer[e]))
+                  ++e;
+                p.buffer.erase(p.caret, e - p.caret);
+              });
+  add_command("prompt_left", "Prompt: move the caret left", "app",
+              [this, mx_cont] {
+                if (!prompt_ || prompt_->caret == 0)
+                  return;
+                Prompt &p = *prompt_;
+                --p.caret;
+                while (p.caret > 0 && mx_cont(p.buffer[p.caret]))
+                  --p.caret;
+              });
+  add_command("prompt_right", "Prompt: move the caret right", "app",
+              [this, mx_cont] {
+                if (!prompt_ || prompt_->caret >= prompt_->buffer.size())
+                  return;
+                Prompt &p = *prompt_;
+                ++p.caret;
+                while (p.caret < p.buffer.size() && mx_cont(p.buffer[p.caret]))
+                  ++p.caret;
+              });
+  add_command("prompt_home", "Prompt: caret to start", "app", [this] {
+    if (prompt_)
+      prompt_->caret = 0;
+  });
+  add_command("prompt_end", "Prompt: caret to end", "app", [this] {
+    if (prompt_)
+      prompt_->caret = prompt_->buffer.size();
+  });
+  add_command("prompt_kill_to_end", "Prompt: erase from the caret to the end",
+              "app", [this] {
+                if (prompt_)
+                  prompt_->buffer.erase(prompt_->caret);
+              });
+  add_command("prompt_submit", "Prompt: submit the edited text", "app", [this] {
+    if (!prompt_)
+      return;
+    // Move the data out FIRST: the state's on_exit must not route a cancel
+    // for a dialog that is successfully submitting.
+    Prompt submitted = std::move(*prompt_);
+    prompt_.reset();
+    switch_state_back();
+    if (submitted.submit)
+      submitted.submit(submitted.buffer);
+  });
+  add_command("prompt_cancel", "Prompt: dismiss without submitting", "app",
+              [this] { switch_state_back(); });
+  // The yes path also moves the data out before switching back; the no path
+  // leaves it for on_exit, so Esc/C-g (which borrow the registry's exit)
+  // route the same callback.
+  const auto confirm_yes_now = [this] {
+    if (!confirm_)
+      return;
+    Confirm accepted = std::move(*confirm_);
+    confirm_.reset();
+    switch_state_back();
+    if (accepted.yes)
+      accepted.yes();
+  };
+  add_command("confirm_yes", "Confirm: accept", "app", confirm_yes_now);
+  add_command("confirm_no", "Confirm: decline", "app",
+              [this] { switch_state_back(); });
+  add_command("confirm_accept", "Confirm: choose the default answer", "app",
+              [this, confirm_yes_now] {
+                // Enter takes the visible default ([Y/n] accepts, [y/N]
+                // declines), so a destructive default still needs y.
+                if (confirm_ && confirm_->default_yes)
+                  confirm_yes_now();
+                else
+                  switch_state_back();
+              });
+
   // -- state skeleton: only mx is engine-owned (the echo line mechanism).
   // normal/insert/visual are PLUGIN territory — see
   // src/script/builtin/modal_vim.lua.
@@ -2422,6 +3640,156 @@ void App::setup_keymap() {
   });
   if (auto added = states_.register_state(std::move(mx)); !added)
     log_.error("mx state registration failed: " +
+               keymap::state::message(added.error()));
+
+  // -- dialog states: reuse the redirect machinery ---------------------------
+  // "prompt" edits a UTF-8 line (text_input redirect), "confirm" is a yes/no
+  // surface whose keys live in its keymap. Both are redirect states on
+  // purpose: a redirect owns the keyboard ahead of the panel layer, so a
+  // prompt stays typable while the file list holds focus.
+  keymap::state::State prompt;
+  prompt.name = "prompt";
+  prompt.display_name = "PROMPT";
+  prompt.text_input_policy = keymap::state::Text_input_policy::redirect;
+  prompt.on_exit = keymap::state::as_hook([this] {
+    if (!prompt_)
+      return;
+    // Left the state without submitting (Esc, C-g, a focus click): route the
+    // cancel callback once and drop the data.
+    Prompt open = std::move(*prompt_);
+    prompt_.reset();
+    if (open.cancel)
+      open.cancel();
+  });
+  prompt.on_text_input =
+      keymap::state::as_text_hook([this](std::string_view text) {
+        if (!prompt_)
+          return;
+        prompt_->buffer.insert(prompt_->caret, text);
+        prompt_->caret += text.size();
+      });
+  if (auto added = states_.register_state(std::move(prompt)); !added)
+    log_.error("prompt state registration failed: " +
+               keymap::state::message(added.error()));
+
+  keymap::state::State confirm;
+  confirm.name = "confirm";
+  confirm.display_name = "CONFIRM";
+  confirm.text_input_policy = keymap::state::Text_input_policy::redirect;
+  confirm.on_exit = keymap::state::as_hook([this] {
+    if (!confirm_)
+      return;
+    // An exit that is not an accept is a decline.
+    Confirm open = std::move(*confirm_);
+    confirm_.reset();
+    if (open.no)
+      open.no();
+  });
+  if (auto added = states_.register_state(std::move(confirm)); !added)
+    log_.error("confirm state registration failed: " +
+               keymap::state::message(added.error()));
+
+  // -- fuzzy finder commands and state ---------------------------------------
+  // Category "fuzzy": the popup owns the keyboard (a redirect state), so a
+  // command must not drag the body caret into view. Every editing command
+  // guards on fuzzy_: an overridden binding may fire after the popup closed.
+  add_command("fuzzy_find", "Find a file by fuzzy name (Ctrl-Shift-P)", "fuzzy",
+              [this] { open_fuzzy(); });
+  add_command("fuzzy_accept", "Fuzzy: open the selected file", "fuzzy",
+              [this] { fuzzy_accept_selected(); });
+  add_command("fuzzy_cancel", "Fuzzy: dismiss without opening", "fuzzy",
+              [this] { switch_state_back(); });
+  add_command("fuzzy_next", "Fuzzy: select the next match", "fuzzy", [this] {
+    if (fuzzy_ && !fuzzy_->results.empty())
+      fuzzy_->selected = (fuzzy_->selected + 1) % fuzzy_->results.size();
+  });
+  add_command("fuzzy_prev", "Fuzzy: select the previous match", "fuzzy",
+              [this] {
+                if (!fuzzy_ || fuzzy_->results.empty())
+                  return;
+                if (fuzzy_->selected > 0)
+                  --fuzzy_->selected;
+                else
+                  fuzzy_->selected = fuzzy_->results.size() - 1;
+              });
+  add_command("fuzzy_backspace", "Fuzzy: erase the character before the caret",
+              "fuzzy", [this, mx_cont] {
+                if (!fuzzy_ || fuzzy_->caret == 0)
+                  return;
+                Fuzzy_popup &p = *fuzzy_;
+                std::size_t b = p.caret;
+                while (b > 0 && mx_cont(p.query[b - 1]))
+                  --b;
+                if (b > 0)
+                  --b; // the lead byte
+                p.query.erase(b, p.caret - b);
+                p.caret = b;
+                fuzzy_refilter();
+              });
+  add_command("fuzzy_delete", "Fuzzy: erase the character at the caret",
+              "fuzzy", [this, mx_cont] {
+                if (!fuzzy_ || fuzzy_->caret >= fuzzy_->query.size())
+                  return;
+                Fuzzy_popup &p = *fuzzy_;
+                std::size_t e = p.caret + 1;
+                while (e < p.query.size() && mx_cont(p.query[e]))
+                  ++e;
+                p.query.erase(p.caret, e - p.caret);
+                fuzzy_refilter();
+              });
+  add_command("fuzzy_left", "Fuzzy: move the query caret left", "fuzzy",
+              [this, mx_cont] {
+                if (!fuzzy_ || fuzzy_->caret == 0)
+                  return;
+                Fuzzy_popup &p = *fuzzy_;
+                --p.caret;
+                while (p.caret > 0 && mx_cont(p.query[p.caret]))
+                  --p.caret;
+              });
+  add_command("fuzzy_right", "Fuzzy: move the query caret right", "fuzzy",
+              [this, mx_cont] {
+                if (!fuzzy_ || fuzzy_->caret >= fuzzy_->query.size())
+                  return;
+                Fuzzy_popup &p = *fuzzy_;
+                ++p.caret;
+                while (p.caret < p.query.size() && mx_cont(p.query[p.caret]))
+                  ++p.caret;
+              });
+  add_command("fuzzy_home", "Fuzzy: query caret to start", "fuzzy", [this] {
+    if (fuzzy_)
+      fuzzy_->caret = 0;
+  });
+  add_command("fuzzy_end", "Fuzzy: query caret to end", "fuzzy", [this] {
+    if (fuzzy_)
+      fuzzy_->caret = fuzzy_->query.size();
+  });
+  add_command("fuzzy_kill_to_end", "Fuzzy: erase from the caret to the end",
+              "fuzzy", [this] {
+                if (!fuzzy_)
+                  return;
+                fuzzy_->query.erase(fuzzy_->caret);
+                fuzzy_refilter();
+              });
+
+  // The state reuses the redirect machinery: text_input is the single text
+  // source, and the popup's storage is App-owned. open_fuzzy() resets and
+  // refilters before switching, so on_enter has nothing to do; on_exit drops
+  // the storage for Esc/C-g/a focus click.
+  keymap::state::State fuzzy;
+  fuzzy.name = "fuzzy";
+  fuzzy.display_name = "FUZZY";
+  fuzzy.text_input_policy = keymap::state::Text_input_policy::redirect;
+  fuzzy.on_exit = keymap::state::as_hook([this] { fuzzy_.reset(); });
+  fuzzy.on_text_input =
+      keymap::state::as_text_hook([this](std::string_view text) {
+        if (!fuzzy_)
+          return;
+        fuzzy_->query.insert(fuzzy_->caret, text);
+        fuzzy_->caret += text.size();
+        fuzzy_refilter(); // synchronous: snapshot copy + scoring
+      });
+  if (auto added = states_.register_state(std::move(fuzzy)); !added)
+    log_.error("fuzzy state registration failed: " +
                keymap::state::message(added.error()));
 
   // -- default bindings: data, loaded with validation -------------------------
@@ -2450,6 +3818,14 @@ void App::setup_keymap() {
                  keymap::message(bound.error()));
   }
 
+  // The panel key layers load their defaults now that every command exists
+  // (binding needs the command ids; the panel objects were built earlier).
+  // A Lua otter.panel.bind later overrides any of them.
+  if (file_tree_view_ != nullptr)
+    file_tree_view_->bind_default_keys(commands_);
+  if (output_view_ != nullptr)
+    output_view_->bind_default_keys(commands_);
+
   // the wheel pagers by id: no per-tick name lookups
   if (const auto *prev = commands_.find_by_name("mx_prev"))
     mx_pager_[0] = prev->id;
@@ -2468,7 +3844,7 @@ void App::mx_refilter() {
   mx_.selected = 0;
 }
 
-keymap::Keymap *App::pending_keymap() {
+const keymap::Keymap *App::resolved_pending_owner() const {
   if (pending_owner_ == nullptr)
     return nullptr;
   // A mode owner re-resolves by NAME: a re-registered mode replaces the
@@ -2478,11 +3854,8 @@ keymap::Keymap *App::pending_keymap() {
     script::ModeManager *modes =
         script_ != nullptr ? script_->mode_manager() : nullptr;
     if (modes == nullptr ||
-        modes->keymap_for_mode(pending_owner_mode_) != pending_owner_) {
-      pending_owner_ = nullptr;
-      pending_owner_mode_.clear();
+        modes->keymap_for_mode(pending_owner_mode_) != pending_owner_)
       return nullptr;
-    }
   }
   // A state owner re-resolves by name the same way: otter.state.remove,
   // an overriding re-registration and the reload sweep each destroy the
@@ -2490,18 +3863,30 @@ keymap::Keymap *App::pending_keymap() {
   // exactly like a mode layer's would.
   if (!pending_owner_state_.empty()) {
     const keymap::state::State *st = states_.find(pending_owner_state_);
-    if (st == nullptr || &st->keymap != pending_owner_) {
-      pending_owner_ = nullptr;
-      pending_owner_state_.clear();
+    if (st == nullptr || &st->keymap != pending_owner_)
       return nullptr;
-    }
+  }
+  // A panel owner re-resolves by id and re-checks the layer pointer: a
+  // recreated panel (or a layer swapped under it) invalidates the memory.
+  if (!pending_owner_panel_.empty()) {
+    ui::Panel *panel = focus_manager_.find(pending_owner_panel_);
+    if (panel == nullptr || panel->key_layer() != pending_owner_)
+      return nullptr;
   }
   // The sequence ended (matched/not_found reset the layer's pending; esc
-  // or a state switch reset it too): the memory is stale — drop it.
-  if (!pending_owner_->has_pending()) {
+  // or a state switch reset it too): the memory is stale.
+  return pending_owner_->has_pending() ? pending_owner_ : nullptr;
+}
+
+keymap::Keymap *App::pending_keymap() {
+  if (pending_owner_ == nullptr)
+    return nullptr;
+  if (resolved_pending_owner() == nullptr) {
+    // Stale name or ended sequence: drop the whole memory.
     pending_owner_ = nullptr;
     pending_owner_mode_.clear();
     pending_owner_state_.clear();
+    pending_owner_panel_.clear();
     return nullptr;
   }
   return pending_owner_;
@@ -2510,30 +3895,26 @@ keymap::Keymap *App::pending_keymap() {
 // The test-visible owner accessor: same resolution the which-key panel
 // uses (the panel draws the pending's candidates from this keymap).
 const keymap::Keymap *App::pending_owner() const {
-  if (pending_owner_ == nullptr)
-    return nullptr;
-  if (!pending_owner_mode_.empty()) {
-    script::ModeManager *modes =
-        script_ != nullptr ? script_->mode_manager() : nullptr;
-    if (modes == nullptr ||
-        modes->keymap_for_mode(pending_owner_mode_) != pending_owner_)
-      return nullptr;
-  }
-  if (!pending_owner_state_.empty()) {
-    const keymap::state::State *st = states_.find(pending_owner_state_);
-    if (st == nullptr || &st->keymap != pending_owner_)
-      return nullptr;
-  }
-  return pending_owner_->has_pending() ? pending_owner_ : nullptr;
+  return resolved_pending_owner();
 }
 
 void App::cancel_pending() {
+  // The panel layer is reset while its name still resolves: the panel may
+  // no longer be focused (a focus move calls this), but it still owns the
+  // residue in its keymap.
+  if (!pending_owner_panel_.empty()) {
+    if (ui::Panel *owner = focus_manager_.find(pending_owner_panel_)) {
+      if (keymap::Keymap *layer = owner->key_layer())
+        layer->reset_pending();
+    }
+  }
   // The memory goes first: layers below reset defensively (a sequence
   // may only ever live in the owner, but a mode re-registration or a
   // rollback could have left residue in a replaced layer object).
   pending_owner_ = nullptr;
   pending_owner_mode_.clear();
   pending_owner_state_.clear();
+  pending_owner_panel_.clear();
   base_keymap_.reset_pending();
   if (auto *st = states_.active())
     st->keymap.reset_pending();
@@ -2553,11 +3934,14 @@ void App::execute(command::CommandId id) {
   // both (a no-op when it never left). View commands own the scroll
   // position themselves — pulling the caret back would undo the scroll
   // (wheel browsing away from the caret is legitimate until it moves).
-  // Echo-line commands never drag the body viewport either.
+  // Panel commands are focus moves, not body motions, so they must not
+  // pull the caret either. Echo-line commands never drag the body viewport.
   const command::Command *cmd = commands_.get(id);
-  const bool view_command = cmd != nullptr && cmd->category == "view";
-  if (!view_command && !echo_active())
-    viewport_.ensure_cursor_visible(editor_.cursor().line());
+  const bool no_caret_pull =
+      cmd != nullptr && (cmd->category == "view" || cmd->category == "panel" ||
+                         cmd->category == "list");
+  if (!no_caret_pull && !echo_active())
+    editor_view_->ensure_caret_visible();
 }
 
 bool App::echo_active() const {
@@ -2567,9 +3951,65 @@ bool App::echo_active() const {
 }
 
 bool App::text_would_insert() const {
+  // A focused non-editor panel owns the keyboard: a printable destroys
+  // itself at the panel's layers rather than typing into the document.
+  // A redirect state is exempt (keyboard_panel() already returns null for
+  // it), so a prompt stays typable while the file list holds focus.
+  if (panel_owns_keyboard())
+    return false;
   const auto *st = states_.active();
-  return st == nullptr ||
-         st->text_input_policy == keymap::state::Text_input_policy::insert;
+  if (st == nullptr)
+    return true;
+  // A redirect state with a text hook composes into its own line (M-x, the
+  // prompt): its text is consumed there, never in the document. A redirect
+  // without one (a yes/no confirm) has no text field at all.
+  return st->text_input_policy == keymap::state::Text_input_policy::insert ||
+         (st->text_input_policy == keymap::state::Text_input_policy::redirect &&
+          st->on_text_input);
+}
+
+ui::Panel *App::keyboard_panel() const {
+  ui::Panel *focused = focus_manager_.focus();
+  // The echo line (redirect state) always keeps the keyboard, even when a
+  // panel is focused: M-x must remain typable and exitable.
+  if (focused == nullptr || focused->kind() == ui::Widget_kind::editor ||
+      echo_active())
+    return nullptr;
+  return focused;
+}
+
+bool App::panel_owns_keyboard() const { return keyboard_panel() != nullptr; }
+
+ui::File_tree_view *App::focused_file_tree() const {
+  ui::Panel *panel = focus_manager_.focus();
+  if (panel == nullptr || panel->kind() != ui::Widget_kind::filetree)
+    return nullptr;
+  return file_tree_view_;
+}
+
+bool App::feed_layer(const key::Key &k, keymap::Keymap &layer,
+                     std::string_view owner_mode, std::string_view owner_state,
+                     std::string_view owner_panel) {
+  const auto r = layer.feed(k);
+  if (r.prefix_fired)
+    execute(r.prefix_fired);
+  if (r.status == keymap::Keymap::Status::matched) {
+    // The layer consumed the key: its text dies UNCONDITIONALLY — evaluating
+    // the policy here would read the OUTGOING state, while the command may
+    // switch to insert and let the text through (the A/i/o bug).
+    swallow_next_text_ = text_producing(k);
+    execute(r.command);
+    return true;
+  }
+  if (r.status == keymap::Keymap::Status::pending) {
+    pending_owner_ = &layer;
+    pending_owner_mode_ = owner_mode;
+    pending_owner_state_ = owner_state;
+    pending_owner_panel_ = owner_panel;
+    pending_since_ = sdl::ticks_ms(); // timeout restarts per key
+    return true;
+  }
+  return false; // not_found: the next layer sees the key
 }
 
 void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
@@ -2637,28 +4077,50 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     return;
   }
 
+  // 1a. A redirect state (the M-x echo line, a prompt, a confirm) owns the
+  // keyboard AHEAD of the panel layer. A focused file list must never eat a
+  // dialog key first, and an unmatched dialog key dies here rather than
+  // falling through to a panel/base binding: text_input is the only text
+  // source for a redirect state. (keyboard_panel() also hides the panel while
+  // a redirect state is active, but the ordering is stated here so a future
+  // panel layer cannot silently regress the dialog.)
+  if (auto *st = states_.active();
+      st != nullptr &&
+      st->text_input_policy == keymap::state::Text_input_policy::redirect) {
+    if (feed_layer(k, st->keymap, {}, st->name))
+      return;
+    return;
+  }
+
+  // 1b. a focused non-editor panel owns the keyboard: its own key layer,
+  // then base. The active state and every mode layer are skipped — a file
+  // list or placeholder must not fall through to Vim bindings, and an
+  // unmatched key dies (no text insertion).
+  if (ui::Panel *owner = keyboard_panel()) {
+    if (keymap::Keymap *layer = owner->key_layer()) {
+      if (feed_layer(k, *layer, {}, {}, owner->id()))
+        return;
+    }
+    // Base binds the wheel to the body's scroll commands; a focused panel
+    // must never scroll the editor behind it, so an unbound wheel notch dies
+    // here instead of falling through to base. Other keys still reach base
+    // (F6 focus cycling etc.).
+    if (k.code == key::kMouseWheelUp || k.code == key::kMouseWheelDown) {
+      swallow_next_text_ = false;
+      return;
+    }
+    if (feed_layer(k, base_keymap_))
+      return;
+    // Nothing handled the key: it dies with the panel focus. No trigger
+    // load and no on_key_unhandled hook — the base chain never ran.
+    swallow_next_text_ = text_producing(k);
+    return;
+  }
+
   // 2. the active state sees the key first
   if (auto *st = states_.active()) {
-    const auto r = st->keymap.feed(k);
-    if (r.prefix_fired)
-      execute(r.prefix_fired);
-    if (r.status == keymap::Keymap::Status::matched) {
-      // the state's keymap consumed the key: its text dies, UNCONDITIONALLY
-      // — evaluating the policy here would read the OUTGOING state, while
-      // the command below may switch to insert and let the text through
-      // (the A/i/o bug). redirect states never reach this with a
-      // printable: their unbound keys die in the redirect branch below.
-      swallow_next_text_ = text_producing(k);
-      execute(r.command);
+    if (feed_layer(k, st->keymap, {}, st->name))
       return;
-    }
-    if (r.status == keymap::Keymap::Status::pending) {
-      pending_owner_ = &st->keymap;
-      pending_owner_state_ = st->name;
-      pending_owner_mode_.clear();
-      pending_since_ = sdl::ticks_ms();
-      return;
-    }
     // not found in the state: a redirect state OWNS the keyboard — its
     // key path only ever SWALLOWS (text_input is the single text source)
     if (st->text_input_policy == keymap::state::Text_input_policy::redirect)
@@ -2673,21 +4135,8 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   if (script_ != nullptr) {
     if (auto *modes = script_->mode_manager(); modes != nullptr) {
       for (const auto &[mode, layer] : modes->mutable_mode_keymaps(doc_)) {
-        const auto r = layer->feed(k);
-        if (r.prefix_fired)
-          execute(r.prefix_fired);
-        if (r.status == keymap::Keymap::Status::matched) {
-          swallow_next_text_ = text_producing(k);
-          execute(r.command);
+        if (feed_layer(k, *layer, mode))
           return;
-        }
-        if (r.status == keymap::Keymap::Status::pending) {
-          pending_owner_ = layer;
-          pending_owner_mode_ = mode;
-          pending_owner_state_.clear();
-          pending_since_ = sdl::ticks_ms();
-          return;
-        }
         // not_found: the next layer (or base) sees the key
       }
     }
@@ -2695,23 +4144,8 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
 
   // 4. base — a pending it starts makes base the owner (the pointer
   // alone suffices: the base keymap outlives every dispatch).
-  const auto r = base_keymap_.feed(k);
-  if (r.prefix_fired)
-    execute(r.prefix_fired);
-  if (r.status == keymap::Keymap::Status::matched) {
-    // consumed by base: same unconditional rule — base commands can
-    // switch states too (open_mx from a future bare binding)
-    swallow_next_text_ = text_producing(k);
-    execute(r.command);
+  if (feed_layer(k, base_keymap_))
     return;
-  }
-  if (r.status == keymap::Keymap::Status::pending) {
-    pending_owner_ = &base_keymap_;
-    pending_owner_mode_.clear();
-    pending_owner_state_.clear();
-    pending_since_ = sdl::ticks_ms();
-    return;
-  }
 
   // 5. every layer missed: the `keys` trigger evaluation point (ruling
   // 16) — first-key only (a pending continuation returned above) and the
@@ -2726,6 +4160,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
       pending_owner_ = nullptr;
       pending_owner_mode_.clear();
       pending_owner_state_.clear();
+      pending_owner_panel_.clear();
       dispatch_key(k, /*evaluate_triggers=*/false);
       return;
     }
@@ -2751,6 +4186,28 @@ bool App::service_timers() {
       dirty = true;
     }
     if (service_save())
+      dirty = true;
+  }
+  // Open-document watching. Native backends are drained every iteration
+  // (a non-blocking read); the polling backend's stat sweep runs on the
+  // 1 s cadence. App owns the cadence so watcher tests never sleep.
+  if (watcher_) {
+    const std::uint64_t watch_now = history::now_ms();
+    if (watcher_->native() || watch_now - last_watch_poll_ms_ >= kWatchPollMs) {
+      last_watch_poll_ms_ = watch_now;
+      for (const auto &event : watcher_->poll())
+        handle_watch_event(event, watch_now);
+    }
+    // First time the watcher admits it lost fidelity (inotify overflow or a
+    // polling fallback): re-read the open file once. A dirty buffer takes
+    // the "changed on disk" notice instead (the modified policy decides).
+    if (watcher_->degraded() && !watch_degraded_seen_) {
+      watch_degraded_seen_ = true;
+      if (!watched_path_.empty())
+        handle_watch_event({file::Watch_kind::modified, watched_path_},
+                           watch_now);
+    }
+    if (watch_events_due(watch_now))
       dirty = true;
   }
   // history::now_ms (steady clock), never the SDL tick clock below
@@ -2783,6 +4240,14 @@ bool App::service_timers() {
                           now - pending_since_ >= which_key_delay_ms_;
   if (want_panel != which_key_visible_) {
     which_key_visible_ = want_panel;
+    dirty = true;
+  }
+  // An index that lands after the popup opened must repopulate the list
+  // (the user may have typed while the scan ran). Comparing the published
+  // generation is the only cross-thread signal the finder exposes.
+  if (fuzzy_ && fuzzy_finder_.index_ready() != fuzzy_->index_seen) {
+    fuzzy_->index_seen = fuzzy_finder_.index_ready();
+    fuzzy_refilter();
     dirty = true;
   }
   // Poll language servers: diagnostics arriving (or a crashed server)

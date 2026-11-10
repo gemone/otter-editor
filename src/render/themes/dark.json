@@ -13,7 +13,21 @@
     "diag.error": { "fg": "#e06c75", "underline": true },
     "diag.warning": { "fg": "#e5c07b", "underline": true },
     "diag.info": { "fg": "#61afef" },
-    "diag.hint": { "fg": "#56b6c2" }
+    "diag.hint": { "fg": "#56b6c2" },
+    "line.number": { "fg": "#787878" },
+    "line.number.current": { "fg": "#f0f0f0" },
+    "tree.text": { "fg": "#b0b0b0" },
+    "tree.selection": { "fg": "#4060c85a" },
+    "panel.separator": { "fg": "#5a5a5a" },
+    "scrollbar.track": { "fg": "#343434" },
+    "scrollbar.thumb": { "fg": "#787878" },
+    "icon.dir": { "fg": "#61afef" },
+    "icon.source": { "fg": "#98c379" },
+    "icon.doc": { "fg": "#c678dd" },
+    "icon.config": { "fg": "#d19a66" },
+    "icon.image": { "fg": "#56b6c2" },
+    "icon.binary": { "fg": "#8c8c8c" },
+    "icon.unknown": { "fg": "#787878" }
   },
   "captures": {
     "keyword": "keyword",

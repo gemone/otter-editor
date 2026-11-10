@@ -11,6 +11,8 @@
 
 #include "log/log.h"
 
+#include "keymap/keymap.h"
+
 #include <chrono>
 #include <utility>
 
@@ -415,6 +417,21 @@ void ScriptEngine::reload() {
   // set with the C++ baseline rows (cleared above, while the dying state
   // could still free them).
   restore_snapshot(*this, *baseline_);
+  // Panel key layers are App-side artifacts too, but the baseline snapshot
+  // does not own them: otter.panel.bind installs script-command rows into
+  // them, and those ids die with the swept generation. Drop only the
+  // now-dangling rows — the panel's C++ default rows point at commands that
+  // survive, so they stay. load_all reinstalls the rebuilt generation's
+  // panel bindings.
+  if (app_ != nullptr)
+    for (ui::Panel *panel : app_->focus_manager().all_panels()) {
+      keymap::Keymap *layer = panel->key_layer();
+      if (layer == nullptr)
+        continue;
+      for (const auto &binding : layer->list_bindings())
+        if (app_->commands().get(binding.second) == nullptr)
+          layer->remove_command(binding.second);
+    }
   if (app_ != nullptr)
     app_->set_mx_filter({}); // the old filter is a dead-state closure too
   lua_.reset();

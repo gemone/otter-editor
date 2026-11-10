@@ -43,6 +43,10 @@ public:
   // [0, line_count - visible_rows].
   void scroll_by(int lines);
 
+  // Mirror the visual-row anchor's document line. Display_map is the scroll
+  // authority; this keeps the observable first_line in sync with it.
+  void set_first_line(std::size_t line);
+
   // Pull the view back when a line falls outside it (caret moves, edits).
   // Wheel scrolling must NOT call this: browsing away from the caret is a
   // legitimate state until the next caret move or edit.
@@ -60,6 +64,10 @@ public:
 
   // Cached start byte of a line (fetches on miss, like line_text).
   std::size_t line_offset(std::size_t line);
+
+  // Lazily probes the document: wrapping needs EOF detection without
+  // materializing a total line count.
+  bool line_exists(std::size_t line) const;
 
 private:
   struct Entry {

@@ -49,9 +49,18 @@ otter.keymap.bind("<wheel-down>", "scroll_line_down")
 
 -- Emacs chords.
 otter.keymap.bind("ctrl-f", "move_char_right")
+-- Ctrl-b keeps its Emacs backward-char meaning; the sidebar toggle takes
+-- Ctrl-Shift-B (the design's example binding).
 otter.keymap.bind("ctrl-b", "move_char_left")
+otter.keymap.bind("ctrl-shift-b", "toggle_files_panel")
+-- Ctrl-O stays Emacs' open-line slot; the output toggle takes the shift
+-- chord (files keeps Ctrl-Shift-B).
+otter.keymap.bind("ctrl-shift-o", "toggle_output_panel")
 otter.keymap.bind("ctrl-n", "move_line_down")
 otter.keymap.bind("ctrl-p", "move_line_up")
+-- Ctrl-P stays Emacs move_line_up (like Ctrl-B); the fuzzy file finder
+-- takes Ctrl-Shift-P.
+otter.keymap.bind("ctrl-shift-p", "fuzzy_find")
 otter.keymap.bind("ctrl-a", "move_line_start")
 otter.keymap.bind("ctrl-e", "move_line_end")
 otter.keymap.bind("alt-f", "move_word_forward")

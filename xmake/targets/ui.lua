@@ -32,7 +32,7 @@ target("lsp")
 target("app")
     set_kind("static")
     set_languages("c++23")
-    add_deps("platform", "log", "editor", "document", "file", "history", "keymap", "sdl", "render", "syntax", "lsp")
+    add_deps("platform", "log", "editor", "document", "file", "history", "keymap", "sdl", "render", "syntax", "lsp", "ui", "ui_panel")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont",
                  "ttf-unifont-upper", "lua", "sol2")
     -- app.h includes syntax/syntax.h, which includes <tree_sitter/api.h>:
@@ -63,3 +63,36 @@ target("app")
     on_load(function (target)
         import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).define_default_font(target)
     end)
+
+-- Layout tree, focus registry and the file-tree icon map: pure view data with
+-- no font, SDL or render backend, so the tests that exercise them
+-- (test_layout, test_focus, test_icons) never link SDL/freetype.
+--
+-- The panel container and the output log content live here too: Panel forwards
+-- to a Widget, and both the output view's render() and the Widget interface
+-- consume only the render::Backend interface (header-only; sdl/sdl.h declares
+-- opaque handles and includes no SDL headers), so the SDL-free test suite can
+-- drive them with a recording backend. Their key-layer defaults need the
+-- command/key/keymap registries, which are themselves dependency-free.
+target("ui")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("command", "key", "keymap")
+    add_files("$(projectdir)/src/ui/layout.cpp",
+              "$(projectdir)/src/ui/panel.cpp",
+              "$(projectdir)/src/ui/scrollbar.cpp",
+              "$(projectdir)/src/ui/focus_manager.cpp",
+              "$(projectdir)/src/ui/icons.cpp",
+              "$(projectdir)/src/ui/output_view.cpp")
+
+-- The editor and file-tree views paint through render::Backend (and thus
+-- SDL); keeping them in their own library lets the render-free tests stay
+-- light. They own none of the state they show (Document/Editor/Viewport stay
+-- in App), so this target deliberately does not depend on app: no cycle.
+target("ui_panel")
+    set_kind("static")
+    set_languages("c++23")
+    add_deps("ui", "log", "editor", "document", "render", "keymap", "file")
+    add_files("$(projectdir)/src/ui/editor_view.cpp",
+              "$(projectdir)/src/ui/file_tree_view.cpp",
+              "$(projectdir)/src/ui/placeholder_view.cpp")

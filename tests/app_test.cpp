@@ -12,6 +12,7 @@
 #include <doctest/doctest.h>
 
 #include "app/app.h"
+#include "app_helper.h"
 #include "document/document.h"
 #include "env_helper.h"
 #include "file/file.h"
@@ -22,6 +23,9 @@
 #include "script/mode_manager.h"
 #include "sdl/sdl.h"
 #include "string_shadow.h"
+#include "ui/editor_view.h"
+#include "ui/file_tree_view.h"
+#include "ui/output_view.h"
 
 #include <atomic>
 #include <chrono>
@@ -51,6 +55,12 @@ const bool g_dummy_env = [] {
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
   // nor the built-in plugin (modal cases load it explicitly)
   otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  // The file sidebar is visible by default (20% of the content width). This
+  // suite predates that flip: its pixel presses assume the editor starts at
+  // x=0 with the full window, so each case hides the sidebar through
+  // otter::test::hide_files_panel right after constructing the App. The
+  // dedicated "default panels" cases skip that call to assert the real
+  // production default.
   // undo journals must never land in the developer's real data dir, and
   // every run starts clean (a leftover journal could replay old edits)
   const std::string data_dir =
@@ -100,6 +110,103 @@ std::string full_text(const otter::document::Document &doc) {
   return doc.text_in_range(0, doc.byte_length());
 }
 
+// A disposable directory the App roots its file tree in. Without this the
+// tree would list the developer's cwd, and a sidebar click could open an
+// arbitrary repository file; a fresh (often empty) root makes every click's
+// row deterministic. Removed recursively on scope exit.
+struct Temp_tree {
+  explicit Temp_tree(const std::string &name)
+      : root(otter::test::fresh_temp_dir(name)) {
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+  }
+  ~Temp_tree() {
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+  }
+  Temp_tree(const Temp_tree &) = delete;
+  Temp_tree &operator=(const Temp_tree &) = delete;
+
+  std::filesystem::path operator/(const std::string &name) const {
+    return root / name;
+  }
+  void dir(const std::string &name) const {
+    std::error_code ec;
+    std::filesystem::create_directories(root / name, ec);
+  }
+  void file(const std::string &name, const std::string &text) const {
+    std::ofstream out(root / name, std::ios::binary);
+    out << text;
+  }
+
+  std::filesystem::path root;
+};
+
+// Show the sidebar and put the keyboard on it (the list commands and the
+// panel key layer both require that focus). Cases hide the sidebar through
+// otter::test::hide_files_panel right after construction, so this toggle
+// genuinely SHOWS it; the dedicated default-panel cases assert the production
+// visible default.
+void show_files_panel(App &app) {
+  const auto *toggle = app.commands().find_by_name("toggle_files_panel");
+  REQUIRE(toggle != nullptr);
+  REQUIRE(app.commands().execute(toggle->id).has_value());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  REQUIRE(app.focus_manager().focus()->id() == "files");
+}
+
+otter::ui::File_tree_view *file_tree_panel(App &app) {
+  // No REQUIRE here: doctest's no-exception mode makes it a `return`, which
+  // a non-void helper cannot use. Callers assert non-null themselves.
+  return app.file_tree_panel();
+}
+
+// The container slot for an id: rect, visibility and focus are slot concerns,
+// not content methods on the hosted view.
+otter::ui::Panel *panel_of(App &app, const char *id) {
+  return app.focus_manager().find(id);
+}
+
+// Open the finder through its command, wait for the background index, then
+// dismiss it: the popup's own open path is exercised, and the subsequent
+// ctrl-shift-p presses during run() already have a snapshot to score.
+void warm_fuzzy_index(App &app) {
+  const auto *open = app.commands().find_by_name("fuzzy_find");
+  REQUIRE(open != nullptr);
+  REQUIRE(app.commands().execute(open->id).has_value());
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (app.fuzzy_finder().index_ready() == 0 &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  REQUIRE(app.fuzzy_finder().index_ready() != 0);
+  (void)app.states().switch_to_none();
+}
+
+// Push the file finder chord and type a query; the events are drained by
+// app.run() (the popup is left open unless the caller closes it).
+void push_fuzzy_open() {
+  otter::sdl::push_raw_key('p', /*shift=*/true, /*ctrl=*/true);
+}
+
+// The default content width every layout assertion below splits at (1280).
+constexpr float kContentWidth = static_cast<float>(otter::app::kWindowWidth);
+
+// The default sidebar/editor split: a contiguous integer-edged 20/80 cut of
+// `width` with no gap or overlap, both panels sharing the full content
+// height. Shared by the "showing files" and "default shows" cases so the two
+// cannot drift apart.
+void check_files_split(const otter::ui::Rect &files,
+                       const otter::ui::Rect &editor, float width) {
+  CHECK(files.x == 0.0f);
+  CHECK(files.w == width * 0.2f);       // 1.0 / (1.0 + 4.0) of 1280 = 256
+  CHECK(editor.x == files.x + files.w); // contiguous: no 1px gap or overlap
+  CHECK(editor.w == width * 0.8f);      // 1024
+  CHECK(editor.x + editor.w == width);
+  CHECK(files.y == editor.y);
+  CHECK(files.h == editor.h); // both share the full content height
+}
+
 } // namespace
 
 TEST_CASE("typed input drives the document through the event loop") {
@@ -113,6 +220,7 @@ TEST_CASE("typed input drives the document through the event loop") {
         << "type to edit, arrows move, Esc quits.\n\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   // typing starts at the cursor's initial position (0,0): before "Otter"
@@ -152,6 +260,7 @@ TEST_CASE("backspace at column zero joins lines") {
         << "type to edit, arrows move, Esc quits.\n\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   otter::sdl::push_key(Key::down);      // (0,0) -> (1,0): column kept
@@ -175,6 +284,7 @@ TEST_CASE("ctrl-alt-down adds a cursor below") {
     out << "abc\ndef\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   otter::sdl::push_raw_key(otter::key::kDown, false, true, /*alt=*/true);
@@ -195,6 +305,7 @@ TEST_CASE("ctrl-shift-d selects the next occurrence") {
     out << "foo bar foo\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   otter::sdl::push_raw_key('d', true, /*ctrl=*/true); // select first "foo"
@@ -218,6 +329,7 @@ TEST_CASE("mouse wheel scrolls without editing") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   const std::size_t before_bytes = app.document().byte_length();
 
@@ -234,6 +346,7 @@ TEST_CASE("mouse wheel scrolls without editing") {
   // FLIPPED normalization: raw +1 flipped behaves like -1 normal
   // (natural scrolling: flick "up" views later content) -> 3 lines down
   App app2;
+  otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
   otter::sdl::push_wheel(1.0f, true);
   otter::sdl::push_quit();
@@ -242,6 +355,7 @@ TEST_CASE("mouse wheel scrolls without editing") {
 
   // ...and flipped -1 scrolls up, clamping at the top
   App app4;
+  otter::test::hide_files_panel(app4);
   REQUIRE(app4.load_file(path));
   otter::sdl::push_wheel(-1.0f, true);
   otter::sdl::push_quit();
@@ -250,6 +364,7 @@ TEST_CASE("mouse wheel scrolls without editing") {
 
   // huge single scroll clamps at line_count - rows
   App app3;
+  otter::test::hide_files_panel(app3);
   REQUIRE(app3.load_file(path));
   otter::sdl::push_wheel(-1000.0f);
   otter::sdl::push_quit();
@@ -260,6 +375,7 @@ TEST_CASE("mouse wheel scrolls without editing") {
 
   // after browsing past the caret, the next caret move snaps the view back
   App app6;
+  otter::test::hide_files_panel(app6);
   REQUIRE(app6.load_file(path));
   otter::sdl::push_wheel(-1000.0f);
   otter::sdl::push_key(Key::down);
@@ -281,6 +397,7 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   // scroll away, then click the first visible row in the left margin: the
   // caret must land on first_line + 0, not absolute row 0
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_wheel(-10.5f); // 10.5 units * 3 lines = 31.5 -> 31 down
   otter::sdl::push_mouse_button(35.0f, 45.0f);
@@ -292,6 +409,7 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
 
   // far right: the caret sits at end-of-line (13 chars)
   App app2;
+  otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
   otter::sdl::push_wheel(-10.5f);
   otter::sdl::push_mouse_button(2000.0f, 45.0f);
@@ -300,7 +418,9 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   CHECK(app2.editor().cursor().line() == 31);
   CHECK(app2.editor().cursor().char_col() == 13);
 
-  // bottom-margin click on a short doc clamps onto the last line
+  // bottom-margin click on a short doc clamps onto the last line (y=690 is
+  // still inside the content area; the status bar starts at 720-24=696, and
+  // a press there must not move the caret)
   const std::string short_path =
       otter::test::temp_path("otter_click_short.txt");
   {
@@ -308,8 +428,9 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
     out << "alpha\n第二行\nomega\n";
   }
   App app3;
+  otter::test::hide_files_panel(app3);
   REQUIRE(app3.load_file(short_path));
-  otter::sdl::push_mouse_button(100.0f, 700.0f);
+  otter::sdl::push_mouse_button(100.0f, 690.0f);
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
   CHECK(app3.editor().cursor().line() == 3); // implied empty last line
@@ -326,6 +447,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
 
   // drag across line 0: press at column 0, drag to the far right, release
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   const std::size_t before = app.document().byte_length();
   otter::sdl::push_mouse_button(35.0f, 45.0f);
@@ -339,6 +461,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
 
   // triple click grabs line 0 including its newline
   App app2;
+  otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
   otter::sdl::push_mouse_button(2000.0f, 45.0f, 3);
   otter::sdl::push_quit();
@@ -348,6 +471,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
 
   // double click at the far right picks the last word run
   App app3;
+  otter::test::hide_files_panel(app3);
   REQUIRE(app3.load_file(path));
   otter::sdl::push_mouse_button(2000.0f, 45.0f, 2);
   otter::sdl::push_quit();
@@ -357,6 +481,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
 
   // shift+down extends from the click anchor, then typing replaces
   App app4;
+  otter::test::hide_files_panel(app4);
   REQUIRE(app4.load_file(path));
   otter::sdl::push_mouse_button(35.0f, 45.0f); // caret (0,0)
   otter::sdl::push_key(Key::down, /*shift=*/true);
@@ -366,6 +491,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   CHECK(app4.editor().selection_range().second == 12); // (1,0)
 
   App app5;
+  otter::test::hide_files_panel(app5);
   REQUIRE(app5.load_file(path));
   otter::sdl::push_mouse_button(35.0f, 45.0f);
   otter::sdl::push_key(Key::down, /*shift=*/true);
@@ -387,6 +513,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
 
   // copy the dragged selection
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_mouse_button(35.0f, 45.0f);
   otter::sdl::push_mouse_motion(2000.0f, 45.0f);
@@ -397,6 +524,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
 
   // cut the double-clicked word run
   App app2;
+  otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
   otter::sdl::push_mouse_button(2000.0f, 45.0f, 2); // "baz"
   push_cut();
@@ -408,6 +536,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
 
   // paste lands at the caret and replaces the selection
   App app3;
+  otter::test::hide_files_panel(app3);
   REQUIRE(app3.load_file(path));
   push_paste(); // caret (0,0): pastes before "foo"
   push_save();  // chord C-x C-s // save: the close guard then lets quit through
@@ -422,6 +551,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
     out << "foo bar baz\nsecond line\n";
   }
   App app4;
+  otter::test::hide_files_panel(app4);
   REQUIRE(app4.load_file(path));
   push_paste();
   otter::sdl::push_quit();
@@ -442,6 +572,7 @@ TEST_CASE("undo/redo through the event loop") {
   {
     // cut the dragged line, then undo restores it
     App app;
+    otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
     otter::sdl::push_mouse_button(35.0f, 45.0f);
     otter::sdl::push_mouse_motion(2000.0f, 45.0f);
@@ -456,6 +587,7 @@ TEST_CASE("undo/redo through the event loop") {
   {
     // ...and ctrl+shift+z (redo) removes it again
     App app2;
+    otter::test::hide_files_panel(app2);
     REQUIRE(app2.load_file(path));
     otter::sdl::push_mouse_button(35.0f, 45.0f);
     otter::sdl::push_mouse_motion(2000.0f, 45.0f);
@@ -475,6 +607,7 @@ TEST_CASE("undo/redo through the event loop") {
   }
   {
     App app3;
+    otter::test::hide_files_panel(app3);
     REQUIRE(app3.load_file(path));
     push_redo();
     otter::sdl::push_quit();
@@ -492,6 +625,7 @@ TEST_CASE("load_file replaces the document and skips the demo seed") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
@@ -504,6 +638,7 @@ TEST_CASE("load_file replaces the document and skips the demo seed") {
 
   // a missing file leaves the document untouched
   App app2;
+  otter::test::hide_files_panel(app2);
   CHECK_FALSE(
       app2.load_file(otter::test::temp_path("otter_no_such_file_zz.txt")));
 }
@@ -516,6 +651,7 @@ TEST_CASE("an empty file loaded before run is not seeded with the demo text") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path)); // main.cpp adopted an empty file
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
@@ -538,6 +674,7 @@ TEST_CASE("load_file refuses to replace a dirty buffer") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path_a));
   // pushed events are not processed until run(), so dirty the buffer
   // through the editor directly to probe the guard now
@@ -567,6 +704,7 @@ TEST_CASE("a failed save keeps the document dirty and the file intact") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(::chmod(dir.c_str(), 0500) == 0); // the tmp file cannot be created
   struct Restore {
@@ -616,6 +754,7 @@ TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("X"); // part of the snapshot
   push_save();                      // starts the background write
@@ -647,6 +786,7 @@ TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
 
   { // reopening shows the snapshot bytes, not the later edit
     App reopened;
+    otter::test::hide_files_panel(reopened);
     REQUIRE(reopened.load_file(path));
     CHECK(full_text(reopened.document()) == "Xoriginal\n");
   }
@@ -661,6 +801,7 @@ TEST_CASE("an edit made after quit_forget is saved, not lost with the race") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("A"); // part of the sealed snapshot
   push_save();                      // the background write starts here
@@ -704,6 +845,7 @@ TEST_CASE("close guard blocks unsaved changes; ctrl+s saves to disk") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("X"); // dirty
   otter::sdl::push_quit();          // refused by the close guard
@@ -727,6 +869,7 @@ TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
           "territory") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
@@ -772,6 +915,7 @@ TEST_CASE("modal plugin: hjkl move and i enters insert") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -798,6 +942,7 @@ TEST_CASE("modal plugin: G and g g jump through the document") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -820,6 +965,7 @@ TEST_CASE("modal plugin: esc cancels a pending g-sequence without quitting") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -843,6 +989,7 @@ TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   // open, type a non-matching query, dismiss with esc: still running
@@ -877,6 +1024,7 @@ TEST_CASE("esc clears a selection before it could ever quit") {
     out << "one two three\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   otter::sdl::push_key(Key::right, /*shift=*/true); // select "o"
@@ -894,6 +1042,7 @@ TEST_CASE("esc clears a selection before it could ever quit") {
 TEST_CASE("esc dismisses a status notice; quitting is C-x C-c, never esc") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   // a failed open leaves a clean document plus the warning notice
   REQUIRE_FALSE(
       app.load_file(otter::test::temp_path("otter_no_such_file_esc.txt")));
@@ -912,6 +1061,7 @@ TEST_CASE("C-x C-c runs the close guard like the window X") {
     out << "original\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("X"); // dirty
   push_quit_cmd();                  // blocked: notice, still running
@@ -929,6 +1079,7 @@ TEST_CASE("modal plugin: normal esc never falls through to quit") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -949,6 +1100,7 @@ TEST_CASE("mx: backspace edits the query, never the document") {
     out << "hello\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   push_alt_x(); // open M-x
@@ -970,6 +1122,7 @@ TEST_CASE("mx: base chords do not fire under the echo line") {
     out << "body\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("X"); // dirty the document first
 
@@ -989,6 +1142,7 @@ TEST_CASE("mx: base chords do not fire under the echo line") {
 TEST_CASE("mx: backspace refilters, CJK query erases whole characters") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   push_alt_x();
   otter::sdl::push_text_input("mo\xc3\xb8"); // "mo" + a 2-byte char
   // two backspaces: one drops the 2-byte char, one drops 'o' -> "m"
@@ -1014,6 +1168,7 @@ TEST_CASE("undoing back to the saved content unblocks quitting") {
     out << "original\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   otter::sdl::push_text_input("XXX"); // dirty
@@ -1039,6 +1194,7 @@ TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
   }
   {
     App app;
+    otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
     // type and save (base > 0, the checkpoint rotates the WAL), then leave
     // one closed unsaved burst: "junk\n" is in the journal at exit
@@ -1071,6 +1227,7 @@ TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
 
   { // reopening must not resurrect the discarded burst
     App app;
+    otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
     CHECK(full_text(app.document()) == "Akeep me\n");
     push_undo(); // the pre-save history survives: back to the loaded bytes
@@ -1094,6 +1251,7 @@ TEST_CASE("real events: mx query takes each character exactly once") {
     out << "one\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   push_alt_x();
@@ -1120,6 +1278,7 @@ TEST_CASE("real events: edit, save, re-edit, undo back — quit without saving")
     out << "base\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   for (const char c : std::string("hi ")) { // first edit
@@ -1151,6 +1310,7 @@ TEST_CASE("a body click pulls focus out of the M-x line") {
     out << "alpha\nbeta\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   push_alt_x();                                 // M-x up
@@ -1171,6 +1331,7 @@ TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
       out << "line " << i << "\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   push_alt_x(); // M-x
@@ -1195,6 +1356,7 @@ TEST_CASE("mx speaks the base vocabulary: C-n/C-p drive the candidates") {
     out << "abc\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   // caret to (0,2): C-f twice, then open the palette
@@ -1228,6 +1390,7 @@ TEST_CASE("real events: a matched base sequence types nothing after itself") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   // defaults keep their multi-key bindings on ctrl chords; bind a bare
   // sequence in base the way a user config would
@@ -1259,6 +1422,7 @@ TEST_CASE("real events: a stray key ending a sequence types nothing") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   const auto *cmd = app.commands().find_by_name("move_doc_start");
   REQUIRE(cmd != nullptr);
@@ -1285,6 +1449,7 @@ TEST_CASE("real events: a bound bare key runs without typing its letter") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   const auto *cmd = app.commands().find_by_name("move_doc_end");
   REQUIRE(cmd != nullptr);
@@ -1316,6 +1481,7 @@ TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
            "otter.command.unregister(\"mx_next\")\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_config(cfg));
 
@@ -1340,6 +1506,7 @@ TEST_CASE("modal plugin: normal is the default state with the full vim face") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1369,6 +1536,7 @@ TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
     out << "one\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1396,6 +1564,7 @@ TEST_CASE("modal plugin: V marks lines; visual d cuts them whole") {
     out << "alpha\nbeta\ngamma\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1422,6 +1591,7 @@ TEST_CASE("modal plugin: visual d cuts charwise and p restores it") {
     out << "one\ntwo\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1449,6 +1619,7 @@ TEST_CASE("modal plugin: visual c cuts, types over, register keeps the cut") {
     out << "one\ntwo\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1476,6 +1647,7 @@ TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
     out << "x\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1504,6 +1676,7 @@ TEST_CASE("modal plugin: A and o enter insert with no stray text") {
     out << "tail\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1529,6 +1702,7 @@ TEST_CASE("holding ctrl mid-sequence never kills the pending") {
     out << "ok\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   // C-x starts a sequence; the user then HOLDS ctrl — SDL delivers a
@@ -1550,6 +1724,7 @@ TEST_CASE("modal plugin: insert C-h and C-w edit before the caret") {
     out << "seed\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1574,6 +1749,7 @@ TEST_CASE("mouse bindings are rebindable like any chord") {
     out << "foo bar\nsecond line\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   // replace the default click (place caret) with word selection
@@ -1601,6 +1777,7 @@ TEST_CASE("wheel bindings are rebindable like any chord") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   auto seq = otter::key::parse_seq("<wheel-down>");
@@ -1628,6 +1805,7 @@ TEST_CASE("ctrl-alt-up retracts the cursor below") {
     out << "abc\ndef\nghi\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   otter::sdl::push_raw_key(otter::key::kDown, false, true, /*alt=*/true);
@@ -1650,6 +1828,7 @@ TEST_CASE("modal plugin: ctrl-shift-d selections survive i and replace") {
     out << "foo bar foo\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path())); // NORMAL is the active state
 
@@ -1677,6 +1856,7 @@ TEST_CASE("edits at the middle and end of a file save correctly") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   const std::size_t mid = shadow::line_start(text, 250) + 4; // inside "row N"
   const std::size_t end = text.size(); // after the final newline
@@ -1709,6 +1889,7 @@ TEST_CASE("emoji typed through the event loop save intact") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_text_input("😀🚀");
   otter::sdl::push_key(Key::backspace); // deletes the whole 4-byte 🚀
@@ -1732,6 +1913,7 @@ TEST_CASE("modal plugin: a multi-byte IME commit undoes and redoes once") {
     out << "seed\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1755,6 +1937,7 @@ TEST_CASE("modal plugin: a mode switch ends the typing undo run") {
     out << "seed\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1780,6 +1963,7 @@ TEST_CASE("IME preedit draws at the caret and never edits the document") {
     out << "seed\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   // no state active: insert policy keeps the composition for drawing.
@@ -1801,6 +1985,7 @@ TEST_CASE("modal plugin: a commit ends the composition; esc cancels it") {
     out << "seed\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1825,6 +2010,7 @@ TEST_CASE("modal plugin: normal ignores IME composition updates") {
     out << "seed\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
@@ -1851,11 +2037,13 @@ TEST_CASE("the default stream threshold is 1 MiB") {
   }
   {
     App app;
+    otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(small));
     CHECK_FALSE(app.document().streaming());
   }
   {
     App app;
+    otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(big));
     CHECK(app.document().streaming()); // >= 1 MiB maps
   }
@@ -1879,6 +2067,7 @@ TEST_CASE("streamed files edit, save and reopen through the app") {
 
   {
     App app;
+    otter::test::hide_files_panel(app);
     app.set_stream_threshold(0); // force the mmap path for this fixture
     REQUIRE(app.load_file(path));
     REQUIRE(app.document().streaming());
@@ -1899,6 +2088,7 @@ TEST_CASE("streamed files edit, save and reopen through the app") {
   // journal lock and the old mapping are released.
   {
     App app2;
+    otter::test::hide_files_panel(app2);
     app2.set_stream_threshold(0);
     REQUIRE(app2.load_file(path));
     CHECK(app2.document().streaming());
@@ -1931,6 +2121,7 @@ TEST_CASE("cpp documents are synced to a language server") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   CHECK(app.lsp().has_client_for(app.document()));
 
@@ -1966,6 +2157,7 @@ TEST_CASE("completion, goto and hover work against clangd") {
   }
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   auto pump = [&app](auto done) {
     for (int i = 0; i < 400 && !done(); ++i) {
@@ -2022,6 +2214,7 @@ TEST_CASE("completion, goto and hover work against clangd") {
 TEST_CASE("render hooks fire around every draw") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.script() != nullptr);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"(
@@ -2053,6 +2246,7 @@ TEST_CASE("mergeable hooks fire once per frame, without arguments") {
       out << "hook line " << i << "\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"(
@@ -2096,6 +2290,7 @@ TEST_CASE("load_file turns old doc objects inert and re-opens the engine") {
     out << "alpha\nbeta\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.script() != nullptr);
   sol::state_view view(app.script()->lua_state()->raw());
   // The handle is captured BEFORE run() seeds the demo text; the same
@@ -2131,6 +2326,7 @@ TEST_CASE("dispatch order: state beats mode layers, mode layers beat base") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     STATE_Z = 0
@@ -2175,6 +2371,7 @@ TEST_CASE("pending owner: a mode-layer sequence feeds only its owner") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     BASE_G = 0
@@ -2207,6 +2404,7 @@ TEST_CASE("pending owner: the which-key panel reads the owner layer") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     otter.mode.define("probe", {
@@ -2238,6 +2436,7 @@ TEST_CASE("pending owner: removing the owning state drops the memory") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     GONE = false
@@ -2301,6 +2500,7 @@ otter.keymap.bind({ z = "move_doc_end" })
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
   // The first press misses every keymap layer: the keys trigger loads
@@ -2327,6 +2527,7 @@ TEST_CASE("on_key_press returning false swallows the key") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
@@ -2357,6 +2558,7 @@ TEST_CASE(
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
@@ -2384,6 +2586,7 @@ TEST_CASE("on_undo and on_redo fire from their commands") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
@@ -2412,6 +2615,7 @@ TEST_CASE("on_open and on_load fire on a successful load_file, with the path") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     OPEN, LOAD = "", ""
@@ -2432,6 +2636,7 @@ TEST_CASE("on_before_save vetoes once; on_save/on_after_save carry the path") {
     out << "one\ntwo\nthree\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
@@ -2471,6 +2676,7 @@ TEST_CASE("on_before_save vetoes once; on_save/on_after_save carry the path") {
 TEST_CASE("on_theme_changed fires on re-application") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     THEME = 0
@@ -2490,6 +2696,7 @@ TEST_CASE("indent slot drives Tab and Enter; one undo step per action") {
     out << "    deep\nflat\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
@@ -2521,6 +2728,7 @@ TEST_CASE("a nil indent slot falls to the built-in default") {
     out << "  one\nflat\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
@@ -2546,6 +2754,7 @@ TEST_CASE("format.before_save applies as one undo step and writes formatted") {
     out << "alpha\nbeta\ngamma\n";
   }
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
@@ -2583,6 +2792,7 @@ TEST_CASE("a failing or nil format slot still saves the file unchanged") {
   }
   {
     App app; // the slot raises: the save must proceed unformatted
+    otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
     sol::state_view view(app.script()->lua_state()->raw());
     view.safe_script(R"lua(
@@ -2597,6 +2807,7 @@ TEST_CASE("a failing or nil format slot still saves the file unchanged") {
   }
   {
     App app2; // a nil answer skips the same way
+    otter::test::hide_files_panel(app2);
     REQUIRE(app2.load_file(path));
     sol::state_view view2(app2.script()->lua_state()->raw());
     view2.safe_script(R"lua(
@@ -2624,6 +2835,7 @@ TEST_CASE("statusline slot feeds every draw and errors fall back") {
   }
   {
     App app;
+    otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
     sol::state_view view(app.script()->lua_state()->raw());
     view.safe_script(R"lua(
@@ -2658,6 +2870,7 @@ TEST_CASE("statusline slot feeds every draw and errors fall back") {
   {
     // an erroring slot degrades to the built-in bar: the frame survives
     App app2;
+    otter::test::hide_files_panel(app2);
     REQUIRE(app2.load_file(path));
     sol::state_view view2(app2.script()->lua_state()->raw());
     view2.safe_script(R"lua(
@@ -2689,6 +2902,7 @@ TEST_CASE("hover.content answers before the LSP pipeline") {
   }
   {
     App app; // the slot's string takes the existing hover panel
+    otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
     sol::state_view view(app.script()->lua_state()->raw());
     view.safe_script(R"lua(
@@ -2704,6 +2918,7 @@ TEST_CASE("hover.content answers before the LSP pipeline") {
   }
   {
     App app2; // nil falls through to LSP: no server for .txt, no panel
+    otter::test::hide_files_panel(app2);
     REQUIRE(app2.load_file(path));
     sol::state_view view2(app2.script()->lua_state()->raw());
     view2.safe_script(R"lua(
@@ -2715,5 +2930,1693 @@ TEST_CASE("hover.content answers before the LSP pipeline") {
     REQUIRE(hover2 != nullptr);
     CHECK(app2.commands().execute(hover2->id).has_value());
     CHECK_FALSE(app2.hover_popup_open());
+  }
+}
+
+TEST_CASE("clicking the vertical scrollbar scrolls by byte position") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_scrollbar_test.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 200; ++i)
+      out << "line " << i << " of the scrollbar fixture\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  // The vertical strip is the rightmost pixels of the editor panel. Derive
+  // the pointer from the shared window width so a resize cannot silently
+  // miss the bar. The bar jump is a view command, so the caret must not move.
+  const float x = static_cast<float>(otter::app::kWindowWidth) - 2.0f;
+  const float y = static_cast<float>(otter::app::kWindowHeight) / 2.0f;
+  otter::sdl::push_mouse_button(x, y);
+  otter::sdl::push_mouse_button(x, y, 1, /*down=*/false);
+  otter::sdl::push_quit();
+
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.viewport().first_line() > 0);
+  CHECK(app.editor().cursor().line() == 0);
+}
+
+TEST_CASE("a one-line document hides the vertical scrollbar") {
+  REQUIRE(g_dummy_env);
+  const std::string path =
+      otter::test::temp_path("otter_scrollbar_oneline.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "only one line\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto &panel = app.editor_panel();
+  const otter::ui::Rect r = panel_of(app, "editor")->rect();
+  // Nothing to scroll: the right strip at mid-height is not a bar.
+  CHECK(panel.scrollbar_hit(r.x + r.w - 2.0f, r.y + r.h / 2.0f) ==
+        otter::ui::Scroll_axis::none);
+}
+
+TEST_CASE("the horizontal scrollbar exists only with soft wrap off") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_scrollbar_wide.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << std::string(400, 'x') << "\n"; // wider than any panel columns
+  }
+  // Wrap on (default): the wide line wraps, so the bottom strip is not a bar.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    auto &panel = app.editor_panel();
+    const otter::ui::Rect r = panel_of(app, "editor")->rect();
+    CHECK(panel.scrollbar_hit(r.x + r.w / 2.0f, r.y + r.h - 2.0f) ==
+          otter::ui::Scroll_axis::none);
+  }
+  // Wrap off: the same line overflows, so the bottom strip is horizontal.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    auto *toggle = app.commands().find_by_name("toggle_wrap");
+    REQUIRE(toggle != nullptr);
+    REQUIRE(app.commands().execute(toggle->id).has_value());
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    auto &panel = app.editor_panel();
+    const otter::ui::Rect r = panel_of(app, "editor")->rect();
+    CHECK(panel.scrollbar_hit(r.x + r.w / 2.0f, r.y + r.h - 2.0f) ==
+          otter::ui::Scroll_axis::horizontal);
+  }
+}
+
+// -- panel focus routing ------------------------------------------------------
+
+TEST_CASE(
+    "panel focus: editor is the startup focus; hidden panels are skipped") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  auto &focus = app.focus_manager();
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "editor");
+  auto *files = focus.find("files");
+  REQUIRE(files != nullptr);
+  CHECK(files->kind() == otter::ui::Widget_kind::filetree);
+  // Hidden by the suite helper (otter::test::hide_files_panel): cycling has
+  // only the editor to land on. (The production default is visible — see the
+  // "default panels" cases.)
+  CHECK_FALSE(files->visible());
+  CHECK(focus.focus_next());
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "editor");
+}
+
+TEST_CASE("panel focus: cycling to a shown file tree preserves editor state") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_focus_state.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+
+  // Put the editor in a non-default position: cursor on line 1.
+  const auto *move = app.commands().find_by_name("move_line_down");
+  REQUIRE(move != nullptr);
+  REQUIRE(app.commands().execute(move->id).has_value());
+  const std::size_t cursor_line = app.editor().cursor().line();
+  const std::size_t first_line = app.viewport().first_line();
+  const std::size_t selection_count = app.editor().selections().size();
+
+  auto &focus = app.focus_manager();
+  REQUIRE(focus.find("files") != nullptr);
+  REQUIRE(app.set_panel_visible("files", true));
+  CHECK(focus.focus_next());
+  CHECK(focus.focus()->id() == "files");
+
+  // Focus is not a modal state: nothing about the body moved.
+  CHECK(app.editor().cursor().line() == cursor_line);
+  CHECK(app.viewport().first_line() == first_line);
+  CHECK(app.editor().selections().size() == selection_count);
+
+  // focus_editor hands the keyboard back.
+  const auto *focus_editor = app.commands().find_by_name("focus_editor");
+  REQUIRE(focus_editor != nullptr);
+  REQUIRE(app.commands().execute(focus_editor->id).has_value());
+  CHECK(focus.focus()->id() == "editor");
+}
+
+TEST_CASE("panel focus: a panel-local binding runs only while focused") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_panel_binding.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+
+  // Editor focused: the chord bound only in the file tree layer does
+  // nothing (base never sees a definition either).
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    const std::string original = full_text(app.document());
+    int hits = 0;
+    otter::command::Command probe;
+    probe.name = "probe_panel_layer";
+    probe.category = "panel";
+    probe.handler = [&hits]() -> otter::command::Result<void> {
+      ++hits;
+      return {};
+    };
+    auto id = app.commands().register_command(std::move(probe));
+    REQUIRE(id);
+    auto *files = app.focus_manager().find("files");
+    REQUIRE(files != nullptr);
+    REQUIRE(files->key_layer() != nullptr);
+    REQUIRE(files->key_layer()->bind(otter::test::seq_of("ctrl-shift-j"), *id));
+
+    otter::sdl::push_raw_key('j', /*shift=*/true, /*ctrl=*/true);
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+
+    CHECK(hits == 0);
+    CHECK(full_text(app.document()) == original);
+  }
+
+  // File tree focused: the same chord runs the command.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    int hits = 0;
+    otter::command::Command probe;
+    probe.name = "probe_panel_layer";
+    probe.category = "panel";
+    probe.handler = [&hits]() -> otter::command::Result<void> {
+      ++hits;
+      return {};
+    };
+    auto id = app.commands().register_command(std::move(probe));
+    REQUIRE(id);
+    auto &focus = app.focus_manager();
+    auto *files = focus.find("files");
+    REQUIRE(files != nullptr);
+    REQUIRE(app.set_panel_visible("files", true));
+    REQUIRE(files->key_layer()->bind(otter::test::seq_of("ctrl-shift-j"), *id));
+    CHECK(focus.focus_next());
+    CHECK(focus.focus()->id() == "files");
+
+    otter::sdl::push_raw_key('j', /*shift=*/true, /*ctrl=*/true);
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+
+    CHECK(hits == 1);
+  }
+}
+
+TEST_CASE("panel focus: a printable never reaches the document") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_panel_printable.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  const std::string original = full_text(app.document());
+
+  auto &focus = app.focus_manager();
+  REQUIRE(focus.find("files") != nullptr);
+  REQUIRE(app.set_panel_visible("files", true));
+  CHECK(focus.focus_next());
+  CHECK(focus.focus()->id() == "files");
+
+  // A bare commit (no key_down) is gated directly; a printable key dies at
+  // the panel and its paired text dies with it.
+  otter::sdl::push_text_input("hi");
+  otter::sdl::push_raw_key('x');
+  otter::sdl::push_text_input("x");
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == original);
+  CHECK(app.focus_manager().focus()->id() == "files");
+}
+
+TEST_CASE("panel focus: focus_editor restores the active mode's keys") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_panel_modal.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+  REQUIRE(app.states().active_name() == "normal");
+
+  auto &focus = app.focus_manager();
+  REQUIRE(focus.find("files") != nullptr);
+  REQUIRE(app.set_panel_visible("files", true));
+  CHECK(focus.focus_next());
+  CHECK(focus.focus()->id() == "files");
+  // The active state is untouched by the focus move.
+  CHECK(app.states().active_name() == "normal");
+
+  const auto *focus_editor = app.commands().find_by_name("focus_editor");
+  REQUIRE(focus_editor != nullptr);
+  REQUIRE(app.commands().execute(focus_editor->id).has_value());
+  CHECK(focus.focus()->id() == "editor");
+
+  // NORMAL owns the keyboard again: j is the vim down motion, not text.
+  otter::sdl::push_raw_key('j');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.states().active_name() == "normal");
+  CHECK(full_text(app.document()) == "one\ntwo\nthree\n");
+}
+
+TEST_CASE(
+    "panel focus: a body click while a panel is focused leaves the caret") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_panel_click.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  // An empty sidebar root: the click must not activate a row (its job here
+  // is only the focus move); the click semantics are covered separately.
+  Temp_tree tree("otter_panel_click_tree");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.load_file(path));
+  // Park the caret off the click target: (35, 45) maps to line 0.
+  const auto *move = app.commands().find_by_name("move_line_down");
+  REQUIRE(move != nullptr);
+  REQUIRE(app.commands().execute(move->id).has_value());
+  const std::size_t cursor_line = app.editor().cursor().line();
+  REQUIRE(cursor_line == 1);
+
+  auto &focus = app.focus_manager();
+  REQUIRE(app.set_panel_visible("files", true));
+  CHECK(focus.focus_next());
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "files");
+
+  // The focused panel owns the pointer: the press must not move the body.
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == cursor_line);
+  CHECK(focus.focus()->id() == "files");
+}
+
+TEST_CASE("panel focus: set_panel_visible keeps focus off a hidden panel") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  auto &focus = app.focus_manager();
+  REQUIRE(app.set_panel_visible("files", true));
+  CHECK(focus.focus_next());
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "files");
+
+  // Hiding the focused panel moves focus to the next visible one in one step.
+  REQUIRE(app.set_panel_visible("files", false));
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "editor");
+  CHECK_FALSE(app.set_panel_visible("missing", true));
+}
+
+TEST_CASE("panel focus: <f6>/<shift-f6> parse and dispatch") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_panel_f6.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    const auto *next = app.commands().find_by_name("focus_next_panel");
+    const auto *prev = app.commands().find_by_name("focus_prev_panel");
+    REQUIRE(next != nullptr);
+    REQUIRE(prev != nullptr);
+    const auto f6 = otter::key::parse_seq("<f6>");
+    const auto shift_f6 = otter::key::parse_seq("shift-<f6>");
+    REQUIRE(f6);
+    REQUIRE(shift_f6);
+    const auto bound_next = app.base_keymap().lookup(*f6);
+    const auto bound_prev = app.base_keymap().lookup(*shift_f6);
+    REQUIRE(bound_next);
+    REQUIRE(bound_prev);
+    CHECK(*bound_next == next->id);
+    CHECK(*bound_prev == prev->id);
+
+    // Editor focused + shown file tree: F6 moves focus to the panel.
+    auto &focus = app.focus_manager();
+    REQUIRE(focus.find("files") != nullptr);
+    REQUIRE(app.set_panel_visible("files", true));
+    otter::sdl::push_raw_key(otter::key::f_key(6));
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    REQUIRE(focus.focus() != nullptr);
+    CHECK(focus.focus()->id() == "files");
+  }
+  {
+    // File tree focused: Shift+F6 walks focus back to the editor.
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    auto &focus = app.focus_manager();
+    REQUIRE(focus.find("files") != nullptr);
+    REQUIRE(app.set_panel_visible("files", true));
+    CHECK(focus.focus_next());
+    CHECK(focus.focus()->id() == "files");
+    otter::sdl::push_raw_key(otter::key::f_key(6), /*shift=*/true);
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    REQUIRE(focus.focus() != nullptr);
+    CHECK(focus.focus()->id() == "editor");
+  }
+}
+
+// -- layout integration -------------------------------------------------------
+
+TEST_CASE(
+    "layout: hiding the files panel through the API gives the editor the full "
+    "content width") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const otter::ui::Rect editor = panel_of(app, "editor")->rect();
+  CHECK(editor.x == 0.0f);
+  CHECK(editor.y == 0.0f);
+  CHECK(editor.w == static_cast<float>(otter::app::kWindowWidth));
+  CHECK(editor.h > 0.0f);
+  CHECK(editor.h < static_cast<float>(otter::app::kWindowHeight));
+
+  // The hidden leaf reserves no space and gets an empty rect (so a click
+  // can never land inside an invisible panel).
+  auto *files = app.focus_manager().find("files");
+  REQUIRE(files != nullptr);
+  CHECK_FALSE(files->visible());
+  CHECK(files->rect().empty());
+}
+
+TEST_CASE("layout: showing files splits 20/80 with contiguous integer edges") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.set_panel_visible("files", true));
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto *files = app.focus_manager().find("files");
+  REQUIRE(files != nullptr);
+  const otter::ui::Rect f = files->rect();
+  const otter::ui::Rect e = panel_of(app, "editor")->rect();
+  check_files_split(f, e, kContentWidth);
+}
+
+namespace {
+// The PRODUCTION default, as opposed to the suite helper: the sidebar is
+// visible and the App is rooted in a temp tree it can list. Both knobs are
+// read in the App constructor / panel registration, so this fixture must be
+// constructed BEFORE the App. The two cases using it skip the suite-wide
+// hide_files_panel call.
+struct Default_panels_env {
+  explicit Default_panels_env(const Temp_tree &tree) {
+    otter::test::set_env_var("OTTER_ROOT", tree.root.string().c_str());
+  }
+  ~Default_panels_env() { otter::test::unset_env_var("OTTER_ROOT"); }
+};
+} // namespace
+
+TEST_CASE(
+    "layout: default shows the files sidebar at 20% and focuses the editor") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_default_panels");
+  tree.file("root_entry.txt", "one\n");
+  Default_panels_env env(tree);
+  App app;
+
+  auto &focus = app.focus_manager();
+  auto *files = focus.find("files");
+  REQUIRE(files != nullptr);
+  auto *output = focus.find("output");
+  REQUIRE(output != nullptr);
+  // Focus is the editor even though "files" registers first AND is visible:
+  // startup focus is explicit, never first-visible auto-focus.
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "editor");
+  CHECK(files->visible());
+  CHECK_FALSE(output->visible());
+  // The sidebar lists the PINNED root's entries before any render runs. Assert
+  // the entry by name (and count): a non-empty list alone would also pass if
+  // OTTER_ROOT were ignored and the tree listed the (non-empty) cwd instead.
+  const auto &entries = app.file_tree().visible();
+  REQUIRE_FALSE(entries.empty());
+  CHECK(entries.size() == 1);
+  CHECK(entries.front()->name == "root_entry.txt");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // The event loop must not re-focus the first visible panel on startup; the
+  // focus stays on the editor even with a visible sidebar registered first.
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "editor");
+
+  const otter::ui::Rect f = files->rect();
+  const otter::ui::Rect e = panel_of(app, "editor")->rect();
+  // 20% of 1280 is exactly 256, so the integer split is contiguous: the
+  // editor starts where the sidebar ends, with no gap or overlap.
+  check_files_split(f, e, kContentWidth);
+  CHECK(output->rect().empty());
+
+  // otter.layout.panels() (App::panel_rects) reports every registered panel
+  // in paint order; the hidden output carries an empty rect.
+  const auto rects = app.panel_rects();
+  REQUIRE(rects.size() == 3);
+  CHECK(rects[0].id == "files");
+  CHECK(rects[0].rect.x == f.x);
+  CHECK(rects[0].rect.w == f.w);
+  CHECK(rects[1].id == "editor");
+  CHECK(rects[1].rect.x == e.x);
+  CHECK(rects[1].rect.w == e.w);
+  CHECK(rects[2].id == "output");
+  CHECK(rects[2].rect.empty());
+}
+
+TEST_CASE("layout: default ctrl-shift-b hides files and restores the editor "
+          "width") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_default_panels_toggle");
+  Default_panels_env env(tree);
+  App app;
+
+  // Push the real chord (not the command) to prove the default binding still
+  // toggles the now-visible sidebar.
+  otter::sdl::push_raw_key('b', /*shift=*/true, /*ctrl=*/true);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto *files = app.focus_manager().find("files");
+  REQUIRE(files != nullptr);
+  CHECK_FALSE(files->visible());
+  CHECK(files->rect().empty());
+  const otter::ui::Rect e = panel_of(app, "editor")->rect();
+  CHECK(e.x == 0.0f);
+  CHECK(e.w == static_cast<float>(otter::app::kWindowWidth));
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+}
+
+TEST_CASE("layout: files and output split the main column 20/80 by 75/25") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.set_panel_visible("files", true));
+  app.append_output("hello");
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto *files = app.focus_manager().find("files");
+  auto *output = app.focus_manager().find("output");
+  REQUIRE(files != nullptr);
+  REQUIRE(output != nullptr);
+  REQUIRE(output->visible());
+  const otter::ui::Rect f = files->rect();
+  const otter::ui::Rect e = panel_of(app, "editor")->rect();
+  const otter::ui::Rect o = output->rect();
+  const float width = kContentWidth;
+
+  // Outer row still 1:4, so the sidebar is 20% and the main column 80%.
+  CHECK(f.w == width * 0.2f);
+  CHECK(e.x == f.x + f.w);
+  CHECK(e.w == width * 0.8f);
+  // Inside the main column the editor/output stack is 3:1 (75/25 of height),
+  // and the log shares the editor's horizontal slot.
+  CHECK(o.x == e.x);
+  CHECK(o.w == e.w);
+  const float content = e.h + o.h;
+  CHECK(content == 696.0f);
+  CHECK(e.h == content * 0.75f);
+  CHECK(o.h == content * 0.25f);
+  CHECK(o.y == e.y + e.h);
+}
+
+TEST_CASE(
+    "layout: clicking the files panel focuses it without touching the body") {
+  REQUIRE(g_dummy_env);
+  const std::string path =
+      otter::test::temp_path("otter_layout_click_files.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  // Empty sidebar root: the click lands on no row, so this case tests the
+  // focus move only (row activation has its own case).
+  Temp_tree tree("otter_layout_click_files_tree");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.load_file(path));
+  const std::string original = full_text(app.document());
+
+  // Park the caret on line 1 so a stray click would be observable.
+  const auto *move = app.commands().find_by_name("move_line_down");
+  REQUIRE(move != nullptr);
+  REQUIRE(app.commands().execute(move->id).has_value());
+  const std::size_t cursor_line = app.editor().cursor().line();
+  const std::size_t first_line = app.viewport().first_line();
+  const std::size_t selection_count = app.editor().selections().size();
+  REQUIRE(cursor_line == 1);
+
+  REQUIRE(app.set_panel_visible("files", true));
+  // 0..256x0..content is the files panel; (100, 50) is well inside it.
+  otter::sdl::push_mouse_button(100.0f, 50.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto &focus = app.focus_manager();
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "files");
+  // Focus is not a modal state: the document, caret and scroll are untouched.
+  CHECK(app.editor().cursor().line() == cursor_line);
+  CHECK(app.viewport().first_line() == first_line);
+  CHECK(app.editor().selections().size() == selection_count);
+  CHECK(full_text(app.document()) == original);
+  std::filesystem::remove(path);
+}
+
+TEST_CASE(
+    "layout: clicking the editor after files focuses it and places the caret") {
+  REQUIRE(g_dummy_env);
+  const std::string path =
+      otter::test::temp_path("otter_layout_click_editor.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  // Empty sidebar root: the first press only moves focus (no row to open).
+  Temp_tree tree("otter_layout_click_editor_tree");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.load_file(path));
+  const std::string original = full_text(app.document());
+
+  const auto *move = app.commands().find_by_name("move_line_down");
+  REQUIRE(move != nullptr);
+  REQUIRE(app.commands().execute(move->id).has_value());
+  REQUIRE(app.editor().cursor().line() == 1);
+
+  REQUIRE(app.set_panel_visible("files", true));
+  // First press focuses files (no caret move), second (560 >= 256) focuses
+  // the editor and places the caret exactly as a body click always has.
+  otter::sdl::push_mouse_button(100.0f, 50.0f);
+  otter::sdl::push_mouse_button(560.0f, 45.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto &focus = app.focus_manager();
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "editor");
+  CHECK(app.editor().cursor().line() == 0); // y=45 maps to the first line
+  CHECK(full_text(app.document()) == original);
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("layout: focus_next with nothing focused picks the first visible") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  auto &focus = app.focus_manager();
+  REQUIRE(focus.focus() != nullptr);
+  REQUIRE(focus.focus()->id() == "editor");
+
+  // Hide every panel: the focused editor leaves focus on nothing.
+  REQUIRE(app.set_panel_visible("editor", false));
+  REQUIRE(focus.focus() == nullptr);
+  // Showing a panel does not steal focus...
+  REQUIRE(app.set_panel_visible("editor", true));
+  REQUIRE(app.set_panel_visible("files", true));
+  REQUIRE(focus.focus() == nullptr);
+  // ...so the cycle must start at the FIRST visible panel in registration
+  // (layout pre-order) order — "files" — rather than skipping to the next
+  // one. Showing "files" too means a skip-the-first bug would land on the
+  // editor instead, so this assertion actually distinguishes the fix.
+  REQUIRE(focus.focus_next());
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "files");
+}
+
+TEST_CASE("layout: a status-bar click does not move the caret") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_status_click.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  const auto *move = app.commands().find_by_name("move_line_down");
+  REQUIRE(move != nullptr);
+  REQUIRE(app.commands().execute(move->id).has_value());
+  REQUIRE(app.editor().cursor().line() == 1);
+  const std::string original = full_text(app.document());
+
+  // The content area ends at 720-24=696; y=700 is in the status bar. A press
+  // there must not reach byte_at (which would clamp onto the last line).
+  otter::sdl::push_mouse_button(100.0f, 700.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == 1);
+  CHECK(full_text(app.document()) == original);
+  std::filesystem::remove(path);
+}
+
+TEST_CASE("layout: hiding the focused files panel restores the editor width") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  auto &focus = app.focus_manager();
+  REQUIRE(app.set_panel_visible("files", true));
+  REQUIRE(focus.set_focus("files"));
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "files");
+
+  REQUIRE(app.set_panel_visible("files", false));
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "editor");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  const otter::ui::Rect editor = panel_of(app, "editor")->rect();
+  CHECK(editor.x == 0.0f);
+  CHECK(editor.w == static_cast<float>(otter::app::kWindowWidth));
+}
+
+// -- output panel -------------------------------------------------------------
+
+namespace {
+otter::ui::Output_view *output_panel(App &app) { return &app.output_panel(); }
+} // namespace
+
+TEST_CASE(
+    "output: the first append shows the panel and splits the main column") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  auto *output = panel_of(app, "output");
+  REQUIRE(output != nullptr);
+  CHECK_FALSE(output->visible());
+
+  // The first append reveals the panel WITHOUT stealing focus.
+  app.append_output("hello");
+  CHECK(output->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const otter::ui::Rect editor = panel_of(app, "editor")->rect();
+  const otter::ui::Rect out = output->rect();
+  const float width = static_cast<float>(otter::app::kWindowWidth);
+  // Files hidden: the main column owns the full width.
+  CHECK(editor.x == 0.0f);
+  CHECK(editor.w == width);
+  CHECK(out.x == 0.0f);
+  CHECK(out.w == width);
+  // The column stacks editor 3 / output 1: 75/25 of the 696px content area.
+  const float content = editor.h + out.h;
+  CHECK(content == 696.0f);
+  CHECK(editor.h == content * 0.75f);
+  CHECK(out.h == content * 0.25f);
+  CHECK(out.y == editor.y + editor.h);
+}
+
+TEST_CASE("output: a second append never steals focus") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  auto *output = output_panel(app);
+  REQUIRE(output != nullptr);
+
+  app.append_output("one");
+  auto *focused = app.focus_manager().focus();
+  REQUIRE(focused != nullptr);
+  REQUIRE(focused->id() == "editor");
+  app.append_output("two");
+  CHECK(app.focus_manager().focus() == focused);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+  REQUIRE(output->lines().size() == 2);
+}
+
+TEST_CASE("output: toggle shows and focuses, hides, and geometry follows") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  auto *output = panel_of(app, "output");
+  REQUIRE(output != nullptr);
+  CHECK_FALSE(output->visible());
+
+  const auto *toggle = app.commands().find_by_name("toggle_output_panel");
+  REQUIRE(toggle != nullptr);
+
+  // Showing focuses the log, like the files toggle.
+  REQUIRE(app.commands().execute(toggle->id).has_value());
+  CHECK(output->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "output");
+
+  // Hiding hands focus back to the editor in one step.
+  REQUIRE(app.commands().execute(toggle->id).has_value());
+  CHECK_FALSE(output->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+
+  // With the log hidden the editor keeps the whole main column.
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  const otter::ui::Rect editor = panel_of(app, "editor")->rect();
+  CHECK(editor.x == 0.0f);
+  CHECK(editor.w == static_cast<float>(otter::app::kWindowWidth));
+  CHECK(editor.h == 696.0f);
+}
+
+TEST_CASE("output: ctrl-shift-o toggles the panel through the base keymap") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const auto *toggle = app.commands().find_by_name("toggle_output_panel");
+  REQUIRE(toggle != nullptr);
+  const auto bound =
+      app.base_keymap().lookup(otter::test::seq_of("ctrl-shift-o"));
+  REQUIRE(bound.has_value());
+  CHECK(*bound == toggle->id);
+
+  // The chord reveals and focuses the log.
+  otter::sdl::push_raw_key('o', /*shift=*/true, /*ctrl=*/true);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto *output = panel_of(app, "output");
+  REQUIRE(output != nullptr);
+  CHECK(output->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "output");
+  // The editor gives up a quarter of its height to the log.
+  const otter::ui::Rect with_log = panel_of(app, "editor")->rect();
+  CHECK(with_log.h > 0.0f);
+  CHECK(with_log.h < 696.0f);
+
+  // The same toggle hides it and hands focus back to the editor. App::run is
+  // one-shot (a second call returns at once with quit_requested_ set), so the
+  // command is driven directly: it recomputes the layout synchronously.
+  REQUIRE(app.commands().execute(toggle->id).has_value());
+  CHECK_FALSE(output->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+  CHECK(panel_of(app, "editor")->rect().h == 696.0f);
+}
+
+TEST_CASE("output: scroll commands move the log view, not the editor") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  for (int i = 0; i < 100; ++i)
+    app.append_output("line " + std::to_string(i));
+  auto *output = output_panel(app);
+  auto *output_slot = panel_of(app, "output");
+  REQUIRE(output != nullptr);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  REQUIRE(output_slot->visible());
+  REQUIRE(output->following());
+  const std::size_t bottom = output->first_row();
+  const std::size_t editor_first = app.viewport().first_line();
+
+  const auto *up = app.commands().find_by_name("output_scroll_up");
+  REQUIRE(up != nullptr);
+  REQUIRE(app.commands().execute(up->id).has_value());
+  CHECK_FALSE(output->following());
+  CHECK(output->first_row() + 1 == bottom);
+  // The body never moved.
+  CHECK(app.viewport().first_line() == editor_first);
+
+  const auto *down = app.commands().find_by_name("output_scroll_down");
+  REQUIRE(down != nullptr);
+  REQUIRE(app.commands().execute(down->id).has_value());
+  CHECK(output->following());
+  CHECK(output->first_row() == bottom);
+
+  const auto *top = app.commands().find_by_name("output_scroll_top");
+  REQUIRE(top != nullptr);
+  REQUIRE(app.commands().execute(top->id).has_value());
+  CHECK_FALSE(output->following());
+  CHECK(output->first_row() == 0);
+  CHECK(app.viewport().first_line() == editor_first);
+
+  const auto *bottom_cmd = app.commands().find_by_name("output_scroll_bottom");
+  REQUIRE(bottom_cmd != nullptr);
+  REQUIRE(app.commands().execute(bottom_cmd->id).has_value());
+  CHECK(output->following());
+  CHECK(output->first_row() == bottom);
+}
+
+TEST_CASE("output: focus_next reaches a visible output panel") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  app.append_output("hello");
+  auto &focus = app.focus_manager();
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "editor");
+  CHECK(focus.focus_next());
+  REQUIRE(focus.focus() != nullptr);
+  CHECK(focus.focus()->id() == "output");
+}
+
+TEST_CASE("output: the panel key layer scrolls the log") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  for (int i = 0; i < 60; ++i)
+    app.append_output("l" + std::to_string(i));
+  auto *output = output_panel(app);
+  REQUIRE(output != nullptr);
+  auto *layer = panel_of(app, "output")->key_layer();
+  REQUIRE(layer != nullptr);
+
+  // Default bindings are present and point at the output commands.
+  const auto *down = app.commands().find_by_name("output_scroll_down");
+  const auto *up = app.commands().find_by_name("output_scroll_up");
+  REQUIRE(down != nullptr);
+  REQUIRE(up != nullptr);
+  for (const char *seq : {"j", "<down>", "<wheel-down>"}) {
+    const auto bound = layer->lookup(otter::test::seq_of(seq));
+    REQUIRE(bound.has_value());
+    CHECK(*bound == down->id);
+  }
+  for (const char *seq : {"k", "<up>", "<wheel-up>"}) {
+    const auto bound = layer->lookup(otter::test::seq_of(seq));
+    REQUIRE(bound.has_value());
+    CHECK(*bound == up->id);
+  }
+  const auto *top = app.commands().find_by_name("output_scroll_top");
+  REQUIRE(top != nullptr);
+  const auto gg = layer->lookup(otter::test::seq_of("g g"));
+  REQUIRE(gg.has_value());
+  CHECK(*gg == top->id);
+  const auto *bottom = app.commands().find_by_name("output_scroll_bottom");
+  REQUIRE(bottom != nullptr);
+  const auto cap_g = layer->lookup(otter::test::seq_of("G"));
+  REQUIRE(cap_g.has_value());
+  CHECK(*cap_g == bottom->id);
+
+  // Drive one scroll through the event loop: the focused panel consumes 'k'.
+  REQUIRE(app.focus_manager().set_focus("output"));
+  otter::sdl::push_raw_key('k');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "output");
+  CHECK_FALSE(output->following());
+}
+
+// -- file tree panel ----------------------------------------------------------
+
+TEST_CASE("file tree: toggle_files_panel shows the left 20% and focuses it") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_show");
+  tree.file("one.txt", "one\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+
+  auto *toggle = app.commands().find_by_name("toggle_files_panel");
+  REQUIRE(toggle != nullptr);
+  // Ctrl-Shift-B is the toggle's default chord (Ctrl-B stays backward-char).
+  const auto chord = otter::test::seq_of("ctrl-shift-b");
+  const auto bound = app.base_keymap().lookup(chord);
+  REQUIRE(bound.has_value());
+  CHECK(*bound == toggle->id);
+
+  REQUIRE(app.commands().execute(toggle->id).has_value());
+  auto *files = file_tree_panel(app);
+  REQUIRE(files != nullptr);
+  CHECK(files->kind() == otter::ui::Widget_kind::filetree);
+  CHECK(panel_of(app, "files")->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "files");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const otter::ui::Rect rect = panel_of(app, "files")->rect();
+  const float width = static_cast<float>(otter::app::kWindowWidth);
+  CHECK(rect.x == 0.0f);
+  CHECK(rect.w == width * 0.2f); // 1.0 / (1.0 + 4.0) of 1280
+  CHECK(rect.h > 0.0f);
+
+  // Hiding it hands focus back to the editor in one step.
+  REQUIRE(app.commands().execute(toggle->id).has_value());
+  CHECK_FALSE(panel_of(app, "files")->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+}
+
+TEST_CASE("file tree: list_next/list_prev move selection and scroll") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_scroll");
+  for (int i = 0; i < 200; ++i)
+    tree.file("f" + std::to_string(1000 + i) + ".txt", "x");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+
+  // One hundred steps down: the selection walks past the first page, so the
+  // panel scrolls too.
+  for (int i = 0; i < 100; ++i)
+    otter::sdl::push_raw_key('j');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto *files = file_tree_panel(app);
+  REQUIRE(files != nullptr);
+  REQUIRE(app.file_tree().visible().size() == 200);
+  REQUIRE(app.file_tree().selected_index().has_value());
+  CHECK(*app.file_tree().selected_index() == 99);
+  const std::size_t after_next = files->first_row();
+  const std::size_t vp = files->viewport_rows();
+  REQUIRE(vp > 0);
+  CHECK(after_next > 0);
+  // The selected row is inside the drawn window.
+  CHECK(*app.file_tree().selected_index() >= after_next);
+  CHECK(*app.file_tree().selected_index() < after_next + vp);
+
+  // Walk back past the top of the window: the offset follows upward.
+  const auto *prev = app.commands().find_by_name("list_prev");
+  REQUIRE(prev != nullptr);
+  for (std::size_t i = 0; i < vp + 5; ++i)
+    REQUIRE(app.commands().execute(prev->id).has_value());
+  CHECK(*app.file_tree().selected_index() == 99 - (vp + 5));
+  CHECK(files->first_row() == *app.file_tree().selected_index());
+  CHECK(files->first_row() < after_next);
+}
+
+TEST_CASE("file tree: list_expand/list_collapse change the visible rows") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_expand");
+  tree.dir("sub");
+  tree.file("sub/a.txt", "a");
+  tree.file("sub/b.txt", "b");
+  tree.file("sub/c.txt", "c");
+  tree.file("root.txt", "r");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+
+  // dirs_first: "sub" (collapsed) then "root.txt".
+  const std::size_t collapsed = app.file_tree().visible().size();
+  CHECK(collapsed == 2);
+  REQUIRE(app.file_tree().select_path(tree / "sub"));
+  REQUIRE(app.file_tree().selected_index().has_value());
+  CHECK(*app.file_tree().selected_index() == 0);
+
+  const auto *expand = app.commands().find_by_name("list_expand");
+  const auto *collapse = app.commands().find_by_name("list_collapse");
+  REQUIRE(expand != nullptr);
+  REQUIRE(collapse != nullptr);
+  REQUIRE(app.commands().execute(expand->id).has_value());
+  CHECK(app.file_tree().visible().size() == collapsed + 3);
+  // The directory stays selected and the selection follows the expansion.
+  CHECK(app.file_tree().selected().filename() == "sub");
+
+  REQUIRE(app.commands().execute(collapse->id).has_value());
+  CHECK(app.file_tree().visible().size() == collapsed);
+  CHECK(app.file_tree().selected().filename() == "sub");
+
+  // list_activate on a directory IS the toggle (the single-click path).
+  const auto *activate = app.commands().find_by_name("list_activate");
+  REQUIRE(activate != nullptr);
+  REQUIRE(app.commands().execute(activate->id).has_value());
+  CHECK(app.file_tree().visible().size() == collapsed + 3);
+  REQUIRE(app.commands().execute(activate->id).has_value());
+  CHECK(app.file_tree().visible().size() == collapsed);
+}
+
+TEST_CASE("file tree: list_activate opens a file and focuses the editor") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_open");
+  tree.file("open_me.txt", "opened through the tree\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+
+  REQUIRE(app.file_tree().select_path(tree / "open_me.txt"));
+  const auto *activate = app.commands().find_by_name("list_activate");
+  REQUIRE(activate != nullptr);
+  REQUIRE(app.commands().execute(activate->id).has_value());
+
+  CHECK(full_text(app.document()) == "opened through the tree\n");
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+}
+
+TEST_CASE("file tree: a click selects the row and opens the file") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_click");
+  tree.file("click_target.txt", "clicked open\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+
+  // Row 0 (the only file) starts at the rect top; y=1 is inside it whatever
+  // the line height is.
+  otter::sdl::push_mouse_button(100.0f, 1.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  REQUIRE(app.file_tree().selected_index().has_value());
+  CHECK(*app.file_tree().selected_index() == 0);
+  CHECK(app.file_tree().selected().filename() == "click_target.txt");
+  CHECK(full_text(app.document()) == "clicked open\n");
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+
+  // A press below the last row only takes focus; the selection survives.
+  App app2;
+  otter::test::hide_files_panel(app2);
+  app2.set_file_tree_root(tree.root);
+  show_files_panel(app2);
+  REQUIRE(app2.file_tree().select_path(tree / "click_target.txt"));
+  otter::sdl::push_mouse_button(100.0f, 400.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(app2.file_tree().selected().filename() == "click_target.txt");
+  REQUIRE(app2.focus_manager().focus() != nullptr);
+  CHECK(app2.focus_manager().focus()->id() == "files");
+}
+
+TEST_CASE("file tree: the wheel scrolls the list, not the editor") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_wheel");
+  for (int i = 0; i < 200; ++i)
+    tree.file("w" + std::to_string(1000 + i) + ".txt", "x");
+  const std::string path = otter::test::temp_path("otter_ft_wheel_doc.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 400; ++i)
+      out << "line " << i << "\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.load_file(path));
+  show_files_panel(app);
+
+  // Five notches: one row each in a panel, never three body lines.
+  otter::sdl::push_wheel(-5.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  auto *files = file_tree_panel(app);
+  REQUIRE(files != nullptr);
+  CHECK(files->first_row() == 5);
+  CHECK_FALSE(app.file_tree().selected_index().has_value());
+  CHECK(app.viewport().first_line() == 0);
+  std::filesystem::remove(path);
+}
+
+// -- file operations and dialogs ---------------------------------------------
+
+TEST_CASE("file operations: a opens the prompt and creates the file in the "
+          "tree root") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_new");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+
+  // 'a' is the panel-layer binding. With the sidebar focused SDL text input
+  // is off, so no paired text event follows the chord; the typed name lands
+  // in the prompt (which turns text input back on).
+  otter::sdl::push_raw_key('a');
+  otter::sdl::push_text_input("new.txt");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(std::filesystem::is_regular_file(tree / "new.txt"));
+  // The tree refreshed and selected what the operation produced.
+  bool listed = false;
+  for (const otter::file::TreeNode *node : app.file_tree().visible())
+    listed = listed || node->name == "new.txt";
+  CHECK(listed);
+  CHECK(app.file_tree().selected().filename() == "new.txt");
+  CHECK(app.focus_manager().focus()->id() == "files");
+}
+
+TEST_CASE("file operations: Esc cancels the prompt and creates nothing") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_new_cancel");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+
+  otter::sdl::push_raw_key('a');
+  otter::sdl::push_text_input("canceled.txt"); // typed into the dialog
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK_FALSE(std::filesystem::exists(tree / "canceled.txt"));
+  CHECK(app.states().active_name().empty());
+  // Prompt text never reached the document (the seed text is intact).
+  CHECK(full_text(app.document()).find("canceled.txt") == std::string::npos);
+}
+
+TEST_CASE("file operations: delete needs confirmation; n keeps, y removes") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_delete");
+  tree.file("victim.txt", "keep me\n");
+
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.set_file_tree_root(tree.root);
+    show_files_panel(app);
+    REQUIRE(app.file_tree().select_path(tree / "victim.txt"));
+    const auto *cmd = app.commands().find_by_name("file_delete");
+    REQUIRE(cmd != nullptr);
+    REQUIRE(app.commands().execute(cmd->id).has_value());
+
+    // "n" declines; the file must survive.
+    otter::sdl::push_raw_key('n');
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    CHECK(std::filesystem::exists(tree / "victim.txt"));
+    CHECK(app.states().active_name().empty());
+  }
+
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.set_file_tree_root(tree.root);
+    show_files_panel(app);
+    REQUIRE(app.file_tree().select_path(tree / "victim.txt"));
+    const auto *cmd = app.commands().find_by_name("file_delete");
+    REQUIRE(cmd != nullptr);
+    REQUIRE(app.commands().execute(cmd->id).has_value());
+
+    // "y" accepts; the default is no, so Enter would have declined.
+    otter::sdl::push_raw_key('y');
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    CHECK_FALSE(std::filesystem::exists(tree / "victim.txt"));
+  }
+}
+
+TEST_CASE("file operations: rename updates the tree and the selection") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_rename");
+  tree.file("rename_me.txt", "data\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  REQUIRE(app.file_tree().select_path(tree / "rename_me.txt"));
+
+  const auto *cmd = app.commands().find_by_name("file_rename");
+  REQUIRE(cmd != nullptr);
+  REQUIRE(app.commands().execute(cmd->id).has_value());
+
+  // The prompt is prefilled with the current name and the caret at its end;
+  // C-a then C-k clears it (the prompt's own kill-to-end binding) and the new
+  // name is typed.
+  otter::sdl::push_ctrl_key('a');
+  otter::sdl::push_ctrl_key('k');
+  otter::sdl::push_text_input("renamed.txt");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK_FALSE(std::filesystem::exists(tree / "rename_me.txt"));
+  CHECK(std::filesystem::exists(tree / "renamed.txt"));
+  CHECK(app.file_tree().selected().filename() == "renamed.txt");
+  bool listed = false;
+  for (const otter::file::TreeNode *node : app.file_tree().visible())
+    listed = listed || node->name == "renamed.txt";
+  CHECK(listed);
+}
+
+TEST_CASE("file operations: a missing target is a notice, not a crash") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  // An unreadable root and no open document: no base directory to act in.
+  // fresh_temp_dir removes any leftover so the path is guaranteed absent.
+  app.set_file_tree_root(otter::test::fresh_temp_dir("otter_ft_no_such_root"));
+
+  const auto *cmd = app.commands().find_by_name("file_new");
+  REQUIRE(cmd != nullptr);
+  REQUIRE(app.commands().execute(cmd->id).has_value());
+
+  CHECK_FALSE(app.status_notice().empty());
+  CHECK(app.states().active_name().empty());
+}
+
+TEST_CASE("file operations: the panel default key layer carries a/A/d/f2/c/m") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  auto *files = file_tree_panel(app);
+  REQUIRE(files != nullptr);
+  otter::keymap::Keymap *layer = panel_of(app, "files")->key_layer();
+  REQUIRE(layer != nullptr);
+
+  struct Expect {
+    const char *seq;
+    const char *command;
+  };
+  static constexpr Expect kRows[] = {
+      {"a", "file_new"},       {"A", "file_new_dir"}, {"d", "file_delete"},
+      {"<f2>", "file_rename"}, {"c", "file_copy"},    {"m", "file_move"},
+  };
+  for (const Expect &row : kRows) {
+    const auto *cmd = app.commands().find_by_name(row.command);
+    REQUIRE(cmd != nullptr);
+    const auto bound = layer->lookup(otter::test::seq_of(row.seq));
+    REQUIRE(bound.has_value());
+    CHECK(*bound == cmd->id);
+  }
+}
+
+// -- fuzzy file finder --------------------------------------------------------
+
+TEST_CASE("fuzzy: ctrl-shift-p opens the popup and typing narrows it") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_fuzzy_app_open");
+  tree.file("alpha.txt", "ALPHA\n");
+  tree.file("beta.txt", "BETA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+
+  // The binding decision is the point: Ctrl-P stays move_line_up and the
+  // finder takes Ctrl-Shift-P.
+  const auto *find = app.commands().find_by_name("fuzzy_find");
+  REQUIRE(find != nullptr);
+  const auto bound =
+      app.base_keymap().lookup(otter::test::seq_of("ctrl-shift-p"));
+  REQUIRE(bound.has_value());
+  CHECK(*bound == find->id);
+
+  warm_fuzzy_index(app);
+  push_fuzzy_open();
+  otter::sdl::push_text_input("alpha");
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // The quit event does not route through the state, so the popup is still
+  // open and its query/result set are observable after run().
+  CHECK(app.fuzzy_popup_open());
+  CHECK(app.states().active_name() == "fuzzy");
+  CHECK(app.fuzzy_popup_query() == "alpha");
+  CHECK(app.fuzzy_popup_size() == 1);
+  CHECK(app.fuzzy_popup_selected_path() == "alpha.txt");
+  CHECK(app.fuzzy_popup_size() <= app.fuzzy_finder().search("", 50).size());
+}
+
+TEST_CASE("fuzzy: Enter opens the selected file and closes the popup") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_fuzzy_app_accept");
+  tree.file("alpha.txt", "ALPHA\n");
+  tree.file("beta.txt", "BETA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+
+  warm_fuzzy_index(app);
+  push_fuzzy_open();
+  otter::sdl::push_text_input("alpha");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "ALPHA\n");
+  CHECK_FALSE(app.fuzzy_popup_open());
+  CHECK(app.states().active_name().empty());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+}
+
+TEST_CASE("fuzzy: Esc closes the popup without opening a file") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_fuzzy_esc.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  Temp_tree tree("otter_fuzzy_app_esc");
+  tree.file("alpha.txt", "ALPHA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.load_file(path));
+
+  warm_fuzzy_index(app);
+  push_fuzzy_open();
+  otter::sdl::push_text_input("alpha");
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "seed\n");
+  CHECK_FALSE(app.fuzzy_popup_open());
+  CHECK(app.states().active_name().empty());
+}
+
+TEST_CASE("fuzzy: typing reaches the finder while the files panel is focused") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_fuzzy_panel.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "seed\n";
+  }
+  Temp_tree tree("otter_fuzzy_app_panel");
+  tree.file("alpha.txt", "ALPHA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.load_file(path));
+  show_files_panel(app);
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  REQUIRE(app.focus_manager().focus()->id() == "files");
+
+  warm_fuzzy_index(app);
+  // The redirect layer sits ahead of the panel layer: the ctrl-shift-p
+  // chord opens the popup through base, and the typing after it is consumed
+  // by the finder even though the sidebar still owns focus.
+  push_fuzzy_open();
+  otter::sdl::push_text_input("alpha");
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.fuzzy_popup_open());
+  CHECK(app.fuzzy_popup_query() == "alpha");
+  CHECK(full_text(app.document()) == "seed\n"); // never typed into the buffer
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "files");
+}
+
+TEST_CASE("fuzzy: base ctrl-p still moves the editor line up") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_fuzzy_ctrlp.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  const auto *up = app.commands().find_by_name("move_line_up");
+  REQUIRE(up != nullptr);
+  const auto bound = app.base_keymap().lookup(otter::test::seq_of("ctrl-p"));
+  REQUIRE(bound.has_value());
+  CHECK(*bound == up->id);
+
+  otter::sdl::push_key(Key::down);
+  otter::sdl::push_key(Key::down);
+  otter::sdl::push_raw_key('p', /*shift=*/false, /*ctrl=*/true);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == 1u);
+  CHECK_FALSE(app.fuzzy_popup_open());
+}
+
+// -- open-document watching (policy seam) -----------------------------------
+
+namespace {
+
+otter::file::Watch_event watch_event(otter::file::Watch_kind kind,
+                                     const std::string &path) {
+  return otter::file::Watch_event{kind, std::filesystem::path(path)};
+}
+
+} // namespace
+
+TEST_CASE(
+    "watch: a clean buffer reloads a changed file and restores the caret") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_watch_reload.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "line0\nline1\nline2\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  // caret at line 2, character column 1
+  const std::size_t line2 = app.document().byte_offset_of_line(2);
+  REQUIRE(app.editor().select_range(line2 + 1, line2 + 1));
+  REQUIRE(app.editor().cursor().line() == 2);
+  REQUIRE(app.editor().cursor().char_col() == 1);
+
+  { // an external writer replaces the content
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "new0\nnew1\nnew2\n";
+  }
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::modified, path),
+                         1000);
+  CHECK_FALSE(app.watch_events_due(1149)); // still inside the debounce
+  CHECK(app.watch_events_due(1150));
+  CHECK(full_text(app.document()) == "new0\nnew1\nnew2\n");
+  CHECK(app.editor().cursor().line() == 2);
+  CHECK(app.editor().cursor().char_col() == 1);
+}
+
+TEST_CASE("watch: a dirty buffer keeps its text and warns") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_watch_dirty.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "disk\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.editor().on_text_input("X")); // local edit: dirty
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "external\n";
+  }
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::modified, path),
+                         1000);
+  CHECK(app.watch_events_due(1150));
+  CHECK(full_text(app.document()) == "Xdisk\n"); // local text survives
+  CHECK(app.status_notice() == "file changed on disk");
+}
+
+TEST_CASE(
+    "watch: a deleted file clears the session path but keeps the buffer") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_watch_deleted.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "still here\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  REQUIRE_FALSE(ec);
+
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::deleted, path),
+                         1000);
+  CHECK(app.watch_events_due(1150));
+  CHECK(app.session_path().empty());
+  CHECK(full_text(app.document()) == "still here\n");
+  CHECK(app.status_notice() == "file deleted on disk");
+}
+
+TEST_CASE("watch: self-writes are suppressed for 500 ms after a save") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_watch_self.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "body\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  app.note_save_for_watch(path, 1000);
+
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::modified, path),
+                         1200);
+  CHECK_FALSE(app.watch_events_due(1400)); // swallowed as our own write
+
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::modified, path),
+                         1600);
+  CHECK(app.watch_events_due(1750)); // outside the window: handled
+}
+
+TEST_CASE("watch: events inside the debounce collapse to the last one") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_watch_debounce.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "original\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::modified, path),
+                         1000);
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::deleted, path),
+                         1100);
+  CHECK_FALSE(app.watch_events_due(1249));
+  CHECK(app.watch_events_due(1250));
+  // Only the later deletion applied: no reload, path cleared, text kept.
+  CHECK(app.session_path().empty());
+  CHECK(full_text(app.document()) == "original\n");
+  CHECK(app.status_notice() == "file deleted on disk");
+}
+
+// -- view-control bindings (focus-scoped key layers, soft wrap) ---------------
+
+namespace {
+
+// Pin the sidebar root to an empty temp dir so a run does not scan the
+// developer's working directory.
+struct View_root_fixture {
+  View_root_fixture() {
+    root = otter::test::fresh_temp_dir("otter_view_root");
+    otter::test::set_env_var("OTTER_ROOT", root.c_str());
+  }
+  ~View_root_fixture() { otter::test::unset_env_var("OTTER_ROOT"); }
+
+  std::string root;
+};
+
+} // namespace
+
+TEST_CASE("view bindings: a panel binding fires only while its panel is "
+          "focused") {
+  REQUIRE(g_dummy_env);
+  View_root_fixture root;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string cfg = otter::test::temp_path("otter_view_panel_bind.lua");
+  {
+    std::ofstream out(cfg, std::ios::binary);
+    out << R"lua(
+view_hits = 0
+assert(otter.panel.bind("files", {
+  ["<f8>"] = function() view_hits = view_hits + 1 end,
+}) == true)
+)lua";
+  }
+  REQUIRE(app.load_config(cfg));
+  REQUIRE(app.set_panel_visible("files", true));
+
+  // Editor focused: <f8> is unbound, so it changes nothing.
+  otter::sdl::push_raw_key(otter::key::f_key(8));
+  // F6 cycles focus to the visible sidebar; <f8> now runs the panel row.
+  otter::sdl::push_raw_key(otter::key::f_key(6));
+  otter::sdl::push_raw_key(otter::key::f_key(8));
+  // F6 returns to the editor; <f8> must not reach the panel layer again.
+  otter::sdl::push_raw_key(otter::key::f_key(6));
+  otter::sdl::push_raw_key(otter::key::f_key(8));
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  CHECK(view["view_hits"].get<int>() == 1);
+}
+
+TEST_CASE("view bindings: editor.set_wrap(false) exposes the horizontal bar") {
+  REQUIRE(g_dummy_env);
+  View_root_fixture root;
+  const std::string path = otter::test::temp_path("otter_view_wrap.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << std::string(500, 'x') << "\n";
+  }
+  { // Soft wrap (the default) hides the horizontal axis.
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    const otter::ui::Rect r = panel_of(app, "editor")->rect();
+    CHECK(
+        app.editor_panel().scrollbar_hit(r.x + r.w * 0.5f, r.y + r.h - 1.0f) !=
+        otter::ui::Scroll_axis::horizontal);
+  }
+  { // Lua turns wrap off before the first geometry pass: the bar appears.
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    const std::string cfg = otter::test::temp_path("otter_view_wrap.lua");
+    {
+      std::ofstream out(cfg, std::ios::binary);
+      out << R"lua(
+assert(otter.editor.wrap() == true)
+assert(otter.editor.set_wrap(false) == true)
+assert(otter.editor.wrap() == false)
+)lua";
+    }
+    REQUIRE(app.load_config(cfg));
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    const otter::ui::Rect r = panel_of(app, "editor")->rect();
+    CHECK(
+        app.editor_panel().scrollbar_hit(r.x + r.w * 0.5f, r.y + r.h - 1.0f) ==
+        otter::ui::Scroll_axis::horizontal);
+    // wrap() flips back; the run loop's next pass would reflow the rows.
+    const auto toggled = app.script()->lua_state()->sol().safe_script(
+        "assert(otter.editor.set_wrap(true) == true) "
+        "return otter.editor.wrap()");
+    REQUIRE(toggled.valid());
+    CHECK(toggled.get<bool>(0));
+    CHECK(app.editor_panel().wrap_enabled());
   }
 }

@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include "app/app.h"
+#include "app_helper.h"
 #include "document/property.h"
 #include "env_helper.h"
 #include "key/key.h"
@@ -15,10 +16,16 @@
 #include "script/mode_manager.h"
 #include "script/script.h"
 #include "sdl/sdl.h"
+#include "ui/file_tree_view.h"
+#include "ui/output_view.h"
 
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
+#include <thread>
 
 using otter::app::App;
 
@@ -28,6 +35,10 @@ const bool g_dummy_env = [] {
   otter::test::set_env_var("SDL_VIDEODRIVER", "dummy");
   otter::test::set_env_var("SDL_AUDIODRIVER", "dummy");
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  // These cases assume a full-width editor and assert the sidebar starts
+  // hidden/focusable-on-demand (otter.panel.visible("files") == false). Each
+  // case calls otter::test::hide_files_panel right after constructing the App;
+  // production no longer has an env escape for the sidebar default.
   return true;
 }();
 
@@ -92,6 +103,7 @@ std::string document_text(App &app) {
 TEST_CASE("table bindings flatten: nesting, uppercase, unbind-by-false") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("flat", R"lua(
 otter.keymap.bind({
     ["ctrl-q"] = "quit",
@@ -122,6 +134,7 @@ otter.keymap.bind({
 TEST_CASE("string-form bind and lookup round-trip") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("strbind", R"lua(
 otter.keymap.bind("ctrl-x ctrl-s", "save_file")
 assert(otter.keymap.lookup("ctrl-x ctrl-s") ~= nil)
@@ -135,6 +148,7 @@ assert(otter.keymap.bindings()["ctrl-x ctrl-s"] == "save_file")
 TEST_CASE("lua commands: anonymous functions and registered handlers") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("luacmd", R"lua(
 hits = 0
 otter.keymap.bind({ z = function() hits = hits + 1 end })
@@ -161,6 +175,7 @@ assert(otter.command.find_by_name("bump_ten") ~= nil)
 TEST_CASE("states: define, switch, keys increment on any state") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("states", R"lua(
 otter.state.define("paren", {
     display_name = "PAREN",
@@ -189,6 +204,7 @@ assert(otter.state.current() == nil)
 TEST_CASE("aliases and the leader key") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("alias", R"lua(
 otter.key.set_leader("<space>")
 otter.key.alias("CS", "ctrl-s")
@@ -207,6 +223,7 @@ assert(otter.key.leader() == "<space>")
 TEST_CASE("a broken init.lua rolls everything back to the defaults") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("broken", R"lua(
 -- mutate everything, then fail
 otter.keymap.clear()
@@ -235,6 +252,7 @@ error("intentional failure")
 TEST_CASE("rollback survives the active state being removed") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   // any active state works; a self-defined one keeps this test free of
   // the plugin file the app tests ship next to their binary
   const std::string setup = write_config("state_setup", R"lua(
@@ -259,6 +277,7 @@ error("intentional failure")
 TEST_CASE("rollback survives an on_exit hook that throws") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("hook_errors", R"lua(
 otter.state.define("fragile", {
   on_exit = function() error("exit boom") end,
@@ -276,6 +295,7 @@ error("intentional failure")
 TEST_CASE("command settings: visible_in_which_key is stored") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("which_key_hidden", R"lua(
 otter.command.register("hidden_helper", {
     description = "prefix helper",
@@ -304,6 +324,7 @@ otter.keymap.bind({ ["ctrl-g"] = {
 TEST_CASE("mx filter: an empty table is a real empty result") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("mx_empty", R"lua(
 otter.command.register("aaa_first", {
     handler = function() otter.command.unregister("save_file") end,
@@ -325,6 +346,7 @@ otter.mx.set_filter(function(query, all) return {} end)
 TEST_CASE("config knobs: which-key settings take effect") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("knobs", R"lua(
 otter.keymap.set_which_key(false, 100)
 otter.mx.set_max_visible(3)
@@ -338,6 +360,7 @@ otter.mx.set_max_visible(3)
 TEST_CASE("command.unregister scrubs the id from every keymap") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("unreg", R"lua(
 otter.command.unregister("save_file")
 assert(otter.keymap.lookup("ctrl-x ctrl-s") == nil)
@@ -373,6 +396,7 @@ TEST_CASE("otter.lsp exposes servers and diagnostics; otter.event.on accepts "
           "handlers") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("lsp", R"lua(
 assert(otter.lsp.client_for("a.cpp") == "clangd")
 assert(otter.lsp.client_for("a.txt") == nil)
@@ -411,6 +435,7 @@ assert(otter.lsp.client_for("a.lua") == "lua-language-server")
 TEST_CASE("the built-in lua mode drives Tab through the indent slot") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const auto exe_dir = otter::platform::executable_dir();
   REQUIRE_FALSE(exe_dir.empty());
   REQUIRE(std::filesystem::exists(exe_dir / "builtin" / "modes" / "lua.lua"));
@@ -454,6 +479,7 @@ otter.command.execute("insert_tab")
 TEST_CASE("the built-in markdown mode highlights and toggles checkboxes") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const auto exe_dir = load_builtin_assets(app);
   REQUIRE(
       std::filesystem::exists(exe_dir / "builtin" / "modes" / "markdown.lua"));
@@ -503,6 +529,7 @@ TEST_CASE("the built-in markdown mode highlights and toggles checkboxes") {
 TEST_CASE("a file opened before the built-in assets selects its mode") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = otter::test::temp_path("otter_cli_demo.md");
   {
     std::ofstream out(path, std::ios::binary);
@@ -534,6 +561,7 @@ TEST_CASE("a file opened before the built-in assets selects its mode") {
 TEST_CASE("the built-in org mode highlights headlines and cycles keywords") {
   REQUIRE(g_dummy_env);
   App app;
+  otter::test::hide_files_panel(app);
   const auto exe_dir = load_builtin_assets(app);
   REQUIRE(std::filesystem::exists(exe_dir / "builtin" / "modes" / "org.lua"));
 
@@ -599,6 +627,7 @@ error("intentional failure")
 
   // SDL lives on the App instance: the quit event goes out after it.
   App app;
+  otter::test::hide_files_panel(app);
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
@@ -609,6 +638,8 @@ error("intentional failure")
   CHECK(bound_command(app, "ctrl-/") == "undo");
   CHECK(bound_command(app, "alt-x") == "open_mx");
   CHECK(bound_command(app, "ctrl-y") == "paste");
+  // The Lua mirror carries the same output toggle chord as the C++ base.
+  CHECK(bound_command(app, "ctrl-shift-o") == "toggle_output_panel");
 
   // Restore the suite's baseline escapes.
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
@@ -661,6 +692,7 @@ void run_lua(App &app, const char *code) {
 TEST_CASE("cmd triggers load through the execute miss point") {
   Config_loader_fixture fx;
   App app;
+  otter::test::hide_files_panel(app);
   const std::string plugins_dir =
       (std::filesystem::path(fx.dir) / "plugins").string();
   std::filesystem::create_directories(plugins_dir);
@@ -692,6 +724,7 @@ TEST_CASE(
     "keys triggers: the loader matches the first key of a pending plugin") {
   Config_loader_fixture fx;
   App app;
+  otter::test::hide_files_panel(app);
   const std::string plugins_dir =
       (std::filesystem::path(fx.dir) / "plugins").string();
   std::filesystem::create_directories(plugins_dir);
@@ -725,6 +758,7 @@ otter.plugin.define{ keys = {"<leader>ot", "gz"} }
 
 TEST_CASE("a broken config rolls the A4 registries back too") {
   App app;
+  otter::test::hide_files_panel(app);
 
   // A good file loads first: its hook/config/alias stand.
   const std::string good = write_config("rb_good", R"lua(
@@ -765,6 +799,7 @@ error("intentional failure")
 // registry (visible in M-x) behind.
 TEST_CASE("nested binding tables flatten once: one anon command per leaf") {
   App app;
+  otter::test::hide_files_panel(app);
   const std::string path = write_config("nested_fn", R"lua(
 count = 0
 otter.keymap.bind({
@@ -811,6 +846,7 @@ otter.keymap.bind({ reload_key = "reload_bump" })
   otter::test::set_env_var("OTTER_CONFIG", path.c_str());
 
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.load_config(path));
 
   // `hits` of whichever generation's state is alive right now.
@@ -894,6 +930,7 @@ TEST_CASE("the shipped example config drives a .todo buffer end to end") {
   // The App constructor brings the script engine up; no window or event
   // loop is needed for this contract, so the load sequence runs directly.
   App app;
+  otter::test::hide_files_panel(app);
   REQUIRE(app.script() != nullptr);
   REQUIRE(app.script()->loader() != nullptr);
   app.script()->loader()->load_all("");
@@ -960,6 +997,7 @@ TEST_CASE("load_all tolerates a root without built-in assets") {
   Config_loader_fixture fx;
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
   App app;
+  otter::test::hide_files_panel(app);
 
   // An explicit root that has no builtin/ subtree: the warnings fire,
   // nothing throws, and the base keymap is untouched.
@@ -974,4 +1012,611 @@ TEST_CASE("load_all tolerates a root without built-in assets") {
   app.script()->loader()->load_all("");
   CHECK(bound_command(app, "ctrl-x ctrl-s") == "save_file");
   CHECK(bound_command(app, "ctrl-/") == "undo");
+}
+
+// -- view-control bindings (panel/layout/editor wrap) -------------------------
+
+namespace {
+
+const otter::ui::Rect *rect_for(const std::vector<otter::ui::Panel_rect> &rects,
+                                std::string_view id) {
+  for (const otter::ui::Panel_rect &entry : rects)
+    if (entry.id == id)
+      return &entry.rect;
+  return nullptr;
+}
+
+bool same_rects(const std::vector<otter::ui::Panel_rect> &a,
+                const std::vector<otter::ui::Panel_rect> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].id != b[i].id || a[i].rect.x != b[i].rect.x ||
+        a[i].rect.y != b[i].rect.y || a[i].rect.w != b[i].rect.w ||
+        a[i].rect.h != b[i].rect.h)
+      return false;
+  }
+  return true;
+}
+
+// Pin the file-tree root to an empty temp dir: the view cases must not scan
+// (or depend on) the developer's working directory.
+struct View_root_fixture {
+  View_root_fixture() {
+    root = otter::test::fresh_temp_dir("otter_view_root");
+    otter::test::set_env_var("OTTER_ROOT", root.c_str());
+  }
+  ~View_root_fixture() { otter::test::unset_env_var("OTTER_ROOT"); }
+
+  std::string root;
+};
+
+} // namespace
+
+TEST_CASE("view bindings: panel focus, list, kind and visibility round-trip") {
+  REQUIRE(g_dummy_env);
+  View_root_fixture root;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string path = write_config("view_panel_roundtrip", R"lua(
+-- Registration order IS the focus-cycle order.
+local ids = otter.panel.list()
+assert(#ids == 3)
+assert(ids[1] == "files" and ids[2] == "editor" and ids[3] == "output")
+
+assert(otter.panel.focused() == "editor")
+assert(otter.panel.kind("files") == "filetree")
+assert(otter.panel.kind("editor") == "editor")
+assert(otter.panel.kind("output") == "output")
+assert(otter.panel.kind("missing") == "")
+
+-- The sidebar starts hidden: it refuses focus without raising.
+assert(otter.panel.visible("files") == false)
+assert(otter.panel.focus("files") == false)
+assert(otter.panel.focused() == "editor")
+
+assert(otter.panel.show("files") == true)
+assert(otter.panel.visible("files") == true)
+assert(otter.panel.focus("files") == true)
+assert(otter.panel.focused() == "files")
+
+-- Hiding the focused panel hands focus to the next visible one.
+assert(otter.panel.hide("files") == true)
+assert(otter.panel.visible("files") == false)
+assert(otter.panel.focused() ~= "files")
+
+-- Unknown ids are values, never script errors.
+assert(otter.panel.focus("missing") == false)
+assert(otter.panel.show("missing") == false)
+assert(otter.panel.hide("missing") == false)
+assert(otter.panel.visible("missing") == false)
+)lua");
+  REQUIRE(app.load_config(path));
+}
+
+TEST_CASE("view bindings: panel.bind rejects a bad table without changing "
+          "the layer") {
+  REQUIRE(g_dummy_env);
+  View_root_fixture root;
+  App app;
+  otter::test::hide_files_panel(app);
+  // A pre-existing row (installed from C++, as a plugin's own defaults
+  // would be): the rollback must restore it, not merely drop the new rows.
+  auto *files = app.focus_manager().find("files");
+  REQUIRE(files != nullptr);
+  REQUIRE(files->key_layer() != nullptr);
+  const otter::command::Command *original =
+      app.commands().find_by_name("move_char_left");
+  REQUIRE(original != nullptr);
+  const otter::command::CommandId original_id = original->id;
+  const auto pre =
+      files->key_layer()->bind(otter::test::seq_of("<f9>"), original_id);
+  REQUIRE(pre.has_value());
+  const std::size_t commands_before = app.commands().size();
+
+  const std::string path = write_config("view_panel_bind_bad", R"lua(
+assert(otter.panel.bind("files", {
+  ["<f9>"] = "move_char_left",
+  ["ctrl-"] = "move_char_left",          -- dangling modifier
+}) == false)
+-- A good row followed by a bad one: the anonymous command it minted must
+-- be unregistered and the prior <f9> row restored (not left minted).
+assert(otter.panel.bind("files", {
+  ["<f9>"] = function() end,
+  ["ctrl-"] = "move_char_left",
+}) == false)
+assert(otter.panel.bind("files", {
+  ["<f10>"] = "no_such_command",
+}) == false)
+-- A panel without a key layer and an unknown panel are refusals too.
+assert(otter.panel.bind("editor", { ["<f9>"] = "move_char_left" }) == false)
+assert(otter.panel.bind("missing", { ["<f9>"] = "move_char_left" }) == false)
+assert(otter.panel.bind("files", 42) == false)
+-- The single-row {seq, command} form is accepted like otter.keymap.bind's.
+assert(otter.panel.bind("files",
+  { seq = "<f11>", command = "move_char_left" }) == true)
+)lua");
+  REQUIRE(app.load_config(path));
+
+  REQUIRE(files->key_layer() != nullptr);
+  // The rejected tables left no partial row behind and changed nothing:
+  // <f9> still resolves to the original command and no command was minted.
+  const auto restored = files->key_layer()->lookup(otter::test::seq_of("<f9>"));
+  REQUIRE(restored.has_value());
+  CHECK(*restored == original_id);
+  CHECK_FALSE(
+      files->key_layer()->lookup(otter::test::seq_of("<f10>")).has_value());
+  // The accepted single-row form landed on the layer.
+  CHECK(files->key_layer()->lookup(otter::test::seq_of("<f11>")).has_value());
+  CHECK(app.commands().size() == commands_before);
+}
+
+TEST_CASE("view bindings: layout.set accepts the default tree and rejects "
+          "bad specs") {
+  REQUIRE(g_dummy_env);
+  View_root_fixture root;
+  App app;
+  otter::test::hide_files_panel(app);
+  // Snapshot the C++ default tree's rects BEFORE any Lua runs: the config
+  // below re-applies the same shape, and that must not move a single edge.
+  // (The constructor has not run a geometry pass yet, so force one from the
+  // current — default — tree.)
+  app.set_panel_layout(app.panel_layout());
+  const auto defaults = app.panel_rects();
+
+  const std::string path = write_config("view_layout_set", R"lua(
+assert(otter.layout.set({
+  split = "row",
+  children = {
+    { panel = "files", kind = "filetree", weight = 1 },
+    { split = "column", weight = 4, children = {
+        { panel = "editor", kind = "editor", weight = 3 },
+        { panel = "output", kind = "output", weight = 1 },
+    } },
+  },
+}) == true)
+)lua");
+  REQUIRE(app.load_config(path));
+
+  // Hidden side panels: the editor fills the whole content area. The
+  // headless App derives the rects from the nominal shell size.
+  const auto first = app.panel_rects();
+  const otter::ui::Rect *editor = rect_for(first, "editor");
+  REQUIRE(editor != nullptr);
+  CHECK(editor->x == 0.0f);
+  CHECK(editor->y == 0.0f);
+  CHECK(editor->w == static_cast<float>(otter::app::kWindowWidth));
+  CHECK(editor->h == static_cast<float>(otter::app::kWindowHeight) -
+                         otter::app::kStatusBarHeight);
+  // The default-equivalent tree produced exactly the C++ default rects.
+  CHECK(same_rects(defaults, first));
+
+  // Re-applying the identical tree keeps every rect where it was, and every
+  // rejected spec leaves the tree untouched.
+  const auto rejected = app.script()->lua_state()->sol().safe_script(R"lua(
+assert(otter.layout.set({
+  split = "row",
+  children = {
+    { panel = "files", kind = "filetree", weight = 1 },
+    { split = "column", weight = 4, children = {
+        { panel = "editor", kind = "editor", weight = 3 },
+        { panel = "output", kind = "output", weight = 1 },
+    } },
+  },
+}) == true)
+-- Malformed shapes: an unknown id, a wrong kind, a bad split, a non-table
+-- child, a split without children, a non-table spec, a duplicate leaf, a
+-- non-finite weight, and a cyclic spec all fail without touching the tree.
+assert(otter.layout.set({ split = "row",
+  children = { { panel = "nope", kind = "editor" } } }) == false)
+assert(otter.layout.set({ split = "row",
+  children = { { panel = "editor", kind = "filetree" } } }) == false)
+assert(otter.layout.set({ split = "sideways",
+  children = { { panel = "editor", kind = "editor" } } }) == false)
+assert(otter.layout.set({ split = "row", children = { 42 } }) == false)
+assert(otter.layout.set({ split = "row" }) == false)
+assert(otter.layout.set(42) == false)
+assert(otter.layout.set({ split = "row", children = {
+  { panel = "editor", kind = "editor" },
+  { panel = "editor", kind = "editor" },
+} }) == false)
+assert(otter.layout.set({ split = "row", children = {
+  { panel = "editor", kind = "editor", weight = math.huge },
+} }) == false)
+local cyclic = { split = "row" }
+cyclic.children = { cyclic }
+assert(otter.layout.set(cyclic) == false)
+)lua");
+  REQUIRE(rejected.valid());
+  CHECK(same_rects(first, app.panel_rects()));
+}
+
+TEST_CASE("view bindings: layout.resize changes the split through "
+          "layout.panels") {
+  REQUIRE(g_dummy_env);
+  View_root_fixture root;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string path = write_config("view_layout_resize", R"lua(
+assert(otter.layout.show("files") == true)
+local shown = otter.layout.panels()
+assert(#shown == 3)
+assert(shown[1].id == "files")
+assert(shown[1].w == 256)      -- default 1/(1+4) of 1280, integer edges
+assert(shown[2].x == 256)
+
+assert(otter.layout.resize("files", 0.5) == true)
+local split = otter.layout.panels()
+assert(split[1].w == 640)      -- 0.5 of 1280
+assert(split[2].x == 640)
+assert(split[2].w == 640)
+
+-- Rejected resizes leave the split untouched.
+assert(otter.layout.resize("nope", 0.5) == false)
+assert(otter.layout.resize("files", 0.99) == false)
+assert(otter.layout.resize("files", 0.01) == false)
+assert(otter.layout.resize("files", "half") == false)
+assert(otter.layout.panels()[1].w == 640)
+
+assert(otter.layout.toggle("output") == true)
+assert(otter.panel.visible("output") == true)
+assert(otter.layout.toggle("output") == true)
+assert(otter.panel.visible("output") == false)
+assert(otter.layout.hide("files") == true)
+assert(otter.panel.visible("files") == false)
+)lua");
+  REQUIRE(app.load_config(path));
+}
+
+// -- workspace bindings (filetree/file/output/fuzzy) -------------------------
+
+namespace {
+
+// A Lua long-bracket literal: paths are injected verbatim (no escapes).
+std::string lua_path(const std::string &path) { return "[[" + path + "]]"; }
+
+// A real temp tree the App roots itself in. The App reads OTTER_ROOT at
+// construction, so cases create their files BEFORE constructing it.
+struct Workspace_root_fixture {
+  explicit Workspace_root_fixture(const std::string &name)
+      : root(otter::test::fresh_temp_dir("otter_ws_" + name)) {
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    otter::test::set_env_var("OTTER_ROOT", root.c_str());
+  }
+  ~Workspace_root_fixture() {
+    otter::test::unset_env_var("OTTER_ROOT");
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+  }
+  void file(const std::string &name, const std::string &text = "") const {
+    const std::filesystem::path path = std::filesystem::path(root) / name;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+  }
+  void dir(const std::string &name) const {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(root) / name, ec);
+  }
+  std::string root;
+};
+
+otter::ui::File_tree_view *panel_of(App &app) { return app.file_tree_panel(); }
+
+} // namespace
+
+TEST_CASE("workspace bindings: filetree set_root/reveal/selected/open") {
+  REQUIRE(g_dummy_env);
+  Workspace_root_fixture fx("root");
+  fx.file("a.txt", "A contents\n");
+  fx.dir("sub");
+  fx.file("sub/b.txt", "B contents\n");
+  App app;
+  otter::test::hide_files_panel(app);
+
+  run_lua(app,
+          ("assert(otter.filetree.set_root(" + lua_path(fx.root) + ") == true)")
+              .c_str());
+  CHECK(app.file_tree().root() == std::filesystem::path(fx.root));
+  run_lua(app, "assert(otter.filetree.selected() == '')");
+
+  // reveal materializes the nested path (ancestors open) and selects it.
+  run_lua(app, "assert(otter.filetree.reveal('sub/b.txt') == true)");
+  CHECK(app.file_tree().selected().filename() == "b.txt");
+  REQUIRE(app.file_tree().selected_index().has_value());
+  run_lua(app, "assert(otter.filetree.selected() ~= '')");
+
+  // open goes through the session and hands focus to the editor.
+  run_lua(app, "assert(otter.filetree.open('a.txt') == true)");
+  CHECK(document_text(app) == "A contents\n");
+  CHECK_FALSE(app.session_path().empty());
+  run_lua(app, "assert(otter.file.current_path() ~= '')");
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+  run_lua(app, "assert(otter.filetree.refresh() == true)");
+}
+
+TEST_CASE("workspace bindings: expand/collapse change selection reachability") {
+  REQUIRE(g_dummy_env);
+  Workspace_root_fixture fx("expand");
+  fx.dir("sub");
+  fx.file("sub/deep.txt", "D\n");
+  fx.file("top.txt", "T\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app,
+          ("assert(otter.filetree.set_root(" + lua_path(fx.root) + ") == true)")
+              .c_str());
+
+  // Collapsed: "sub" and "top.txt". Expanding reveals its one child.
+  CHECK(app.file_tree().visible().size() == 2);
+  run_lua(app, "assert(otter.filetree.expand('sub') == true)");
+  CHECK(app.file_tree().visible().size() == 3);
+  run_lua(app, "assert(otter.filetree.collapse('sub') == true)");
+  CHECK(app.file_tree().visible().size() == 2);
+
+  // A selection under a collapsed ancestor is not reachable; reveal opens it.
+  app.file_tree().select(std::filesystem::path(fx.root) / "sub/deep.txt");
+  CHECK_FALSE(app.file_tree().selected_index().has_value());
+  run_lua(app, "assert(otter.filetree.reveal('sub/deep.txt') == true)");
+  CHECK(app.file_tree().selected_index().has_value());
+
+  // Missing paths and file "collapse" are refusals, not crashes.
+  run_lua(app, "assert(otter.filetree.expand('sub/missing.txt') == false)");
+  run_lua(app, "assert(otter.filetree.collapse('top.txt') == false)");
+}
+
+TEST_CASE("workspace bindings: set_icons merges atomically") {
+  REQUIRE(g_dummy_env);
+  Workspace_root_fixture fx("icons");
+  fx.file("a.txt", "A\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app,
+          ("assert(otter.filetree.set_root(" + lua_path(fx.root) + ") == true)")
+              .c_str());
+  auto *files = panel_of(app);
+  REQUIRE(files != nullptr);
+  REQUIRE_FALSE(files->icon_for("Makefile").glyph.empty());
+
+  run_lua(app, R"lua(
+assert(otter.filetree.set_icons({
+  Makefile = 'X',                              -- exact name, glyph only
+  ['.txt'] = { glyph = 'Y', style = 'icon.doc' },
+}) == true)
+)lua");
+  // The exact-name override wins for that name and inherits its built-in
+  // config style; the extension override covers every other .txt file.
+  CHECK(files->icon_for("Makefile").glyph == "X");
+  CHECK(files->icon_for("Makefile").style == "icon.config");
+  CHECK(files->icon_for("b.txt").glyph == "Y");
+  CHECK(files->icon_for("b.txt").style == "icon.doc");
+
+  // One malformed row rejects the whole table: Makefile stays X, not Z.
+  run_lua(app, R"lua(
+assert(otter.filetree.set_icons({
+  Makefile = 'Z',
+  ['bad/name'] = 'Q',
+}) == false)
+assert(otter.filetree.set_icons({ ['x'] = {} }) == false)
+assert(otter.filetree.set_icons({ [1] = 'Q' }) == false)
+assert(otter.filetree.set_icons(42) == false)
+)lua");
+  CHECK(files->icon_for("Makefile").glyph == "X");
+  CHECK(files->icon_for("b.txt").glyph == "Y");
+}
+
+TEST_CASE("workspace bindings: file operations succeed and refresh the tree") {
+  REQUIRE(g_dummy_env);
+  Workspace_root_fixture fx("ops");
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app,
+          ("assert(otter.filetree.set_root(" + lua_path(fx.root) + ") == true)")
+              .c_str());
+
+  run_lua(app, R"lua(
+assert(otter.file.new('one.txt') == true)
+)lua");
+  CHECK(std::filesystem::is_regular_file(std::filesystem::path(fx.root) /
+                                         "one.txt"));
+  CHECK(app.file_tree().selected().filename() == "one.txt");
+
+  run_lua(app, R"lua(
+assert(otter.file.copy('one.txt', 'two.txt') == true)
+assert(otter.file.rename('two.txt', 'three.txt') == true)
+assert(otter.file.move('three.txt', 'four.txt') == true)
+)lua");
+  CHECK(std::filesystem::exists(std::filesystem::path(fx.root) / "one.txt"));
+  CHECK_FALSE(
+      std::filesystem::exists(std::filesystem::path(fx.root) / "two.txt"));
+  CHECK_FALSE(
+      std::filesystem::exists(std::filesystem::path(fx.root) / "three.txt"));
+  CHECK(std::filesystem::exists(std::filesystem::path(fx.root) / "four.txt"));
+  CHECK(app.file_tree().selected().filename() == "four.txt");
+
+  // Failure paths land the operation's message in the status notice.
+  run_lua(app, R"lua(
+assert(otter.file.delete('four.txt') == true)
+assert(otter.file.new('one.txt') == false)       -- already exists
+assert(otter.file.copy('missing.txt', 'x.txt') == false)
+assert(otter.file.rename('missing.txt', 'y.txt') == false)
+assert(otter.file.move('missing.txt', 'z.txt') == false)
+assert(otter.file.delete('missing.txt') == false)
+)lua");
+  CHECK_FALSE(
+      std::filesystem::exists(std::filesystem::path(fx.root) / "four.txt"));
+  CHECK_FALSE(
+      std::filesystem::exists(std::filesystem::path(fx.root) / "x.txt"));
+  CHECK_FALSE(app.status_notice().empty());
+
+  // A directory source is refused by copy_file (not_a_file contract).
+  fx.dir("dir");
+  run_lua(app, "assert(otter.file.copy('dir', 'dircopy') == false)");
+  CHECK_FALSE(
+      std::filesystem::exists(std::filesystem::path(fx.root) / "dircopy"));
+  CHECK_FALSE(app.status_notice().empty());
+}
+
+TEST_CASE("workspace bindings: renaming/deleting the open document follows "
+          "the session and watcher") {
+  REQUIRE(g_dummy_env);
+  Workspace_root_fixture fx("open_doc");
+  fx.file("doc.txt", "hello\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app,
+          ("assert(otter.filetree.set_root(" + lua_path(fx.root) + ") == true)")
+              .c_str());
+  run_lua(app, "assert(otter.filetree.open('doc.txt') == true)");
+  REQUIRE_FALSE(app.session_path().empty());
+  CHECK(
+      std::filesystem::equivalent(std::filesystem::path(app.session_path()),
+                                  std::filesystem::path(fx.root) / "doc.txt"));
+  // The watcher can be unavailable on some platforms; only assert the
+  // retarget transition when it registered.
+  const bool watching = !app.watched_path().empty();
+
+  run_lua(app, "assert(otter.file.rename('doc.txt', 'renamed.txt') == true)");
+  CHECK(std::filesystem::equivalent(std::filesystem::path(app.session_path()),
+                                    std::filesystem::path(fx.root) /
+                                        "renamed.txt"));
+  run_lua(app, "assert(otter.file.current_path() ~= '')");
+  if (watching)
+    CHECK(std::string_view(app.watched_path()).ends_with("renamed.txt"));
+
+  run_lua(app, "assert(otter.file.delete('renamed.txt') == true)");
+  CHECK(app.session_path().empty());
+  CHECK(app.watched_path().empty());
+  run_lua(app, "assert(otter.file.current_path() == '')");
+}
+
+TEST_CASE("workspace bindings: otter.output appends, clears and scrolls") {
+  REQUIRE(g_dummy_env);
+  Workspace_root_fixture fx("output");
+  App app;
+  otter::test::hide_files_panel(app);
+
+  // The first append reveals the log without stealing focus.
+  run_lua(app, "assert(otter.output.append('first') == true)");
+  CHECK(app.focus_manager().find("output")->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+  run_lua(app, "assert(otter.output.append('second') == true)");
+  REQUIRE(app.output_panel().lines().size() == 2);
+  CHECK(app.output_panel().lines()[0] == "first");
+
+  run_lua(app, "assert(otter.output.clear() == true)");
+  CHECK(app.output_panel().lines().empty());
+
+  // More lines than the one-row fallback viewport: top detaches following,
+  // bottom re-attaches it.
+  run_lua(app, "for i = 1, 100 do "
+               "assert(otter.output.append('line ' .. i) == true) end");
+  CHECK(app.output_panel().lines().size() == 100);
+  run_lua(app, "assert(otter.output.scroll_to_top() == true)");
+  CHECK_FALSE(app.output_panel().following());
+  run_lua(app, "assert(otter.output.scroll_to_bottom() == true)");
+  CHECK(app.output_panel().following());
+}
+
+TEST_CASE("workspace bindings: fuzzy rebuild publishes and search finds") {
+  REQUIRE(g_dummy_env);
+  Workspace_root_fixture fx("fuzzy");
+  fx.file("needle_file.txt", "N\n");
+  fx.file("other.txt", "O\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app,
+          ("assert(otter.filetree.set_root(" + lua_path(fx.root) + ") == true)")
+              .c_str());
+
+  // Before any rebuild: deterministic empty/unready answers, never a block.
+  run_lua(app, "assert(otter.fuzzy.ready() == false)");
+  run_lua(app, "local r = otter.fuzzy.search('needle'); assert(#r == 0)");
+
+  const std::uint64_t before = app.fuzzy_finder().index_ready();
+  run_lua(app, "assert(otter.fuzzy.rebuild() == true)");
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (app.fuzzy_finder().index_ready() <= before &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  REQUIRE(app.fuzzy_finder().index_ready() > before);
+
+  run_lua(app, R"lua(
+assert(otter.fuzzy.ready() == true)
+local hits = otter.fuzzy.search('needle')
+assert(#hits >= 1)
+assert(type(hits[1].path) == 'string')
+assert(type(hits[1].score) == 'number')
+assert(hits[1].path:sub(-#'needle_file.txt') == 'needle_file.txt')
+-- Default/cap arithmetic: an empty query lists at most max_results, and a
+-- negative limit is a value (empty table), not an error.
+local capped = otter.fuzzy.search('', 2)
+assert(#capped <= 2)
+local bad = otter.fuzzy.search('needle', -1)
+assert(#bad == 0)
+)lua");
+
+  // A root change is not rebuilt implicitly: the stale index is not served.
+  fx.dir("other_root");
+  app.set_file_tree_root(std::filesystem::path(fx.root) / "other_root");
+  run_lua(app, "assert(otter.fuzzy.ready() == false)");
+  run_lua(app, "local r = otter.fuzzy.search('needle'); assert(#r == 0)");
+}
+
+TEST_CASE("workspace bindings: every entry point returns a value for misuse") {
+  REQUIRE(g_dummy_env);
+  Workspace_root_fixture fx("misuse");
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app,
+          ("assert(otter.filetree.set_root(" + lua_path(fx.root) + ") == true)")
+              .c_str());
+
+  const auto *bad_args = R"lua(
+local values = {
+  otter.filetree.set_root(nil),
+  otter.filetree.refresh(),
+  otter.filetree.selected(),
+  otter.filetree.reveal(42),
+  otter.filetree.open({}),
+  otter.filetree.expand(nil),
+  otter.filetree.collapse(true),
+  otter.filetree.set_icons(42),
+  otter.file.new(nil),
+  otter.file.rename(1, 2),
+  otter.file.delete({}),
+  otter.file.copy(nil, nil),
+  otter.file.move({}, {}),
+  otter.file.current_path(),
+  otter.output.append(42),
+  otter.output.clear(),
+  otter.output.scroll_to_top(),
+  otter.output.scroll_to_bottom(),
+  otter.fuzzy.search(42),
+  otter.fuzzy.ready(),
+  otter.fuzzy.rebuild(),
+}
+assert(#values == 21)
+for i = 1, #values do assert(values[i] ~= nil) end
+)lua";
+  run_lua(app, bad_args);
+
+  // A bad set_root must leave the live root alone.
+  const std::string missing = otter::test::fresh_temp_dir("otter_ws_missing");
+  const auto root_before = app.file_tree().root();
+  run_lua(app, ("assert(otter.filetree.set_root(" + lua_path(missing) +
+                ") == false)")
+                   .c_str());
+  CHECK(app.file_tree().root() == root_before);
+
+  // The same table against an empty tree still returns values.
+  app.set_file_tree_root(missing);
+  run_lua(app, bad_args);
+  run_lua(app, "assert(otter.filetree.selected() == '')");
+  run_lua(app, "assert(otter.file.current_path() == '')");
 }

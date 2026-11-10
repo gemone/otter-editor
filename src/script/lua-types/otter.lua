@@ -138,6 +138,222 @@ function otter.editor.selection() end
 ---@return string?
 function otter.editor.mode() end
 
+---Turns soft wrap on/off (false exposes the horizontal scrollbar).
+---@param enabled boolean
+---@return boolean
+function otter.editor.set_wrap(enabled) end
+
+---Whether soft wrap is on.
+---@return boolean
+function otter.editor.wrap() end
+
+-- otter.panel: the panel registry (focus, visibility and per-panel keys).
+
+---Focus a visible panel; false for an unknown or hidden id.
+---@param id string
+---@return boolean
+function otter.panel.focus(id) end
+
+---The focused panel's id ("" when nothing is focused).
+---@return string
+function otter.panel.focused() end
+
+---Panel ids in focus-cycle (registration) order.
+---@return string[]
+function otter.panel.list() end
+
+---The panel's kind ("editor"|"filetree"|"output"|"placeholder"; "" when
+---the id is unknown).
+---@param id string
+---@return string
+function otter.panel.kind(id) end
+
+---Show a panel without stealing focus; false for an unknown id.
+---@param id string
+---@return boolean
+function otter.panel.show(id) end
+
+---Hide a panel (focus moves off it when it was focused).
+---@param id string
+---@return boolean
+function otter.panel.hide(id) end
+
+---Whether the panel is visible (false for an unknown id).
+---@param id string
+---@return boolean
+function otter.panel.visible(id) end
+
+---Install a binding table into the panel's own key layer (the same
+---expansion rules as otter.keymap.bind); a bad row returns false and
+---changes nothing.
+---@param id string
+---@param bindings table
+---@return boolean
+function otter.panel.bind(id, bindings) end
+
+-- otter.layout: the panel tree and its rectangles.
+
+---Replace the layout tree. spec = {split = "row"|"column", children = {...}};
+---a leaf is {panel = "id", kind = "...", weight = number?} and a child may
+---be a nested split. Every id and kind is validated first: on any error the
+---call returns false and leaves the current tree untouched.
+---@param spec table
+---@return boolean
+function otter.layout.set(spec) end
+
+---Toggle a panel's visibility.
+---@param id string
+---@return boolean
+function otter.layout.toggle(id) end
+
+---Show a panel; false for an unknown id.
+---@param id string
+---@return boolean
+function otter.layout.show(id) end
+
+---Hide a panel; false for an unknown id.
+---@param id string
+---@return boolean
+function otter.layout.hide(id) end
+
+---Set one panel's share of its parent split (0.05 <= ratio <= 0.95).
+---@param id string
+---@param ratio number
+---@return boolean
+function otter.layout.resize(id, ratio) end
+
+---The current panel rectangles in focus-cycle order: {id, x, y, w, h}
+---rows (a hidden panel carries a zero rect).
+---@return {id: string, x: number, y: number, w: number, h: number}[]
+function otter.layout.panels() end
+
+-- otter.filetree: the sidebar's root, selection, navigation and icons.
+-- Every path argument is relative to the tree root (set_root's own path is
+-- relative to the process working directory).
+
+---Re-root the file tree (and refresh it); false when the path is not a
+---readable directory (the previous root is left intact).
+---@param path string
+---@return boolean
+function otter.filetree.set_root(path) end
+
+---Rebuild the tree from disk, preserving the expanded set and selection.
+---@return boolean
+function otter.filetree.refresh() end
+
+---The selected path ("" when nothing is selected).
+---@return string
+function otter.filetree.selected() end
+
+---Expand the ancestors, select `path` and scroll it into view; false when
+---the path cannot be reached.
+---@param path string
+---@return boolean
+function otter.filetree.reveal(path) end
+
+---A directory expands/collapses; a file opens through the session's guard
+---(and the editor takes focus on success).
+---@param path string
+---@return boolean
+function otter.filetree.open(path) end
+
+---Expand a directory (loading its ancestors first).
+---@param path string
+---@return boolean
+function otter.filetree.expand(path) end
+
+---Collapse a directory (a file or an unreachable path returns false).
+---@param path string
+---@return boolean
+function otter.filetree.collapse(path) end
+
+---Merge icon overrides into the sidebar map. Keys are exact file names or
+---extension tokens; values are a glyph string or {glyph = string,
+---style = string?}. Malformed rows reject the whole table (false) and leave
+---the previous map untouched.
+---@param icons table<string, string|{glyph: string, style: string?}>
+---@return boolean
+function otter.filetree.set_icons(icons) end
+
+-- otter.file: direct file operations (no prompt or confirmation — the Lua
+-- caller owns its UX). Paths are relative to the tree root; on failure the
+-- operation's message lands in the status notice.
+
+---Create an empty FILE; false when it exists or the path is invalid.
+---@param path string
+---@return boolean
+function otter.file.new(path) end
+
+---Rename or move a file/directory; updates the open session and watcher when
+---the open document was renamed.
+---@param old string
+---@param new string
+---@return boolean
+function otter.file.rename(old, new) end
+
+---Remove a file or an EMPTY directory; clears the session when the open
+---document was deleted.
+---@param path string
+---@return boolean
+function otter.file.delete(path) end
+
+---Copy one file (directories are refused); the original stays the open
+---document.
+---@param src string
+---@param dst string
+---@return boolean
+function otter.file.copy(src, dst) end
+
+---Move a file/directory; the open session and watcher follow the new path.
+---@param src string
+---@param dst string
+---@return boolean
+function otter.file.move(src, dst) end
+
+---The open document's path ("" when no document has a path).
+---@return string
+function otter.file.current_path() end
+
+-- otter.output: the scrolling output log.
+
+---Append one line; the first line ever appended reveals the panel without
+---stealing focus.
+---@param line string
+---@return boolean
+function otter.output.append(line) end
+
+---Remove every line and re-attach to the tail.
+---@return boolean
+function otter.output.clear() end
+
+---Scroll to the first line.
+---@return boolean
+function otter.output.scroll_to_top() end
+
+---Scroll to the last line and follow the tail.
+---@return boolean
+function otter.output.scroll_to_bottom() end
+
+-- otter.fuzzy: the background file index.
+
+---Rank a query against the published index. Returns {path = string,
+---score = integer} rows with paths RELATIVE to the tree root and joined by
+---'/'. An empty or unready index (or one built for a different root) yields
+---an empty table and never blocks. max_results defaults to 50, values above
+---1000 clamp, and a negative/non-number value yields an empty table.
+---@param query string
+---@param max_results integer?
+---@return {path: string, score: integer}[]
+function otter.fuzzy.search(query, max_results) end
+
+---Whether a completed index exists for the current tree root.
+---@return boolean
+function otter.fuzzy.ready() end
+
+---Request a fresh background scan of the tree root.
+---@return boolean
+function otter.fuzzy.rebuild() end
+
 -- otter.command: the command registry (names resolve to opaque ids).
 
 ---@param name string

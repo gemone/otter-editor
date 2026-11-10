@@ -23,6 +23,10 @@ namespace otter::app {
 class App;
 }
 
+namespace otter::keymap {
+class Keymap;
+}
+
 namespace otter::script {
 
 class ScriptEngine;
@@ -38,6 +42,15 @@ sol::table diagnostics_table(app::App &app, sol::state_view lua,
 // the accepted shapes — including the "<leader>ot" mixed group form.
 key::KeySequence expand_key_name(const std::string &name,
                                  const key::alias::Name_registry &aliases);
+
+// Flatten one binding table into `km` with the shared expansion rules
+// (nested sequences, aliases, command names and Lua functions) — the same
+// path otter.keymap.bind and mode/state specs use. Also accepts the
+// single-row { seq = "...", command = ... } form. Throws
+// std::invalid_argument on a bad row; callers on the no-throw Lua boundary
+// (otter.panel.bind) catch it and undo the partial attempt.
+void flatten_bindings(app::App &app, ScriptEngine &engine, sol::table table,
+                      keymap::Keymap &km);
 
 // Binds the legacy otter.* tables onto one state. Registered LAST in
 // ApiBindings::bind_all so `otter` already carries the A3 tables.

@@ -1025,7 +1025,10 @@ void App::clear_superseded_redirect(std::string_view target) {
   // mode or plugin state is legitimately something to return to.
   if (active == "mx" || active == "prompt" || active == "confirm" ||
       active == "fuzzy")
-    switch_state_off();
+    // Return to the state the redirect was opened FROM (normal/visual), not
+    // to none: clearing to none would silently turn a modal config into
+    // plain insert after the popup closes.
+    switch_state_back();
 }
 
 render::Color App::separator_color() const {
@@ -2836,7 +2839,7 @@ void App::handle_event(const sdl::Event &event) {
     }
     if (hit != editor_container_) {
       if (echo_active())
-        switch_state_off();
+        switch_state_back();
       focus_manager_.set_focus(hit->id());
       end_scrollbar_drag();
       // The focused panel now owns the press: hand it RECT-LOCAL coordinates
@@ -2860,7 +2863,7 @@ void App::handle_event(const sdl::Event &event) {
         editor_view_->scrollbar_hit(event.mouse_x, event.mouse_y);
     if (axis != ui::Scroll_axis::none) {
       if (echo_active())
-        switch_state_off();
+        switch_state_back();
       const std::uint32_t code = axis == ui::Scroll_axis::vertical
                                      ? key::kScrollbarVertical
                                      : key::kScrollbarHorizontal;
@@ -2876,7 +2879,7 @@ void App::handle_event(const sdl::Event &event) {
     // a click in the document is focus moving back to the body: any
     // echo-line state (M-x) yields before the caret lands
     if (echo_active())
-      switch_state_off();
+      switch_state_back();
     mouse_byte_ = byte_at(event.mouse_x, event.mouse_y);
     // Pointer gestures are pseudo-keys in the same keymap as keyboard
     // chords: <mouse-left>, <mouse-double>, <mouse-triple>. The default

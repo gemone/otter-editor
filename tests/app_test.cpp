@@ -4282,7 +4282,33 @@ TEST_CASE("fuzzy: ctrl-shift-p opens the popup and typing narrows it") {
   CHECK(app.fuzzy_popup_size() <= app.fuzzy_finder().search("", 50).size());
 }
 
-TEST_CASE("C-x C-f opens the internal finder, not the system dialog") {
+TEST_CASE("clicking away from a redirect surface restores the modal state") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_redirect_restore");
+  tree.file("a.txt", "A\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+
+  otter::keymap::state::State modal;
+  modal.name = "modaltest";
+  modal.text_input_policy = otter::keymap::state::Text_input_policy::swallow;
+  REQUIRE(app.states().register_state(std::move(modal)).has_value());
+  REQUIRE(app.states().switch_to("modaltest").has_value());
+  REQUIRE(app.commands()
+              .execute(app.commands().find_by_name("fuzzy_find")->id)
+              .has_value());
+  REQUIRE(app.states().active_name() == "fuzzy");
+
+  // A click in the editor yields the redirect surface; it must return to the
+  // modal state the popup was opened from, not drop to plain insert.
+  otter::sdl::push_mouse_button(200.0f, 100.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.states().active_name() == "modaltest");
+}
+
+TEST_CASE("C-x C-f opens the file manager at the filesystem root") {
   REQUIRE(g_dummy_env);
   Temp_tree tree("otter_open_file_internal");
   tree.file("alpha.txt", "ALPHA\n");

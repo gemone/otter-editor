@@ -350,7 +350,7 @@ App::App() {
     sdl_startup_error_ = instance.error();
 
   // The built-in asset root, resolved once: the Lua language server's
-  // --doc pointer and the loader's builtin_dir both derive from it.
+  // types library and the loader's builtin_dir both derive from it.
   if (auto base = sdl::base_path())
     builtin_base_ = *base;
 
@@ -382,12 +382,14 @@ App::App() {
                        {"--stdio"});
   lsp_.register_server("rust-analyzer", "rust", {".rs"}, "rust-analyzer");
   // The Lua language server rides on the built-in type definitions:
-  // --doc serves types/ (otter.lua completes and type-checks out of the
-  // box). A server that cannot start or initialize on --doc gets ONE
-  // restart on the generated config file instead. Missing executable:
-  // the same "cannot start" warning as the other built-ins. Missing
-  // otter.lua: register without --doc and say so once — the server
-  // still works, just without the otter.* completions.
+  // types/ (otter.lua) reaches LuaLS through a generated config.lua whose
+  // workspace.library points at the directory: LuaLS's --doc flag is its
+  // documentation EXPORT mode (it writes docs and exits), not a library
+  // loader, so it must never be passed to a server. A server that fails to
+  // start with the configpath gets ONE restart with no arguments. Missing
+  // executable: the same "cannot start" warning as the other built-ins.
+  // Missing otter.lua: register plain and say so once — the server still
+  // works, just without the otter.* completions.
   if (!builtin_base_.empty()) {
     const std::filesystem::path types_dir =
         std::filesystem::path(builtin_base_) / "types";
@@ -396,17 +398,17 @@ App::App() {
       const std::string types = types_dir.generic_string();
       lsp_.register_server(
           "lua-language-server", "lua", {".lua"}, "lua-language-server",
-          [types]() -> std::vector<std::string> { return {"--doc=" + types}; },
           [types]() -> std::vector<std::string> {
             (void)write_luals_config(types);
             return {
                 "--configpath=" +
                 (std::filesystem::path(types) / "config.lua").generic_string()};
-          });
+          },
+          []() -> std::vector<std::string> { return {}; });
     } else {
       log_.warning("lua-language-server: type definitions missing (" +
                    (types_dir / "otter.lua").string() +
-                   "); registering without --doc");
+                   "); registering without the otter.lua library");
       lsp_.register_server("lua-language-server", "lua", {".lua"},
                            "lua-language-server");
     }

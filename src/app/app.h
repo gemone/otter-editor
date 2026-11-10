@@ -829,7 +829,7 @@ private:
   lsp::LspManager lsp_;
   // The executable directory (sdl::base_path, "" when the platform
   // cannot report it): where the built-in assets ship — the Lua
-  // language server's --doc pointer and the loader's builtin_dir both
+  // language server's types library and the loader's builtin_dir both
   // resolve through it.
   std::string builtin_base_;
   // LSP UI: completion and hover are App-drawn panels (no generic popup

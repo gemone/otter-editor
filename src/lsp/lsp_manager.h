@@ -31,10 +31,11 @@ public:
   using Transport_factory = std::function<std::unique_ptr<Transport>()>;
 
   // Launch arguments: a fixed list, or computed at launch time (the
-  // built-in lua-language-server points --doc at the shipped type
-  // definitions, whose path is only known once the executable location
-  // is). A provider that throws is logged and answered with an empty
-  // list — a bad provider degrades the launch, not the session.
+  // built-in lua-language-server passes a generated --configpath whose
+  // workspace.library points at the shipped type definitions, whose path
+  // is only known once the executable location is). A provider that throws
+  // is logged and answered with an empty list — a bad provider degrades the
+  // launch, not the session.
   using Args_provider = std::function<std::vector<std::string>()>;
   using Args_source = std::variant<std::vector<std::string>, Args_provider>;
 

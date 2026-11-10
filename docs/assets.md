@@ -7,7 +7,7 @@
 | 内容 | 归属模块 | 加载者 | 加载时机 | 缺失 / 失败行为 | 源码位置 | 安装位置 |
 |---|---|---|---|---|---|---|
 | `highlights.scm` | syntax | `Syntax_engine::load_query`（先查 runtime 注册表，再查 `runtime/queries/<lang>/`） | 文档打开、语言确定时 | 该语言无语法高亮；每个语言每会话一条 warning（`warned_languages_`），解析不受影响 | `src/syntax/queries/<lang>/highlights.scm` | 构建/测试目录：`<exe>/runtime/queries/<lang>/highlights.scm`（B 阶段安装版：`<root>/queries/`） |
-| `otter.lua`（类型定义） | script 的下游工具 | lua-language-server（通过 `--doc=<dir>`；Otter 自身从不读取） | `.lua` 文档打开、LSP 启动时 | Otter 运行不受影响；`otter.lua` 不存在时 App 记一条 warning，并**不带** `--doc` 注册服务 | `src/script/lua-types/otter.lua` | `<exe>/types/otter.lua`（+ 构建期生成的 `config.lua` 模板） |
+| `otter.lua`（类型定义） | script 的下游工具 | lua-language-server（通过生成的 `config.lua` 的 `workspace.library`；Otter 自身从不读取） | `.lua` 文档打开、LSP 启动时 | Otter 运行不受影响；`otter.lua` 不存在时 App 记一条 warning，并注册不带类型库的服务 | `src/script/lua-types/otter.lua` | `<exe>/types/otter.lua`（+ 构建期生成的 `config.lua` 模板） |
 | `modal_vim.lua`、`shared.lua`、`modes/*.lua` | script | `ScriptLoader::load_all`（`OTTER_NO_PLUGIN` 关闭时） | 启动时；`default_keymap.lua` 额外在 `init.lua` 失败回滚后加载 | 逐文件快照回滚，C++ 默认行为保留；显式根缺少某个资源时每个资源一条 warning；空根（barebones 二进制）完全静默 | `src/script/builtin/` | `<exe>/builtin/{modal_vim.lua,shared.lua,default_keymap.lua,modes/*.lua}` |
 | 主题调色板 | render | `App` 构造时 `render::load_theme`（`OTTER_THEME` 优先） | 启动时 | 缺失/解析失败 -> 内置默认调色板，`themes/dark.json` 只做覆盖 | `src/render/themes/dark.json` | `<exe>/themes/dark.json` |
 | 内置插件（B 阶段） | PluginLoader（未实现） | `PluginLoader::load_builtin_plugins`（未实现） | 启动时 | B 阶段定义 | `src/script/plugins/`（B 阶段） | `<exe>/plugins/`（B 阶段） |

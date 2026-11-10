@@ -1,10 +1,11 @@
 ---@meta
 -- otter.lua: the LuaLS type definitions for the Otter editor scripting
--- API (batch C3). Ships next to the executable under types/ and
--- reaches lua-language-server through its --doc argument; the one file
--- is the whole type surface, kept in lockstep with the C++ bindings by
--- the CI consistency test in test_script (declaration names extracted
--- from this text vs the runtime api manifest).
+-- API (batch C3). Ships next to the executable under types/ and reaches
+-- lua-language-server through a generated config.lua whose
+-- workspace.library points at that directory; the one file is the whole
+-- type surface, kept in lockstep with the C++ bindings by the CI
+-- consistency test in test_script (declaration names extracted from this
+-- text vs the runtime api manifest).
 --
 -- Notes for maintainers:
 --   * every API function keeps the two-line shape: ---@param comment

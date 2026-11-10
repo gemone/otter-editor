@@ -15,6 +15,39 @@
 --     and stay OFF the dotted surface (the manifest records them as
 --     doc:method rows, which the CI check skips).
 
+-- The runtime globals. Declaring the table (and every namespace the
+-- bindings fill) is what tells LuaLS that `otter` exists at all; without
+-- these lines every `otter.*` use in a user config is flagged as an
+-- undefined global even though the library is loaded.
+otter = {}
+otter._internal = {}
+otter.buffer = {}
+otter.command = {}
+otter.config = {}
+otter.editor = {}
+otter.event = {}
+otter.file = {}
+otter.filetree = {}
+otter.fuzzy = {}
+otter.hook = {}
+otter.key = {}
+otter.keymap = {}
+otter.language = {}
+otter.layout = {}
+otter.log = {}
+otter.lsp = {}
+otter.mode = {}
+otter.mx = {}
+otter.output = {}
+otter.panel = {}
+otter.plugin = {}
+otter.properties = {}
+otter.rules = {}
+otter.slot = {}
+otter.state = {}
+otter.time = {}
+otter.ts = {}
+
 ---@class otter.doc
 -- One open document. A doc value is a userdata handle: methods run with
 -- the colon syntax (d:line(0));

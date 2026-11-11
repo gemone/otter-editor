@@ -77,7 +77,8 @@ otter.keymap.bind("ctrl-g", "cancel")
 -- The C-x prefix.
 otter.keymap.bind("ctrl-x ctrl-s", "save_file")
 otter.keymap.bind("ctrl-x ctrl-f", "open_file")
-otter.keymap.bind("ctrl-x ctrl-d", "file_manager_here")
+otter.keymap.bind("ctrl-x ctrl-d", "open_directory")
+otter.keymap.bind("ctrl-x ctrl-p", "workspace_switch")
 otter.keymap.bind("ctrl-x ctrl-w", "save_file_as")
 otter.keymap.bind("ctrl-x ctrl-c", "quit")
 

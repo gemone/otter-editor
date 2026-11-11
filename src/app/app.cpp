@@ -257,19 +257,6 @@ std::optional<std::string> path_string(const std::filesystem::path &path) {
   }
 }
 
-// The whole-filesystem entry point for C-x C-f: the root of the current drive
-// (POSIX "/", Windows "C:\"). "/" is the fallback when the CWD is gone.
-std::filesystem::path filesystem_root() {
-  std::error_code ec;
-  const std::filesystem::path cwd = std::filesystem::current_path(ec);
-  if (!ec) {
-    const std::filesystem::path root = cwd.root_path();
-    if (!root.empty())
-      return root;
-  }
-  return std::filesystem::path("/");
-}
-
 // Absolute form of `path` when it is relative. Every prompt prefill and
 // resolve_typed_path() join must agree on ONE stable base: a document opened
 // as "src/foo.txt" otherwise looks like a relative base and its own parent is
@@ -294,15 +281,16 @@ std::string watch_key(const std::filesystem::path &path) {
 } // namespace
 
 App::App() {
-  // The file tree root: OTTER_ROOT when set (tests and launchers pin it),
-  // else the process cwd. An unreadable or non-directory path leaves the
-  // tree empty rather than failing construction.
+  // The workspace (and, through it, the file tree root): OTTER_ROOT when set
+  // (tests and launchers pin it), else the process cwd. An unreadable or
+  // non-directory path leaves the workspace unset rather than failing
+  // construction.
   if (auto root = platform::env_var("OTTER_ROOT"); root && !root->empty()) {
-    file_tree_.set_root(*root);
+    static_cast<void>(set_workspace(*root));
   } else {
     std::error_code ec;
     if (const auto cwd = std::filesystem::current_path(ec); !ec)
-      file_tree_.set_root(cwd);
+      static_cast<void>(set_workspace(cwd));
   }
 
   // Registration order IS the focus cycle order, so register in layout
@@ -1263,34 +1251,16 @@ void App::draw_fuzzy(float line_h) {
   }
 }
 
-// -- internal file manager (C-x C-f / C-x C-d) -------------------------------
+// -- internal file manager (C-x C-f / C-x C-d / workspace switch) ------------
 
 namespace {
 
-// ASCII case-insensitive substring test: the filter is a name search, not a
-// Unicode collation (matching the fuzzy scorer's byte model).
-bool contains_ci(std::string_view haystack, std::string_view needle) {
-  if (needle.empty())
-    return true;
-  if (needle.size() > haystack.size())
-    return false;
-  const auto lower = [](unsigned char c) {
-    return static_cast<unsigned char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-  };
-  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-    bool match = true;
-    for (std::size_t j = 0; j < needle.size(); ++j) {
-      if (lower(static_cast<unsigned char>(haystack[i + j])) !=
-          lower(static_cast<unsigned char>(needle[j]))) {
-        match = false;
-        break;
-      }
-    }
-    if (match)
-      return true;
-  }
-  return false;
-}
+// One filtered candidate. `score` is 0 when no filter is active, so the
+// stable sort keeps the model's own order (directories first, then names).
+struct Browser_hit {
+  const file::Browser_entry *entry;
+  int score;
+};
 
 // The filter is edited like the fuzzy query: byte offsets never split a UTF-8
 // sequence. `continuation(c)` is the keymap's lead-byte test.
@@ -1317,7 +1287,7 @@ void erase_at_caret(std::string &text, std::size_t &caret,
 
 } // namespace
 
-void App::open_browser(const std::filesystem::path &dir) {
+void App::open_browser(const std::filesystem::path &dir, Browser_mode mode) {
   // One redirect surface at a time: route the outgoing cancel/no exactly like
   // open_fuzzy/open_prompt do, then switch states.
   if (prompt_) {
@@ -1341,6 +1311,7 @@ void App::open_browser(const std::filesystem::path &dir) {
   clear_preedit();
 
   Browser_popup popup;
+  popup.mode = mode;
   if (!popup.model.set_dir(dir)) {
     show_status_notice("Cannot open " +
                        path_string(dir).value_or("<unrepresentable path>"));
@@ -1363,12 +1334,14 @@ void App::browser_refilter() {
     return;
   browser_->visible.clear();
   const bool filtering = !browser_->filter.empty();
+  const bool dirs_only = browser_->mode != Browser_mode::open_file;
+  std::vector<Browser_hit> hits;
   std::vector<const file::Browser_entry *> parents;
   for (const file::Browser_entry &entry : browser_->model.entries()) {
     if (entry.name == "..") {
       // Unfiltered, ".." keeps its place at the top of the listing. While a
       // filter is active it moves to the END, so selection 0 is the first
-      // real match and "type a name, Enter" opens that entry instead of
+      // real match and "type a name, Enter" acts on that entry instead of
       // silently climbing out of the directory.
       if (filtering)
         parents.push_back(&entry);
@@ -1376,9 +1349,27 @@ void App::browser_refilter() {
         browser_->visible.push_back(&entry);
       continue;
     }
-    if (contains_ci(entry.name, browser_->filter))
-      browser_->visible.push_back(&entry);
+    // The directory modes list only what they act on: "open a directory" and
+    // the workspace chooser never offer files.
+    if (dirs_only && !entry.is_dir)
+      continue;
+    int score = 0;
+    if (filtering &&
+        !file::score_name(entry.name, browser_->filter, nullptr, &score))
+      continue;
+    hits.push_back({&entry, score});
   }
+  // Directories first (they are the navigation), then the fuzzy ranking;
+  // a stable sort preserves the model's case-insensitive name order on ties
+  // and, with no filter, its entire order (every score is 0).
+  std::stable_sort(hits.begin(), hits.end(),
+                   [](const Browser_hit &a, const Browser_hit &b) {
+                     if (a.entry->is_dir != b.entry->is_dir)
+                       return a.entry->is_dir;
+                     return a.score > b.score;
+                   });
+  for (const Browser_hit &hit : hits)
+    browser_->visible.push_back(hit.entry);
   browser_->visible.insert(browser_->visible.end(), parents.begin(),
                            parents.end());
   // Any filter change re-anchors the selection on the first match; the typed
@@ -1402,6 +1393,11 @@ void App::browser_enter() {
     browser_refilter();
     return;
   }
+  // Files only exist in the open-file listing; the directory modes never
+  // offer one (defensive: an entry list built before a mode change cannot
+  // open a file by accident).
+  if (browser_->mode != Browser_mode::open_file)
+    return;
   // Capture the exit target and path BEFORE load_file: its mode/open hooks may
   // switch states, and the browser state's on_exit clears browser_ on the way
   // out. The popup stays open when the load is refused (dirty/saving/IO), so
@@ -1423,6 +1419,37 @@ void App::browser_enter() {
                    keymap::state::message(switched.error()));
       switch_state_off();
     }
+  }
+  if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
+    focus_manager_.set_focus(editor->id());
+}
+
+void App::browser_choose() {
+  if (!browser_ || browser_->mode != Browser_mode::choose_workspace)
+    return;
+  // The directory being VIEWED becomes the workspace: browsing is Enter, the
+  // explicit "use this one" is Ctrl-Enter.
+  const std::filesystem::path dir = browser_->model.dir();
+  const std::string return_to = browser_->return_state;
+  browser_.reset();
+  if (states_.active_name() == "browser") {
+    if (return_to.empty()) {
+      switch_state_off();
+    } else if (auto switched = states_.switch_to(return_to); !switched) {
+      log_.warning("browser return failed: " +
+                   keymap::state::message(switched.error()));
+      switch_state_off();
+    }
+  }
+  if (set_workspace(dir)) {
+    show_status_notice("Workspace: " +
+                       (workspace_root_string().empty()
+                            ? std::string("<unrepresentable path>")
+                            : workspace_root_string()));
+  } else {
+    show_status_notice("Cannot use " +
+                       path_string(dir).value_or("<unrepresentable path>") +
+                       " as the workspace");
   }
   if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
     focus_manager_.set_focus(editor->id());
@@ -1480,12 +1507,23 @@ void App::draw_browser(float line_h) {
   const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
 
-  // Directory line: "<path>: <filter>" with the caret in the filter.
+  // Directory line: "<mode> <path>: <filter>" with the caret in the filter.
+  const char *prefix = "Open ";
+  if (browser_->mode == Browser_mode::open_directory)
+    prefix = "Directory ";
+  else if (browser_->mode == Browser_mode::choose_workspace)
+    prefix = "Workspace ";
   const std::string dir_label =
-      fit_status_text(*backend_, browser_dir() + ": ", win_w * 0.6f);
+      fit_status_text(*backend_, prefix + browser_dir() + ": ", win_w * 0.6f);
   const float text_y = y + 5.0f;
   draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->filter,
                  browser_->caret);
+  if (browser_->mode == Browser_mode::choose_workspace) {
+    // The confirmation key is the only non-obvious part of the chooser.
+    const std::string hint = "ctrl-enter: use this directory";
+    const float hint_w = backend_->measure_text(hint);
+    backend_->draw_text(win_w - kMargin - hint_w, text_y, hint, kStatusFg);
+  }
 
   if (rows == 0) {
     backend_->draw_text(kMargin, text_y + line_h + 2.0f,
@@ -3231,6 +3269,38 @@ void App::set_file_tree_root(const std::filesystem::path &path) {
   file_tree_.set_root(path);
 }
 
+bool App::set_workspace(const std::filesystem::path &dir) {
+  std::error_code ec;
+  const std::filesystem::path absolute = std::filesystem::absolute(dir, ec);
+  const std::filesystem::path target = ec ? dir : absolute;
+  if (!std::filesystem::is_directory(target, ec) || ec)
+    return false;
+  workspace_root_ = target.lexically_normal();
+  // The file tree is the workspace view: re-root it. A script that wants a
+  // DIFFERENT tree root uses otter.filetree.set_root without moving the
+  // workspace's notion of "current directory".
+  file_tree_.set_root(workspace_root_);
+  return true;
+}
+
+std::string App::workspace_root_string() const {
+  return path_string(workspace_root_).value_or("");
+}
+
+void App::workspace_switch() {
+  // The chooser starts at the current directory and never leaves the surface
+  // on Enter: browsing is Enter, Ctrl-Enter commits the viewed directory.
+  open_browser(workspace_start(), Browser_mode::choose_workspace);
+}
+
+std::filesystem::path App::workspace_start() const {
+  if (!workspace_root_.empty())
+    return workspace_root_;
+  std::error_code ec;
+  const std::filesystem::path cwd = std::filesystem::current_path(ec);
+  return ec ? std::filesystem::path("/") : cwd;
+}
+
 std::size_t App::byte_at(float x, float y) {
   // The panel maps through the same visual rows it drew; the gutter and
   // gap clamps and the UTF-8 walk live there now.
@@ -3676,29 +3746,20 @@ void App::setup_keymap() {
     dialog_intent_ = Dialog_intent::save_as;
     dialog_.show_save(*window_);
   });
-  // C-x C-f is the editor's own file manager rooted at the filesystem root:
-  // searching and opening stay inside Otter, and every drive/directory is
-  // reachable by walking the listing. C-x C-d opens the same manager at the
-  // current document's directory instead. The OS dialog is still reachable as
-  // open_file_dialog (M-x), and save-as keeps using it.
-  add_command("open_file", "Open the file manager at the filesystem root",
-              "file", [this] { open_browser(filesystem_root()); });
-  add_command("file_manager_here",
-              "Open the file manager at the current directory", "file", [this] {
-                std::filesystem::path dir;
-                if (!session_.path().empty())
-                  dir = absolute_path(std::filesystem::path(session_.path()))
-                            .parent_path();
-                else if (!file_tree_.root().empty())
-                  dir = file_tree_.root();
-                if (dir.empty()) {
-                  std::error_code ec;
-                  dir = std::filesystem::current_path(ec);
-                  if (ec)
-                    dir = filesystem_root();
-                }
-                open_browser(dir);
-              });
+  // C-x C-f opens a file from the workspace ("current directory"), C-x C-d
+  // opens that directory for browsing (directories only), and C-x C-p
+  // switches the workspace. All three are the same redirect surface with a
+  // different mode; the listing itself can still walk the whole filesystem.
+  // The OS dialog is still reachable as open_file_dialog (M-x), and save-as
+  // keeps using it.
+  add_command(
+      "open_file", "Open a file starting from the workspace", "file",
+      [this] { open_browser(workspace_start(), Browser_mode::open_file); });
+  add_command("open_directory", "Open the current directory", "file", [this] {
+    open_browser(workspace_start(), Browser_mode::open_directory);
+  });
+  add_command("workspace_switch", "Switch the workspace to another directory",
+              "file", [this] { workspace_switch(); });
   add_command("open_file_dialog", "Open a file (system dialog)", "file",
               [this] {
                 dialog_intent_ = Dialog_intent::open;
@@ -4096,6 +4157,8 @@ void App::setup_keymap() {
   add_command("browser_accept",
               "File manager: enter the directory / open the file", "browser",
               [this] { browser_enter(); });
+  add_command("browser_choose", "Workspace chooser: use the viewed directory",
+              "browser", [this] { browser_choose(); });
   add_command("browser_cancel", "File manager: dismiss without opening",
               "browser", [this] { switch_state_back(); });
   add_command("browser_up", "File manager: go to the parent directory",

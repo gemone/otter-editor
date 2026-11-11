@@ -47,6 +47,7 @@ otter.slot = {}
 otter.state = {}
 otter.time = {}
 otter.ts = {}
+otter.workspace = {}
 
 ---@class otter.doc
 -- One open document. A doc value is a userdata handle: methods run with
@@ -270,6 +271,25 @@ function otter.layout.resize(id, ratio) end
 ---rows (a hidden panel carries a zero rect).
 ---@return {id: string, x: number, y: number, w: number, h: number}[]
 function otter.layout.panels() end
+
+-- otter.workspace: the workspace ("current directory") every file operation
+-- starts from. Distinct from the file tree root: otter.filetree.set_root
+-- re-points the tree locally, set_root here also moves the workspace.
+
+---The workspace root ("" when none is set or unrepresentable).
+---@return string
+function otter.workspace.root() end
+
+---Switch the workspace to `dir` (re-rooting the file tree); `dir` is
+---resolved against the process working directory when relative. False when
+---it is not a readable directory (the previous workspace is kept).
+---@param dir string
+---@return boolean
+function otter.workspace.set_root(dir) end
+
+---Open the workspace chooser (Enter browses, Ctrl-Enter commits).
+---@return boolean
+function otter.workspace.switch() end
 
 -- otter.filetree: the sidebar's root, selection, navigation and icons.
 -- Every path argument is relative to the tree root (set_root's own path is

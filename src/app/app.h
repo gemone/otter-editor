@@ -125,6 +125,22 @@ public:
   file::Tree &file_tree() { return file_tree_; }
   void set_file_tree_root(const std::filesystem::path &path);
 
+  // -- workspace -----------------------------------------------------------
+  // The workspace is the "current directory" every file operation starts
+  // from (C-x C-f / the file manager / otter.workspace). It is deliberately
+  // separate from the file tree root: otter.filetree.set_root re-points the
+  // tree locally without moving the workspace, while set_workspace validates
+  // the directory and re-roots the tree (the workspace view) as well.
+  const std::filesystem::path &workspace_root() const {
+    return workspace_root_;
+  }
+  // Narrow UTF-8 form; empty when no workspace or an unrepresentable path.
+  std::string workspace_root_string() const;
+  bool set_workspace(const std::filesystem::path &dir);
+  // Open the chooser; browsing is Enter, committing is Ctrl-Enter. Also the
+  // body behind otter.workspace.switch and the C-x C-p binding.
+  void workspace_switch();
+
   // -- file operations (tree prompt handlers + otter.file) -----------------
   // The shared operation bodies: each refreshes the tree (and selects what it
   // produced), keeps the session plus watcher coherent when they touched the
@@ -267,6 +283,9 @@ public:
   bool browser_popup_open() const { return browser_.has_value(); }
   std::string browser_dir() const;
   std::string browser_selected() const;
+  std::string browser_filter() const {
+    return browser_ ? browser_->filter : std::string{};
+  }
   std::size_t browser_visible_size() const;
   // The statusline the last drawn frame used (empty = the built-in
   // segments drew). Tests assert the slot's fit/truncation through it.
@@ -739,10 +758,17 @@ private:
   // The index model. Declared next to file_tree_ so the destructor can stop
   // its worker alongside the other background jobs.
   file::Fuzzy_finder fuzzy_finder_;
-  // -- internal file manager (C-x C-f / C-x C-d) ---------------------------
+  // -- internal file manager (C-x C-f / C-x C-d / workspace switch) --------
   // Browses the whole filesystem: the Browser model owns the directory
   // listing, `visible` is the filtered view the popup draws/navigates and
-  // typing edits `filter` at `caret` (case-insensitive substring on names).
+  // typing edits `filter` at `caret` (fuzzy subsequence on names). The mode
+  // picks what the listing offers: files+directories (open a file),
+  // directories only (open a directory) or the workspace chooser.
+  enum class Browser_mode : std::uint8_t {
+    open_file,
+    open_directory,
+    choose_workspace,
+  };
   struct Browser_popup {
     file::Browser model;
     std::vector<const file::Browser_entry *> visible;
@@ -750,14 +776,19 @@ private:
     std::string filter;
     std::size_t caret = 0;
     std::string return_state;
+    Browser_mode mode = Browser_mode::open_file;
   };
   std::optional<Browser_popup> browser_;
-  void open_browser(const std::filesystem::path &dir);
+  void open_browser(const std::filesystem::path &dir, Browser_mode mode);
   void browser_refilter();
   void browser_enter();
   void browser_up();
   void browser_backspace();
+  void browser_choose();
   void draw_browser(float line_h);
+  // The workspace, or the process cwd when none is set (never empty).
+  std::filesystem::path workspace_start() const;
+  std::filesystem::path workspace_root_;
   void open_fuzzy();
   void fuzzy_refilter();
   void fuzzy_accept_selected();

@@ -273,3 +273,21 @@ TEST_CASE("fuzzy skips an unreadable directory but keeps its siblings") {
   CHECK(finder.search("secret").empty());
 }
 #endif
+
+TEST_CASE("score_name matches a subsequence with positions") {
+  std::vector<std::size_t> positions;
+  int score = 0;
+  CHECK(otter::file::score_name("alpha.txt", "atx", &positions, &score));
+  REQUIRE(positions.size() == 3);
+  CHECK(positions[0] == 0); // 'a'
+  CHECK(positions[1] == 6); // 't'
+  CHECK(positions[2] == 7); // 'x'
+  CHECK(score > 0);
+
+  // ASCII case folding: the query may differ in case, the name keeps its own.
+  CHECK(otter::file::score_name("Alpha.TXT", "atx", nullptr, nullptr));
+  CHECK_FALSE(otter::file::score_name("beta.txt", "zz", nullptr, nullptr));
+  // An empty query matches everything with score 0 (the caller keeps order).
+  CHECK(otter::file::score_name("beta.txt", "", nullptr, &score));
+  CHECK(score == 0);
+}

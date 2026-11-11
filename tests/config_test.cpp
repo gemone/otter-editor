@@ -1637,3 +1637,32 @@ assert(otter.editor.set_caret("underline") == true)
   CHECK(app.editor_panel().caret_style() ==
         otter::ui::Editor_view::Caret_style::underline);
 }
+
+TEST_CASE("workspace bindings: root and set_root drive one validated state") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string root = otter::test::fresh_temp_dir("otter_ws_bindings");
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(root) / "sub", ec);
+  REQUIRE(app.set_workspace(root));
+
+  run_lua(app, R"lua(
+assert(otter.workspace.root() ~= "")
+local before = otter.workspace.root()
+assert(otter.workspace.set_root(before .. "/sub") == true)
+local after = otter.workspace.root()
+assert(after ~= before)
+-- A bad target is rejected and the previous workspace stays.
+assert(otter.workspace.set_root(before .. "/no-such-dir") == false)
+assert(otter.workspace.root() == after)
+-- The chooser opens the same redirect surface as C-x C-p.
+assert(otter.workspace.switch() == true)
+)lua");
+  CHECK(app.workspace_root_string() ==
+        (std::filesystem::path(root) / "sub").lexically_normal().string());
+  CHECK(app.file_tree().root() ==
+        (std::filesystem::path(root) / "sub").lexically_normal());
+  CHECK(app.browser_popup_open());
+  CHECK(app.states().active_name() == "browser");
+}

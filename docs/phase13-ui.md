@@ -153,18 +153,23 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
   `append` 不再自动显示（共享 `output_auto_shown_` 闩锁）。`ctrl-shift-o` 或 `otter.panel.hide` 关闭。
 - 面板键层：`j/k/方向/滚轮`、`g g` 顶部、`G` 底部、`Esc` 回编辑器。
 
-### 4.6 内置文件管理器（C-x C-f / C-x C-d）
+### 4.6 工作区与内置文件管理器（C-x C-f / C-x C-d / C-x C-p）
 
-- `ctrl-x ctrl-f`（命令 `open_file`）在**文件系统根**打开管理器（POSIX `/`，Windows 当前盘根）；
-  `ctrl-x ctrl-d`（`file_manager_here`）在**当前文档所在目录**打开（无文档时依次回退到文件树根、CWD）。
-  整个文件系统都可浏览：`Enter` 进入目录/打开文件，`Backspace`（空过滤时）或 `Alt-↑` 上到父目录，
-  `..` 始终在列表中（过滤时移到末尾，保证 `Enter` 永远作用于键入的匹配项）。
-- 同一条带内两行式弹层：首行 `<目录>: <过滤串>`，下面是至多 12 行列表；输入即做大小写不敏感的子串
-  过滤（ASCII 折叠），`↑/↓`（或 `ctrl-n/p`、滚轮）选择，`Enter` 打开，`Esc`/`C-g` 关闭。
+- **workspace 是显式的“当前目录”**：初始为 `OTTER_ROOT`（未设置时进程 CWD），所有文件操作从它开始；
+  与文件树根分离——`otter.filetree.set_root` 只改树，`otter.workspace.set_root` 同时改 workspace 并
+  重挂文件树（树是 workspace 的视图）。
+- `ctrl-x ctrl-f`（`open_file`）从 workspace 打开管理器并列出**目录 + 文件**，`Enter` 进目录 / 打开文件；
+  `ctrl-x ctrl-d`（`open_directory`）同样从 workspace 打开，但**只列目录**（打开目录本身）；
+  `ctrl-x ctrl-p`（`workspace_switch`）打开 workspace 选择器，`Enter` 照常浏览、`ctrl-enter` 把
+  当前所在目录设为新 workspace。三种模式共用同一个 redirect 弹层，整个文件系统都可浏览。
+- 过滤是**模糊子序列匹配**（与 `file::Fuzzy_finder` 同一 scorer：连续命中、词边界、前缀加权），
+  排序为目录优先、组内按分数；`..` 无过滤时置顶、有过滤时移到末尾，保证 `Enter` 作用于键入的匹配项。
+  `Backspace`（空过滤时）或 `Alt-↑` 上到父目录；`Esc`/`C-g` 关闭。
 - 打开文件走与模糊查找相同的 `load_file` 保护路径（脏/保存中/不可读会拒绝并保持弹层），成功后回到
   打开弹层前的模式状态与编辑器焦点。
 - 模型（`file::Browser`）是纯文件系统代码：目录绝对化+规范化、目录优先排序、不可读目录只保留父项，
   与项目文件树解耦（树只服务一个工作区，管理器遍历全盘）。
+- Lua：`otter.workspace.root()` / `set_root(path)` / `switch()`。
 
 ## 5. Lua API
 
@@ -184,7 +189,10 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
 | `otter.layout.resize(id, ratio)` | 调整相对父 split 的份额（0.05 ≤ r ≤ 0.95，需有限值） |
 | `otter.layout.panels()` | 有序数组 `{id, x, y, w, h}`，隐藏面板 w/h 为 0 |
 | `otter.editor.set_wrap(b)` / `wrap()` | 软换行开关与查询 |
-| `otter.filetree.set_root(path)` | 换根并刷新；非目录返回 false 且保留旧根 |
+| `otter.workspace.root()` | workspace（当前目录）路径，无则 `""` |
+| `otter.workspace.set_root(path)` | 切换 workspace 并重挂文件树；相对路径基于进程 CWD；非目录返回 false 且保留旧值 |
+| `otter.workspace.switch()` | 打开 workspace 选择器（`Enter` 浏览、`ctrl-enter` 确认） |
+| `otter.filetree.set_root(path)` | 只换文件树根（不动 workspace）；非目录返回 false 且保留旧根 |
 | `otter.filetree.refresh/selected/reveal/open/expand/collapse` | 树操作；相对路径基于文件树根（`set_root` 的相对路径基于进程 CWD） |
 | `otter.filetree.set_icons(table)` | 合并图标覆盖，坏表整体拒绝。键为精确文件名或扩展名 token（点前缀或已知扩展名，如 `cpp`/`.CPP`）；值为字形字符串或 `{glyph=string, style=<主题样式 id>?}`；多次调用累加、无重置；已知扩展名键按扩展名归类（要按文件名覆盖 `Makefile` 就用裸名） |
 | `otter.file.new/rename/delete/copy/move` | 直接文件操作，失败写 notice |
@@ -200,22 +208,23 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
 | `ctrl-shift-b` | `toggle_files_panel` | 显示/隐藏文件树并聚焦（显示时） |
 | `ctrl-shift-o` | `toggle_output_panel` | 显示/隐藏输出面板（显示时聚焦） |
 | `ctrl-shift-p` | `fuzzy_find` | 模糊文件查找 |
-| `ctrl-x ctrl-f` | `open_file` | 内置文件管理器：从文件系统根浏览并打开（系统对话框仅 `open_file_dialog`，M-x） |
-| `ctrl-x ctrl-d` | `file_manager_here` | 内置文件管理器：从当前文档目录打开 |
+| `ctrl-x ctrl-f` | `open_file` | 从 workspace 打开文件（系统对话框仅 `open_file_dialog`，M-x） |
+| `ctrl-x ctrl-d` | `open_directory` | 从 workspace 打开目录（只列目录） |
+| `ctrl-x ctrl-p` | `workspace_switch` | 切换 workspace（选择器内 `ctrl-enter` 确认） |
 | `<f6>` / `shift-<f6>` | `focus_next_panel` / `focus_prev_panel` | 焦点下一个/上一个面板 |
 | `ctrl-b` / `ctrl-p` | `move_char_left` / `move_line_up` | 保留 Emacs 语义，未被侧栏或查找占用 |
 
 面板键层（文件树/输出）见 §4.1、§4.5；`Esc` 在任一非编辑器面板中返回编辑器。
 面板命令还包括 `focus_files`、`focus_editor`、`output_scroll_up/down/top/bottom`、
 `list_next/prev/activate/expand/collapse/parent/scroll_up/scroll_down`，以及文件管理器的
-`browser_accept/cancel/up/backspace/next/prev/delete/left/right/home/end/kill_to_end`，均可经 M-x 或
+`browser_accept/cancel/choose/up/backspace/next/prev/delete/left/right/home/end/kill_to_end`，均可经 M-x 或
 `otter.keymap.bind` 重新绑定。
 
 ## 7. 环境变量
 
 | 变量 | 作用 |
 |---|---|
-| `OTTER_ROOT` | 文件树与模糊索引的根目录（默认 CWD） |
+| `OTTER_ROOT` | 初始 workspace（同时是文件树与模糊索引的根；默认 CWD） |
 | `OTTER_ICON_FONT` | 可选的图标字体 fallback（最后加载） |
 | `OTTER_CONFIG` | 指定 init.lua 路径 |
 | `OTTER_CONFIG_DIR` | 配置目录（`init.lua` 默认所在；平台默认路径） |

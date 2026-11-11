@@ -103,7 +103,8 @@ inline constexpr Default_binding k_default_bindings[] = {
     // ---- base: the C-x prefix (which-key hints after 300ms) -------------
     {"base", "ctrl-x ctrl-s", "save_file"},
     {"base", "ctrl-x ctrl-f", "open_file"},
-    {"base", "ctrl-x ctrl-d", "file_manager_here"},
+    {"base", "ctrl-x ctrl-d", "open_directory"},
+    {"base", "ctrl-x ctrl-p", "workspace_switch"},
     {"base", "ctrl-x ctrl-w", "save_file_as"},
     {"base", "ctrl-x ctrl-c", "quit"},
 
@@ -208,6 +209,7 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"browser", "ctrl-n", "browser_next"},
     {"browser", "ctrl-p", "browser_prev"},
     {"browser", "<ret>", "browser_accept"},
+    {"browser", "ctrl-<ret>", "browser_choose"},
     {"browser", "<esc>", "browser_cancel"},
     {"browser", "ctrl-g", "browser_cancel"},
     {"browser", "<bspc>", "browser_backspace"},

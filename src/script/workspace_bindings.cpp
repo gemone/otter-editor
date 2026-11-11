@@ -189,6 +189,47 @@ void Workspace_bindings::bind_all(sol::state &lua) {
 
   sol::table otter = lua["otter"].get_or_create<sol::table>();
 
+  // -- otter.workspace ---------------------------------------------------
+  // The explicit "current directory" every file operation starts from.
+  // set_root validates and re-roots the file tree view; it is the same body
+  // the C-x C-p chooser commits through, so both paths agree.
+  sol::table workspace = otter["workspace"].get_or_create<sol::table>();
+
+  workspace.set_function("root", [app]() -> std::string {
+    return guarded("otter.workspace.root", std::string{}, [&]() -> std::string {
+      if (app == nullptr)
+        return {};
+      return path_to_utf8(app->workspace_root()).value_or("");
+    });
+  });
+  record_api_entry(manifest, "workspace.root", "", "string");
+
+  workspace.set_function("set_root", [app](sol::object path_obj) {
+    return guarded("otter.workspace.set_root", false, [&]() {
+      // Resolve relative paths against the process cwd (the same coordinates
+      // a launcher/shell uses), not the current workspace.
+      const auto path =
+          resolve_path(app, "otter.workspace.set_root", path_obj, true);
+      if (!path)
+        return false;
+      if (!app->set_workspace(*path))
+        return warn_false("otter.workspace.set_root",
+                          "not a readable directory");
+      return true;
+    });
+  });
+  record_api_entry(manifest, "workspace.set_root", "path:string", "boolean");
+
+  workspace.set_function("switch", [app]() {
+    return guarded("otter.workspace.switch", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.workspace.switch", "no editor session");
+      app->workspace_switch();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "workspace.switch", "", "boolean");
+
   // -- otter.filetree ---------------------------------------------------
   sol::table filetree = otter["filetree"].get_or_create<sol::table>();
 

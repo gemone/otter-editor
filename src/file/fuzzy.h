@@ -24,6 +24,14 @@
 
 namespace otter::file {
 
+// Score `query` against one name with the same subsequence rules search()
+// uses. Returns false when the query is not a subsequence; otherwise writes
+// the score and, when `positions` is non-null, the matched byte offsets.
+// Callers that rank a handful of names (the file manager's per-directory
+// filter) reuse this instead of maintaining a second matcher.
+bool score_name(std::string_view name, std::string_view query,
+                std::vector<std::size_t> *positions, int *score);
+
 // One ranked hit. `path` is RELATIVE to the scan root and always uses '/'
 // separators (generic form), so scoring is platform-neutral.
 struct Fuzzy_match {

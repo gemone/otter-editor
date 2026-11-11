@@ -276,19 +276,27 @@ void Fuzzy_finder::scan(std::stop_token stop, std::uint64_t generation,
   }
 }
 
-bool Fuzzy_finder::score_path(std::string_view path, std::string_view query,
-                              std::vector<std::size_t> &hits, int *score) {
+bool score_name(std::string_view name, std::string_view query,
+                std::vector<std::size_t> *positions, int *score) {
+  if (query.empty()) {
+    // Universe match, score 0: the caller keeps its own ordering.
+    if (positions != nullptr)
+      positions->clear();
+    if (score != nullptr)
+      *score = 0;
+    return true;
+  }
   // Greedy: consume each query byte at its first case-insensitive
   // occurrence. Missing one means the query is not a subsequence.
-  hits.clear();
+  std::vector<std::size_t> hits;
   std::size_t p = 0;
   for (std::size_t q = 0; q < query.size(); ++q) {
     const unsigned char wanted =
         ascii_lower(static_cast<unsigned char>(query[q]));
-    while (p < path.size() &&
-           ascii_lower(static_cast<unsigned char>(path[p])) != wanted)
+    while (p < name.size() &&
+           ascii_lower(static_cast<unsigned char>(name[p])) != wanted)
       ++p;
-    if (p >= path.size())
+    if (p >= name.size())
       return false;
     hits.push_back(p);
     ++p;
@@ -304,23 +312,30 @@ bool Fuzzy_finder::score_path(std::string_view path, std::string_view query,
     } else {
       run = 0;
     }
-    if (at == 0 || is_boundary(path[at - 1]))
+    if (at == 0 || is_boundary(name[at - 1]))
       total += 24; // word/path boundary start
-    if (path[at] == query[i])
+    if (name[at] == query[i])
       total += 6; // case-exact beat case-folded
   }
   total -= static_cast<int>(std::min<std::size_t>(hits.front(), 40));
-  total -= static_cast<int>(path.size() / 32); // long paths rank lower
-  const std::size_t slash = path.rfind('/');
+  total -= static_cast<int>(name.size() / 32); // long names rank lower
+  const std::size_t slash = name.rfind('/');
   const std::string_view basename =
-      slash == std::string_view::npos ? path : path.substr(slash + 1);
+      slash == std::string_view::npos ? name : name.substr(slash + 1);
   if (starts_with_fold(basename, query))
     total += 60; // basename prefix is what a file search usually means
-  if (starts_with_fold(path, query))
+  if (starts_with_fold(name, query))
     total += 40;
+  if (positions != nullptr)
+    *positions = std::move(hits);
   if (score != nullptr)
     *score = total;
   return true;
+}
+
+bool Fuzzy_finder::score_path(std::string_view path, std::string_view query,
+                              std::vector<std::size_t> &hits, int *score) {
+  return score_name(path, query, &hits, score);
 }
 
 } // namespace otter::file

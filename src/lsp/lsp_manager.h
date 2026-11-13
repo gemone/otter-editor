@@ -54,7 +54,17 @@ public:
   // server from doc/configpath flip-flopping).
   void register_server(std::string name, std::string language_id,
                        std::vector<std::string> extensions, std::string command,
-                       Args_source args = {}, Args_source fallback_args = {});
+                       Args_source args = {}, Args_source fallback_args = {},
+                       std::vector<std::string> filenames = {},
+                       std::vector<std::string> patterns = {});
+  // Filename-first spelling: exact basenames (case-insensitive) claim a file
+  // ahead of every extension match, so e.g. xmake.lua can use its own Lua
+  // server config without taking the generic ".lua" one away.
+  void register_server(std::string name, std::string language_id,
+                       std::vector<std::string> extensions,
+                       std::vector<std::string> filenames, std::string command,
+                       Args_source args = {}, Args_source fallback_args = {},
+                       std::vector<std::string> patterns = {});
   // The plain-vector spelling.
   void register_server(std::string name, std::string language_id,
                        std::vector<std::string> extensions, std::string command,
@@ -63,6 +73,12 @@ public:
   // False when no server matches the path, the file is too large, or the
   // server cannot be started. The document stays usable either way.
   bool on_document_opened(document::Document &doc, const std::string &path);
+  // Bumped by every register_server(); the App uses it to reattach the
+  // startup document whose client was launched before init.lua ran.
+  std::size_t config_generation() const { return config_generation_; }
+  // Drop every client (their launch arguments may predate a registration)
+  // and open `doc` again with the current configs.
+  bool restart(document::Document &doc, const std::string &path);
   void on_document_changed(document::Document &doc);
   void on_document_closed(document::Document &doc);
 
@@ -89,6 +105,12 @@ private:
     std::string name;
     std::string language_id;
     std::vector<std::string> extensions; // lowercase, leading dot
+    // Exact basenames (lowercase) that outrank any extension match.
+    std::vector<std::string> filenames;
+    // Glob patterns matched against the path (lowercase, '/'-separated).
+    // A pattern without '/' matches the basename; otherwise it may match a
+    // trailing sub-path. '*' stays inside one component, '**' crosses '/'.
+    std::vector<std::string> patterns;
     std::string command;
     Args_source args;
     Args_source fallback_args;
@@ -112,10 +134,12 @@ private:
     std::chrono::steady_clock::time_point last_pull;
   };
 
-  const Server_config *find_config(const std::string &extension) const;
+  // Filename matches outrank extension matches; the first matching config wins
+  // inside each tier.
+  const Server_config *find_config(const std::string &path) const;
   // The mutable overload serves the launch path (the fallback latch
   // mutates the config).
-  Server_config *find_config(const std::string &extension);
+  Server_config *find_config(const std::string &path);
   Session *session_for(const document::Document &doc);
   Session *session_for_uri(const std::string &uri);
   // Some servers canonicalize the URI they report (clangd expands Windows
@@ -126,6 +150,7 @@ private:
 
   Transport_factory factory_;
   std::vector<Server_config> configs_;
+  std::size_t config_generation_ = 0;
   std::unordered_map<std::string, std::unique_ptr<LspClient>> clients_;
   std::unordered_map<const document::Document *, Session> sessions_;
   DiagnosticStore diagnostics_;

@@ -58,6 +58,70 @@ std::string normalized_extension(const std::string &path) {
   return ext;
 }
 
+// Exact-basename matching is the one claim that outranks an extension: the
+// comparison is case-insensitive so a Windows "Xmake.lua" still matches.
+std::string normalized_filename(const std::string &path) {
+  return lowercase(std::filesystem::path(path).filename().string());
+}
+
+// Glob match: '*' stays inside one path component, '**' crosses '/', '?'
+// matches one character. Patterns and text are already lowercase.
+bool glob_match(std::string_view pattern, std::string_view text) {
+  while (!pattern.empty()) {
+    if (pattern[0] == '*') {
+      if (pattern.size() >= 2 && pattern[1] == '*') {
+        const std::string_view rest = pattern.substr(2);
+        for (std::size_t i = 0; i <= text.size(); ++i)
+          if (glob_match(rest, text.substr(i)))
+            return true;
+        return false;
+      }
+      const std::string_view rest = pattern.substr(1);
+      for (std::size_t i = 0; i <= text.size(); ++i) {
+        if (glob_match(rest, text.substr(i)))
+          return true;
+        if (i < text.size() && text[i] == '/')
+          break;
+      }
+      return false;
+    }
+    if (text.empty())
+      return false;
+    if (pattern[0] == '?') {
+      pattern.remove_prefix(1);
+      text.remove_prefix(1);
+      continue;
+    }
+    if (pattern[0] != text[0])
+      return false;
+    pattern.remove_prefix(1);
+    text.remove_prefix(1);
+  }
+  return text.empty();
+}
+
+// A bare pattern ("*.xmake.lua") matches the basename; one with a slash
+// ("xmake/**") may match any trailing sub-path, so configs stay relative and
+// independent of where the workspace sits.
+bool pattern_matches(const std::string &pattern, const std::string &path) {
+  std::string normalized = lowercase(path);
+  std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                 [](char c) { return c == '\\' ? '/' : c; });
+  std::string glob = pattern;
+  std::transform(glob.begin(), glob.end(), glob.begin(),
+                 [](char c) { return c == '\\' ? '/' : c; });
+  if (glob.find('/') == std::string::npos)
+    return glob_match(glob, normalized_filename(normalized));
+  for (std::size_t start = 0;;) {
+    if (glob_match(glob, std::string_view(normalized).substr(start)))
+      return true;
+    const std::size_t slash = normalized.find('/', start);
+    if (slash == std::string::npos || slash + 1 >= normalized.size())
+      return false;
+    start = slash + 1;
+  }
+}
+
 Position json_position(const nlohmann::json &node) {
   Position pos;
   if (!node.is_object())
@@ -96,19 +160,31 @@ LspManager::~LspManager() = default;
 void LspManager::register_server(std::string name, std::string language_id,
                                  std::vector<std::string> extensions,
                                  std::string command, Args_source args,
-                                 Args_source fallback_args) {
+                                 Args_source fallback_args,
+                                 std::vector<std::string> filenames,
+                                 std::vector<std::string> patterns) {
   for (auto &ext : extensions) {
     ext = lowercase(std::move(ext));
     if (!ext.empty() && ext.front() != '.')
       ext.insert(ext.begin(), '.');
   }
+  for (auto &filename : filenames)
+    filename = normalized_filename(filename);
+  for (auto &pattern : patterns) {
+    pattern = lowercase(std::move(pattern));
+    std::transform(pattern.begin(), pattern.end(), pattern.begin(),
+                   [](char c) { return c == '\\' ? '/' : c; });
+  }
   Server_config config;
   config.name = std::move(name);
   config.language_id = std::move(language_id);
   config.extensions = std::move(extensions);
+  config.filenames = std::move(filenames);
+  config.patterns = std::move(patterns);
   config.command = std::move(command);
   config.args = std::move(args);
   config.fallback_args = std::move(fallback_args);
+  ++config_generation_;
   // A later registration (Lua overriding a built-in) replaces the config.
   for (Server_config &existing : configs_) {
     if (existing.name == config.name) {
@@ -117,6 +193,18 @@ void LspManager::register_server(std::string name, std::string language_id,
     }
   }
   configs_.push_back(std::move(config));
+}
+
+void LspManager::register_server(std::string name, std::string language_id,
+                                 std::vector<std::string> extensions,
+                                 std::vector<std::string> filenames,
+                                 std::string command, Args_source args,
+                                 Args_source fallback_args,
+                                 std::vector<std::string> patterns) {
+  register_server(std::move(name), std::move(language_id),
+                  std::move(extensions), std::move(command), std::move(args),
+                  std::move(fallback_args), std::move(filenames),
+                  std::move(patterns));
 }
 
 // The plain-vector spelling: wraps into the Args_source overload (a
@@ -132,12 +220,25 @@ void LspManager::register_server(std::string name, std::string language_id,
 }
 
 std::string LspManager::server_for_path(const std::string &path) const {
-  const Server_config *config = find_config(normalized_extension(path));
+  const Server_config *config = find_config(path);
   return config == nullptr ? std::string{} : config->name;
 }
 
 const LspManager::Server_config *
-LspManager::find_config(const std::string &extension) const {
+LspManager::find_config(const std::string &path) const {
+  const std::string filename = normalized_filename(path);
+  for (const Server_config &config : configs_) {
+    if (std::find(config.filenames.begin(), config.filenames.end(), filename) !=
+        config.filenames.end())
+      return &config;
+  }
+  for (const Server_config &config : configs_) {
+    for (const std::string &pattern : config.patterns) {
+      if (pattern_matches(pattern, path))
+        return &config;
+    }
+  }
+  const std::string extension = normalized_extension(path);
   for (const Server_config &config : configs_) {
     if (std::find(config.extensions.begin(), config.extensions.end(),
                   extension) != config.extensions.end())
@@ -146,14 +247,11 @@ LspManager::find_config(const std::string &extension) const {
   return nullptr;
 }
 
-LspManager::Server_config *
-LspManager::find_config(const std::string &extension) {
-  for (Server_config &config : configs_) {
-    if (std::find(config.extensions.begin(), config.extensions.end(),
-                  extension) != config.extensions.end())
-      return &config;
-  }
-  return nullptr;
+LspManager::Server_config *LspManager::find_config(const std::string &path) {
+  // The scan is written once (const); the mutable wrapper is the Meyers
+  // delegation so the tier order lives in exactly one place.
+  return const_cast<Server_config *>(
+      std::as_const(*this).find_config(path));
 }
 
 LspManager::Session *LspManager::session_for(const document::Document &doc) {
@@ -184,12 +282,21 @@ LspManager::session_for_equivalent_uri(const std::string &uri) {
   return nullptr;
 }
 
+bool LspManager::restart(document::Document &doc, const std::string &path) {
+  // A same-name replacement keeps the map key but changes the launch
+  // arguments, so every client is potentially stale; dropping them also
+  // reaps the child processes. Diagnostics belong to the old session.
+  clients_.clear();
+  sessions_.clear();
+  diagnostics_.clear_all();
+  return on_document_opened(doc, path);
+}
+
 bool LspManager::on_document_opened(document::Document &doc,
                                     const std::string &path) {
   on_document_closed(doc);
 
-  const std::string ext = normalized_extension(path);
-  Server_config *config = ext.empty() ? nullptr : find_config(ext);
+  Server_config *config = find_config(path);
   if (config == nullptr)
     return false;
   if (doc.byte_length() > kMaxSyncBytes) {

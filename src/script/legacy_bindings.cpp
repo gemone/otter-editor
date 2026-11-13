@@ -790,24 +790,31 @@ void Legacy_bindings::bind_all(sol::state &lua) {
           throw std::invalid_argument("otter.lsp needs an editor session");
         const std::string language_id = spec.get_or("language_id", name);
         const std::string command = spec.get_or("command", name);
-        std::vector<std::string> extensions;
-        if (sol::object ext = spec["extensions"]; ext.is<sol::table>()) {
-          for (const auto &entry : ext.as<sol::table>()) {
-            const sol::object value = entry.second;
-            if (value.is<std::string>())
-              extensions.push_back(value.as<std::string>());
+        // The four list fields share one shape: a Lua array of strings.
+        const auto read_string_vector =
+            [&](const char *key) -> std::vector<std::string> {
+          std::vector<std::string> out;
+          if (sol::object table = spec[key]; table.is<sol::table>()) {
+            for (const auto &entry : table.as<sol::table>()) {
+              const sol::object value = entry.second;
+              if (value.is<std::string>())
+                out.push_back(value.as<std::string>());
+            }
           }
-        }
-        std::vector<std::string> args;
-        if (sol::object arg_table = spec["args"]; arg_table.is<sol::table>()) {
-          for (const auto &entry : arg_table.as<sol::table>()) {
-            const sol::object value = entry.second;
-            if (value.is<std::string>())
-              args.push_back(value.as<std::string>());
-          }
-        }
-        app->lsp().register_server(name, language_id, std::move(extensions),
-                                   command, std::move(args));
+          return out;
+        };
+        std::vector<std::string> extensions = read_string_vector("extensions");
+        std::vector<std::string> args = read_string_vector("args");
+        // Exact basenames claim a file ahead of a generic extension match:
+        // xmake.lua can run its own Lua server config beside ".lua".
+        std::vector<std::string> filenames = read_string_vector("filenames");
+        // Glob patterns claim a whole subtree ("xmake/**"); a bare pattern
+        // matches the basename. Both are case-insensitive.
+        std::vector<std::string> patterns = read_string_vector("patterns");
+        app->lsp().register_server(
+            name, language_id, std::move(extensions), std::move(filenames),
+            command, lsp::LspManager::Args_source{std::move(args)},
+            lsp::LspManager::Args_source{}, std::move(patterns));
       });
   record_api_entry(manifest, "lsp.register_server", "name:string, spec:table",
                    "");

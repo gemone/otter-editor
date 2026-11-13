@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -53,6 +54,25 @@ public:
 
   void set_caret_style(Caret_style style) { caret_style_ = style; }
   Caret_style caret_style() const { return caret_style_; }
+
+  // Whitespace markers, modeled on vim 'listchars' and emacs
+  // 'whitespace-style'. Off by default: tabs render as blanks up to their tab
+  // stop (a raw '\t' has no glyph in the mono font). Each configured marker
+  // must occupy one display cell; an empty marker keeps that run blank.
+  struct Whitespace {
+    std::string tab;   // first cell of a tab run, then spaces to the stop
+    std::string trail; // trailing spaces at the end of a line
+    std::string eol;   // one cell after the line's last character
+    std::string space; // every non-trailing space
+    bool off() const {
+      return tab.empty() && trail.empty() && eol.empty() && space.empty();
+    }
+  };
+  void set_whitespace(Whitespace whitespace);
+  const Whitespace &whitespace() const { return whitespace_; }
+  // Columns per tab stop (vim 'tabstop' / emacs 'tab-width'), 1..32.
+  void set_tab_width(std::uint32_t width);
+  std::uint32_t tab_width() const { return tab_width_; }
 
   Editor_view(const document::Document &doc, const editor::Editor &editor,
               editor::Viewport &viewport);
@@ -140,6 +160,9 @@ private:
     std::string_view text;
     std::size_t begin = 0;
     std::size_t end = 0;
+    // Display column text[0] sits at: 0 for a wrapped row, the scrolled-to
+    // column for a horizontally scrolled one. Tab stops expand from here.
+    std::uint32_t column = 0;
   };
   Row_span row_span(const editor::Visual_row &row) const;
   // Widest visible row in columns (the horizontal bar's content width; a
@@ -194,6 +217,8 @@ private:
   float caret_width_ = 0.0f;
   bool caret_moved_ = false;
   Caret_style caret_style_ = Caret_style::bar;
+  Whitespace whitespace_;
+  std::uint32_t tab_width_ = 4;
   // Soft wrap is on by default; the horizontal bar is unreachable while it
   // is on (Display_map also clamps left_column to 0 in set_rules).
   bool wrap_enabled_ = true;

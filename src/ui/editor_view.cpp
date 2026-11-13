@@ -8,6 +8,7 @@
 #include "document/property.h"
 #include "editor/editor.h"
 #include "editor/viewport.h"
+#include "editor/whitespace.h"
 #include "editor/wrap.h"
 #include "render/render.h"
 #include "render/segment.h"
@@ -75,7 +76,7 @@ void Editor_view::update_metrics(render::Backend &backend, const Rect &rect) {
       zero > 0.0f ? static_cast<std::uint32_t>(
                         std::max(0.0f, rect_.x + rect_.w - text_left_) / zero)
                   : 0;
-  rules.tab_width = 4;
+  rules.tab_width = static_cast<std::uint8_t>(std::clamp(tab_width_, 1u, 32u));
   rules.max_bytes = editor::kMaxWrapBytes;
   rules.max_segments = 1024;
   if (!(rules == display_.rules())) {
@@ -166,6 +167,9 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
   }
 
   std::vector<document::PropertySpan> props;
+  // Markers are frame-constant; each row only needs the expansion itself.
+  const editor::Whitespace_markers markers{whitespace_.tab, whitespace_.trail,
+                                           whitespace_.eol, whitespace_.space};
   for (std::size_t i = 0; i < rows_scratch_.size(); ++i) {
     const editor::Visual_row &row = rows_scratch_[i];
     const float y = content_top_ + static_cast<float>(i) * line_h;
@@ -175,6 +179,18 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
     const std::size_t begin = span.begin;
     const std::size_t row_ls = ls + begin;
     const std::size_t row_le = ls + span.end;
+    const bool line_end = span.end >= viewport_.line_text(row.line).size();
+    // Tabs never reach the font stack: the display text expands them to their
+    // tab stops (blank by default, markers when configured). `lookup` maps
+    // every source byte boundary to the drawn text, so selections, the caret
+    // and hit testing all keep using document bytes.
+    const editor::Expanded_row expanded = editor::expand_whitespace(
+        text, line_end, span.column, tab_width_, markers);
+    const auto drawn = [&](std::size_t from, std::size_t to) {
+      const std::size_t f = expanded.lookup[from];
+      const std::size_t t = expanded.lookup[to];
+      return std::string_view(expanded.text).substr(f, t - f);
+    };
 
     // line number, right-aligned in the gutter, only on the first segment;
     // the caret's line is brighter so the gutter and the current-line band
@@ -203,12 +219,10 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
         continue;
       }
       if (sel.second > row_ls && sel.first < row_le) {
-        const std::size_t cs = std::max(sel.first, row_ls);
-        const std::size_t ce = std::min(sel.second, row_le);
-        const float x0 =
-            text_left_ + backend.measure_text(text.substr(0, cs - row_ls));
-        const float x1 =
-            x0 + backend.measure_text(text.substr(cs - row_ls, ce - cs));
+        const std::size_t cs = std::max(sel.first, row_ls) - row_ls;
+        const std::size_t ce = std::min(sel.second, row_le) - row_ls;
+        const float x0 = text_left_ + backend.measure_text(drawn(0, cs));
+        const float x1 = x0 + backend.measure_text(drawn(cs, ce));
         backend.draw_rect(x0, y, x1 - x0, line_h, kSelectionBg);
       }
     }
@@ -240,8 +254,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
         const std::size_t stop = std::min(seg_end, to);
         if (stop <= start)
           continue;
-        const std::string_view part(segment.text.data() + (start - seg_start),
-                                    stop - start);
+        const std::string_view part = drawn(start - row_ls, stop - row_ls);
         const render::Style &style =
             styles != nullptr ? styles->get(segment.style_id) : kFallbackStyle;
         const render::Color color{style.r, style.g, style.b, style.a};
@@ -271,6 +284,13 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       draw_range(row_ls + caret_in_row, row_le);
     } else {
       draw_range(row_ls, row_le);
+    }
+    if (expanded.body < expanded.text.size()) {
+      // The line-end marker follows everything drawn for the row (an IME
+      // preedit at EOL shifts it right with the text).
+      backend.draw_text(x, y,
+                        std::string_view(expanded.text).substr(expanded.body),
+                        line_number_fg);
     }
   }
 
@@ -307,6 +327,17 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
           in_line <= span.begin
               ? 0
               : std::min(in_line - span.begin, row_text.size());
+      // The caret is placed against the DRAWN text: a tab occupies its whole
+      // stop (or its marker cell plus filler), not one glyph.
+      const bool caret_line_end =
+          span.end >= viewport_.line_text(row.line).size();
+      const editor::Expanded_row expanded = editor::expand_whitespace(
+          row_text, caret_line_end, span.column, tab_width_, markers);
+      const auto drawn_slice = [&](std::size_t from, std::size_t to) {
+        const std::size_t f = expanded.lookup[from];
+        const std::size_t t = expanded.lookup[to];
+        return std::string_view(expanded.text).substr(f, t - f);
+      };
       float width = 0.0f;
       if (is_primary) {
         // caret prefix width: cached while (line, byte) is unchanged. A
@@ -325,7 +356,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
             // primary caret moved since the last frame.
             caret_moved_ = true;
           }
-          caret_width_ = backend.measure_text(row_text.substr(0, caret_in_row));
+          caret_width_ = backend.measure_text(drawn_slice(0, caret_in_row));
         }
         width = caret_width_;
         // the preedit is drawn before the caret block: keep the bar at the
@@ -334,7 +365,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
           width += backend.measure_text(
               frame_.preedit.substr(0, frame_.preedit_cursor));
       } else {
-        width = backend.measure_text(row_text.substr(0, caret_in_row));
+        width = backend.measure_text(drawn_slice(0, caret_in_row));
       }
       const float caret_x = text_left_ + width;
       const float caret_y = content_top_ + static_cast<float>(index) * line_h;
@@ -351,10 +382,10 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
                  (static_cast<unsigned char>(row_text[end]) & 0xC0) == 0x80)
             ++end;
         }
-        const float glyph = end > caret_in_row
-                                ? backend.measure_text(row_text.substr(
-                                      caret_in_row, end - caret_in_row))
-                                : 0.0f;
+        const float glyph =
+            end > caret_in_row
+                ? backend.measure_text(drawn_slice(caret_in_row, end))
+                : 0.0f;
         caret_w = glyph > 0.0f ? glyph : backend.measure_text("M");
         if (caret_w <= 0.0f)
           caret_w = 2.0f;
@@ -422,8 +453,7 @@ Editor_view::row_span(const editor::Visual_row &row) const {
   // selection/property/caret byte maths below is unchanged.
   const std::uint32_t left = display_.left_column();
   if (!display_.rules().enabled && left > 0 && begin == 0) {
-    const editor::Wrap_rules &rules = display_.rules();
-    const std::uint32_t tab_width = rules.tab_width == 0 ? 1 : rules.tab_width;
+    const std::uint32_t tab_width = std::clamp(tab_width_, 1u, 32u);
     std::size_t pos = 0;
     std::uint32_t col = 0;
     while (pos < end && col < left) {
@@ -434,8 +464,9 @@ Editor_view::row_span(const editor::Visual_row &row) const {
                          : editor::column_width(cp);
     }
     begin = std::min(pos, end);
+    return {line.substr(begin, end - begin), begin, end, col};
   }
-  return {line.substr(begin, end - begin), begin, end};
+  return {line.substr(begin, end - begin), begin, end, 0};
 }
 
 void Editor_view::scroll_rows(int delta) {
@@ -493,10 +524,17 @@ std::size_t Editor_view::byte_at(float x, float y) {
   const editor::Visual_row &vr = rows_scratch_[index];
   const Row_span span = row_span(vr);
   const std::string_view text = span.text;
+  const bool line_end = span.end >= viewport_.line_text(vr.line).size();
+  const editor::Whitespace_markers markers{whitespace_.tab, whitespace_.trail,
+                                           whitespace_.eol, whitespace_.space};
+  const editor::Expanded_row expanded = editor::expand_whitespace(
+      text, line_end, span.column, tab_width_, markers);
 
   // pixel -> byte column: walk UTF-8 characters (continuation bytes stay
   // with their lead byte); the caret goes on the left edge of the glyph
-  // whose left half was clicked, past the end it sits at end-of-line
+  // whose left half was clicked, past the end it sits at end-of-line. A tab
+  // measures its whole expanded run, so a click inside the blanks lands on
+  // one of its two boundaries.
   float px = x - text_left_;
   std::size_t byte = 0;
   while (px > 0.0f && byte < text.size()) {
@@ -504,9 +542,11 @@ std::size_t Editor_view::byte_at(float x, float y) {
     while (next < text.size() &&
            (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80)
       ++next;
-    const float w = backend_ != nullptr
-                        ? backend_->measure_text(text.substr(byte, next - byte))
-                        : 1.0f;
+    const std::size_t from = expanded.lookup[byte];
+    const std::size_t to = expanded.lookup[next];
+    const std::string_view glyph =
+        std::string_view(expanded.text).substr(from, to - from);
+    const float w = backend_ != nullptr ? backend_->measure_text(glyph) : 1.0f;
     if (px < w / 2.0f)
       break; // left half of the glyph: caret before it
     px -= w;
@@ -531,6 +571,20 @@ void Editor_view::drop_all() {
   scrollbar_content_columns_ = 0;
   dragging_axis_ = Scroll_axis::none;
   sync_viewport();
+}
+
+void Editor_view::set_whitespace(Whitespace whitespace) {
+  whitespace_ = std::move(whitespace);
+  // The cached caret prefix/glyph width was measured with the old expansion;
+  // the next render re-measures it.
+  caret_line_ = kNoCaret;
+}
+
+void Editor_view::set_tab_width(std::uint32_t width) {
+  tab_width_ = std::clamp(width, 1u, 32u);
+  // A rules change re-wraps on the next geometry pass; the caret cache must
+  // not survive the old column model in the meantime.
+  caret_line_ = kNoCaret;
 }
 
 void Editor_view::sync_viewport() {

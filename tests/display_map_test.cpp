@@ -8,6 +8,7 @@
 #include "document/document.h"
 #include "editor/display_map.h"
 #include "editor/viewport.h"
+#include "editor/whitespace.h"
 #include "editor/wrap.h"
 
 #include <string>
@@ -235,4 +236,58 @@ TEST_CASE("a documented edit invalidates the wrap cache from its line") {
   map.on_document_change(change);
   CHECK(map.wrap_starts(0).size() == 1);
   CHECK(map.anchor().line == 0);
+}
+
+TEST_CASE("expand_whitespace: tabs become blanks up to their stop") {
+  using otter::editor::expand_whitespace;
+  using otter::editor::Whitespace_markers;
+  const Whitespace_markers off;
+
+  const auto row = expand_whitespace("a\tb", true, 0, 4, off);
+  CHECK(row.text == "a   b");
+  CHECK(row.body == row.text.size()); // no eol marker when off
+  REQUIRE(row.lookup.size() == 4);
+  CHECK(row.lookup[0] == 0);
+  CHECK(row.lookup[1] == 1);
+  CHECK(row.lookup[2] == 4); // after the 3-cell tab run
+  CHECK(row.lookup[3] == 5);
+
+  // The stop depends on the column the row starts at (horizontal scroll).
+  CHECK(expand_whitespace("\tx", true, 2, 4, off).text == "  x");
+  // A tab at a stop boundary gets the full width.
+  CHECK(expand_whitespace("\tx", true, 0, 4, off).text == "    x");
+
+  // Multi-byte text keeps its columns: e-acute is one column.
+  const auto wide = expand_whitespace("\xC3\xA9\t", true, 0, 4, off);
+  CHECK(wide.text == "\xC3\xA9   ");
+  CHECK(wide.lookup[2] == 2);
+  CHECK(wide.lookup[3] == 5);
+}
+
+TEST_CASE("expand_whitespace: listchars markers") {
+  using otter::editor::expand_whitespace;
+  using otter::editor::Whitespace_markers;
+  Whitespace_markers markers;
+  markers.tab = "\xE2\x86\x92"; // →
+  markers.trail = "\xC2\xB7";   // ·
+  markers.eol = "$";
+  markers.space = ".";
+
+  // "a" + space(.) + tab(→ + 1 blank to col 4) + "b" + two trailing ·
+  const auto row = expand_whitespace("a \tb  ", true, 0, 4, markers);
+  CHECK(row.text == "a.\xE2\x86\x92 b\xC2\xB7\xC2\xB7$");
+  // The eol marker is outside the lookup map (the caret stays on the text).
+  CHECK(row.lookup[6] == row.body);
+  CHECK(row.body + 1 == row.text.size());
+
+  // A wrapped row without the line end has no trail/eol marker.
+  const auto mid = expand_whitespace("a  ", false, 0, 4, markers);
+  CHECK(mid.text == "a..");
+  CHECK(mid.body == mid.text.size());
+
+  // trail alone still applies to the final spaces of the line.
+  Whitespace_markers trail_only;
+  trail_only.trail = "\xC2\xB7";
+  CHECK(expand_whitespace("a  ", true, 0, 4, trail_only).text ==
+        "a\xC2\xB7\xC2\xB7");
 }

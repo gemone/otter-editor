@@ -1,4 +1,4 @@
-// Append-only payload store behind record format v2. Record payloads
+// Append-only payload store for oversized change texts. Record payloads
 // carry (offset,length) references for change texts too large to inline,
 // and payloads.bin holds the bytes: one per journal directory, created
 // with the journal. A memory journal (no dir) keeps texts inline in its

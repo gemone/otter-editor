@@ -10,10 +10,12 @@ namespace otter::history {
 namespace {
 
 constexpr char kRecordMagic[4] = {'O', 'T', 'U', 'R'};
-// v2: change sides carry inline bytes or a payloads.bin reference
-// (a flags byte picks per side). v1 journals fail the version check and
-// start over, per the large-delete ruling.
-constexpr std::uint16_t kRecordVersion = 2;
+// Change sides carry inline bytes or a payloads.bin reference (a flags
+// byte picks per side). The version stayed 1: the format changed in
+// place and nothing was ever released against the old layout, so there
+// is no migration — a foreign reader simply fails the CRC and starts
+// over.
+constexpr std::uint16_t kRecordVersion = 1;
 constexpr char kSegmentMagic[4] = {'O', 'T', 'U', 'S'};
 constexpr std::uint16_t kSegmentVersion = 1;
 constexpr std::size_t kSegmentHeaderSize = 32;

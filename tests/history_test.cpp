@@ -1340,14 +1340,13 @@ TEST_CASE("payload refs: segment citing lost store bytes starts fresh") {
   CHECK((*opened)->entry_count() == 0);
 }
 
-TEST_CASE("v1 records are rejected by the version check") {
-  const std::string dir = fresh_temp_dir("otter_v1_reject");
-  // encode a v2 record, then rewrite its version field to 1
+TEST_CASE("records from a newer version are rejected") {
+  // encode a record, then rewrite its version field to a future number
   Record record;
   record.seq = 1;
   record.txn.changes.push_back(Change{0, "a", "b"});
   std::string bytes = encode_record(record);
-  bytes[4] = static_cast<char>(1); // the version u16 sits after the magic
+  bytes[4] = static_cast<char>(2); // the version u16 sits after the magic
   bytes[5] = 0;
   auto decoded =
       decode_record(std::as_bytes(std::span(bytes.data(), bytes.size())));

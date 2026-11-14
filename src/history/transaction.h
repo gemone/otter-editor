@@ -2,8 +2,7 @@
 // both sides of a replacement, so the transaction is its own inverse — no
 // second copy of the history. Each side is a Text_slot: bytes small enough
 // to ride inside the record payload itself, or a (offset,length) reference
-// into the journal directory's payloads.bin for large texts (record format
-// v2). Large sides only ever exist while a persistent journal is recording;
+// into the journal directory's payloads.bin for large texts. Large sides only ever exist while a persistent journal is recording;
 // a memory journal keeps every side inline.
 #pragma once
 
@@ -15,7 +14,7 @@
 
 namespace otter::history {
 
-// A reference into payloads.bin (record format v2).
+// A reference into payloads.bin.
 struct Payload_ref {
   std::uint64_t offset = 0;
   std::uint32_t length = 0;

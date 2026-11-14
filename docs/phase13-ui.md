@@ -350,7 +350,7 @@ record 载荷携带 (offset,len) 引用，字节落 undo 目录的 append-only `
 分块流式读取、整块不进缓存；读缓存 LRU 上限 `otter.option.history_cache_bytes`，默认 32 MiB）。
 崩溃顺序契约：payload 字节先于引用它的 WAL 记录可见（flush 先 store 后 WAL）；撕尾语义与 WAL
 一致——replay 按文件真实大小校验引用，字节丢失的记录连同其后全部丢弃（历史回退到基准，文档内容
-不受影响）；旧格式 journal 经版本检查直接重置（裁决⑥）。payloads.bin 随 save-as 目录搬迁自动移动；
+不受影响）；格式就地变更，无迁移路径（未发行过旧布局，外来记录过不了 CRC，打开即重置）。payloads.bin 随 save-as 目录搬迁自动移动；
 RAM journal 保持全内联、首次保存随迁。undo 历史的内存占用从此与删除文本量无关（树里只有元数据）。
 
 寄存器（2026-11-14，会话级）：paste 命令读编辑器内置的 unnamed 寄存器而非系统剪贴板——

@@ -600,8 +600,12 @@ private:
   // event path and the progressive-paste replay.
   void handle_text_input(const std::string &text);
   // Buffer input queues while a progressive paste inserts; replayed in
-  // order when it finishes.
+  // order when it finishes. Editing commands queue; motions/view/focus
+  // run live. last_key_/pending_seq_ capture the full chord for the
+  // queued entry so the replay reproduces it.
   std::deque<std::variant<key::Key, std::string>> paste_queue_;
+  key::Key last_key_;
+  std::vector<key::Key> pending_seq_;
   // True while an unmatched printable's text_input lands in the document
   // (no state, or an insert-policy state); swallow and redirect policies
   // already own their text.

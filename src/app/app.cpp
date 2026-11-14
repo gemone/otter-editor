@@ -5249,7 +5249,29 @@ void App::cancel_pending() {
   }
 }
 
+bool is_paste_live_command(std::string_view name) {
+  constexpr std::string_view kLive[] = {"move_", "extend_", "scroll_",
+                                        "view_", "focus_",  "nav_"};
+  for (const std::string_view prefix : kLive)
+    if (name.starts_with(prefix))
+      return true;
+  return name == "cancel" || name == "clear_selection" ||
+         name == "clear_extra_cursors";
+}
+
 void App::execute(command::CommandId id) {
+  // A progressive paste locks EDITING but leaves motions/view/focus live:
+  // the slice inserts land at the recorded paste point and never touch
+  // the caret, so moving around is safe while it runs.
+  const command::Command *gate_cmd = commands_.get(id);
+  if (editor_.paste_active() && gate_cmd != nullptr &&
+      !is_paste_live_command(gate_cmd->name)) {
+    for (const key::Key &k : pending_seq_)
+      paste_queue_.push_back(k);
+    pending_seq_.clear();
+    paste_queue_.push_back(last_key_);
+    return;
+  }
   if (auto ran = commands_.execute(id); !ran)
     log_.warning("command failed: " + command::message(ran.error()));
   // Motions and edits both end here; keeping the caret in view covers
@@ -5356,12 +5378,7 @@ void App::handle_text_input(const std::string &text) {
 }
 
 void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
-  // A progressive paste owns the buffer: input queues (in order) and
-  // replays when the last slice lands.
-  if (editor_.paste_active()) {
-    paste_queue_.push_back(k);
-    return;
-  }
+  last_key_ = k;
   // Holding a modifier to start a chord delivers key_downs for the
   // modifier ITSELF (scancodes) — those are never chords and must not
   // kill a pending sequence or reach any keymap. The chord is judged
@@ -5413,11 +5430,13 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
       // the key died with the sequence; its text dies too (set BEFORE
       // execute: the command may switch states and change the policy)
       swallow_next_text_ = text_producing(k);
+      pending_seq_.clear();
       execute(r.command);
       return;
     }
     if (r.status == keymap::Keymap::Status::pending) {
       pending_since_ = sdl::ticks_ms(); // timeout restarts per key
+      pending_seq_.push_back(k);
       return;
     }
     // not_found: the stray key dies with the sequence — and so does the

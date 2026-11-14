@@ -93,9 +93,18 @@ public:
   // Sequential appends under ONE reference: `fill` is called repeatedly
   // with chunk-sized scratch to write into; each filled chunk lands in
   // the file at append position. This is the streaming-cut entry: the
-  // doomed text never exists as one string.
+  // doomed text never exists as one string. (Lock granularity = per
+  // chunk: a 2 GiB stream must not pin the store against readers.)
   Result<Payload_ref>
   append_stream(const std::function<bool(std::string &)> &fill);
+
+  // Reserve an extent up-front (the length is known for a delete run):
+  // the reference is valid immediately, the bytes land window by window
+  // through write_window while other threads keep reading/writing other
+  // ranges. Reserved-but-unwritten tails are dead bytes on crash (the
+  // referencing record only assembles after the last window).
+  Result<Payload_ref> reserve(std::uint64_t length);
+  Result<void> write_window(std::uint64_t at, std::string_view bytes);
 
 private:
   struct Cache_entry {

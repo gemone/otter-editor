@@ -150,6 +150,11 @@ public:
   Result<bool>
   read_payload_range(std::uint64_t offset, std::uint64_t length,
                      const std::function<bool(std::string_view)> &sink) const;
+  // The background worker's split: reserve the extent (the reference is
+  // valid immediately), then fill it window by window. Reserve is cheap;
+  // each window write takes the store lock briefly.
+  Result<Payload_ref> reserve_payload(std::uint64_t length);
+  Result<void> write_payload_window(std::uint64_t at, std::string_view bytes);
   // True when payload references are usable (the store is open — a
   // persistent journal's payloads.bin or a RAM journal's temp file).
   bool payload_spill_available() const { return store_.opened(); }

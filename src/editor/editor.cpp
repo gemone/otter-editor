@@ -1535,18 +1535,37 @@ bool Editor::begin_paste(bool linewise) {
   paste_ = std::make_unique<Paste_job>();
   paste_->parts = reg.parts; // ref parts are cheap; inline parts are small
   paste_->total = total;
-  pending_tag_ = "paste"; // the opener and every slice land in one group
+  paste_->cursor_before = primary().caret.byte_offset(doc_);
   if (linewise) {
-    // single selection: place the caret at the start of the line below
+    // single selection: the paste point is the start of the line below
     const std::size_t line = primary().caret.line();
     const bool last_line = !doc_.line_exists(line + 1);
     std::size_t at =
         last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
     if (last_line && doc_.byte_offset_of_line(line) < doc_.byte_length()) {
-      (void)on_text_input("\n"); // the opener rides the paste group
-      return true;
+      // The newline opener is a direct mutation that the completion
+      // record folds into its first change.
+      doc_.insert(at, "\n");
+      paste_->opener = true;
+      paste_->opener_at = at;
+      paste_->base = at + 1;
+      for (Selection &sel : selections_) {
+        std::size_t b = sel.caret.byte_offset(doc_);
+        if (b >= at)
+          place_cursor(sel.caret, doc_, b + 1);
+        b = sel.anchor.byte_offset(doc_);
+        if (b >= at)
+          place_cursor(sel.anchor, doc_, b + 1);
+      }
+      return true; // the first slice lands next frame
     }
-    (void)select_range(at, at); // collapse the caret onto the paste spot
+    paste_->base = at;
+  } else {
+    const auto [first, second] = primary().range(doc_);
+    paste_->base = first;
+    paste_->sel_len = second - first;
+    if (paste_->sel_len != 0)
+      paste_->sel_text = doc_.text_in_range(first, second);
   }
   advance_paste(); // the first slice lands this frame (≤100 ms first paint)
   return true;
@@ -1597,12 +1616,13 @@ void Editor::advance_paste() {
       return;
     }
     const history::Text_slot &slot = paste_->parts[paste_->part_index];
+    std::string slice;
+    const bool first_slice = paste_->inserted == 0;
     if (const std::string *text = inline_text(slot)) {
       const std::size_t remaining = text->size() - paste_->part_offset;
-      const std::size_t take = std::min<std::uint64_t>(
-          remaining, static_cast<std::uint64_t>(kFrameBudget - frame));
-      (void)on_text_input(
-          std::string_view(*text).substr(paste_->part_offset, take));
+      const std::size_t take =
+          std::min<std::size_t>(remaining, kFrameBudget - frame);
+      slice = text->substr(paste_->part_offset, take);
       paste_->part_offset += take;
       frame += take;
       paste_->inserted += take;
@@ -1610,24 +1630,53 @@ void Editor::advance_paste() {
         ++paste_->part_index;
         paste_->part_offset = 0;
       }
-      continue;
+    } else {
+      const history::Payload_ref &ref = *history::payload_of(slot);
+      const std::uint64_t remaining = ref.length - paste_->part_offset;
+      const std::uint64_t take = std::min<std::uint64_t>(remaining, 1u << 20);
+      auto got = journal_->read_payload_range(
+          ref.offset + paste_->part_offset, take, [&](std::string_view chunk) {
+            slice += chunk;
+            return true;
+          });
+      if (!got)
+        log_.warning("paste payload read failed: {}", got.error().detail);
+      paste_->part_offset += take;
+      frame += take;
+      paste_->inserted += take;
+      if (paste_->part_offset >= ref.length) {
+        ++paste_->part_index;
+        paste_->part_offset = 0;
+      }
     }
-    const history::Payload_ref &ref = *history::payload_of(slot);
-    const std::uint64_t remaining = ref.length - paste_->part_offset;
-    const std::uint64_t take = std::min<std::uint64_t>(remaining, 1u << 20);
-    auto got = journal_->read_payload_range(ref.offset + paste_->part_offset,
-                                            take, [&](std::string_view chunk) {
-                                              (void)on_text_input(chunk);
-                                              return true;
-                                            });
-    if (!got)
-      log_.warning("paste payload read failed: {}", got.error().detail);
-    paste_->part_offset += take;
-    frame += take;
-    paste_->inserted += take;
-    if (paste_->part_offset >= ref.length) {
-      ++paste_->part_index;
-      paste_->part_offset = 0;
+    // Direct mutation: insert the slice at the fixed point; carets after
+    // the point shift with the document (motions stay live; no journal
+    // work per frame — the record assembles once at completion and cites
+    // the register's payloads).
+    // `inserted` already counts THIS slice: the insert point is the base
+    // shifted by everything that landed BEFORE it.
+    const std::size_t at = static_cast<std::size_t>(
+        paste_->base + (first_slice ? 0 : paste_->inserted - slice.size()));
+    if (first_slice && paste_->sel_len != 0)
+      doc_.erase(at, static_cast<std::size_t>(paste_->sel_len));
+    doc_.insert(at, slice);
+    // caret mapping AFTER the mutation: positions are valid now
+    for (Selection &sel : selections_) {
+      const auto shift = [&](std::size_t byte) {
+        if (first_slice && paste_->sel_len != 0) {
+          if (byte > paste_->base + paste_->sel_len)
+            byte -= paste_->sel_len;
+          else if (byte > paste_->base)
+            byte = paste_->base;
+        }
+        if (byte >= at)
+          byte += slice.size();
+        return byte;
+      };
+      std::size_t b = shift(sel.caret.byte_offset(doc_));
+      place_cursor(sel.caret, doc_, b);
+      b = shift(sel.anchor.byte_offset(doc_));
+      place_cursor(sel.anchor, doc_, b);
     }
   }
   if (paste_ != nullptr && paste_->part_index >= paste_->parts.size())
@@ -1637,7 +1686,51 @@ void Editor::advance_paste() {
 void Editor::finish_paste() {
   if (paste_ == nullptr)
     return;
-  close_group(); // one undo step for the whole progressive paste
+  // One undo step assembled ONCE, citing the register's payload entries:
+  // the pasted bytes are already in the store, so the record is
+  // metadata-sized and closing costs nothing (no close-time spill).
+  if (journal_ != nullptr &&
+      (paste_->inserted != 0 || paste_->sel_len != 0 || paste_->opener)) {
+    const auto part_len = [](const history::Text_slot &slot) {
+      if (const std::string *text = inline_text(slot))
+        return text->size();
+      return static_cast<std::size_t>(history::payload_of(slot)->length);
+    };
+    history::Transaction txn;
+    txn.cursor_before = paste_->cursor_before;
+    txn.cursor_after = primary().caret.byte_offset(doc_);
+    txn.tag = "paste";
+    txn.timestamp = history::now_ms();
+    std::uint64_t off = paste_->opener ? paste_->opener_at : paste_->base;
+    bool first_change = true;
+    if (paste_->opener) {
+      history::Change change;
+      change.offset = off;
+      change.ins_text = std::string("\n");
+      txn.changes.push_back(std::move(change));
+      off += 1;
+    }
+    for (std::size_t i = 0; i < paste_->parts.size(); ++i) {
+      history::Change change;
+      change.offset = off;
+      if (first_change && paste_->sel_len != 0)
+        change.del_text = std::move(paste_->sel_text);
+      change.ins_text = paste_->parts[i];
+      txn.changes.push_back(std::move(change));
+      off += part_len(paste_->parts[i]);
+      first_change = false;
+    }
+    if (first_change && paste_->sel_len != 0) {
+      // a selection was replaced but the register was empty (cannot
+      // happen through the commands — defensive)
+      history::Change change;
+      change.offset = off;
+      change.del_text = std::move(paste_->sel_text);
+      txn.changes.push_back(std::move(change));
+    }
+    journal_->record(std::move(txn));
+    journal_->flush_buffers();
+  }
   paste_.reset();
 }
 
@@ -2026,8 +2119,9 @@ void Editor::start_pending_worker(Pending_edit_job &job) {
   auto *journal = journal_.get();
   job.thread = std::jthread([raw, journal](std::stop_token stop) {
     // Only store + snapshot access here: no Document, no Editor. The
-    // journal pointer reaches the store through append_stream, whose
-    // mutex makes that one crossing safe.
+    // journal pointer reaches the store through reserve/write_window,
+    // whose per-call locks make those crossings safe (a window write
+    // pins the store for microseconds, never for a whole run).
     try {
       std::vector<std::vector<history::Payload_ref>> refs(raw->runs.size());
       for (std::size_t i = 0; i < raw->runs.size(); ++i) {
@@ -2039,25 +2133,33 @@ void Editor::start_pending_worker(Pending_edit_job &job) {
               std::min<std::uint64_t>(raw->runs[i].removed - done, 1u << 30);
           const std::uint64_t base =
               static_cast<std::uint64_t>(raw->runs[i].start) + done;
-          auto ref = journal->append_stream([&](std::string &chunk) {
-            chunk.clear();
-            if (done >= seg)
-              return false;
-            constexpr std::uint64_t kWindow = 1u << 20;
-            const std::uint64_t take = std::min(kWindow, seg - done);
-            (void)document::for_each_snapshot_bytes(raw->snapshot, base + done,
-                                                    base + done + take,
-                                                    [&](std::string_view w) {
-                                                      chunk += w;
-                                                      return true;
-                                                    });
-            done += take;
-            raw->progress.fetch_add(take, std::memory_order_relaxed);
-            return true;
-          });
+          auto ref = journal->reserve_payload(seg);
           if (!ref)
             throw std::runtime_error(ref.error().detail);
           refs[i].push_back(*ref);
+          // Window writes take the store lock briefly each; readers and
+          // register spills interleave freely between windows.
+          std::uint64_t wdone = 0;
+          while (wdone < seg) {
+            if (stop.stop_requested())
+              throw std::runtime_error("cancelled");
+            constexpr std::uint64_t kWindow = 1u << 20;
+            const std::uint64_t take = std::min(kWindow, seg - wdone);
+            std::string window;
+            (void)document::for_each_snapshot_bytes(raw->snapshot, base + done,
+                                                    base + done + take,
+                                                    [&](std::string_view w) {
+                                                      window += w;
+                                                      return true;
+                                                    });
+            if (auto put =
+                    journal->write_payload_window(ref->offset + wdone, window);
+                !put)
+              throw std::runtime_error(put.error().detail);
+            done += take;
+            wdone += take;
+            raw->progress.fetch_add(take, std::memory_order_relaxed);
+          }
         }
       }
       std::lock_guard<std::mutex> guard(raw->outcome_mutex);

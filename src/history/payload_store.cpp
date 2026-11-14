@@ -236,6 +236,32 @@ Result<void> Payload_store::move_into(const std::string &dir) {
   return {};
 }
 
+Result<Payload_ref> Payload_store::reserve(std::uint64_t length) {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
+  if (file_ == nullptr || length == 0)
+    return std::unexpected(
+        Error{Error_code::io, path_, "closed store or empty reserve"});
+  const auto offset = size_;
+  size_ += length;
+  return Payload_ref{offset, static_cast<std::uint32_t>(length)};
+}
+
+Result<void> Payload_store::write_window(std::uint64_t at,
+                                         std::string_view bytes) {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
+  if (file_ == nullptr || bytes.empty())
+    return std::unexpected(
+        Error{Error_code::io, path_, "closed store or empty window"});
+  if (at + bytes.size() > size_)
+    return std::unexpected(
+        Error{Error_code::corrupt, path_, "write outside the reserve"});
+  if (!stream_seek(file_, at))
+    return std::unexpected(io_error(path_, "payload seek failed"));
+  if (std::fwrite(bytes.data(), 1, bytes.size(), file_) != bytes.size())
+    return std::unexpected(io_error(path_, "short payloads.bin write"));
+  return {};
+}
+
 Result<Payload_ref>
 Payload_store::append_stream(const std::function<bool(std::string &)> &fill) {
   const std::lock_guard<std::recursive_mutex> guard(mutex_);

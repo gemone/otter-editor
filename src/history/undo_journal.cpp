@@ -1171,6 +1171,21 @@ Result<bool> UndoJournal::read_payload(
   return store_.read(ref, sink);
 }
 
+Result<Payload_ref> UndoJournal::reserve_payload(std::uint64_t length) {
+  if (!payload_spill_available())
+    return std::unexpected(
+        Error{Error_code::io, dir_, "no store for a streamed append"});
+  auto ref = store_.reserve(length);
+  if (ref)
+    store_.flush_buffers();
+  return ref;
+}
+
+Result<void> UndoJournal::write_payload_window(std::uint64_t at,
+                                               std::string_view bytes) {
+  return store_.write_window(at, bytes);
+}
+
 Result<bool> UndoJournal::read_payload_range(
     std::uint64_t offset, std::uint64_t length,
     const std::function<bool(std::string_view)> &sink) const {

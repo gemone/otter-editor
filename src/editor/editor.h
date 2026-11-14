@@ -575,13 +575,24 @@ public:
   std::deque<std::unique_ptr<Pending_edit_job>> pending_jobs_;
   // Progressive paste state: parts left to insert, streamed on the UI
   // thread in per-frame slices so a 2 GiB paste never blocks a frame.
+  // The slices mutate the document DIRECTLY (no per-frame journal work);
+  // the undo record assembles once at completion and REFERENCES the
+  // register's payload entries — the pasted bytes are already in the
+  // store, so the record is metadata-sized and the close costs nothing.
   struct Paste_job {
     std::vector<history::Text_slot> parts;
     std::size_t part_index = 0;
     std::size_t part_offset = 0; // bytes already consumed of parts[part_index]
     std::uint64_t total = 0;
     std::uint64_t inserted = 0;
-    bool linewise_opened = false;
+    // Fixed insert point: slices land here (shifted by what already
+    // landed), so the user's caret stays theirs while the paste runs.
+    std::uint64_t base = 0;
+    std::uint64_t sel_len = 0; // selection length the first slice replaces
+    std::string sel_text;      // the replaced bytes (the record's del side)
+    std::uint64_t cursor_before = 0;
+    bool opener = false; // a "\n" line opener landed at opener_at
+    std::uint64_t opener_at = 0;
   };
   std::unique_ptr<Paste_job> paste_;
   bool queued_undo_ = false;

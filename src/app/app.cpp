@@ -25,6 +25,7 @@
 #include <cstdio>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -606,6 +607,25 @@ int App::run() {
     std::optional<sdl::Event> waiting = sdl::wait(
         jobs_running ? 33u
                      : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u));
+    if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
+      static auto last_report = std::chrono::steady_clock::now();
+      static std::uint64_t loops = 0;
+      static std::uint64_t idle = 0;
+      static std::atomic<int> last_type{-1};
+      ++loops;
+      if (!waiting)
+        ++idle;
+      else
+        last_type.store(static_cast<int>(waiting->type));
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_report >= std::chrono::seconds(1)) {
+        fprintf(stderr, "[loop] %llu iters, %llu idle, last_event_type=%d\n",
+                (unsigned long long)loops, (unsigned long long)idle,
+                last_type.load());
+        loops = idle = 0;
+        last_report = now;
+      }
+    }
 
     // geometry first: scroll clamping needs the current row count
     // (resize events refresh it again below)

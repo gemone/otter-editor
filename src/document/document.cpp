@@ -1167,6 +1167,16 @@ struct Document::LineIndex {
     } else if (scanned_byte > byte_offset) {
       scanned_byte += new_len;
       scanned_line += newlines;
+    } else if (scanned_byte == byte_offset) {
+      // An insert AT the scanned frontier (typing at the end, a
+      // progressive paste) extends it: the new bytes are counted here and
+      // a checkpoint marks the boundary, so later line queries start
+      // within one inserted chunk instead of rescanning from the old
+      // frontier (the 2 GiB paste stall: every visible row's line_start
+      // rescanned gigabytes because the frontier never advanced).
+      checkpoints.push_back(Checkpoint{scanned_line, scanned_byte});
+      scanned_byte += new_len;
+      scanned_line += newlines;
     }
   }
 

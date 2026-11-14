@@ -2408,3 +2408,38 @@ TEST_CASE("G jump on a streamed GiB document is fast") {
   fprintf(stderr, "[G] move_doc_end %lld ms\n", (static_cast<long long>(ms)));
   CHECK(editor.cursor().line() > 0);
 }
+
+TEST_CASE("the line index keeps up with a giant paste") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in
+  std::string content = "head\n";
+  for (std::size_t i = 0; i < (1100u << 20) / 64; ++i)
+    content +=
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_frontier.txt", content);
+  Document doc;
+  doc.open_mapped(blob.file, 64 * 1024);
+  REQUIRE(doc.streaming());
+  Editor editor(doc);
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, doc.byte_length()));
+  CHECK(editor.delete_selection());
+  editor.wait_pending_edits();
+  CHECK(editor.paste_unnamed());
+  while (editor.paste_active())
+    editor.advance_paste();
+  // the paste extended the scanned frontier: queries near the tail are
+  // cheap, and a one-line motion from the top lands on line 1
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto [tail_line, tail_col] = doc.offset_to_line_col(doc.byte_length());
+  const auto tail_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  fprintf(stderr, "[frontier] tail line=%zu col=%zu in %lld ms\n", tail_line,
+          tail_col, (static_cast<long long>(tail_ms)));
+  CHECK(tail_ms < 2500); // -O0 cold walk acceptance
+  CHECK(editor.move_doc_start());
+  CHECK(editor.on_key_action(otter::editor::Key_action::down));
+  CHECK(editor.cursor().line() == 1);
+}

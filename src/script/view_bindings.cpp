@@ -2,6 +2,7 @@
 
 #include "app/app.h"
 #include "command/command.h"
+#include "editor/wrap.h"
 #include "keymap/keymap.h"
 #include "script/binding_support.h"
 #include "script/legacy_bindings.h"
@@ -308,6 +309,64 @@ void View_bindings::bind_all(sol::state &lua) {
       });
   record_api_entry(manifest, "panel.list", "", "table");
 
+  panel.set_function("create", [app](sol::object id_obj, sol::object kind_obj) {
+    return guarded("otter.panel.create", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.panel.create", "no editor session");
+      const auto id = read_string("otter.panel.create", id_obj);
+      if (!id)
+        return false;
+      const auto kind = read_string("otter.panel.create", kind_obj);
+      if (!kind)
+        return false;
+      if (!app->create_panel(*id, *kind)) {
+        // create_panel is quiet on purpose for the hot paths; give Lua one
+        // line explaining the most common rejection reasons.
+        warn_false("otter.panel.create",
+                   "id taken, editor/output singleton, or unknown kind '" +
+                       *kind + "'");
+        return false;
+      }
+      return true;
+    });
+  });
+  record_api_entry(manifest, "panel.create", "id:string, kind:string",
+                   "boolean");
+
+  panel.set_function("destroy", [app](sol::object id_obj) {
+    return guarded("otter.panel.destroy", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.panel.destroy", "no editor session");
+      const auto id = read_string("otter.panel.destroy", id_obj);
+      if (!id)
+        return false;
+      if (!app->destroy_panel(*id)) {
+        warn_false("otter.panel.destroy",
+                   "unknown id or a built-in panel (editor/files/output)");
+        return false;
+      }
+      return true;
+    });
+  });
+  record_api_entry(manifest, "panel.destroy", "id:string", "boolean");
+
+  panel.set_function(
+      "unbind", [app, &engine](sol::object id_obj, sol::object seq_obj) {
+        return guarded("otter.panel.unbind", false, [&]() {
+          ui::Panel *target = panel_for(app, "otter.panel.unbind", id_obj);
+          if (target == nullptr || target->key_layer() == nullptr)
+            return false;
+          auto seq = key::parse_seq(
+              read_string("otter.panel.unbind", seq_obj).value_or(""),
+              &engine.aliases());
+          if (!seq)
+            return warn_false("otter.panel.unbind", key::message(seq.error()));
+          return static_cast<bool>(target->key_layer()->unbind(*seq));
+        });
+      });
+  record_api_entry(manifest, "panel.unbind", "id:string, seq:string",
+                   "boolean");
+
   panel.set_function("kind", [app](sol::object id_obj) -> std::string {
     return guarded("otter.panel.kind", std::string{}, [&]() -> std::string {
       const ui::Panel *target = panel_for(app, "otter.panel.kind", id_obj);
@@ -532,6 +591,132 @@ void View_bindings::bind_all(sol::state &lua) {
                    });
   });
   record_api_entry(manifest, "editor.caret_style", "", "string");
+
+  // -- otter.editor whitespace display ---------------------------------
+  // Defaults are blank (vim 'nolist' / whitespace-mode off): tabs expand to
+  // their tab stops and draw as blanks. A table configures vim-'listchars'
+  // style markers; each marker must occupy exactly one display cell so the
+  // column model stays exact.
+  editor.set_function("set_tab_width", [app](sol::object width) {
+    return guarded("otter.editor.set_tab_width", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.editor.set_tab_width", "no editor session");
+      if (width.get_type() != sol::type::number)
+        return warn_false("otter.editor.set_tab_width",
+                          "set_tab_width needs a number");
+      const double value = width.as<double>();
+      const int columns = static_cast<int>(value);
+      if (static_cast<double>(columns) != value || columns < 1 || columns > 32)
+        return warn_false("otter.editor.set_tab_width",
+                          "tab width must be an integer in 1..32");
+      app->editor_panel().set_tab_width(static_cast<std::uint32_t>(columns));
+      return true;
+    });
+  });
+  record_api_entry(manifest, "editor.set_tab_width", "columns:number",
+                   "boolean");
+
+  editor.set_function("tab_width", [app]() -> int {
+    return guarded("otter.editor.tab_width", 0, [&]() -> int {
+      if (app == nullptr)
+        return 0;
+      return static_cast<int>(app->editor_panel().tab_width());
+    });
+  });
+  record_api_entry(manifest, "editor.tab_width", "", "number");
+
+  // A marker must be one complete UTF-8 code point of width 1: the renderer
+  // reserves exactly one cell for it (a tab's run is marker + spaces to the
+  // stop; trail/space/eol replace one cell).
+  const auto read_marker = [](std::string_view where, sol::object value,
+                              std::string *out) -> bool {
+    if (value.get_type() == sol::type::nil)
+      return true;
+    if (value.get_type() == sol::type::boolean && !value.as<bool>())
+      return true; // false disables that category
+    if (value.get_type() != sol::type::string) {
+      log_.warning("{}: marker must be a string", where);
+      return false;
+    }
+    const std::string text = value.as<std::string>();
+    std::size_t pos = 0;
+    const char32_t cp = editor::next_code_point(text, pos);
+    if (text.empty() || pos != text.size() || editor::column_width(cp) != 1) {
+      log_.warning("{}: marker must be one display column", where);
+      return false;
+    }
+    *out = text;
+    return true;
+  };
+
+  editor.set_function("set_whitespace", [app, read_marker](sol::object spec) {
+    return guarded("otter.editor.set_whitespace", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.editor.set_whitespace", "no editor session");
+      ui::Editor_view::Whitespace whitespace;
+      if (spec.get_type() == sol::type::boolean) {
+        if (spec.as<bool>()) {
+          // vim's 'list' look, updated glyphs: tab, trailing spaces and the
+          // line end; ordinary spaces stay blank.
+          whitespace.tab = "\xE2\x86\x92"; // →
+          whitespace.trail = "\xC2\xB7";   // ·
+          whitespace.eol = "$";
+        }
+      } else if (spec.get_type() == sol::type::table) {
+        const sol::table table = spec.as<sol::table>();
+        for (const auto &entry : table) {
+          if (entry.first.get_type() != sol::type::string) {
+            return warn_false("otter.editor.set_whitespace",
+                              "keys must be strings");
+          }
+          const std::string key = entry.first.as<std::string>();
+          std::string *slot = nullptr;
+          if (key == "tab")
+            slot = &whitespace.tab;
+          else if (key == "trail")
+            slot = &whitespace.trail;
+          else if (key == "eol")
+            slot = &whitespace.eol;
+          else if (key == "space")
+            slot = &whitespace.space;
+          else
+            return warn_false("otter.editor.set_whitespace",
+                              "unknown key '" + key + "'");
+          if (!read_marker("otter.editor.set_whitespace", entry.second, slot))
+            return false;
+        }
+      } else {
+        return warn_false("otter.editor.set_whitespace",
+                          "set_whitespace needs a boolean or a table");
+      }
+      app->editor_panel().set_whitespace(std::move(whitespace));
+      return true;
+    });
+  });
+  record_api_entry(manifest, "editor.set_whitespace", "spec:boolean|table",
+                   "boolean");
+
+  editor.set_function("whitespace", [app, &lua]() -> sol::object {
+    return guarded("otter.editor.whitespace", sol::make_object(lua, false),
+                   [&]() -> sol::object {
+                     if (app == nullptr)
+                       return sol::make_object(lua, false);
+                     const auto &ws = app->editor_panel().whitespace();
+                     if (ws.off())
+                       return sol::make_object(lua, false);
+                     sol::table table = lua.create_table();
+                     if (!ws.tab.empty())
+                       table["tab"] = ws.tab;
+                     if (!ws.trail.empty())
+                       table["trail"] = ws.trail;
+                     if (!ws.eol.empty())
+                       table["eol"] = ws.eol;
+                     if (!ws.space.empty())
+                       table["space"] = ws.space;
+                     return table;
+                   });
+  });
+  record_api_entry(manifest, "editor.whitespace", "", "boolean|table");
 }
 
 } // namespace otter::script

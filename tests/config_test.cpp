@@ -362,6 +362,21 @@ TEST_CASE("command.unregister scrubs the id from every keymap") {
   REQUIRE(g_dummy_env);
   App app;
   otter::test::hide_files_panel(app);
+  // Production arms the mx rows from builtin/default_keys.lua; this test
+  // runs without the builtin load, so bind the rows it asserts against.
+  auto *mx = app.states().find("mx");
+  REQUIRE(mx != nullptr);
+  const auto *mx_next = app.commands().find_by_name("mx_next");
+  const auto *mx_prev = app.commands().find_by_name("mx_prev");
+  REQUIRE(mx_next != nullptr);
+  REQUIRE(mx_prev != nullptr);
+  REQUIRE(
+      mx->keymap.bind(otter::test::seq_of("ctrl-n"), mx_next->id).has_value());
+  REQUIRE(
+      mx->keymap.bind(otter::test::seq_of("ctrl-p"), mx_prev->id).has_value());
+  REQUIRE(
+      mx->keymap.bind(otter::test::seq_of("<up>"), mx_prev->id).has_value());
+
   const std::string path = write_config("unreg", R"lua(
 otter.command.unregister("save_file")
 assert(otter.keymap.lookup("ctrl-x ctrl-s") == nil)
@@ -1665,4 +1680,58 @@ assert(otter.workspace.switch() == true)
         (std::filesystem::path(root) / "sub").lexically_normal());
   CHECK(app.browser_popup_open());
   CHECK(app.states().active_name() == "browser");
+}
+
+TEST_CASE("editor whitespace bindings: blank by default, validated markers") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app, R"lua(
+assert(otter.editor.whitespace() == false)
+assert(otter.editor.set_whitespace(true) == true)
+local ws = otter.editor.whitespace()
+assert(type(ws) == "table")
+assert(ws.tab == "→" and ws.trail == "·" and ws.eol == "$")
+assert(otter.editor.set_whitespace({ tab = "»", trail = false }) == true)
+ws = otter.editor.whitespace()
+assert(ws.tab == "»" and ws.trail == nil and ws.eol == nil)
+-- A marker is exactly one display column; unknown keys and bad shapes are
+-- rejected whole, leaving the previous config in place.
+assert(otter.editor.set_whitespace({ tab = "ab" }) == false)
+assert(otter.editor.set_whitespace({ tab = "界" }) == false)
+assert(otter.editor.set_whitespace({ nope = "x" }) == false)
+assert(otter.editor.set_whitespace(42) == false)
+assert(otter.editor.whitespace().tab == "»")
+assert(otter.editor.set_whitespace(false) == true)
+assert(otter.editor.whitespace() == false)
+
+assert(otter.editor.tab_width() == 4)
+assert(otter.editor.set_tab_width(8) == true)
+assert(otter.editor.tab_width() == 8)
+assert(otter.editor.set_tab_width(0) == false)
+assert(otter.editor.set_tab_width(33) == false)
+assert(otter.editor.set_tab_width(2.5) == false)
+assert(otter.editor.tab_width() == 8)
+)lua");
+  CHECK(app.editor_panel().tab_width() == 8);
+  CHECK(app.editor_panel().whitespace().off());
+}
+
+TEST_CASE("otter.lsp: filenames claim a file ahead of its extension") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  run_lua(app, R"lua(
+otter.lsp.register_server("xmake-lua", {
+  language_id = "lua",
+  filenames = { "xmake.lua" },
+  command = "lua-language-server",
+  args = { "--configpath=/tmp/xmake-luals.lua" },
+})
+assert(otter.lsp.client_for("/p/xmake.lua") == "xmake-lua")
+assert(otter.lsp.client_for("/p/XMAKE.LUA") == "xmake-lua")
+assert(otter.lsp.client_for("/p/init.lua") == "lua-language-server")
+)lua");
+  CHECK(app.lsp().server_for_path("/p/xmake.lua") == "xmake-lua");
+  CHECK(app.lsp().server_for_path("/p/init.lua") == "lua-language-server");
 }

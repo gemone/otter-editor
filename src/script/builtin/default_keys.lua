@@ -1,0 +1,156 @@
+-- The built-in NON-BASE key layers: panel vocabularies (file tree, output)
+-- and the redirect/surface states (M-x, prompt, confirm, fuzzy, browser).
+-- The C++ side registers the surfaces; this file is the single source of
+-- their default keys, so every row is user-configurable: bind after this
+-- file to override, otter.panel.unbind / otter.state.unbind to remove.
+-- OTTER_NO_PLUGIN skips this file entirely; the barebones fallback then
+-- re-arms the same rows from src/keymap/default_bindings.h (tests).
+
+-- -- file tree (the list vocabulary) ---------------------------------------
+otter.panel.bind("files", {
+  "j", "list_next",
+  "<down>", "list_next",
+  "k", "list_prev",
+  "<up>", "list_prev",
+  "h", "list_collapse",
+  "<left>", "list_collapse",
+  "l", "list_expand",
+  "<right>", "list_expand",
+  "<ret>", "list_activate",
+  "<esc>", "focus_editor",
+  "<wheel-up>", "list_scroll_up",
+  "<wheel-down>", "list_scroll_down",
+  -- file operations on the selected row
+  "a", "file_new",
+  "A", "file_new_dir",
+  "d", "file_delete",
+  "<f2>", "file_rename",
+  "c", "file_copy",
+  "m", "file_move",
+})
+
+-- -- output (the log view) -------------------------------------------------
+otter.panel.bind("output", {
+  "j", "output_scroll_down",
+  "<down>", "output_scroll_down",
+  "<wheel-down>", "output_scroll_down",
+  "k", "output_scroll_up",
+  "<up>", "output_scroll_up",
+  "<wheel-up>", "output_scroll_up",
+  "g", { g = "output_scroll_top" },
+  "G", "output_scroll_bottom",
+  "<esc>", "focus_editor",
+})
+
+-- -- mx: the echo line speaks the SAME vocabulary as base ------------------
+otter.state.keys("mx", {
+  ["<up>"] = "mx_prev",
+  ["<down>"] = "mx_next",
+  ["<wheel-up>"] = "mx_prev",
+  ["<wheel-down>"] = "mx_next",
+  ["ctrl-n"] = "mx_next",
+  ["ctrl-p"] = "mx_prev",
+  ["<ret>"] = "mx_confirm",
+  ["<esc>"] = "mx_cancel",
+  ["ctrl-g"] = "mx_cancel",
+  ["<bspc>"] = "mx_backspace",
+  ["<del>"] = "mx_delete",
+  ["ctrl-d"] = "mx_delete",
+  ["ctrl-k"] = "mx_kill_to_end",
+  ["<left>"] = "mx_left",
+  ["<right>"] = "mx_right",
+  ["ctrl-f"] = "mx_right",
+  ["ctrl-b"] = "mx_left",
+  ["<home>"] = "mx_home",
+  ["<end>"] = "mx_end",
+  ["ctrl-a"] = "mx_home",
+  ["ctrl-e"] = "mx_end",
+})
+
+-- -- prompt: the same echo-line editing vocabulary -------------------------
+otter.state.keys("prompt", {
+  ["<ret>"] = "prompt_submit",
+  ["<esc>"] = "prompt_cancel",
+  ["ctrl-g"] = "prompt_cancel",
+  ["<bspc>"] = "prompt_backspace",
+  ["<del>"] = "prompt_delete",
+  ["ctrl-d"] = "prompt_delete",
+  ["ctrl-k"] = "prompt_kill_to_end",
+  ["<left>"] = "prompt_left",
+  ["<right>"] = "prompt_right",
+  ["ctrl-f"] = "prompt_right",
+  ["ctrl-b"] = "prompt_left",
+  ["<home>"] = "prompt_home",
+  ["<end>"] = "prompt_end",
+  ["ctrl-a"] = "prompt_home",
+  ["ctrl-e"] = "prompt_end",
+  ["<up>"] = "prompt_history_prev",
+  ["<down>"] = "prompt_history_next",
+  ["ctrl-p"] = "prompt_history_prev",
+  ["ctrl-n"] = "prompt_history_next",
+})
+
+-- -- confirm: y/Y accept, n/N decline, Enter takes the default -------------
+otter.state.keys("confirm", {
+  ["y"] = "confirm_yes",
+  ["Y"] = "confirm_yes",
+  ["n"] = "confirm_no",
+  ["N"] = "confirm_no",
+  ["<ret>"] = "confirm_accept",
+  ["<esc>"] = "confirm_no",
+  ["ctrl-g"] = "confirm_no",
+})
+
+-- -- fuzzy: echo-line vocabulary plus result navigation --------------------
+otter.state.keys("fuzzy", {
+  ["<up>"] = "fuzzy_prev",
+  ["<down>"] = "fuzzy_next",
+  ["<wheel-up>"] = "fuzzy_prev",
+  ["<wheel-down>"] = "fuzzy_next",
+  ["ctrl-n"] = "fuzzy_next",
+  ["ctrl-p"] = "fuzzy_prev",
+  ["<ret>"] = "fuzzy_accept",
+  ["<esc>"] = "fuzzy_cancel",
+  ["ctrl-g"] = "fuzzy_cancel",
+  ["<bspc>"] = "fuzzy_backspace",
+  ["<del>"] = "fuzzy_delete",
+  ["ctrl-d"] = "fuzzy_delete",
+  ["ctrl-k"] = "fuzzy_kill_to_end",
+  ["<left>"] = "fuzzy_left",
+  ["<right>"] = "fuzzy_right",
+  ["ctrl-f"] = "fuzzy_right",
+  ["ctrl-b"] = "fuzzy_left",
+  ["<home>"] = "fuzzy_home",
+  ["<end>"] = "fuzzy_end",
+  ["ctrl-a"] = "fuzzy_home",
+  ["ctrl-e"] = "fuzzy_end",
+})
+
+-- -- browser: the file manager (C-x C-f / C-x C-d) --------------------------
+otter.state.keys("browser", {
+  ["<up>"] = "browser_prev",
+  ["<down>"] = "browser_next",
+  ["<wheel-up>"] = "browser_prev",
+  ["<wheel-down>"] = "browser_next",
+  ["ctrl-n"] = "browser_next",
+  ["ctrl-p"] = "browser_prev",
+  ["<ret>"] = "browser_accept",
+  ["ctrl-<ret>"] = "browser_choose",
+  ["<esc>"] = "browser_cancel",
+  ["ctrl-g"] = "browser_cancel",
+  ["<bspc>"] = "browser_backspace",
+  ["<del>"] = "browser_delete",
+  ["ctrl-d"] = "browser_delete",
+  ["ctrl-k"] = "browser_kill_to_end",
+  ["<left>"] = "browser_left",
+  ["<right>"] = "browser_right",
+  ["ctrl-f"] = "browser_right",
+  ["ctrl-b"] = "browser_left",
+  ["<home>"] = "browser_home",
+  ["<end>"] = "browser_end",
+  ["ctrl-a"] = "browser_home",
+  ["ctrl-e"] = "browser_end",
+  -- C-u (or Alt-Up) is the explicit parent-directory hop.
+  ["ctrl-u"] = "browser_up",
+  ["alt-<up>"] = "browser_up",
+})

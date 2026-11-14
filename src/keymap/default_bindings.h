@@ -162,6 +162,10 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"prompt", "<end>", "prompt_end"},
     {"prompt", "ctrl-a", "prompt_home"},
     {"prompt", "ctrl-e", "prompt_end"},
+    {"prompt", "<up>", "prompt_history_prev"},
+    {"prompt", "<down>", "prompt_history_next"},
+    {"prompt", "ctrl-p", "prompt_history_prev"},
+    {"prompt", "ctrl-n", "prompt_history_next"},
 
     // ---- confirm: y/Y accept, n/N decline, Enter takes the default ---------
     // [y/N] (the delete confirmation) needs an explicit y; Enter declines.

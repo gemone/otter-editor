@@ -139,6 +139,8 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       resolve_color(styles, "line.number.current", kLineNoCurFg);
   const render::Color separator_fg =
       resolve_color(styles, "panel.separator", kSeparator);
+  const render::Color search_bg =
+      resolve_color(styles, "search.match", kSearchMatchBg);
   scrollbar_track_ = resolve_color(styles, "scrollbar.track", separator_fg);
   scrollbar_thumb_ = resolve_color(styles, "scrollbar.thumb", kLineNoFg);
 
@@ -206,6 +208,18 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       backend.draw_text(
           rect.x + gutter_width_ - kGutterPad - number_w, y, number,
           row.line == caret_line ? line_number_current_fg : line_number_fg);
+    }
+
+    // Search matches first (solid mark style): the current match is also
+    // the selection, which paints over it and stays visually distinct.
+    for (const Search_range &match : search_highlights_) {
+      if (match.second <= row_ls || match.first >= row_le)
+        continue;
+      const std::size_t cs = std::max(match.first, row_ls) - row_ls;
+      const std::size_t ce = std::min(match.second, row_le) - row_ls;
+      const float x0 = text_left_ + backend.measure_text(drawn(0, cs));
+      const float x1 = x0 + backend.measure_text(drawn(cs, ce));
+      backend.draw_rect(x0, y, x1 - x0, line_h, search_bg);
     }
 
     // selection background under the text; the trailing '\n' of a full-line
@@ -571,6 +585,10 @@ void Editor_view::drop_all() {
   scrollbar_content_columns_ = 0;
   dragging_axis_ = Scroll_axis::none;
   sync_viewport();
+}
+
+void Editor_view::set_search_highlights(std::vector<Search_range> ranges) {
+  search_highlights_ = std::move(ranges);
 }
 
 void Editor_view::set_whitespace(Whitespace whitespace) {

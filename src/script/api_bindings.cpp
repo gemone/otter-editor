@@ -3,12 +3,14 @@
 #include "script/buffer_bindings.h"
 #include "script/doc_usertype.h"
 #include "script/editor_bindings.h"
+#include "script/history_bindings.h"
 #include "script/hook_bindings.h"
 #include "script/language_bindings.h"
 #include "script/legacy_bindings.h"
 #include "script/misc_bindings.h"
 #include "script/property_bindings.h"
 #include "script/rule_bindings.h"
+#include "script/search_bindings.h"
 #include "script/ts_bindings.h"
 #include "script/view_bindings.h"
 #include "script/workspace_bindings.h"
@@ -36,6 +38,8 @@ void ApiBindings::bind_all(LuaState &state) {
   Misc_bindings(engine_, &manifest_).bind_all(lua);
   View_bindings(engine_, &manifest_).bind_all(lua);
   Workspace_bindings(engine_, &manifest_).bind_all(lua);
+  History_bindings(engine_, &manifest_).bind_all(lua);
+  Search_bindings(engine_, &manifest_).bind_all(lua);
   Legacy_bindings(engine_, &manifest_).bind_all(lua);
 }
 

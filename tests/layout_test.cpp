@@ -312,3 +312,50 @@ TEST_CASE("separators: a single-child parent still recurses into its child") {
   CHECK(seams[0].w == 400.0f);
   CHECK(seams[0].h == 1.0f);
 }
+
+TEST_CASE("seam_at finds the boundary and reports both sides") {
+  Layout_node tree = Layout_node::split(
+      Split_direction::row, {leaf("files", 1.0f), leaf("editor", 1.0f)});
+  Layout_node::Seam_hit hit;
+  REQUIRE(tree.seam_at({0.0f, 0.0f, 400.0f, 100.0f}, all_visible, 200.0f, 50.0f,
+                       3.0f, hit));
+  CHECK(hit.split == &tree);
+  CHECK(hit.before_index == 0);
+  CHECK(hit.after_index == 1);
+  CHECK(hit.before.w == 200.0f);
+  CHECK(hit.after.x == 200.0f);
+  CHECK_FALSE(tree.seam_at({0.0f, 0.0f, 400.0f, 100.0f}, all_visible, 100.0f,
+                           50.0f, 3.0f, hit));
+}
+
+TEST_CASE("dragging a seam reweights only the pair") {
+  Layout_node tree =
+      Layout_node::split(Split_direction::row,
+                         {leaf("a", 1.0f), leaf("b", 1.0f), leaf("c", 1.0f)});
+  Layout_node::Seam_hit hit;
+  REQUIRE(tree.seam_at({0.0f, 0.0f, 300.0f, 100.0f}, all_visible, 100.0f, 50.0f,
+                       3.0f, hit));
+  CHECK(hit.before_index == 0);
+  CHECK(hit.after_index == 1);
+  REQUIRE(
+      tree.set_pair_weights(hit.before_index, hit.after_index, 2.0f * 0.7f));
+  std::unordered_map<std::string, Rect> rects;
+  tree.compute_rects({0.0f, 0.0f, 300.0f, 100.0f}, all_visible, rects);
+  CHECK(rect_of(rects, "a").w == 140.0f);
+  CHECK(rect_of(rects, "b").w == 60.0f);
+  CHECK(rect_of(rects, "c").w == 100.0f);
+}
+
+TEST_CASE("seam_at reaches seams inside a nested split") {
+  Layout_node tree = Layout_node::split(
+      Split_direction::row,
+      {leaf("files", 1.0f),
+       Layout_node::split(Split_direction::column,
+                          {leaf("top", 1.0f), leaf("bottom", 1.0f)})});
+  Layout_node::Seam_hit hit;
+  REQUIRE(tree.seam_at({0.0f, 0.0f, 400.0f, 200.0f}, all_visible, 300.0f,
+                       100.0f, 3.0f, hit));
+  CHECK(hit.before_index == 0);
+  CHECK(hit.after_index == 1);
+  CHECK(hit.before.h == 100.0f);
+}

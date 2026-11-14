@@ -29,6 +29,7 @@ otter.event = {}
 otter.file = {}
 otter.filetree = {}
 otter.fuzzy = {}
+otter.history = {}
 otter.hook = {}
 otter.key = {}
 otter.keymap = {}
@@ -43,6 +44,7 @@ otter.panel = {}
 otter.plugin = {}
 otter.properties = {}
 otter.rules = {}
+otter.search = {}
 otter.slot = {}
 otter.state = {}
 otter.time = {}
@@ -181,6 +183,24 @@ function otter.editor.set_wrap(enabled) end
 ---Whether soft wrap is on.
 ---@return boolean
 function otter.editor.wrap() end
+
+---Tab stop width in columns (1..32).
+---@param columns integer
+---@return boolean
+function otter.editor.set_tab_width(columns) end
+
+---@return integer
+function otter.editor.tab_width() end
+
+---Whitespace markers: false (off), true (vim 'list' glyphs) or a table
+---{tab, trail, eol, space} of one-cell strings.
+---@param spec boolean|{tab:string?,trail:string?,eol:string?,space:string?}
+---@return boolean
+function otter.editor.set_whitespace(spec) end
+
+---Current marker table, or false when whitespace display is off.
+---@return false|{tab:string?,trail:string?,eol:string?,space:string?}
+function otter.editor.whitespace() end
 
 ---Set the caret shape drawn by the editor view: "bar" (default), "block"
 ---or "underline". Modal configs usually flip it from a state's on_enter.
@@ -398,6 +418,94 @@ function otter.output.scroll_to_top() end
 ---@return boolean
 function otter.output.scroll_to_bottom() end
 
+-- otter.search: document-search settings (regex mode and PCRE2 timeout).
+
+---Enable/disable PCRE2 regular-expression search for the document.
+---@param enabled boolean
+---@return boolean
+function otter.search.set_regex(enabled) end
+
+---@return boolean
+function otter.search.regex() end
+
+---Wall-clock timeout for one regex search (1..10000 ms, default 100).
+---@param milliseconds integer
+---@return boolean
+function otter.search.set_timeout(milliseconds) end
+
+---@return integer
+function otter.search.timeout() end
+
+-- otter.history: navigation timeline, recent files, command/search/replace
+-- recency logs. Undo history is not exposed here. Files live under the
+-- platform data directory; a corrupt/missing file loads as empty.
+
+---Navigation entries in order, oldest first, plus the current cursor.
+---@return {cursor: integer, items: {path: string, line: integer, character: integer}[]}
+function otter.history.nav.list() end
+
+---Recent search queries, newest first.
+---@param limit integer?
+---@return string[]
+function otter.history.search.recent(limit) end
+
+---Recent search/replace pairs, newest first.
+---@param limit integer?
+---@return {find: string, replace: string}[]
+function otter.history.replace.recent(limit) end
+
+---Recently executed M-x command names, newest first.
+---@param limit integer?
+---@return string[]
+function otter.history.command.recent(limit) end
+
+---Recent files, newest first.
+---@param limit integer?
+---@return {path: string, last_opened_unix: integer}[]
+function otter.history.recent.files(limit) end
+
+---Create a panel with a built-in kind ("filetree", "output", "placeholder").
+---The panel starts unplaced (invisible): reference its id in
+---otter.layout.set to place it. "editor" is a singleton and always fails.
+---@param id string
+---@param kind string
+---@return boolean
+function otter.panel.create(id, kind) end
+
+---Remove one binding from a panel's key layer (default_keys.lua rows are
+---user-removable this way).
+---@param id string
+---@param seq string
+---@return boolean
+function otter.panel.unbind(id, seq) end
+
+---Destroy a panel created with otter.panel.create (built-ins are protected).
+---@param id string
+---@return boolean
+function otter.panel.destroy(id) end
+
+---Open recent entry `index` (0 = newest) through the unsaved guard.
+---@param index integer
+---@return boolean
+function otter.history.recent.open(index) end
+
+function otter.history.clear_nav() end
+function otter.history.clear_command() end
+function otter.history.clear_search() end
+function otter.history.clear_replace() end
+function otter.history.clear_recent() end
+
+---@param size integer
+function otter.history.set_nav_max_size(size) end
+---@param size integer
+function otter.history.set_command_max_size(size) end
+---@param size integer
+function otter.history.set_search_max_size(size) end
+---@param size integer
+function otter.history.set_replace_max_size(size) end
+---@param size integer
+function otter.history.set_recent_max_size(size) end
+
 -- otter.fuzzy: the background file index.
 
 ---Rank a query against the published index. Returns {path = string,
@@ -601,10 +709,13 @@ function otter.log.error(message) end
 function otter.log.debug(message) end
 
 -- otter.lsp: language servers (built-ins: clangd, pyright,
--- rust-analyzer, lua-language-server) and diagnostics.
+-- rust-analyzer, lua-language-server) and diagnostics. `extensions` match
+-- by suffix; `filenames` are exact basenames and `patterns` glob paths
+-- ("xmake/**", "*.gen.lua"); both outrank extension matching, filenames
+-- first.
 
 ---@param name string
----@param spec table -- {language_id = string?, command = string?, extensions = {".x"}, args = {"--x"}?}
+---@param spec table -- {language_id?, command?, extensions = {".x"}?, filenames = {"xmake.lua"}?, patterns = {"xmake/**"}?, args = {"--x"}?}
 function otter.lsp.register_server(name, spec) end
 
 ---The server handling a path, nil when none matches.

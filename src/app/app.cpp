@@ -3,6 +3,7 @@
 #include "editor/wrap.h"
 #include "file/operations.h"
 #include "history/blake3.h"
+#include "history/linear_history.h"
 #include "history/paths.h"
 #include "history/transaction.h"
 #include "keymap/default_bindings.h"
@@ -20,6 +21,8 @@
 #include "ui/file_tree_view.h"
 #include "ui/metrics.h"
 #include "ui/output_view.h"
+#include "ui/placeholder_view.h"
+#include <cstdio>
 
 #include <algorithm>
 #include <cctype>
@@ -308,8 +311,12 @@ App::App() {
   // included) and hands the keyboard to the editor only on success; a
   // directory toggles inside the widget and never reaches here. The same
   // body backs otter.filetree.open.
-  file_tree_view_->set_activate(
-      [this](const std::filesystem::path &path) { return open_path(path); });
+  file_tree_view_->set_activate([this](const std::filesystem::path &path) {
+    tree_click_open_ = true;
+    const bool opened = open_path(path);
+    tree_click_open_ = false;
+    return opened;
+  });
   // The editor body is a view over the state App keeps: doc_, editor_ and
   // viewport_ are already constructed by member order.
   auto editor_view =
@@ -475,6 +482,7 @@ int startup_failed(const sdl::Error &error) {
 int App::run() {
   if (sdl_startup_error_)
     return startup_failed(*sdl_startup_error_);
+  load_linear_history();
 
   auto window = sdl::Window::create("Otter", kWindowWidth, kWindowHeight);
   if (!window)
@@ -527,6 +535,12 @@ int App::run() {
     editor_view_->on_document_change(c);
     syntax_.consume(c, doc_);
     lsp_.on_document_changed(doc_);
+    // Refresh synchronously so a highlight shown in this frame always
+    // matches the bytes just written (the timer path alone would leave one
+    // stale frame, and a quit directly after an edit none at all). Above a
+    // few MB the scan moves to the timer path: a highlight may lag one
+    // frame, but typing stays responsive.
+    live_cache_.reset();
     // The mergeable edit hook (ruling 4): no arguments, once per frame.
     if (script_)
       script_->hooks().queue("on_text_change");
@@ -549,6 +563,7 @@ int App::run() {
   // keeps that order). The OTTER_NO_PLUGIN / OTTER_NO_CONFIG escapes
   // and the OTTER_CONFIG override are read inside.
   if (script_ && script_->loader() != nullptr) {
+    const std::size_t lsp_generation = lsp_.config_generation();
     std::string builtin_dir;
     if (auto base = sdl::base_path())
       builtin_dir = *base;
@@ -559,6 +574,12 @@ int App::run() {
     // against an empty pending table; re-evaluate it (and any document
     // opened through the App earlier) now that plugins are known.
     script_->notify_open_documents();
+    // The startup file also attached its LSP client before init.lua could
+    // register or replace a server. Reattach only when a registration
+    // actually happened: this is what lets a filename-specific entry (say
+    // xmake.lua) apply to `otter xmake.lua` on the command line.
+    if (session_.has_path() && lsp_.config_generation() != lsp_generation)
+      lsp_.restart(doc_, session_.path());
   }
   // Re-apply the startup theme AFTER the load sequence: the config may
   // register on_theme_changed, and the re-application is idempotent —
@@ -628,6 +649,7 @@ int App::run() {
       draw();
   }
 
+  flush_linear_history(); // the debounce must not drop the tail on quit
   return 0;
 }
 
@@ -687,6 +709,9 @@ bool App::load_file(const std::string &path) {
   if (script_)
     script_->on_document_closed(doc_);
   history_deferred_dir_.clear();
+  search_query_.reset();
+  live_cache_.reset();
+  search_highlights_dirty_ = true;
 
   if (stream_open) {
     session_.adopt(path);
@@ -781,6 +806,7 @@ bool App::load_file(const std::string &path) {
   // registration, if any). The session adopted the path above on both the
   // heap and the streaming open path.
   retarget_watch(path);
+  note_recent_file(path);
   update_title();
   return true;
 }
@@ -799,8 +825,14 @@ bool App::open_path(const std::filesystem::path &path) {
   }
   if (!load_file(name))
     return false;
-  if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
-    focus_manager_.set_focus(editor->id());
+  // A tree CLICK opens the file but keeps the tree focused (the user is
+  // browsing; the next click or wheel must stay in the panel). Every other
+  // activation path (fuzzy, file ops, open_recent) hands the keyboard back.
+  if (!tree_click_open_) {
+    if (ui::Panel *editor =
+            focus_manager_.find_by_kind(ui::Widget_kind::editor))
+      focus_manager_.set_focus(editor->id());
+  }
   return true;
 }
 
@@ -2335,6 +2367,18 @@ void App::draw() {
     else
       panel->render(*backend_, panel->rect(), chrome);
   }
+  if (search_highlights_dirty_)
+    refresh_search_highlights();
+  // The focused non-editor panel paints a 2px accent on its top edge: the
+  // visible half of click-to-focus (the keyboard follows it too).
+  if (ui::Panel *focused = focus_manager_.focus();
+      focused != nullptr && focused != editor_container_ &&
+      focused->visible() && !focused->rect().empty()) {
+    const ui::Rect &rect = focused->rect();
+    backend_->draw_rect(rect.x, rect.y, rect.w, 2.0f,
+                        ui::resolve_color(&applied_theme_.styles, "panel.focus",
+                                          ui::kPanelFocusAccent));
+  }
   // Panel seams paint AFTER the panels (so no panel overpaints them) and
   // BEFORE the status bar and overlays (which stay on top). Every 1px seam in
   // a frame shares panel.separator.
@@ -2611,12 +2655,9 @@ void App::lsp_goto_definition() {
           status_notice_ = "No definition found";
           return;
         }
-        // Remember where the jump started so alt-left can come back.
-        if (session_.has_path()) {
-          nav_back_.push_back(Nav_point{
-              session_.path(),
-              lsp::to_lsp_position(doc_, editor_.cursor().byte_offset(doc_))});
-        }
+        // Remember where the jump started so ctrl-o / alt-left can come
+        // back and ctrl-i can go forward.
+        record_nav_point();
         // Servers may spell the same file's URI differently (Windows 8.3
         // vs long paths): compare canonical files, not strings, so a
         // same-file jump never reloads the buffer through load_file.
@@ -2630,6 +2671,7 @@ void App::lsp_goto_definition() {
         if (same_file) {
           editor_.select_range(lsp::from_lsp_position(doc_, start),
                                lsp::from_lsp_position(doc_, end));
+          record_nav_point();
           lsp_ui_dirty_ = true;
           return;
         }
@@ -2643,19 +2685,547 @@ void App::lsp_goto_definition() {
       std::chrono::seconds(5));
 }
 
-void App::lsp_nav_back() {
-  if (nav_back_.empty()) {
-    status_notice_ = "No earlier jump position";
-    return;
-  }
-  const Nav_point point = nav_back_.back();
-  nav_back_.pop_back();
+void App::apply_nav_point(const history::NavEntry &point, bool via_nav) {
+  const lsp::Position position{point.line, point.character};
   if (session_.has_path() && point.path == session_.path()) {
-    const std::size_t byte = lsp::from_lsp_position(doc_, point.position);
+    const std::size_t byte = lsp::from_lsp_position(doc_, position);
     editor_.select_range(byte, byte);
     return;
   }
-  pending_jump_ = Pending_jump{point.path, point.position};
+  pending_jump_ = Pending_jump{point.path, position, via_nav};
+}
+
+void App::nav_back() {
+  const history::NavEntry *point = nav_.back();
+  if (point == nullptr) {
+    status_notice_ = "No earlier jump position";
+    return;
+  }
+  apply_nav_point(*point, /*via_nav=*/true);
+  linear_history_dirty_ = true;
+}
+
+void App::nav_forward() {
+  const history::NavEntry *point = nav_.forward();
+  if (point == nullptr) {
+    status_notice_ = "No later jump position";
+    return;
+  }
+  apply_nav_point(*point, /*via_nav=*/true);
+  linear_history_dirty_ = true;
+}
+
+void App::notify_prompt_change() {
+  if (prompt_ && prompt_->change)
+    prompt_->change(prompt_->buffer);
+}
+
+void App::record_nav_point() {
+  record_nav_point_at(editor_.cursor().byte_offset(doc_));
+}
+
+void App::record_nav_point_at(std::size_t byte) {
+  if (!session_.has_path())
+    return;
+  const lsp::Position from = lsp::to_lsp_position(doc_, byte);
+  nav_.push(history::NavEntry{session_.path(), from.line, from.character});
+  linear_history_dirty_ = true;
+}
+
+// The shared tail of every search command: surface any engine problem, then
+// land the selection on the match nearest `from` (wrapping). Returns false
+// when nothing was selected — the caller decides its own fallback notice.
+// `record_jump` writes the nav-timeline pair for a fresh '/' jump; incremental
+// typing and n/N are plain motion and leave the timeline alone.
+bool App::locate_and_select_match(std::size_t from, bool forward,
+                                  bool record_jump) {
+  const std::vector<editor::Search_match> &matches = search_matches();
+  if (note_search_problem())
+    return false;
+  if (matches.empty()) {
+    status_notice_ = "No matches: " + *search_query_;
+    return false;
+  }
+  const std::optional<std::size_t> index =
+      editor::next_match_index(matches, from, forward);
+  if (!index)
+    return false;
+  if (record_jump)
+    record_nav_point_at(from); // '/' is a jump entry; n/N are plain motion
+  select_search_match(matches[*index]);
+  if (record_jump)
+    record_nav_point(); // the landing point closes the pair
+  note_search_result(*index, matches.size());
+  return true;
+}
+
+void App::live_search(const std::string &query) {
+  search_highlights_dirty_ = true;
+  if (query.empty()) {
+    search_query_.reset();
+    refresh_search_highlights();
+    const std::size_t origin = std::min(search_origin_, doc_.byte_length());
+    editor_.select_range(origin, origin);
+    return;
+  }
+  search_query_ = query;
+  search_highlights_dirty_ = true;
+  std::vector<editor::Search_match> narrowed;
+  // Prefix narrowing assumes every match of the longer query contains the
+  // shorter query at the same start AND is a non-overlapping greedy match.
+  // Whole-word breaks the first part (a longer word can extend past the old
+  // boundary, where the shorter query was not a word match), and regex has
+  // no such containment at all — both always take the full scan.
+  const bool can_narrow =
+      !search_regex_ && !search_whole_word_ && live_cache_.has_value() &&
+      query.size() >= live_cache_->query.size() &&
+      query.compare(0, live_cache_->query.size(), live_cache_->query) == 0;
+  if (can_narrow) {
+    const std::size_t length = doc_.byte_length();
+    const auto &cached = live_cache_->matches;
+    narrowed.reserve(cached.size());
+    if (!cached.empty()) {
+      // One contiguous fetch covers every candidate: per-byte rope descents
+      // would cost more than the windowed scan this path exists to avoid.
+      const std::size_t lo = cached.front().start;
+      // The span must cover the EXTENDED match length from every candidate
+      // start — the old match end is one byte short once the query grows.
+      const std::size_t hi =
+          std::min(cached.back().start + query.size(), length);
+      const std::string span = doc_.text_in_range(lo, hi);
+      const bool case_sensitive = editor::has_upper_ascii(query);
+      std::size_t previous_end = 0; // keep the list non-overlapping
+      for (const editor::Search_match &match : cached) {
+        const std::size_t end = match.start + query.size();
+        if (match.start < previous_end || end > length)
+          continue;
+        bool equal = true;
+        for (std::size_t i = 0; i < query.size(); ++i) {
+          if (!editor::chars_equal(span[match.start - lo + i], query[i],
+                                   case_sensitive)) {
+            equal = false;
+            break;
+          }
+        }
+        if (equal) {
+          narrowed.push_back({match.start, end});
+          previous_end = end;
+        }
+      }
+    }
+    live_cache_ = Live_search_cache{query, std::move(narrowed)};
+  } else {
+    static_cast<void>(search_matches()); // computes and fills the memo cache
+  }
+  refresh_search_highlights();
+  // Incremental typing is motion, not a jump: no nav recording.
+  locate_and_select_match(search_origin_, /*forward=*/true,
+                          /*record_jump=*/false);
+}
+
+void App::select_search_match(const editor::Search_match &match) {
+  editor_.select_range(match.start, match.end);
+}
+
+void App::refresh_search_highlights() {
+  search_highlights_dirty_ = false;
+  if (editor_view_ == nullptr)
+    return;
+  std::vector<ui::Editor_view::Search_range> ranges;
+  if (search_query_) {
+    const std::vector<editor::Search_match> &matches = search_matches();
+    constexpr std::size_t kMaxHighlights = 10000;
+    ranges.reserve(std::min(matches.size(), kMaxHighlights));
+    for (std::size_t i = 0; i < matches.size() && i < kMaxHighlights; ++i)
+      ranges.push_back({matches[i].start, matches[i].end});
+  }
+  editor_view_->set_search_highlights(std::move(ranges));
+}
+
+void App::note_search_result(std::size_t index, std::size_t count) {
+  status_notice_ = std::to_string(index + 1) + "/" + std::to_string(count) +
+                   ": " + *search_query_;
+}
+
+const std::vector<editor::Search_match> &App::search_matches() const {
+  search_error_.clear();
+  search_timed_out_ = false;
+  static const std::vector<editor::Search_match> kEmpty;
+  if (!search_query_)
+    return kEmpty;
+  // Memo: the change listener, load_file and the mode toggles reset the
+  // cache, so a query match here always means the document is unchanged
+  // since the last scan. Failed scans (bad regex, timeout) are NOT cached —
+  // the problem flags must recompute on every call.
+  if (live_cache_ && live_cache_->query == *search_query_)
+    return live_cache_->matches;
+  const std::size_t length = doc_.byte_length();
+  std::vector<editor::Search_match> matches;
+  if (!search_regex_)
+    matches = literal_search_matches();
+  else {
+    const std::string text = doc_.text_in_range(0, length);
+    editor::Regex_result result = editor::find_all_regex(
+        text, *search_query_, editor::has_upper_ascii(*search_query_),
+        search_whole_word_, std::chrono::milliseconds(search_timeout_ms_));
+    search_error_ = std::move(result.error);
+    search_timed_out_ = result.timed_out;
+    matches = std::move(result.matches);
+  }
+  if (search_error_.empty() && !search_timed_out_) {
+    live_cache_ = Live_search_cache{*search_query_, std::move(matches)};
+    return live_cache_->matches;
+  }
+  return kEmpty;
+}
+
+std::vector<editor::Search_match> App::literal_search_matches() const {
+  const std::size_t length = doc_.byte_length();
+  const std::string &query = *search_query_;
+  const std::size_t query_length = std::max<std::size_t>(query.size(), 1);
+  constexpr std::size_t kWindow = 1u << 20; // 1 MiB scan window
+  std::vector<editor::Search_match> out;
+  for (std::size_t window_start = 0; window_start < length;
+       window_start += kWindow) {
+    const std::size_t window_end = std::min(window_start + kWindow, length);
+    // One query length of context on each side: every kept match's word
+    // boundaries live inside the chunk.
+    const std::size_t chunk_start =
+        window_start > query_length ? window_start - query_length : 0;
+    const std::size_t chunk_end = std::min(window_end + query_length, length);
+    const std::string chunk = doc_.text_in_range(chunk_start, chunk_end);
+    const auto local = editor::find_all(
+        chunk, query, editor::has_upper_ascii(query), search_whole_word_);
+    for (const editor::Search_match &match : local) {
+      const std::size_t start = chunk_start + match.start;
+      const std::size_t end = chunk_start + match.end;
+      // Straddling occurrences belong to the window that contains them
+      // fully; keeping only these makes the windows duplicate-free.
+      if (start < window_start || end > window_end)
+        continue;
+      out.push_back({start, end});
+    }
+  }
+  return out;
+}
+
+bool App::note_search_problem() {
+  if (!search_error_.empty()) {
+    status_notice_ = search_error_;
+    return true;
+  }
+  if (search_timed_out_) {
+    status_notice_ =
+        "Search timed out after " + std::to_string(search_timeout_ms_) + " ms";
+    return true;
+  }
+  return false;
+}
+
+void App::toggle_whole_word_search() {
+  search_whole_word_ = !search_whole_word_;
+  live_cache_.reset();
+  refresh_search_highlights();
+  if (!search_query_) {
+    status_notice_ =
+        search_whole_word_ ? "Whole-word search: on" : "Whole-word search: off";
+    return;
+  }
+  // Re-run the active query from the caret with the new boundary rule; this
+  // is a view refresh, not a new history entry.
+  static_cast<void>(locate_and_select_match(editor_.cursor().byte_offset(doc_),
+                                            /*forward=*/true));
+}
+
+void App::clear_search() {
+  search_query_.reset();
+  live_cache_.reset();
+  refresh_search_highlights();
+}
+
+void App::toggle_regex_search() {
+  search_regex_ = !search_regex_;
+  live_cache_.reset();
+  refresh_search_highlights();
+  if (!search_query_) {
+    status_notice_ = search_regex_ ? "Regex search: on" : "Regex search: off";
+    return;
+  }
+  // Re-run the active query with the new engine from the caret.
+  static_cast<void>(locate_and_select_match(editor_.cursor().byte_offset(doc_),
+                                            /*forward=*/true));
+}
+
+void App::apply_search(std::string query) {
+  search_highlights_dirty_ = true;
+  last_search_query_ = query;
+  if (query.empty()) {
+    search_query_.reset();
+    refresh_search_highlights();
+    return;
+  }
+  search_query_ = query;
+  search_history_.touch(query);
+  linear_history_dirty_ = true;
+  // The memo cache already holds what the last keystroke scanned; the jump
+  // pair goes into the nav timeline around the selection.
+  locate_and_select_match(std::min(search_origin_, doc_.byte_length()),
+                          /*forward=*/true, /*record_jump=*/true);
+}
+
+void App::open_search_prompt() {
+  Prompt prompt;
+  prompt.title = "Search:";
+  live_cache_.reset();
+  for (const std::string *query : search_history_.recent(50))
+    prompt.history.push_back(*query);
+  prompt.buffer = last_search_query_;
+  prompt.caret = prompt.buffer.size();
+  search_origin_ = editor_.cursor().byte_offset(doc_);
+  prompt.change = [this](const std::string &text) { live_search(text); };
+  prompt.cancel = [this] {
+    const std::size_t origin = std::min(search_origin_, doc_.byte_length());
+    editor_.select_range(origin, origin);
+    search_query_.reset();
+    live_cache_.reset();
+    refresh_search_highlights();
+  };
+  prompt.submit = [this](const std::string &text) { apply_search(text); };
+  open_prompt(std::move(prompt));
+}
+
+void App::search_move(bool forward) {
+  if (!search_query_) {
+    status_notice_ = "No active search";
+    return;
+  }
+  const auto [first, second] = editor_.selections().front().range(doc_);
+  // Forward starts after the current match (or caret); backward starts at
+  // its beginning, so a repeated press always advances.
+  locate_and_select_match(forward ? second : first, forward);
+}
+
+void App::search_select_all() {
+  if (!search_query_) {
+    status_notice_ = "No active search";
+    return;
+  }
+  const std::vector<editor::Search_match> matches = search_matches();
+  if (note_search_problem())
+    return;
+  if (matches.empty()) {
+    status_notice_ = "No matches: " + *search_query_;
+    return;
+  }
+  // A pathological query (a single letter in a huge file) must not build
+  // an unbounded selection set; the cap keeps the edit model usable.
+  constexpr std::size_t kMaxSelections = 10000;
+  std::vector<std::pair<std::size_t, std::size_t>> ranges;
+  ranges.reserve(std::min(matches.size(), kMaxSelections));
+  for (std::size_t i = 0; i < matches.size() && i < kMaxSelections; ++i)
+    ranges.emplace_back(matches[i].start, matches[i].end);
+  const bool selected = editor_.select_ranges(ranges);
+  if (!selected) {
+    // Every range was dropped (zero-length regex matches select nothing).
+    status_notice_ = "Matches have zero length — nothing to select";
+    return;
+  }
+  if (matches.size() > kMaxSelections)
+    status_notice_ = "Selected " + std::to_string(kMaxSelections) + " of " +
+                     std::to_string(matches.size()) + " matches";
+  else
+    status_notice_ = std::to_string(matches.size()) + " matches selected";
+}
+
+void App::open_replace_prompt(bool all) {
+  if (!search_query_) {
+    status_notice_ = "No active search";
+    return;
+  }
+  Prompt prompt;
+  prompt.title = all ? "Replace all:" : "Replace:";
+  for (const history::ReplacePair *pair : replace_history_.recent(50))
+    prompt.history.push_back(pair->replace);
+  prompt.buffer = last_replace_text_;
+  prompt.caret = prompt.buffer.size();
+  prompt.submit = [this, all](const std::string &text) {
+    last_replace_text_ = text;
+    if (search_query_) {
+      replace_history_.touch(history::ReplacePair{*search_query_, text});
+      linear_history_dirty_ = true;
+    }
+    replace_current(all, text);
+  };
+  open_prompt(std::move(prompt));
+}
+
+void App::replace_current(bool all, std::string replacement) {
+  if (!search_query_)
+    return;
+  // Copy: apply_replacements fires the change listener, which resets the
+  // cache this vector lives in.
+  const std::vector<editor::Search_match> matches = search_matches();
+  if (note_search_problem())
+    return;
+  if (matches.empty()) {
+    status_notice_ = "No matches: " + *search_query_;
+    return;
+  }
+  if (all) {
+    std::vector<editor::Text_replacement> rows;
+    rows.reserve(matches.size());
+    for (const editor::Search_match &match : matches)
+      rows.push_back({match.start, match.end, replacement});
+    if (!editor_.apply_replacements(std::move(rows), "replace-all")) {
+      status_notice_ = "Replace failed";
+      return;
+    }
+    status_notice_ =
+        "Replaced " + std::to_string(matches.size()) + " occurrences";
+    return;
+  }
+
+  const auto [first, second] = editor_.selections().front().range(doc_);
+  const std::optional<std::size_t> index =
+      editor::current_match_index(matches, first, second);
+  if (!index)
+    return;
+  const editor::Search_match match = matches[*index];
+  if (!editor_.apply_replacements({{match.start, match.end, replacement}},
+                                  "replace")) {
+    status_notice_ = "Replace failed";
+    return;
+  }
+  // Move to the next match after the inserted text, recomputed because the
+  // replacement changed the document.
+  const std::size_t after = match.start + replacement.size();
+  const std::vector<editor::Search_match> fresh = search_matches();
+  const std::optional<std::size_t> next =
+      editor::next_match_index(fresh, after, /*forward=*/true);
+  if (next) {
+    select_search_match(fresh[*next]);
+    note_search_result(*next, fresh.size());
+  } else {
+    status_notice_ = "No matches: " + *search_query_;
+  }
+}
+
+void App::flush_linear_history() {
+  linear_history_dirty_ = false;
+  linear_history_last_write_ms_ = history::now_ms();
+  history::save_navigation(nav_, history::navigation_path());
+  history::save_recency(recent_, history::recent_path());
+  history::save_recency(command_history_, history::command_path());
+  history::save_recency(search_history_, history::search_path());
+  history::save_recency(replace_history_, history::replace_path());
+}
+
+void App::load_linear_history() {
+  if (linear_history_loaded_)
+    return;
+  linear_history_loaded_ = true;
+  // Merge, not replace: load_file for the startup document runs BEFORE this
+  // (its recency touch is in memory but, with debounced writes, not yet on
+  // disk). Disk entries are the older half; in-memory entries are re-touched
+  // on top in order, so the session's own opens stay the newest.
+  const auto merge_recency = [](auto &live, const std::string &path) {
+    using Log = std::decay_t<decltype(live)>;
+    using Item = typename Log::value_type;
+    Log disk;
+    history::load_recency(disk, path);
+    for (const Item &item : live.items())
+      disk.touch(item);
+    live.restore(disk.items());
+  };
+  merge_recency(recent_, history::recent_path());
+  merge_recency(command_history_, history::command_path());
+  merge_recency(search_history_, history::search_path());
+  merge_recency(replace_history_, history::replace_path());
+
+  // The navigation timeline is session state, not a recency list: only the
+  // persisted one exists at startup, so a restore (not a merge) is right.
+  history::load_navigation(nav_, history::navigation_path());
+}
+
+std::string App::canon_path_or_same(const std::string &path) {
+  try {
+    return platform::canon_or_same(std::filesystem::path(path)).string();
+  } catch (const std::system_error &) {
+    return path; // keep the raw spelling; the history is best-effort
+  }
+}
+
+void App::note_recent_file(const std::string &path) {
+  std::string stored = canon_path_or_same(path);
+  const std::int64_t now = static_cast<std::int64_t>(history::now_ms() / 1000);
+  recent_.touch(history::RecentFile{std::move(stored), now});
+  linear_history_dirty_ = true;
+}
+
+void App::clear_navigation_history() {
+  nav_.clear();
+  linear_history_dirty_ = true;
+}
+
+void App::clear_recent_files() {
+  recent_.clear();
+  linear_history_dirty_ = true;
+}
+
+void App::clear_command_history() {
+  command_history_.clear();
+  linear_history_dirty_ = true;
+}
+
+void App::set_navigation_max_size(std::size_t size) {
+  nav_.set_max_size(size);
+  linear_history_dirty_ = true;
+}
+
+void App::set_recent_max_size(std::size_t size) {
+  recent_.set_max_size(size);
+  linear_history_dirty_ = true;
+}
+
+void App::set_command_max_size(std::size_t size) {
+  command_history_.set_max_size(size);
+  linear_history_dirty_ = true;
+}
+
+void App::set_search_timeout_ms(std::uint32_t milliseconds) {
+  search_timeout_ms_ = std::clamp<std::uint32_t>(milliseconds, 1, 10000);
+}
+
+void App::set_regex_search(bool enabled) {
+  if (search_regex_ == enabled)
+    return;
+  search_regex_ = enabled;
+  live_cache_.reset();
+}
+
+void App::clear_search_history() {
+  search_history_.clear();
+  linear_history_dirty_ = true;
+}
+
+void App::clear_replace_history() {
+  replace_history_.clear();
+  linear_history_dirty_ = true;
+}
+
+void App::set_search_max_size(std::size_t size) {
+  search_history_.set_max_size(size);
+  linear_history_dirty_ = true;
+}
+
+void App::set_replace_max_size(std::size_t size) {
+  replace_history_.set_max_size(size);
+  linear_history_dirty_ = true;
+}
+
+bool App::open_recent(std::size_t index) {
+  const history::RecentFile *entry = recent_.from_end(index);
+  return entry != nullptr && open_path(entry->path);
 }
 
 void App::lsp_request_hover() {
@@ -2811,6 +3381,8 @@ void App::service_pending_jump() {
     return; // load_file has set the status notice
   const std::size_t byte = lsp::from_lsp_position(doc_, jump.position);
   editor_.select_range(byte, byte);
+  if (!jump.via_nav)
+    record_nav_point(); // walking the timeline must not add new entries
 }
 
 void App::draw_lsp_panels(float line_h) {
@@ -3105,6 +3677,10 @@ void App::handle_event(const sdl::Event &event) {
     pointer_x_ = event.mouse_x;
     pointer_y_ = event.mouse_y;
     if (!event.mouse_down) {
+      if (seam_dragging_) {
+        end_seam_drag();
+        return;
+      }
       // Release: a scrollbar drag ends (no hit test — the press owned the
       // axis), otherwise the gesture layer hears <mouse-release>. The bound
       // command (scrollbar_release) clears the panel's active axis. A
@@ -3135,6 +3711,16 @@ void App::handle_event(const sdl::Event &event) {
     // Horizontal overflow means "past the end of the line": clamp x to the
     // content edge so the hit test still resolves to the panel owning that
     // row and byte_at keeps its end-of-line mapping.
+    // A press on (or within 3px of) a seam resizes the split: the layout
+    // owns the pointer for the whole drag, so focus and the caret stay put.
+    if (ui::Layout_node::Seam_hit seam;
+        panel_layout_.seam_at(layout_bounds_, visible_panels(), event.mouse_x,
+                              event.mouse_y, 3.0f, seam)) {
+      end_scrollbar_drag();
+      seam_drag_ = seam;
+      seam_dragging_ = true;
+      return;
+    }
     const float hit_x = std::clamp(
         event.mouse_x, 0.0f, static_cast<float>(window_->size().first) - 1.0f);
     ui::Panel *hit = panel_at(hit_x, event.mouse_y);
@@ -3200,6 +3786,15 @@ void App::handle_event(const sdl::Event &event) {
   case sdl::Event_type::mouse_motion:
     pointer_x_ = event.mouse_x;
     pointer_y_ = event.mouse_y;
+    // A seam drag reads its own state instead of the motion event's button
+    // mask: Wayland motion carries no buttons, and SDL's synthesized mask is
+    // not reliable across compositor warps. The press armed the drag; the
+    // release clears it.
+    if (seam_dragging_) {
+      hover_panel_.reset();
+      drag_seam(event.mouse_x, event.mouse_y);
+      return;
+    }
     if (event.mouse_down) {
       // drag: the press set the anchor; the caret follows the pointer and
       // extends the selection (the binding is <mouse-drag>) — unless a
@@ -3237,6 +3832,7 @@ void App::handle_event(const sdl::Event &event) {
   case sdl::Event_type::mouse_leave:
     mouse_present_ = false;
     hover_panel_.reset();
+    end_seam_drag();
     // A release outside the window never arrives; drop the drag so the
     // next press starts clean.
     end_scrollbar_drag();
@@ -3305,6 +3901,107 @@ std::size_t App::byte_at(float x, float y) {
   // The panel maps through the same visual rows it drew; the gutter and
   // gap clamps and the UTF-8 walk live there now.
   return editor_view_->byte_at(x, y);
+}
+
+ui::Layout_node::Visible App::visible_panels() {
+  return [this](std::string_view id) {
+    const ui::Panel *panel = focus_manager_.find(id);
+    return panel != nullptr && panel->visible();
+  };
+}
+
+void App::drag_seam(float x, float y) {
+  ui::Layout_node *split = seam_drag_.split;
+  if (split == nullptr)
+    return;
+  const std::span<const ui::Layout_node> children = split->children();
+  if (seam_drag_.before_index >= children.size() ||
+      seam_drag_.after_index >= children.size())
+    return;
+  const bool row = split->direction() == ui::Split_direction::row;
+  // The pair keeps its combined weight, so its pixel span is constant for
+  // the whole drag; measuring against the press-time span cannot drift.
+  const float span = row ? seam_drag_.before.w + seam_drag_.after.w
+                         : seam_drag_.before.h + seam_drag_.after.h;
+  if (span <= 0.0f)
+    return;
+  const float lead = row ? x - seam_drag_.before.x : y - seam_drag_.before.y;
+  const float fraction = std::clamp(lead / span, ui::Layout_node::kMinRatio,
+                                    1.0f - ui::Layout_node::kMinRatio);
+  const float pair = children[seam_drag_.before_index].weight() +
+                     children[seam_drag_.after_index].weight();
+  // Compositors deliver motion storms at repeated coordinates: skip the
+  // full layout pass when the clamped fraction is a no-op.
+  constexpr float kEpsilon = 0.0001f;
+  if (std::abs(children[seam_drag_.before_index].weight() - pair * fraction) <
+      kEpsilon)
+    return;
+  if (!split->set_pair_weights(seam_drag_.before_index, seam_drag_.after_index,
+                               pair * fraction))
+    return;
+  layout_dirty_ = true;
+  recompute_layout_rects();
+}
+
+void App::end_seam_drag() {
+  seam_dragging_ = false;
+  seam_drag_ = {};
+}
+
+bool App::open_from_file_tree(const std::filesystem::path &path) {
+  tree_click_open_ = true;
+  const bool opened = open_path(path);
+  tree_click_open_ = false;
+  return opened;
+}
+
+bool App::create_panel(const std::string &id, const std::string &kind) {
+  if (id.empty() || focus_manager_.find(id) != nullptr)
+    return false; // bad id or already taken
+  std::unique_ptr<ui::Widget> content;
+  if (kind == "editor") {
+    return false; // singleton: the editor panel carries the App's document
+  } else if (kind == "output") {
+    // singleton: the output sink appends into the one built-in view
+    if (focus_manager_.find_by_kind(ui::Widget_kind::output) != nullptr)
+      return false;
+    content = std::make_unique<ui::Output_view>();
+  } else if (kind == "filetree") {
+    auto view = std::make_unique<ui::File_tree_view>(file_tree_);
+    view->set_activate([this](const std::filesystem::path &path) {
+      return open_from_file_tree(path);
+    });
+    view->bind_default_keys(commands_);
+    content = std::move(view);
+  } else if (kind == "placeholder") {
+    content = std::make_unique<ui::Placeholder_view>(id);
+  } else {
+    log_.warning("otter.panel.create: unknown kind '" + kind + "'");
+    return false;
+  }
+  auto panel = std::make_unique<ui::Panel>(id, std::move(content));
+  focus_manager_.register_panel(std::move(panel));
+  created_panels_.push_back(id);
+  layout_dirty_ = true; // the tree may now name this id
+  recompute_layout_rects();
+  return true;
+}
+
+bool App::destroy_panel(const std::string &id) {
+  const auto created =
+      std::find(created_panels_.begin(), created_panels_.end(), id);
+  if (created == created_panels_.end())
+    return false; // built-in panels carry App wiring and are not destroyable
+  // A pending sequence owned by the dying panel's layer must not dangle.
+  if (ui::Panel *panel = focus_manager_.find(id))
+    if (pending_keymap() != nullptr && pending_owner_ == panel->key_layer())
+      cancel_pending();
+  static_cast<void>(panel_layout_.remove_leaf(id));
+  layout_dirty_ = true;
+  focus_manager_.unregister_panel(id); // focus moves on if it was focused
+  created_panels_.erase(created);
+  recompute_layout_rects();
+  return true;
 }
 
 ui::Panel *App::panel_at(float x, float y) const {
@@ -3486,8 +4183,56 @@ void App::setup_keymap() {
   add_command("lsp_hover_or_diagnostic",
               "Show the diagnostic at the cursor, else hover (K)", "lsp",
               [this] { lsp_hover_or_diagnostic(); });
+  add_command(
+      "open_recent", "Switch to the most recent other file", "file", [this] {
+        const std::string current = canon_path_or_same(session_.path());
+        std::error_code exists_ec;
+        bool attempted = false;
+        for (std::size_t i = 0; i < recent_.size(); ++i) {
+          const history::RecentFile *entry = recent_.from_end(i);
+          if (!current.empty() && entry->path == current)
+            continue;
+          if (!std::filesystem::exists(entry->path, exists_ec) || exists_ec)
+            continue; // vanished entry: try the next one
+          // Copy before opening: a successful open touches the log (moves
+          // the entry), which invalidates `entry`.
+          const std::string candidate = entry->path;
+          attempted = true;
+          if (open_path(candidate))
+            return;
+          // The file exists but load_file refused (unsaved changes,
+          // unreadable): its status line explains why — keep it and stop
+          // instead of painting "No other recent file" over it.
+          break;
+        }
+        if (!attempted)
+          status_notice_ = "No other recent file";
+      });
+  add_command("search", "Search in the document", "search",
+              [this] { open_search_prompt(); });
+  add_command("search_next", "Select the next search match", "search",
+              [this] { search_move(true); });
+  add_command("search_prev", "Select the previous search match", "search",
+              [this] { search_move(false); });
+  add_command("search_select_all", "Select every search match", "search",
+              [this] { search_select_all(); });
+  add_command("search_whole_word", "Toggle whole-word search", "search",
+              [this] { toggle_whole_word_search(); });
+  add_command("search_regex", "Toggle regex (PCRE2) search", "search",
+              [this] { toggle_regex_search(); });
+  add_command("search_clear", "Clear the active search", "search",
+              [this] { clear_search(); });
+  add_command("replace", "Replace the current match", "search",
+              [this] { open_replace_prompt(false); });
+  add_command("replace_all", "Replace every match", "search",
+              [this] { open_replace_prompt(true); });
+  add_command("nav_back", "Return to the previous jump position", "nav",
+              [this] { nav_back(); });
+  add_command("nav_forward", "Move forward to the next jump position", "nav",
+              [this] { nav_forward(); });
+  // Kept for configs and docs written against the LSP-only name.
   add_command("lsp_nav_back", "Return to the previous jump position", "lsp",
-              [this] { lsp_nav_back(); });
+              [this] { nav_back(); });
   add_command("add_cursor_above", "Add a cursor on the line above", "edit",
               [this] { editor_.add_cursor_above(); });
   add_command("add_cursor_below", "Add a cursor on the line below", "edit",
@@ -3874,6 +4619,10 @@ void App::setup_keymap() {
       return;
     }
     const command::CommandId id = mx_.filtered[mx_.selected].id;
+    if (const command::Command *selected = commands_.get(id)) {
+      command_history_.touch(selected->name);
+      linear_history_dirty_ = true;
+    }
     // exit BEFORE executing: the command may switch modes itself
     switch_state_back();
     execute(id);
@@ -3897,6 +4646,7 @@ void App::setup_keymap() {
                   --b; // the lead byte
                 p.buffer.erase(b, p.caret - b);
                 p.caret = b;
+                notify_prompt_change();
               });
   add_command("prompt_delete", "Prompt: erase the character at the caret",
               "app", [this, mx_cont] {
@@ -3907,6 +4657,7 @@ void App::setup_keymap() {
                 while (e < p.buffer.size() && mx_cont(p.buffer[e]))
                   ++e;
                 p.buffer.erase(p.caret, e - p.caret);
+                notify_prompt_change();
               });
   add_command("prompt_left", "Prompt: move the caret left", "app",
               [this, mx_cont] {
@@ -3936,9 +4687,37 @@ void App::setup_keymap() {
   });
   add_command("prompt_kill_to_end", "Prompt: erase from the caret to the end",
               "app", [this] {
-                if (prompt_)
+                if (prompt_) {
                   prompt_->buffer.erase(prompt_->caret);
+                  notify_prompt_change();
+                }
               });
+  add_command("prompt_history_prev", "Prompt: recall the previous entry", "app",
+              [this] {
+                if (!prompt_ || prompt_->history.empty())
+                  return;
+                Prompt &p = *prompt_;
+                if (p.history_index == 0)
+                  p.draft = p.buffer;
+                if (p.history_index < p.history.size())
+                  ++p.history_index;
+                p.buffer = p.history_index == 0
+                               ? p.draft
+                               : p.history[p.history_index - 1];
+                p.caret = p.buffer.size();
+                notify_prompt_change();
+              });
+  add_command(
+      "prompt_history_next", "Prompt: recall the next entry", "app", [this] {
+        if (!prompt_ || prompt_->history_index == 0)
+          return;
+        Prompt &p = *prompt_;
+        --p.history_index;
+        p.buffer =
+            p.history_index == 0 ? p.draft : p.history[p.history_index - 1];
+        p.caret = p.buffer.size();
+        notify_prompt_change();
+      });
   add_command("prompt_submit", "Prompt: submit the edited text", "app", [this] {
     if (!prompt_)
       return;
@@ -4025,6 +4804,7 @@ void App::setup_keymap() {
           return;
         prompt_->buffer.insert(prompt_->caret, text);
         prompt_->caret += text.size();
+        notify_prompt_change();
       });
   if (auto added = states_.register_state(std::move(prompt)); !added)
     log_.error("prompt state registration failed: " +
@@ -4244,7 +5024,13 @@ void App::setup_keymap() {
                keymap::state::message(added.error()));
 
   // -- default bindings: data, loaded with validation -------------------------
+  // Base rows always apply (the essentials). Non-base rows are the
+  // OTTER_NO_PLUGIN/barebones fallback: normal runs take those layers from
+  // builtin/default_keys.lua, the user-overridable source of truth.
+  const bool barebones_keys = platform::env_var("OTTER_NO_PLUGIN").has_value();
   for (const keymap::Default_binding &b : keymap::k_default_bindings) {
+    if (b.layer != "base" && !barebones_keys)
+      continue;
     keymap::Keymap *km = nullptr;
     if (b.layer == "base") {
       km = &base_keymap_;
@@ -4269,13 +5055,17 @@ void App::setup_keymap() {
                  keymap::message(bound.error()));
   }
 
-  // The panel key layers load their defaults now that every command exists
-  // (binding needs the command ids; the panel objects were built earlier).
-  // A Lua otter.panel.bind later overrides any of them.
-  if (file_tree_view_ != nullptr)
-    file_tree_view_->bind_default_keys(commands_);
-  if (output_view_ != nullptr)
-    output_view_->bind_default_keys(commands_);
+  // The panel key layers and the non-base state rows load their defaults
+  // ONLY in barebones mode (OTTER_NO_PLUGIN): normal runs take the same rows
+  // from builtin/default_keys.lua, which is the user-overridable source of
+  // truth (bind after it to override; otter.panel.unbind/state.unbind to
+  // remove a row).
+  if (barebones_keys) {
+    if (file_tree_view_ != nullptr)
+      file_tree_view_->bind_default_keys(commands_);
+    if (output_view_ != nullptr)
+      output_view_->bind_default_keys(commands_);
+  }
 
   // the wheel pagers by id: no per-tick name lookups
   if (const auto *prev = commands_.find_by_name("mx_prev"))
@@ -4508,6 +5298,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // feed ONLY that layer — lower layers never see the continuation.
   if (keymap::Keymap *km = pending_keymap()) {
     const auto r = km->feed(k);
+    const command::Command *pc = commands_.get(r.command);
     if (r.prefix_fired)
       execute(r.prefix_fired);
     if (r.status == keymap::Keymap::Status::matched) {
@@ -4554,11 +5345,22 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     }
     // Base binds the wheel to the body's scroll commands; a focused panel
     // must never scroll the editor behind it, so an unbound wheel notch dies
-    // here instead of falling through to base. Other keys still reach base
-    // (F6 focus cycling etc.).
+    // here instead of falling through to base.
     if (k.code == key::kMouseWheelUp || k.code == key::kMouseWheelDown) {
       swallow_next_text_ = false;
       return;
+    }
+    // The same guard for base EDIT chords: with the file tree focused, a
+    // ctrl-d/ctrl-k/ctrl-w fallback would delete text in an editor the user
+    // is not looking at. Non-edit base rows (focus cycling, save/quit
+    // chords, toggles) still land.
+    const std::span<const key::Key> single{&k, 1};
+    if (const auto matched = base_keymap_.lookup(single); matched.has_value()) {
+      const command::Command *cmd = commands_.get(*matched);
+      if (cmd != nullptr && cmd->category == "edit") {
+        swallow_next_text_ = false;
+        return;
+      }
     }
     if (feed_layer(k, base_keymap_))
       return;
@@ -4628,6 +5430,13 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
 
 bool App::service_timers() {
   bool dirty = false;
+  if (linear_history_dirty_) {
+    const std::uint64_t now = history::now_ms();
+    if (now - linear_history_last_write_ms_ >= 1000) {
+      flush_linear_history();
+      dirty = true;
+    }
+  }
   // A background save reports progress and completion here; the document
   // stays editable throughout.
   if (save_) {

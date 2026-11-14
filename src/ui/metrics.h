@@ -44,6 +44,12 @@ inline constexpr render::Color kCurrentLineBg{45, 45, 45, 255};
 // neither, so a selected row stays a distinct, translucent blue unlike the
 // gutter's line-number tint.
 inline constexpr render::Color kSelectionBg{64, 96, 200, 90};
+// Search matches that are not the current selection: SOLID (not
+// translucent) so the highlight reads as a mark, not a background wash.
+inline constexpr render::Color kSearchMatchBg{122, 100, 36, 255};
+// Focused non-editor panels draw this 2px accent on their top edge (theme
+// override: panel.focus).
+inline constexpr render::Color kPanelFocusAccent{90, 140, 220, 255};
 inline constexpr render::Color kLineNoFg{120, 120, 120, 255};
 inline constexpr render::Color kLineNoCurFg{208, 208, 208, 255};
 

@@ -68,6 +68,19 @@ public:
       return tab.empty() && trail.empty() && eol.empty() && space.empty();
     }
   };
+  // Search match ranges (document bytes) painted under the text with the
+  // solid `search.match` style; the current match is also the editor
+  // selection, so it keeps the selection look. App refreshes per frame —
+  // match computation is memoized, so this is a cache read.
+  struct Search_range {
+    std::size_t first = 0;
+    std::size_t second = 0;
+  };
+  void set_search_highlights(std::vector<Search_range> ranges);
+  const std::vector<Search_range> &search_highlights() const {
+    return search_highlights_;
+  }
+
   void set_whitespace(Whitespace whitespace);
   const Whitespace &whitespace() const { return whitespace_; }
   // Columns per tab stop (vim 'tabstop' / emacs 'tab-width'), 1..32.
@@ -198,6 +211,7 @@ private:
   std::vector<editor::Visual_row> rows_scratch_; // reused per frame
 
   std::size_t rows_ = 1;
+  std::vector<Search_range> search_highlights_;
   std::size_t gutter_capacity_ = 9; // 9 -> 99 -> 999 growth, never shrinks
   float gutter_width_ = 0.0f;
   float content_top_ = 0.0f;

@@ -685,3 +685,84 @@ TEST_CASE("pull diagnostics are requested and ingested") {
   CHECK(manager.tick());
   CHECK(manager.diagnostics().error_count(uri) == 1);
 }
+
+TEST_CASE("filenames claim a file ahead of its extension") {
+  otter::lsp::LspManager manager;
+  const std::size_t generation = manager.config_generation();
+  manager.register_server("lua", "lua", {".lua"}, "lua-language-server");
+  CHECK(manager.config_generation() == generation + 1);
+  manager.register_server("xmake", "lua", {".lua"}, {"xmake.lua"},
+                          "lua-language-server",
+                          otter::lsp::LspManager::Args_source{});
+
+  CHECK(manager.server_for_path("/p/xmake.lua") == "xmake");
+  CHECK(manager.server_for_path("/p/XMAKE.LUA") == "xmake");
+  CHECK(manager.server_for_path("/p/xmake.lua.bak").empty());
+  CHECK(manager.server_for_path("/p/xmake_backup.lua") == "lua");
+  CHECK(manager.server_for_path("/p/init.lua") == "lua");
+  CHECK(manager.server_for_path("/p/no_extension").empty());
+
+  // A later registration by name replaces the config in place.
+  manager.register_server("xmake", "lua", {".lua"}, {"build.lua"},
+                          "lua-language-server",
+                          otter::lsp::LspManager::Args_source{});
+  CHECK(manager.server_for_path("/p/build.lua") == "xmake");
+  CHECK(manager.server_for_path("/p/xmake.lua") == "lua");
+}
+
+TEST_CASE("glob patterns claim a subtree ahead of the extension") {
+  otter::lsp::LspManager manager;
+  manager.register_server("lua", "lua", {".lua"}, "lua-language-server");
+  manager.register_server("xmake", "lua", {".lua"}, "lua-language-server",
+                          otter::lsp::LspManager::Args_source{},
+                          otter::lsp::LspManager::Args_source{},
+                          std::vector<std::string>{},
+                          {"xmake/**", "*.gen.lua"});
+
+  CHECK(manager.server_for_path("/p/xmake/targets/log.lua") == "xmake");
+  CHECK(manager.server_for_path("/p/xmake/packages.lua") == "xmake");
+  // Windows separators normalize before matching.
+  CHECK(manager.server_for_path("C:\\p\\xmake\\targets\\ui.lua") == "xmake");
+  CHECK(manager.server_for_path("/p/src/foo.lua") == "lua");
+  // Bare patterns match the basename.
+  CHECK(manager.server_for_path("/p/src/schema.gen.lua") == "xmake");
+  CHECK(manager.server_for_path("/other/xmake.lua") == "lua");
+}
+
+TEST_CASE("restart drops stale clients and reopens the document") {
+  int stops = 0;
+  std::vector<std::vector<std::string>> start_lists;
+  struct RecordingTransport : FakeTransport {
+    int *stops = nullptr;
+    std::vector<std::vector<std::string>> *start_lists = nullptr;
+    bool start(const std::string &command, const std::vector<std::string> &args,
+               const std::string &cwd) override {
+      start_lists->push_back(args);
+      return FakeTransport::start(command, args, cwd);
+    }
+    void stop() override {
+      ++*stops;
+      FakeTransport::stop();
+    }
+  };
+  otter::lsp::LspManager manager([&] {
+    auto transport = std::make_unique<RecordingTransport>();
+    transport->stops = &stops;
+    transport->start_lists = &start_lists;
+    return std::unique_ptr<otter::lsp::Transport>(std::move(transport));
+  });
+  manager.register_server("a", "lua", {".lua"}, "first-server");
+  Document doc;
+  doc.insert(0, "x\n");
+  const std::string path = "/tmp/otter_lsp_restart.lua";
+  REQUIRE(manager.on_document_opened(doc, path));
+  REQUIRE(start_lists.size() == 1);
+
+  manager.register_server("a", "lua", {".lua"}, "second-server",
+                          std::vector<std::string>{"--new"});
+  REQUIRE(manager.restart(doc, path));
+  REQUIRE(start_lists.size() == 2);
+  CHECK(start_lists[1] == std::vector<std::string>{"--new"});
+  CHECK(stops == 1);
+  CHECK(manager.client_count() == 1);
+}

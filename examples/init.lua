@@ -61,6 +61,30 @@ end)
 -- -- config ---------------------------------------------------------------
 otter.config.set("examples.name", "demo")
 
+-- -- display ---------------------------------------------------------------
+-- Tab stops (vim 'tabstop' / emacs 'tab-width', 1..32; default 4).
+-- otter.editor.set_tab_width(8)
+
+-- Whitespace markers (vim 'list'/'listchars', emacs 'whitespace-mode').
+-- Off by default: tabs draw as blanks up to their stop. `true` shows the
+-- vim-list-like defaults (tab →, trailing ·, end of line $); a table sets
+-- one-column markers individually (false/nil hides one).
+-- otter.editor.set_whitespace(true)
+-- otter.editor.set_whitespace({ tab = "»", trail = "·", eol = "$" })
+
+-- -- lsp -------------------------------------------------------------------
+-- Exact basenames outrank extensions: xmake.lua can run its own Lua server
+-- config without taking ".lua" away from the built-in otter.* types.
+-- otter.lsp.register_server("xmake-lua", {
+--   language_id = "lua",
+--   filenames = { "xmake.lua" },
+--   patterns = { "xmake/**" },       -- xmake/targets/*.lua and friends
+--   command = "lua-language-server",
+--   args = { "--configpath=" .. (os.getenv("HOME") or "") .. "/.config/otter/xmake-luals.lua" },
+-- })
+
+
+
 -- -- modes and rules -------------------------------------------------------
 -- The todo mode lives in examples/plugins/todo/init.lua and loads
 -- lazily: its plugin header declares `for = { ".todo" }`, so opening a

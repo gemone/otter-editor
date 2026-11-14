@@ -46,6 +46,12 @@ row{
 - `<f6>` / `shift-<f6>` 在可见面板间循环。
 - 布局计算的约束：row/column、权重归一、隐藏叶不占位、每级最小份额 5%（子节点过多时降为 1/N）、
   整数像素边界（无缝隙/重叠）、1px 分隔线只在相邻可见子面板之间绘制。
+- 点击非编辑器面板即获得键盘焦点，聚焦面板顶边绘制 2px 强调条（主题样式 `panel.focus`）；
+  滚轮在聚焦面板内滚动该面板（文件树按行、输出按行、M-x/fuzzy/browser 各自的翻页）。
+  文件树里**单击文件**会在编辑器打开它，但**焦点留在文件树**（连续点击/滚轮不丢焦点）；
+  模糊查找、open_recent 等其他打开路径仍把焦点交回编辑器。
+- 拖动分隔线可调整相邻两个面板的份额：按下点距分隔线 ±3px 即开始拖拽，只改这两个子节点的权重、
+  保持二者总份额不变，并受 5% 最小份额约束；鼠标松开或离开窗口即结束。
 - Lua 布局规格（显式键，不做“单键推断叶子”）：
 
 ```lua
@@ -71,12 +77,23 @@ id、深度上限 64、根必须是带非空 `children` 数组的 split）后才
 ### 3.1 软换行（wrap）
 
 - 默认开启，按**列模型**换行，不依赖字体度量：ASCII=1 列、East Asian Wide=2 列、组合符/零宽=0 列、
-  tab 按 tabstop=4 展开；断点优先落在空格/标点，但仅当它位于行宽后 1/4；否则硬断；CJK 逐字可断。
+  tab 按 `tab_width`（默认 4）展开；断点优先落在空格/标点，但仅当它位于行宽后 1/4；否则硬断；CJK 逐字可断。
 - 每行只处理前 4096 字节（与绘制的长行预算一致），每行最多 1024 个视觉行。
 - 脚本接口：`otter.editor.set_wrap(false)` / `otter.editor.wrap()`；命令 `toggle_wrap`（`M-x` 可执行）。
 - 关闭后编辑器按列横向滚动，并出现横向滚动条。
 
-### 3.2 滚动条
+### 3.2 空白与 Tab 渲染
+
+- 绘制层从不把原始 `\t` 交给字体栈：等宽字体没有该字形，fallback 会画出方框控制符（Unifont 的 `HT`）。
+- 默认（whitespace 关闭）把 Tab 按 `tab_width` 展开成空格；换行、光标、选区、点击命中共用同一份展开结果，
+  因此光标/选区永远与看到的文本对齐。`tab_width` 默认 4，可用 `otter.editor.set_tab_width(1..32)` 配置。
+- 外部配置参考 vim `list`/`listchars` 与 emacs `whitespace-mode`：
+  `otter.editor.set_whitespace(true)` 打开默认标记（tab `→`、trail `·`、eol `$`）；
+  或用表逐项配置 `{ tab, trail, eol, space }`，值是**恰好一列宽**的字符串（`false`/`nil` 关闭该项），
+  未知键/非一列宽的值整表拒绝。`otter.editor.whitespace()` 返回当前配置或 `false`（默认）。
+- trail 只作用于行尾（换行产生的视觉行中段不加标记），eol 追加在最后一个字符之后，不属于光标可寻址文本。
+
+### 3.3 滚动条
 
 - 双轴 overlay、自动隐藏、不占文本宽度；命中区为右/下 10px，最小 thumb 24px。
 - 纵向位置/页高按**字节比例**（首可见行字节偏移 / 文档字节长度），拖动映射为字节→行，
@@ -85,7 +102,7 @@ id、深度上限 64、根必须是带非空 `children` 数组的 split）后才
 - 鼠标与键盘同源：按下命中滚动条时派发 `<scrollbar-vertical|horizontal>` 伪键，拖动派发
   `<scrollbar-drag>`，释放派发 `<mouse-release>`，全部落到 `scrollbar_*` 命令。
 
-### 3.3 主题样式
+### 3.4 主题样式
 
 内置样式由 `render::default_theme()` 提供，`src/render/themes/dark.json` 覆盖；Widget 按**名字**
 解析，缺失时回退各自的历史常量。
@@ -189,6 +206,8 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
 | `otter.layout.resize(id, ratio)` | 调整相对父 split 的份额（0.05 ≤ r ≤ 0.95，需有限值） |
 | `otter.layout.panels()` | 有序数组 `{id, x, y, w, h}`，隐藏面板 w/h 为 0 |
 | `otter.editor.set_wrap(b)` / `wrap()` | 软换行开关与查询 |
+| `otter.editor.set_tab_width(n)` / `tab_width()` | Tab 停位列数（1..32，默认 4） |
+| `otter.editor.set_whitespace(spec)` / `whitespace()` | 空白标记：`false`（默认，Tab 展开为空格）/ `true`（`→`、`·`、`$`）/ `{tab,trail,eol,space}`；标记须恰好一列宽 |
 | `otter.workspace.root()` | workspace（当前目录）路径，无则 `""` |
 | `otter.workspace.set_root(path)` | 切换 workspace 并重挂文件树；相对路径基于进程 CWD；非目录返回 false 且保留旧值 |
 | `otter.workspace.switch()` | 打开 workspace 选择器（`Enter` 浏览、`ctrl-enter` 确认） |
@@ -200,6 +219,66 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
 | `otter.output.append/clear/scroll_to_top/scroll_to_bottom` | 日志面板 |
 | `otter.fuzzy.search(query, max?)` | 返回 `{path, score}` 数组；`max` 默认 50、上限 1000；负数/非数字返回空表并写 warning；`path` 相对树根、以 `/` 连接；索引未就绪或属于旧根（`set_root` 后）均返回空表，直到 `otter.fuzzy.rebuild()` |
 | `otter.fuzzy.ready()` / `rebuild()` | 索引状态 / 请求重建 |
+| `otter.lsp.register_server(name, spec)` | 注册/替换语言服务器（同名替换）：`{language_id, command, extensions, filenames, patterns, args}`。匹配优先级：`filenames` 精确基名 → `patterns` glob 路径（`*` 不跨 `/`，`**` 跨目录；无 `/` 的模式匹配基名）→ `extensions`。均大小写不敏感，因此 `xmake/**` 可以覆盖整棵 xmake 脚本树 |
+| `otter.lsp.client_for(path)` | 该路径会使用的服务器名，无则 `nil` |
+| `otter.lsp.diagnostics(path)` / `error_count(path)` / `warning_count(path)` | 诊断查询 |
+
+### 5.1 给 xmake.lua 配置 Lua LSP
+
+xmake 没有独立 LSP；提示依赖 `lua-language-server` + xmake 的 API 定义（xmake 本身不附带
+`---@meta` stub，需要一份 stub 目录，`Lua.workspace.library` 指向它）。
+
+内置 LuaLS 用 `--configpath=<安装目录>/types/config.lua` 提供 `otter.*` 类型；该 configpath
+在 LuaLS 里优先级最高，`.luarc.json` 的 `workspace.library` 会被它遮住。所以给 `xmake.lua`
+单独注册一个同名服务器实例即可（不影响其他 `.lua`）：
+
+```lua
+-- init.lua
+otter.lsp.register_server("xmake-lua", {
+  language_id = "lua",
+  filenames = { "xmake.lua" },          -- 精确基名，优先于 ".lua"
+  patterns = { "xmake/**" },            -- 整个 xmake/ 子树（含 targets/*.lua）
+  command = "lua-language-server",
+  args = { "--configpath=" .. os.getenv("HOME") .. "/.config/otter/xmake-luals.lua" },
+})
+```
+
+```lua
+-- ~/.config/otter/xmake-luals.lua（被 --configpath 读取）
+return {
+  runtime = { version = "Lua 5.4" },
+  workspace = {
+    library = { "/path/to/xmake-lua-stubs" }, -- 存放 xmake API 的 ---@meta stub
+  },
+  diagnostics = {
+    -- 没有 stub 时至少先压掉 undefined-global；有 stub 后可删掉
+    globals = { "target", "option", "rule", "package", "add_files", "set_kind" },
+  },
+}
+```
+
+stub 目录里每个文件用 `---@meta` 声明。xmake 的 `path` 不是 Lua 标准库，必须把模块
+本身也声明出来（只写 `function path.join()` 仍会报 `undefined-global path`）；`os`/`table`/
+`string`/`io` 标准库里已有，补声明扩展函数即可：
+
+```lua
+---@meta xmake
+---@class xmake.path
+path = {}
+
+---@param name string
+---@param kind? string
+---@return table
+function target(name, kind) end
+---@param files string|string[]
+function add_files(files) end
+---@param kind string
+function set_kind(kind) end
+```
+
+配置后打开 `xmake.lua`：`otter.lsp.client_for("<project>/xmake.lua")` 返回 `"xmake-lua"`，
+LuaLS 按该配置启动；补全/悬停来自 stub，真实诊断来自 LuaLS。
+
 
 ## 6. 默认键位
 
@@ -213,12 +292,63 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
 | `ctrl-x ctrl-p` | `workspace_switch` | 切换 workspace（选择器内 `ctrl-enter` 确认） |
 | `<f6>` / `shift-<f6>` | `focus_next_panel` / `focus_prev_panel` | 焦点下一个/上一个面板 |
 | `ctrl-b` / `ctrl-p` | `move_char_left` / `move_line_up` | 保留 Emacs 语义，未被侧栏或查找占用 |
+| `<f12>` | `lsp_goto_definition` | 跳转到定义 |
+| `/`（normal） | `search` | 文档内搜索（`n`/`N` 下一个/上一个；提示内 `↑`/`↓` 召回历史） |
+| `ctrl-o` / `ctrl-i`（normal）、`alt-<left>`（base） | `nav_back` / `nav_forward` | 在跳转历史中后退/前进（当前来源：LSP 跳转定义）；跨文件时重新加载目标文件；`lsp_nav_back` 保留为 `nav_back` 的别名 |
 
 面板键层（文件树/输出）见 §4.1、§4.5；`Esc` 在任一非编辑器面板中返回编辑器。
 面板命令还包括 `focus_files`、`focus_editor`、`output_scroll_up/down/top/bottom`、
 `list_next/prev/activate/expand/collapse/parent/scroll_up/scroll_down`，以及文件管理器的
 `browser_accept/cancel/choose/up/backspace/next/prev/delete/left/right/home/end/kill_to_end`，均可经 M-x 或
 `otter.keymap.bind` 重新绑定。
+
+### 搜索 / 选择 / 替换
+
+| 命令 | normal 键 | 作用 |
+|---|---|---|
+| `search` | `/` | 打开搜索提示；**输入时增量选中**（查询前缀扩展时只在上一次匹配集内收窄，避免每次击键全量扫描）光标处/之后的第一个匹配（字面量、无正则；smart case：查询含大写字母时区分大小写，否则 ASCII 大小写不敏感）；Enter 提交；提示内 `↑`/`↓`（或 `ctrl-p`/`ctrl-n`）召回搜索历史，Esc 取消并把光标恢复到搜索起点；搜索历史跨会话持久化，重启后可用 `↑` 召回 |
+| `search_next` / `search_prev` | `n` / `N` | 选中下一个/上一个匹配，末尾自动回绕 |
+| `search_select_all` | — | 选择模式：为每个匹配建立一个多选（上限 10,000，超出时在状态栏说明） |
+| `search_whole_word` | — | 切换整词搜索（匹配两侧不能是 ASCII 字母/数字/下划线）；对当前搜索立即重算 |
+| `search_clear` | — | 清除活动搜索（保留当前选区；`n`/`N` 之后会提示无活动搜索） |
+| 非当前匹配高亮 | — | 实色 `search.match` 样式（默认暗琥珀，非半透明），当前命中保持选区色；随编辑即时刷新 |
+| `search_regex` | — | 切换 PCRE2 正则搜索；对当前搜索立即重算。正则按**字节**匹配，替换文本按字面量插入（不做 `$1` 展开） |
+| `replace` | — | 打开替换提示（`↑`/`↓` 召回历史替换文本），替换当前选中的匹配并跳到下一个 |
+| `replace_all` | — | 打开替换提示，一次替换所有匹配（单个 undo 组） |
+
+匹配在每次导航/替换时从当前文档重新计算，编辑后不会残留过期区间；替换全部通过
+`apply_replacements` 作为一个撤销步骤提交。空查询/无匹配只更新状态栏，不改变选择。
+搜索状态在打开另一个文件时清空。
+
+### 面板生命周期（S1）
+
+| API | 说明 |
+|---|---|
+| `otter.panel.create(id, kind)` | 以内置 kind 创建新面板：`"filetree"`（共享文件树模型）、`"placeholder"`（id 作为居中标签）；`"editor"`/`"output"` 是单例，重复创建失败 |
+| `otter.panel.unbind(id, seq)` | 移除面板键层中的一条绑定（可删除 `default_keys.lua` 的默认行） |
+| `otter.panel.destroy(id)` | 仅可销毁脚本创建的面板；内置三面板（editor/files/output）受保护。销毁时从布局树移除该叶并折叠单子节点，焦点按 hide 规则迁移 |
+| 布局引用 | 新面板创建后处于**未放置**状态（rect 为空 = 不可见），在 `otter.layout.set` 的 spec 里引用其 id 即可放置 |
+
+已知限制：脚本创建的面板**不参与**配置回滚（`script/rollback.h` 快照不含面板/布局）——S2 计划补全。
+
+### otter.history（线性历史）
+
+| API | 说明 |
+|---|---|
+| `otter.history.nav.list()` | 返回 `{cursor, items={{path,line,character}...}}`，按旧→新排列 |
+| `otter.history.command.recent(n)` | 最近通过 M-x 执行的命令名（新→旧，默认 20） |
+| `otter.history.search.recent(n)` | 最近搜索词（新→旧） |
+| `otter.history.replace.recent(n)` | 最近 `{find, replace}` 对（新→旧） |
+| `otter.history.recent.files(n)` | 最近打开的文件（新→旧，默认全部） |
+| `otter.history.recent.open(i)` | 打开第 i 个最近文件（0 = 最新），走未保存改动确认 |
+| 命令 `open_recent` | 切换到最近打开过的**另一个**文件（可绑定为 `alt-tab` 式操作） |
+| `clear_nav` / `clear_command` / `clear_search` / `clear_replace` / `clear_recent` | 清空并立即写回磁盘 |
+| `set_nav_max_size` / `set_command_max_size` / `set_search_max_size` / `set_replace_max_size` / `set_recent_max_size` | 调整上限并立即裁剪 |
+
+正则搜索的超时通过 Lua 配置：`otter.search.set_timeout(100)`（1..10000 ms，默认 100）；超时通过 PCRE2 callout 在回溯期间中止匹配，状态栏提示且不会执行替换。正则模式用 `otter.search.set_regex(true)` 或 M-x `search_regex` 切换。
+
+持久化文件：`<data_dir>/navigation.json`、`recent.json`、`command_history`、`search_history`、`replace_history`（原子写；损坏时按空历史加载；替换对的字段做 tab/换行转义）。
+跳转历史来源：LSP 跳转定义和 `/` 搜索落点（`n`/`N` 不算跳转）。`nav_back` / `nav_forward` 为 normal 模式 `ctrl-o` / `ctrl-i`，base 层 `alt-<left>` 也可回退；回溯本身不会再产生新条目。
 
 ## 7. 环境变量
 
@@ -239,7 +369,7 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方�
 
 ## 8. 已知限制
 
-- 单文档；无多标签页、终端面板、拖拽分隔条、文件树渲染槽位（阶段 14+）。
+- 单文档；无多标签页、终端面板、文件树渲染槽位（阶段 14+）。
 - 纵向滚动条 thumb 用字节比例近似，行长分布极不均匀时会有偏差；横向 thumb 用可见行最大列宽的近似。
 - 文件删除不递归、无回收站；目录复制被拒绝。
 - 已展开目录不随外部变化自动刷新（下一阶段候选）。

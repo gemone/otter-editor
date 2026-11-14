@@ -19,6 +19,8 @@
 #include "command/command.h"
 #include "document/document.h"
 #include "editor/editor.h"
+#include "editor/regex.h"
+#include "editor/search.h"
 #include "editor/viewport.h"
 #include "file/browser.h"
 #include "file/file.h"
@@ -26,6 +28,11 @@
 #include "file/tree.h"
 #include "file/watcher.h"
 #include "history/anchor.h"
+#include "history/nav_entry.h"
+#include "history/navigable_timeline.h"
+#include "history/recency_log.h"
+#include "history/recent_file.h"
+#include "history/replace_pair.h"
 #include "keymap/keymap.h"
 #include "keymap/state.h"
 #include "lsp/completion.h"
@@ -125,6 +132,19 @@ public:
   file::Tree &file_tree() { return file_tree_; }
   void set_file_tree_root(const std::filesystem::path &path);
 
+  // Script-facing panel lifecycle: create instantiates a built-in-kind
+  // widget under a NEW id; the panel starts unplaced (empty rect) until
+  // otter.layout.set names it. Only script-created panels are destroyable —
+  // the built-in three carry App wiring (activate callback, output sink,
+  // editor state). "editor"/"output" are singletons.
+  bool create_panel(const std::string &id, const std::string &kind);
+  bool destroy_panel(const std::string &id);
+  // Tree-driven activation: opens the file but keeps the tree focused.
+  bool open_from_file_tree(const std::filesystem::path &path);
+  // Best-effort canonicalization: the raw spelling on any failure (recent
+  // history stores and compares with the same contract).
+  std::string canon_path_or_same(const std::string &path);
+
   // -- workspace -----------------------------------------------------------
   // The workspace is the "current directory" every file operation starts
   // from (C-x C-f / the file manager / otter.workspace). It is deliberately
@@ -140,6 +160,117 @@ public:
   // Open the chooser; browsing is Enter, committing is Ctrl-Enter. Also the
   // body behind otter.workspace.switch and the C-x C-p binding.
   void workspace_switch();
+
+  // -- search / replace ----------------------------------------------------
+  // The query is the only persistent state; matches are recomputed from the
+  // live document on every navigation/replacement, so an edit can never
+  // leave stale byte ranges behind.
+  // Sticky search option toggled by the `search_whole_word` command: a whole-
+  // word match must not touch an ASCII word character on either side.
+  bool search_whole_word_ = false;
+  // Sticky regex mode (PCRE2) and its wall-clock timeout. The timeout is a
+  // match-loop callout deadline; it is also the configurable knob exposed as
+  // otter.search.set_timeout.
+  bool search_regex_ = false;
+  std::uint32_t search_timeout_ms_ = 100;
+  mutable std::string search_error_;
+  mutable bool search_timed_out_ = false;
+  // The active query. Case sensitivity is DERIVED (smart case), so only the
+  // query text itself is state worth keeping.
+  std::optional<std::string> search_query_;
+  std::string last_search_query_;
+  std::string last_replace_text_;
+  // The caret when the search prompt opened: incremental matches and the
+  // submitted jump both start here, not from the live selection.
+  std::size_t search_origin_ = 0;
+  // Memo + prefix-narrowing store for the live prompt. The change listener,
+  // load_file and the mode toggles reset it, so a query match here always
+  // means the document is unchanged since the last scan.
+  struct Live_search_cache {
+    std::string query;
+    std::vector<editor::Search_match> matches;
+  };
+  mutable std::optional<Live_search_cache> live_cache_;
+  // Match highlights repaint on change only: a draw-frame refresh would
+  // re-run an untimed-out regex scan every frame on the timeout path.
+  bool search_highlights_dirty_ = true;
+  void live_search(const std::string &query);
+  void toggle_whole_word_search();
+  void toggle_regex_search();
+  // Surface a compile error / timeout in the status line; true when one was
+  // reported (callers then stop: there is no reliable match list).
+  bool note_search_problem();
+  // Drop the active search and its incremental cache (the current match
+  // selection is left alone; Esc/selection clearing is a separate action).
+  void clear_search();
+  void notify_prompt_change();
+  void open_search_prompt();
+  void apply_search(std::string query);
+  void search_move(bool forward);
+  void search_select_all();
+  void open_replace_prompt(bool all);
+  void replace_current(bool all, std::string replacement);
+  // Memoized match computation: returns the live cache's list (compute on
+  // query/mode change; the change listener invalidates on edit). Callers
+  // that mutate the document must COPY before editing.
+  const std::vector<editor::Search_match> &search_matches() const;
+  // The shared tail of every search command (matches -> problem notice ->
+  // locate -> select -> result line). False when nothing was selected.
+  bool locate_and_select_match(std::size_t from, bool forward,
+                               bool record_jump = false);
+  // Push the current match set into the view (sync at mutations; the draw
+  // path only serves the dirty flag for doc edits on huge files).
+  void refresh_search_highlights();
+  // Literal search scans the document in bounded windows (with one query
+  // length of context on each side) so a multi-GB buffer never materializes
+  // as one string on the input thread. Regex keeps the single-copy path:
+  // PCRE2 sees the whole subject, so anchors and lookarounds stay correct.
+  std::vector<editor::Search_match> literal_search_matches() const;
+  void select_search_match(const editor::Search_match &match);
+  void note_search_result(std::size_t index, std::size_t count);
+  // Push the current caret into the navigation timeline (before a jump).
+  void record_nav_point();
+  void record_nav_point_at(std::size_t byte);
+
+  // -- history (otter.history) ---------------------------------------------
+  // Read-only views for the Lua binder; mutations go through the
+  // commands or the clear/set helpers below.
+  const history::NavigableTimeline<history::NavEntry> &
+  navigation_history() const {
+    return nav_;
+  }
+  const history::RecencyLog<history::RecentFile> &recent_files() const {
+    return recent_;
+  }
+  const history::RecencyLog<std::string> &command_history() const {
+    return command_history_;
+  }
+  const history::RecencyLog<std::string> &search_history() const {
+    return search_history_;
+  }
+  const history::RecencyLog<history::ReplacePair> &replace_history() const {
+    return replace_history_;
+  }
+  void clear_navigation_history();
+  void clear_recent_files();
+  void clear_command_history();
+  void clear_search_history();
+  void clear_replace_history();
+  void set_navigation_max_size(std::size_t size);
+  void set_recent_max_size(std::size_t size);
+  void set_command_max_size(std::size_t size);
+  void set_search_max_size(std::size_t size);
+  // True while a file-tree click is running its activation: the file opens
+  // into the editor but the TREE keeps the keyboard (VS Code-style click).
+  bool tree_click_open_ = false;
+  void set_search_timeout_ms(std::uint32_t milliseconds);
+  std::uint32_t search_timeout_ms() const { return search_timeout_ms_; }
+  void set_regex_search(bool enabled);
+  bool regex_search() const { return search_regex_; }
+  void set_replace_max_size(std::size_t size);
+  // Open recent entry `index` (0 = newest) through the normal
+  // unsaved-changes guard; false for a missing entry or a failed open.
+  bool open_recent(std::size_t index);
 
   // -- file operations (tree prompt handlers + otter.file) -----------------
   // The shared operation bodies: each refreshes the tree (and selects what it
@@ -390,10 +521,8 @@ private:
       height = static_cast<float>(kWindowHeight) - kStatusBarHeight;
     }
     const ui::Rect bounds{0.0f, 0.0f, width, height};
-    const ui::Layout_node::Visible visible = [this](std::string_view id) {
-      const ui::Panel *panel = focus_manager_.find(id);
-      return panel != nullptr && panel->visible();
-    };
+    const ui::Layout_node::Visible visible = visible_panels();
+    layout_bounds_ = bounds;
     for (ui::Panel *panel : focus_manager_.all_panels())
       panel->set_rect({});
     panel_layout_.compute_panels(bounds, visible, layout_.panels);
@@ -552,6 +681,16 @@ private:
   // sidebar is visible by default there). Named apart from `layout_`, the
   // derived geometry above.
   ui::Layout_node panel_layout_ = make_default_panel_layout();
+  // ids created through otter.panel.create; only these are destroyable.
+  std::vector<std::string> created_panels_;
+  // Content bounds and the seam a press grabbed. The hit stores a pointer
+  // into panel_layout_, valid until the next otter.layout.set replaces it.
+  ui::Rect layout_bounds_{};
+  ui::Layout_node::Seam_hit seam_drag_{};
+  bool seam_dragging_ = false;
+  void drag_seam(float x, float y);
+  void end_seam_drag();
+  ui::Layout_node::Visible visible_panels();
 
   file::File_session session_;
   // Open-document watcher (null until the first successful open, or on a
@@ -725,7 +864,15 @@ private:
     std::string buffer;    // UTF-8
     std::size_t caret = 0; // byte offset into buffer
     std::function<void(const std::string &)> submit;
+    // Called after every buffer edit (typing, backspace, kill). The search
+    // prompt uses it for incremental matching; other prompts leave it empty.
+    std::function<void(const std::string &)> change;
     std::function<void()> cancel;
+    // Search-history recall (newest first). index 0 is the draft the user
+    // was typing; history[0] is the newest saved entry.
+    std::vector<std::string> history;
+    std::size_t history_index = 0;
+    std::string draft;
   };
   struct Confirm {
     std::string message;
@@ -924,14 +1071,30 @@ private:
   struct Pending_jump {
     std::string path;
     lsp::Position position;
+    // True when this jump IS a nav_back/nav_forward step: the destination
+    // must not be recorded as a fresh timeline entry.
+    bool via_nav = false;
   };
   std::optional<Pending_jump> pending_jump_;
-  struct Nav_point {
-    std::string path;
-    lsp::Position position;
-  };
-  std::vector<Nav_point> nav_back_;
-  void lsp_nav_back();
+  // Navigation history is the only timeline (back/forward); recent files
+  // and command names are recency logs. All three persist through
+  // history/linear_history.h and are loaded on the first run().
+  history::NavigableTimeline<history::NavEntry> nav_{200};
+  history::RecencyLog<history::RecentFile> recent_{50};
+  history::RecencyLog<std::string> command_history_{100};
+  history::RecencyLog<std::string> search_history_{50};
+  history::RecencyLog<history::ReplacePair> replace_history_{50};
+  bool linear_history_loaded_ = false;
+  // Linear-history saves are debounced (1 s, input events must not pay for
+  // fsync+rename); the run loop flushes, and run() flushes before exit.
+  bool linear_history_dirty_ = false;
+  std::uint64_t linear_history_last_write_ms_ = 0;
+  void flush_linear_history();
+  void load_linear_history();
+  void note_recent_file(const std::string &path);
+  void apply_nav_point(const history::NavEntry &point, bool via_nav);
+  void nav_back();
+  void nav_forward();
   void lsp_request_completion();
   void lsp_goto_definition();
   void lsp_request_hover();

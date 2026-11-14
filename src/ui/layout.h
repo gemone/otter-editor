@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -67,6 +68,11 @@ public:
   // [kMinRatio, 1 - kMinRatio].
   bool set_panel_ratio(std::string_view panel_id, float ratio);
 
+  // Remove the leaf naming `panel_id` and collapse any split left with a
+  // single child. False when the id is absent or the tree's only leaf IS the
+  // id (an empty layout is not representable).
+  bool remove_leaf(std::string_view panel_id);
+
   // Fill `out` with each visible leaf's rectangle. Hidden leaves do not
   // take part at all: the remaining siblings grow proportionally.
   using Visible = std::function<bool(std::string_view)>;
@@ -78,6 +84,27 @@ public:
   // topmost). Both entry points share one core, so they cannot disagree.
   void compute_panels(Rect bounds, const Visible &visible,
                       std::vector<Panel_rect> &out) const;
+
+  // One seam plus the drag target behind it: the split that owns the seam
+  // and the child indices on both sides (indices into children(), hidden
+  // children included). before/after are the current visible rects.
+  struct Seam_hit {
+    Layout_node *split = nullptr;
+    std::size_t before_index = 0;
+    std::size_t after_index = 0;
+    Rect before;
+    Rect after;
+  };
+
+  // Find a seam within `slop` pixels of (x, y). Non-const: the hit points
+  // back into this tree so a drag can rewrite the two adjacent weights.
+  bool seam_at(Rect bounds, const Visible &visible, float x, float y,
+               float slop, Seam_hit &out);
+
+  // Reweight two adjacent children while keeping their combined share, so
+  // dragging one seam never changes another split's proportions.
+  bool set_pair_weights(std::size_t before, std::size_t after,
+                        float before_weight);
 
   // Fill `out` (cleared first) with one 1px rect per boundary between
   // ADJACENT visible children of every split: n-1 seams for n visible
@@ -99,6 +126,7 @@ private:
   struct Placed {
     const Layout_node *node;
     Rect rect;
+    std::size_t index = 0; // position in children_, hidden ones included
   };
 
   std::vector<Placed> place(Rect bounds, const Visible &visible) const;

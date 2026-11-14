@@ -74,28 +74,23 @@ void Editor_bindings::bind_all(sol::state &lua) {
                         const std::size_t a = first.caret.byte_offset(*doc);
                         const std::size_t b = first.anchor.byte_offset(*doc);
                         sol::table out = sol::state_view(ts).create_table();
-                        out["start"] =
-                            static_cast<long long>(std::min(a, b));
-                        out["finish"] =
-                            static_cast<long long>(std::max(a, b));
+                        out["start"] = static_cast<long long>(std::min(a, b));
+                        out["finish"] = static_cast<long long>(std::max(a, b));
                         return out;
                       });
   record_api_entry(manifest, "editor.selection", "", "table|nil");
 
   // The active editing state's name (normal/insert/...); nil when no
   // state is active. Lets key handlers and status lines read the mode.
-  editor.set_function("mode",
-                      [&engine](sol::this_state ts) -> sol::object {
-                        app::App *app = engine.app();
-                        if (app == nullptr)
-                          throw std::invalid_argument(
-                              "otter.editor.mode needs an editor session");
-                        const keymap::state::State *active =
-                            app->states().active();
-                        if (active == nullptr)
-                          return sol::make_object(ts, sol::lua_nil);
-                        return sol::make_object(ts, active->name);
-                      });
+  editor.set_function("mode", [&engine](sol::this_state ts) -> sol::object {
+    app::App *app = engine.app();
+    if (app == nullptr)
+      throw std::invalid_argument("otter.editor.mode needs an editor session");
+    const keymap::state::State *active = app->states().active();
+    if (active == nullptr)
+      return sol::make_object(ts, sol::lua_nil);
+    return sol::make_object(ts, active->name);
+  });
   record_api_entry(manifest, "editor.mode", "", "string|nil");
 }
 

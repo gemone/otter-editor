@@ -3995,7 +3995,7 @@ TEST_CASE("file tree: list_expand/list_collapse change the visible rows") {
   CHECK(app.file_tree().visible().size() == collapsed);
 }
 
-TEST_CASE("file tree: list_activate opens a file and focuses the editor") {
+TEST_CASE("file tree: list_activate opens a file and keeps the tree focused") {
   REQUIRE(g_dummy_env);
   Temp_tree tree("otter_ft_open");
   tree.file("open_me.txt", "opened through the tree\n");
@@ -4011,7 +4011,7 @@ TEST_CASE("file tree: list_activate opens a file and focuses the editor") {
 
   CHECK(full_text(app.document()) == "opened through the tree\n");
   REQUIRE(app.focus_manager().focus() != nullptr);
-  CHECK(app.focus_manager().focus()->id() == "editor");
+  CHECK(app.focus_manager().focus()->id() == "files");
 }
 
 TEST_CASE("file tree: a click selects the row and opens the file") {
@@ -4034,7 +4034,7 @@ TEST_CASE("file tree: a click selects the row and opens the file") {
   CHECK(app.file_tree().selected().filename() == "click_target.txt");
   CHECK(full_text(app.document()) == "clicked open\n");
   REQUIRE(app.focus_manager().focus() != nullptr);
-  CHECK(app.focus_manager().focus()->id() == "editor");
+  CHECK(app.focus_manager().focus()->id() == "files");
 
   // A press below the last row only takes focus; the selection survives.
   App app2;
@@ -4833,4 +4833,976 @@ assert(otter.editor.wrap() == false)
     CHECK(toggled.get<bool>(0));
     CHECK(app.editor_panel().wrap_enabled());
   }
+}
+
+TEST_CASE("modal plugin: ctrl-o runs the jump-back command") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_ctrl_o_test.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  // The stack is empty, so the command still runs and reports that there is
+  // nowhere to go — proof the chord reached lsp_nav_back, not the base map.
+  otter::sdl::push_raw_key('o', /*shift=*/false, /*ctrl=*/true);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "No earlier jump position");
+}
+
+TEST_CASE("opening a file records it in recent history") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_recent_open.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "recent\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.recent_files().size() == 1);
+  CHECK(app.recent_files().from_end(0)->path == path);
+  // Reopening moves the same path to the end instead of adding a row.
+  REQUIRE(app.load_file(path));
+  CHECK(app.recent_files().size() == 1);
+}
+
+TEST_CASE("M-x records the executed command name") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_cmd_history.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("save_file");
+  otter::sdl::push_key(Key::enter); // mx_confirm
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  const auto &history = app.command_history();
+  REQUIRE(history.size() >= 1);
+  CHECK(*history.from_end(0) == "save_file");
+}
+
+TEST_CASE("open_recent switches to the most recent other file") {
+  REQUIRE(g_dummy_env);
+  const std::string first = otter::test::temp_path("otter_recent_a.txt");
+  const std::string second = otter::test::temp_path("otter_recent_b.txt");
+  {
+    std::ofstream out(first, std::ios::binary);
+    out << "a\n";
+  }
+  {
+    std::ofstream out(second, std::ios::binary);
+    out << "b\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(first));
+  REQUIRE(app.load_file(second));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("open_recent");
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.session_path() == first);
+}
+
+TEST_CASE("search selects the first match and n/N walk without wrapping bugs") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo baz foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('n');
+  otter::sdl::push_raw_key('n');
+  otter::sdl::push_raw_key('n', /*shift=*/true);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  const auto range = app.editor().selections().front().range(app.document());
+  CHECK(range.first == 8);
+  CHECK(range.second == 11);
+  REQUIRE(app.search_history().size() >= 1);
+  CHECK(*app.search_history().from_end(0) == "foo");
+}
+
+TEST_CASE("search_select_all builds one selection per match") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_all.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo foo foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_select_all");
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.editor().cursor_count() == 3);
+}
+
+TEST_CASE("replace_all rewrites every match in one undo step") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_all.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter); // opens the replacement prompt
+  otter::sdl::push_text_input("baz");
+  otter::sdl::push_key(Key::enter); // submit
+  push_save();                      // the edit must reach disk before quit
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "baz bar baz\n");
+  REQUIRE(app.replace_history().size() >= 1);
+  CHECK(app.replace_history().from_end(0)->find == "foo");
+  CHECK(app.replace_history().from_end(0)->replace == "baz");
+}
+
+TEST_CASE("replace rewrites the selected match and keeps searching") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_one.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace");
+  otter::sdl::push_key(Key::enter); // opens "Replace:"
+  otter::sdl::push_text_input("bar");
+  otter::sdl::push_key(Key::enter);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "bar foo\n");
+  const auto range = app.editor().selections().front().range(app.document());
+  CHECK(range.first == 4);
+  CHECK(range.second == 7);
+}
+
+TEST_CASE("replace_all is a single undo step") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_undo.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("baz");
+  otter::sdl::push_key(Key::enter);
+  push_undo(); // the whole batch goes back in one step
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "foo bar foo\n");
+}
+
+TEST_CASE("a search jump is recorded in the navigation timeline") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_nav.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('g', /*shift=*/true); // G: caret at document end
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter); // wraps to the first match
+  otter::sdl::push_ctrl_key('o');   // nav_back: return to the pre-search caret
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.editor().selections().front().range(app.document()).first ==
+        app.document().byte_length());
+}
+
+TEST_CASE("search prompt updates incrementally and Esc restores the origin") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_live.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('g', /*shift=*/true); // G: end of document
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("fo"); // live: selects 1/2 without Enter
+  otter::sdl::push_key(Key::escape);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "1/2: fo");
+  CHECK(app.editor().selections().front().range(app.document()).first ==
+        app.document().byte_length());
+}
+
+TEST_CASE("the search prompt recalls history with Up") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_recall.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter); // caret now at the end of match 0
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_key(Key::up); // recall "foo"; live search from byte 3
+  otter::sdl::push_key(Key::escape);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "2/2: foo");
+  const auto range = app.editor().selections().front().range(app.document());
+  CHECK(range.first == 3);
+  CHECK(range.second == 3);
+}
+
+TEST_CASE("whole-word search toggles from M-x and re-searches") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_word.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo foobar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter); // 3 matches, first selected
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_whole_word");
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "2/2: foo");
+  const auto range = app.editor().selections().front().range(app.document());
+  CHECK(range.first == 11);
+  CHECK(range.second == 14);
+}
+
+TEST_CASE("the replace prompt recalls the previous replacement with Up") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_recall.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace");
+  otter::sdl::push_key(Key::enter); // "Replace:"
+  otter::sdl::push_text_input("bar");
+  otter::sdl::push_key(Key::enter); // first match replaced
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_key(Key::up); // recall "bar"
+  otter::sdl::push_key(Key::enter);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "bar bar\n");
+}
+
+TEST_CASE("the persisted search history is recallable across sessions") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_prefill.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  {
+    App first;
+    otter::test::hide_files_panel(first);
+    REQUIRE(first.load_file(path));
+    REQUIRE(first.load_plugin(plugin_path()));
+    otter::sdl::push_raw_key('/');
+    otter::sdl::push_text_input("foo");
+    otter::sdl::push_key(Key::enter);
+    push_quit_cmd();
+    REQUIRE(first.run() == 0);
+  }
+  App second;
+  otter::test::hide_files_panel(second);
+  REQUIRE(second.load_file(path));
+  REQUIRE(second.load_plugin(plugin_path()));
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_key(Key::up); // recall the persisted "foo"
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(second.run() == 0);
+  CHECK(second.status_notice() == "1/2: foo");
+}
+
+TEST_CASE("typing a search one character at a time narrows the matches") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_narrow.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("f");
+  otter::sdl::push_text_input("o");
+  otter::sdl::push_text_input("o"); // narrowing runs on each extension
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "1/2: foo");
+  const auto range = app.editor().selections().front().range(app.document());
+  CHECK(range.first == 0);
+  CHECK(range.second == 3);
+}
+
+TEST_CASE("select mode feeds multi-cursor edits") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_select_edit.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_select_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_ctrl_key('w'); // base cut_selection on every selection
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == " bar \n");
+}
+
+TEST_CASE("search jumps walk backward and forward through the timeline") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_nav_walk.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('g', /*shift=*/true); // end (byte 12)
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter); // land on match 0 (caret 3)
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter); // land on match 1 (caret 11)
+  otter::sdl::push_ctrl_key('o');   // back -> caret 3
+  otter::sdl::push_ctrl_key('o');   // back -> byte 12
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.editor().selections().front().range(app.document()).first == 12);
+}
+
+TEST_CASE("replace_all can be undone and redone as one step") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_redo.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("baz");
+  otter::sdl::push_key(Key::enter);
+  push_undo();
+  push_redo();
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "baz bar baz\n");
+}
+
+TEST_CASE("search_clear drops the active search without moving the caret") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_clear_cmd.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_clear");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('n'); // no active search any more
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "No active search");
+}
+
+TEST_CASE("regex mode finds digit runs and replace_all rewrites them") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_regex.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "a1 b22\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_regex"); // enable PCRE2 mode
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("\\d+");
+  otter::sdl::push_key(Key::enter); // selects the first digit run
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("N");
+  otter::sdl::push_key(Key::enter);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "aN bN\n");
+}
+
+TEST_CASE("whole-word live typing no longer trusts prefix narrowing") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_ww_narrow.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo foobar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_whole_word");
+  otter::sdl::push_key(Key::enter); // whole-word on
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_text_input("b"); // extends into "foobar": not a word match
+  otter::sdl::push_key(
+      Key::enter); // submit before quitting: the prompt owns C-x
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "No matches: foob");
+}
+
+TEST_CASE("live narrowing stays non-overlapping for plain queries") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_narrow_overlap.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "aaab\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("a");
+  otter::sdl::push_text_input("a");
+  otter::sdl::push_key(
+      Key::enter); // submit before quitting: the prompt owns C-x
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "1/1: aa");
+}
+
+TEST_CASE("selecting zero-length matches reports nothing selectable") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_zero_len.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abc\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_regex");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("x*");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_select_all");
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() == "Matches have zero length — nothing to select");
+  CHECK(app.editor().cursor_count() == 1);
+}
+
+TEST_CASE("open_recent keeps the unsaved-changes notice") {
+  REQUIRE(g_dummy_env);
+  const std::string open_path = otter::test::temp_path("otter_recent_cur.txt");
+  const std::string other = otter::test::temp_path("otter_recent_old.txt");
+  {
+    std::ofstream out(open_path, std::ios::binary);
+    out << "current\n";
+  }
+  {
+    std::ofstream out(other, std::ios::binary);
+    out << "older\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(other));
+  REQUIRE(app.load_file(open_path)); // recent: [open_path, other]
+  otter::sdl::push_raw_key('i');
+  otter::sdl::push_text_input("dirty"); // buffer now has unsaved changes
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("open_recent");
+  otter::sdl::push_key(Key::enter);
+  push_forget();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice() ==
+        "Unsaved changes — save or M-x quit_forget first");
+}
+
+TEST_CASE("literal search scans multi-megabyte files window by window") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_big.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    std::string block(1024, 'x');
+    for (int i = 0; i < 1500; ++i) {
+      out << block << "needle"; // ~1.5 MiB, one match per 1030 bytes
+    }
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("needle");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_select_all");
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.editor().cursor_count() == 1500);
+}
+
+TEST_CASE("normal mode remaps the base editing keys like vim") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_normal_keys.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "ab\ncd\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_key(Key::enter); // cr: down + first non-blank, NO newline
+  otter::sdl::push_key(Key::tab);   // inert in normal
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "ab\ncd\n");
+  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.editor().cursor().char_col() == 0);
+}
+
+TEST_CASE("visual backspace cuts the selection like d") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_visual_bspc.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abcd\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('v');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('l'); // select "abc" (charwise mark starts empty)
+  otter::sdl::push_key(Key::backspace);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "d\n");
+}
+
+TEST_CASE("visual Enter extends down and Del does not delete") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_visual_ret.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abc\ndef\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('v');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('l');    // select "abc"
+  otter::sdl::push_key(Key::enter); // extend down a line
+  otter::sdl::push_key(Key::del);   // inert in visual: must not delete
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "abc\ndef\n");
+  CHECK(app.editor().cursor().line() == 1);
+}
+
+TEST_CASE("clicking the files panel focuses it and the wheel scrolls it") {
+  REQUIRE(g_dummy_env);
+  const std::string dir = otter::test::fresh_temp_dir("otter_tree_scroll");
+  std::filesystem::create_directories(dir);
+  for (int i = 0; i < 200; ++i) {
+    std::ofstream out(dir + "/f" + std::to_string(i) + ".txt");
+    out << "x\n";
+  }
+  App app;
+  app.set_file_tree_root(dir); // sidebar visible with 200 rows to scroll
+
+  // click inside the sidebar, then wheel: 5 rows down at the panel's
+  // one-row-per-notch scale
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_wheel(-5.0f);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "files");
+  CHECK(app.file_tree_panel()->first_row() == 5);
+}
+
+TEST_CASE("clicking the editor hands focus back from the panel") {
+  REQUIRE(g_dummy_env);
+  const std::string dir = otter::test::fresh_temp_dir("otter_tree_focus2");
+  std::filesystem::create_directories(dir);
+  for (int i = 0; i < 50; ++i) {
+    std::ofstream out(dir + "/g" + std::to_string(i) + ".txt");
+    out << "x\n";
+  }
+  App app;
+  app.set_file_tree_root(dir);
+
+  otter::sdl::push_mouse_button(35.0f, 45.0f);   // sidebar: focus files
+  otter::sdl::push_mouse_button(400.0f, 400.0f); // editor body: focus editor
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+}
+
+TEST_CASE("panel lifecycle: create, place, focus, destroy") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+
+  CHECK(app.create_panel("notes", "placeholder"));
+  CHECK_FALSE(app.create_panel("notes", "placeholder")); // id taken
+  CHECK_FALSE(app.create_panel("second", "editor"));     // singleton
+  CHECK_FALSE(app.create_panel("second", "nope"));       // unknown kind
+  CHECK(app.create_panel("second", "placeholder"));
+  REQUIRE(app.focus_manager().find("notes") != nullptr);
+  CHECK(app.focus_manager().find("notes")->rect().empty()); // unplaced
+
+  // place both placeholders in a column next to the editor
+  auto &layout = app.panel_layout();
+  layout = otter::ui::Layout_node::split(
+      otter::ui::Split_direction::row,
+      {otter::ui::Layout_node::leaf("editor", 2.0f),
+       otter::ui::Layout_node::split(
+           otter::ui::Split_direction::column,
+           {otter::ui::Layout_node::leaf("notes", 1.0f),
+            otter::ui::Layout_node::leaf("second", 1.0f)})});
+  app.set_panel_layout(app.panel_layout()); // recompute rects
+
+  REQUIRE(app.focus_manager().find("notes") != nullptr);
+  CHECK_FALSE(app.focus_manager().find("notes")->rect().empty());
+  CHECK_FALSE(app.focus_manager().find("second")->rect().empty());
+
+  // focus notes and destroy second: focus moves on, the column collapses
+  REQUIRE(app.focus_manager().set_focus("notes"));
+  CHECK(app.destroy_panel("second"));
+  CHECK(app.focus_manager().find("second") == nullptr);
+  CHECK_FALSE(app.panel_layout().remove_leaf("second")); // already gone
+  app.set_panel_layout(app.panel_layout());
+  CHECK_FALSE(app.focus_manager().find("notes")->rect().empty());
+
+  // script-created panels are destroyable, built-ins are not
+  CHECK(app.destroy_panel("notes"));
+  CHECK_FALSE(app.destroy_panel("notes"));
+  CHECK_FALSE(app.destroy_panel("editor"));
+  CHECK_FALSE(app.destroy_panel("files"));
+
+  // the layout collapsed back to a single editor leaf
+  auto root = app.panel_layout();
+  CHECK(root.is_leaf());
+  CHECK(root.panel_id() == "editor");
+}
+
+TEST_CASE("search highlights cover every match") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_hl_ranges.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  const auto &ranges = app.editor_panel().search_highlights();
+  REQUIRE(ranges.size() == 2);
+  CHECK(ranges[0].first == 0);
+  CHECK(ranges[0].second == 3);
+  CHECK(ranges[1].first == 8);
+  CHECK(ranges[1].second == 11);
+}
+
+TEST_CASE("search highlights cover every match and clear with the search") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_hl_solid.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_clear");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('n'); // no active search any more
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  const auto &ranges = app.editor_panel().search_highlights();
+  CHECK(ranges.empty());
+}
+
+TEST_CASE("destructive base chords die in normal and visual modes") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_chord_leak.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  // normal: the cut/copy chords must not act
+  otter::sdl::push_ctrl_key('k');
+  otter::sdl::push_ctrl_key('w');
+  push_copy();
+  // visual: ctrl-d must not delete the selection's neighbour
+  otter::sdl::push_raw_key('v');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_raw_key('l');
+  otter::sdl::push_ctrl_key('d');
+  otter::sdl::push_key(Key::escape);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "foo\n");
+}
+
+TEST_CASE("normal dd cuts the line") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_dd_plain.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abcdef\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('d');
+  otter::sdl::push_raw_key('d');
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "");
+}
+
+TEST_CASE("mouse selection enters visual; a bare click lands back in normal") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_mouse_visual.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abcdef\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  // Bare click (press + release, no drag): visual on press, but the empty
+  // selection collapses back to normal on release. The click lands on the
+  // text's first row ((35,45) is the mapping other mouse tests rely on);
+  // a click past EOF would mark the phantom last line and dd there no-ops.
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_mouse_button(35.0f, 45.0f, 1, false);
+  otter::sdl::push_raw_key('d'); // normal: pending dd — visual: cut
+  otter::sdl::push_raw_key('d');
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.states().active_name() == "normal");
+  CHECK(full_text(app.document()) == ""); // dd cut the whole line
+}
+
+TEST_CASE("mouse drag selects and stays in visual until it acts") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_mouse_drag.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abcdefgh\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_mouse_motion(2000.0f, 45.0f); // drag to the line end
+  otter::sdl::push_mouse_button(2000.0f, 45.0f, 1, false);
+  otter::sdl::push_raw_key('d'); // still visual: cuts the dragged selection
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.states().active_name() == "normal");
+  CHECK(full_text(app.document()).find("abcdefgh") == std::string::npos);
 }

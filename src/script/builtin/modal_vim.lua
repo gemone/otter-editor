@@ -15,6 +15,16 @@ local function change(cmd)
   end
 end
 
+-- Mouse gestures land in visual (vim: drag = visual selection). A bare
+-- click collapses back to normal via visual's <mouse-release>; ctrl/alt
+-- clicks stay here because multi-cursor is normal-mode work.
+local function to_visual_and(cmd)
+  return function()
+    otter.state.switch("visual")
+    otter.command.execute(cmd)
+  end
+end
+
 -- mark + cut: every vim delete carries its text into the unnamed
 -- register (the clipboard), exactly like dd/x in real vim
 local function cut_with(mark)
@@ -44,6 +54,33 @@ otter.state.define("normal", {
   ["$"] = "move_line_end",
   g = { g = "move_doc_start" },
   G = "move_doc_end",
+
+  -- The base layer owns <ret>/<bspc>/<del>/<tab> as EDITING commands; a
+  -- modal normal state must not inherit them unbound (Enter would insert a
+  -- newline). Each is remapped to its vim meaning here.
+  ["<ret>"] = function() -- cr: down one line, first non-blank
+    otter.command.execute("move_line_down")
+    otter.command.execute("move_line_smart_start")
+  end,
+  ["<bspc>"] = "move_char_left", -- BS walks back (v1: within the line)
+  ["<del>"] = cut_with("select_char_forward"), -- Del = x
+  ["<tab>"] = function() end, -- vim jumps to the next tab stop; v1: inert
+  -- The base layer's DESTRUCTIVE chords must not leak into normal: C-k would
+  -- cut to line end, C-w cut the selection, M-w copy it. C-y/C-e keep their
+  -- vim scroll meaning instead of paste/move-to-line-end.
+  ["ctrl-k"] = function() end,
+  -- C-w keeps the cut (it only acts on an active selection, which is what
+  -- select mode uses); without a selection it is a no-op.
+  ["ctrl-w"] = "cut_selection",
+  ["alt-w"] = function() end,
+  ["ctrl-y"] = "scroll_line_up",
+  ["ctrl-e"] = "scroll_line_down",
+
+  -- Mouse gestures: press/drag/word-click enter visual (see the helper).
+  ["<mouse-left>"] = to_visual_and("mouse_click"),
+  ["<mouse-drag>"] = to_visual_and("mouse_extend_selection"),
+  ["<mouse-double>"] = to_visual_and("mouse_select_word"),
+  ["<mouse-triple>"] = to_visual_and("mouse_select_line"),
 
   i = enter_insert,
   I = change("move_line_start"),   -- insert at first non-blank (v1: col 0)
@@ -88,6 +125,9 @@ otter.state.define("normal", {
     enter_insert()
   end,
 
+  ["/"] = "search",
+  n = "search_next",
+  N = "search_prev",
   x = cut_with("select_char_forward"),
   X = cut_with("select_char_backward"),
   d = {
@@ -107,6 +147,9 @@ otter.state.define("normal", {
   z = { z = "view_center" },
   u = "undo",
   ["ctrl-r"] = "redo",
+  -- Vim's jump list: ctrl-o back, ctrl-i forward
+  ["ctrl-o"] = "nav_back",
+  ["ctrl-i"] = "nav_forward",
 
   -- v/V mark AND enter visual (char-wise / line-wise)
   v = function()
@@ -179,6 +222,25 @@ otter.state.define("visual", {
   d = operate("cut_selection"),
   ["ctrl-w"] = operate("cut_selection"), -- the base cut chord lands like x
   c = change("cut_selection"), -- the exception: c lands in insert
+
+  -- the same base-key leak applies here: BS cuts the selection, Enter
+  -- extends down a line, and Tab/Del must not reach the document. The
+  -- destructive chords (C-d/C-k/C-y/M-w) die here too.
+  ["<bspc>"] = operate("cut_selection"),
+  ["<ret>"] = "extend_line_down",
+  ["<del>"] = function() end,
+  ["<tab>"] = function() end,
+  ["ctrl-d"] = function() end,
+  ["ctrl-k"] = function() end,
+  ["ctrl-y"] = function() end,
+  ["alt-w"] = function() end,
+
+  -- A bare click (no drag) leaves an empty selection: collapse to normal.
+  ["<mouse-release>"] = function()
+    if otter.editor.selection() == nil then
+      otter.state.switch("normal")
+    end
+  end,
 
   v = "select_charwise", -- back to character-wise marking
   V = "select_line",     -- line-wise marking

@@ -52,11 +52,17 @@ public:
     return false;
   }
 
-  virtual void on_focus_changed(bool /*focused*/) {}
+  // The hosting panel gained/lost the keyboard. The default remembers the
+  // state so content can paint a focus indicator; overrides should call it.
+  virtual void on_focus_changed(bool focused) { focused_ = focused; }
+  bool focused() const { return focused_; }
 
   // The hosting panel became visible or hidden. Content may drop per-frame
   // caches here; the default does nothing.
   virtual void on_visibility_changed(bool /*visible*/) {}
+
+protected:
+  bool focused_ = false;
 };
 
 } // namespace otter::ui

@@ -19,6 +19,7 @@ function ship_builtin(target)
     os.cp("$(projectdir)/src/script/builtin/modal_vim.lua", builtin)
     os.cp("$(projectdir)/src/script/builtin/shared.lua", builtin)
     os.cp("$(projectdir)/src/script/builtin/default_keymap.lua", builtin)
+    os.cp("$(projectdir)/src/script/builtin/default_keys.lua", builtin)
     os.cp("$(projectdir)/src/script/builtin/modes/*.lua", modes)
 end
 

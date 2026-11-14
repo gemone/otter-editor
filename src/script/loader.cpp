@@ -81,6 +81,19 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
     } else {
       warn_missing_asset(modal);
     }
+    // The panel/state key layers: the non-base shortcuts live here so a
+    // user config rebinds or unbinds them (otter.panel.unbind /
+    // otter.state.unbind) without touching the binary.
+    const std::filesystem::path default_keys =
+        builtin_asset("default_keys.lua");
+    if (file_exists(default_keys)) {
+      auto loaded = load_file(default_keys.string());
+      if (!loaded)
+        log_.warning("builtin key layers failed, defaults retained: " +
+                     script::message(loaded.error()));
+    } else {
+      warn_missing_asset(default_keys);
+    }
     // The modes call into this helper module through their own import;
     // preloading it keeps a mode from depending on directory order.
     const std::filesystem::path shared = builtin_asset("shared.lua");

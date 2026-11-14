@@ -66,6 +66,27 @@ bool Layout_node::set_panel_ratio(std::string_view panel_id, float ratio) {
   return false;
 }
 
+bool Layout_node::remove_leaf(std::string_view panel_id) {
+  if (is_leaf())
+    return false; // the root leaf cannot go: an empty layout is invalid
+  for (auto it = children_.begin(); it != children_.end(); ++it) {
+    if (it->is_leaf() && it->panel_id_ == panel_id) {
+      children_.erase(it);
+      if (children_.size() == 1)
+        *this = std::move(children_.front());
+      return true;
+    }
+  }
+  for (auto &child : children_) {
+    if (child.remove_leaf(panel_id)) {
+      if (children_.size() == 1)
+        *this = std::move(children_.front());
+      return true;
+    }
+  }
+  return false;
+}
+
 void Layout_node::compute_rects(
     Rect bounds, const Visible &visible,
     std::unordered_map<std::string, Rect> &out) const {
@@ -136,6 +157,55 @@ void Layout_node::collect_separators(Rect bounds, const Visible &visible,
     child.node->collect_separators(child.rect, visible, out);
 }
 
+bool Layout_node::seam_at(Rect bounds, const Visible &visible, float x, float y,
+                          float slop, Seam_hit &out) {
+  if (is_leaf())
+    return false;
+  const std::vector<Placed> placed = place(bounds, visible);
+  const bool row = direction_ == Split_direction::row;
+  for (std::size_t i = 1; i < placed.size(); ++i) {
+    const Rect &before = placed[i - 1].rect;
+    const Rect &after = placed[i].rect;
+    if (row) {
+      if (after.w <= 0.0f || bounds.h <= 0.0f)
+        continue;
+      if (std::abs(x - after.x) <= slop && y >= bounds.y - slop &&
+          y < bounds.y + bounds.h + slop) {
+        out = {this, placed[i - 1].index, placed[i].index, before, after};
+        return true;
+      }
+    } else {
+      if (after.h <= 0.0f || bounds.w <= 0.0f)
+        continue;
+      if (std::abs(y - after.y) <= slop && x >= bounds.x - slop &&
+          x < bounds.x + bounds.w + slop) {
+        out = {this, placed[i - 1].index, placed[i].index, before, after};
+        return true;
+      }
+    }
+  }
+  for (const Placed &child : placed) {
+    // A seam inside a nested split belongs to that split's own weights.
+    if (const_cast<Layout_node *>(child.node)
+            ->seam_at(child.rect, visible, x, y, slop, out))
+      return true;
+  }
+  return false;
+}
+
+bool Layout_node::set_pair_weights(std::size_t before, std::size_t after,
+                                   float before_weight) {
+  if (before >= children_.size() || after >= children_.size() ||
+      before == after)
+    return false;
+  const float sum = std::max(0.0f, children_[before].weight_) +
+                    std::max(0.0f, children_[after].weight_);
+  before_weight = std::clamp(before_weight, 0.0f, sum);
+  children_[before].weight_ = before_weight;
+  children_[after].weight_ = sum - before_weight;
+  return true;
+}
+
 std::vector<Layout_node::Placed>
 Layout_node::place(Rect bounds, const Visible &visible) const {
   std::vector<Placed> out;
@@ -145,18 +215,22 @@ Layout_node::place(Rect bounds, const Visible &visible) const {
   // Visible children only: a hidden leaf neither takes space nor shifts
   // the others' relative weights (they renormalize over what remains).
   std::vector<const Layout_node *> shown;
+  std::vector<std::size_t> shown_index;
   shown.reserve(children_.size());
-  for (const Layout_node &child : children_) {
+  shown_index.reserve(children_.size());
+  for (std::size_t i = 0; i < children_.size(); ++i) {
+    const Layout_node &child = children_[i];
     // Skip hidden leaves AND subtrees with no visible leaf at all, so an
     // all-hidden nested panel does not occupy a parent weight share.
     if (!has_visible_leaf(child, visible))
       continue;
     shown.push_back(&child);
+    shown_index.push_back(i);
   }
   if (shown.empty())
     return out;
   if (shown.size() == 1) {
-    out.push_back({shown.front(), bounds});
+    out.push_back({shown.front(), bounds, shown_index.front()});
     return out;
   }
 
@@ -260,7 +334,7 @@ Layout_node::place(Rect bounds, const Visible &visible) const {
       child.y = origin + static_cast<float>(edge);
       child.h = static_cast<float>(widths[i]);
     }
-    out.push_back({shown[i], child});
+    out.push_back({shown[i], child, shown_index[i]});
     edge += widths[i];
   }
   return out;

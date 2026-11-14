@@ -642,6 +642,26 @@ int App::run() {
     }
     if (!quit_requested_ && service_timers())
       dirty = true;
+    // Queue work runs ONLY in idle time: no event was waiting, so the
+    // user's input (handled above) never sits behind a paste slice.
+    if (!quit_requested_ && !waiting) {
+      if (editor_.paste_active()) {
+        editor_.advance_paste();
+        dirty = true;
+      } else if (!paste_queue_.empty()) {
+        // the paste finished: replay queued input through the normal
+        // dispatch paths, preserving the key/text distinction
+        auto queue = std::move(paste_queue_);
+        paste_queue_.clear();
+        for (auto &entry : queue) {
+          if (auto *key = std::get_if<key::Key>(&entry))
+            dispatch_key(*key);
+          else
+            handle_text_input(std::get<std::string>(entry));
+        }
+        dirty = true;
+      }
+    }
     // A visibility toggle inside the drained events changed the layout after
     // this iteration's update_geometry: recompute before painting.
     if (!quit_requested_ && layout_dirty_) {
@@ -2503,8 +2523,12 @@ void App::draw() {
     left += backend_->measure_text(cutting) + 24.0f;
   }
   if (editor_.paste_active()) {
-    const std::string pasting =
+    // the queue prompt: progress plus the backlog still to insert
+    const std::uint64_t pending = editor_.paste_pending();
+    std::string pasting =
         "Pasting... " + std::to_string(editor_.paste_percent()) + "%";
+    if (pending >= (1u << 20))
+      pasting += " (" + std::to_string(pending >> 20) + " MiB queued)";
     backend_->draw_text(left, status_y, pasting, kStatusFg);
     left += backend_->measure_text(pasting) + 24.0f;
   }
@@ -5580,22 +5604,7 @@ bool App::service_timers() {
     editor_.service_pending_edits();
     dirty = true; // the Cutting… badge advances + completion re-assembles
   }
-  if (editor_.paste_active()) {
-    editor_.advance_paste();
-    dirty = true; // the Pasting… badge advances each frame
-  } else if (!paste_queue_.empty()) {
-    // the paste finished: replay queued input through the normal dispatch
-    // paths, preserving the key/text distinction
-    auto queue = std::move(paste_queue_);
-    paste_queue_.clear();
-    for (auto &entry : queue) {
-      if (auto *key = std::get_if<key::Key>(&entry))
-        dispatch_key(*key);
-      else
-        handle_text_input(std::get<std::string>(entry));
-    }
-    dirty = true;
-  }
+
   // Open-document watching. Native backends are drained every iteration
   // (a non-blocking read); the polling backend's stat sweep runs on the
   // 1 s cadence. App owns the cadence so watcher tests never sleep.

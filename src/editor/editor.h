@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "document/document.h"
+#include "editor/chunk_queue.h"
 #include "history/anchor.h"
 #include "history/error.h"
 #include "history/transaction.h"
@@ -276,6 +277,8 @@ public:
   // True while a progressive paste is inserting (buffer input queues).
   bool paste_active() const { return paste_ != nullptr; }
   int paste_percent() const;
+  // Bytes still queued (the status prompt shows the backlog).
+  std::uint64_t paste_pending() const;
   // Insert the next slice (the App calls this once per frame).
   void advance_paste();
   // Drop an in-flight paste (the inserted bytes stay; the group closes).
@@ -573,35 +576,21 @@ public:
   // unique_ptr: the struct holds atomics (non-movable) and the pointer
   // keeps element addresses stable while a job runs.
   std::deque<std::unique_ptr<Pending_edit_job>> pending_jobs_;
-  // Progressive paste = a rate-limited chunk queue. Sources hold the
-  // register's parts (payload references first — the bytes are already
-  // in the store); every frame drains a bounded slice whose budget
-  // ADAPTS to the measured drain time (starts at 1 MiB, doubles while
-  // frames stay under the 5 ms cap, halves when they overshoot), so a
-  // 2 GiB paste keeps the viewport at full frame rate. The slices mutate
-  // the document directly at a fixed point (the user's caret stays
-  // theirs; motions stay live); the undo record assembles ONCE at
-  // completion and cites the register's payload entries — metadata
-  // sized, no close-time spill.
-  struct Chunk_queue {
-    struct Source {
-      history::Text_slot slot;
-      std::size_t offset = 0; // consumed within the slot
-    };
-    std::deque<Source> sources;
-    std::uint64_t total = 0;
-    std::uint64_t inserted = 0;
-    std::uint64_t frame_budget = 1u << 20; // adapts per frame
-    // Fixed insert point: slices land here (shifted by what already
-    // landed), so the user's caret stays theirs while the paste runs.
+  // Progressive paste state: the core Chunk_queue meters the bytes;
+  // this wrapper owns the placement (fixed insert point, the replaced
+  // selection's del side, the optional line opener) and the record
+  // assembly at completion.
+  struct Paste_state {
+    Chunk_queue queue;
+    std::vector<history::Text_slot> record_parts; // for the completion txn
     std::size_t base = 0;
-    std::size_t sel_len = 0; // selection length the first slice replaces
-    std::string sel_text;    // the replaced bytes (the record's del side)
+    std::size_t sel_len = 0;
+    std::string sel_text;
     std::uint64_t cursor_before = 0;
     bool opener = false; // a "\n" line opener landed at opener_at
     std::size_t opener_at = 0;
   };
-  std::unique_ptr<Chunk_queue> paste_;
+  std::unique_ptr<Paste_state> paste_;
   bool queued_undo_ = false;
   bool queued_redo_ = false;
   void adopt_pending_job(std::unique_ptr<Pending_edit_job> job);

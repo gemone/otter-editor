@@ -1510,12 +1510,8 @@ bool Editor::begin_paste(bool linewise) {
   if (reg.parts.empty())
     return false;
   std::uint64_t total = 0;
-  for (const history::Text_slot &slot : reg.parts) {
-    if (const std::string *text = inline_text(slot))
-      total += text->size();
-    else
-      total += history::payload_of(slot)->length;
-  }
+  for (const history::Text_slot &slot : reg.parts)
+    total += history::slot_length(slot);
   close_group();
   if (total <= kProgressive_paste_min) {
     // small register: the existing streaming paths (bounded, quick)
@@ -1525,18 +1521,16 @@ bool Editor::begin_paste(bool linewise) {
     }
     return paste_parts(linewise);
   }
-  // -- progressive: the chunk queue drains across frames, one undo step
-  // at the end. The rate limiter adapts the per-frame budget so frames
-  // stay inside the 5 ms cap while the queue empties as fast as safe.
+  // -- progressive: the core Chunk_queue drains across frames, one undo
+  // step at the end (rate limiting lives in the queue).
   const bool single = selections_.size() == 1;
   if (linewise && !single)
     return paste_parts(linewise); // multi-cursor linewise: materialized
   if (paste_ != nullptr)
     return false; // a paste is already running
   close_group();
-  paste_ = std::make_unique<Chunk_queue>();
-  paste_->total = total;
-  pending_tag_ = "paste"; // the opener and every slice land in one group
+  paste_ = std::make_unique<Paste_state>();
+  paste_->cursor_before = primary().caret.byte_offset(doc_);
   if (linewise) {
     // single selection: the paste point is the start of the line below
     const std::size_t line = primary().caret.line();
@@ -1568,8 +1562,10 @@ bool Editor::begin_paste(bool linewise) {
     if (paste_->sel_len != 0)
       paste_->sel_text = doc_.text_in_range(first, second);
   }
-  for (const history::Text_slot &slot : reg.parts)
-    paste_->sources.push_back(Chunk_queue::Source{slot, 0});
+  for (const history::Text_slot &slot : reg.parts) {
+    paste_->record_parts.push_back(slot);
+    paste_->queue.enqueue(slot);
+  }
   advance_paste(); // the first slice lands this frame (≤100 ms first paint)
   return true;
 }
@@ -1577,55 +1573,22 @@ bool Editor::begin_paste(bool linewise) {
 void Editor::advance_paste() {
   if (paste_ == nullptr)
     return;
-  const auto started = std::chrono::steady_clock::now();
-  std::uint64_t frame = 0;
-  constexpr std::uint64_t kChunk = 256u << 10; // small inserts: short frames
-  constexpr auto kFrameCap = std::chrono::milliseconds(5);
-  while (paste_ != nullptr && frame < paste_->frame_budget) {
-    if (paste_->sources.empty()) {
-      finish_paste();
-      return;
-    }
-    Chunk_queue::Source &source = paste_->sources.front();
-    std::string slice;
-    const bool first_slice = paste_->inserted == 0;
-    if (const std::string *text = inline_text(source.slot)) {
-      const std::size_t remaining = text->size() - source.offset;
-      const std::size_t take =
-          std::min<std::size_t>(remaining, static_cast<std::size_t>(kChunk));
-      slice = text->substr(source.offset, take);
-      source.offset += take;
-      if (source.offset >= text->size())
-        paste_->sources.pop_front();
-      paste_->inserted += take;
-      frame += take;
-    } else {
-      const history::Payload_ref &ref = *history::payload_of(source.slot);
-      const std::uint64_t remaining = ref.length - source.offset;
-      const std::uint64_t take = std::min<std::uint64_t>(remaining, kChunk);
-      auto got = journal_->read_payload_range(ref.offset + source.offset, take,
-                                              [&](std::string_view chunk) {
-                                                slice += chunk;
-                                                return true;
-                                              });
-      if (!got)
-        log_.warning("paste payload read failed: {}", got.error().detail);
-      source.offset += take;
-      if (source.offset >= ref.length)
-        paste_->sources.pop_front();
-      paste_->inserted += take;
-      frame += take;
-    }
+  const auto reader = [this](
+                          std::uint64_t offset, std::uint64_t length,
+                          const std::function<bool(std::string_view)> &sink) {
+    return journal_->read_payload_range(offset, length, sink).value_or(false);
+  };
+  const auto apply = [this](std::string_view slice, bool first) {
     // Slices land at the fixed paste point; carets shift with the
     // document. The user's caret is theirs — motions stay live.
     const std::size_t at = static_cast<std::size_t>(
-        paste_->base + (first_slice ? 0 : paste_->inserted - slice.size()));
-    if (first_slice && paste_->sel_len != 0)
+        paste_->base + (first ? 0 : paste_->queue.inserted()));
+    if (first && paste_->sel_len != 0)
       doc_.erase(at, paste_->sel_len);
     doc_.insert(at, slice);
     for (Selection &sel : selections_) {
       const auto shift = [&](std::size_t byte) {
-        if (first_slice && paste_->sel_len != 0) {
+        if (first && paste_->sel_len != 0) {
           if (byte > paste_->base + paste_->sel_len)
             byte -= paste_->sel_len;
           else if (byte > paste_->base)
@@ -1640,20 +1603,9 @@ void Editor::advance_paste() {
       b = shift(sel.anchor.byte_offset(doc_));
       place_cursor(sel.anchor, doc_, b);
     }
-    if (std::chrono::steady_clock::now() - started > kFrameCap * 2)
-      break; // way over: yield the frame even mid-budget
-  }
-  if (paste_ == nullptr)
-    return;
-  // Rate limiter: grow while drains stay under the frame cap, shrink
-  // when they overshoot (the wall check above yields early regardless).
-  const auto elapsed = std::chrono::steady_clock::now() - started;
-  if (elapsed < kFrameCap && frame == paste_->frame_budget)
-    paste_->frame_budget =
-        std::min<std::uint64_t>(paste_->frame_budget * 2, 16u << 20);
-  else if (elapsed > kFrameCap)
-    paste_->frame_budget =
-        std::max<std::uint64_t>(paste_->frame_budget / 2, 256u << 10);
+  };
+  if (!paste_->queue.drain(apply, reader))
+    finish_paste();
 }
 
 void Editor::finish_paste() {
@@ -1662,13 +1614,8 @@ void Editor::finish_paste() {
   // One undo step assembled ONCE, citing the register's payload entries:
   // the pasted bytes are already in the store, so the record is
   // metadata-sized and closing costs nothing (no close-time spill).
-  if (journal_ != nullptr &&
-      (paste_->inserted != 0 || paste_->sel_len != 0 || paste_->opener)) {
-    const auto part_len = [](const history::Text_slot &slot) {
-      if (const std::string *text = inline_text(slot))
-        return text->size();
-      return static_cast<std::size_t>(history::payload_of(slot)->length);
-    };
+  if (journal_ != nullptr && (paste_->queue.inserted() != 0 ||
+                              paste_->sel_len != 0 || paste_->opener)) {
     history::Transaction txn;
     txn.cursor_before = paste_->cursor_before;
     txn.cursor_after = primary().caret.byte_offset(doc_);
@@ -1683,14 +1630,14 @@ void Editor::finish_paste() {
       txn.changes.push_back(std::move(change));
       off += 1;
     }
-    for (const Chunk_queue::Source &source : paste_->sources) {
+    for (const history::Text_slot &slot : paste_->record_parts) {
       history::Change change;
       change.offset = off;
       if (first_change && paste_->sel_len != 0)
         change.del_text = std::move(paste_->sel_text);
-      change.ins_text = source.slot;
+      change.ins_text = slot;
       txn.changes.push_back(std::move(change));
-      off += part_len(source.slot);
+      off += history::slot_length(slot);
       first_change = false;
     }
     journal_->record(std::move(txn));
@@ -1734,10 +1681,11 @@ bool Editor::paste_parts(bool linewise) {
 }
 
 int Editor::paste_percent() const {
-  if (paste_ == nullptr)
-    return -1;
-  return static_cast<int>(paste_->inserted * 100 /
-                          std::max<std::uint64_t>(paste_->total, 1));
+  return paste_ == nullptr ? -1 : paste_->queue.percent();
+}
+
+std::uint64_t Editor::paste_pending() const {
+  return paste_ == nullptr ? 0 : paste_->queue.pending();
 }
 
 std::optional<std::string> Editor::yank_selection() {

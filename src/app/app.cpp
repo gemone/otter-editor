@@ -4499,28 +4499,40 @@ void App::setup_keymap() {
               [this] { editor_.delete_word_forward(); });
 
   // -- clipboard -------------------------------------------------------------
-  const auto copy_to_clipboard = [this](const std::string &text) {
+  // The editor's registers are the paste source; the system clipboard only
+  // mirrors explicit copies/cuts when clipboard_sync is on (default off —
+  // a 128 MiB cut once blew up SDL's UTF-16 conversion into a 2.88 GiB
+  // footprint). Over the byte cap the sync skips with a notice.
+  const auto sync_clipboard = [this](const std::string &text) {
+    if (!clipboard_sync_)
+      return;
+    if (text.size() > clipboard_max_bytes_) {
+      status_notice_ = "Clipboard sync skipped: text exceeds the "
+                       "clipboard_max_bytes limit";
+      return;
+    }
     if (auto copied = sdl::set_clipboard_text(text); !copied)
       log_.warning(sdl::message(copied.error()));
   };
   add_command("copy_selection", "Copy the selection to the clipboard",
-              "clipboard", [this, copy_to_clipboard] {
-                if (const auto text = editor_.copy_selection())
-                  copy_to_clipboard(*text);
+              "clipboard", [this, sync_clipboard] {
+                if (const auto text = editor_.yank_selection())
+                  sync_clipboard(*text);
               });
   add_command("cut_selection", "Cut the selection to the clipboard",
-              "clipboard", [this, copy_to_clipboard] {
+              "clipboard", [this, sync_clipboard] {
                 if (const auto text = editor_.cut_selection())
-                  copy_to_clipboard(*text);
+                  sync_clipboard(*text);
               });
-  add_command("paste", "Paste the clipboard at the caret", "clipboard",
-              [this] { editor_.paste(sdl::clipboard_text()); });
-  add_command(
-      "yank_line", "Copy the current line to the clipboard", "clipboard",
-      [this, copy_to_clipboard] { copy_to_clipboard(editor_.yank_line()); });
-  add_command(
-      "paste_after", "Paste the clipboard at/after the caret (line-wise below)",
-      "clipboard", [this] { editor_.paste_after(sdl::clipboard_text()); });
+  add_command("paste", "Paste the unnamed register at the caret", "clipboard",
+              [this] { editor_.paste(unnamed_register_text()); });
+  add_command("yank_line", "Copy the current line to the clipboard",
+              "clipboard",
+              [this, sync_clipboard] { sync_clipboard(editor_.yank_line()); });
+  add_command("paste_after",
+              "Paste the unnamed register at/after the caret (line-wise below)",
+              "clipboard",
+              [this] { editor_.paste_after(unnamed_register_text()); });
   add_command("delete_selection", "Delete the selection", "edit",
               [this] { editor_.delete_selection(); });
   add_command("clear_selection", "Drop the selection, keep the caret", "edit",

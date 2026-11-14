@@ -1204,6 +1204,7 @@ std::string Editor::yank_line() {
     if (i + 1 < selections_.size() && (out.empty() || out.back() != '\n'))
       out += '\n';
   }
+  write_yank_register(out, /*linewise=*/true);
   return out;
 }
 
@@ -1359,8 +1360,53 @@ std::optional<std::string> Editor::cut_selection() {
   auto text = copy_selection();
   if (!text)
     return std::nullopt;
-  delete_selection(); // one standalone undo step
+  delete_selection(); // one standalone undo step (registers fill in the
+                      // apply_edits "delete" hook below)
   return text;
+}
+
+// -- registers ---------------------------------------------------------------
+
+const Editor::Register &Editor::unnamed_register() const {
+  return registers_[0];
+}
+
+const std::array<Editor::Register, 12> &Editor::registers() const {
+  return registers_;
+}
+
+void Editor::write_yank_register(std::string text, bool linewise) {
+  // The yank register keeps the last copy; the unnamed register mirrors
+  // whatever the paste commands should hand back next (yank or delete).
+  registers_[1] = Register{std::move(text), linewise};
+  registers_[0] = registers_[1];
+}
+
+void Editor::write_delete_register(std::string text) {
+  // Vim's split: a delete spanning lines shifts the numbered stack ("1
+  // newest), a within-one-line delete lands in "-. Either way the unnamed
+  // register mirrors it so the next paste hands back what went away.
+  const bool linewise = text.find('\n') != std::string::npos;
+  if (linewise) {
+    for (std::size_t i = registers_.size() - 2; i > 2; --i)
+      registers_[i] = std::move(registers_[i - 1]);
+    registers_[2] = Register{std::move(text), true};
+  } else {
+    registers_[11] = Register{std::move(text), false};
+  }
+  registers_[0] = linewise ? registers_[2] : registers_[11];
+}
+
+std::optional<std::string> Editor::yank_selection() {
+  close_group(); // a copy is a cursor-adjacent action, not a typing burst
+  auto text = copy_selection();
+  if (!text)
+    return std::nullopt;
+  const bool linewise =
+      std::any_of(selections_.begin(), selections_.end(),
+                  [](const Selection &sel) { return sel.linewise; });
+  write_yank_register(std::move(*text), linewise);
+  return copy_selection();
 }
 
 bool Editor::clear_selection() {
@@ -1471,6 +1517,11 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
   }
   begin_record(tag);
   std::vector<std::size_t> carets(selections_.size(), Selection::npos);
+  // The register hook runs only for explicit deletes ("delete" tag): the
+  // runs are applied in ascending order, so the concatenation is the
+  // document's deleted text in order.
+  const bool registers_delete = tag == "delete";
+  std::string deleted_register;
   std::ptrdiff_t delta = 0;
   for (Run &run : runs) {
     const std::size_t length = doc_.byte_length();
@@ -1481,8 +1532,11 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
     const std::size_t inserted = run.ins.size();
     const std::size_t removed = std::min(run.end - run.start, length - at);
     std::string deleted;
-    if (removed != 0)
+    if (removed != 0) {
       deleted = doc_.text_in_range(at, at + removed);
+      if (registers_delete)
+        deleted_register += deleted;
+    }
     for (const auto &[index, rel] : run.carets) {
       const std::ptrdiff_t final =
           static_cast<std::ptrdiff_t>(run.start) + rel + delta;
@@ -1493,6 +1547,8 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
     if (inserted != 0)
       doc_.insert(at, run.ins);
     push_change(at, std::move(deleted), std::move(run.ins));
+    if (registers_delete && !deleted_register.empty())
+      write_delete_register(std::move(deleted_register));
     delta += static_cast<std::ptrdiff_t>(inserted) -
              static_cast<std::ptrdiff_t>(removed);
   }

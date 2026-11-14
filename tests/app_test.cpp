@@ -511,7 +511,8 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
     out << "foo bar baz\nsecond line\n";
   }
 
-  // copy the dragged selection
+  // copy the dragged selection: it lands in the registers; the system
+  // clipboard only mirrors when clipboard_sync is on (default off)
   App app;
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
@@ -520,32 +521,43 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   push_copy();
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
-  CHECK(otter::sdl::clipboard_text() == "foo bar baz");
+  CHECK(app.editor().registers()[0].text == "foo bar baz");
+  CHECK(app.editor().registers()[1].text == "foo bar baz"); // the yank reg
+  CHECK(otter::sdl::clipboard_text().empty()); // sync off by default
 
-  // cut the double-clicked word run
+  // cut the double-clicked word run: the register carries the deleted
+  // text, and clipboard_sync on mirrors it to the system clipboard
   App app2;
   otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
+  app2.set_clipboard_sync(true);
   otter::sdl::push_mouse_button(2000.0f, 45.0f, 2); // "baz"
   push_cut();
   push_save(); // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
+  CHECK(app2.editor().registers()[0].text == "baz"); // unnamed mirrors it
   CHECK(otter::sdl::clipboard_text() == "baz");
   CHECK(full_text(app2.document()) == "foo bar \nsecond line\n");
 
-  // paste lands at the caret and replaces the selection
+  // paste reads the unnamed register, not the clipboard: a fresh session
+  // starts empty, so this paste is a no-op (the register dies with app2).
+  // Re-seed first: app2 saved its cut back to the shared file.
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar baz\nsecond line\n";
+  }
   App app3;
   otter::test::hide_files_panel(app3);
   REQUIRE(app3.load_file(path));
-  push_paste(); // caret (0,0): pastes before "foo"
-  push_save();  // chord C-x C-s // save: the close guard then lets quit through
+  push_paste(); // caret (0,0): empty register, nothing pasted
+  push_save();  // chord C-x C-s
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
-  CHECK(full_text(app3.document()).find("bazfoo") == 0);
+  CHECK(full_text(app3.document()) == "foo bar baz\nsecond line\n");
 
-  // an empty clipboard pastes nothing (re-seed: app3 saved over the file)
-  REQUIRE(otter::sdl::set_clipboard_text(""));
+  // the register roundtrip inside one session: cut the first word, paste
+  // it back (the register is session state — no system clipboard needed)
   {
     std::ofstream out(path, std::ios::binary);
     out << "foo bar baz\nsecond line\n";
@@ -553,7 +565,10 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   App app4;
   otter::test::hide_files_panel(app4);
   REQUIRE(app4.load_file(path));
+  otter::sdl::push_mouse_button(35.0f, 45.0f, 2); // "foo"
+  push_cut();
   push_paste();
+  push_save(); // the cut+paste pair still marks the buffer dirty
   otter::sdl::push_quit();
   REQUIRE(app4.run() == 0);
   CHECK(full_text(app4.document()) == "foo bar baz\nsecond line\n");
@@ -1577,7 +1592,7 @@ TEST_CASE("modal plugin: V marks lines; visual d cuts them whole") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(otter::sdl::clipboard_text() == "beta\ngamma\n"); // the cut carried
+  CHECK(app.editor().registers()[0].text == "beta\ngamma\n"); // the cut carried
   CHECK(full_text(app.document()) == "alpha\nbeta\ngamma\n");
   CHECK(app.states().active_name() == "normal"); // esc-less exit stays normal
 }
@@ -1605,7 +1620,7 @@ TEST_CASE("modal plugin: visual d cuts charwise and p restores it") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(otter::sdl::clipboard_text() == "on");      // the cut carried
+  CHECK(app.editor().registers()[0].text == "on");  // the cut carried
   CHECK(full_text(app.document()) == "one\ntwo\n"); // p restored the cut
   CHECK(app.states().active_name() == "normal");
 }

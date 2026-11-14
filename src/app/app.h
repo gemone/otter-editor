@@ -173,6 +173,11 @@ public:
   // otter.search.set_timeout.
   bool search_regex_ = false;
   std::uint32_t search_timeout_ms_ = 100;
+  // Clipboard mirroring for explicit copies/cuts (default off; paste reads
+  // the unnamed register regardless).
+  bool clipboard_sync_ = false;
+  std::size_t clipboard_max_bytes_ = 8u << 20; // 8 MiB cap on mirrored text
+
   mutable std::string search_error_;
   mutable bool search_timed_out_ = false;
   // The active query. Case sensitivity is DERIVED (smart case), so only the
@@ -278,6 +283,21 @@ public:
   bool tree_click_open_ = false;
   void set_search_timeout_ms(std::uint32_t milliseconds);
   std::uint32_t search_timeout_ms() const { return search_timeout_ms_; }
+
+  // -- clipboard sync (otter.option) ------------------------------------------
+  // The editor's registers are the paste source; the system clipboard only
+  // mirrors explicit copies/cuts when clipboard_sync is on (default off —
+  // a 128 MiB cut once blew up SDL's UTF-16 conversion into 2.88 GiB).
+  bool clipboard_sync() const { return clipboard_sync_; }
+  void set_clipboard_sync(bool enabled) { clipboard_sync_ = enabled; }
+  std::size_t clipboard_max_bytes() const { return clipboard_max_bytes_; }
+  void set_clipboard_max_bytes(std::size_t bytes) {
+    clipboard_max_bytes_ = bytes;
+  }
+  // The text the paste commands hand back (v1: the unnamed register).
+  std::string_view unnamed_register_text() const {
+    return editor_.unnamed_register().text;
+  }
   void set_regex_search(bool enabled);
   bool regex_search() const { return search_regex_; }
   void set_replace_max_size(std::size_t size);

@@ -5,6 +5,8 @@
 #include "script/doc_usertype.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <optional>
 
 namespace otter::script {
 
@@ -92,6 +94,31 @@ void Editor_bindings::bind_all(sol::state &lua) {
     return sol::make_object(ts, active->name);
   });
   record_api_entry(manifest, "editor.mode", "", "string|nil");
+
+  // otter.option: editor-wide settings knobs (grows as real options appear).
+  // Pass a value to set, none to read the current one.
+  sol::table option = otter["option"].get_or_create<sol::table>();
+  option.set_function(
+      "clipboard_sync", [&engine](std::optional<bool> enable) -> bool {
+        app::App *app = engine.app();
+        if (app == nullptr)
+          throw std::invalid_argument("otter.option needs an editor session");
+        if (enable)
+          app->set_clipboard_sync(*enable);
+        return app->clipboard_sync();
+      });
+  record_api_entry(manifest, "option.clipboard_sync", "[bool]", "bool");
+  option.set_function(
+      "clipboard_max_bytes",
+      [&engine](std::optional<std::size_t> bytes) -> long long {
+        app::App *app = engine.app();
+        if (app == nullptr)
+          throw std::invalid_argument("otter.option needs an editor session");
+        if (bytes)
+          app->set_clipboard_max_bytes(*bytes);
+        return static_cast<long long>(app->clipboard_max_bytes());
+      });
+  record_api_entry(manifest, "option.clipboard_max_bytes", "[bytes]", "number");
 }
 
 } // namespace otter::script

@@ -2180,3 +2180,52 @@ TEST_CASE("select_ranges installs one selection per range and sorts them") {
   CHECK(editor.selections()[1].range(doc).first == 11);
   CHECK_FALSE(editor.select_ranges({}));
 }
+
+TEST_CASE("registers: yank fills unnamed and the yank register") {
+  Document doc;
+  doc.insert(0, "alpha beta\ngamma\n");
+  Editor editor(doc);
+  editor.select_all();
+  REQUIRE(editor.yank_selection());
+  CHECK(editor.unnamed_register().text == "alpha beta\ngamma\n");
+  CHECK(editor.registers()[1].text == "alpha beta\ngamma\n");
+  CHECK_FALSE(editor.unnamed_register().linewise); // charwise selection
+}
+
+TEST_CASE("registers: line deletes shift the numbered stack") {
+  Document doc;
+  doc.insert(0, "one\ntwo\nthree\n");
+  Editor editor(doc);
+  editor.select_line();
+  editor.delete_selection(); // dd: "1 = "one\n"
+  editor.on_key_action(otter::editor::Key_action::right, false);
+  editor.select_line();
+  editor.delete_selection();                    // "1 = "two\n", "2 = "one\n"
+  CHECK(editor.registers()[2].text == "two\n"); // "1
+  CHECK(editor.registers()[3].text == "one\n"); // "2
+  CHECK(editor.registers()[0].text == "two\n"); // unnamed mirrors "1
+  CHECK(editor.registers()[11].text.empty());   // "- untouched by dd
+}
+
+TEST_CASE("registers: within-one-line deletes land in the small register") {
+  Document doc;
+  doc.insert(0, "one\ntwo\n");
+  Editor editor(doc);
+  editor.select_char_forward(); // mark 'o'
+  editor.delete_selection();    // x: "- = "o", "1-9 untouched
+  CHECK(editor.registers()[11].text == "o");
+  CHECK(editor.registers()[2].text.empty());
+  CHECK(editor.unnamed_register().text == "o");
+}
+
+TEST_CASE("registers: undo and redo leave them alone") {
+  Document doc;
+  doc.insert(0, "keep\n");
+  Editor editor(doc);
+  editor.select_char_forward();
+  editor.delete_selection(); // "- = "k"
+  CHECK(editor.unnamed_register().text == "k");
+  editor.undo();
+  editor.redo();
+  CHECK(editor.unnamed_register().text == "k"); // session state, untouched
+}

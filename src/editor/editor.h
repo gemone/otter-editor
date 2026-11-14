@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -235,9 +236,30 @@ public:
   // selection, joined by '\n'. Always yields text: every line, including
   // an empty one, is yankable.
   std::string yank_line();
-  // p: paste at the caret, or below the current line for line-wise text
-  // (anything ending in '\n'); the caret lands at the paste's start.
+  // p: paste at the caret, or below the current line for a line-wise
+  // register (anything ending in '\n'); the caret lands at the paste's
+  // start.
   bool paste_after(std::string_view text);
+
+  // -- registers (session-level, vim-shaped) ---------------------------------
+  // The paste commands read the unnamed register, not the system
+  // clipboard: copy/yank fill it and "0, multi-line deletes shift into
+  // "1-"9, within-one-line deletes land in "-. Registers are session
+  // state — undo and redo never touch them.
+  struct Register {
+    std::string text;
+    bool linewise = false;
+  };
+  // The register the paste commands read.
+  const Register &unnamed_register() const;
+  // Every register (index 0 unnamed, 1 the yank register, 2..10 the
+  // numbered deletes "1-"9, 11 the small-delete register), for
+  // introspection and the future :reg surface.
+  const std::array<Register, 12> &registers() const;
+  // Copy the live selections into the registers (unnamed + "0) and return
+  // the joined text (nullopt with nothing selected) so the caller can
+  // mirror it to the system clipboard.
+  std::optional<std::string> yank_selection();
   // d/c on a selection: remove it (the mode exit is the command's job).
   bool delete_selection();
 
@@ -445,6 +467,11 @@ private:
   document::Document &doc_;
   // Primary first; never empty.
   std::vector<Selection> selections_{Selection{}};
+  // Vim-shaped register set: unnamed, "0, "1-"9, "- (session state).
+  std::array<Register, 12> registers_;
+  // Register writers (the apply_edits "delete" hook calls the second).
+  void write_yank_register(std::string text, bool linewise);
+  void write_delete_register(std::string text);
   std::unique_ptr<history::UndoJournal> journal_;
   Group group_;
   std::uint64_t merge_window_ms_ = 500;

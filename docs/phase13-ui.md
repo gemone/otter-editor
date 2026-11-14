@@ -345,6 +345,13 @@ LuaLS 按该配置启动；补全/悬停来自 stub，真实诊断来自 LuaLS�
 | `clear_nav` / `clear_command` / `clear_search` / `clear_replace` / `clear_recent` | 清空并立即写回磁盘 |
 | `set_nav_max_size` / `set_command_max_size` / `set_search_max_size` / `set_replace_max_size` / `set_recent_max_size` | 调整上限并立即裁剪 |
 
+寄存器（2026-11-14，会话级）：paste 命令读编辑器内置的 unnamed 寄存器而非系统剪贴板——
+`copy_selection`/`yank_line` 写 `"`+`"0`；跨行/linewise 删除移位进 `"1`-`"9`（`"1` 最新），
+单行内删除落 `"-`；undo/redo 不动寄存器。系统剪贴板只在 `otter.option.clipboard_sync(true)`
+时镜像显式 copy/cut（默认关——128 MiB 大剪切实测曾把 SDL UTF-16 转换撑到 2.88 GiB），
+超过 `otter.option.clipboard_max_bytes(n)`（默认 8 MiB）跳过并状态栏提示。payloads.bin 引用化
+（undo 历史内存有界）仍待做。
+
 正则搜索的超时通过 Lua 配置：`otter.search.set_timeout(100)`（1..10000 ms，默认 100）；超时通过 PCRE2 callout 在回溯期间中止匹配，状态栏提示且不会执行替换。正则模式用 `otter.search.set_regex(true)` 或 M-x `search_regex` 切换。
 
 持久化文件：`<data_dir>/navigation.json`、`recent.json`、`command_history`、`search_history`、`replace_history`（原子写；损坏时按空历史加载；替换对的字段做 tab/换行转义）。

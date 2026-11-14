@@ -175,6 +175,20 @@ function otter.editor.selection() end
 ---@return string?
 function otter.editor.mode() end
 
+---Clipboard mirroring for explicit copies/cuts. Off by default: the
+---editor's registers are the paste source and the system clipboard is
+---only written when this is on. Called with a value it sets the option;
+---without one it reads the current setting.
+---@param enable boolean?
+---@return boolean
+function otter.option.clipboard_sync(enable) end
+
+---The byte cap on clipboard mirroring (default 8 MiB). Over the cap the
+---sync skips with a status-line notice.
+---@param bytes integer?
+---@return integer
+function otter.option.clipboard_max_bytes(bytes) end
+
 ---Turns soft wrap on/off (false exposes the horizontal scrollbar).
 ---@param enabled boolean
 ---@return boolean

@@ -1267,6 +1267,16 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
                                      std::uint64_t base_seq) {
   if (auto begun = begin_migration(new_dir); !begun)
     return begun;
+  // Same as the string-hash migrate: the formerly-RAM journal persists
+  // now, so payloads.bin starts alongside the WAL.
+  if (auto opened = Payload_store::open(new_dir, payload_cache_bytes_);
+      !opened) {
+    close_wal();
+    dir_.clear();
+    lock_.release();
+    return std::unexpected(opened.error());
+  } else
+    store_ = std::move(*opened);
   base_seq_ = base_seq;
   if (auto applied = apply_anchor(anchor); !applied) {
     close_wal();

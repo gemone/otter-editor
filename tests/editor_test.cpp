@@ -2159,3 +2159,24 @@ TEST_CASE("a mode switch ends the typing run across an idle seal") {
   CHECK(editor.undo());
   CHECK(doc.text_in_range(0, doc.byte_length()).empty());
 }
+
+TEST_CASE("select_ranges installs one selection per range and sorts them") {
+  otter::document::Document doc;
+  doc.set_text("alpha beta gamma");
+  otter::editor::Editor editor(doc);
+  REQUIRE(editor.select_ranges({{11, 16}, {0, 5}}));
+  REQUIRE(editor.cursor_count() == 2);
+  const auto first = editor.selections()[0].range(doc);
+  const auto second = editor.selections()[1].range(doc);
+  CHECK(first.first == 0);
+  CHECK(first.second == 5);
+  CHECK(second.first == 11);
+  CHECK(second.second == 16);
+
+  // Overlapping and empty rows are skipped, not merged.
+  REQUIRE(editor.select_ranges({{0, 5}, {4, 9}, {6, 6}, {11, 16}}));
+  CHECK(editor.cursor_count() == 2);
+  CHECK(editor.selections()[0].range(doc).first == 0);
+  CHECK(editor.selections()[1].range(doc).first == 11);
+  CHECK_FALSE(editor.select_ranges({}));
+}

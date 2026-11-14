@@ -168,6 +168,13 @@ public:
   // the word under the caret; pressed again, add the next occurrence of
   // the selected text (wrapping) as a new selection.
   bool select_word_next();
+  // Replace the whole selection set with [first, second) ranges (search
+  // select mode). Empty/out-of-range rows are skipped, overlapping rows are
+  // refused (the first one wins), and the primary is the leftmost range.
+  // Not an edit: no undo group is opened.
+  bool
+  select_ranges(const std::vector<std::pair<std::size_t, std::size_t>> &ranges);
+
   // Drop every cursor but the primary.
   bool clear_extra_cursors();
 

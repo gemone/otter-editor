@@ -68,6 +68,8 @@ otter_test("keymap", "keymap")
 otter_test("editor", {"editor", "document"})
 -- Soft wrap: the column model and the visual-row display map (no window).
 otter_test("display_map", {"editor", "document"})
+-- Literal search model: matches, navigation and replace-one mapping.
+otter_test("search", {"editor", "document"})
 -- Layout tree maths: weights, visibility, integer edges (no window).
 otter_test("layout", "ui")
 -- List rows: hit testing, scroll clamping and reveal math (no window).

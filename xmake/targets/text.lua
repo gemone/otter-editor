@@ -46,6 +46,12 @@ target("editor")
     set_kind("static")
     set_languages("c++23")
     add_deps("document", "history", "log")
+    -- public: regex search lives in this library, consumers link PCRE2 too.
+    if is_plat("windows") then
+        add_packages("pcre2", {public = true})
+    else
+        add_packages("pkgconfig::libpcre2-8", {public = true})
+    end
     add_files("$(projectdir)/src/editor/*.cpp")
 
 -- Undo journal + linear histories: SDL-free, layered on document + file.

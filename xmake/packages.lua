@@ -22,6 +22,13 @@ add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304",
              "doctest 2.5.3", "tree-sitter v0.26.13",
              "lua 5.4.7", "sol2 v3.5.0", "blake3 1.8.7",
              "nlohmann_json 3.11.3")
+-- PCRE2 for regex search: system pkg-config on Unix, the xmake recipe on
+-- Windows (there is no system pcre2 there).
+if is_plat("windows") then
+    add_requires("pcre2 10.47")
+else
+    add_requires("pkgconfig::libpcre2-8")
+end
 for _, g in ipairs(grammar_manifest()) do
     add_requires(string.format("tree-sitter-%s %s", g.name, g.version))
 end

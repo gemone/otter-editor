@@ -748,6 +748,47 @@ bool Editor::overlaps_any(std::size_t first, std::size_t second) const {
   return false;
 }
 
+bool Editor::select_ranges(
+    const std::vector<std::pair<std::size_t, std::size_t>> &ranges) {
+  close_group();
+  // Normalize first: the caller's order is not meaningful (search results
+  // may arrive sorted, hand-built ranges may not), and the primary must be
+  // the leftmost selection.
+  std::vector<std::pair<std::size_t, std::size_t>> ordered;
+  ordered.reserve(ranges.size());
+  for (auto [first, second] : ranges) {
+    if (first > second)
+      std::swap(first, second);
+    if (second > doc_.byte_length())
+      continue;
+    first = snap_boundary(first);
+    second = snap_boundary(second);
+    if (first != second)
+      ordered.emplace_back(first, second);
+  }
+  std::sort(ordered.begin(), ordered.end());
+
+  std::vector<Selection> built;
+  built.reserve(ordered.size());
+  std::size_t previous_end = 0;
+  for (const auto &[first, second] : ordered) {
+    if (first < previous_end)
+      continue; // overlapping with the accepted previous range
+    previous_end = second;
+    Selection sel;
+    place_cursor(sel.anchor, doc_, first);
+    place_cursor(sel.caret, doc_, second);
+    sel.selecting = true;
+    sel.linewise = false;
+    sel.desired_col = Selection::npos;
+    built.push_back(std::move(sel));
+  }
+  if (built.empty())
+    return false;
+  selections_ = std::move(built);
+  return true;
+}
+
 bool Editor::add_cursor_at(std::size_t byte_offset) {
   close_group();
   Selection sel;

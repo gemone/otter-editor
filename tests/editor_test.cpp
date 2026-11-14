@@ -2244,6 +2244,7 @@ TEST_CASE("registers: large texts spill into payloads.bin") {
 
   // a streamed delete is treated as line-wise (conservative): the "1
   // register holds ONE payload reference, not 64 KiB of bytes
+  editor.wait_pending_edits(); // the background stream completes
   CHECK(editor.registers()[2].parts.size() == 1);
   CHECK(editor.registers()[2].parts.front().index() == 1); // Payload_ref
   CHECK(editor.register_text(2) == big);

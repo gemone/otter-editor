@@ -3,14 +3,18 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -500,9 +504,60 @@ public:
   void set_journal_payload_cache_bytes(std::size_t bytes) {
     journal_payload_cache_bytes_ = bytes;
   }
+
+  // -- background streaming (huge deletes/cuts, big yanks) ------------------
+  // A doomed byte range whose bytes stream to the payload store behind a
+  // worker thread (see Pending_edit_job).
+  struct Pending_run {
+    std::size_t start = 0; // PRE-EDIT document offset (snapshot coords)
+    std::uint64_t removed = 0;
+  };
+  struct Pending_edit_job {
+    std::vector<Pending_run> runs;        // document order
+    document::Document_snapshot snapshot; // the doomed bytes, immutable
+    std::uint64_t total = 0;              // bytes to stream
+    std::atomic<std::size_t> progress{0};
+    // The worker's outcome: per-run refs (a >1GiB run splits into several
+    // same-offset refs) or a failure flag (the completion handler then
+    // inlines from the snapshot).
+    std::mutex outcome_mutex;
+    std::vector<std::vector<history::Payload_ref>> refs;
+    bool failed = false;
+    std::atomic<bool> done{false};
+    // The register parts this job sentinelled (rewritten on completion)
+    // and which numbered slot they landed in.
+    std::vector<history::Text_slot> register_parts;
+    bool register_linewise = false;
+    std::size_t register_index = 0;
+    // Transactions sealed while this job ran: they record AFTER the job's
+    // own record so the journal's order matches the document's.
+    std::vector<history::Transaction> deferred;
+    std::jthread thread; // declared last: joins first-out
+  };
+  // True while a huge delete streams in the background (the record assembles
+  // on completion; undo/redo queue until then).
+  bool has_pending_edit_job() const { return !pending_jobs_.empty(); }
+  int pending_edit_percent() const;
+  // Drain finished jobs (assemble records on the UI thread); the App calls
+  // this every frame.
+  void service_pending_edits();
+  // Quit path: stop workers and inline whatever did not finish (records
+  // dropped — process-exit semantics the crash window covers anyway).
+  void stop_pending_edits();
+  // Blocks until every pending job drained (tests, quit-forget paths).
+  void wait_pending_edits();
   std::unique_ptr<history::UndoJournal> journal_;
   // The payload-cache budget handed to journals opened later.
   std::size_t journal_payload_cache_bytes_ = 32u << 20;
+  // Background streaming jobs; only the front one runs its thread. Records
+  // sealed while a job runs defer into that job's bucket (H4).
+  // unique_ptr: the struct holds atomics (non-movable) and the pointer
+  // keeps element addresses stable while a job runs.
+  std::deque<std::unique_ptr<Pending_edit_job>> pending_jobs_;
+  bool queued_undo_ = false;
+  bool queued_redo_ = false;
+  void adopt_pending_job(std::unique_ptr<Pending_edit_job> job);
+  void start_pending_worker(Pending_edit_job &job);
   Group group_;
   std::uint64_t merge_window_ms_ = 500;
   std::string pending_tag_; // "paste": the next group opens under it

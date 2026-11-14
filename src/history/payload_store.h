@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -104,6 +105,10 @@ private:
   // Buffered appends pending in stdio (mirror of the WAL's accounting).
   std::size_t unflushed_bytes_ = 0;
   std::uint64_t size_ = 0;
+  // A recursive mutex: a read's sink may legally re-enter the store
+  // (streaming paste inserts chunks; a big chunk's record can spill back
+  // into the store from inside the read callback).
+  mutable std::recursive_mutex mutex_;
   mutable std::vector<Cache_entry> cache_;
   mutable std::uint64_t use_clock_ = 0;
   std::size_t cache_bytes_ = 32u << 20;

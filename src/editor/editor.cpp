@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdio>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -1371,6 +1373,9 @@ std::optional<std::string> Editor::cut_selection() {
 
 // -- registers ---------------------------------------------------------------
 
+const history::Payload_ref kPending_ref{
+    std::numeric_limits<std::uint64_t>::max(), 0};
+
 const Editor::Register &Editor::unnamed_register() const {
   return registers_[0];
 }
@@ -1435,6 +1440,8 @@ std::string Editor::register_text(std::size_t index) const {
       out += *text;
       continue;
     }
+    if (*history::payload_of(slot) == kPending_ref)
+      continue; // a streaming job will fill this part; nothing to read yet
     const history::Payload_ref &ref = *history::payload_of(slot);
     out.reserve(out.size() + ref.length);
     if (auto got = journal_->read_payload(ref,
@@ -1618,16 +1625,46 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
   std::vector<std::size_t> carets(selections_.size(), Selection::npos);
   // The register hook runs only for explicit deletes ("delete" tag); the
   // runs apply in ascending order, so the parts line up in document
-  // order. Runs above the inline cap stream straight into the journal's
-  // payload store — the reference serves the undo record AND the
-  // register (ruling: the register cites the same entry), and the doomed
-  // text never exists as one string.
+  // order. Runs above the inline cap stream into the journal's payload
+  // store BEHIND a worker: the UI thread mutates immediately (the
+  // viewport reflects the edit in the same frame), the reference lands
+  // in the change and the register as a SENTINEL, and the completion
+  // handler rewrites the sentinels with the real references before the
+  // record assembles. The snapshot is taken before the first mutation so
+  // the worker reads the doomed bytes off the immutable copy.
   const bool registers_delete = tag == "delete";
   const bool spill_available =
       journal_ != nullptr && journal_->payload_spill_available();
   std::vector<history::Text_slot> deleted_parts;
   bool any_streamed = false;
+  std::unique_ptr<Pending_edit_job> job;
   std::ptrdiff_t delta = 0;
+  // Pre-pass: which runs stream, at what (delta-folded) offsets — the
+  // snapshot must be captured before the first mutation.
+  std::vector<Pending_run> pending_runs;
+  if (registers_delete && spill_available) {
+    std::ptrdiff_t walk = 0;
+    for (const Run &run : runs) {
+      const std::size_t run_at =
+          static_cast<std::size_t>(std::max<std::ptrdiff_t>(
+              static_cast<std::ptrdiff_t>(run.start) + walk, 0));
+      const std::size_t run_removed = std::min<std::uint64_t>(
+          run.end - run.start,
+          doc_.byte_length() -
+              std::min<std::size_t>(run_at, doc_.byte_length()));
+      if (run_removed > history::kInline_payload_max)
+        pending_runs.push_back(Pending_run{run.start, run.end - run.start});
+      walk += static_cast<std::ptrdiff_t>(run.ins.size()) -
+              static_cast<std::ptrdiff_t>(run_removed);
+    }
+    if (!pending_runs.empty()) {
+      job = std::make_unique<Pending_edit_job>();
+      job->runs = pending_runs;
+      job->snapshot = doc_.snapshot();
+      for (const Pending_run &run : job->runs)
+        job->total += run.removed;
+    }
+  }
   for (Run &run : runs) {
     const std::size_t length = doc_.byte_length();
     const std::ptrdiff_t shifted =
@@ -1641,40 +1678,24 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
           static_cast<std::ptrdiff_t>(run.start) + rel + delta;
       carets[index] = final < 0 ? 0 : static_cast<std::size_t>(final);
     }
-    // Streamed path: the doomed bytes flow into the store in 1 MiB
-    // windows read straight off the document, BEFORE the erase. The
-    // reference lands in the change and the register together.
+    // Background path: sentinel change + sentinel register part; the
+    // mutation lands this frame, the bytes stream behind the worker.
     if (registers_delete && removed > history::kInline_payload_max &&
-        spill_available) {
-      std::size_t window = at;
-      const std::size_t stop = at + removed;
-      auto streamed =
-          journal_->append_stream([this, &window, stop](std::string &chunk) {
-            chunk.clear();
-            if (window >= stop)
-              return false;
-            constexpr std::size_t kWindow = 1u << 20;
-            const std::size_t take = std::min(kWindow, stop - window);
-            chunk = doc_.text_in_range(window, window + take);
-            window += take;
-            return true;
-          });
-      if (streamed) {
-        any_streamed = true;
-        deleted_parts.push_back(*streamed);
-        if (removed != 0)
-          doc_.erase(at, removed);
-        if (inserted != 0)
-          doc_.insert(at, run.ins);
-        push_change_ref(at, *streamed, std::move(run.ins));
-        delta += static_cast<std::ptrdiff_t>(inserted) -
-                 static_cast<std::ptrdiff_t>(removed);
-        continue;
-      }
-      // the store write failed: fall through to the inline path (the
-      // text still edits and undoes correctly, just memory-bound)
-      log_.warning("streamed delete failed: {}; inlining this run",
-                   streamed.error().detail);
+        spill_available && job != nullptr) {
+      any_streamed = true;
+      history::Change sentinel;
+      sentinel.offset = at;
+      sentinel.del_text = kPending_ref;
+      sentinel.ins_text = std::move(run.ins);
+      group_.txn.changes.push_back(std::move(sentinel));
+      deleted_parts.push_back(history::Text_slot{kPending_ref});
+      if (removed != 0)
+        doc_.erase(at, removed);
+      if (inserted != 0)
+        doc_.insert(at, run.ins);
+      delta += static_cast<std::ptrdiff_t>(inserted) -
+               static_cast<std::ptrdiff_t>(removed);
+      continue;
     }
     std::string deleted;
     if (removed != 0) {
@@ -1710,8 +1731,15 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
                       return text != nullptr &&
                              text->find('\n') != std::string::npos;
                     });
+    if (job != nullptr) {
+      job->register_parts = deleted_parts; // copy: sentinels + small inlines
+      job->register_linewise = linewise;
+      job->register_index = linewise ? 2 : 11;
+    }
     write_delete_register_parts(std::move(deleted_parts), linewise);
   }
+  if (job != nullptr)
+    adopt_pending_job(std::move(job));
   const std::size_t length = doc_.byte_length();
   for (std::size_t i = 0; i < selections_.size(); ++i) {
     Selection &sel = selections_[i];
@@ -1751,15 +1779,31 @@ void Editor::close_group(bool boundary) {
   }
   const bool typing = group_.txn.tag == "typing" || group_.txn.tag == "typing+";
   group_.txn.cursor_after = primary().caret.byte_offset(doc_);
-  journal_->record(std::move(group_.txn)); // one WAL record per user action
-  // the journal batches appends; a closed user action must still reach
-  // the OS now (process-crash durability), without the cost of an fsync
-  journal_->flush_buffers();
+  if (has_pending_edit_job()) {
+    // A background job is still streaming the doomed bytes of an earlier
+    // edit: this record must land AFTER that job's own record, so it
+    // defers into the running job's bucket (H4) and the completion
+    // handler records the bucket in order.
+    pending_jobs_.front()->deferred.push_back(std::move(group_.txn));
+  } else {
+    journal_->record(std::move(group_.txn)); // one WAL record per user action
+    // the journal batches appends; a closed user action must still reach
+    // the OS now (process-crash durability), without the cost of an fsync
+    journal_->flush_buffers();
+  }
   typing_continues_ = !boundary && typing;
   group_ = Group{};
 }
 
 bool Editor::undo() {
+  if (has_pending_edit_job()) {
+    // H1: the document is ahead of the journal head while a job streams;
+    // undoing now would apply a txn against shifted offsets. Queue and
+    // execute after the drain (the first thing undo then does is undo
+    // the cut itself — what the user asked for).
+    queued_undo_ = true;
+    return false;
+  }
   close_group();
   if (!journal_ || !journal_->can_undo())
     return false;
@@ -1791,6 +1835,10 @@ bool Editor::undo() {
 }
 
 bool Editor::redo() {
+  if (has_pending_edit_job()) {
+    queued_redo_ = true;
+    return false;
+  }
   close_group();
   if (!journal_ || !journal_->can_redo())
     return false;
@@ -1826,6 +1874,208 @@ bool Editor::redo() {
 }
 
 // -- helpers -----------------------------------------------------------------
+
+// -- background streaming jobs -----------------------------------------------
+
+void Editor::adopt_pending_job(std::unique_ptr<Pending_edit_job> job) {
+  const bool was_empty = pending_jobs_.empty();
+  pending_jobs_.push_back(std::move(job));
+  if (was_empty)
+    start_pending_worker(*pending_jobs_.front()); // only the front job runs
+}
+
+void Editor::start_pending_worker(Pending_edit_job &job) {
+  auto *raw = &job;
+  auto *journal = journal_.get();
+  job.thread = std::jthread([raw, journal](std::stop_token stop) {
+    // Only store + snapshot access here: no Document, no Editor. The
+    // journal pointer reaches the store through append_stream, whose
+    // mutex makes that one crossing safe.
+    try {
+      std::vector<std::vector<history::Payload_ref>> refs(raw->runs.size());
+      for (std::size_t i = 0; i < raw->runs.size(); ++i) {
+        std::uint64_t done = 0;
+        while (done < raw->runs[i].removed) {
+          if (stop.stop_requested())
+            throw std::runtime_error("cancelled");
+          const std::uint64_t seg =
+              std::min<std::uint64_t>(raw->runs[i].removed - done, 1u << 30);
+          const std::uint64_t base =
+              static_cast<std::uint64_t>(raw->runs[i].start) + done;
+          auto ref = journal->append_stream([&](std::string &chunk) {
+            chunk.clear();
+            if (done >= seg)
+              return false;
+            constexpr std::uint64_t kWindow = 1u << 20;
+            const std::uint64_t take = std::min(kWindow, seg - done);
+            (void)document::for_each_snapshot_bytes(raw->snapshot, base + done,
+                                                    base + done + take,
+                                                    [&](std::string_view w) {
+                                                      chunk += w;
+                                                      return true;
+                                                    });
+            done += take;
+            raw->progress.fetch_add(take, std::memory_order_relaxed);
+            return true;
+          });
+          if (!ref)
+            throw std::runtime_error(ref.error().detail);
+          refs[i].push_back(*ref);
+        }
+      }
+      std::lock_guard<std::mutex> guard(raw->outcome_mutex);
+      raw->refs = std::move(refs);
+      raw->failed = false;
+    } catch (const std::exception &error) {
+      std::lock_guard<std::mutex> guard(raw->outcome_mutex);
+      raw->failed = true;
+      log_.warning("background stream failed: {}", error.what());
+    }
+    raw->done.store(true, std::memory_order_release);
+  });
+}
+
+void Editor::service_pending_edits() {
+  while (!pending_jobs_.empty() && pending_jobs_.front()->done.load()) {
+    Pending_edit_job &job = *pending_jobs_.front();
+    if (job.thread.joinable())
+      job.thread.join();
+    std::vector<std::vector<history::Payload_ref>> refs;
+    bool failed = false;
+    {
+      std::lock_guard<std::mutex> guard(job.outcome_mutex);
+      refs = std::move(job.refs);
+      failed = job.failed;
+    }
+    // Expand sentinels: each sentinel change grows into one change per
+    // ref (same offsets — forward replay erases at the same point twice,
+    // reverse replay re-inserts in reverse order, both restore the exact
+    // bytes). The run cursor walks discovery order; register parts get
+    // the same sequential treatment.
+    std::size_t run_cursor = 0;
+    for (history::Transaction &txn : job.deferred) {
+      for (std::size_t i = 0; i < txn.changes.size();) {
+        const auto *pending = history::payload_of(txn.changes[i].del_text);
+        if (pending == nullptr || !(*pending == kPending_ref)) {
+          ++i;
+          continue;
+        }
+        const Pending_run &run = job.runs[run_cursor++];
+        txn.changes.erase(txn.changes.begin() + static_cast<long>(i));
+        std::size_t inserted_count = 0;
+        if (failed) {
+          // inline fallback: the snapshot still holds the bytes
+          std::string text;
+          (void)document::for_each_snapshot_bytes(job.snapshot, run.start,
+                                                  run.start + run.removed,
+                                                  [&](std::string_view w) {
+                                                    text += w;
+                                                    return true;
+                                                  });
+          history::Change change;
+          change.offset = run.start; // snapshot coords = the doc's offsets
+          change.del_text = std::move(text);
+          txn.changes.insert(txn.changes.begin() + static_cast<long>(i),
+                             std::move(change));
+          inserted_count = 1;
+        } else {
+          for (const history::Payload_ref &ref : refs[run_cursor - 1]) {
+            history::Change change;
+            change.offset = run.start; // pre-edit offset; replay-safe
+            change.del_text = ref;
+            txn.changes.insert(txn.changes.begin() +
+                                   static_cast<long>(i + inserted_count),
+                               std::move(change));
+            ++inserted_count;
+          }
+        }
+        i += inserted_count;
+      }
+    }
+    // Rewrite the register's sentinel parts with the real references.
+    std::size_t part_cursor = 0;
+    const auto resolve_parts = [&](std::vector<history::Text_slot> &parts) {
+      std::vector<history::Text_slot> out;
+      out.reserve(parts.size() + 8);
+      std::size_t cursor = 0;
+      for (history::Text_slot &slot : parts) {
+        const auto *pending = history::payload_of(slot);
+        if (pending == nullptr || !(*pending == kPending_ref)) {
+          out.push_back(std::move(slot));
+          continue;
+        }
+        if (failed) {
+          std::string text;
+          const Pending_run &run = job.runs[cursor];
+          (void)document::for_each_snapshot_bytes(job.snapshot, run.start,
+                                                  run.start + run.removed,
+                                                  [&](std::string_view w) {
+                                                    text += w;
+                                                    return true;
+                                                  });
+          out.push_back(std::move(text));
+        } else {
+          for (const history::Payload_ref &ref : refs[cursor])
+            out.push_back(history::Text_slot{ref});
+        }
+        ++cursor;
+      }
+      parts = std::move(out);
+    };
+    resolve_parts(registers_[job.register_index].parts);
+    resolve_parts(registers_[0].parts);
+    // Record the bucket in order: the cut's own record first, then every
+    // txn sealed while the job ran.
+    for (history::Transaction &txn : job.deferred)
+      (void)journal_->record(std::move(txn));
+    journal_->flush_buffers();
+    pending_jobs_.pop_front();
+    if (!pending_jobs_.empty() && !pending_jobs_.front()->thread.joinable())
+      start_pending_worker(*pending_jobs_.front());
+  }
+  // Queued history ops run once the queue is fully drained.
+  if (pending_jobs_.empty()) {
+    if (queued_undo_) {
+      queued_undo_ = false;
+      (void)undo();
+    }
+    if (queued_redo_) {
+      queued_redo_ = false;
+      (void)redo();
+    }
+  }
+}
+
+void Editor::stop_pending_edits() {
+  while (!pending_jobs_.empty()) {
+    Pending_edit_job &job = *pending_jobs_.front();
+    if (job.thread.joinable()) {
+      job.thread.request_stop();
+      job.thread.join();
+    }
+    pending_jobs_.pop_front();
+  }
+  queued_undo_ = queued_redo_ = false;
+}
+
+void Editor::wait_pending_edits() {
+  while (has_pending_edit_job()) {
+    service_pending_edits();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  service_pending_edits(); // run queued undo/redo at the end
+}
+
+int Editor::pending_edit_percent() const {
+  if (pending_jobs_.empty())
+    return -1;
+  const Pending_edit_job &job = *pending_jobs_.front();
+  if (job.total == 0)
+    return 100;
+  const auto progress = job.progress.load(std::memory_order_relaxed);
+  return static_cast<int>(
+      std::min<std::uint64_t>(100, progress * 100 / job.total));
+}
 
 std::size_t Editor::snap_boundary(std::size_t byte) const {
   const std::size_t length = doc_.byte_length();

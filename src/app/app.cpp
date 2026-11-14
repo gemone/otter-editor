@@ -600,8 +600,11 @@ int App::run() {
     // While a save runs, wake often enough to advance its progress bar. The
     // fuzzy popup wants the same cadence: a late index has to repopulate the
     // list within ~50 ms rather than a quarter second.
+    const bool jobs_running =
+        save_ != nullptr || editor_.has_pending_edit_job();
     std::optional<sdl::Event> waiting = sdl::wait(
-        save_ ? 33u : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u));
+        jobs_running ? 33u
+                     : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u));
 
     // geometry first: scroll clamping needs the current row count
     // (resize events refresh it again below)
@@ -654,6 +657,10 @@ int App::run() {
 }
 
 bool App::load_file(const std::string &path) {
+  if (editor_.has_pending_edit_job()) {
+    status_notice_ = "Cutting... open again when it finishes";
+    return false;
+  }
   if (save_) {
     status_notice_ = "Saving... open again when it finishes";
     return false;
@@ -837,6 +844,10 @@ bool App::open_path(const std::filesystem::path &path) {
 }
 
 void App::save_file() {
+  if (editor_.has_pending_edit_job()) {
+    status_notice_ = "Cutting... save when it finishes";
+    return;
+  }
   if (save_) {
     status_notice_ = "Saving already in progress";
     return;
@@ -851,6 +862,10 @@ void App::save_file() {
 }
 
 void App::save_file_as(const std::string &path) {
+  if (editor_.has_pending_edit_job()) {
+    status_notice_ = "Cutting... save when it finishes";
+    return;
+  }
   if (save_) {
     status_notice_ = "Saving already in progress";
     return;
@@ -2073,7 +2088,7 @@ bool App::service_save() {
     static_cast<void>(emit_script_hook("on_save", path));
     static_cast<void>(emit_script_hook("on_after_save", path));
   }
-  if (quit_after_save_) {
+  if (quit_after_save_ && !save_ && !editor_.has_pending_edit_job()) {
     quit_after_save_ = false;
     if (quit_forget_after_save_) {
       quit_forget_after_save_ = false;
@@ -2478,6 +2493,13 @@ void App::draw() {
         "Saving... " + std::to_string(save_percent()) + "%";
     backend_->draw_text(left, status_y, saving, kStatusFg);
     left += backend_->measure_text(saving) + 24.0f;
+  }
+  // a huge cut/delete streaming in the background rides the same slot
+  if (editor_.has_pending_edit_job()) {
+    const std::string cutting =
+        "Cutting... " + std::to_string(editor_.pending_edit_percent()) + "%";
+    backend_->draw_text(left, status_y, cutting, kStatusFg);
+    left += backend_->measure_text(cutting) + 24.0f;
   }
   // transient warning (blocked close, I/O errors): center it in the free
   // span only. On narrow windows it is ellipsized instead of colliding
@@ -5507,7 +5529,8 @@ bool App::service_timers() {
     }
   }
   // A background save reports progress and completion here; the document
-  // stays editable throughout.
+  // stays editable throughout. Pending edit jobs (huge cuts streaming to
+  // the payload store) ride the same polling cadence.
   if (save_) {
     const int percent = save_percent();
     if (percent != save_->last_percent) {
@@ -5516,6 +5539,10 @@ bool App::service_timers() {
     }
     if (service_save())
       dirty = true;
+  }
+  if (editor_.has_pending_edit_job()) {
+    editor_.service_pending_edits();
+    dirty = true; // the Cutting… badge advances + completion re-assembles
   }
   // Open-document watching. Native backends are drained every iteration
   // (a non-blocking read); the polling backend's stat sweep runs on the
@@ -5622,9 +5649,16 @@ script::Result<void> App::load_config(const std::string &path) {
 
 void App::request_quit() {
   // A save in flight finishes first; then the normal unsaved guard runs.
+  // A pending edit job (huge cut streaming) defers the same way: when it
+  // completes, service_timers re-runs request_quit.
   if (save_) {
     quit_after_save_ = true;
     status_notice_ = "Saving... will quit when it finishes";
+    return;
+  }
+  if (editor_.has_pending_edit_job()) {
+    quit_after_save_ = true; // reuses the same finish-then-retry hook
+    status_notice_ = "Cutting... will quit when it finishes";
     return;
   }
   // data safety first: unsaved work blocks closing until saved (or

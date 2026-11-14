@@ -1380,6 +1380,47 @@ void Document::open_mapped(std::shared_ptr<const platform::Mapped_file> file,
   mapping_pristine_ = true;
 }
 
+bool for_each_snapshot_bytes(const Document_snapshot &snapshot,
+                             std::uint64_t start, std::uint64_t end,
+                             const std::function<bool(std::string_view)> &fn) {
+  if (end <= start)
+    return true;
+  end = std::min<std::uint64_t>(end, snapshot.byte_length);
+  start = std::min(start, end);
+  std::uint64_t walked = 0;
+  for (const Snapshot_span &span : snapshot.spans) {
+    // heap spans carry their bytes in `text` and leave `length` at zero
+    const std::uint64_t span_len =
+        span.mapping ? span.length : span.text.size();
+    const std::uint64_t span_end = walked + span_len;
+    if (span_end <= start) {
+      walked = span_end;
+      continue;
+    }
+    if (walked >= end)
+      break;
+    const std::uint64_t from = std::max(start, walked);
+    const std::uint64_t to = std::min(end, span_end);
+    const std::uint64_t within = from - walked;
+    const std::uint64_t take = to - from;
+    if (span.mapping) {
+      for (std::uint64_t off = 0; off < take;) {
+        const std::uint64_t n = std::min<std::uint64_t>(take - off, 1u << 20);
+        if (!fn(span.mapping->view(span.file_offset + within + off, n)))
+          return false;
+        off += n;
+      }
+    } else {
+      if (!fn(std::string_view(span.text).substr(
+              static_cast<std::size_t>(within),
+              static_cast<std::size_t>(take))))
+        return false;
+    }
+    walked = span_end;
+  }
+  return true;
+}
+
 Document_snapshot Document::snapshot() const {
   Document_snapshot snap;
   snap.byte_length = rope_.byte_length();

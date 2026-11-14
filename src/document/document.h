@@ -54,6 +54,16 @@ struct Document_snapshot {
   std::uint64_t revision = 0; // Document::revision() at capture time
 };
 
+// Walk [start, end) of a snapshot's bytes through `fn` in bounded
+// string_views (mapped spans view their mapping; heap spans slice their
+// text). `fn` returns false to stop early; the function then returns
+// false. Byte ranges outside the snapshot clamp to its length. The
+// streaming-cut worker reads doomed bytes this way while the document
+// keeps mutating.
+bool for_each_snapshot_bytes(const Document_snapshot &snapshot,
+                             std::uint64_t start, std::uint64_t end,
+                             const std::function<bool(std::string_view)> &fn);
+
 // B-tree internals live in document.cpp; the interface only forward-declares
 // the node type so the rope structure never leaks into this header.
 struct RopeNode;

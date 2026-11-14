@@ -115,6 +115,7 @@ Result<Payload_store> Payload_store::open(const std::string &dir,
 }
 
 Result<Payload_ref> Payload_store::append(std::string_view bytes) {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (bytes.empty() || file_ == nullptr)
     return std::unexpected(
         Error{Error_code::io, path_, "empty or closed store append"});
@@ -133,6 +134,7 @@ Result<Payload_ref> Payload_store::append(std::string_view bytes) {
 Result<bool>
 Payload_store::read(const Payload_ref &ref,
                     const std::function<bool(std::string_view)> &sink) const {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ == nullptr || ref.length == 0 || ref.offset + ref.length > size_)
     return std::unexpected(
         Error{Error_code::corrupt, path_, "payload reference out of bounds"});
@@ -173,6 +175,7 @@ Payload_store::read(const Payload_ref &ref,
 }
 
 void Payload_store::flush_buffers() {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ == nullptr)
     return;
   // A failed flush leaves the buffered tail invisible: appends counted in
@@ -184,6 +187,7 @@ void Payload_store::flush_buffers() {
 }
 
 Result<void> Payload_store::flush() {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
   flush_buffers();
   if (file_ != nullptr) {
     if (auto synced = file::sync_stream(file_); !synced)
@@ -194,6 +198,7 @@ Result<void> Payload_store::flush() {
 }
 
 Result<void> Payload_store::move_into(const std::string &dir) {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ == nullptr)
     return {};
   if (!temp_)
@@ -233,6 +238,7 @@ Result<void> Payload_store::move_into(const std::string &dir) {
 
 Result<Payload_ref>
 Payload_store::append_stream(const std::function<bool(std::string &)> &fill) {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ == nullptr)
     return std::unexpected(Error{Error_code::io, path_, "closed store append"});
   const auto offset = size_;
@@ -256,6 +262,7 @@ Payload_store::append_stream(const std::function<bool(std::string &)> &fill) {
 }
 
 void Payload_store::close() {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ != nullptr) {
     std::fclose(file_);
     file_ = nullptr;

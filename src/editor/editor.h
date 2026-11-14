@@ -589,6 +589,22 @@ public:
     std::uint64_t cursor_before = 0;
     bool opener = false; // a "\n" line opener landed at opener_at
     std::size_t opener_at = 0;
+    // Incremental (byte, line, column) tracking: per-slice caret mapping
+    // is pure arithmetic (newline count + UTF-8 tail count of the slice),
+    // never a byte<->line/col conversion — those are O(distance) scans on
+    // mapped leaves and dominated a 2 GiB paste (measured 310 ms/slice).
+    struct Track {
+      std::size_t byte = 0;
+      std::size_t line = 0;
+      std::size_t col = 0;
+    };
+    struct Selection_track {
+      Track caret;
+      Track anchor;
+    };
+    std::vector<Selection_track> tracks;
+    std::size_t end_line = 0; // the insert point's position, updated per slice
+    std::size_t end_col = 0;
   };
   std::unique_ptr<Paste_state> paste_;
   bool queued_undo_ = false;

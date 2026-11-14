@@ -160,6 +160,12 @@ public:
 
   // write
   void insert(std::size_t byte_offset, std::string_view text);
+  // The caller already knows the insert point's (line, column) — the
+  // progressive paste tracks it — so the streaming insert skips the
+  // line-index line_col resolution (an O(distance) scan that dominated
+  // bulk insertions on huge lines).
+  void insert(std::size_t byte_offset, std::string_view text, std::size_t line,
+              std::size_t col);
   void erase(std::size_t byte_offset, std::size_t byte_len);
   // Replace the whole content. Fires the same change events as an
   // erase-all plus insert-all, so caches and the syntax engine follow;

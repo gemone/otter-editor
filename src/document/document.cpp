@@ -146,9 +146,16 @@ Rope::~Rope() = default;
 void Rope::recompute(RopeNode &node) {
   if (node.is_leaf) {
     if (node.mapping) {
-      // Mapped leaves carry exact byte weights; line/char counts stay
-      // unknown until a query (or the streaming line index) scans them.
+      // Mapped leaves carry exact byte weights. Their line/char counts
+      // become known on first query (ensure_counts) and are IMMUTABLE —
+      // the mapping never changes — so KEEP the cache across unrelated
+      // edits. (Resetting it here made every insert invalidate every
+      // mapped leaf, and the next cursor/line query rescanned the whole
+      // file: the measured 55 ms inserts / 310 ms caret mappings on a
+      // 2 GiB document.)
       node.sum.byte_count = static_cast<std::size_t>(node.map_length);
+      if (node.sum.counts_known)
+        return; // immutable mapping: the cached counts stay valid
       node.sum.char_count = 0;
       node.sum.line_count = 0;
       node.sum.counts_known = false;
@@ -1447,6 +1454,25 @@ void Document::insert(std::size_t byte_offset, std::string_view text) {
   const auto start = line_index_->line_col(rope_, byte_offset, backing_.get());
   notify({Change::Kind::insert, byte_offset, 0, text.size(), start.first,
           static_cast<std::ptrdiff_t>(newlines), start.first, start.second});
+}
+
+void Document::insert(std::size_t byte_offset, std::string_view text,
+                      std::size_t line, std::size_t col) {
+  ++revision_;
+  const std::size_t newlines = count_newlines(text);
+  rope_.insert(byte_offset, text);
+  if (!streaming_) {
+    modified_ = true;
+    on_insert(byte_offset, text.size(), newlines);
+    return;
+  }
+  line_index_->note_insert(byte_offset, text.size(), newlines);
+  ++edit_generation_;
+  mapping_pristine_ = false;
+  request_stop_background_scan();
+  modified_ = true;
+  notify({Change::Kind::insert, byte_offset, 0, text.size(), line,
+          static_cast<std::ptrdiff_t>(newlines), line, col});
 }
 
 void Document::erase(std::size_t byte_offset, std::size_t byte_len) {

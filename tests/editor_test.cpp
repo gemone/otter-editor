@@ -2330,3 +2330,55 @@ TEST_CASE("streamed cut past one segment (GiB scale)") {
   CHECK(editor.undo());
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
 }
+
+TEST_CASE("progressive paste past one segment (GiB scale)") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in: allocates >1 GiB
+  std::string content = "head\n";
+  // 64-byte lines, like the user's real 2 GiB document
+  for (std::size_t i = 0; i < (1300u << 20) / 64; ++i)
+    content += "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_mapped_paste.txt", content);
+  Document doc;
+  doc.open_mapped(blob.file, 64 * 1024);
+  REQUIRE(doc.streaming());
+  Editor editor(doc); // memory journal + temp payload store
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, doc.byte_length()));
+  CHECK(editor.delete_selection());
+  editor.wait_pending_edits();
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(editor.paste_unnamed());
+  while (editor.paste_active())
+    editor.advance_paste();
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  std::fprintf(stderr, "[bigpaste] %lld ms for %zu MiB\n",
+               static_cast<long long>(ms),
+               static_cast<std::size_t>(doc.byte_length() >> 20));
+  CHECK(doc.byte_length() == content.size());
+}
+
+TEST_CASE("paste slice micro probe (profiling)") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in
+  std::string content = "head\n";
+  content += std::string(1100u << 20, 'm'); // just past one segment
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_probe_paste.txt", content);
+  Document doc;
+  doc.open_mapped(blob.file, 64 * 1024);
+  REQUIRE(doc.streaming());
+  Editor editor(doc);
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, doc.byte_length()));
+  CHECK(editor.delete_selection());
+  editor.wait_pending_edits();
+  CHECK(editor.paste_unnamed());
+  for (int i = 0; i < 3 && editor.paste_active(); ++i)
+    editor.advance_paste();
+  fprintf(stderr, "[probe] slices done, active=%d\n",
+          (int)editor.paste_active());
+}

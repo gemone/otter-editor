@@ -1562,6 +1562,29 @@ bool Editor::begin_paste(bool linewise) {
     if (paste_->sel_len != 0)
       paste_->sel_text = doc_.text_in_range(first, second);
   }
+  // Track every selection position incrementally from here on.
+  paste_->tracks.reserve(selections_.size());
+  for (const Selection &sel : selections_) {
+    Paste_state::Selection_track track;
+    track.caret.line = sel.caret.line();
+    track.caret.col = sel.caret.char_col();
+    track.caret.byte = sel.caret.byte_offset(doc_);
+    track.anchor.line = sel.anchor.line();
+    track.anchor.col = sel.anchor.char_col();
+    track.anchor.byte = sel.anchor.byte_offset(doc_);
+    paste_->tracks.push_back(track);
+  }
+  {
+    // The insert point's position, converted ONCE (the only conversion
+    // the fast path needs).
+    const Cursor probe = [&] {
+      Cursor c;
+      place_cursor(c, doc_, paste_->base);
+      return c;
+    }();
+    paste_->end_line = probe.line();
+    paste_->end_col = probe.char_col();
+  }
   for (const history::Text_slot &slot : reg.parts) {
     paste_->record_parts.push_back(slot);
     paste_->queue.enqueue(slot);
@@ -1585,26 +1608,105 @@ void Editor::advance_paste() {
         paste_->base + (first ? 0 : paste_->queue.inserted()));
     if (first && paste_->sel_len != 0)
       doc_.erase(at, paste_->sel_len);
-    doc_.insert(at, slice);
-    for (Selection &sel : selections_) {
-      const auto shift = [&](std::size_t byte) {
-        if (first && paste_->sel_len != 0) {
+    // the paste tracks the insert point's (line, col): skip the insert's
+    // line-index resolution (an O(distance) scan on huge lines)
+    std::size_t ins_line = paste_->end_line;
+    std::size_t ins_col = paste_->end_col;
+    if (first) {
+      Cursor probe;
+      place_cursor(probe, doc_, at);
+      ins_line = probe.line();
+      ins_col = probe.char_col();
+    }
+    doc_.insert(at, slice, ins_line, ins_col);
+    if (first && paste_->sel_len != 0) {
+      // Selection replacement: exact byte mapping (once per paste).
+      for (Selection &sel : selections_) {
+        const auto shift = [&](std::size_t byte) {
           if (byte > paste_->base + paste_->sel_len)
             byte -= paste_->sel_len;
           else if (byte > paste_->base)
             byte = paste_->base;
-        }
-        if (byte >= at)
-          byte += slice.size();
-        return byte;
+          if (byte >= at)
+            byte += slice.size();
+          return byte;
+        };
+        std::size_t b = shift(sel.caret.byte_offset(doc_));
+        place_cursor(sel.caret, doc_, b);
+        b = shift(sel.anchor.byte_offset(doc_));
+        place_cursor(sel.anchor, doc_, b);
+      }
+      // re-anchor the incremental tracks to the new positions
+      for (std::size_t i = 0;
+           i < selections_.size() && i < paste_->tracks.size(); ++i) {
+        auto &track = paste_->tracks[i];
+        track.caret.line = selections_[i].caret.line();
+        track.caret.col = selections_[i].caret.char_col();
+        track.caret.byte = selections_[i].caret.byte_offset(doc_);
+        track.anchor.line = selections_[i].anchor.line();
+        track.anchor.col = selections_[i].anchor.char_col();
+        track.anchor.byte = selections_[i].anchor.byte_offset(doc_);
+      }
+    } else {
+      // Fast path: pure arithmetic from the tracked (byte, line, col).
+      const std::size_t newlines = static_cast<std::size_t>(
+          std::count(slice.begin(), slice.end(), '\n'));
+      const std::size_t last_nl = slice.rfind('\n');
+      const std::string_view tail =
+          last_nl == std::string_view::npos ? slice : slice.substr(last_nl + 1);
+      const auto count_cp = [](std::string_view text) {
+        std::size_t chars = 0;
+        for (const char c : text)
+          if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
+            ++chars;
+        return chars;
       };
-      std::size_t b = shift(sel.caret.byte_offset(doc_));
-      place_cursor(sel.caret, doc_, b);
-      b = shift(sel.anchor.byte_offset(doc_));
-      place_cursor(sel.anchor, doc_, b);
+      const std::size_t total_chars = count_cp(slice);
+      const std::size_t tail_chars = count_cp(tail);
+      const std::size_t ins_line = paste_->end_line;
+      const std::size_t ins_col = paste_->end_col;
+      const std::size_t len = slice.size();
+      const auto map = [&](Paste_state::Track &track) {
+        if (track.byte < at)
+          return;
+        if (track.byte == at) {
+          // at the insert point: land at its new end
+          track.line = ins_line + newlines;
+          track.col = newlines == 0 ? ins_col + total_chars : tail_chars;
+          track.byte += len;
+          return;
+        }
+        // strictly after the insert
+        if (newlines == 0) {
+          if (track.line == ins_line)
+            track.col += total_chars;
+        } else {
+          if (track.line == ins_line)
+            track.col = tail_chars + (track.col - ins_col);
+          track.line += newlines;
+        }
+        track.byte += len;
+      };
+      for (Paste_state::Selection_track &track : paste_->tracks) {
+        map(track.caret);
+        map(track.anchor);
+      }
+      for (std::size_t i = 0;
+           i < selections_.size() && i < paste_->tracks.size(); ++i) {
+        selections_[i].caret.set(paste_->tracks[i].caret.line,
+                                 paste_->tracks[i].caret.col);
+        selections_[i].anchor.set(paste_->tracks[i].anchor.line,
+                                  paste_->tracks[i].anchor.col);
+      }
+      paste_->end_line = ins_line + newlines;
+      paste_->end_col = newlines == 0 ? ins_col + total_chars : tail_chars;
     }
   };
-  if (!paste_->queue.drain(apply, reader))
+  const auto before = paste_->queue.inserted();
+  const std::uint64_t budget = paste_->queue.frame_budget();
+  const auto started = std::chrono::steady_clock::now();
+  const bool more = paste_->queue.drain(apply, reader);
+  if (!more)
     finish_paste();
 }
 

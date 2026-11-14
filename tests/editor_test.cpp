@@ -2252,3 +2252,26 @@ TEST_CASE("registers: large texts spill into payloads.bin") {
   CHECK(editor.paste_unnamed());
   CHECK(editor.undo()); // the pasted insert unwinds
 }
+
+TEST_CASE("progressive paste: a huge register inserts across frames") {
+  const std::string dir =
+      otter::test::fresh_temp_dir("otter_progressive_paste");
+  Document doc;
+  doc.insert(0, "head\n");
+  Editor editor(doc);
+  REQUIRE(editor.open_history(dir, otter::history::sha256_hex("head\n")));
+  const std::string big(16u << 20, 'p'); // 16 MiB: two frames at least
+  doc.insert(5, big);
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, 5 + big.size()));
+  CHECK(editor.delete_selection()); // streamed cut: the register holds a ref
+  editor.wait_pending_edits();
+  CHECK(editor.paste_unnamed()); // > 1 MiB: the progressive path
+  CHECK(editor.paste_active());
+  while (editor.paste_active())
+    editor.advance_paste(); // the frame loop's per-slice advance
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
+  CHECK(editor.undo()); // one undo step for the whole paste
+  CHECK(editor.redo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
+}

@@ -1373,6 +1373,8 @@ std::optional<std::string> Editor::cut_selection() {
 
 // -- registers ---------------------------------------------------------------
 
+constexpr std::uint64_t kProgressive_paste_min = 1u << 20; // 1 MiB
+
 const history::Payload_ref kPending_ref{
     std::numeric_limits<std::uint64_t>::max(), 0};
 
@@ -1422,6 +1424,50 @@ history::Text_slot Editor::register_slot(std::string text) {
   return history::Text_slot{std::move(text)};
 }
 
+bool Editor::clear_selection() {
+  if (!has_selection())
+    return false;
+  close_group(); // a pointer-adjacent action, not part of a typing burst
+  for (Selection &sel : selections_)
+    collapse(sel);
+  return true;
+}
+
+void Editor::begin_record(std::string_view tag) {
+  if (!journal_)
+    return;
+  const std::uint64_t now = history::now_ms();
+  // A long pause inside a burst seals the WAL record (durability) but the
+  // next typing group continues the same undo step; 0 keeps the whole
+  // burst together.
+  // A progressive paste keeps its group across frames: the 500 ms idle
+  // seal would split one paste into several undo steps.
+  if (group_expired(now) && group_.txn.tag != "paste")
+    close_group(/*boundary=*/false);
+  if (!group_.open) {
+    group_ = Group{};
+    group_.txn.cursor_before =
+        primary().caret.byte_offset(doc_); // pre-edit by contract
+    group_.txn.timestamp = now;
+    std::string chosen = pending_tag_.empty() ? std::string(tag) : pending_tag_;
+    if (chosen == "typing" && typing_continues_)
+      chosen = "typing+"; // continuation of the previous typing run
+    pending_tag_.clear();
+    group_.txn.tag = std::move(chosen);
+    group_.open = true;
+  }
+}
+
+void Editor::push_change(std::size_t offset, std::string del, std::string ins) {
+  if (!group_.open || (del.empty() && ins.empty()))
+    return;
+  history::Change change;
+  change.offset = offset;
+  change.del_text = std::move(del);
+  change.ins_text = std::move(ins);
+  group_.txn.changes.push_back(std::move(change));
+}
+
 void Editor::push_change_ref(std::size_t offset, history::Payload_ref del,
                              std::string ins) {
   if (!group_.open)
@@ -1455,10 +1501,65 @@ std::string Editor::register_text(std::size_t index) const {
   return out;
 }
 
-bool Editor::paste_unnamed() {
-  // Parts stream into the document chunk by chunk: the first
-  // on_text_input replaces the selection, the rest insert after it. A
-  // spilled register never exists as one string.
+bool Editor::paste_unnamed() { return begin_paste(/*linewise=*/false); }
+
+bool Editor::paste_unnamed_after() { return begin_paste(/*linewise=*/true); }
+
+bool Editor::begin_paste(bool linewise) {
+  const Register &reg = registers_[0];
+  if (reg.parts.empty())
+    return false;
+  std::uint64_t total = 0;
+  for (const history::Text_slot &slot : reg.parts) {
+    if (const std::string *text = inline_text(slot))
+      total += text->size();
+    else
+      total += history::payload_of(slot)->length;
+  }
+  close_group();
+  if (total <= kProgressive_paste_min) {
+    // small register: the existing streaming paths (bounded, quick)
+    if (linewise) {
+      const std::string text = register_text(0);
+      return paste_after(text);
+    }
+    return paste_parts(linewise);
+  }
+  // -- progressive: slices insert across frames, one undo step at the end --
+  const bool single = selections_.size() == 1;
+  if (linewise && !single)
+    return paste_parts(linewise); // multi-cursor linewise: materialized
+  if (paste_ != nullptr)
+    return false; // a paste is already running
+  close_group();
+  paste_ = std::make_unique<Paste_job>();
+  paste_->parts = reg.parts; // ref parts are cheap; inline parts are small
+  paste_->total = total;
+  pending_tag_ = "paste"; // the opener and every slice land in one group
+  if (linewise) {
+    // single selection: place the caret at the start of the line below
+    const std::size_t line = primary().caret.line();
+    const bool last_line = !doc_.line_exists(line + 1);
+    std::size_t at =
+        last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
+    if (last_line && doc_.byte_offset_of_line(line) < doc_.byte_length()) {
+      (void)on_text_input("\n"); // the opener rides the paste group
+      return true;
+    }
+    (void)select_range(at, at); // collapse the caret onto the paste spot
+  }
+  advance_paste(); // the first slice lands this frame (≤100 ms first paint)
+  return true;
+}
+
+bool Editor::paste_parts(bool linewise) {
+  // The small-register paths: line-wise materializes once (its
+  // per-selection placement needs the whole payload), char-wise streams
+  // the parts through on_text_input.
+  if (linewise) {
+    const std::string text = register_text(0);
+    return paste_after(text);
+  }
   const Register &reg = registers_[0];
   close_group();
   if (reg.parts.empty())
@@ -1470,93 +1571,129 @@ bool Editor::paste_unnamed() {
         (void)on_text_input(*text);
       continue;
     }
+    if (*history::payload_of(slot) == kPending_ref)
+      continue; // a streaming job will fill this part
     const history::Payload_ref &ref = *history::payload_of(slot);
     auto got = journal_->read_payload(ref, [&](std::string_view chunk) {
       (void)on_text_input(chunk);
       return true;
     });
     if (!got)
-      log_.warning("register payload read failed: {}", got.error().detail);
+      log_.warning("paste payload read failed: {}", got.error().detail);
   }
   pending_tag_.clear();
   close_group();
   return true;
 }
 
-bool Editor::paste_unnamed_after() {
-  const Register &reg = registers_[0];
-  close_group();
-  if (reg.parts.empty())
-    return false;
-  const std::string *single_inline =
-      reg.parts.size() == 1 ? inline_text(reg.parts.front()) : nullptr;
-  const bool charwise =
-      !reg.linewise && (single_inline == nullptr || single_inline->empty() ||
-                        single_inline->back() != '\n');
-  if (charwise)
-    return paste_unnamed(); // streams part by part
-  // Linewise (or a trailing-newline char-wise register): the per-selection
-  // line-below placement needs the whole payload per intent, so this path
-  // materializes the register (transient; a known limit — the cut side
-  // streams, the linewise paste side still copies once).
-  const std::string text = register_text(0);
-  return paste_after(text);
+void Editor::advance_paste() {
+  if (paste_ == nullptr)
+    return;
+  constexpr std::uint64_t kFrameBudget = 8u << 20; // 8 MiB per frame
+  std::uint64_t frame = 0;
+  while (paste_ != nullptr && frame < kFrameBudget) {
+    if (paste_->part_index >= paste_->parts.size()) {
+      finish_paste();
+      return;
+    }
+    const history::Text_slot &slot = paste_->parts[paste_->part_index];
+    if (const std::string *text = inline_text(slot)) {
+      const std::size_t remaining = text->size() - paste_->part_offset;
+      const std::size_t take = std::min<std::uint64_t>(
+          remaining, static_cast<std::uint64_t>(kFrameBudget - frame));
+      (void)on_text_input(
+          std::string_view(*text).substr(paste_->part_offset, take));
+      paste_->part_offset += take;
+      frame += take;
+      paste_->inserted += take;
+      if (paste_->part_offset >= text->size()) {
+        ++paste_->part_index;
+        paste_->part_offset = 0;
+      }
+      continue;
+    }
+    const history::Payload_ref &ref = *history::payload_of(slot);
+    const std::uint64_t remaining = ref.length - paste_->part_offset;
+    const std::uint64_t take = std::min<std::uint64_t>(remaining, 1u << 20);
+    auto got = journal_->read_payload_range(ref.offset + paste_->part_offset,
+                                            take, [&](std::string_view chunk) {
+                                              (void)on_text_input(chunk);
+                                              return true;
+                                            });
+    if (!got)
+      log_.warning("paste payload read failed: {}", got.error().detail);
+    paste_->part_offset += take;
+    frame += take;
+    paste_->inserted += take;
+    if (paste_->part_offset >= ref.length) {
+      ++paste_->part_index;
+      paste_->part_offset = 0;
+    }
+  }
+  if (paste_ != nullptr && paste_->part_index >= paste_->parts.size())
+    finish_paste();
+}
+
+void Editor::finish_paste() {
+  if (paste_ == nullptr)
+    return;
+  close_group(); // one undo step for the whole progressive paste
+  paste_.reset();
+}
+
+int Editor::paste_percent() const {
+  if (paste_ == nullptr)
+    return -1;
+  return static_cast<int>(paste_->inserted * 100 /
+                          std::max<std::uint64_t>(paste_->total, 1));
 }
 
 std::optional<std::string> Editor::yank_selection() {
   close_group(); // a copy is a cursor-adjacent action, not a typing burst
-  auto text = copy_selection();
-  if (!text)
-    return std::nullopt;
+  // Per-selection ranges and total: the stream-or-inline decision needs
+  // them before anything materializes.
+  std::vector<std::pair<std::size_t, std::size_t>> ranges;
+  std::uint64_t total = 0;
+  for (const Selection &sel : selections_) {
+    const auto [first, second] = sel.range(doc_);
+    if (second > first) {
+      ranges.emplace_back(first, second - first);
+      total += second - first;
+    }
+  }
   const bool linewise =
       std::any_of(selections_.begin(), selections_.end(),
                   [](const Selection &sel) { return sel.linewise; });
+  if (journal_ != nullptr && journal_->payload_spill_available() &&
+      total > history::kInline_payload_max) {
+    // Streamed yank: the snapshot + worker from the cut path, minus the
+    // record — the completion fills the register parts.
+    auto job = std::make_unique<Pending_edit_job>();
+    job->register_only = true;
+    job->snapshot = doc_.snapshot();
+    for (const auto &[start, length] : ranges) {
+      job->runs.push_back(Pending_run{start, length});
+      job->total += length;
+    }
+    for (std::size_t i = 0; i < job->runs.size(); ++i)
+      job->register_parts.push_back(history::Text_slot{kPending_ref});
+    job->register_linewise = linewise;
+    job->register_index = 1; // the yank register; unnamed mirrors it
+    adopt_pending_job(std::move(job));
+    return std::nullopt; // nothing to mirror (sync stays off for these)
+  }
+  auto text = copy_selection();
+  if (!text)
+    return std::nullopt;
   write_yank_register(std::move(*text), linewise);
   return copy_selection();
 }
 
-bool Editor::clear_selection() {
-  if (!has_selection())
-    return false;
-  close_group(); // a pointer-adjacent action, not part of a typing burst
-  for (Selection &sel : selections_)
-    collapse(sel);
-  return true;
-}
-
-// -- undo/redo ----------------------------------------------------------------
-
-void Editor::begin_record(std::string_view tag) {
-  if (!journal_)
-    return;
-  const std::uint64_t now = history::now_ms();
-  // A long pause inside a burst seals the WAL record (durability) but the
-  // next typing group continues the same undo step; 0 keeps the whole
-  // burst together.
-  if (group_expired(now))
-    close_group(/*boundary=*/false);
-  if (!group_.open) {
-    group_ = Group{};
-    group_.txn.cursor_before =
-        primary().caret.byte_offset(doc_); // pre-edit by contract
-    group_.txn.timestamp = now;
-    std::string chosen = pending_tag_.empty() ? std::string(tag) : pending_tag_;
-    if (chosen == "typing" && typing_continues_)
-      chosen = "typing+"; // continuation of the previous typing run
-    group_.txn.tag = std::move(chosen);
-    pending_tag_.clear();
-    group_.open = true;
-  }
-}
-
-void Editor::push_change(std::size_t offset, std::string del, std::string ins) {
-  if (!group_.open || (del.empty() && ins.empty()))
-    return;
-  history::Change change;
-  change.offset = offset;
-  change.del_text = std::move(del);
-  change.ins_text = std::move(ins);
-  group_.txn.changes.push_back(std::move(change));
+void Editor::write_yank_register_parts(std::vector<history::Text_slot> parts,
+                                       bool linewise) {
+  const Register reg{std::move(parts), linewise};
+  registers_[1] = reg;
+  registers_[0] = reg;
 }
 
 void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
@@ -1759,7 +1896,7 @@ bool Editor::group_expired(std::uint64_t now) const {
 }
 
 void Editor::flush_idle_history(std::uint64_t now) {
-  if (group_expired(now))
+  if (group_expired(now) && group_.txn.tag != "paste")
     close_group(/*boundary=*/false);
 }
 

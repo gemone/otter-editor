@@ -1171,6 +1171,12 @@ Result<bool> UndoJournal::read_payload(
   return store_.read(ref, sink);
 }
 
+Result<bool> UndoJournal::read_payload_range(
+    std::uint64_t offset, std::uint64_t length,
+    const std::function<bool(std::string_view)> &sink) const {
+  return store_.read_bytes(offset, length, sink);
+}
+
 Result<void> UndoJournal::flush() {
   if (!persistent())
     return {};

@@ -60,6 +60,12 @@ public:
   Result<bool> read(const Payload_ref &ref,
                     const std::function<bool(std::string_view)> &sink) const;
 
+  // Windowed read of absolute [offset, offset+length) — the progressive
+  // paste reads one bounded slice per frame and resumes later.
+  Result<bool>
+  read_bytes(std::uint64_t offset, std::uint64_t length,
+             const std::function<bool(std::string_view)> &sink) const;
+
   // The authoritative valid length replay validates against.
   std::uint64_t size() const { return size_; }
   // True while the store has an open stream.

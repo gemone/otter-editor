@@ -261,6 +261,30 @@ Payload_store::append_stream(const std::function<bool(std::string &)> &fill) {
   return Payload_ref{offset, static_cast<std::uint32_t>(total)};
 }
 
+Result<bool> Payload_store::read_bytes(
+    std::uint64_t offset, std::uint64_t length,
+    const std::function<bool(std::string_view)> &sink) const {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
+  if (file_ == nullptr || length == 0 || offset + length > size_)
+    return std::unexpected(
+        Error{Error_code::corrupt, path_, "payload window out of bounds"});
+  std::string chunk;
+  chunk.resize(std::min<std::uint64_t>(length, kChunk));
+  std::uint64_t done = 0;
+  while (done < length) {
+    const std::uint64_t want = std::min<std::uint64_t>(
+        static_cast<std::uint64_t>(chunk.size()), length - done);
+    if (!stream_seek(file_, offset + done))
+      return std::unexpected(io_error(path_, "payload seek failed"));
+    if (std::fread(chunk.data(), 1, want, file_) != want)
+      return std::unexpected(io_error(path_, "short payloads.bin read"));
+    if (!sink(std::string_view(chunk.data(), want)))
+      return false; // the caller stops early and resumes later
+    done += want;
+  }
+  return true;
+}
+
 void Payload_store::close() {
   const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ != nullptr) {

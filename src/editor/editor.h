@@ -265,9 +265,21 @@ public:
   // the register itself never grows).
   std::string register_text(std::size_t index) const;
   // The paste commands: parts stream into the document chunk by chunk,
-  // so pasting a spilled register never materializes it whole.
+  // so pasting a spilled register never materializes it whole. Registers
+  // above 1 MiB paste PROGRESSIVELY: each frame inserts a bounded slice
+  // (advance_paste) until the register drains, one undo step at the end.
   bool paste_unnamed();
   bool paste_unnamed_after();
+  // The small-register paths and the progressive starter (internal).
+  bool begin_paste(bool linewise);
+  bool paste_parts(bool linewise);
+  // True while a progressive paste is inserting (buffer input queues).
+  bool paste_active() const { return paste_ != nullptr; }
+  int paste_percent() const;
+  // Insert the next slice (the App calls this once per frame).
+  void advance_paste();
+  // Drop an in-flight paste (the inserted bytes stay; the group closes).
+  void finish_paste();
   // Every register (index 0 unnamed, 1 the yank register, 2..10 the
   // numbered deletes "1-"9, 11 the small-delete register), for
   // introspection and the future :reg surface.
@@ -276,6 +288,10 @@ public:
   // the joined text (nullopt with nothing selected) so the caller can
   // mirror it to the system clipboard.
   std::optional<std::string> yank_selection();
+  // Write the yank/unnamed registers from ordered parts (the streamed
+  // yank path).
+  void write_yank_register_parts(std::vector<history::Text_slot> parts,
+                                 bool linewise);
   // d/c on a selection: remove it (the mode exit is the command's job).
   bool delete_selection();
 
@@ -532,6 +548,9 @@ public:
     // Transactions sealed while this job ran: they record AFTER the job's
     // own record so the journal's order matches the document's.
     std::vector<history::Transaction> deferred;
+    // A yank job streams a selection's bytes and fills the register only:
+    // nothing records, nothing mutates.
+    bool register_only = false;
     std::jthread thread; // declared last: joins first-out
   };
   // True while a huge delete streams in the background (the record assembles
@@ -554,6 +573,17 @@ public:
   // unique_ptr: the struct holds atomics (non-movable) and the pointer
   // keeps element addresses stable while a job runs.
   std::deque<std::unique_ptr<Pending_edit_job>> pending_jobs_;
+  // Progressive paste state: parts left to insert, streamed on the UI
+  // thread in per-frame slices so a 2 GiB paste never blocks a frame.
+  struct Paste_job {
+    std::vector<history::Text_slot> parts;
+    std::size_t part_index = 0;
+    std::size_t part_offset = 0; // bytes already consumed of parts[part_index]
+    std::uint64_t total = 0;
+    std::uint64_t inserted = 0;
+    bool linewise_opened = false;
+  };
+  std::unique_ptr<Paste_job> paste_;
   bool queued_undo_ = false;
   bool queued_redo_ = false;
   void adopt_pending_job(std::unique_ptr<Pending_edit_job> job);

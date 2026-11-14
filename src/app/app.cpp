@@ -600,8 +600,9 @@ int App::run() {
     // While a save runs, wake often enough to advance its progress bar. The
     // fuzzy popup wants the same cadence: a late index has to repopulate the
     // list within ~50 ms rather than a quarter second.
-    const bool jobs_running =
-        save_ != nullptr || editor_.has_pending_edit_job();
+    const bool jobs_running = save_ != nullptr ||
+                              editor_.has_pending_edit_job() ||
+                              editor_.paste_active();
     std::optional<sdl::Event> waiting = sdl::wait(
         jobs_running ? 33u
                      : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u));
@@ -2501,6 +2502,12 @@ void App::draw() {
     backend_->draw_text(left, status_y, cutting, kStatusFg);
     left += backend_->measure_text(cutting) + 24.0f;
   }
+  if (editor_.paste_active()) {
+    const std::string pasting =
+        "Pasting... " + std::to_string(editor_.paste_percent()) + "%";
+    backend_->draw_text(left, status_y, pasting, kStatusFg);
+    left += backend_->measure_text(pasting) + 24.0f;
+  }
   // transient warning (blocked close, I/O errors): center it in the free
   // span only. On narrow windows it is ellipsized instead of colliding
   // with the position/mode text or the line count.
@@ -3703,24 +3710,7 @@ void App::handle_event(const sdl::Event &event) {
     // text die at the panel instead of reaching the document.
     if (panel_owns_keyboard())
       return;
-    const auto *st = states_.active();
-    const auto policy =
-        st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
-    switch (policy) {
-    case keymap::state::Text_input_policy::insert:
-      editor_.on_text_input(event.text);
-      editor_view_->ensure_caret_visible();
-      return;
-    case keymap::state::Text_input_policy::swallow:
-      return;
-    case keymap::state::Text_input_policy::redirect:
-      if (st->on_text_input) {
-        if (auto fed = st->on_text_input(event.text); !fed)
-          log_.warning("text input hook failed: " +
-                       command::message(fed.error()));
-      }
-      return;
-    }
+    handle_text_input(event.text);
     return;
   }
   case sdl::Event_type::mouse_wheel: {
@@ -5344,7 +5334,34 @@ bool App::feed_layer(const key::Key &k, keymap::Keymap &layer,
   return false; // not_found: the next layer sees the key
 }
 
+void App::handle_text_input(const std::string &text) {
+  const auto *st = states_.active();
+  const auto policy =
+      st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
+  switch (policy) {
+  case keymap::state::Text_input_policy::insert:
+    editor_.on_text_input(text);
+    editor_view_->ensure_caret_visible();
+    return;
+  case keymap::state::Text_input_policy::swallow:
+    return;
+  case keymap::state::Text_input_policy::redirect:
+    if (st->on_text_input) {
+      if (auto fed = st->on_text_input(text); !fed)
+        log_.warning("text input hook failed: " +
+                     command::message(fed.error()));
+    }
+    return;
+  }
+}
+
 void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
+  // A progressive paste owns the buffer: input queues (in order) and
+  // replays when the last slice lands.
+  if (editor_.paste_active()) {
+    paste_queue_.push_back(k);
+    return;
+  }
   // Holding a modifier to start a chord delivers key_downs for the
   // modifier ITSELF (scancodes) — those are never chords and must not
   // kill a pending sequence or reach any keymap. The chord is judged
@@ -5543,6 +5560,22 @@ bool App::service_timers() {
   if (editor_.has_pending_edit_job()) {
     editor_.service_pending_edits();
     dirty = true; // the Cutting… badge advances + completion re-assembles
+  }
+  if (editor_.paste_active()) {
+    editor_.advance_paste();
+    dirty = true; // the Pasting… badge advances each frame
+  } else if (!paste_queue_.empty()) {
+    // the paste finished: replay queued input through the normal dispatch
+    // paths, preserving the key/text distinction
+    auto queue = std::move(paste_queue_);
+    paste_queue_.clear();
+    for (auto &entry : queue) {
+      if (auto *key = std::get_if<key::Key>(&entry))
+        dispatch_key(*key);
+      else
+        handle_text_input(std::get<std::string>(entry));
+    }
+    dirty = true;
   }
   // Open-document watching. Native backends are drained every iteration
   // (a non-blocking read); the polling backend's stat sweep runs on the

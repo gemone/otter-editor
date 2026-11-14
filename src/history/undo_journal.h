@@ -146,6 +146,10 @@ public:
   Result<bool>
   read_payload(const Payload_ref &ref,
                const std::function<bool(std::string_view)> &sink) const;
+  // Windowed variant for the progressive paste.
+  Result<bool>
+  read_payload_range(std::uint64_t offset, std::uint64_t length,
+                     const std::function<bool(std::string_view)> &sink) const;
   // True when payload references are usable (the store is open — a
   // persistent journal's payloads.bin or a RAM journal's temp file).
   bool payload_spill_available() const { return store_.opened(); }

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -595,6 +596,12 @@ private:
   // same key re-dispatches once with triggers disabled); unbound keys
   // fall to the text-input policy and the on_key_unhandled hook.
   void dispatch_key(const key::Key &k, bool evaluate_triggers = true);
+  // The text-input policy chain (insert/swallow/redirect), shared by the
+  // event path and the progressive-paste replay.
+  void handle_text_input(const std::string &text);
+  // Buffer input queues while a progressive paste inserts; replayed in
+  // order when it finishes.
+  std::deque<std::variant<key::Key, std::string>> paste_queue_;
   // True while an unmatched printable's text_input lands in the document
   // (no state, or an insert-policy state); swallow and redirect policies
   // already own their text.

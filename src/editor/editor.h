@@ -573,28 +573,35 @@ public:
   // unique_ptr: the struct holds atomics (non-movable) and the pointer
   // keeps element addresses stable while a job runs.
   std::deque<std::unique_ptr<Pending_edit_job>> pending_jobs_;
-  // Progressive paste state: parts left to insert, streamed on the UI
-  // thread in per-frame slices so a 2 GiB paste never blocks a frame.
-  // The slices mutate the document DIRECTLY (no per-frame journal work);
-  // the undo record assembles once at completion and REFERENCES the
-  // register's payload entries — the pasted bytes are already in the
-  // store, so the record is metadata-sized and the close costs nothing.
-  struct Paste_job {
-    std::vector<history::Text_slot> parts;
-    std::size_t part_index = 0;
-    std::size_t part_offset = 0; // bytes already consumed of parts[part_index]
+  // Progressive paste = a rate-limited chunk queue. Sources hold the
+  // register's parts (payload references first — the bytes are already
+  // in the store); every frame drains a bounded slice whose budget
+  // ADAPTS to the measured drain time (starts at 1 MiB, doubles while
+  // frames stay under the 5 ms cap, halves when they overshoot), so a
+  // 2 GiB paste keeps the viewport at full frame rate. The slices mutate
+  // the document directly at a fixed point (the user's caret stays
+  // theirs; motions stay live); the undo record assembles ONCE at
+  // completion and cites the register's payload entries — metadata
+  // sized, no close-time spill.
+  struct Chunk_queue {
+    struct Source {
+      history::Text_slot slot;
+      std::size_t offset = 0; // consumed within the slot
+    };
+    std::deque<Source> sources;
     std::uint64_t total = 0;
     std::uint64_t inserted = 0;
+    std::uint64_t frame_budget = 1u << 20; // adapts per frame
     // Fixed insert point: slices land here (shifted by what already
     // landed), so the user's caret stays theirs while the paste runs.
-    std::uint64_t base = 0;
-    std::uint64_t sel_len = 0; // selection length the first slice replaces
-    std::string sel_text;      // the replaced bytes (the record's del side)
+    std::size_t base = 0;
+    std::size_t sel_len = 0; // selection length the first slice replaces
+    std::string sel_text;    // the replaced bytes (the record's del side)
     std::uint64_t cursor_before = 0;
     bool opener = false; // a "\n" line opener landed at opener_at
-    std::uint64_t opener_at = 0;
+    std::size_t opener_at = 0;
   };
-  std::unique_ptr<Paste_job> paste_;
+  std::unique_ptr<Chunk_queue> paste_;
   bool queued_undo_ = false;
   bool queued_redo_ = false;
   void adopt_pending_job(std::unique_ptr<Pending_edit_job> job);

@@ -2187,8 +2187,8 @@ TEST_CASE("registers: yank fills unnamed and the yank register") {
   Editor editor(doc);
   editor.select_all();
   REQUIRE(editor.yank_selection());
-  CHECK(editor.unnamed_register().text == "alpha beta\ngamma\n");
-  CHECK(editor.registers()[1].text == "alpha beta\ngamma\n");
+  CHECK(editor.register_text(0) == "alpha beta\ngamma\n");
+  CHECK(editor.register_text(1) == "alpha beta\ngamma\n");
   CHECK_FALSE(editor.unnamed_register().linewise); // charwise selection
 }
 
@@ -2200,11 +2200,11 @@ TEST_CASE("registers: line deletes shift the numbered stack") {
   editor.delete_selection(); // dd: "1 = "one\n"
   editor.on_key_action(otter::editor::Key_action::right, false);
   editor.select_line();
-  editor.delete_selection();                    // "1 = "two\n", "2 = "one\n"
-  CHECK(editor.registers()[2].text == "two\n"); // "1
-  CHECK(editor.registers()[3].text == "one\n"); // "2
-  CHECK(editor.registers()[0].text == "two\n"); // unnamed mirrors "1
-  CHECK(editor.registers()[11].text.empty());   // "- untouched by dd
+  editor.delete_selection();                 // "1 = "two\n", "2 = "one\n"
+  CHECK(editor.register_text(2) == "two\n"); // "1
+  CHECK(editor.register_text(3) == "one\n"); // "2
+  CHECK(editor.register_text(0) == "two\n"); // unnamed mirrors "1
+  CHECK(editor.register_text(11).empty());   // "- untouched by dd
 }
 
 TEST_CASE("registers: within-one-line deletes land in the small register") {
@@ -2213,9 +2213,9 @@ TEST_CASE("registers: within-one-line deletes land in the small register") {
   Editor editor(doc);
   editor.select_char_forward(); // mark 'o'
   editor.delete_selection();    // x: "- = "o", "1-9 untouched
-  CHECK(editor.registers()[11].text == "o");
-  CHECK(editor.registers()[2].text.empty());
-  CHECK(editor.unnamed_register().text == "o");
+  CHECK(editor.register_text(11) == "o");
+  CHECK(editor.register_text(2).empty());
+  CHECK(editor.register_text(0) == "o");
 }
 
 TEST_CASE("registers: undo and redo leave them alone") {
@@ -2224,8 +2224,29 @@ TEST_CASE("registers: undo and redo leave them alone") {
   Editor editor(doc);
   editor.select_char_forward();
   editor.delete_selection(); // "- = "k"
-  CHECK(editor.unnamed_register().text == "k");
+  CHECK(editor.register_text(0) == "k");
   editor.undo();
   editor.redo();
-  CHECK(editor.unnamed_register().text == "k"); // session state, untouched
+  CHECK(editor.register_text(0) == "k"); // session state, untouched
+}
+
+TEST_CASE("registers: large texts spill into payloads.bin") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_reg_spill");
+  Document doc;
+  doc.insert(0, "keep\n");
+  Editor editor(doc);
+  REQUIRE(editor.open_history(dir, otter::history::sha256_hex("keep\n")));
+  const std::string big(64 * 1024, 'y');
+  doc.insert(5, big);
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, 5 + big.size()));
+  CHECK(editor.delete_selection()); // "delete" tag: the register fills
+
+  // the delete's register (small-delete: no newline in the text) holds a
+  // reference, not 64 KiB of bytes; paste materializes transiently
+  CHECK(editor.registers()[11].text.index() == 1); // Payload_ref
+  CHECK(editor.register_text(11) == big);
+  CHECK(editor.register_text(0) == big); // unnamed mirrors it
+  CHECK(editor.paste_unnamed());
+  CHECK(editor.undo()); // the pasted insert unwinds
 }

@@ -4525,14 +4525,13 @@ void App::setup_keymap() {
                   sync_clipboard(*text);
               });
   add_command("paste", "Paste the unnamed register at the caret", "clipboard",
-              [this] { editor_.paste(unnamed_register_text()); });
+              [this] { editor_.paste_unnamed(); });
   add_command("yank_line", "Copy the current line to the clipboard",
               "clipboard",
               [this, sync_clipboard] { sync_clipboard(editor_.yank_line()); });
   add_command("paste_after",
               "Paste the unnamed register at/after the caret (line-wise below)",
-              "clipboard",
-              [this] { editor_.paste_after(unnamed_register_text()); });
+              "clipboard", [this] { editor_.paste_unnamed_after(); });
   add_command("delete_selection", "Delete the selection", "edit",
               [this] { editor_.delete_selection(); });
   add_command("clear_selection", "Drop the selection, keep the caret", "edit",

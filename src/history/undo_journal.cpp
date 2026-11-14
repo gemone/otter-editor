@@ -24,10 +24,6 @@
 namespace otter::history {
 
 namespace {
-// Change sides at or under this ride inside the record payload; bigger
-// ones spill into payloads.bin. Keeps typing bursts packed in the WAL.
-constexpr std::size_t kInline_payload_max = 4096;
-
 // Merge cold segments once this many have accumulated.
 constexpr std::size_t kMaxSegments = 8;
 
@@ -1134,6 +1130,22 @@ Result<void> UndoJournal::discard_unsaved() {
   if (!persistent())
     return {};
   return append_head_move(from, base_seq_);
+}
+
+Result<Payload_ref> UndoJournal::append_payload(std::string_view bytes) {
+  if (!persistent())
+    return std::unexpected(
+        Error{Error_code::io, dir_, "no store in a memory journal"});
+  auto ref = store_.append(bytes);
+  if (ref)
+    store_.flush_buffers();
+  return ref;
+}
+
+Result<bool> UndoJournal::read_payload(
+    const Payload_ref &ref,
+    const std::function<bool(std::string_view)> &sink) const {
+  return store_.read(ref, sink);
 }
 
 Result<void> UndoJournal::flush() {

@@ -302,10 +302,7 @@ public:
     history_cache_bytes_ = bytes;
     editor_.set_journal_payload_cache_bytes(bytes);
   }
-  // The text the paste commands hand back (v1: the unnamed register).
-  std::string_view unnamed_register_text() const {
-    return editor_.unnamed_register().text;
-  }
+
   void set_regex_search(bool enabled);
   bool regex_search() const { return search_regex_; }
   void set_replace_max_size(std::size_t size);

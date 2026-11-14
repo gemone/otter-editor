@@ -1382,8 +1382,9 @@ const std::array<Editor::Register, 12> &Editor::registers() const {
 void Editor::write_yank_register(std::string text, bool linewise) {
   // The yank register keeps the last copy; the unnamed register mirrors
   // whatever the paste commands should hand back next (yank or delete).
-  registers_[1] = Register{std::move(text), linewise};
-  registers_[0] = registers_[1];
+  const Register reg{register_slot(std::move(text)), linewise};
+  registers_[1] = reg;
+  registers_[0] = reg;
 }
 
 void Editor::write_delete_register(std::string text) {
@@ -1394,11 +1395,50 @@ void Editor::write_delete_register(std::string text) {
   if (linewise) {
     for (std::size_t i = registers_.size() - 2; i > 2; --i)
       registers_[i] = std::move(registers_[i - 1]);
-    registers_[2] = Register{std::move(text), true};
+    registers_[2] = Register{register_slot(std::move(text)), true};
   } else {
-    registers_[11] = Register{std::move(text), false};
+    registers_[11] = Register{register_slot(std::move(text)), false};
   }
   registers_[0] = linewise ? registers_[2] : registers_[11];
+}
+
+history::Text_slot Editor::register_slot(std::string text) {
+  // Large texts spill into the journal's payloads.bin so the register
+  // holds metadata; a memory journal (or a failed store append) keeps the
+  // bytes inline for the session.
+  if (journal_ != nullptr && journal_->payload_spill_available() &&
+      text.size() > history::kInline_payload_max) {
+    if (auto ref = journal_->append_payload(text))
+      return *ref;
+  }
+  return history::Text_slot{std::move(text)};
+}
+
+std::string Editor::register_text(std::size_t index) const {
+  const history::Text_slot &slot = registers_[index].text;
+  if (const std::string *text = inline_text(slot))
+    return *text;
+  const history::Payload_ref &ref = *history::payload_of(slot);
+  std::string out;
+  out.reserve(ref.length);
+  if (auto got = journal_->read_payload(ref,
+                                        [&](std::string_view chunk) {
+                                          out += chunk;
+                                          return true;
+                                        });
+      !got)
+    log_.warning("register payload read failed: {}", got.error().detail);
+  return out;
+}
+
+bool Editor::paste_unnamed() {
+  const std::string text = register_text(0);
+  return paste(text);
+}
+
+bool Editor::paste_unnamed_after() {
+  const std::string text = register_text(0);
+  return paste_after(text);
 }
 
 std::optional<std::string> Editor::yank_selection() {

@@ -38,6 +38,10 @@ class Document;
 
 namespace otter::history {
 
+// Change sides at or under this ride inside the record payload; bigger
+// ones (and large register texts) spill into payloads.bin.
+inline constexpr std::size_t kInline_payload_max = 4096;
+
 // What the editor needs back from a node (no payload exposure).
 struct Entry_info {
   std::size_t cursor_before = 0;
@@ -127,6 +131,18 @@ public:
 
   // fsync the WAL (durable_seq catches up); the manifest is untouched.
   Result<void> flush();
+
+  // Session-level payload access for the editor's registers: a large
+  // yank/delete lands in payloads.bin and the register keeps only the
+  // reference. Register payloads are journal-private garbage after the
+  // session (nothing outside cites them). The write flushes the store
+  // before returning so a group-close covers the bytes too.
+  Result<Payload_ref> append_payload(std::string_view bytes);
+  Result<bool>
+  read_payload(const Payload_ref &ref,
+               const std::function<bool(std::string_view)> &sink) const;
+  // True when payload references are usable (a persistent journal).
+  bool payload_spill_available() const { return persistent(); }
   // Push buffered records to the OS without fsync. Appends batch on a
   // 64 KiB / 100 ms policy; a caller that needs a closed group visible to
   // a process crash (the Editor) calls this at the group boundary.

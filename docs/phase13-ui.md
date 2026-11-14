@@ -357,8 +357,9 @@ RAM journal 保持全内联、首次保存随迁。undo 历史的内存占用从
 `copy_selection`/`yank_line` 写 `"`+`"0`；跨行/linewise 删除移位进 `"1`-`"9`（`"1` 最新），
 单行内删除落 `"-`；undo/redo 不动寄存器。系统剪贴板只在 `otter.option.clipboard_sync(true)`
 时镜像显式 copy/cut（默认关——128 MiB 大剪切实测曾把 SDL UTF-16 转换撑到 2.88 GiB），
-超过 `otter.option.clipboard_max_bytes(n)`（默认 8 MiB）跳过并状态栏提示。payloads.bin 引用化
-（undo 历史内存有界）仍待做。
+超过 `otter.option.clipboard_max_bytes(n)`（默认 8 MiB）跳过并状态栏提示。寄存器大文本
+（>4 KiB）同样溢出进 payloads.bin（寄存器只存引用，paste 按需物化）——128 MiB 级剪切的常驻
+内存从多份全量拷贝降到零常驻。
 
 正则搜索的超时通过 Lua 配置：`otter.search.set_timeout(100)`（1..10000 ms，默认 100）；超时通过 PCRE2 callout 在回溯期间中止匹配，状态栏提示且不会执行替换。正则模式用 `otter.search.set_regex(true)` 或 M-x `search_regex` 切换。
 

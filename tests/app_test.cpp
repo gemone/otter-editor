@@ -521,9 +521,9 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   push_copy();
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
-  CHECK(app.editor().registers()[0].text == "foo bar baz");
-  CHECK(app.editor().registers()[1].text == "foo bar baz"); // the yank reg
-  CHECK(otter::sdl::clipboard_text().empty()); // sync off by default
+  CHECK(app.editor().register_text(0) == "foo bar baz");
+  CHECK(app.editor().register_text(1) == "foo bar baz"); // the yank reg
+  CHECK(otter::sdl::clipboard_text().empty());           // sync off by default
 
   // cut the double-clicked word run: the register carries the deleted
   // text, and clipboard_sync on mirrors it to the system clipboard
@@ -536,7 +536,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   push_save(); // chord C-x C-s // save: the close guard then lets quit through
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
-  CHECK(app2.editor().registers()[0].text == "baz"); // unnamed mirrors it
+  CHECK(app2.editor().register_text(0) == "baz"); // unnamed mirrors it
   CHECK(otter::sdl::clipboard_text() == "baz");
   CHECK(full_text(app2.document()) == "foo bar \nsecond line\n");
 
@@ -1592,7 +1592,7 @@ TEST_CASE("modal plugin: V marks lines; visual d cuts them whole") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().registers()[0].text == "beta\ngamma\n"); // the cut carried
+  CHECK(app.editor().register_text(0) == "beta\ngamma\n"); // the cut carried
   CHECK(full_text(app.document()) == "alpha\nbeta\ngamma\n");
   CHECK(app.states().active_name() == "normal"); // esc-less exit stays normal
 }
@@ -1620,7 +1620,7 @@ TEST_CASE("modal plugin: visual d cuts charwise and p restores it") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().registers()[0].text == "on");  // the cut carried
+  CHECK(app.editor().register_text(0) == "on");     // the cut carried
   CHECK(full_text(app.document()) == "one\ntwo\n"); // p restored the cut
   CHECK(app.states().active_name() == "normal");
 }

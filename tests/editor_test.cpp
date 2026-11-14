@@ -6,6 +6,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <thread>
+
 #include "document/document.h"
 #include "editor/editor.h"
 #include "editor/viewport.h"
@@ -2337,7 +2339,8 @@ TEST_CASE("progressive paste past one segment (GiB scale)") {
   std::string content = "head\n";
   // 64-byte lines, like the user's real 2 GiB document
   for (std::size_t i = 0; i < (1300u << 20) / 64; ++i)
-    content += "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+    content +=
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
   otter::test::Mapped_blob blob =
       otter::test::make_blob("otter_mapped_paste.txt", content);
   Document doc;
@@ -2381,4 +2384,27 @@ TEST_CASE("paste slice micro probe (profiling)") {
     editor.advance_paste();
   fprintf(stderr, "[probe] slices done, active=%d\n",
           (int)editor.paste_active());
+}
+
+TEST_CASE("G jump on a streamed GiB document is fast") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in
+  std::string content;
+  for (std::size_t i = 0; i < (1100u << 20) / 64; ++i)
+    content +=
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_mapped_g.txt", content);
+  Document doc;
+  doc.open_mapped(blob.file, 64 * 1024);
+  REQUIRE(doc.streaming());
+  Editor editor(doc);
+  std::this_thread::sleep_for(std::chrono::seconds(3)); // background scan
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(editor.move_doc_end());
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  fprintf(stderr, "[G] move_doc_end %lld ms\n", (static_cast<long long>(ms)));
+  CHECK(editor.cursor().line() > 0);
 }

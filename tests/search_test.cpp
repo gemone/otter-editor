@@ -229,3 +229,47 @@ TEST_CASE("the compiled-pattern memo survives repeated calls") {
     CHECK(result.matches[0].end == 3);
   }
 }
+
+TEST_CASE("regex captures fill the replacement slots") {
+  // \0 is the whole match, \1..\9 the groups; an unset group stays marked.
+  const auto result = find_all_regex("key=value other=none", R"((\w+)=(\w+))",
+                                     true, false, 100ms);
+  REQUIRE(result.error.empty());
+  REQUIRE(result.matches.size() == 2);
+  REQUIRE(result.captures.size() == 2);
+  CHECK(result.captures[0].span[0] ==
+        std::pair{std::size_t{0}, std::size_t{9}});
+  CHECK(result.captures[0].span[1] ==
+        std::pair{std::size_t{0}, std::size_t{3}});
+  CHECK(result.captures[0].span[2] ==
+        std::pair{std::size_t{4}, std::size_t{9}});
+  CHECK(result.captures[1].span[0] ==
+        std::pair{std::size_t{10}, std::size_t{20}});
+
+  // An optional group that did not participate stays unset; one that did
+  // carries its own span ("xyz" captures y, "xz" leaves it unset).
+  const auto mixed = find_all_regex("xz xyz", R"(x(y)?z)", true, false, 100ms);
+  REQUIRE(mixed.matches.size() == 2);
+  CHECK(mixed.captures[0].span[1].first == otter::editor::k_no_group);
+  CHECK(mixed.captures[1].span[1].first == std::size_t{4});
+  CHECK(mixed.captures[1].span[1].second == std::size_t{5});
+}
+
+TEST_CASE("a groupless regex leaves the capture vector empty") {
+  const auto result = find_all_regex("foo bar foo", "fo+", true, false, 100ms);
+  REQUIRE(result.matches.size() == 2);
+  CHECK(result.captures.empty());
+}
+
+TEST_CASE("capture slots beyond nine are out of replacement reach") {
+  const auto result = find_all_regex(
+      "ab", "(a)(b)(c)?(d)?(e)?(f)?(g)?(h)?(i)?(j)?", true, false, 100ms);
+  REQUIRE(result.error.empty());
+  REQUIRE(result.matches.size() == 1);
+  REQUIRE(result.captures.size() == 1);
+  CHECK(result.captures[0].span[1] ==
+        std::pair{std::size_t{0}, std::size_t{1}});
+  CHECK(result.captures[0].span[2] ==
+        std::pair{std::size_t{1}, std::size_t{2}});
+  CHECK(result.captures[0].span[9].first == otter::editor::k_no_group);
+}

@@ -2813,7 +2813,7 @@ void App::live_search(const std::string &query) {
         }
       }
     }
-    live_cache_ = Live_search_cache{query, std::move(narrowed)};
+    live_cache_ = Live_search_cache{query, std::move(narrowed), {}};
   } else {
     static_cast<void>(search_matches()); // computes and fills the memo cache
   }
@@ -2861,9 +2861,10 @@ const std::vector<editor::Search_match> &App::search_matches() const {
     return live_cache_->matches;
   const std::size_t length = doc_.byte_length();
   std::vector<editor::Search_match> matches;
-  if (!search_regex_)
+  std::vector<editor::Regex_captures> captures;
+  if (!search_regex_) {
     matches = literal_search_matches();
-  else {
+  } else {
     const std::string text = doc_.text_in_range(0, length);
     editor::Regex_result result = editor::find_all_regex(
         text, *search_query_, editor::has_upper_ascii(*search_query_),
@@ -2871,12 +2872,19 @@ const std::vector<editor::Search_match> &App::search_matches() const {
     search_error_ = std::move(result.error);
     search_timed_out_ = result.timed_out;
     matches = std::move(result.matches);
+    captures = std::move(result.captures);
   }
   if (search_error_.empty() && !search_timed_out_) {
-    live_cache_ = Live_search_cache{*search_query_, std::move(matches)};
+    live_cache_ = Live_search_cache{*search_query_, std::move(matches),
+                                    std::move(captures)};
     return live_cache_->matches;
   }
   return kEmpty;
+}
+
+const std::vector<editor::Regex_captures> &App::search_captures() const {
+  static const std::vector<editor::Regex_captures> kEmpty;
+  return live_cache_ ? live_cache_->captures : kEmpty;
 }
 
 std::vector<editor::Search_match> App::literal_search_matches() const {
@@ -3059,6 +3067,40 @@ void App::open_replace_prompt(bool all) {
   open_prompt(std::move(prompt));
 }
 
+std::string App::expand_replacement(const editor::Regex_captures *captures,
+                                    const std::string &template_text) const {
+  std::string out;
+  out.reserve(template_text.size());
+  for (std::size_t i = 0; i < template_text.size();) {
+    if (template_text[i] != '\\' || i + 1 >= template_text.size()) {
+      out += template_text[i++];
+      continue;
+    }
+    const char next = template_text[i + 1];
+    if (next == '\\') {
+      out += '\\';
+      i += 2;
+      continue;
+    }
+    if (next < '0' || next > '9') {
+      out += template_text[i]; // unknown escape: keep both characters
+      out += template_text[i + 1];
+      i += 2;
+      continue;
+    }
+    const std::size_t slot = static_cast<std::size_t>(next - '0');
+    const bool have = captures != nullptr && slot < captures->span.size() &&
+                      captures->span[slot].first != editor::k_no_group;
+    if (have)
+      out += doc_.text_in_range(captures->span[slot].first,
+                                captures->span[slot].second);
+    // A slot the pattern never filled stays empty (an unset group), and a
+    // backreference with no captures at all keeps its literal text.
+    i += 2;
+  }
+  return out;
+}
+
 void App::replace_current(bool all, std::string replacement) {
   if (!search_query_)
     return;
@@ -3071,11 +3113,18 @@ void App::replace_current(bool all, std::string replacement) {
     status_notice_ = "No matches: " + *search_query_;
     return;
   }
+  const std::vector<editor::Regex_captures> &captures = search_captures();
+  const bool expandable = search_regex_ && !captures.empty();
+
   if (all) {
     std::vector<editor::Text_replacement> rows;
     rows.reserve(matches.size());
-    for (const editor::Search_match &match : matches)
-      rows.push_back({match.start, match.end, replacement});
+    for (std::size_t i = 0; i < matches.size(); ++i) {
+      const std::string text =
+          expandable ? expand_replacement(&captures[i], replacement)
+                     : replacement;
+      rows.push_back({matches[i].start, matches[i].end, text});
+    }
     if (!editor_.apply_replacements(std::move(rows), "replace-all")) {
       status_notice_ = "Replace failed";
       return;
@@ -3091,14 +3140,17 @@ void App::replace_current(bool all, std::string replacement) {
   if (!index)
     return;
   const editor::Search_match match = matches[*index];
-  if (!editor_.apply_replacements({{match.start, match.end, replacement}},
+  const std::string text =
+      expandable ? expand_replacement(&captures[*index], replacement)
+                 : replacement;
+  if (!editor_.apply_replacements({{match.start, match.end, text}},
                                   "replace")) {
     status_notice_ = "Replace failed";
     return;
   }
   // Move to the next match after the inserted text, recomputed because the
   // replacement changed the document.
-  const std::size_t after = match.start + replacement.size();
+  const std::size_t after = match.start + text.size();
   const std::vector<editor::Search_match> fresh = search_matches();
   const std::optional<std::size_t> next =
       editor::next_match_index(fresh, after, /*forward=*/true);

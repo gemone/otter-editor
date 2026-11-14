@@ -5806,3 +5806,89 @@ TEST_CASE("mouse drag selects and stays in visual until it acts") {
   CHECK(app.states().active_name() == "normal");
   CHECK(full_text(app.document()).find("abcdefgh") == std::string::npos);
 }
+
+TEST_CASE("regex replace_all expands capture backreferences") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_regex_caps.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "a=1 b=22\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_regex"); // enable PCRE2 mode
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input(R"((\w)=(\d+))");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input(R"(\2:\1)");
+  otter::sdl::push_key(Key::enter);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "1:a 22:b\n");
+}
+
+TEST_CASE("literal replace keeps backreferences as text") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_literal_caps.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("\\1x");
+  otter::sdl::push_key(Key::enter);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "\\1x bar\n");
+}
+
+TEST_CASE("replace-one expands captures and advances") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_one_caps.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "a=1 b=22\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("search_regex");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("(\\w)=(\\d+)");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  otter::sdl::push_text_input("replace");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("(\\1)");
+  otter::sdl::push_key(Key::enter);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  // Only the current match was rewritten (\1 -> group 1); the second match
+  // stays for n / g r to continue over.
+  CHECK(full_text(app.document()) == "(a) b=22\n");
+}

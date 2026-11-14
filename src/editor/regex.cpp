@@ -3,6 +3,7 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 
+#include <algorithm>
 #include <chrono>
 
 namespace otter::editor {
@@ -122,6 +123,15 @@ Regex_result find_all_regex(std::string_view text, std::string_view pattern,
   pcre2_set_match_limit(context, 10'000'000);
   pcre2_set_depth_limit(context, 10'000);
 
+  // Replacement backreferences address slots \0..\9; groups beyond 9 stay
+  // out of reach of the replacement language. With no groups at all the
+  // parallel capture vector stays empty (a groupless pattern pays nothing).
+  std::uint32_t group_count = 0;
+  pcre2_pattern_info(code, PCRE2_INFO_CAPTURECOUNT, &group_count);
+  const std::uint32_t slots = std::min<std::uint32_t>(group_count, 9);
+  if (slots > 0)
+    result.captures.reserve(result.matches.capacity());
+
   const PCRE2_SIZE length = static_cast<PCRE2_SIZE>(text.size());
   PCRE2_SIZE offset = 0;
   while (offset <= length) {
@@ -143,8 +153,18 @@ Regex_result find_all_regex(std::string_view text, std::string_view pattern,
         start == 0 || !whole_word || !word_byte(text[start - 1]);
     const bool right_ok =
         end == text.size() || !whole_word || !word_byte(text[end]);
-    if (left_ok && right_ok)
+    if (left_ok && right_ok) {
       result.matches.push_back({start, end});
+      if (slots > 0) {
+        Regex_captures captures;
+        captures.span[0] = {start, end};
+        // PCRE2_UNSET is ~PCRE2_SIZE(0) — exactly k_no_group, and an unset
+        // entry then expands to empty text in the replacement template.
+        for (std::uint32_t group = 1; group <= slots; ++group)
+          captures.span[group] = {ovector[2 * group], ovector[2 * group + 1]};
+        result.captures.push_back(captures);
+      }
+    }
     // An empty match would repeat forever at the same offset.
     offset = end == start ? end + 1 : end;
   }

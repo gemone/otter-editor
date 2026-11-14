@@ -189,6 +189,10 @@ public:
   struct Live_search_cache {
     std::string query;
     std::vector<editor::Search_match> matches;
+    // Parallel to `matches` in regex mode with capturing groups; empty for
+    // literal searches and groupless patterns. Index-aligned replacements
+    // (\0..\9) read from here.
+    std::vector<editor::Regex_captures> captures;
   };
   mutable std::optional<Live_search_cache> live_cache_;
   // Match highlights repaint on change only: a draw-frame refresh would
@@ -214,6 +218,15 @@ public:
   // query/mode change; the change listener invalidates on edit). Callers
   // that mutate the document must COPY before editing.
   const std::vector<editor::Search_match> &search_matches() const;
+  // Capture spans for the current match list (valid after search_matches()
+  // filled the cache; empty outside regex mode with capturing groups).
+  const std::vector<editor::Regex_captures> &search_captures() const;
+  // Regex-mode replacement templates: \0..\9 expand to the capture spans,
+  // \\ is a literal backslash, unknown escapes stay as written. `captures`
+  // is null (or lacks a slot) when the search had no captures — the escape
+  // then stays literal text. Literal-mode callers pass nullptr.
+  std::string expand_replacement(const editor::Regex_captures *captures,
+                                 const std::string &template_text) const;
   // The shared tail of every search command (matches -> problem notice ->
   // locate -> select -> result line). False when nothing was selected.
   bool locate_and_select_match(std::size_t from, bool forward,

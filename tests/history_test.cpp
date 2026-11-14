@@ -11,6 +11,7 @@
 #include "history/blake3.h"
 #include "history/crc32.h"
 #include "history/manifest.h"
+#include "history/payload_store.h"
 #include "history/record.h"
 #include "history/sha256.h"
 #include "history/transaction.h"
@@ -1160,4 +1161,80 @@ TEST_CASE("incremental sha256 matches the one-shot digest") {
   otter::history::Sha256 empty;
   CHECK(empty.hex() ==
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
+TEST_CASE("payload store: append, read back and stream large payloads") {
+  const std::string dir = fresh_temp_dir("otter_payload_basic");
+  auto store = Payload_store::open(dir);
+  REQUIRE(store.has_value());
+
+  const std::string small = "hello payloads";
+  auto ref = store->append(small);
+  REQUIRE(ref.has_value());
+  store->flush_buffers();
+
+  std::string got;
+  auto read = store->read(*ref, [&](std::string_view chunk) {
+    got += chunk;
+    return true;
+  });
+  REQUIRE(read.has_value());
+  CHECK(*read);
+  CHECK(got == small);
+  CHECK(store->size() == small.size());
+
+  // A large payload streams in chunks and reads back whole (twice: the
+  // second read exercises the non-cached path).
+  const std::string big(3u << 20, 'x');
+  auto big_ref = store->append(big);
+  REQUIRE(big_ref.has_value());
+  store->flush_buffers();
+  for (int round = 0; round < 2; ++round) {
+    std::uint64_t total = 0;
+    auto big_read = store->read(*big_ref, [&](std::string_view chunk) {
+      total += chunk.size();
+      for (char c : chunk)
+        CHECK(c == 'x');
+      return true;
+    });
+    REQUIRE(big_read.has_value());
+    CHECK(total == big.size());
+  }
+}
+
+TEST_CASE("payload store: torn tail truncates the valid length") {
+  const std::string dir = fresh_temp_dir("otter_payload_torn");
+  auto store = Payload_store::open(dir);
+  REQUIRE(store.has_value());
+  auto ref = store->append("first");
+  REQUIRE(ref.has_value());
+  store->flush_buffers();
+  const std::uint64_t complete = store->size();
+
+  // bytes beyond the flushed end are not durable: drop them externally
+  auto unflushed = store->append("tail-without-flush");
+  REQUIRE(unflushed.has_value());
+  store->close();
+  std::error_code resize_ec;
+  std::filesystem::resize_file(dir + "/payloads.bin", complete, resize_ec);
+  REQUIRE_FALSE(resize_ec);
+
+  auto reopened = Payload_store::open(dir);
+  REQUIRE(reopened.has_value());
+  CHECK(reopened->size() == complete);
+  std::string got;
+  auto read = reopened->read(*ref, [&](std::string_view chunk) {
+    got += chunk;
+    return true;
+  });
+  REQUIRE(read.has_value());
+  CHECK(got == "first");
+  const Payload_ref beyond{complete, 4};
+  CHECK(reopened->read(beyond, [](std::string_view) { return true; })
+            .error()
+            .code == Error_code::corrupt);
+  // appends continue at the truncated end
+  auto again = reopened->append("next");
+  REQUIRE(again.has_value());
+  CHECK(again->offset == complete);
 }

@@ -1,0 +1,103 @@
+// Append-only payload store behind record format v2. Record payloads
+// carry (offset,length) references for change texts too large to inline,
+// and payloads.bin holds the bytes: one per journal directory, created
+// with the journal. A memory journal (no dir) keeps texts inline in its
+// records instead — the store stays closed, so the RAM path pays nothing.
+//
+// Durability follows the WAL's: appends are buffered and made visible by
+// flush_buffers(); the journal flushes the store BEFORE the WAL at group
+// boundaries, so a referencing record is never OS-visible before its
+// bytes. Torn-tail semantics match the WAL's — replay validates every
+// reference against the file's real size, and a lost buffered tail simply
+// drops the referencing records (and everything after them) during
+// replay, exactly like a torn WAL record.
+//
+// Reads go through a bytes-bounded LRU (small payloads stay hot; huge
+// ones stream through in chunks and are never cached whole).
+
+#pragma once
+
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "history/error.h"
+
+namespace otter::history {
+
+struct Payload_ref {
+  std::uint64_t offset = 0;
+  std::uint32_t length = 0;
+  bool operator==(const Payload_ref &) const = default;
+};
+
+// Reads `payloads.bin`'s real size at open; appends advance it. Replay
+// validates references against this, so callers must open the store
+// before replaying records.
+class Payload_store {
+public:
+  Payload_store() = default;
+  ~Payload_store();
+  Payload_store(Payload_store &&) noexcept;
+  Payload_store &operator=(Payload_store &&) noexcept;
+  Payload_store(const Payload_store &) = delete;
+  Payload_store &operator=(const Payload_store &) = delete;
+
+  // Open (create if absent) `dir`/payloads.bin; `cache_bytes` bounds the
+  // read LRU (0 disables caching). Empty bytes never take the ref path,
+  // so a zero-length append is refused.
+  static Result<Payload_store> open(const std::string &dir,
+                                    std::size_t cache_bytes = 32u << 20);
+
+  // Buffered append; OS-visible after flush_buffers() (which the journal
+  // calls before its WAL flush). Empty appends are refused (the record
+  // format inlines empty sides).
+  Result<Payload_ref> append(std::string_view bytes);
+
+  // Deliver the payload bytes through `sink` (called repeatedly; return
+  // false from the sink to stop early). Unbounded payloads stream in
+  // chunks and are never cached whole; payloads at or under
+  // kCacheable_payload are cached and served from the LRU when hot.
+  // Out-of-bounds references are refused (they mean a truncated store).
+  Result<bool> read(const Payload_ref &ref,
+                    const std::function<bool(std::string_view)> &sink) const;
+
+  // The authoritative valid length replay validates against.
+  std::uint64_t size() const { return size_; }
+
+  // Push buffered bytes to the OS (no fsync).
+  void flush_buffers();
+  // fsync (the save path's durability point).
+  Result<void> flush();
+
+  // Close the stream (the journal closes files before a directory move
+  // and reopens the store at the new path afterwards).
+  void close();
+
+private:
+  struct Cache_entry {
+    std::uint64_t offset = 0;
+    std::uint32_t length = 0;
+    std::uint64_t use_stamp = 0;
+    std::string bytes;
+  };
+
+  std::FILE *file_ = nullptr;
+  std::string path_;
+  // Buffered appends pending in stdio (mirror of the WAL's accounting).
+  std::size_t unflushed_bytes_ = 0;
+  std::uint64_t size_ = 0;
+  mutable std::vector<Cache_entry> cache_;
+  mutable std::uint64_t use_clock_ = 0;
+  std::size_t cache_bytes_ = 32u << 20;
+  mutable std::size_t cache_used_ = 0;
+
+  // LRU helpers (const reads still mutate cache bookkeeping).
+  Cache_entry *find_cache(const Payload_ref &ref) const;
+  void touch(Cache_entry *entry) const;
+  void insert_cache(const Payload_ref &ref, std::string bytes) const;
+};
+
+} // namespace otter::history

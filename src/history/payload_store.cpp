@@ -1,0 +1,202 @@
+#include "history/payload_store.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <utility>
+
+#include "file/file.h"
+#include "platform/config.h"
+
+namespace otter::history {
+
+namespace {
+constexpr std::size_t kChunk = 128u * 1024u;
+// Payloads at or under this are cached whole (LRU); bigger ones stream in
+// chunks and are never held whole in the cache.
+constexpr std::size_t kCacheable_payload = 1u << 20; // 1 MiB
+
+// 64-bit stream positions (long is 32-bit on Windows).
+#if defined(_WIN32)
+std::uint64_t stream_end(std::FILE *f) {
+  _fseeki64(f, 0, SEEK_END);
+  return static_cast<std::uint64_t>(_ftelli64(f));
+}
+bool stream_seek(std::FILE *f, std::uint64_t at) {
+  return _fseeki64(f, static_cast<long long>(at), SEEK_SET) == 0;
+}
+#else
+std::uint64_t stream_end(std::FILE *f) {
+  fseeko(f, 0, SEEK_END);
+  return static_cast<std::uint64_t>(ftello(f));
+}
+bool stream_seek(std::FILE *f, std::uint64_t at) {
+  return fseeko(f, static_cast<off_t>(at), SEEK_SET) == 0;
+}
+#endif
+Error io_error(std::string path, std::string detail) {
+  return Error{Error_code::io, std::move(path), std::move(detail)};
+}
+} // namespace
+
+Payload_store::~Payload_store() {
+  if (file_ != nullptr)
+    std::fclose(file_);
+}
+
+Payload_store::Payload_store(Payload_store &&other) noexcept
+    : file_(std::exchange(other.file_, nullptr)), path_(std::move(other.path_)),
+      size_(other.size_), cache_(std::move(other.cache_)),
+      use_clock_(other.use_clock_), cache_bytes_(other.cache_bytes_),
+      cache_used_(other.cache_used_) {}
+
+Payload_store &Payload_store::operator=(Payload_store &&other) noexcept {
+  if (this != &other) {
+    close();
+    file_ = std::exchange(other.file_, nullptr);
+    path_ = std::move(other.path_);
+    size_ = other.size_;
+    cache_ = std::move(other.cache_);
+    use_clock_ = other.use_clock_;
+    cache_bytes_ = other.cache_bytes_;
+    cache_used_ = other.cache_used_;
+  }
+  return *this;
+}
+
+Result<Payload_store> Payload_store::open(const std::string &dir,
+                                          std::size_t cache_bytes) {
+  Payload_store store;
+  store.cache_bytes_ = cache_bytes;
+  store.path_ = dir + "/payloads.bin";
+  if (!platform::ensure_dir(dir)) {
+    // calling twice is fine: ensure_dir is idempotent
+    const platform::Error &made = platform::ensure_dir(dir).error();
+    return std::unexpected(Error{Error_code::io, dir, platform::message(made)});
+  }
+  store.file_ = std::fopen(store.path_.c_str(), "ab+e");
+  if (store.file_ == nullptr)
+    return std::unexpected(
+        Error{Error_code::io, store.path_, "cannot open payloads.bin"});
+  store.size_ = stream_end(store.file_);
+  return store;
+}
+
+Result<Payload_ref> Payload_store::append(std::string_view bytes) {
+  if (bytes.empty() || file_ == nullptr)
+    return std::unexpected(
+        Error{Error_code::io, path_, "empty or closed store append"});
+  const auto offset = size_;
+  if (std::fwrite(bytes.data(), 1, bytes.size(), file_) != bytes.size()) {
+    size_ = stream_end(file_); // the tail beyond size_ is not ours to use
+    return std::unexpected(io_error(path_, std::string("short payloads.bin "
+                                                       "write: ") +
+                                               std::strerror(errno)));
+  }
+  size_ += bytes.size();
+  unflushed_bytes_ += bytes.size();
+  return Payload_ref{offset, static_cast<std::uint32_t>(bytes.size())};
+}
+
+Result<bool>
+Payload_store::read(const Payload_ref &ref,
+                    const std::function<bool(std::string_view)> &sink) const {
+  if (file_ == nullptr || ref.length == 0 || ref.offset + ref.length > size_)
+    return std::unexpected(
+        Error{Error_code::corrupt, path_, "payload reference out of bounds"});
+  // Small payloads served from the LRU when hot.
+  if (ref.length <= kCacheable_payload) {
+    if (Cache_entry *hit = find_cache(ref); hit != nullptr) {
+      const bool keep = sink(hit->bytes);
+      touch(hit);
+      return keep;
+    }
+  }
+  std::string chunk;
+  chunk.resize(std::min<std::size_t>(ref.length, kChunk));
+  std::string whole;
+  const bool cacheable = ref.length <= kCacheable_payload;
+  if (cacheable)
+    whole.reserve(ref.length);
+  for (std::uint64_t done = 0; done < ref.length;) {
+    const std::size_t want = std::min<std::uint64_t>(kChunk, ref.length - done);
+    if (!stream_seek(file_, ref.offset + done))
+      return std::unexpected(io_error(path_, "payload seek failed"));
+    if (std::fread(chunk.data(), 1, want, file_) != want)
+      return std::unexpected(io_error(path_, "short payloads.bin read"));
+    if (!cacheable) {
+      if (!sink(std::string_view(chunk.data(), want)))
+        return false;
+    } else {
+      whole.append(chunk.data(), want);
+    }
+    done += want;
+  }
+  if (cacheable) {
+    insert_cache(ref, whole);
+    if (!sink(whole))
+      return false;
+  }
+  return true;
+}
+
+void Payload_store::flush_buffers() {
+  if (file_ == nullptr)
+    return;
+  // A failed flush leaves the buffered tail invisible: appends counted in
+  // size_ beyond the real file end drop at the next open (torn tail) and
+  // replay then drops the referencing records. Keep going.
+  std::fflush(file_);
+  unflushed_bytes_ = 0;
+  unflushed_bytes_ = 0;
+}
+
+Result<void> Payload_store::flush() {
+  flush_buffers();
+  if (file_ != nullptr) {
+    if (auto synced = file::sync_stream(file_); !synced)
+      return std::unexpected(
+          Error{Error_code::io, path_, file::message(synced.error())});
+  }
+  return {};
+}
+
+void Payload_store::close() {
+  if (file_ != nullptr) {
+    std::fclose(file_);
+    file_ = nullptr;
+  }
+  cache_.clear();
+  cache_used_ = 0;
+}
+
+Payload_store::Cache_entry *
+Payload_store::find_cache(const Payload_ref &ref) const {
+  for (auto &entry : cache_)
+    if (entry.offset == ref.offset && entry.length == ref.length)
+      return &entry;
+  return nullptr;
+}
+
+void Payload_store::touch(Payload_store::Cache_entry *entry) const {
+  entry->use_stamp = ++use_clock_;
+}
+
+void Payload_store::insert_cache(const Payload_ref &ref,
+                                 std::string bytes) const {
+  cache_.push_back(
+      Cache_entry{ref.offset, ref.length, ++use_clock_, std::move(bytes)});
+  cache_used_ += ref.length;
+  while (cache_used_ > cache_bytes_ && cache_.size() > 1) {
+    // evict least-recently-used (the only entry stays: it is the hot one)
+    auto oldest = cache_.begin();
+    for (auto it = cache_.begin(); it != cache_.end(); ++it)
+      if (it->use_stamp < oldest->use_stamp)
+        oldest = it;
+    cache_used_ -= oldest->length;
+    cache_.erase(oldest);
+  }
+}
+
+} // namespace otter::history

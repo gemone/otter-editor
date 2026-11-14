@@ -61,6 +61,8 @@ target("history")
     add_deps("document", "file", "platform")
     -- public: binaries that link the journal also need the BLAKE3 objects.
     add_packages("blake3", {public = true})
+    -- linear_history.cpp parses/writes JSON; the header stays package-free.
+    add_packages("nlohmann_json")
     add_files("$(projectdir)/src/history/*.cpp")
 
 -- File session: metadata + disk I/O for the edited file (SDL-free).

@@ -87,6 +87,8 @@ otter_test("focus", "ui")
 -- suite links no SDL/freetype and opens no window.
 otter_test("output_view", "ui")
 otter_test("history", "history")
+-- Linear histories: navigation timeline, recency logs and their files.
+otter_test("history_linear", "history")
 otter_test("history_integration", "editor")
 otter_test("history_power_loss", "history")
 

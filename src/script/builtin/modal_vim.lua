@@ -52,7 +52,15 @@ otter.state.define("normal", {
   ["^"] = "move_line_smart_start",
   ["0"] = "move_line_start",
   ["$"] = "move_line_end",
-  g = { g = "move_doc_start" },
+  -- g chords for the match vocabulary: select/replace act on the active
+  -- search (set with /), c stops it. Rebindable like every other row.
+  g = {
+    g = "move_doc_start",
+    s = "search_select_all",
+    r = "replace",
+    R = "replace_all",
+    c = "search_clear",
+  },
   G = "move_doc_end",
 
   -- The base layer owns <ret>/<bspc>/<del>/<tab> as EDITING commands; a

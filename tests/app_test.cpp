@@ -5892,3 +5892,61 @@ TEST_CASE("replace-one expands captures and advances") {
   // stays for n / g r to continue over.
   CHECK(full_text(app.document()) == "(a) b=22\n");
 }
+
+TEST_CASE("modal g chords drive the match vocabulary") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_g_chords.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('s');     // select every match
+  otter::sdl::push_key(Key::escape); // collapse back to one caret
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('r', true); // R = replace every match
+  otter::sdl::push_text_input("baz");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('c'); // clear the active search
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "baz bar baz\n");
+  CHECK(app.search_matches().empty()); // g c dropped the query
+}
+
+TEST_CASE("modal g r replaces the current match and advances") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_g_r.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('r'); // replace the current match
+  otter::sdl::push_text_input("qux");
+  otter::sdl::push_key(Key::enter);
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  // Only the first match was rewritten; the second is where n / g r
+  // continue from.
+  CHECK(full_text(app.document()) == "qux bar foo\n");
+}

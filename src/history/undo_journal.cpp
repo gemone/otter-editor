@@ -143,8 +143,17 @@ UndoJournal::open_scaffold(const std::string &dir,
   journal->dir_ = dir;
   journal->doc_id_ = std::filesystem::path(dir).filename().string();
 
-  if (dir.empty())
+  if (dir.empty()) {
+    // RAM journal: the payload store lives in the system temp directory
+    // (ruling: RAM payloads are not kept inline; the first save migrates
+    // the file into the journal directory). A failed temp store refuses
+    // the journal the same way a failed payloads.bin does.
+    if (auto opened = Payload_store::open("", payload_cache_bytes); !opened)
+      return std::unexpected(opened.error());
+    else
+      journal->store_ = std::move(*opened);
     return Open_scaffold{std::move(journal), std::nullopt};
+  }
 
   if (auto made = platform::ensure_dir(dir); !made)
     return std::unexpected(platform_error(made.error(), dir));
@@ -530,7 +539,10 @@ std::uint64_t UndoJournal::record(Transaction txn) {
     (void)append(record); // a failure latches write_failed_
     entry.txn = std::move(record.txn);
   } else {
-    entry.txn = std::move(txn); // nothing to persist
+    // RAM journal: no WAL, but large sides still spill into the temp
+    // store so the tree holds references.
+    spill_oversized_sides(txn);
+    entry.txn = std::move(txn);
   }
 
   if (persistent() && records_since_checkpoint_ >= checkpoint_threshold_)
@@ -1142,6 +1154,17 @@ Result<Payload_ref> UndoJournal::append_payload(std::string_view bytes) {
   return ref;
 }
 
+Result<Payload_ref>
+UndoJournal::append_stream(const std::function<bool(std::string &)> &fill) {
+  if (!payload_spill_available())
+    return std::unexpected(
+        Error{Error_code::io, dir_, "no store for a streamed append"});
+  auto ref = store_.append_stream(fill);
+  if (ref)
+    store_.flush_buffers();
+  return ref;
+}
+
 Result<bool> UndoJournal::read_payload(
     const Payload_ref &ref,
     const std::function<bool(std::string_view)> &sink) const {
@@ -1231,16 +1254,14 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
                                      std::string_view doc_hash) {
   if (auto begun = begin_migration(new_dir); !begun)
     return begun;
-  // The formerly-RAM journal now persists: payloads.bin starts alongside
-  // the WAL (a RAM journal had no store, so nothing migrates).
-  if (auto opened = Payload_store::open(new_dir, payload_cache_bytes_);
-      !opened) {
+  // The formerly-RAM journal persists: the temp payloads.bin moves into
+  // the journal directory (same-fs rename, cross-device chunk copy).
+  if (auto moved = store_.move_into(new_dir); !moved) {
     close_wal();
     dir_.clear();
     lock_.release();
-    return std::unexpected(opened.error());
-  } else
-    store_ = std::move(*opened);
+    return std::unexpected(moved.error());
+  }
   base_seq_ = head_seq_;
   base_doc_hash_ = std::string(doc_hash);
   base_meta_ = {};
@@ -1267,16 +1288,14 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
                                      std::uint64_t base_seq) {
   if (auto begun = begin_migration(new_dir); !begun)
     return begun;
-  // Same as the string-hash migrate: the formerly-RAM journal persists
-  // now, so payloads.bin starts alongside the WAL.
-  if (auto opened = Payload_store::open(new_dir, payload_cache_bytes_);
-      !opened) {
+  // Same as the string-hash migrate: the temp payloads.bin moves into
+  // the journal directory.
+  if (auto moved = store_.move_into(new_dir); !moved) {
     close_wal();
     dir_.clear();
     lock_.release();
-    return std::unexpected(opened.error());
-  } else
-    store_ = std::move(*opened);
+    return std::unexpected(moved.error());
+  }
   base_seq_ = base_seq;
   if (auto applied = apply_anchor(anchor); !applied) {
     close_wal();

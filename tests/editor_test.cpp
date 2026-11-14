@@ -2242,10 +2242,11 @@ TEST_CASE("registers: large texts spill into payloads.bin") {
   CHECK(editor.select_range(5, 5 + big.size()));
   CHECK(editor.delete_selection()); // "delete" tag: the register fills
 
-  // the delete's register (small-delete: no newline in the text) holds a
-  // reference, not 64 KiB of bytes; paste materializes transiently
-  CHECK(editor.registers()[11].text.index() == 1); // Payload_ref
-  CHECK(editor.register_text(11) == big);
+  // a streamed delete is treated as line-wise (conservative): the "1
+  // register holds ONE payload reference, not 64 KiB of bytes
+  CHECK(editor.registers()[2].parts.size() == 1);
+  CHECK(editor.registers()[2].parts.front().index() == 1); // Payload_ref
+  CHECK(editor.register_text(2) == big);
   CHECK(editor.register_text(0) == big); // unnamed mirrors it
   CHECK(editor.paste_unnamed());
   CHECK(editor.undo()); // the pasted insert unwinds

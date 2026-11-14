@@ -61,6 +61,8 @@ public:
 
   // The authoritative valid length replay validates against.
   std::uint64_t size() const { return size_; }
+  // True while the store has an open stream.
+  bool opened() const { return file_ != nullptr; }
 
   // Push buffered bytes to the OS (no fsync).
   void flush_buffers();
@@ -70,6 +72,23 @@ public:
   // Close the stream (the journal closes files before a directory move
   // and reopens the store at the new path afterwards).
   void close();
+
+  // True when the store backs a RAM journal: the file lives in the
+  // system temp directory and dies with the store unless it is moved
+  // into a journal directory first.
+  bool temp_mode() const { return temp_; }
+
+  // Move payloads.bin into `dir` (the RAM journal's first save). Same
+  // filesystem renames; across devices the bytes are copied in chunks.
+  // The store keeps appending on the moved file.
+  Result<void> move_into(const std::string &dir);
+
+  // Sequential appends under ONE reference: `fill` is called repeatedly
+  // with chunk-sized scratch to write into; each filled chunk lands in
+  // the file at append position. This is the streaming-cut entry: the
+  // doomed text never exists as one string.
+  Result<Payload_ref>
+  append_stream(const std::function<bool(std::string &)> &fill);
 
 private:
   struct Cache_entry {
@@ -81,6 +100,7 @@ private:
 
   std::FILE *file_ = nullptr;
   std::string path_;
+  bool temp_ = false;
   // Buffered appends pending in stdio (mirror of the WAL's accounting).
   std::size_t unflushed_bytes_ = 0;
   std::uint64_t size_ = 0;

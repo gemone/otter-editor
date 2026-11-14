@@ -1382,30 +1382,33 @@ const std::array<Editor::Register, 12> &Editor::registers() const {
 void Editor::write_yank_register(std::string text, bool linewise) {
   // The yank register keeps the last copy; the unnamed register mirrors
   // whatever the paste commands should hand back next (yank or delete).
-  const Register reg{register_slot(std::move(text)), linewise};
+  const Register reg{{register_slot(std::move(text))}, linewise};
   registers_[1] = reg;
   registers_[0] = reg;
 }
 
-void Editor::write_delete_register(std::string text) {
+void Editor::write_delete_register_parts(std::vector<history::Text_slot> parts,
+                                         bool linewise) {
   // Vim's split: a delete spanning lines shifts the numbered stack ("1
   // newest), a within-one-line delete lands in "-. Either way the unnamed
-  // register mirrors it so the next paste hands back what went away.
-  const bool linewise = text.find('\n') != std::string::npos;
+  // register mirrors the deleted parts so the next paste hands back what
+  // went away — payload references for streamed runs, bytes for small
+  // ones.
+  const Register reg{std::move(parts), linewise};
   if (linewise) {
     for (std::size_t i = registers_.size() - 2; i > 2; --i)
       registers_[i] = std::move(registers_[i - 1]);
-    registers_[2] = Register{register_slot(std::move(text)), true};
+    registers_[2] = std::move(reg);
   } else {
-    registers_[11] = Register{register_slot(std::move(text)), false};
+    registers_[11] = std::move(reg);
   }
   registers_[0] = linewise ? registers_[2] : registers_[11];
 }
 
 history::Text_slot Editor::register_slot(std::string text) {
-  // Large texts spill into the journal's payloads.bin so the register
-  // holds metadata; a memory journal (or a failed store append) keeps the
-  // bytes inline for the session.
+  // Large texts spill into the journal's payload store so the register
+  // holds metadata; a failed store append keeps the bytes inline for the
+  // session.
   if (journal_ != nullptr && journal_->payload_spill_available() &&
       text.size() > history::kInline_payload_max) {
     if (auto ref = journal_->append_payload(text))
@@ -1414,29 +1417,81 @@ history::Text_slot Editor::register_slot(std::string text) {
   return history::Text_slot{std::move(text)};
 }
 
+void Editor::push_change_ref(std::size_t offset, history::Payload_ref del,
+                             std::string ins) {
+  if (!group_.open)
+    return;
+  history::Change change;
+  change.offset = offset;
+  change.del_text = std::move(del);
+  change.ins_text = std::move(ins);
+  group_.txn.changes.push_back(std::move(change));
+}
+
 std::string Editor::register_text(std::size_t index) const {
-  const history::Text_slot &slot = registers_[index].text;
-  if (const std::string *text = inline_text(slot))
-    return *text;
-  const history::Payload_ref &ref = *history::payload_of(slot);
   std::string out;
-  out.reserve(ref.length);
-  if (auto got = journal_->read_payload(ref,
-                                        [&](std::string_view chunk) {
-                                          out += chunk;
-                                          return true;
-                                        });
-      !got)
-    log_.warning("register payload read failed: {}", got.error().detail);
+  for (const history::Text_slot &slot : registers_[index].parts) {
+    if (const std::string *text = inline_text(slot)) {
+      out += *text;
+      continue;
+    }
+    const history::Payload_ref &ref = *history::payload_of(slot);
+    out.reserve(out.size() + ref.length);
+    if (auto got = journal_->read_payload(ref,
+                                          [&](std::string_view chunk) {
+                                            out += chunk;
+                                            return true;
+                                          });
+        !got)
+      log_.warning("register payload read failed: {}", got.error().detail);
+  }
   return out;
 }
 
 bool Editor::paste_unnamed() {
-  const std::string text = register_text(0);
-  return paste(text);
+  // Parts stream into the document chunk by chunk: the first
+  // on_text_input replaces the selection, the rest insert after it. A
+  // spilled register never exists as one string.
+  const Register &reg = registers_[0];
+  close_group();
+  if (reg.parts.empty())
+    return false;
+  pending_tag_ = "paste";
+  for (const history::Text_slot &slot : reg.parts) {
+    if (const std::string *text = inline_text(slot)) {
+      if (!text->empty())
+        (void)on_text_input(*text);
+      continue;
+    }
+    const history::Payload_ref &ref = *history::payload_of(slot);
+    auto got = journal_->read_payload(ref, [&](std::string_view chunk) {
+      (void)on_text_input(chunk);
+      return true;
+    });
+    if (!got)
+      log_.warning("register payload read failed: {}", got.error().detail);
+  }
+  pending_tag_.clear();
+  close_group();
+  return true;
 }
 
 bool Editor::paste_unnamed_after() {
+  const Register &reg = registers_[0];
+  close_group();
+  if (reg.parts.empty())
+    return false;
+  const std::string *single_inline =
+      reg.parts.size() == 1 ? inline_text(reg.parts.front()) : nullptr;
+  const bool charwise =
+      !reg.linewise && (single_inline == nullptr || single_inline->empty() ||
+                        single_inline->back() != '\n');
+  if (charwise)
+    return paste_unnamed(); // streams part by part
+  // Linewise (or a trailing-newline char-wise register): the per-selection
+  // line-below placement needs the whole payload per intent, so this path
+  // materializes the register (transient; a known limit — the cut side
+  // streams, the linewise paste side still copies once).
   const std::string text = register_text(0);
   return paste_after(text);
 }
@@ -1561,11 +1616,17 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
   }
   begin_record(tag);
   std::vector<std::size_t> carets(selections_.size(), Selection::npos);
-  // The register hook runs only for explicit deletes ("delete" tag): the
-  // runs are applied in ascending order, so the concatenation is the
-  // document's deleted text in order.
+  // The register hook runs only for explicit deletes ("delete" tag); the
+  // runs apply in ascending order, so the parts line up in document
+  // order. Runs above the inline cap stream straight into the journal's
+  // payload store — the reference serves the undo record AND the
+  // register (ruling: the register cites the same entry), and the doomed
+  // text never exists as one string.
   const bool registers_delete = tag == "delete";
-  std::string deleted_register;
+  const bool spill_available =
+      journal_ != nullptr && journal_->payload_spill_available();
+  std::vector<history::Text_slot> deleted_parts;
+  bool any_streamed = false;
   std::ptrdiff_t delta = 0;
   for (Run &run : runs) {
     const std::size_t length = doc_.byte_length();
@@ -1575,26 +1636,81 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
         shifted < 0 ? 0 : std::min(static_cast<std::size_t>(shifted), length);
     const std::size_t inserted = run.ins.size();
     const std::size_t removed = std::min(run.end - run.start, length - at);
-    std::string deleted;
-    if (removed != 0) {
-      deleted = doc_.text_in_range(at, at + removed);
-      if (registers_delete)
-        deleted_register += deleted;
-    }
     for (const auto &[index, rel] : run.carets) {
       const std::ptrdiff_t final =
           static_cast<std::ptrdiff_t>(run.start) + rel + delta;
       carets[index] = final < 0 ? 0 : static_cast<std::size_t>(final);
+    }
+    // Streamed path: the doomed bytes flow into the store in 1 MiB
+    // windows read straight off the document, BEFORE the erase. The
+    // reference lands in the change and the register together.
+    if (registers_delete && removed > history::kInline_payload_max &&
+        spill_available) {
+      std::size_t window = at;
+      const std::size_t stop = at + removed;
+      auto streamed =
+          journal_->append_stream([this, &window, stop](std::string &chunk) {
+            chunk.clear();
+            if (window >= stop)
+              return false;
+            constexpr std::size_t kWindow = 1u << 20;
+            const std::size_t take = std::min(kWindow, stop - window);
+            chunk = doc_.text_in_range(window, window + take);
+            window += take;
+            return true;
+          });
+      if (streamed) {
+        any_streamed = true;
+        deleted_parts.push_back(*streamed);
+        if (removed != 0)
+          doc_.erase(at, removed);
+        if (inserted != 0)
+          doc_.insert(at, run.ins);
+        push_change_ref(at, *streamed, std::move(run.ins));
+        delta += static_cast<std::ptrdiff_t>(inserted) -
+                 static_cast<std::ptrdiff_t>(removed);
+        continue;
+      }
+      // the store write failed: fall through to the inline path (the
+      // text still edits and undoes correctly, just memory-bound)
+      log_.warning("streamed delete failed: {}; inlining this run",
+                   streamed.error().detail);
+    }
+    std::string deleted;
+    if (removed != 0) {
+      deleted = doc_.text_in_range(at, at + removed);
+      if (registers_delete) {
+        // register parts COPY here; the string must survive for the
+        // journal change below
+        if (auto *tail = deleted_parts.empty()
+                             ? nullptr
+                             : std::get_if<std::string>(&deleted_parts.back()))
+          tail->append(deleted); // merge adjacent inline runs
+        else
+          deleted_parts.push_back(history::Text_slot{deleted});
+      }
     }
     if (removed != 0)
       doc_.erase(at, removed);
     if (inserted != 0)
       doc_.insert(at, run.ins);
     push_change(at, std::move(deleted), std::move(run.ins));
-    if (registers_delete && !deleted_register.empty())
-      write_delete_register(std::move(deleted_register));
     delta += static_cast<std::ptrdiff_t>(inserted) -
              static_cast<std::ptrdiff_t>(removed);
+  }
+  if (registers_delete && !deleted_parts.empty()) {
+    // a streamed run is treated as line-wise (conservative: huge deletes
+    // are nearly always line-shaped; the exact scan would re-read the
+    // payload), inline parts scan their own bytes
+    const bool linewise =
+        any_streamed ||
+        std::any_of(deleted_parts.begin(), deleted_parts.end(),
+                    [](const history::Text_slot &slot) {
+                      const std::string *text = inline_text(slot);
+                      return text != nullptr &&
+                             text->find('\n') != std::string::npos;
+                    });
+    write_delete_register_parts(std::move(deleted_parts), linewise);
   }
   const std::size_t length = doc_.byte_length();
   for (std::size_t i = 0; i < selections_.size(); ++i) {

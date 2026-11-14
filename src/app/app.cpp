@@ -4519,10 +4519,16 @@ void App::setup_keymap() {
                 if (const auto text = editor_.yank_selection())
                   sync_clipboard(*text);
               });
-  add_command("cut_selection", "Cut the selection to the clipboard",
-              "clipboard", [this, sync_clipboard] {
-                if (const auto text = editor_.cut_selection())
-                  sync_clipboard(*text);
+  add_command("cut_selection", "Cut the selection to the register", "clipboard",
+              [this, sync_clipboard] {
+                // The register part and the undo record stream straight
+                // into the payload store; materializing is only needed
+                // for the clipboard mirror, and only when sync is on.
+                if (clipboard_sync_) {
+                  if (const auto text = editor_.copy_selection())
+                    sync_clipboard(*text);
+                }
+                editor_.delete_selection();
               });
   add_command("paste", "Paste the unnamed register at the caret", "clipboard",
               [this] { editor_.paste_unnamed(); });

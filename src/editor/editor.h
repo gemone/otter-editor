@@ -247,19 +247,21 @@ public:
   // "1-"9, within-one-line deletes land in "-. Registers are session
   // state — undo and redo never touch them.
   struct Register {
-    // Inline bytes, or a payloads.bin reference when the text spilled
-    // (only persistent journals spill; the register then holds metadata).
-    history::Text_slot text;
+    // The text in document order: inline parts and payloads.bin
+    // references interleaved. A streamed delete stores its doomed bytes
+    // straight into the journal's payload store (one entry shared by the
+    // undo record and this register), so a multi-GiB cut never exists as
+    // a string — here or anywhere else.
+    std::vector<history::Text_slot> parts;
     bool linewise = false;
   };
   // The register the paste commands read.
   const Register &unnamed_register() const;
-  // The register's text, materialized on demand (inline bytes copied;
-  // spilled bytes read through the journal's store — transient either
-  // way, the register itself never grows).
+  // The register's text, materialized on demand (transient either way;
+  // the register itself never grows).
   std::string register_text(std::size_t index) const;
-  // The paste commands, reading the unnamed register (a spilled register
-  // streams no longer: paste materializes transiently and frees).
+  // The paste commands: parts stream into the document chunk by chunk,
+  // so pasting a spilled register never materializes it whole.
   bool paste_unnamed();
   bool paste_unnamed_after();
   // Every register (index 0 unnamed, 1 the yank register, 2..10 the
@@ -479,11 +481,18 @@ private:
   std::vector<Selection> selections_{Selection{}};
   // Vim-shaped register set: unnamed, "0, "1-"9, "- (session state).
   std::array<Register, 12> registers_;
-  // Register writers (the apply_edits "delete" hook calls the second);
-  // texts above the inline cap spill into the journal's payloads.bin.
+  // Register writers (the apply_edits "delete" hook calls the second
+  // with the per-run parts: inline strings and payload references, in
+  // document order). Yank keeps a single part.
   void write_yank_register(std::string text, bool linewise);
-  void write_delete_register(std::string text);
+  void write_delete_register_parts(std::vector<history::Text_slot> parts,
+                                   bool linewise);
   history::Text_slot register_slot(std::string text);
+  // Record a change whose delete side is already a payload reference
+  // (the streaming-cut path); the bytes streamed into the store ARE the
+  // undo record's delete side.
+  void push_change_ref(std::size_t offset, history::Payload_ref del,
+                       std::string ins);
 
 public:
   // The bytes-bounded read LRU the undo journal uses for spilled change

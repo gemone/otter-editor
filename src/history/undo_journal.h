@@ -138,11 +138,17 @@ public:
   // session (nothing outside cites them). The write flushes the store
   // before returning so a group-close covers the bytes too.
   Result<Payload_ref> append_payload(std::string_view bytes);
+  // Streaming variant: `fill` is called with empty scratch until it
+  // returns false; every filled chunk lands at the append position and
+  // the whole run becomes ONE reference. The streaming-cut entry.
+  Result<Payload_ref>
+  append_stream(const std::function<bool(std::string &)> &fill);
   Result<bool>
   read_payload(const Payload_ref &ref,
                const std::function<bool(std::string_view)> &sink) const;
-  // True when payload references are usable (a persistent journal).
-  bool payload_spill_available() const { return persistent(); }
+  // True when payload references are usable (the store is open — a
+  // persistent journal's payloads.bin or a RAM journal's temp file).
+  bool payload_spill_available() const { return store_.opened(); }
   // Push buffered records to the OS without fsync. Appends batch on a
   // 64 KiB / 100 ms policy; a caller that needs a closed group visible to
   // a process crash (the Editor) calls this at the group boundary.

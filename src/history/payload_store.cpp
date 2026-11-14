@@ -1,10 +1,20 @@
 #include "history/payload_store.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <utility>
+
+#include <sys/types.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "file/file.h"
 #include "platform/config.h"
@@ -69,11 +79,32 @@ Result<Payload_store> Payload_store::open(const std::string &dir,
                                           std::size_t cache_bytes) {
   Payload_store store;
   store.cache_bytes_ = cache_bytes;
-  store.path_ = dir + "/payloads.bin";
-  if (!platform::ensure_dir(dir)) {
-    // calling twice is fine: ensure_dir is idempotent
-    const platform::Error &made = platform::ensure_dir(dir).error();
-    return std::unexpected(Error{Error_code::io, dir, platform::message(made)});
+  if (dir.empty()) {
+    // RAM journal: payloads live in the system temp directory and die
+    // with the store unless move_into() adopts them into a journal dir.
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+    // process + thread identity keeps concurrent stores apart (the same
+    // rule file.cpp's temp names follow)
+    static std::atomic<unsigned> counter{0};
+#ifdef _WIN32
+    const unsigned long pid = ::GetCurrentProcessId();
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    store.path_ =
+        (base / ("otter-payloads-" + std::to_string(pid) + "-" +
+                 std::to_string(tid) + "-" + std::to_string(counter++)))
+            .string();
+    store.temp_ = true;
+  } else {
+    store.path_ = dir + "/payloads.bin";
+    if (!platform::ensure_dir(dir)) {
+      const platform::Error &made = platform::ensure_dir(dir).error();
+      return std::unexpected(
+          Error{Error_code::io, dir, platform::message(made)});
+    }
   }
   store.file_ = std::fopen(store.path_.c_str(), "ab+e");
   if (store.file_ == nullptr)
@@ -160,6 +191,68 @@ Result<void> Payload_store::flush() {
           Error{Error_code::io, path_, file::message(synced.error())});
   }
   return {};
+}
+
+Result<void> Payload_store::move_into(const std::string &dir) {
+  if (file_ == nullptr)
+    return {};
+  if (!temp_)
+    return {}; // already living in a journal directory
+  flush_buffers();
+  const std::string target = dir + "/payloads.bin";
+  std::error_code ec;
+  std::filesystem::rename(path_, target, ec);
+  if (ec) {
+    // cross-device (tmpfs vs disk): copy in chunks, then switch over
+    FILE *out = std::fopen(target.c_str(), "wb");
+    if (out == nullptr)
+      return std::unexpected(
+          Error{Error_code::io, target, "cannot create payloads.bin"});
+    char chunk[128 * 1024];
+    if (!stream_seek(file_, 0)) {
+      std::fclose(out);
+      return std::unexpected(Error{Error_code::io, path_, "seek failed"});
+    }
+    for (;;) {
+      const std::size_t got = std::fread(chunk, 1, sizeof(chunk), file_);
+      if (got == 0)
+        break;
+      if (std::fwrite(chunk, 1, got, out) != got) {
+        std::fclose(out);
+        return std::unexpected(
+            Error{Error_code::io, target, "short payloads.bin copy"});
+      }
+    }
+    std::fclose(out);
+    std::remove(path_.c_str());
+  }
+  path_ = target;
+  temp_ = false;
+  return {};
+}
+
+Result<Payload_ref>
+Payload_store::append_stream(const std::function<bool(std::string &)> &fill) {
+  if (file_ == nullptr)
+    return std::unexpected(Error{Error_code::io, path_, "closed store append"});
+  const auto offset = size_;
+  std::uint64_t total = 0;
+  std::string chunk;
+  while (fill(chunk)) {
+    if (chunk.empty())
+      continue;
+    if (std::fwrite(chunk.data(), 1, chunk.size(), file_) != chunk.size()) {
+      size_ = stream_end(file_);
+      return std::unexpected(io_error(path_, "short streamed write"));
+    }
+    total += chunk.size();
+  }
+  if (total == 0)
+    return std::unexpected(
+        Error{Error_code::io, path_, "empty streamed append"});
+  size_ += total;
+  unflushed_bytes_ += total;
+  return Payload_ref{offset, static_cast<std::uint32_t>(total)};
 }
 
 void Payload_store::close() {

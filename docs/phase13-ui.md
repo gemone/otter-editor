@@ -345,6 +345,14 @@ LuaLS 按该配置启动；补全/悬停来自 stub，真实诊断来自 LuaLS�
 | `clear_nav` / `clear_command` / `clear_search` / `clear_replace` / `clear_recent` | 清空并立即写回磁盘 |
 | `set_nav_max_size` / `set_command_max_size` / `set_search_max_size` / `set_replace_max_size` / `set_recent_max_size` | 调整上限并立即裁剪 |
 
+**大变更文本引用化（2026-11-14，记录格式 v2）**：undo 记录里超过 4 KiB 的 change 文本不再内联——
+record 载荷携带 (offset,len) 引用，字节落 undo 目录的 append-only `payloads.bin`（>1 MiB 的载荷
+分块流式读取、整块不进缓存；读缓存 LRU 上限 `otter.option.history_cache_bytes`，默认 32 MiB）。
+崩溃顺序契约：payload 字节先于引用它的 WAL 记录可见（flush 先 store 后 WAL）；撕尾语义与 WAL
+一致——replay 按文件真实大小校验引用，字节丢失的记录连同其后全部丢弃（历史回退到基准，文档内容
+不受影响）；旧格式 journal 经版本检查直接重置（裁决⑥）。payloads.bin 随 save-as 目录搬迁自动移动；
+RAM journal 保持全内联、首次保存随迁。undo 历史的内存占用从此与删除文本量无关（树里只有元数据）。
+
 寄存器（2026-11-14，会话级）：paste 命令读编辑器内置的 unnamed 寄存器而非系统剪贴板——
 `copy_selection`/`yank_line` 写 `"`+`"0`；跨行/linewise 删除移位进 `"1`-`"9`（`"1` 最新），
 单行内删除落 `"-`；undo/redo 不动寄存器。系统剪贴板只在 `otter.option.clipboard_sync(true)`

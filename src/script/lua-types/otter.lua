@@ -189,6 +189,13 @@ function otter.option.clipboard_sync(enable) end
 ---@return integer
 function otter.option.clipboard_max_bytes(bytes) end
 
+---The undo journal's payload-cache budget in bytes (default 32 MiB):
+---how much spilled change text the read LRU may keep hot. Applies to
+---journals opened after the change.
+---@param bytes integer?
+---@return integer
+function otter.option.history_cache_bytes(bytes) end
+
 ---Turns soft wrap on/off (false exposes the horizontal scrollbar).
 ---@param enabled boolean
 ---@return boolean

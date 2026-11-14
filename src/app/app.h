@@ -177,6 +177,7 @@ public:
   // the unnamed register regardless).
   bool clipboard_sync_ = false;
   std::size_t clipboard_max_bytes_ = 8u << 20; // 8 MiB cap on mirrored text
+  std::size_t history_cache_bytes_ = 32u << 20;
 
   mutable std::string search_error_;
   mutable bool search_timed_out_ = false;
@@ -293,6 +294,13 @@ public:
   std::size_t clipboard_max_bytes() const { return clipboard_max_bytes_; }
   void set_clipboard_max_bytes(std::size_t bytes) {
     clipboard_max_bytes_ = bytes;
+  }
+  // The undo journal's payload-cache budget (applied to journals opened
+  // after the change, via the Editor).
+  std::size_t history_cache_bytes() const { return history_cache_bytes_; }
+  void set_history_cache_bytes(std::size_t bytes) {
+    history_cache_bytes_ = bytes;
+    editor_.set_journal_payload_cache_bytes(bytes);
   }
   // The text the paste commands hand back (v1: the unnamed register).
   std::string_view unnamed_register_text() const {

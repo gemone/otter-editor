@@ -188,7 +188,8 @@ Selection::range(const document::Document &doc) const {
 
 Editor::Editor(document::Document &doc) : doc_(doc) {
   // the memory journal cannot fail (no directory, no I/O)
-  journal_ = std::move(*history::UndoJournal::open("", ""));
+  journal_ = std::move(*history::UndoJournal::open( // memory
+      "", "", journal_payload_cache_bytes_));
 }
 
 Editor::~Editor() = default;
@@ -571,7 +572,8 @@ void Editor::reset() {
   selections_.assign(1, Selection{});
   // the old document's history must never apply to the new content; a
   // caller attaching a file journal does so after the load
-  journal_ = std::move(*history::UndoJournal::open("", ""));
+  journal_ = std::move(*history::UndoJournal::open( // memory
+      "", "", journal_payload_cache_bytes_));
   group_ = Group{};
   pending_tag_.clear();
   typing_continues_ = false;
@@ -658,7 +660,8 @@ history::Result<void> Editor::open_history(const std::string &dir,
   if (dir.empty())
     return std::unexpected(
         history::Error{history::Error_code::directory, dir, "empty path"});
-  auto journal = history::UndoJournal::open(dir, content_hash);
+  auto journal = history::UndoJournal::open(dir, content_hash,
+                                            journal_payload_cache_bytes_);
   if (!journal)
     return std::unexpected(journal.error());
   return adopt_journal(std::move(*journal));
@@ -670,7 +673,8 @@ Editor::open_history(const std::string &dir,
   if (dir.empty())
     return std::unexpected(
         history::Error{history::Error_code::directory, dir, "empty path"});
-  auto journal = history::UndoJournal::open(dir, witness);
+  auto journal =
+      history::UndoJournal::open(dir, witness, journal_payload_cache_bytes_);
   if (!journal)
     return std::unexpected(journal.error());
   return adopt_journal(std::move(*journal));

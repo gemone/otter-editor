@@ -10,7 +10,10 @@ namespace otter::history {
 namespace {
 
 constexpr char kRecordMagic[4] = {'O', 'T', 'U', 'R'};
-constexpr std::uint16_t kRecordVersion = 1;
+// v2: change sides carry inline bytes or a payloads.bin reference
+// (a flags byte picks per side). v1 journals fail the version check and
+// start over, per the large-delete ruling.
+constexpr std::uint16_t kRecordVersion = 2;
 constexpr char kSegmentMagic[4] = {'O', 'T', 'U', 'S'};
 constexpr std::uint16_t kSegmentVersion = 1;
 constexpr std::size_t kSegmentHeaderSize = 32;
@@ -49,6 +52,14 @@ bool take_u64(std::span<const std::byte> buf, std::size_t &pos,
   pos += sizeof(out);
   return true;
 }
+bool take_u8(std::span<const std::byte> buf, std::size_t &pos,
+             std::uint8_t &out) {
+  if (buf.size() - pos < sizeof(out))
+    return false;
+  out = static_cast<std::uint8_t>(buf[pos]);
+  pos += sizeof(out);
+  return true;
+}
 bool take_string(std::span<const std::byte> buf, std::size_t &pos,
                  std::uint32_t len, std::string &out) {
   if (len > buf.size() - pos)
@@ -58,13 +69,46 @@ bool take_string(std::span<const std::byte> buf, std::size_t &pos,
   return true;
 }
 
+// One change side: inline = (length + bytes); a reference = (offset +
+// length). Empty sides always encode inline (a zero-length reference is
+// a decode error).
+void encode_side(std::string &out, const Text_slot &slot) {
+  if (const std::string *text = inline_text(slot)) {
+    put_u32(out, static_cast<std::uint32_t>(text->size()));
+    out.append(*text);
+    return;
+  }
+  const Payload_ref &ref = *payload_of(slot);
+  put_u64(out, ref.offset);
+  put_u32(out, ref.length);
+}
+
+bool decode_side(std::span<const std::byte> buf, std::size_t &pos,
+                 bool inline_side, Text_slot &slot) {
+  if (inline_side) {
+    std::uint32_t len = 0;
+    std::string text;
+    if (!take_u32(buf, pos, len) || !take_string(buf, pos, len, text))
+      return false;
+    slot = std::move(text);
+    return true;
+  }
+  std::uint64_t offset = 0;
+  std::uint32_t length = 0;
+  if (!take_u64(buf, pos, offset) || !take_u32(buf, pos, length) || length == 0)
+    return false;
+  slot = Payload_ref{offset, length};
+  return true;
+}
+
 std::string encode_payload(const Transaction &txn) {
   std::string out;
-  std::size_t hint = 3 * sizeof(std::uint64_t) + sizeof(std::uint32_t) +
-                     txn.tag.size() + sizeof(std::uint32_t);
+  std::size_t hint =
+      3 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t) + txn.tag.size();
   for (const Change &c : txn.changes)
-    hint += 2 * sizeof(std::uint32_t) + sizeof(std::uint64_t) +
-            c.del_text.size() + c.ins_text.size();
+    hint += sizeof(std::uint64_t) + 1 + 2 * sizeof(std::uint32_t) +
+            2 * sizeof(std::uint64_t) + slot_length(c.del_text) +
+            slot_length(c.ins_text);
   out.reserve(hint);
   put_u64(out, static_cast<std::uint64_t>(txn.cursor_before));
   put_u64(out, static_cast<std::uint64_t>(txn.cursor_after));
@@ -74,10 +118,14 @@ std::string encode_payload(const Transaction &txn) {
   put_u32(out, static_cast<std::uint32_t>(txn.changes.size()));
   for (const Change &c : txn.changes) {
     put_u64(out, static_cast<std::uint64_t>(c.offset));
-    put_u32(out, static_cast<std::uint32_t>(c.del_text.size()));
-    out.append(c.del_text);
-    put_u32(out, static_cast<std::uint32_t>(c.ins_text.size()));
-    out.append(c.ins_text);
+    std::uint8_t flags = 0;
+    if (inline_text(c.del_text) != nullptr)
+      flags |= 1;
+    if (inline_text(c.ins_text) != nullptr)
+      flags |= 2;
+    out.push_back(static_cast<char>(flags));
+    encode_side(out, c.del_text);
+    encode_side(out, c.ins_text);
   }
   return out;
 }
@@ -106,13 +154,11 @@ std::optional<Transaction> decode_payload(std::span<const std::byte> buf) {
   txn.changes.reserve(change_count);
   for (std::uint32_t i = 0; i < change_count; ++i) {
     std::uint64_t offset = 0;
-    std::uint32_t del_len = 0;
-    std::uint32_t ins_len = 0;
+    std::uint8_t flags = 0;
     Change c;
-    if (!take_u64(buf, pos, offset) || !take_u32(buf, pos, del_len) ||
-        !take_string(buf, pos, del_len, c.del_text) ||
-        !take_u32(buf, pos, ins_len) ||
-        !take_string(buf, pos, ins_len, c.ins_text))
+    if (!take_u64(buf, pos, offset) || !take_u8(buf, pos, flags) ||
+        !decode_side(buf, pos, (flags & 1) != 0, c.del_text) ||
+        !decode_side(buf, pos, (flags & 2) != 0, c.ins_text))
       return std::nullopt;
     c.offset = static_cast<std::size_t>(offset);
     txn.changes.push_back(std::move(c));
@@ -130,8 +176,8 @@ std::size_t encoded_payload_size(const Record &record) {
   std::size_t size = 3 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t) +
                      record.txn.tag.size();
   for (const Change &c : record.txn.changes)
-    size += sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t) +
-            c.del_text.size() + c.ins_text.size();
+    size += sizeof(std::uint64_t) + 1 + 2 * sizeof(std::uint32_t) +
+            slot_length(c.del_text) + slot_length(c.ins_text);
   return size;
 }
 

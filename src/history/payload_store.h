@@ -24,14 +24,9 @@
 #include <vector>
 
 #include "history/error.h"
+#include "history/transaction.h"
 
 namespace otter::history {
-
-struct Payload_ref {
-  std::uint64_t offset = 0;
-  std::uint32_t length = 0;
-  bool operator==(const Payload_ref &) const = default;
-};
 
 // Reads `payloads.bin`'s real size at open; appends advance it. Replay
 // validates references against this, so callers must open the store

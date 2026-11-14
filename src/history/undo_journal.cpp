@@ -24,6 +24,9 @@
 namespace otter::history {
 
 namespace {
+// Change sides at or under this ride inside the record payload; bigger
+// ones spill into payloads.bin. Keeps typing bursts packed in the WAL.
+constexpr std::size_t kInline_payload_max = 4096;
 
 // Merge cold segments once this many have accumulated.
 constexpr std::size_t kMaxSegments = 8;
@@ -137,8 +140,10 @@ std::string UndoJournal::path_of(std::string_view name) const {
 }
 
 Result<UndoJournal::Open_scaffold>
-UndoJournal::open_scaffold(const std::string &dir) {
+UndoJournal::open_scaffold(const std::string &dir,
+                           std::size_t payload_cache_bytes) {
   auto journal = std::unique_ptr<UndoJournal>(new UndoJournal());
+  journal->payload_cache_bytes_ = payload_cache_bytes;
   journal->dir_ = dir;
   journal->doc_id_ = std::filesystem::path(dir).filename().string();
 
@@ -155,6 +160,14 @@ UndoJournal::open_scaffold(const std::string &dir) {
       !locked)
     return std::unexpected(platform_error(locked.error(), dir));
 
+  // payloads.bin opens before any replay: reference validation reads the
+  // file's real size (the torn-tail rule). A store that cannot open
+  // refuses the journal (the Editor keeps its RAM journal instead).
+  if (auto opened = Payload_store::open(dir, payload_cache_bytes); !opened)
+    return std::unexpected(opened.error());
+  else
+    journal->store_ = std::move(*opened);
+
   std::optional<Manifest> manifest;
   if (auto read = read_manifest(journal->path_of("manifest.json")); read)
     manifest = std::move(*read);
@@ -162,8 +175,9 @@ UndoJournal::open_scaffold(const std::string &dir) {
 }
 
 Result<std::unique_ptr<UndoJournal>>
-UndoJournal::open(const std::string &dir, std::string_view doc_hash) {
-  auto scaffold = open_scaffold(dir);
+UndoJournal::open(const std::string &dir, std::string_view doc_hash,
+                  std::size_t payload_cache_bytes) {
+  auto scaffold = open_scaffold(dir, payload_cache_bytes);
   if (!scaffold)
     return std::unexpected(scaffold.error());
   auto journal = std::move(scaffold->journal);
@@ -182,7 +196,8 @@ UndoJournal::open(const std::string &dir, std::string_view doc_hash) {
     auto fresh = std::unique_ptr<UndoJournal>(new UndoJournal());
     fresh->dir_ = dir;
     fresh->doc_id_ = journal->doc_id_;
-    fresh->lock_ = std::move(journal->lock_); // the directory stays ours
+    fresh->lock_ = std::move(journal->lock_);   // the directory stays ours
+    fresh->store_ = std::move(journal->store_); // payloads.bin stays ours
     fresh->remove_stale_files(); // empty keep-lists: every journal file goes
     if (auto initialized = fresh->initialize_fresh(doc_hash); !initialized)
       return std::unexpected(initialized.error());
@@ -195,8 +210,9 @@ UndoJournal::open(const std::string &dir, std::string_view doc_hash) {
 }
 
 Result<std::unique_ptr<UndoJournal>>
-UndoJournal::open(const std::string &dir, const Anchor_witness &witness) {
-  auto scaffold = open_scaffold(dir);
+UndoJournal::open(const std::string &dir, const Anchor_witness &witness,
+                  std::size_t payload_cache_bytes) {
+  auto scaffold = open_scaffold(dir, payload_cache_bytes);
   if (!scaffold)
     return std::unexpected(scaffold.error());
   auto journal = std::move(scaffold->journal);
@@ -219,7 +235,8 @@ UndoJournal::open(const std::string &dir, const Anchor_witness &witness) {
     auto fresh = std::unique_ptr<UndoJournal>(new UndoJournal());
     fresh->dir_ = dir;
     fresh->doc_id_ = journal->doc_id_;
-    fresh->lock_ = std::move(journal->lock_); // the directory stays ours
+    fresh->lock_ = std::move(journal->lock_);   // the directory stays ours
+    fresh->store_ = std::move(journal->store_); // payloads.bin stays ours
     fresh->remove_stale_files(); // empty keep-lists: every journal file goes
     if (auto initialized = fresh->initialize_fresh(witness.meta); !initialized)
       return std::unexpected(initialized.error());
@@ -297,6 +314,9 @@ Result<void> UndoJournal::load_existing(const Manifest &manifest) {
       if (record.type != Record_type::changeset || record.seq == 0)
         return std::unexpected(
             corrupt_error(path_of(name), "non-changeset record"));
+      if (!refs_valid(record.txn))
+        return std::unexpected(corrupt_error(
+            path_of(name), "segment cites missing payload bytes"));
       tree_.try_emplace(record.seq,
                         Entry{record.parent_seq, std::move(record.txn)});
       segment_seq_max_ = std::max(segment_seq_max_, record.seq);
@@ -313,6 +333,11 @@ Result<void> UndoJournal::load_existing(const Manifest &manifest) {
       if (record.type == Record_type::changeset) {
         if (record.seq == 0)
           continue;
+        // A record citing bytes beyond payloads.bin's real size means the
+        // store tail did not survive; like a torn WAL record, replay
+        // stops here and drops this record and everything after it.
+        if (!refs_valid(record.txn))
+          break;
         tree_.try_emplace(record.seq,
                           Entry{record.parent_seq, std::move(record.txn)});
         head_seq_ = record.seq;
@@ -421,6 +446,7 @@ Result<void> UndoJournal::append(const Record &record) {
 }
 
 void UndoJournal::flush_buffers() {
+  store_.flush_buffers(); // payload bytes before the records that cite them
   if (wal_ == nullptr)
     return;
   if (std::fflush(wal_) != 0) {
@@ -434,6 +460,8 @@ void UndoJournal::flush_buffers() {
 Result<void> UndoJournal::sync_wal() {
   if (!persistent())
     return {};
+  if (auto synced = store_.flush(); !synced)
+    return synced;
   auto synced = file::sync_stream(wal_);
   if (!synced) {
     write_failed_ = true;
@@ -444,6 +472,45 @@ Result<void> UndoJournal::sync_wal() {
   last_flush_ms_ = now_ms();
   durable_seq_ = std::max(durable_seq_, last_appended_seq_);
   return {};
+}
+
+// Change sides above the inline cap become payloads.bin references: the
+// tree then holds metadata-sized entries and replay streams the bytes on
+// demand. A failed store append keeps the side inline (undo still works
+// in-session; the text just is not durable) and latches write_failed_.
+void UndoJournal::spill_oversized_sides(Transaction &txn) {
+  for (Change &change : txn.changes) {
+    const auto spill = [this](Text_slot &slot) {
+      if (auto *text = inline_text(slot);
+          text != nullptr && text->size() > kInline_payload_max) {
+        if (auto ref = store_.append(*text))
+          slot = *ref;
+        else
+          write_failed_ = true;
+      }
+    };
+    spill(change.del_text);
+    spill(change.ins_text);
+  }
+  // The referencing WAL record must never be OS-visible before its bytes
+  // (the crash-ordering contract the torn-tail replay relies on).
+  store_.flush_buffers();
+}
+
+// Every payload reference must point inside payloads.bin: replay drops
+// records whose bytes did not survive (torn store tail), and a segment
+// citing missing bytes means the store was truncated externally — the
+// journal refuses to open rather than replay a history it cannot restore.
+bool UndoJournal::refs_valid(const Transaction &txn) const {
+  const std::uint64_t size = store_.size();
+  for (const Change &change : txn.changes) {
+    for (const Text_slot *slot : {&change.del_text, &change.ins_text}) {
+      if (const Payload_ref *ref = payload_of(*slot);
+          ref != nullptr && ref->offset + ref->length > size)
+        return false;
+    }
+  }
+  return true;
 }
 
 std::uint64_t UndoJournal::record(Transaction txn) {
@@ -463,6 +530,7 @@ std::uint64_t UndoJournal::record(Transaction txn) {
     record.seq = seq;
     record.parent_seq = entry.parent_seq;
     record.txn = std::move(txn);
+    spill_oversized_sides(record.txn);
     (void)append(record); // a failure latches write_failed_
     entry.txn = std::move(record.txn);
   } else {
@@ -632,25 +700,58 @@ Result<void> UndoJournal::apply_path(std::uint64_t from, std::uint64_t to,
   return {};
 }
 
-void UndoJournal::apply(document::Document &doc, const Transaction &txn,
-                        bool reverse) {
+Result<void> UndoJournal::apply(document::Document &doc, const Transaction &txn,
+                                bool reverse) {
+  // The erase side needs only the length; the insert side reads inline
+  // bytes directly and streams payload references through the store in
+  // chunks (a 128 MiB cut replays without ever holding its text whole).
+  // Bounds were validated before the document was touched; a store read
+  // can still fail on I/O mid-apply, which leaves the document and tree
+  // inconsistent — the caller (apply_path) reports it and the failure
+  // latch keeps the journal from appending further.
+  const auto erase_side = [&](const Text_slot &slot,
+                              std::size_t at) -> Result<void> {
+    const std::size_t length = slot_length(slot);
+    if (length != 0)
+      doc.erase(at, length);
+    return {};
+  };
+  const auto insert_side = [&](const Text_slot &slot,
+                               std::size_t at) -> Result<void> {
+    if (const std::string *text = inline_text(slot)) {
+      if (!text->empty())
+        doc.insert(at, *text);
+      return {};
+    }
+    const Payload_ref &ref = *payload_of(slot);
+    std::size_t written = 0;
+    auto got = store_.read(ref, [&](std::string_view chunk) {
+      doc.insert(at + written, chunk);
+      written += chunk.size();
+      return true;
+    });
+    if (!got)
+      return std::unexpected(got.error());
+    return {};
+  };
   if (!reverse) {
     for (const Change &c : txn.changes) {
-      if (!c.del_text.empty())
-        doc.erase(c.offset, c.del_text.size());
-      if (!c.ins_text.empty())
-        doc.insert(c.offset, c.ins_text);
+      if (auto r = erase_side(c.del_text, c.offset); !r)
+        return r;
+      if (auto r = insert_side(c.ins_text, c.offset); !r)
+        return r;
     }
-    return;
+    return {};
   }
   // inverse: newest change first, with both sides swapped
   for (auto it = txn.changes.rbegin(); it != txn.changes.rend(); ++it) {
     const Change &c = *it;
-    if (!c.ins_text.empty())
-      doc.erase(c.offset, c.ins_text.size());
-    if (!c.del_text.empty())
-      doc.insert(c.offset, c.del_text);
+    if (auto r = erase_side(c.ins_text, c.offset); !r)
+      return r;
+    if (auto r = insert_side(c.del_text, c.offset); !r)
+      return r;
   }
+  return {};
 }
 
 Result<void> UndoJournal::write_manifest_now() {
@@ -978,7 +1079,7 @@ bool UndoJournal::anchor_matches(const Manifest &manifest,
   for (const auto &[seq, entry] : tree_) {
     for (const Change &change : entry.txn.changes) {
       const std::uint64_t length =
-          std::max(change.del_text.size(), change.ins_text.size());
+          std::max(slot_length(change.del_text), slot_length(change.ins_text));
       const std::uint64_t first = change.offset / hash_block_size;
       if (first >= manifest.base_block_count)
         continue;
@@ -1118,6 +1219,16 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
                                      std::string_view doc_hash) {
   if (auto begun = begin_migration(new_dir); !begun)
     return begun;
+  // The formerly-RAM journal now persists: payloads.bin starts alongside
+  // the WAL (a RAM journal had no store, so nothing migrates).
+  if (auto opened = Payload_store::open(new_dir, payload_cache_bytes_);
+      !opened) {
+    close_wal();
+    dir_.clear();
+    lock_.release();
+    return std::unexpected(opened.error());
+  } else
+    store_ = std::move(*opened);
   base_seq_ = head_seq_;
   base_doc_hash_ = std::string(doc_hash);
   base_meta_ = {};
@@ -1176,6 +1287,7 @@ Result<void> UndoJournal::relocate_to(const std::string &new_dir) {
     return synced;
   const std::string old_dir = dir_;
   close_wal();
+  store_.close(); // the directory move carries payloads.bin
 
   // Move the files, not the directory: the target already exists (it
   // holds the lock this instance just took), and Windows cannot rename a
@@ -1212,6 +1324,10 @@ Result<void> UndoJournal::relocate_to(const std::string &new_dir) {
   std::filesystem::remove_all(old_dir, ec); // holds only the old lock file
   dir_ = new_dir;
   doc_id_ = std::filesystem::path(new_dir).filename().string();
+  if (auto opened = Payload_store::open(new_dir, payload_cache_bytes_); !opened)
+    return std::unexpected(opened.error());
+  else
+    store_ = std::move(*opened);
   if (auto opened = open_wal(wal_name_); !opened) {
     write_failed_ = true; // the files moved but cannot be appended to
     return opened;

@@ -119,6 +119,17 @@ void Editor_bindings::bind_all(sol::state &lua) {
         return static_cast<long long>(app->clipboard_max_bytes());
       });
   record_api_entry(manifest, "option.clipboard_max_bytes", "[bytes]", "number");
+  option.set_function(
+      "history_cache_bytes",
+      [&engine](std::optional<std::size_t> bytes) -> long long {
+        app::App *app = engine.app();
+        if (app == nullptr)
+          throw std::invalid_argument("otter.option needs an editor session");
+        if (bytes)
+          app->set_history_cache_bytes(*bytes);
+        return static_cast<long long>(app->history_cache_bytes());
+      });
+  record_api_entry(manifest, "option.history_cache_bytes", "[bytes]", "number");
 }
 
 } // namespace otter::script

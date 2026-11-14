@@ -472,7 +472,16 @@ private:
   // Register writers (the apply_edits "delete" hook calls the second).
   void write_yank_register(std::string text, bool linewise);
   void write_delete_register(std::string text);
+
+public:
+  // The bytes-bounded read LRU the undo journal uses for spilled change
+  // texts (set before load_file; journals opened later pick it up).
+  void set_journal_payload_cache_bytes(std::size_t bytes) {
+    journal_payload_cache_bytes_ = bytes;
+  }
   std::unique_ptr<history::UndoJournal> journal_;
+  // The payload-cache budget handed to journals opened later.
+  std::size_t journal_payload_cache_bytes_ = 32u << 20;
   Group group_;
   std::uint64_t merge_window_ms_ = 500;
   std::string pending_tag_; // "paste": the next group opens under it

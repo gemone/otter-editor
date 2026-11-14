@@ -458,8 +458,10 @@ TEST_CASE("record codec: round trip, CRC rejection, head moves") {
   CHECK(decoded->record.seq == 5);
   CHECK(decoded->record.parent_seq == 2);
   REQUIRE(decoded->record.txn.changes.size() == 2);
-  CHECK(decoded->record.txn.changes[0].del_text == "old");
-  CHECK(decoded->record.txn.changes[0].ins_text == "new");
+  REQUIRE(inline_text(decoded->record.txn.changes[0].del_text) != nullptr);
+  REQUIRE(inline_text(decoded->record.txn.changes[0].ins_text) != nullptr);
+  CHECK(*inline_text(decoded->record.txn.changes[0].del_text) == "old");
+  CHECK(*inline_text(decoded->record.txn.changes[0].ins_text) == "new");
   CHECK(decoded->record.txn.tag == "paste");
   CHECK(decoded->record.txn.timestamp == 42);
 
@@ -1237,4 +1239,117 @@ TEST_CASE("payload store: torn tail truncates the valid length") {
   auto again = reopened->append("next");
   REQUIRE(again.has_value());
   CHECK(again->offset == complete);
+}
+
+TEST_CASE("payload refs: large deletes spill to payloads.bin and survive") {
+  const std::string dir = fresh_temp_dir("otter_payload_journal");
+  const std::string text(64 * 1024, 'z'); // way past the 4 KiB inline cap
+  {
+    auto opened = UndoJournal::open(dir, "hash-v2");
+    REQUIRE(opened);
+    Transaction txn;
+    txn.changes.push_back(Change{5, text, ""});
+    (void)(*opened)->record(std::move(txn));
+    (*opened)->flush_buffers();
+  }
+  // reopen at the base state (base\n + text): replaying forward to head
+  // re-applies the delete, undo restores the spilled text, redo re-erases
+  Document doc;
+  doc.insert(0, "base\n" + text);
+  auto opened = UndoJournal::open(dir, "hash-v2");
+  REQUIRE(opened);
+  REQUIRE((*opened)->restore_to_head(doc));
+  CHECK(text_of(doc) == "base\n");
+  REQUIRE((*opened)->undo(doc));
+  CHECK(text_of(doc) == "base\n" + text);
+  REQUIRE((*opened)->redo(doc));
+  CHECK(text_of(doc) == "base\n");
+}
+
+TEST_CASE("payload refs: a checkpoint keeps replaying spilled texts") {
+  const std::string dir = fresh_temp_dir("otter_payload_segment");
+  const std::string text(64 * 1024, 'q');
+  {
+    auto opened = UndoJournal::open(dir, "hash-seg");
+    REQUIRE(opened);
+    Transaction txn;
+    txn.changes.push_back(Change{5, text, ""});
+    (void)(*opened)->record(std::move(txn));
+    (*opened)->flush_buffers();
+    REQUIRE((*opened)->mark_saved("hash-seg")); // the record becomes a segment
+  }
+  // after the checkpoint the anchor IS the head: the base content is the
+  // deleted state, so undo restores the spilled text, redo re-erases
+  Document doc;
+  doc.insert(0, "base\n");
+  auto opened = UndoJournal::open(dir, "hash-seg");
+  REQUIRE(opened);
+  REQUIRE((*opened)->restore_to_head(doc)); // no-op: head == base
+  CHECK(text_of(doc) == "base\n");
+  REQUIRE((*opened)->undo(doc));
+  CHECK(text_of(doc) == "base\n" + text);
+  REQUIRE((*opened)->redo(doc));
+  CHECK(text_of(doc) == "base\n");
+}
+
+TEST_CASE("payload refs: WAL replay drops records with lost store bytes") {
+  const std::string dir = fresh_temp_dir("otter_payload_tornwal");
+  const std::string text(64 * 1024, 'w');
+  {
+    auto opened = UndoJournal::open(dir, "hash-torn");
+    REQUIRE(opened);
+    Transaction txn;
+    txn.changes.push_back(Change{5, text, ""});
+    (void)(*opened)->record(std::move(txn));
+    (*opened)->flush_buffers();
+    // crash simulation: payloads.bin loses its bytes after the WAL record
+    std::error_code ec;
+    std::filesystem::resize_file(dir + "/payloads.bin", 0, ec);
+    REQUIRE_FALSE(ec);
+  }
+  Document doc;
+  doc.insert(0, "keep\n");
+  auto opened = UndoJournal::open(dir, "hash-torn");
+  REQUIRE(opened);
+  // the delete's bytes are gone: replay stops before it, head stays at
+  // the base and the history starts over from the base state
+  CHECK((*opened)->head_seq() == 0);
+}
+
+TEST_CASE("payload refs: segment citing lost store bytes starts fresh") {
+  const std::string dir = fresh_temp_dir("otter_payload_badseg");
+  const std::string text(64 * 1024, 's');
+  {
+    auto opened = UndoJournal::open(dir, "hash-badseg");
+    REQUIRE(opened);
+    Transaction txn;
+    txn.changes.push_back(Change{5, text, ""});
+    (void)(*opened)->record(std::move(txn));
+    (*opened)->flush_buffers();
+    REQUIRE((*opened)->mark_saved("hash-badseg")); // the record -> segment
+    std::error_code ec;
+    std::filesystem::resize_file(dir + "/payloads.bin", 0, ec);
+    REQUIRE_FALSE(ec);
+  }
+  // The history cannot be restored without the bytes: open() keeps its
+  // unloadable-history contract and starts the journal over instead of
+  // replaying a partial tree (the document text itself is unaffected).
+  auto opened = UndoJournal::open(dir, "hash-badseg");
+  REQUIRE(opened);
+  CHECK((*opened)->head_seq() == 0);
+  CHECK((*opened)->entry_count() == 0);
+}
+
+TEST_CASE("v1 records are rejected by the version check") {
+  const std::string dir = fresh_temp_dir("otter_v1_reject");
+  // encode a v2 record, then rewrite its version field to 1
+  Record record;
+  record.seq = 1;
+  record.txn.changes.push_back(Change{0, "a", "b"});
+  std::string bytes = encode_record(record);
+  bytes[4] = static_cast<char>(1); // the version u16 sits after the magic
+  bytes[5] = 0;
+  auto decoded =
+      decode_record(std::as_bytes(std::span(bytes.data(), bytes.size())));
+  CHECK_FALSE(decoded.has_value());
 }

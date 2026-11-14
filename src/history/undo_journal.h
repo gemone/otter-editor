@@ -27,6 +27,7 @@
 
 #include "history/anchor.h"
 #include "history/manifest.h"
+#include "history/payload_store.h"
 #include "history/record.h"
 #include "history/transaction.h"
 #include "platform/file_lock.h"
@@ -51,15 +52,17 @@ public:
   // mode. `doc_hash` is an opaque content string (tests / plain anchors);
   // a mismatch with the manifest's base anchor means the history belongs
   // to another document state and the directory starts over.
-  static Result<std::unique_ptr<UndoJournal>> open(const std::string &dir,
-                                                   std::string_view doc_hash);
+  static Result<std::unique_ptr<UndoJournal>>
+  open(const std::string &dir, std::string_view doc_hash,
+       std::size_t payload_cache_bytes = 32u << 20);
 
   // Open with the layered anchor check: a metadata match restores without
   // hashing; otherwise the persisted block hashes are verified against
   // `witness` (required blocks + random samples). A refused anchor starts
   // a fresh journal and reports anchor_discarded().
   static Result<std::unique_ptr<UndoJournal>>
-  open(const std::string &dir, const Anchor_witness &witness);
+  open(const std::string &dir, const Anchor_witness &witness,
+       std::size_t payload_cache_bytes = 32u << 20);
   ~UndoJournal();
 
   UndoJournal(const UndoJournal &) = delete;
@@ -148,7 +151,8 @@ private:
     std::unique_ptr<UndoJournal> journal;
     std::optional<Manifest> manifest;
   };
-  static Result<Open_scaffold> open_scaffold(const std::string &dir);
+  static Result<Open_scaffold> open_scaffold(const std::string &dir,
+                                             std::size_t payload_cache_bytes);
 
   struct Entry {
     std::uint64_t parent_seq = 0;
@@ -159,10 +163,14 @@ private:
   // before touching the document.
   Result<void> apply_path(std::uint64_t from, std::uint64_t to,
                           document::Document &doc);
-  static void apply(document::Document &doc, const Transaction &txn,
-                    bool reverse);
+  Result<void> apply(document::Document &doc, const Transaction &txn,
+                     bool reverse);
 
   Result<void> append(const Record &record);
+  // Change sides above the inline cap become payloads.bin references.
+  void spill_oversized_sides(Transaction &txn);
+  // True when every payload reference points inside payloads.bin.
+  bool refs_valid(const Transaction &txn) const;
   Result<void> append_head_move(std::uint64_t from, std::uint64_t to);
   Result<void> sync_wal();
   Result<void> open_wal(const std::string &name);
@@ -221,6 +229,10 @@ private:
   std::vector<std::string> wal_files_;
   std::unordered_map<std::uint64_t, Entry> tree_;
   std::vector<std::uint64_t> redo_path_;
+  // The payloads.bin stream (closed for memory journals, which inline
+  // every change side).
+  Payload_store store_;
+  std::size_t payload_cache_bytes_ = 32u << 20;
   std::FILE *wal_ = nullptr;
   std::string wal_name_;
   std::size_t records_since_checkpoint_ = 0;

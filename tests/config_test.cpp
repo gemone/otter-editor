@@ -1735,3 +1735,23 @@ assert(otter.lsp.client_for("/p/init.lua") == "lua-language-server")
   CHECK(app.lsp().server_for_path("/p/xmake.lua") == "xmake-lua");
   CHECK(app.lsp().server_for_path("/p/init.lua") == "lua-language-server");
 }
+TEST_CASE("default_keys.lua arms the panel key layers") {
+  REQUIRE(g_dummy_env);
+  View_root_fixture root;
+  App app;
+  const auto assets = load_builtin_assets(app);
+  REQUIRE(!assets.empty());
+  // The map-form tables must reach the binding walker and arm the files
+  // and output layers; an array-shaped table is refused wholesale and
+  // leaves the layer empty (the regression this pins).
+  auto *files = app.focus_manager().find("files");
+  REQUIRE(files != nullptr);
+  REQUIRE(files->key_layer() != nullptr);
+  CHECK(files->key_layer()->lookup(otter::test::seq_of("j")).has_value());
+  CHECK(files->key_layer()->lookup(otter::test::seq_of("<ret>")).has_value());
+  CHECK(files->key_layer()->lookup(otter::test::seq_of("a")).has_value());
+  auto *output = app.focus_manager().find("output");
+  REQUIRE(output != nullptr);
+  REQUIRE(output->key_layer() != nullptr);
+  CHECK(output->key_layer()->lookup(otter::test::seq_of("g g")).has_value());
+}

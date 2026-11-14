@@ -7,39 +7,41 @@
 -- re-arms the same rows from src/keymap/default_bindings.h (tests).
 
 -- -- file tree (the list vocabulary) ---------------------------------------
+-- Map form (state tables spell it the same way); an array-shaped table
+-- would hit the binding-table walker's integer keys and be refused.
 otter.panel.bind("files", {
-  "j", "list_next",
-  "<down>", "list_next",
-  "k", "list_prev",
-  "<up>", "list_prev",
-  "h", "list_collapse",
-  "<left>", "list_collapse",
-  "l", "list_expand",
-  "<right>", "list_expand",
-  "<ret>", "list_activate",
-  "<esc>", "focus_editor",
-  "<wheel-up>", "list_scroll_up",
-  "<wheel-down>", "list_scroll_down",
+  j = "list_next",
+  ["<down>"] = "list_next",
+  k = "list_prev",
+  ["<up>"] = "list_prev",
+  h = "list_collapse",
+  ["<left>"] = "list_collapse",
+  l = "list_expand",
+  ["<right>"] = "list_expand",
+  ["<ret>"] = "list_activate",
+  ["<esc>"] = "focus_editor",
+  ["<wheel-up>"] = "list_scroll_up",
+  ["<wheel-down>"] = "list_scroll_down",
   -- file operations on the selected row
-  "a", "file_new",
-  "A", "file_new_dir",
-  "d", "file_delete",
-  "<f2>", "file_rename",
-  "c", "file_copy",
-  "m", "file_move",
+  a = "file_new",
+  A = "file_new_dir",
+  d = "file_delete",
+  ["<f2>"] = "file_rename",
+  c = "file_copy",
+  m = "file_move",
 })
 
 -- -- output (the log view) -------------------------------------------------
 otter.panel.bind("output", {
-  "j", "output_scroll_down",
-  "<down>", "output_scroll_down",
-  "<wheel-down>", "output_scroll_down",
-  "k", "output_scroll_up",
-  "<up>", "output_scroll_up",
-  "<wheel-up>", "output_scroll_up",
-  "g", { g = "output_scroll_top" },
-  "G", "output_scroll_bottom",
-  "<esc>", "focus_editor",
+  j = "output_scroll_down",
+  ["<down>"] = "output_scroll_down",
+  ["<wheel-down>"] = "output_scroll_down",
+  k = "output_scroll_up",
+  ["<up>"] = "output_scroll_up",
+  ["<wheel-up>"] = "output_scroll_up",
+  g = { g = "output_scroll_top" },
+  G = "output_scroll_bottom",
+  ["<esc>"] = "focus_editor",
 })
 
 -- -- mx: the echo line speaks the SAME vocabulary as base ------------------

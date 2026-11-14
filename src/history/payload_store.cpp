@@ -251,7 +251,9 @@ Result<void> Payload_store::write_window(std::uint64_t at,
   const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ == nullptr || bytes.empty())
     return std::unexpected(
-        Error{Error_code::io, path_, "closed store or empty window"});
+        Error{Error_code::io, path_,
+              "closed store or empty window at=" + std::to_string(at) +
+                  " size=" + std::to_string(bytes.size())});
   if (at + bytes.size() > size_)
     return std::unexpected(
         Error{Error_code::corrupt, path_, "write outside the reserve"});

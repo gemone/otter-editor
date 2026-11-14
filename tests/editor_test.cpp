@@ -2275,3 +2275,58 @@ TEST_CASE("progressive paste: a huge register inserts across frames") {
   CHECK(editor.redo());
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
 }
+
+TEST_CASE("streamed cut on a memory journal (deferred session)") {
+  // The 2 GiB desktop case: a streamed file opens with a RAM journal
+  // (no manifest yet); a big cut must stream into the temp store, not
+  // fall back to materializing the whole run.
+  Document doc;
+  doc.insert(0, "head\n");
+  Editor editor(doc); // no open_history: memory journal + temp store
+  const std::string big(2u << 20, 'q'); // 2 MiB
+  doc.insert(5, big);
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, 5 + big.size()));
+  CHECK(editor.delete_selection());
+  editor.wait_pending_edits();
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
+  CHECK(editor.redo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n");
+}
+
+TEST_CASE("streamed cut on a mapped document streams to the store") {
+  // The desktop 2 GiB case in miniature: a mapped document with a memory
+  // journal; the big cut must stream (not fall back to materializing).
+  std::string content = "head\n";
+  content += std::string(2u << 20, 'm');
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_mapped_cut.txt", content);
+  Document doc;
+  doc.open_mapped(blob.file, 64 * 1024);
+  REQUIRE(doc.streaming());
+  Editor editor(doc); // memory journal + temp payload store
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, doc.byte_length()));
+  CHECK(editor.delete_selection());
+  editor.wait_pending_edits();
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n");
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == content);
+}
+
+TEST_CASE("streamed cut past one segment (GiB scale)") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in: allocates >1 GiB
+  Document doc;
+  doc.insert(0, "head\n");
+  Editor editor(doc);                      // memory journal + temp store
+  const std::string big(1300u << 20, 'z'); // 1.3 GiB: two segments
+  doc.insert(5, big);
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, doc.byte_length()));
+  CHECK(editor.delete_selection());
+  editor.wait_pending_edits();
+  CHECK(editor.undo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
+}

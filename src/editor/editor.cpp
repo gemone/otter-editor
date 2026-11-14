@@ -2093,8 +2093,10 @@ void Editor::start_pending_worker(Pending_edit_job &job) {
             constexpr std::uint64_t kWindow = 1u << 20;
             const std::uint64_t take = std::min(kWindow, seg - wdone);
             std::string window;
-            (void)document::for_each_snapshot_bytes(raw->snapshot, base + done,
-                                                    base + done + take,
+            // window offset is SEGMENT-LOCAL: `done` counts finished
+            // segments, `wdone` this segment's written bytes
+            (void)document::for_each_snapshot_bytes(raw->snapshot, base + wdone,
+                                                    base + wdone + take,
                                                     [&](std::string_view w) {
                                                       window += w;
                                                       return true;

@@ -250,6 +250,11 @@ public:
   // EOF, so per-frame paths use line_exists/known_line_count instead.
   bool line_exists(std::size_t line) const;
   std::size_t known_line_count() const;
+  // The position of the document end for a jump without any scan: line =
+  // the last KNOWN line (the count confirmed at load; display shows N+),
+  // column = the UTF-8 chars after the last newline in the final 4 MiB.
+  // Bounded work, never touches the line index.
+  std::pair<std::size_t, std::size_t> tail_line_col() const;
   bool line_index_complete() const;
   std::size_t line_index_scanned_bytes() const;
 

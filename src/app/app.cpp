@@ -5732,7 +5732,11 @@ bool App::service_timers() {
   // Background line scan: only after a quiet period and with no multi-key
   // sequence pending (a scan started mid-typing is discarded by the next
   // edit anyway). Merging may discover lines or EOF -> redraw.
-  const bool idle = pending_keymap() == nullptr && now - last_event_ms_ >= 500;
+  // The scan runs on its own thread and every edit stops it (generation
+  // checked merges), so continuous pointer motion must NOT starve it —
+  // the old 500 ms-without-events gate meant the index never completed on
+  // a busy session and every far jump paid a synchronous full scan.
+  const bool idle = pending_keymap() == nullptr && now - last_event_ms_ >= 120;
   if (doc_.poll_background_scan(idle))
     dirty = true;
 

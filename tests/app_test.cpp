@@ -6048,3 +6048,30 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j") {
           app.document().byte_length());
   CHECK(app.editor().cursor().line() == 1);
 }
+
+TEST_CASE("app: G on the user's file after gg (scan warmth)") {
+  const char *file = std::getenv("OTTER_BIG_FILE");
+  if (file == nullptr)
+    return; // opt-in
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(file));
+  REQUIRE(app.load_plugin(plugin_path()));
+  const auto t0 = std::chrono::steady_clock::now();
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('g', /*shift=*/true); // G -> doc end
+  push_forget();
+  REQUIRE(app.run() == 0);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  fprintf(stderr,
+          "[G-app] total %lld ms, cursor line=%zu, known_lines=%zu "
+          "complete=%d\n",
+          (long long)ms, app.editor().cursor().line(),
+          app.document().known_line_count(),
+          (int)app.document().line_index_complete());
+  CHECK(app.editor().cursor().line() > 0);
+}

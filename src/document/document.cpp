@@ -1648,6 +1648,29 @@ bool Document::line_exists(std::size_t line) const {
   return line_index_->exists(rope_, line, backing_.get());
 }
 
+std::pair<std::size_t, std::size_t> Document::tail_line_col() const {
+  const std::size_t length = byte_length();
+  const std::size_t known = known_line_count();
+  const std::size_t line = known == 0 ? 0 : known - 1;
+  constexpr std::size_t kWindow = 4u << 20;
+  const std::size_t from = length > kWindow ? length - kWindow : 0;
+  std::size_t last_nl = from; // everything in the window counts if none
+  std::size_t col = 0;
+  for_each_span(from, length, [&](std::size_t off, std::string_view chunk) {
+    const std::size_t hit = chunk.rfind('\n');
+    if (hit != std::string_view::npos)
+      last_nl = off + hit + 1;
+    return true;
+  });
+  for_each_span(last_nl, length, [&](std::size_t, std::string_view chunk) {
+    for (const char c : chunk)
+      if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
+        ++col;
+    return true;
+  });
+  return {line, col};
+}
+
 std::size_t Document::known_line_count() const {
   if (!streaming_)
     return rope_.line_count();

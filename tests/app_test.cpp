@@ -6043,6 +6043,8 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g', /*shift=*/true); // G after the paste
+  push_undo();                                   // undo the paste (progressive)
+  push_undo();                                   // undo the cut (progressive)
   // default: keep the user's file untouched; OTTER_BIG_SAVE saves the
   // result back (for the byte-exact end-to-end data check)
   if (std::getenv("OTTER_BIG_SAVE") != nullptr)
@@ -6053,6 +6055,25 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
   fprintf(stderr, "[user-file] line=%zu view_top=%zu len=%zu\n",
           app.editor().cursor().line(), app.viewport().first_line(),
           app.document().byte_length());
+  // full consistency: after cut + paste + undo + undo the bytes must equal
+  // the file's content (windowed compare over the whole document)
+  {
+    std::ifstream check(file, std::ios::binary);
+    REQUIRE(check.good());
+    const std::size_t len = app.document().byte_length();
+    bool identical = len == std::filesystem::file_size(file);
+    for (std::size_t off = 0; off < len && identical;) {
+      const std::size_t take = std::min<std::size_t>(1 << 20, len - off);
+      std::string want(take, '\0');
+      check.seekg(static_cast<std::streamoff>(off));
+      check.read(want.data(), static_cast<std::streamsize>(take));
+      identical = app.document().text_in_range(off, off + take) == want;
+      off += take;
+    }
+    fprintf(stderr, "[user-file] undo round-trip identical=%d\n",
+            static_cast<int>(identical));
+    CHECK(identical);
+  }
   // the final G lands at the tail when the scan finished, or at the last
   // confirmed line otherwise — never after a synchronous full scan
   CHECK(app.editor().cursor().line() <= app.document().known_line_count());

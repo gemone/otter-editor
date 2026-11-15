@@ -607,7 +607,7 @@ int App::run() {
                               editor_.has_pending_edit_job() ||
                               editor_.paste_active();
     std::optional<sdl::Event> waiting = sdl::wait(
-        editor_.paste_active()
+        editor_.paste_active() || editor_.history_replay_active()
             ? 5u
             : (jobs_running
                    ? 33u
@@ -2574,6 +2574,14 @@ void App::draw() {
         "Cutting... " + std::to_string(editor_.pending_edit_percent()) + "%";
     backend_->draw_text(left, status_y, cutting, kStatusFg);
     left += backend_->measure_text(cutting) + 24.0f;
+  }
+  if (editor_.history_replay_active()) {
+    const std::string replay =
+        std::string(editor_.history_replay_redo() ? "Redoing... "
+                                                  : "Undoing... ") +
+        std::to_string(editor_.history_replay_percent()) + "%";
+    backend_->draw_text(left, status_y, replay, kStatusFg);
+    left += backend_->measure_text(replay) + 24.0f;
   }
   if (editor_.paste_active()) {
     // the queue prompt: progress plus the backlog still to insert

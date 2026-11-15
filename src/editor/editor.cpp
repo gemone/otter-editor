@@ -2219,7 +2219,8 @@ int Editor::history_replay_percent() const {
 void Editor::advance_history_replay() {
   if (history_replays_.empty())
     return;
-  constexpr std::uint64_t kTick_budget = 4u << 20; // ~12 ms of work
+  constexpr std::uint64_t kTick_budget =
+      1u << 20; // short ticks: the viewport must keep up
   std::uint64_t spent = 0;
   while (!history_replays_.empty() && spent < kTick_budget) {
     auto &replay = history_replays_.front();

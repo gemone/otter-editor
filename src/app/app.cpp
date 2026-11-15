@@ -481,6 +481,8 @@ int startup_failed(const sdl::Error &error) {
 } // namespace
 
 int App::run() {
+  if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
+    fprintf(stderr, "[run] enter\n");
   if (sdl_startup_error_)
     return startup_failed(*sdl_startup_error_);
   load_linear_history();
@@ -671,7 +673,12 @@ int App::run() {
       if (editor_.paste_active()) {
         editor_.advance_paste();
         dirty = true;
-      } else if (!paste_queue_.empty()) {
+      } else if (!paste_queue_.empty() && !editor_.has_pending_edit_job()) {
+        if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
+          const auto &reg = editor_.unnamed_register();
+          fprintf(stderr, "[replay] queue=%zu reg_parts=%zu linewise=%d\n",
+                  paste_queue_.size(), reg.parts.size(), (int)reg.linewise);
+        }
         // the paste finished: replay queued input through the normal
         // dispatch paths, preserving the key/text distinction
         auto queue = std::move(paste_queue_);
@@ -697,6 +704,13 @@ int App::run() {
   }
 
   flush_linear_history(); // the debounce must not drop the tail on quit
+  if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
+    fprintf(stderr,
+            "[run] exit quit_requested=%d save=%d pending=%d "
+            "paste_active=%d queue=%zu\n",
+            (int)quit_requested_, (int)(save_ != nullptr),
+            (int)editor_.has_pending_edit_job(), (int)editor_.paste_active(),
+            paste_queue_.size());
   return 0;
 }
 
@@ -4645,6 +4659,15 @@ void App::setup_keymap() {
               [this] { request_quit(); });
   add_command(
       "quit_forget", "Quit now, discarding unsaved changes", "app", [this] {
+        if (editor_.has_pending_edit_job() || editor_.paste_active() ||
+            !paste_queue_.empty()) {
+          // the streaming edits (and a queued paste) must finish first:
+          // discarding now would strand the worker mid-write
+          quit_after_save_ = true;
+          quit_forget_pending_ = true;
+          status_notice_ = "Finishing the edit... will quit when it drains";
+          return;
+        }
         if (save_) {
           // The discard must land on the snapshot seq (the new
           // base), so it waits for the anchor; then quit.
@@ -5311,6 +5334,18 @@ void App::execute(command::CommandId id) {
   // the slice inserts land at the recorded paste point and never touch
   // the caret, so moving around is safe while it runs.
   const command::Command *gate_cmd = commands_.get(id);
+  const bool paste_class =
+      gate_cmd != nullptr &&
+      (gate_cmd->name == "paste" || gate_cmd->name == "paste_after");
+  // A paste during a streaming cut would read the register's unresolved
+  // sentinels (nothing pasted): queue it until the job drains.
+  if (editor_.has_pending_edit_job() && paste_class) {
+    for (const key::Key &k : pending_seq_)
+      paste_queue_.push_back(k);
+    pending_seq_.clear();
+    paste_queue_.push_back(last_key_);
+    return;
+  }
   if (editor_.paste_active() && gate_cmd != nullptr &&
       !is_paste_live_command(gate_cmd->name)) {
     for (const key::Key &k : pending_seq_)
@@ -5627,6 +5662,20 @@ bool App::service_timers() {
     editor_.service_pending_edits();
     dirty = true; // the Cutting… badge advances + completion re-assembles
   }
+  // A quit (or quit_forget) asked to wait for a streaming edit/paste:
+  // retry once everything drained.
+  if (quit_after_save_ && !save_ && !editor_.has_pending_edit_job() &&
+      !editor_.paste_active() && paste_queue_.empty()) {
+    quit_after_save_ = false;
+    if (quit_forget_pending_) {
+      quit_forget_pending_ = false;
+      if (auto discarded = editor_.discard_unsaved_history(); !discarded)
+        log_.warning("quit_forget: " + history::message(discarded.error()));
+      quit_requested_ = true;
+    } else {
+      request_quit();
+    }
+  }
 
   // Open-document watching. Native backends are drained every iteration
   // (a non-blocking read); the polling backend's stat sweep runs on the
@@ -5740,9 +5789,10 @@ void App::request_quit() {
     status_notice_ = "Saving... will quit when it finishes";
     return;
   }
-  if (editor_.has_pending_edit_job()) {
+  if (editor_.has_pending_edit_job() || editor_.paste_active() ||
+      !paste_queue_.empty()) {
     quit_after_save_ = true; // reuses the same finish-then-retry hook
-    status_notice_ = "Cutting... will quit when it finishes";
+    status_notice_ = "Finishing the edit... will quit when it drains";
     return;
   }
   // data safety first: unsaved work blocks closing until saved (or

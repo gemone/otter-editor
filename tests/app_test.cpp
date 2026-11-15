@@ -5965,3 +5965,86 @@ TEST_CASE("modal g r replaces the current match and advances") {
   // continue from.
   CHECK(full_text(app.document()) == "qux bar foo\n");
 }
+
+TEST_CASE("app: gg then j lands on line 1 on a streamed document") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in: builds a >1 GiB file
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_app_g.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    const std::string line(64, 'a');
+    for (std::size_t i = 0; i < (1100u << 20) / 65; ++i)
+      out << line << '\n';
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+  otter::sdl::push_raw_key('g'); // pending
+  otter::sdl::push_raw_key('g'); // move_doc_start
+  otter::sdl::push_raw_key('j'); // one line down
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  fprintf(stderr, "[app-g] line=%zu view_top=%zu lines=%zu\n",
+          app.editor().cursor().line(), app.viewport().first_line(),
+          app.document().line_count());
+  CHECK(app.editor().cursor().line() == 1);
+}
+
+TEST_CASE("app: cut, paste, then gg and j on a streamed document") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in: builds a >1 GiB file
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_app_cutpaste.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    const std::string line(64, 'a');
+    for (std::size_t i = 0; i < (1100u << 20) / 65; ++i)
+      out << line << '\n';
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+  otter::sdl::push_raw_key('v');                 // visual
+  otter::sdl::push_raw_key('g', /*shift=*/true); // extend to doc end
+  otter::sdl::push_raw_key('d');                 // cut
+  otter::sdl::push_raw_key('p');                 // paste back (progressive)
+  otter::sdl::push_raw_key('g');                 // pending
+  otter::sdl::push_raw_key('g');                 // move_doc_start
+  otter::sdl::push_raw_key('j');                 // one line down
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  fprintf(stderr, "[app-cp] line=%zu view_top=%zu len=%zu\\n",
+          app.editor().cursor().line(), app.viewport().first_line(),
+          app.document().byte_length());
+  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.viewport().first_line() <= 1);
+}
+
+TEST_CASE("app: the user's giant file survives cut/paste/gg/j") {
+  const char *file = std::getenv("OTTER_BIG_FILE");
+  if (file == nullptr)
+    return; // opt-in: point at a real >1 GiB file
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(file));
+  REQUIRE(app.load_plugin(plugin_path()));
+  otter::sdl::push_raw_key('v');
+  otter::sdl::push_raw_key('g', /*shift=*/true);
+  otter::sdl::push_raw_key('d');
+  otter::sdl::push_raw_key('p');
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('j');
+  // do NOT save: keep the user's file untouched; discard on quit
+  push_forget();
+  REQUIRE(app.run() == 0);
+  fprintf(stderr, "[user-file] line=%zu view_top=%zu len=%zu\n",
+          app.editor().cursor().line(), app.viewport().first_line(),
+          app.document().byte_length());
+  CHECK(app.editor().cursor().line() == 1);
+}

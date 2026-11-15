@@ -778,6 +778,9 @@ private:
   // quit_forget arrived while saving: discard after the anchor lands (the
   // discard must move the journal to the snapshot seq, not the old base).
   bool quit_forget_after_save_ = false;
+  // quit_forget asked while an edit job/paste still runs: discard then quit
+  // once it drains (the same finish-then-retry hook as request_quit).
+  bool quit_forget_pending_ = false;
   sdl::File_dialog dialog_;
   // What a pending dialog answer means once it arrives.
   enum class Dialog_intent { none, open, save_as };

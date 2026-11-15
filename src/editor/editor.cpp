@@ -1513,6 +1513,13 @@ bool Editor::begin_paste(bool linewise) {
   for (const history::Text_slot &slot : reg.parts)
     total += history::slot_length(slot);
   close_group();
+  if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
+    fprintf(stderr,
+            "[begin_paste] parts=%zu total=%ju linewise=%d pending=%d\n",
+            reg.parts.size(), (uintmax_t)total, (int)linewise,
+            (int)has_pending_edit_job());
+  if (has_pending_edit_job())
+    return false; // the register still holds unresolved sentinels
   if (total <= kProgressive_paste_min) {
     // small register: the existing streaming paths (bounded, quick)
     if (linewise) {

@@ -16,7 +16,10 @@ int Chunk_queue::percent() const {
 bool Chunk_queue::drain(const Sink &apply, const Reader &read) {
   const auto started = std::chrono::steady_clock::now();
   constexpr std::uint64_t kChunk = 256u << 10; // small inserts: short frames
-  constexpr auto kFrameCap = std::chrono::milliseconds(5);
+  // Bulk pastes are the ONLY thing this queue does: a ~12 ms work slot
+  // keeps frames around 20 ms (50 fps) while the backlog drains 2-3x
+  // faster than the interactive-first 5 ms slot allowed.
+  constexpr auto kFrameCap = std::chrono::milliseconds(12);
   std::uint64_t frame = 0;
   while (!sources_.empty() && frame < frame_budget_) {
     Source &source = sources_.front();

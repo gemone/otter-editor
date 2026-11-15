@@ -1694,7 +1694,23 @@ void Editor::advance_paste() {
         }
         track.byte += len;
       };
-      for (Paste_state::Selection_track &track : paste_->tracks) {
+      // The user outranks the paste: if a selection no longer matches its
+      // track (a click, a motion), re-anchor that track to the live
+      // position instead of yanking the caret back to the paste point.
+      for (std::size_t i = 0;
+           i < selections_.size() && i < paste_->tracks.size(); ++i) {
+        auto &track = paste_->tracks[i];
+        if (selections_[i].caret.line() != track.caret.line ||
+            selections_[i].caret.char_col() != track.caret.col)
+          track.caret.byte =
+              selections_[i].caret.byte_offset(doc_); // one conversion
+        track.caret.line = selections_[i].caret.line();
+        track.caret.col = selections_[i].caret.char_col();
+        if (selections_[i].anchor.line() != track.anchor.line ||
+            selections_[i].anchor.char_col() != track.anchor.col)
+          track.anchor.byte = selections_[i].anchor.byte_offset(doc_);
+        track.anchor.line = selections_[i].anchor.line();
+        track.anchor.col = selections_[i].anchor.char_col();
         map(track.caret);
         map(track.anchor);
       }

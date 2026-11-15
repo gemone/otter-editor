@@ -604,6 +604,10 @@ private:
   // run live. last_key_/pending_seq_ capture the full chord for the
   // queued entry so the replay reproduces it.
   std::deque<std::variant<key::Key, std::string>> paste_queue_;
+  // Bulk paste redraw throttle: every slice marks dirty, but the software
+  // rasterizer cannot afford a full window at that rate — the badge and
+  // the view update at ~10 fps while the queue gets the freed time.
+  std::chrono::steady_clock::time_point last_bulk_draw_{};
   key::Key last_key_;
   std::vector<key::Key> pending_seq_;
   // True while an unmatched printable's text_input lands in the document

@@ -607,8 +607,11 @@ int App::run() {
                               editor_.has_pending_edit_job() ||
                               editor_.paste_active();
     std::optional<sdl::Event> waiting = sdl::wait(
-        jobs_running ? 33u
-                     : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u));
+        editor_.paste_active()
+            ? 5u
+            : (jobs_running
+                   ? 33u
+                   : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u)));
     if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
       static auto last_report = std::chrono::steady_clock::now();
       static std::uint64_t loops = 0;
@@ -699,8 +702,16 @@ int App::run() {
       layout_dirty_ = false;
       dirty = true;
     }
-    if (!quit_requested_ && dirty)
-      draw();
+    if (!quit_requested_ && dirty) {
+      const bool bulk = editor_.paste_active();
+      const auto now = std::chrono::steady_clock::now();
+      if (!bulk || now - last_bulk_draw_ >= std::chrono::milliseconds(100)) {
+        last_bulk_draw_ = now;
+        draw();
+      } else {
+        dirty = true; // keep the pending frame for the next draw window
+      }
+    }
   }
 
   flush_linear_history(); // the debounce must not drop the tail on quit

@@ -2443,3 +2443,42 @@ TEST_CASE("the line index keeps up with a giant paste") {
   CHECK(editor.on_key_action(otter::editor::Key_action::down));
   CHECK(editor.cursor().line() == 1);
 }
+
+TEST_CASE("caret survives the giant cut/paste/undo flow") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in
+  std::string content = "head\n";
+  for (std::size_t i = 0; i < (1100u << 20) / 64; ++i)
+    content +=
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_caret_flow.txt", content);
+  Document doc;
+  doc.open_mapped(blob.file, 64 * 1024);
+  REQUIRE(doc.streaming());
+  Editor editor(doc);
+  const auto check_caret = [&](const char *step) {
+    const std::size_t byte = editor.cursor().byte_offset(doc);
+    fprintf(stderr, "[caret] %s: line=%zu col=%zu byte=%zu len=%zu\n", step,
+            editor.cursor().line(), editor.cursor().char_col(), byte,
+            doc.byte_length());
+    CHECK(byte <= doc.byte_length());
+  };
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, doc.byte_length()));
+  CHECK(editor.delete_selection());
+  editor.wait_pending_edits();
+  check_caret("after cut");
+  CHECK(editor.paste_unnamed());
+  while (editor.paste_active())
+    editor.advance_paste();
+  check_caret("after paste");
+  CHECK(editor.undo());
+  check_caret("after undo");
+  CHECK(editor.redo());
+  check_caret("after redo");
+  CHECK(editor.move_doc_start());
+  check_caret("after gg");
+  CHECK(editor.on_key_action(otter::editor::Key_action::down));
+  check_caret("after j");
+}

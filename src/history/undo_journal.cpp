@@ -732,9 +732,29 @@ Result<void> UndoJournal::apply(document::Document &doc, const Transaction &txn,
       return {};
     }
     const Payload_ref &ref = *payload_of(slot);
+    // The chunked replay tracks the insert point's (line, col) so every
+    // chunk skips the line-index resolution (the same O(distance) cost
+    // the progressive paste shed: a GiB redo held the UI for minutes).
+    auto start = doc.offset_to_line_col(at);
+    std::size_t line = start.first;
+    std::size_t col = start.second;
     std::size_t written = 0;
     auto got = store_.read(ref, [&](std::string_view chunk) {
-      doc.insert(at + written, chunk);
+      doc.insert(at + written, chunk, line, col);
+      const auto newlines = static_cast<std::size_t>(
+          std::count(chunk.begin(), chunk.end(), '\n'));
+      if (newlines == 0) {
+        for (const char c : chunk)
+          if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
+            ++col;
+      } else {
+        line += newlines;
+        col = 0;
+        const std::size_t last = chunk.rfind('\n');
+        for (std::size_t i = last + 1; i < chunk.size(); ++i)
+          if ((static_cast<unsigned char>(chunk[i]) & 0xC0) != 0x80)
+            ++col;
+      }
       written += chunk.size();
       return true;
     });

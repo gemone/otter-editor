@@ -150,6 +150,17 @@ private:
                   std::size_t byte_len);
 
   std::unique_ptr<RopeNode> root_;
+  // Shape maintenance: big edits flag a pending depth check.
+  bool shape_check_pending_ = false;
+
+public:
+  // Idle shape maintenance: a huge edit marks the tree for a check; the
+  // App's idle slot calls maintain_shape(), which probes the depth (capped)
+  // and rebuilds a balanced tree from the leaves when edits degenerated it
+  // (the "temporary skew, rebalance later" split). UI thread only.
+  void maintain_shape();
+  // Measured depth for tests (capped walk).
+  std::size_t measured_depth(std::size_t cap = 4096) const;
 };
 
 class Document {
@@ -166,6 +177,14 @@ public:
   // bulk insertions on huge lines).
   void insert(std::size_t byte_offset, std::string_view text, std::size_t line,
               std::size_t col);
+
+  // Idle shape maintenance passthrough (see Rope::maintain_shape).
+  void maintain_shape() { rope_.maintain_shape(); }
+  std::size_t measured_depth(std::size_t cap = 4096) const {
+    return rope_.measured_depth(cap);
+  }
+
+  // Idle shape maintenance passthrough (see Rope::maintain_shape).
   void erase(std::size_t byte_offset, std::size_t byte_len);
   // Replace the whole content. Fires the same change events as an
   // erase-all plus insert-all, so caches and the syntax engine follow;
@@ -220,6 +239,7 @@ public:
   // Immutable slice for a background save (see Snapshot_span). Taken on
   // the document's thread; the caller may keep editing afterwards.
   Document_snapshot snapshot() const;
+
   // Bumped by every content change (edit, set_text, open_mapped). A
   // completed save clears the modified flag only when it still matches.
   std::uint64_t revision() const { return revision_; }

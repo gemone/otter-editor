@@ -357,6 +357,8 @@ std::vector<std::unique_ptr<RopeNode>> Rope::split_fits(RopeNode &node) {
 void Rope::insert(std::size_t byte_offset, std::string_view text) {
   if (text.empty())
     return;
+  if (text.size() > (256u << 10))
+    shape_check_pending_ = true; // big edit: idle shape check
   if (byte_offset > byte_length())
     throw std::out_of_range("Rope::insert");
 
@@ -448,6 +450,8 @@ Rope::insert_into(RopeNode &node, std::size_t byte_offset,
 }
 
 void Rope::erase(std::size_t byte_offset, std::size_t byte_len) {
+  if (byte_len > (256u << 10))
+    shape_check_pending_ = true; // big edit: idle shape check
   if (byte_len == 0)
     return;
   if (byte_offset + byte_len > byte_length())
@@ -1451,6 +1455,82 @@ bool for_each_snapshot_bytes(const Document_snapshot &snapshot,
     walked = span_end;
   }
   return true;
+}
+
+std::size_t Rope::measured_depth(std::size_t cap) const {
+  // Iterative DFS with an explicit stack: degenerate chains must not blow
+  // the C++ stack, and the cap makes the probe O(cap) on exactly the
+  // pathological shape it is looking for.
+  struct Item {
+    const RopeNode *node;
+    std::size_t depth;
+  };
+  std::vector<Item> stack;
+  stack.push_back({root_.get(), 1});
+  std::size_t max_depth = 0;
+  while (!stack.empty()) {
+    const Item item = stack.back();
+    stack.pop_back();
+    max_depth = std::max(max_depth, item.depth);
+    if (max_depth > cap)
+      return max_depth;
+    if (item.node->is_leaf)
+      continue;
+    for (const auto &child : item.node->children)
+      stack.push_back({child.get(), item.depth + 1});
+  }
+  return max_depth;
+}
+
+void Rope::maintain_shape() {
+  if (!shape_check_pending_)
+    return;
+  shape_check_pending_ = false;
+  // A healthy tree is ~log16(leaves) levels (a 2 GiB doc of 1 KiB leaves
+  // is ~6); anything near the cap means the edit storm degenerated it.
+  // Rebuild from the leaves: one bounded O(leaves) pass at idle, keeping
+  // every leaf (mapped views and heap texts move as-is).
+  constexpr std::size_t kDepth_cap = 64;
+  if (measured_depth(kDepth_cap) <= kDepth_cap)
+    return;
+  std::vector<std::unique_ptr<RopeNode>> pending;
+  pending.push_back(std::move(root_));
+  std::vector<std::unique_ptr<RopeNode>> leaves;
+  while (!pending.empty()) {
+    auto node = std::move(pending.back());
+    pending.pop_back();
+    if (node->is_leaf) {
+      leaves.push_back(std::move(node));
+      continue;
+    }
+    for (auto it = node->children.rbegin(); it != node->children.rend(); ++it)
+      pending.push_back(std::move(*it));
+  }
+  std::vector<std::unique_ptr<RopeNode>> level = std::move(leaves);
+  while (level.size() > 1) {
+    std::vector<std::unique_ptr<RopeNode>> next;
+    next.reserve((level.size() + kMaxChildren - 1) / kMaxChildren);
+    for (std::size_t i = 0; i < level.size();) {
+      auto node = std::make_unique<RopeNode>();
+      node->is_leaf = false;
+      const std::size_t take = std::min(kMaxChildren, level.size() - i);
+      for (std::size_t j = 0; j < take; ++j)
+        node->children.push_back(std::move(level[i + j]));
+      i += take;
+      recompute(*node);
+      next.push_back(std::move(node));
+    }
+    if (next.size() >= 2 && next.back()->children.size() == 1) {
+      auto tail = std::move(next.back());
+      next.pop_back();
+      auto &into = next.back();
+      for (auto &child : tail->children)
+        into->children.push_back(std::move(child));
+      recompute(*into);
+    }
+    level = std::move(next);
+  }
+  root_ = std::move(level.front());
 }
 
 Document_snapshot Document::snapshot() const {

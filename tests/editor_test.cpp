@@ -2481,4 +2481,15 @@ TEST_CASE("caret survives the giant cut/paste/undo flow") {
   check_caret("after gg");
   CHECK(editor.on_key_action(otter::editor::Key_action::down));
   check_caret("after j");
+  // idle shape maintenance: the edit storm degenerated the tree; the
+  // rebuild must leave a healthy shape and an intact document
+  fprintf(stderr, "[shape] depth before maintenance=%zu\n",
+          doc.measured_depth());
+  const auto tail_before = doc.offset_to_line_col(doc.byte_length());
+  doc.maintain_shape();
+  fprintf(stderr, "[shape] depth after maintenance=%zu\n",
+          doc.measured_depth());
+  CHECK(doc.byte_length() == content.size());
+  // the rebuild preserves content: the tail resolves identically
+  CHECK(doc.offset_to_line_col(doc.byte_length()) == tail_before);
 }

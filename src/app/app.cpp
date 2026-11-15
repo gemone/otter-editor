@@ -665,6 +665,9 @@ int App::run() {
     // Queue work runs ONLY in idle time: no event was waiting, so the
     // user's input (handled above) never sits behind a paste slice.
     if (!quit_requested_ && !waiting) {
+      // Idle shape maintenance: a big edit flags the rope; the probe is
+      // O(1) until flagged and the rebuild runs here, never mid-input.
+      doc_.maintain_shape();
       if (editor_.paste_active()) {
         editor_.advance_paste();
         dirty = true;

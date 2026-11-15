@@ -1183,8 +1183,8 @@ struct Document::LineIndex {
   // An erase drops the checkpoints inside the removed range (a line start
   // at its end stops being one: the newline before it went with the range)
   // and shifts the surviving ones; the index stays complete.
-  void note_erase(std::size_t byte_offset, std::size_t old_len,
-                  std::size_t newlines) {
+  void note_erase(const Rope &rope, std::size_t byte_offset,
+                  std::size_t old_len, std::size_t newlines) {
     const std::size_t end = byte_offset + old_len;
     if (!complete && scanned_byte > byte_offset && scanned_byte < end) {
       // The scanned frontier falls inside the erased range: keep what is
@@ -1197,8 +1197,23 @@ struct Document::LineIndex {
           break;
       }
       checkpoints.erase(keep + 1, checkpoints.end());
-      scanned_byte = keep->byte;
-      scanned_line = keep->line;
+      // The frontier lands exactly at the erase point (not at the older
+      // checkpoint): the bytes between the checkpoint and `byte_offset`
+      // were scanned and still exist. Leaving the frontier at the
+      // checkpoint left a gap that every later frontier-extending insert
+      // (a paste at the erase point) missed — line_start then rescanned
+      // from zero on every query and line resolution went wrong.
+      std::size_t line_at = keep->line;
+      if (keep->byte < byte_offset) {
+        (void)rope.for_each_span(
+            keep->byte, byte_offset, [&](std::size_t, std::string_view chunk) {
+              line_at += static_cast<std::size_t>(
+                  std::count(chunk.begin(), chunk.end(), '\n'));
+              return true;
+            });
+      }
+      scanned_byte = byte_offset;
+      scanned_line = line_at;
       complete = false;
       return;
     }
@@ -1504,7 +1519,7 @@ void Document::erase(std::size_t byte_offset, std::size_t byte_len) {
   const std::size_t newlines =
       count_newlines_in_range(rope_, byte_offset, byte_offset + byte_len);
   rope_.erase(byte_offset, byte_len);
-  line_index_->note_erase(byte_offset, byte_len, newlines);
+  line_index_->note_erase(rope_, byte_offset, byte_len, newlines);
   ++edit_generation_;
   mapping_pristine_ = false;
   request_stop_background_scan();

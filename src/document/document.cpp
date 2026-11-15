@@ -1165,7 +1165,13 @@ struct Document::LineIndex {
     }
     if (complete) {
       // Only valid with the frontier at EOF (see scan_through): the inserted
-      // text is the new scanned tail; its newlines are counted here.
+      // text is the new scanned tail; its newlines are counted here. An
+      // insert AT the frontier leaves a checkpoint behind it — without one
+      // a 2 GiB paste left the index with a single checkpoint at byte 0,
+      // and every end-of-document query walked the whole file (the 30 s
+      // G freeze).
+      if (byte_offset == scanned_byte)
+        checkpoints.push_back(Checkpoint{scanned_line, scanned_byte});
       scanned_byte += new_len;
       scanned_line += newlines;
     } else if (scanned_byte > byte_offset) {

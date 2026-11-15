@@ -6024,7 +6024,7 @@ TEST_CASE("app: cut, paste, then gg and j on a streamed document") {
   CHECK(app.viewport().first_line() <= 1);
 }
 
-TEST_CASE("app: the user's giant file survives cut/paste/gg/j") {
+TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
   const char *file = std::getenv("OTTER_BIG_FILE");
   if (file == nullptr)
     return; // opt-in: point at a real >1 GiB file
@@ -6040,13 +6040,18 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j") {
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('j');
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('g', /*shift=*/true); // G after the paste
   // do NOT save: keep the user's file untouched; discard on quit
   push_forget();
   REQUIRE(app.run() == 0);
   fprintf(stderr, "[user-file] line=%zu view_top=%zu len=%zu\n",
           app.editor().cursor().line(), app.viewport().first_line(),
           app.document().byte_length());
-  CHECK(app.editor().cursor().line() == 1);
+  // the final G lands at the tail when the scan finished, or at the last
+  // confirmed line otherwise — never after a synchronous full scan
+  CHECK(app.editor().cursor().line() <= app.document().known_line_count());
 }
 
 TEST_CASE("app: G on the user's file after gg (scan warmth)") {

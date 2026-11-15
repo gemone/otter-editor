@@ -150,6 +150,14 @@ public:
   Result<bool>
   read_payload_range(std::uint64_t offset, std::uint64_t length,
                      const std::function<bool(std::string_view)> &sink) const;
+
+  // Progress for long replays (giant undo/redo): invoked every ~8 MiB
+  // with the bytes done and the transaction's total replay size. The
+  // callback runs ON THE UI THREAD from inside apply — it must only draw.
+  using Replay_progress = std::function<void(std::uint64_t, std::uint64_t)>;
+  void set_replay_progress(Replay_progress progress) {
+    replay_progress_ = std::move(progress);
+  }
   // The background worker's split: reserve the extent (the reference is
   // valid immediately), then fill it window by window. Reserve is cheap;
   // each window write takes the store lock briefly.
@@ -263,6 +271,7 @@ private:
   // The payloads.bin stream (closed for memory journals, which inline
   // every change side).
   Payload_store store_;
+  Replay_progress replay_progress_;
   std::size_t payload_cache_bytes_ = 32u << 20;
   std::FILE *wal_ = nullptr;
   std::string wal_name_;

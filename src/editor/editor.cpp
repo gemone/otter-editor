@@ -2114,6 +2114,19 @@ void Editor::close_group(bool boundary) {
 }
 
 bool Editor::undo() {
+  if (history_activity_ && journal_)
+    journal_->set_replay_progress(
+        [this](std::uint64_t done, std::uint64_t total) {
+          history_activity_(
+              "Undo", total == 0 ? 100 : static_cast<int>(done * 100 / total));
+        });
+  struct Clear {
+    history::UndoJournal *journal;
+    ~Clear() {
+      if (journal != nullptr)
+        journal->set_replay_progress({});
+    }
+  } clear{journal_.get()};
   if (has_pending_edit_job()) {
     // H1: the document is ahead of the journal head while a job streams;
     // undoing now would apply a txn against shifted offsets. Queue and
@@ -2153,6 +2166,19 @@ bool Editor::undo() {
 }
 
 bool Editor::redo() {
+  if (history_activity_ && journal_)
+    journal_->set_replay_progress(
+        [this](std::uint64_t done, std::uint64_t total) {
+          history_activity_(
+              "Redo", total == 0 ? 100 : static_cast<int>(done * 100 / total));
+        });
+  struct Clear {
+    history::UndoJournal *journal;
+    ~Clear() {
+      if (journal != nullptr)
+        journal->set_replay_progress({});
+    }
+  } clear{journal_.get()};
   if (has_pending_edit_job()) {
     queued_redo_ = true;
     return false;

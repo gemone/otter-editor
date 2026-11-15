@@ -6043,8 +6043,12 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g', /*shift=*/true); // G after the paste
-  // do NOT save: keep the user's file untouched; discard on quit
-  push_forget();
+  // default: keep the user's file untouched; OTTER_BIG_SAVE saves the
+  // result back (for the byte-exact end-to-end data check)
+  if (std::getenv("OTTER_BIG_SAVE") != nullptr)
+    push_save();
+  else
+    push_forget();
   REQUIRE(app.run() == 0);
   fprintf(stderr, "[user-file] line=%zu view_top=%zu len=%zu\n",
           app.editor().cursor().line(), app.viewport().first_line(),

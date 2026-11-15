@@ -483,6 +483,11 @@ int startup_failed(const sdl::Error &error) {
 int App::run() {
   if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
     fprintf(stderr, "[run] enter\n");
+  // Long undo/redo replays draw their progress from inside the replay.
+  editor_.set_history_activity([this](std::string_view label, int pct) {
+    status_notice_ = std::string(label) + "ing... " + std::to_string(pct) + "%";
+    draw();
+  });
   if (sdl_startup_error_)
     return startup_failed(*sdl_startup_error_);
   load_linear_history();

@@ -524,6 +524,13 @@ public:
     journal_payload_cache_bytes_ = bytes;
   }
 
+  // Long undo/redo replays report progress here (the App draws it). The
+  // callback runs on the UI thread from inside the replay: draw only.
+  using History_activity = std::function<void(std::string_view, int)>;
+  void set_history_activity(History_activity fn) {
+    history_activity_ = std::move(fn);
+  }
+
   // -- background streaming (huge deletes/cuts, big yanks) ------------------
   // A doomed byte range whose bytes stream to the payload store behind a
   // worker thread (see Pending_edit_job).
@@ -569,6 +576,7 @@ public:
   // Blocks until every pending job drained (tests, quit-forget paths).
   void wait_pending_edits();
   std::unique_ptr<history::UndoJournal> journal_;
+  History_activity history_activity_;
   // The payload-cache budget handed to journals opened later.
   std::size_t journal_payload_cache_bytes_ = 32u << 20;
   // Background streaming jobs; only the front one runs its thread. Records

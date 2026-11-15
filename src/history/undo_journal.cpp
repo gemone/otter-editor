@@ -717,11 +717,25 @@ Result<void> UndoJournal::apply(document::Document &doc, const Transaction &txn,
   // can still fail on I/O mid-apply, which leaves the document and tree
   // inconsistent — the caller (apply_path) reports it and the failure
   // latch keeps the journal from appending further.
+  std::uint64_t replay_total = 0;
+  for (const Change &c : txn.changes)
+    replay_total += slot_length(c.del_text) + slot_length(c.ins_text);
+  std::uint64_t replay_done = 0;
+  std::uint64_t replay_tick_at = 0;
+  const auto tick = [&] {
+    if (replay_progress_ && replay_done - replay_tick_at >= (8u << 20)) {
+      replay_tick_at = replay_done;
+      replay_progress_(replay_done, replay_total);
+    }
+  };
   const auto erase_side = [&](const Text_slot &slot,
                               std::size_t at) -> Result<void> {
     const std::size_t length = slot_length(slot);
-    if (length != 0)
+    if (length != 0) {
       doc.erase(at, length);
+      replay_done += length;
+      tick();
+    }
     return {};
   };
   const auto insert_side = [&](const Text_slot &slot,
@@ -756,6 +770,8 @@ Result<void> UndoJournal::apply(document::Document &doc, const Transaction &txn,
             ++col;
       }
       written += chunk.size();
+      replay_done += chunk.size();
+      tick();
       return true;
     });
     if (!got)

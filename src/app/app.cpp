@@ -485,8 +485,9 @@ int App::run() {
     fprintf(stderr, "[run] enter\n");
   // Long undo/redo replays draw their progress from inside the replay.
   editor_.set_history_activity([this](std::string_view label, int pct) {
-    status_notice_ = std::string(label) + "ing... " + std::to_string(pct) + "%";
-    draw();
+    // text-only overlay: mid-replay the document is inconsistent, so a
+    // full frame's doc/viewport reads would touch invalid state
+    draw_history_overlay(label, pct);
   });
   if (sdl_startup_error_)
     return startup_failed(*sdl_startup_error_);
@@ -2305,6 +2306,18 @@ void App::clear_preedit() {
   preedit_.clear();
   preedit_cursor_ = 0;
   preedit_sel_end_ = 0;
+}
+
+void App::draw_history_overlay(std::string_view label, int pct) {
+  backend_->clear({30, 30, 30, 255});
+  const std::string text =
+      std::string(label) + "ing... " + std::to_string(pct) + "%";
+  const float width = backend_->measure_text(text);
+  const auto [win_w, win_h] = window_->size();
+  backend_->draw_text((static_cast<float>(win_w) - width) / 2.0f,
+                      static_cast<float>(win_h) / 2.0f, text,
+                      {220, 220, 220, 255});
+  backend_->present();
 }
 
 void App::draw() {

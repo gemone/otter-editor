@@ -154,6 +154,41 @@ public:
   // Progress for long replays (giant undo/redo): invoked every ~8 MiB
   // with the bytes done and the transaction's total replay size. The
   // callback runs ON THE UI THREAD from inside apply — it must only draw.
+  // One undo/redo replay, resumable across frames (the same idle-slot
+  // flow as the progressive paste): prepare() snapshots the txn and the
+  // head bookkeeping; apply_step() advances a byte budget; commit() moves
+  // the head once the last step lands.
+  struct Replay {
+    std::uint64_t from = 0;
+    std::uint64_t target = 0;
+    bool redo = false;
+    Transaction txn;
+    std::size_t change = 0;   // next change, in application order
+    std::uint64_t within = 0; // bytes of the current side already applied
+    std::uint64_t total = 0;  // replay bytes (both sides of every change)
+    std::uint64_t done = 0;
+    std::size_t cursor_after = 0; // the record's post-action caret
+    // insert-side position tracking (line/col at the insert point)
+    std::uint64_t line = 0;
+    std::uint64_t col = 0;
+    bool positioned = false;
+  };
+  // The next undo (or redo) as a resumable replay. Empty optional when
+  // there is nothing to do.
+  std::optional<Replay> prepare_undo() const;
+  // N consecutive undos (a typing run), in application order.
+  std::vector<Replay> prepare_undo_chain(std::size_t steps) const;
+  std::optional<Replay> prepare_redo() const;
+  // The typing run a redo must replay together (the mirror of the undo
+  // chain): the first target plus following "typing+" continuations.
+  std::vector<Replay> prepare_redo_chain() const;
+  // Apply up to `budget` bytes. Returns true when the replay complete;
+  // the caller then commit()s.
+  bool apply_step(Replay &replay, document::Document &doc,
+                  std::uint64_t budget);
+  // Head bookkeeping for a completed replay (no document work).
+  void commit(Replay &replay);
+
   using Replay_progress = std::function<void(std::uint64_t, std::uint64_t)>;
   void set_replay_progress(Replay_progress progress) {
     replay_progress_ = std::move(progress);

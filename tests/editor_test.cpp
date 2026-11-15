@@ -50,6 +50,14 @@ void compare(Editor &editor, const std::string &s, std::size_t cb) {
 
 } // namespace
 
+namespace {
+// Progressive undo/redo drains like the App: one idle tick at a time.
+void drain_history(Editor &editor) {
+  while (editor.history_replay_active())
+    editor.advance_history_replay();
+}
+} // namespace
+
 TEST_CASE("editor starts empty") {
   Document doc;
   Editor editor(doc);
@@ -127,6 +135,7 @@ TEST_CASE("emoji move and delete as single characters") {
   CHECK(editor.cursor().byte_offset(doc) == 1);
   CHECK(editor.cursor().char_col() == 1);
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "a😀🚀");
 }
 
@@ -696,10 +705,12 @@ TEST_CASE("undo: typing bursts merge, enter breaks groups") {
   editor.on_text_input("b");
   editor.on_text_input("中");
   compare(editor, "ab中", 5);
-  CHECK(editor.undo()); // the whole burst is one step
+  CHECK(editor.undo());
+  drain_history(editor); // the whole burst is one step
   compare(editor, "", 0);
   CHECK_FALSE(editor.undo()); // nothing left
   CHECK(editor.redo());
+  drain_history(editor);
   compare(editor, "ab中", 5);
 
   // enter is its own step: undo removes only the post-enter burst
@@ -708,8 +719,10 @@ TEST_CASE("undo: typing bursts merge, enter breaks groups") {
   editor.on_text_input("d");
   compare(editor, "ab中\ncd", 8);
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "ab中\n", 6);
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "ab中", 5);
 }
 
@@ -723,9 +736,11 @@ TEST_CASE("undo: an aged typing burst is still one undo step") {
     editor.on_text_input("c");
     editor.on_text_input("d");
     compare(editor, "abcd", 4);
-    CHECK(editor.undo()); // the seal is durability, not an undo boundary
+    CHECK(editor.undo());
+    drain_history(editor); // the seal is durability, not an undo boundary
     compare(editor, "", 0);
-    CHECK(editor.redo()); // the same run comes back in one step
+    CHECK(editor.redo());
+    drain_history(editor); // the same run comes back in one step
     compare(editor, "abcd", 4);
     CHECK_FALSE(editor.redo());
   }
@@ -738,7 +753,8 @@ TEST_CASE("undo: an aged typing burst is still one undo step") {
     editor.flush_idle_history(); // not aged: the burst stays open
     editor.on_text_input("z");
     compare(editor, "xyz", 3);
-    CHECK(editor.undo()); // one step: the flush did not split it
+    CHECK(editor.undo());
+    drain_history(editor); // one step: the flush did not split it
     compare(editor, "", 0);
   }
   {
@@ -751,6 +767,7 @@ TEST_CASE("undo: an aged typing burst is still one undo step") {
     editor.on_text_input("r");
     compare(editor, "pqr", 3);
     CHECK(editor.undo());
+    drain_history(editor);
     compare(editor, "", 0);
   }
 }
@@ -790,8 +807,10 @@ TEST_CASE("undo: line join and selection replace roll back in one step") {
   editor.on_key_action(Key_action::backspace); // join the lines
   compare(editor, "alphabeta", 5);
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "alpha\nbeta", 6); // caret back at the junction
   CHECK(editor.redo());
+  drain_history(editor);
   compare(editor, "alphabeta", 5);
 
   // selection replace = erase + insert, undone together
@@ -800,8 +819,10 @@ TEST_CASE("undo: line join and selection replace roll back in one step") {
   editor.on_text_input("X");
   compare(editor, "X", 1);
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "alphabeta", 9); // pre-selection caret
   CHECK(editor.redo());
+  drain_history(editor);
   compare(editor, "X", 1);
 }
 
@@ -810,10 +831,12 @@ TEST_CASE("undo: a new edit clears the redo stack; reset clears history") {
   Editor editor(doc);
   editor.on_text_input("a");
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "", 0);
   editor.on_text_input("b"); // invalidates the redo of "a"
   CHECK_FALSE(editor.redo());
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "", 0);
 
   editor.on_text_input("z");
@@ -937,9 +960,11 @@ TEST_CASE("delete_to_line_end: kills the tail, joins at end of line") {
   CHECK(editor.delete_to_line_end()); // at EOL: join the next line
   compare(editor, "albeta", 2);
 
-  CHECK(editor.undo()); // join rolled back
+  CHECK(editor.undo());
+  drain_history(editor); // join rolled back
   compare(editor, "al\nbeta", 2);
-  CHECK(editor.undo()); // tail kill rolled back
+  CHECK(editor.undo());
+  drain_history(editor); // tail kill rolled back
   compare(editor, "alpha\nbeta", 2);
 
   // a selection is consumed wholesale
@@ -961,8 +986,10 @@ TEST_CASE("delete_line removes the line with its newline, from anywhere") {
   compare(editor, "one", 0);
 
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "one\nthree", 4);
   CHECK(editor.undo());
+  drain_history(editor);
   // back to the original, caret restored to where dd started (the click)
   compare(editor, "one\ntwo\nthree", 5);
 
@@ -987,6 +1014,7 @@ TEST_CASE("delete_word_forward stays on the line, joins at end of line") {
   CHECK(editor.delete_word_forward()); // nothing left: join next line
   compare(editor, "foo baz", 4);
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "foo \nbaz", 4);
 }
 
@@ -1028,9 +1056,11 @@ TEST_CASE("paste is its own undo step") {
   compare(editor, "abcXYZ", 6);
 
   editor.on_text_input("def"); // typing after a paste starts fresh
-  CHECK(editor.undo());        // only "def" went
+  CHECK(editor.undo());
+  drain_history(editor); // only "def" went
   compare(editor, "abcXYZ", 6);
-  CHECK(editor.undo()); // then the paste, not the preceding burst
+  CHECK(editor.undo());
+  drain_history(editor); // then the paste, not the preceding burst
   compare(editor, "abc", 3);
 }
 
@@ -1040,7 +1070,8 @@ TEST_CASE("an empty paste does not split the typing burst") {
   editor.on_text_input("ab");
   CHECK_FALSE(editor.paste(""));
   editor.on_text_input("cd");
-  CHECK(editor.undo()); // one burst: "ab" and "cd" go together
+  CHECK(editor.undo());
+  drain_history(editor); // one burst: "ab" and "cd" go together
   compare(editor, "", 0);
 }
 
@@ -1053,6 +1084,7 @@ TEST_CASE("char-wise paste replaces the selection at the caret") {
   CHECK(editor.paste_after("there"));
   compare(editor, "hello there", 11);
   CHECK(editor.undo());
+  drain_history(editor);
   // undo restores the caret where it stood when the edit began (the
   // selection's live end), matching the established group convention
   compare(editor, "hello world", 11);
@@ -1068,6 +1100,7 @@ TEST_CASE("delete_selection removes an active selection only") {
   compare(editor, "keep ", 5);
   CHECK_FALSE(editor.delete_selection()); // nothing left to delete
   CHECK(editor.undo());
+  drain_history(editor);
   compare(editor, "keep this", 9);
 }
 
@@ -1173,9 +1206,11 @@ TEST_CASE("persistent history: save, reopen, undo across sessions") {
     CHECK(editor.open_history(dir, otter::history::sha256_hex("hello!")));
     CHECK(editor.at_saved_position());
     CHECK(editor.undo());
+    drain_history(editor);
     CHECK(reopened.text_in_range(0, reopened.byte_length()) == "hello");
     CHECK_FALSE(editor.at_saved_position());
     CHECK(editor.redo());
+    drain_history(editor);
     CHECK(reopened.text_in_range(0, reopened.byte_length()) == "hello!");
     CHECK(editor.at_saved_position());
   }
@@ -1215,7 +1250,8 @@ TEST_CASE("save-as migrates the history to the new path") {
     reopened.insert(0, ">hello!");
     Editor editor(reopened);
     CHECK(editor.open_history(dir_a, otter::history::sha256_hex(">hello!")));
-    CHECK(editor.undo()); // the whole history survived the move
+    CHECK(editor.undo());
+    drain_history(editor); // the whole history survived the move
     CHECK(reopened.text_in_range(0, reopened.byte_length()) == "hello!");
   }
   std::filesystem::remove_all(dir_a);
@@ -1533,7 +1569,8 @@ TEST_CASE("multiple cursors type everywhere and undo once") {
   CHECK(all[0].caret.byte_offset(doc) == 2);
   CHECK(all[1].caret.byte_offset(doc) == 7);
 
-  CHECK(editor.undo()); // one undo step for every cursor
+  CHECK(editor.undo());
+  drain_history(editor); // one undo step for every cursor
   CHECK(doc.text_in_range(0, doc.byte_length()) == "abc\ndef");
   CHECK(editor.cursor_count() == 1); // undo drops extra cursors
 }
@@ -1585,6 +1622,7 @@ TEST_CASE("select_word_next walks occurrences") {
   CHECK(editor.on_text_input("X"));
   CHECK(doc.text_in_range(0, doc.byte_length()) == "X bar X baz X");
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "foo bar foo baz foo");
   CHECK(editor.cursor_count() == 1);
 }
@@ -1746,6 +1784,7 @@ TEST_CASE("a multi-cursor typing burst is one undo step") {
   CHECK(editor.on_text_input("Z"));
   CHECK(doc.text_in_range(0, doc.byte_length()) == "XYZaa\nXYZbb");
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "aa\nbb");
   CHECK(editor.cursor_count() == 1);
 }
@@ -1758,9 +1797,11 @@ TEST_CASE("a motion ends the typing undo run") {
   editor.on_key_action(Key_action::left); // explicit boundary
   editor.on_text_input("b");
   compare(editor, "ba", 1);
-  CHECK(editor.undo()); // only the "b" run
+  CHECK(editor.undo());
+  drain_history(editor); // only the "b" run
   compare(editor, "a", 0);
-  CHECK(editor.undo()); // the sealed "a" run is its own step
+  CHECK(editor.undo());
+  drain_history(editor); // the sealed "a" run is its own step
   compare(editor, "", 0);
 }
 
@@ -1776,8 +1817,10 @@ TEST_CASE("multi-cursor typing across an idle seal undoes as one step") {
   CHECK(editor.on_text_input("Z"));
   CHECK(doc.text_in_range(0, doc.byte_length()) == "XYZaa\nXYZbb");
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "aa\nbb");
   CHECK(editor.redo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "XYZaa\nXYZbb");
 }
 
@@ -1830,11 +1873,13 @@ TEST_CASE("redo replays a coalesced typing run after a save") {
   editor.on_text_input("de"); // continuation record (typing+)
   editor.mark_saved();
 
-  CHECK(editor.undo()); // the whole run, one step
+  CHECK(editor.undo());
+  drain_history(editor); // the whole run, one step
   CHECK(doc.byte_length() == 0);
   editor.mark_saved(); // C-x C-s on the undone state (the user's flow)
 
-  CHECK(editor.redo()); // must restore BOTH records, not just one
+  CHECK(editor.redo());
+  drain_history(editor); // must restore BOTH records, not just one
   CHECK(doc.text_in_range(0, doc.byte_length()) == "abcde");
 }
 
@@ -1919,9 +1964,11 @@ TEST_CASE("typing at the head, middle and end lands at every offset") {
   CHECK(doc.line_count() == shadow::lines(want));
 
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == text);
   CHECK(editor.cursor_count() == 1);
   CHECK(editor.redo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == want);
 }
 
@@ -1956,6 +2003,7 @@ TEST_CASE("backspace at the middle and end deletes the right bytes") {
   CHECK(doc.line_count() == shadow::lines(want));
 
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == text);
 }
 
@@ -1989,6 +2037,7 @@ TEST_CASE("newline at the middle and document end splits the right lines") {
   CHECK(doc.line_count() == shadow::lines(want));
 
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == text);
   CHECK(doc.line_count() == shadow::lines(text));
 }
@@ -2004,6 +2053,7 @@ TEST_CASE("UTF-8 backspace at the document end stays on char boundaries") {
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n编辑器末");
   CHECK(doc.line_count() == 2);
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == text);
 }
 
@@ -2044,8 +2094,10 @@ TEST_CASE("large file: middle and end edits undo and redo exactly") {
   CHECK(doc.text_in_range(0, doc.byte_length()) == want);
 
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == text);
   CHECK(editor.redo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == want);
 }
 
@@ -2122,6 +2174,7 @@ TEST_CASE("overlapping linewise selections type one union replacement") {
   CHECK(doc.text_in_range(0, doc.byte_length()) == "aaa\nbbb\nXddd\n");
   CHECK(editor.cursor_count() == 1);
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "aaa\nbbb\nccc\nddd\n");
 }
 
@@ -2156,9 +2209,11 @@ TEST_CASE("a mode switch ends the typing run across an idle seal") {
   editor.end_typing_run();                                    // mode switch
   editor.on_text_input("cd");
 
-  CHECK(editor.undo()); // only the second burst
+  CHECK(editor.undo());
+  drain_history(editor); // only the second burst
   CHECK(doc.text_in_range(0, doc.byte_length()) == "ab");
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()).empty());
 }
 
@@ -2252,7 +2307,8 @@ TEST_CASE("registers: large texts spill into payloads.bin") {
   CHECK(editor.register_text(2) == big);
   CHECK(editor.register_text(0) == big); // unnamed mirrors it
   CHECK(editor.paste_unnamed());
-  CHECK(editor.undo()); // the pasted insert unwinds
+  CHECK(editor.undo());
+  drain_history(editor); // the pasted insert unwinds
 }
 
 TEST_CASE("progressive paste: a huge register inserts across frames") {
@@ -2273,8 +2329,10 @@ TEST_CASE("progressive paste: a huge register inserts across frames") {
   while (editor.paste_active())
     editor.advance_paste(); // the frame loop's per-slice advance
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
-  CHECK(editor.undo()); // one undo step for the whole paste
+  CHECK(editor.undo());
+  drain_history(editor); // one undo step for the whole paste
   CHECK(editor.redo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
 }
 
@@ -2292,8 +2350,10 @@ TEST_CASE("streamed cut on a memory journal (deferred session)") {
   CHECK(editor.delete_selection());
   editor.wait_pending_edits();
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
   CHECK(editor.redo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n");
 }
 
@@ -2314,6 +2374,7 @@ TEST_CASE("streamed cut on a mapped document streams to the store") {
   editor.wait_pending_edits();
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n");
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == content);
 }
 
@@ -2330,6 +2391,7 @@ TEST_CASE("streamed cut past one segment (GiB scale)") {
   CHECK(editor.delete_selection());
   editor.wait_pending_edits();
   CHECK(editor.undo());
+  drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
 }
 
@@ -2474,8 +2536,10 @@ TEST_CASE("caret survives the giant cut/paste/undo flow") {
     editor.advance_paste();
   check_caret("after paste");
   CHECK(editor.undo());
+  drain_history(editor);
   check_caret("after undo");
   CHECK(editor.redo());
+  drain_history(editor);
   check_caret("after redo");
   CHECK(editor.move_doc_start());
   check_caret("after gg");

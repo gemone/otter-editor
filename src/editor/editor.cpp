@@ -1390,6 +1390,8 @@ std::optional<std::string> Editor::cut_selection() {
 // -- registers ---------------------------------------------------------------
 
 constexpr std::uint64_t kProgressive_paste_min = 1u << 20; // 1 MiB
+// Replays at or under this run synchronously (small edits stay instant).
+constexpr std::uint64_t kSmall_replay_bytes = 1u << 20;
 
 const history::Payload_ref kPending_ref{
     std::numeric_limits<std::uint64_t>::max(), 0};
@@ -2114,33 +2116,15 @@ void Editor::close_group(bool boundary) {
 }
 
 bool Editor::undo() {
-  if (history_activity_ && journal_)
-    journal_->set_replay_progress(
-        [this](std::uint64_t done, std::uint64_t total) {
-          history_activity_(
-              "Undo", total == 0 ? 100 : static_cast<int>(done * 100 / total));
-        });
-  struct Clear {
-    history::UndoJournal *journal;
-    ~Clear() {
-      if (journal != nullptr)
-        journal->set_replay_progress({});
-    }
-  } clear{journal_.get()};
-  if (has_pending_edit_job()) {
-    // H1: the document is ahead of the journal head while a job streams;
-    // undoing now would apply a txn against shifted offsets. Queue and
-    // execute after the drain (the first thing undo then does is undo
-    // the cut itself — what the user asked for).
+  if (history_replay_active() || has_pending_edit_job()) {
     queued_undo_ = true;
     return false;
   }
   close_group();
   if (!journal_ || !journal_->can_undo())
     return false;
-  // The idle WAL flush splits a typing run into adjacent records; every
-  // continuation is tagged "typing+". Undo walks back over the whole run
-  // so one keystroke pause never costs the user a second undo.
+  // The idle WAL flush splits a typing run into adjacent records; undo
+  // walks back over the whole run so one pause never costs two undos.
   std::uint64_t first = journal_->head_seq();
   auto info = journal_->entry(first);
   if (!info)
@@ -2154,67 +2138,111 @@ bool Editor::undo() {
     ++steps;
   }
   const std::size_t cursor_before = info->cursor_before;
-  for (std::size_t i = 0; i < steps; ++i) {
-    if (!journal_->undo(doc_))
-      return false;
+  auto chain = journal_->prepare_undo_chain(steps);
+  std::uint64_t total = 0;
+  std::deque<history::UndoJournal::Replay> replays(chain.begin(), chain.end());
+  for (const auto &replay : replays)
+    total += replay.total;
+  if (total <= kSmall_replay_bytes) {
+    for (auto &replay : replays) {
+      (void)journal_->apply_step(replay, doc_, UINT64_MAX);
+      journal_->commit(replay);
+    }
+    journal_->flush_buffers();
+    drop_extras();
+    if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
+      fprintf(stderr, "[undo-sync] steps=%zu cursor_before=%zu len=%zu\n",
+              steps, cursor_before, doc_.byte_length());
+      for (const auto &replay : replays)
+        for (const auto &c : replay.txn.changes)
+          fprintf(stderr, "  change off=%zu del=%zu ins=%zu\n", c.offset,
+                  history::slot_length(c.del_text),
+                  history::slot_length(c.ins_text));
+    }
+    place_cursor(primary().caret, doc_, cursor_before);
+    collapse(primary());
+    return true;
   }
-  journal_->flush_buffers(); // the head move is a user-visible state
-  drop_extras();
-  place_cursor(primary().caret, doc_, cursor_before);
-  collapse(primary());
+  history_replays_ = std::move(replays);
+  history_replay_redo_ = false;
+  history_cursor_before_ = cursor_before;
+  advance_history_replay();
   return true;
 }
 
 bool Editor::redo() {
-  if (history_activity_ && journal_)
-    journal_->set_replay_progress(
-        [this](std::uint64_t done, std::uint64_t total) {
-          history_activity_(
-              "Redo", total == 0 ? 100 : static_cast<int>(done * 100 / total));
-        });
-  struct Clear {
-    history::UndoJournal *journal;
-    ~Clear() {
-      if (journal != nullptr)
-        journal->set_replay_progress({});
-    }
-  } clear{journal_.get()};
-  if (has_pending_edit_job()) {
+  if (history_replay_active() || has_pending_edit_job()) {
     queued_redo_ = true;
     return false;
   }
   close_group();
   if (!journal_ || !journal_->can_redo())
     return false;
-  // Replay a coalesced typing run in one step. The redo frontier is the
-  // BACK of the journal's path; its first record is "typing", and every
-  // older entry of the same run is "typing+". Deriving the count from
-  // the journal (not a counter) keeps redo intact across a save.
-  std::size_t steps = 1;
-  const auto &path = journal_->redo_path();
-  if (!path.empty()) {
-    const auto nearest = journal_->entry(path.back());
-    if (nearest && (nearest->tag == "typing" || nearest->tag == "typing+")) {
-      for (std::size_t i = path.size() - 1; i > 0; --i) {
-        const auto older = journal_->entry(path[i - 1]);
-        if (!older || older->tag != "typing+")
-          break;
-        ++steps;
-      }
+  auto chain = journal_->prepare_redo_chain();
+  if (chain.empty())
+    return false;
+  std::uint64_t total = 0;
+  for (const auto &replay : chain)
+    total += replay.total;
+  std::deque<history::UndoJournal::Replay> replays(chain.begin(), chain.end());
+  const std::size_t cursor_after = replays.back().cursor_after;
+  if (total <= kSmall_replay_bytes) {
+    for (auto &replay : replays) {
+      (void)journal_->apply_step(replay, doc_, UINT64_MAX);
+      journal_->commit(replay);
+    }
+    journal_->flush_buffers();
+    drop_extras();
+    place_cursor(primary().caret, doc_, cursor_after);
+    collapse(primary());
+    return true;
+  }
+  history_replays_ = std::move(replays);
+  history_cursor_after_ = cursor_after;
+  history_replay_redo_ = true;
+  advance_history_replay();
+  return true;
+}
+
+int Editor::history_replay_percent() const {
+  if (history_replays_.empty())
+    return -1;
+  std::uint64_t total = 0;
+  std::uint64_t done = 0;
+  for (const auto &replay : history_replays_) {
+    total += replay.total;
+    done += replay.done;
+  }
+  return total == 0 ? 100 : static_cast<int>(done * 100 / total);
+}
+
+void Editor::advance_history_replay() {
+  if (history_replays_.empty())
+    return;
+  constexpr std::uint64_t kTick_budget = 4u << 20; // ~12 ms of work
+  std::uint64_t spent = 0;
+  while (!history_replays_.empty() && spent < kTick_budget) {
+    auto &replay = history_replays_.front();
+    const std::uint64_t before = replay.done;
+    const bool complete =
+        journal_->apply_step(replay, doc_, kTick_budget - spent);
+    spent += replay.done - before;
+    if (complete) {
+      journal_->commit(replay);
+      journal_->flush_buffers();
+      history_replays_.pop_front();
+      continue;
     }
   }
-  std::size_t done = 0;
-  while (done < steps && journal_->redo(doc_))
-    ++done;
-  if (done == 0)
-    return false;
-  journal_->flush_buffers();
-  const auto info = journal_->entry(journal_->head_seq());
+  if (!history_replays_.empty())
+    return;
+  // completion: the same post-steps a synchronous undo runs
   drop_extras();
-  place_cursor(primary().caret, doc_,
-               info ? info->cursor_after : doc_.byte_length());
+  if (history_replay_redo_)
+    place_cursor(primary().caret, doc_, history_cursor_after_);
+  else
+    place_cursor(primary().caret, doc_, history_cursor_before_);
   collapse(primary());
-  return true;
 }
 
 // -- helpers -----------------------------------------------------------------

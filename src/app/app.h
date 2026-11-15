@@ -633,9 +633,6 @@ private:
                   std::string_view owner_panel = {});
   // Run a command: execute + post-hooks (pending consistency, view).
   void execute(command::CommandId id);
-  // Crash-safe replay progress: paints text + presents with NO document or
-  // viewport reads (mid-replay state is inconsistent by construction).
-  void draw_history_overlay(std::string_view label, int pct);
   // The keymap a pending sequence lives in (nullptr = stale source).
   keymap::Keymap *pending_keymap();
   // The live layer a recorded pending owner re-resolves to, or nullptr when

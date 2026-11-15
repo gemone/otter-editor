@@ -580,6 +580,208 @@ Result<void> UndoJournal::append_head_move(std::uint64_t from,
   return append(record);
 }
 
+std::optional<UndoJournal::Replay> UndoJournal::prepare_undo() const {
+  if (!can_undo())
+    return std::nullopt;
+  const auto it = tree_.find(head_seq_);
+  Replay replay;
+  replay.from = head_seq_;
+  replay.target = it->second.parent_seq;
+  replay.redo = false;
+  replay.txn = it->second.txn; // copy: the tree entry stays untouched
+  replay.cursor_after = it->second.txn.cursor_after;
+  for (const Change &c : replay.txn.changes)
+    replay.total += slot_length(c.del_text) + slot_length(c.ins_text);
+  return replay;
+}
+
+std::vector<UndoJournal::Replay>
+UndoJournal::prepare_undo_chain(std::size_t steps) const {
+  std::vector<Replay> chain;
+  std::uint64_t seq = head_seq_;
+  for (std::size_t i = 0; i < steps; ++i) {
+    const auto it = tree_.find(seq);
+    if (it == tree_.end())
+      break;
+    Replay replay;
+    replay.from = seq;
+    replay.target = it->second.parent_seq;
+    replay.redo = false;
+    replay.txn = it->second.txn;
+    replay.cursor_after = it->second.txn.cursor_after;
+    for (const Change &c : replay.txn.changes)
+      replay.total += slot_length(c.del_text) + slot_length(c.ins_text);
+    chain.push_back(std::move(replay));
+    seq = it->second.parent_seq;
+  }
+  return chain;
+}
+
+std::vector<UndoJournal::Replay> UndoJournal::prepare_redo_chain() const {
+  std::vector<Replay> chain;
+  for (auto it = redo_path_.rbegin(); it != redo_path_.rend(); ++it) {
+    const auto entry = tree_.find(*it);
+    if (entry == tree_.end())
+      break;
+    const std::string &tag = entry->second.txn.tag;
+    const bool typing = tag == "typing" || tag == "typing+";
+    if (!chain.empty() && tag != "typing+")
+      break; // the run ends at the first non-continuation
+    Replay replay;
+    replay.from = head_seq_; // unused for redo ordering; commit updates
+    replay.target = *it;
+    replay.redo = true;
+    replay.txn = entry->second.txn;
+    replay.cursor_after = entry->second.txn.cursor_after;
+    for (const Change &c : replay.txn.changes)
+      replay.total += slot_length(c.del_text) + slot_length(c.ins_text);
+    chain.push_back(std::move(replay));
+    if (!typing)
+      break;
+  }
+  return chain;
+}
+
+std::optional<UndoJournal::Replay> UndoJournal::prepare_redo() const {
+  if (!can_redo())
+    return std::nullopt;
+  const std::uint64_t target = redo_path_.back();
+  const auto it = tree_.find(target);
+  Replay replay;
+  replay.from = head_seq_;
+  replay.target = target;
+  replay.redo = true;
+  replay.txn = it->second.txn;
+  replay.cursor_after = it->second.txn.cursor_after;
+  for (const Change &c : replay.txn.changes)
+    replay.total += slot_length(c.del_text) + slot_length(c.ins_text);
+  return replay;
+}
+
+bool UndoJournal::apply_step(Replay &replay, document::Document &doc,
+                             std::uint64_t budget) {
+  const auto count_cp = [](std::string_view text) {
+    std::size_t chars = 0;
+    for (const char c : text)
+      if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
+        ++chars;
+    return chars;
+  };
+  std::uint64_t spent = 0;
+  const std::size_t n = replay.txn.changes.size();
+  while (replay.change < n && spent < budget) {
+    // Application order: forward for redo, backwards for undo. Each change
+    // erases its "removal" side at the offset, then inserts the other side
+    // at the same offset (the same order the whole-transaction apply uses).
+    const std::size_t idx = replay.redo ? replay.change : n - 1 - replay.change;
+    const Change &change = replay.txn.changes[idx];
+    const Text_slot &erase_slot =
+        replay.redo ? change.del_text : change.ins_text;
+    const Text_slot &insert_slot =
+        replay.redo ? change.ins_text : change.del_text;
+    const std::uint64_t erase_len = slot_length(erase_slot);
+    const std::uint64_t insert_len = slot_length(insert_slot);
+    if (replay.within < erase_len) {
+      // bounded sub-erases keep every tick a consistent state
+      const std::uint64_t take = std::min<std::uint64_t>(
+          erase_len - replay.within,
+          std::min<std::uint64_t>(budget - spent, 1u << 20));
+      // each sub-erase removes from the SAME point (the remaining bytes
+      // of the range shift down by `within`)
+      doc.erase(change.offset, static_cast<std::size_t>(take));
+      replay.within += take;
+      replay.done += take;
+      spent += take;
+      continue;
+    }
+    if (replay.within < erase_len + insert_len) {
+      const std::uint64_t offset_in_side = replay.within - erase_len;
+      const std::size_t at =
+          change.offset + static_cast<std::size_t>(offset_in_side);
+      std::uint64_t take;
+      std::string_view chunk;
+      const std::string *text = inline_text(insert_slot);
+      if (text != nullptr) {
+        take = std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(text->size()) - offset_in_side,
+            budget - spent);
+        chunk = std::string_view(*text).substr(
+            static_cast<std::size_t>(offset_in_side),
+            static_cast<std::size_t>(take));
+      } else {
+        const Payload_ref &ref = *payload_of(insert_slot);
+        take = std::min<std::uint64_t>(ref.length - offset_in_side,
+                                       budget - spent);
+        std::string window;
+        (void)store_.read_bytes(ref.offset + offset_in_side, take,
+                                [&](std::string_view piece) {
+                                  window += piece;
+                                  return true;
+                                });
+        chunk = window;
+        if (!replay.positioned) {
+          const auto pos = doc.offset_to_line_col(at);
+          replay.line = pos.first;
+          replay.col = pos.second;
+          replay.positioned = true;
+        }
+        doc.insert(at, chunk, static_cast<std::size_t>(replay.line),
+                   static_cast<std::size_t>(replay.col));
+        const auto nl = static_cast<std::uint64_t>(
+            std::count(chunk.begin(), chunk.end(), '\n'));
+        if (nl == 0) {
+          replay.col += count_cp(chunk);
+        } else {
+          replay.line += nl;
+          replay.col = count_cp(
+              chunk.substr(static_cast<std::size_t>(chunk.rfind('\n') + 1)));
+        }
+        replay.within += take;
+        replay.done += take;
+        spent += take;
+        continue;
+      }
+      if (!replay.positioned) {
+        const auto pos = doc.offset_to_line_col(at);
+        replay.line = pos.first;
+        replay.col = pos.second;
+        replay.positioned = true;
+      }
+      doc.insert(at, chunk, static_cast<std::size_t>(replay.line),
+                 static_cast<std::size_t>(replay.col));
+      const auto nl = static_cast<std::uint64_t>(
+          std::count(chunk.begin(), chunk.end(), '\n'));
+      if (nl == 0) {
+        replay.col += count_cp(chunk);
+      } else {
+        replay.line += nl;
+        replay.col = count_cp(
+            chunk.substr(static_cast<std::size_t>(chunk.rfind('\n') + 1)));
+      }
+      replay.within += take;
+      replay.done += take;
+      spent += take;
+      continue;
+    }
+    ++replay.change;
+    replay.within = 0;
+    replay.positioned = false;
+  }
+  return replay.change >= n;
+}
+
+void UndoJournal::commit(Replay &replay) {
+  if (!replay.redo) {
+    redo_path_.push_back(replay.from);
+    head_seq_ = replay.target;
+    (void)append_head_move(replay.from, replay.target);
+    return;
+  }
+  head_seq_ = replay.target;
+  redo_path_.pop_back();
+  (void)append_head_move(replay.from, replay.target);
+}
+
 bool UndoJournal::undo(document::Document &doc) {
   if (!can_undo())
     return false;

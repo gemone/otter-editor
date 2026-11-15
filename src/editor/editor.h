@@ -23,6 +23,7 @@
 #include "history/anchor.h"
 #include "history/error.h"
 #include "history/transaction.h"
+#include "history/undo_journal.h"
 
 namespace otter::log {
 class Logger;
@@ -524,12 +525,15 @@ public:
     journal_payload_cache_bytes_ = bytes;
   }
 
-  // Long undo/redo replays report progress here (the App draws it). The
-  // callback runs on the UI thread from inside the replay: draw only.
-  using History_activity = std::function<void(std::string_view, int)>;
-  void set_history_activity(History_activity fn) {
-    history_activity_ = std::move(fn);
-  }
+  // -- progressive undo/redo (the paste's idle-slot flow, reused) --------
+  // A large replay becomes a queued job: advance_history_replay() moves a
+  // bounded byte budget per idle tick (each tick leaves a consistent
+  // document, so normal frames render between ticks), input queues while
+  // it runs, and the head commits once the last step lands.
+  bool history_replay_active() const { return !history_replays_.empty(); }
+  int history_replay_percent() const;
+  bool history_replay_redo() const { return history_replay_redo_; }
+  void advance_history_replay();
 
   // -- background streaming (huge deletes/cuts, big yanks) ------------------
   // A doomed byte range whose bytes stream to the payload store behind a
@@ -576,7 +580,11 @@ public:
   // Blocks until every pending job drained (tests, quit-forget paths).
   void wait_pending_edits();
   std::unique_ptr<history::UndoJournal> journal_;
-  History_activity history_activity_;
+  // Progressive undo/redo: one resumable replay per typing-run step.
+  std::deque<history::UndoJournal::Replay> history_replays_;
+  bool history_replay_redo_ = false;
+  std::size_t history_cursor_before_ = 0;
+  std::size_t history_cursor_after_ = 0;
   // The payload-cache budget handed to journals opened later.
   std::size_t journal_payload_cache_bytes_ = 32u << 20;
   // Background streaming jobs; only the front one runs its thread. Records

@@ -483,12 +483,6 @@ int startup_failed(const sdl::Error &error) {
 int App::run() {
   if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
     fprintf(stderr, "[run] enter\n");
-  // Long undo/redo replays draw their progress from inside the replay.
-  editor_.set_history_activity([this](std::string_view label, int pct) {
-    // text-only overlay: mid-replay the document is inconsistent, so a
-    // full frame's doc/viewport reads would touch invalid state
-    draw_history_overlay(label, pct);
-  });
   if (sdl_startup_error_)
     return startup_failed(*sdl_startup_error_);
   load_linear_history();
@@ -682,6 +676,9 @@ int App::run() {
       if (editor_.paste_active()) {
         editor_.advance_paste();
         dirty = true;
+      } else if (editor_.history_replay_active()) {
+        editor_.advance_history_replay();
+        dirty = true; // real frames render between ticks
       } else if (!paste_queue_.empty() && !editor_.has_pending_edit_job()) {
         if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
           const auto &reg = editor_.unnamed_register();
@@ -2163,7 +2160,9 @@ bool App::service_save() {
     static_cast<void>(emit_script_hook("on_save", path));
     static_cast<void>(emit_script_hook("on_after_save", path));
   }
-  if (quit_after_save_ && !save_ && !editor_.has_pending_edit_job()) {
+  if (quit_after_save_ && !save_ && !editor_.has_pending_edit_job() &&
+      !editor_.paste_active() && !editor_.history_replay_active() &&
+      paste_queue_.empty()) {
     quit_after_save_ = false;
     if (quit_forget_after_save_) {
       quit_forget_after_save_ = false;
@@ -2306,18 +2305,6 @@ void App::clear_preedit() {
   preedit_.clear();
   preedit_cursor_ = 0;
   preedit_sel_end_ = 0;
-}
-
-void App::draw_history_overlay(std::string_view label, int pct) {
-  backend_->clear({30, 30, 30, 255});
-  const std::string text =
-      std::string(label) + "ing... " + std::to_string(pct) + "%";
-  const float width = backend_->measure_text(text);
-  const auto [win_w, win_h] = window_->size();
-  backend_->draw_text((static_cast<float>(win_w) - width) / 2.0f,
-                      static_cast<float>(win_h) / 2.0f, text,
-                      {220, 220, 220, 255});
-  backend_->present();
 }
 
 void App::draw() {
@@ -4689,7 +4676,7 @@ void App::setup_keymap() {
   add_command(
       "quit_forget", "Quit now, discarding unsaved changes", "app", [this] {
         if (editor_.has_pending_edit_job() || editor_.paste_active() ||
-            !paste_queue_.empty()) {
+            editor_.history_replay_active() || !paste_queue_.empty()) {
           // the streaming edits (and a queued paste) must finish first:
           // discarding now would strand the worker mid-write
           quit_after_save_ = true;
@@ -5375,8 +5362,8 @@ void App::execute(command::CommandId id) {
     paste_queue_.push_back(last_key_);
     return;
   }
-  if (editor_.paste_active() && gate_cmd != nullptr &&
-      !is_paste_live_command(gate_cmd->name)) {
+  if ((editor_.paste_active() || editor_.history_replay_active()) &&
+      gate_cmd != nullptr && !is_paste_live_command(gate_cmd->name)) {
     for (const key::Key &k : pending_seq_)
       paste_queue_.push_back(k);
     pending_seq_.clear();
@@ -5823,7 +5810,7 @@ void App::request_quit() {
     return;
   }
   if (editor_.has_pending_edit_job() || editor_.paste_active() ||
-      !paste_queue_.empty()) {
+      editor_.history_replay_active() || !paste_queue_.empty()) {
     quit_after_save_ = true; // reuses the same finish-then-retry hook
     status_notice_ = "Finishing the edit... will quit when it drains";
     return;

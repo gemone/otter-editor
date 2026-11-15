@@ -2523,3 +2523,29 @@ TEST_CASE("mid-paste motion keeps the user's caret") {
           editor.cursor().char_col());
   CHECK(editor.cursor().line() == 1);
 }
+
+TEST_CASE("G without a completed index never scans") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return; // opt-in
+  std::string content;
+  for (std::size_t i = 0; i < (1100u << 20) / 65; ++i)
+    content +=
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_g_bounded.txt", content);
+  Document doc;
+  doc.open_mapped(blob.file, 64 * 1024);
+  REQUIRE(doc.streaming());
+  Editor editor(doc);
+  // no poll calls: the background scan never ran, the index is incomplete
+  REQUIRE_FALSE(doc.line_index_complete());
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(editor.move_doc_end());
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  fprintf(stderr, "[G-bounded] %lld ms, line=%zu\n",
+          (static_cast<long long>(ms)), editor.cursor().line());
+  CHECK(ms < 200);
+  CHECK(editor.cursor().line() + 1 == doc.known_line_count());
+}

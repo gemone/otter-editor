@@ -1103,6 +1103,22 @@ bool Editor::move_doc_start(bool extend) {
 
 bool Editor::move_doc_end(bool extend) {
   close_group();
+  if (!doc_.line_index_complete()) {
+    // The index is still scanning (an edit storm interrupted it): jump to
+    // the last line confirmed so far — the user's own rule, "go to the
+    // line count known at load". Converting the true document end here
+    // would force a synchronous scan of the unscanned remainder on the UI
+    // thread (the sampled for_each_span stall).
+    const std::size_t line = doc_.known_line_count() - 1;
+    for (Selection &sel : selections_) {
+      begin_move(sel, extend);
+      sel.caret.set(line, 0);
+      sel.desired_col = Selection::npos;
+      if (!sel.selecting)
+        sel.anchor = sel.caret;
+    }
+    return true;
+  }
   for (Selection &sel : selections_)
     move_to(sel, doc_.byte_length(), extend);
   return true;

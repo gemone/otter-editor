@@ -608,6 +608,9 @@ private:
   // rasterizer cannot afford a full window at that rate — the badge and
   // the view update at ~10 fps while the queue gets the freed time.
   std::chrono::steady_clock::time_point last_bulk_draw_{};
+  // Shape maintenance throttle: its depth probe walks every node, so it
+  // must never run per idle tick (a replay's 1 MiB sub-edits re-arm it).
+  std::chrono::steady_clock::time_point last_shape_check_{};
   key::Key last_key_;
   std::vector<key::Key> pending_seq_;
   // True while an unmatched printable's text_input lands in the document

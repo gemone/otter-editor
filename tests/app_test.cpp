@@ -6043,8 +6043,14 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g', /*shift=*/true); // G after the paste
-  push_undo();                                   // undo the paste (progressive)
-  push_undo();                                   // undo the cut (progressive)
+  push_undo(); // undo the paste (progressive)
+  push_undo(); // undo the cut (progressive)
+  // motions DURING the replays (the reported freeze: G mid-undo)
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('g');
+  otter::sdl::push_raw_key('g', /*shift=*/true);
+  otter::sdl::push_raw_key('j');
+  otter::sdl::push_raw_key('j');
   // default: keep the user's file untouched; OTTER_BIG_SAVE saves the
   // result back (for the byte-exact end-to-end data check)
   if (std::getenv("OTTER_BIG_SAVE") != nullptr)

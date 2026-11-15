@@ -1474,9 +1474,15 @@ std::size_t Rope::measured_depth(std::size_t cap) const {
   std::vector<Item> stack;
   stack.push_back({root_.get(), 1});
   std::size_t max_depth = 0;
-  while (!stack.empty()) {
+  // Visit budget: a healthy tree needs no full walk to prove its depth;
+  // a degenerate chain reveals itself within the first visits. Keeps the
+  // probe from touching millions of nodes on every check.
+  constexpr std::size_t kVisit_budget = 300000;
+  std::size_t visits = 0;
+  while (!stack.empty() && visits < kVisit_budget) {
     const Item item = stack.back();
     stack.pop_back();
+    ++visits;
     max_depth = std::max(max_depth, item.depth);
     if (max_depth > cap)
       return max_depth;

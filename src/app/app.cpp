@@ -670,9 +670,15 @@ int App::run() {
     // Queue work runs ONLY in idle time: no event was waiting, so the
     // user's input (handled above) never sits behind a paste slice.
     if (!quit_requested_ && !waiting) {
-      // Idle shape maintenance: a big edit flags the rope; the probe is
-      // O(1) until flagged and the rebuild runs here, never mid-input.
-      doc_.maintain_shape();
+      // Idle shape maintenance: a big edit flags the rope; the probe
+      // walks every node when flagged, so it is throttled and never runs
+      // during bulk replays (their 1 MiB sub-edits re-arm the flag每 tick).
+      const auto shape_now = std::chrono::steady_clock::now();
+      if (!editor_.paste_active() && !editor_.history_replay_active() &&
+          shape_now - last_shape_check_ >= std::chrono::seconds(5)) {
+        last_shape_check_ = shape_now;
+        doc_.maintain_shape();
+      }
       if (editor_.paste_active()) {
         editor_.advance_paste();
         dirty = true;

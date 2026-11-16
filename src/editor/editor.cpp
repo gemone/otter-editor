@@ -1,6 +1,7 @@
 #include "editor/editor.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdio>
@@ -1702,8 +1703,13 @@ void Editor::advance_paste() {
     std::size_t total_chars = 0;
     std::size_t tail_chars = 0;
     if (piece.is_payload) {
-      const auto mapping = journal_ ? journal_->payload_mapping() : nullptr;
-      if (mapping) {
+      std::shared_ptr<const platform::Mapped_file> mapping;
+      if (journal_ != nullptr) {
+        const auto mapped = journal_->payload_mapping();
+        if (mapped)
+          mapping = *mapped;
+      }
+      if (mapping != nullptr) {
         const document::Document::Mapped_scan info =
             document::Document::scan_mapped(
                 *mapping, piece.ref.offset + piece.source_offset, piece.take);

@@ -20,6 +20,7 @@
 
 #include "document/document.h"
 #include "editor/chunk_queue.h"
+#include "editor/rate_limiter.h"
 #include "history/anchor.h"
 #include "history/error.h"
 #include "history/transaction.h"

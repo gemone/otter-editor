@@ -75,11 +75,13 @@ public:
   std::uint64_t size() const { return size_; }
 
   // Read-only mapping of the store's bytes (cached; re-mapped when appends
-  // outgrow it). The undo/redo replay inserts payload ranges as MAPPED rope
-  // leaves through this, so rebuilding a cut range never materializes it.
-  // Null when no file is open. The mapping stays valid across close() and
-  // a rename (the inode survives); a cross-device move re-maps.
-  std::shared_ptr<const platform::Mapped_file> mapping() const;
+  // outgrow it). The undo/redo replay and the paste splice payload ranges
+  // in as MAPPED rope leaves through it, so a rebuilt cut range never
+  // materializes. A store with NO file maps as a successful null mapping; a
+  // file that cannot be mapped reports the I/O error (the class's Result
+  // convention). The mapping stays valid across close() and a rename (the
+  // inode survives); a cross-device move re-maps.
+  Result<std::shared_ptr<const platform::Mapped_file>> mapping() const;
   // True while the store has an open stream.
   bool opened() const { return file_ != nullptr; }
 

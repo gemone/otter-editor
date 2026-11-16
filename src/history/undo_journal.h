@@ -210,7 +210,8 @@ public:
   // Zero-copy reads: a read-only mapping of the payload store (see
   // Payload_store::mapping). The replay and the progressive paste splice
   // payload ranges into the document as mapped leaves through this.
-  std::shared_ptr<const platform::Mapped_file> payload_mapping() const {
+  Result<std::shared_ptr<const platform::Mapped_file>>
+  payload_mapping() const {
     return store_.mapping();
   }
   // Push buffered records to the OS without fsync. Appends batch on a

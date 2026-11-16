@@ -320,15 +320,17 @@ Result<bool> Payload_store::read_bytes(
   return true;
 }
 
-std::shared_ptr<const platform::Mapped_file> Payload_store::mapping() const {
+Result<std::shared_ptr<const platform::Mapped_file>>
+Payload_store::mapping() const {
   const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ == nullptr || path_.empty())
-    return nullptr;
+    return std::shared_ptr<const platform::Mapped_file>{}; // no store file
   if (map_ && map_size_ == size_)
     return map_;
   auto opened = platform::Mapped_file::open(path_);
   if (!opened)
-    return nullptr;
+    return std::unexpected(Error{Error_code::io, path_,
+                                 platform::message(opened.error())});
   map_ = std::make_shared<const platform::Mapped_file>(std::move(*opened));
   map_size_ = size_;
   return map_;

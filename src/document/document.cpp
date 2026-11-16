@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -139,13 +140,13 @@ std::size_t count_newlines(std::string_view text) {
   return static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
 }
 
-// Offset in `text` just past its last '\n' (kNo_pos when it has none), and
+// Offset in `text` just past its last '\n' (core::bit_npos when it has none), and
 // the newline count up to that offset. The line index keeps this position
 // as a checkpoint so a paste cannot leave one huge checkpoint-less gap.
 std::pair<std::size_t, std::size_t> last_line_start(std::string_view text) {
   const std::size_t nl = text.rfind('\n');
   if (nl == std::string_view::npos)
-    return {static_cast<std::size_t>(-1), 0};
+    return {core::bit_npos, 0};
   const std::string_view upto = text.substr(0, nl + 1);
   return {nl + 1, count_newlines(upto)};
 }
@@ -1364,7 +1365,7 @@ struct Document::LineIndex {
   //
   // `line_at` is the line number of `byte_offset` (the caller knows it;
   // computing it here would rescan). `last_start` is the offset in the
-  // inserted text just past its last '\n' (kNo_pos when it has none) and
+  // inserted text just past its last '\n' (core::bit_npos when it has none) and
   // `lines_before_last` the newline count up to it. When present, that
   // line start lands in the index: a big paste — at the frontier OR in
   // the middle of the document — would otherwise leave one giant
@@ -1373,10 +1374,26 @@ struct Document::LineIndex {
   // append that does not end with '\n' leaves the frontier inside a line,
   // and a mid-line checkpoint made line_start return it as a line start
   // (wrong line_at; with repeated appends, whole-prefix scans).
-  void note_insert(std::size_t byte_offset, std::size_t new_len,
-                   std::size_t newlines, std::size_t line_at,
-                   std::size_t last_start, std::size_t lines_before_last) {
-    static constexpr std::size_t kNo_pos = static_cast<std::size_t>(-1);
+  // One insert's index bookkeeping. `line_at` is the insert point's line
+  // number; `last_start`/`lines_before_last` describe the last line start
+  // INSIDE the inserted text (bit_npos when it has none) — that line start
+  // becomes the checkpoint that keeps a big paste from leaving a
+  // checkpoint-less gap.
+  struct Insert_info {
+    std::size_t byte_offset = 0;
+    std::size_t new_len = 0;
+    std::size_t newlines = 0;
+    std::size_t line_at = 0;
+    std::size_t last_start = core::bit_npos;
+    std::size_t lines_before_last = 0;
+  };
+  void note_insert(const Insert_info &info) {
+    const std::size_t byte_offset = info.byte_offset;
+    const std::size_t new_len = info.new_len;
+    const std::size_t newlines = info.newlines;
+    const std::size_t line_at = info.line_at;
+    const std::size_t last_start = info.last_start;
+    const std::size_t lines_before_last = info.lines_before_last;
     auto first = std::upper_bound(
         checkpoints.begin(), checkpoints.end(), byte_offset,
         [](std::size_t byte, const Checkpoint &c) { return byte < c.byte; });
@@ -1388,7 +1405,8 @@ struct Document::LineIndex {
     // their own checkpoints in frontier order, so one ahead of it would
     // leave the vector unsorted (an insert past the scanned prefix — the
     // frontier has not seen those bytes yet).
-    if (last_start != kNo_pos && (complete || byte_offset <= scanned_byte)) {
+    if (last_start != core::bit_npos &&
+        (complete || byte_offset <= scanned_byte)) {
       const Checkpoint cp{line_at + lines_before_last,
                           byte_offset + last_start};
       auto at = std::upper_bound(
@@ -1783,8 +1801,8 @@ void Document::insert(std::size_t byte_offset, std::string_view text) {
   // the line number of the inserted line start without rescans.
   const auto start = line_index_->line_col(rope_, byte_offset, backing_.get());
   rope_.insert(byte_offset, text);
-  line_index_->note_insert(byte_offset, text.size(), newlines, start.first,
-                           last_start, lines_before_last);
+  line_index_->note_insert({byte_offset, text.size(), newlines, start.first,
+                            last_start, lines_before_last});
   ++edit_generation_;
   mapping_pristine_ = false;
   request_stop_background_scan();
@@ -1804,8 +1822,9 @@ void Document::insert(std::size_t byte_offset, std::string_view text,
     return;
   }
   const auto [last_start, lines_before_last] = last_line_start(text);
-  line_index_->note_insert(byte_offset, text.size(), newlines, line,
-                           last_start, lines_before_last);
+  line_index_->note_insert(
+      {byte_offset, text.size(), newlines, line, last_start,
+       lines_before_last});
   ++edit_generation_;
   mapping_pristine_ = false;
   request_stop_background_scan();
@@ -1852,8 +1871,8 @@ void Document::insert_mapped(
     on_insert(byte_offset, length, info.newlines);
     return;
   }
-  line_index_->note_insert(byte_offset, length, info.newlines, line,
-                           info.last_start, info.lines_before_last);
+  line_index_->note_insert({byte_offset, length, info.newlines, line,
+                            info.last_start, info.lines_before_last});
   ++edit_generation_;
   mapping_pristine_ = false;
   request_stop_background_scan();

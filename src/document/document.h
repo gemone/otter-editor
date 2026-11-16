@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "core/primitives.h"
+
 namespace otter::platform {
 class Mapped_file;
 }
@@ -207,7 +209,7 @@ public:
     std::size_t chars = 0;
     // Offset just past the range's last '\n' (npos when none) and the
     // newline count up to it — the line index's checkpoint needs both.
-    std::size_t last_start = static_cast<std::size_t>(-1);
+    std::size_t last_start = core::bit_npos;
     std::size_t lines_before_last = 0;
     // Characters after the last newline (the caret column that follows).
     std::size_t chars_after_last = 0;

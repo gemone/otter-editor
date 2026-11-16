@@ -11,6 +11,7 @@
 #include "lsp/features.h"
 #include "lsp/position.h"
 #include "platform/config.h"
+#include "platform/heap.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
 #include "render/render.h"
@@ -24,9 +25,6 @@
 #include "ui/placeholder_view.h"
 #include <cstdio>
 #include <cstdlib>
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -2115,35 +2113,30 @@ bool App::start_save(const std::string &path, bool save_as) {
   return true;
 }
 
-void App::trim_heap() {
-#if defined(__GLIBC__)
-  malloc_trim(0);
-#endif
-}
+void App::trim_heap() { platform::trim_heap(); }
 
 void App::debug_memory_dump(const char *when) const {
   if (std::getenv("OTTER_DEBUG_MEM") == nullptr)
     return;
   std::size_t rss_kb = 0;
-  if (std::FILE *f = std::fopen("/proc/self/statm", "r")) {
+  if (FILE *f = fopen("/proc/self/statm", "r")) {
     long total_pages = 0;
     long resident = 0;
-    if (std::fscanf(f, "%ld %ld", &total_pages, &resident) == 2)
+    if (fscanf(f, "%ld %ld", &total_pages, &resident) == 2)
       rss_kb = static_cast<std::size_t>(resident) * 4; // 4 KiB pages
-    std::fclose(f);
+    fclose(f);
   }
-#if defined(__GLIBC__)
-  const struct mallinfo2 mi = mallinfo2();
-  std::fprintf(stderr,
-               "[mem] %s rss=%.1fMiB inuse=%.1fMiB arena=%.1fMiB mmap=%.1fMiB "
-               "%s\n",
-               when, rss_kb / 1024.0, mi.uordblks / 1048576.0,
-               (mi.arena + mi.hblkhd) / 1048576.0, mi.hblkhd / 1048576.0,
-               editor_.debug_memory().c_str());
-#else
-  std::fprintf(stderr, "[mem] %s rss=%.1fMiB allocator=n/a %s\n", when,
-               rss_kb / 1024.0, editor_.debug_memory().c_str());
-#endif
+  const platform::Allocator_stats alloc = platform::allocator_stats();
+  if (alloc.known)
+    fprintf(stderr,
+            "[mem] %s rss=%.1fMiB inuse=%.1fMiB arena=%.1fMiB mmap=%.1fMiB "
+            "%s\n",
+            when, rss_kb / 1024.0, alloc.in_use / 1048576.0,
+            alloc.arena / 1048576.0, alloc.mmapped / 1048576.0,
+            editor_.debug_memory().c_str());
+  else
+    fprintf(stderr, "[mem] %s rss=%.1fMiB allocator=n/a %s\n", when,
+            rss_kb / 1024.0, editor_.debug_memory().c_str());
 }
 
 bool App::service_save() {

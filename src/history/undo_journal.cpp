@@ -716,7 +716,9 @@ bool UndoJournal::apply_step(Replay &replay, document::Document &doc,
         // path read the bytes into a string first, which is why undoing a
         // 2 GiB cut materialized 2 GiB of heap text (4.5M leaves, ~1.7 GiB
         // of nodes on top).
-        if (const auto mapping = store_.mapping()) {
+        const auto mapped = store_.mapping();
+        if (mapped && *mapped != nullptr) {
+          const auto &mapping = *mapped;
           if (!replay.positioned) {
             const auto pos = doc.offset_to_line_col(at);
             replay.line = pos.first;

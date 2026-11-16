@@ -80,6 +80,12 @@ public:
 
   // For Write
   void insert(std::size_t byte_offset, std::string_view text);
+  // Splice [file_offset, +length) of another mapped file in as mapped
+  // leaves (zero copy). The undo/redo replay rebuilds a cut range by
+  // mapping payloads.bin instead of materializing gigabytes of heap text.
+  void insert_mapped(std::size_t byte_offset,
+                     const std::shared_ptr<const platform::Mapped_file> &file,
+                     std::uint64_t file_offset, std::size_t length);
   void erase(std::size_t byte_offset, std::size_t byte_len);
 
   // search
@@ -134,6 +140,19 @@ public:
   // Diagnostics (bench/tests): read-only leaves backed by the mapping.
   std::size_t mapped_leaf_count() const;
 
+  // Debug: one walk over the tree for memory reports (OTTER_DEBUG_MEM).
+  struct Stats {
+    std::size_t nodes = 0;
+    std::size_t max_depth = 0;
+    std::size_t mapped_leaves = 0;
+    std::size_t heap_leaves = 0;
+    std::uint64_t mapped_bytes = 0;
+    std::uint64_t heap_bytes = 0;      // live characters in heap leaves
+    std::uint64_t heap_capacity = 0;   // their std::string capacity
+    std::uint64_t max_leaf_bytes = 0;  // largest leaf (mapped or heap)
+  };
+  Stats stats() const;
+
 private:
   // Fill lazily-unknown mapped-leaf line/char counts (const cache).
   void ensure_counts(const RopeNode &node) const;
@@ -146,6 +165,10 @@ private:
 
   std::vector<std::unique_ptr<RopeNode>>
   insert_into(RopeNode &node, std::size_t byte_offset, std::string_view text);
+  std::vector<std::unique_ptr<RopeNode>> insert_mapped_into(
+      RopeNode &node, std::size_t byte_offset,
+      const std::shared_ptr<const platform::Mapped_file> &file,
+      std::uint64_t file_offset, std::size_t length);
   void erase_from(RopeNode &node, std::size_t byte_offset,
                   std::size_t byte_len);
 
@@ -177,6 +200,28 @@ public:
   // bulk insertions on huge lines).
   void insert(std::size_t byte_offset, std::string_view text, std::size_t line,
               std::size_t col);
+  // Mapped-range statistics in ONE pass, no copies: the newline count (what
+  // the line index books) and the caret tracking the replay applies.
+  struct Mapped_scan {
+    std::size_t newlines = 0;
+    std::size_t chars = 0;
+    // Offset just past the range's last '\n' (npos when none) and the
+    // newline count up to it — the line index's checkpoint needs both.
+    std::size_t last_start = static_cast<std::size_t>(-1);
+    std::size_t lines_before_last = 0;
+    // Characters after the last newline (the caret column that follows).
+    std::size_t chars_after_last = 0;
+  };
+  static Mapped_scan scan_mapped(const platform::Mapped_file &file,
+                                 std::uint64_t offset, std::size_t length);
+  // Insert [file_offset, +length) of `file` as MAPPED leaves (zero copy;
+  // the bytes are never materialized). `line`/`col` is the insert point's
+  // position, `info` its scan_mapped result.
+  void insert_mapped(std::size_t byte_offset,
+                     const std::shared_ptr<const platform::Mapped_file> &file,
+                     std::uint64_t file_offset, std::size_t length,
+                     std::size_t line, std::size_t col,
+                     const Mapped_scan &info);
 
   // Idle shape maintenance passthrough (see Rope::maintain_shape).
   void maintain_shape() { rope_.maintain_shape(); }
@@ -257,6 +302,13 @@ public:
   std::pair<std::size_t, std::size_t> tail_line_col() const;
   bool line_index_complete() const;
   std::size_t line_index_scanned_bytes() const;
+  // Debug/verification: how many checkpoints the sparse index holds.
+  std::size_t line_index_checkpoint_count() const;
+  // Debug/verification: rescans the whole document and checks every line
+  // index invariant (checkpoints sit on true line starts with the right
+  // line numbers; the frontier's line is the newline count before it;
+  // a complete index sits at EOF). O(n) — tests only.
+  bool line_index_consistent() const;
 
   // Zero-copy span walk / stable view (tree-sitter input, streaming save).
   void for_each_span(
@@ -266,6 +318,7 @@ public:
   void drop_cache(std::size_t offset, std::size_t length) const;
   // Diagnostics (bench/tests): read-only leaves backed by the mapping.
   std::size_t mapped_leaf_count() const;
+  Rope::Stats rope_stats() const;
 
   // Local character geometry (no global char prefix; used by the editor).
   std::size_t char_count_in_range(std::size_t from, std::size_t to) const;

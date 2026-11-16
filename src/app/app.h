@@ -496,6 +496,12 @@ public:
   }
   // The current notice (tests assert operation failures land here).
   const std::string &status_notice() const { return status_notice_; }
+  // Debug (OTTER_DEBUG_MEM): RSS + allocator + rope/journal/register shapes.
+  void debug_memory_dump(const char *when) const;
+  // Hand freed pages back after a bulk phase (pasting / undo replay / save):
+  // glibc retains them in its arenas, and a 4M-node rope churn leaves GBs
+  // behind even though nothing is live.
+  static void trim_heap();
   using Mx_filter = std::function<std::vector<const command::Command *>(
       const std::string &, std::vector<const command::Command *>)>;
   void set_mx_filter(Mx_filter f) { mx_filter_ = std::move(f); }

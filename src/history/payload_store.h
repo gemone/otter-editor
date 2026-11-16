@@ -20,12 +20,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "history/error.h"
 #include "history/transaction.h"
+
+namespace otter::platform {
+class Mapped_file;
+}
 
 namespace otter::history {
 
@@ -68,6 +73,13 @@ public:
 
   // The authoritative valid length replay validates against.
   std::uint64_t size() const { return size_; }
+
+  // Read-only mapping of the store's bytes (cached; re-mapped when appends
+  // outgrow it). The undo/redo replay inserts payload ranges as MAPPED rope
+  // leaves through this, so rebuilding a cut range never materializes it.
+  // Null when no file is open. The mapping stays valid across close() and
+  // a rename (the inode survives); a cross-device move re-maps.
+  std::shared_ptr<const platform::Mapped_file> mapping() const;
   // True while the store has an open stream.
   bool opened() const { return file_ != nullptr; }
 
@@ -128,6 +140,8 @@ private:
   mutable std::uint64_t use_clock_ = 0;
   std::size_t cache_bytes_ = 32u << 20;
   mutable std::size_t cache_used_ = 0;
+  mutable std::shared_ptr<const platform::Mapped_file> map_;
+  mutable std::uint64_t map_size_ = 0;
 
   // LRU helpers (const reads still mutate cache bookkeeping).
   Cache_entry *find_cache(const Payload_ref &ref) const;

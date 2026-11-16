@@ -10,6 +10,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -135,6 +137,17 @@ std::size_t snap_char_start(std::string_view text, std::size_t pos) {
 
 std::size_t count_newlines(std::string_view text) {
   return static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+}
+
+// Offset in `text` just past its last '\n' (kNo_pos when it has none), and
+// the newline count up to that offset. The line index keeps this position
+// as a checkpoint so a paste cannot leave one huge checkpoint-less gap.
+std::pair<std::size_t, std::size_t> last_line_start(std::string_view text) {
+  const std::size_t nl = text.rfind('\n');
+  if (nl == std::string_view::npos)
+    return {static_cast<std::size_t>(-1), 0};
+  const std::string_view upto = text.substr(0, nl + 1);
+  return {nl + 1, count_newlines(upto)};
 }
 
 } // namespace
@@ -447,6 +460,149 @@ Rope::insert_into(RopeNode &node, std::size_t byte_offset,
   recompute(node);
 
   return split_fits(node);
+}
+
+std::vector<std::unique_ptr<RopeNode>> Rope::insert_mapped_into(
+    RopeNode &node, std::size_t byte_offset,
+    const std::shared_ptr<const platform::Mapped_file> &file,
+    std::uint64_t file_offset, std::size_t length) {
+  if (length == 0)
+    return {};
+  if (node.is_leaf) {
+    const std::uint64_t size = node.mapping ? node.map_length
+                                            : node.text.size();
+    if (size == 0 && byte_offset == 0) {
+      // Empty document: the range simply becomes the tree.
+      auto leaf = make_mapped_leaf(file, file_offset, length);
+      recompute(*leaf);
+      node.is_leaf = true;
+      node.mapping = std::move(leaf->mapping);
+      node.map_offset = leaf->map_offset;
+      node.map_length = leaf->map_length;
+      node.sum = leaf->sum;
+      node.text.clear();
+      node.children.clear();
+      return {};
+    }
+    if (byte_offset == size) {
+      // An APPEND becomes a SIBLING. Converting the leaf into an internal
+      // node here nested one level per append: a sequential paste built a
+      // caterpillar thousands of levels deep and overflowed the stack in
+      // insert_mapped_into's descent. (A prepend — byte_offset 0 — must
+      // keep the [new][old] order and therefore takes the conversion path
+      // below: as a sibling it would land AFTER the existing bytes.)
+      std::vector<std::unique_ptr<RopeNode>> out;
+      out.push_back(make_mapped_leaf(file, file_offset, length));
+      return out;
+    }
+    std::vector<std::unique_ptr<RopeNode>> kids;
+    if (node.mapping) {
+      // [left mapped][new mapped][right mapped]
+      const std::size_t cut = byte_offset;
+      if (cut > 0)
+        kids.push_back(make_mapped_leaf(node.mapping, node.map_offset, cut));
+      kids.push_back(make_mapped_leaf(file, file_offset, length));
+      if (cut < size)
+        kids.push_back(make_mapped_leaf(node.mapping, node.map_offset + cut,
+                                        size - cut));
+      node.mapping.reset();
+      node.map_offset = 0;
+      node.map_length = 0;
+      node.is_leaf = false;
+      node.children = std::move(kids);
+      recompute(node);
+      return split_fits(node);
+    }
+    // [left heap][new mapped][right heap] — only the split halves are copies
+    const std::size_t cut = std::min(byte_offset, node.text.size());
+    if (cut > 0) {
+      auto left = make_heap_leaf(std::string_view(node.text).substr(0, cut));
+      recompute(*left);
+      kids.push_back(std::move(left));
+    }
+    kids.push_back(make_mapped_leaf(file, file_offset, length));
+    if (cut < node.text.size()) {
+      auto right = make_heap_leaf(std::string_view(node.text).substr(cut));
+      recompute(*right);
+      kids.push_back(std::move(right));
+    }
+    node.text.clear();
+    node.nl_bits.fill(0);
+    node.cb_bits.fill(0);
+    node.is_leaf = false;
+    node.children = std::move(kids);
+    recompute(node);
+    return split_fits(node);
+  }
+
+  std::size_t acc = 0;
+  std::size_t idx = 0;
+  for (; idx < node.children.size(); ++idx) {
+    const std::size_t child_end = acc + node.children[idx]->sum.byte_count;
+    if (byte_offset <= child_end)
+      break;
+    acc = child_end;
+  }
+  if (idx == node.children.size()) {
+    idx = node.children.size() - 1;
+    acc -= node.children[idx]->sum.byte_count;
+  }
+  const std::size_t local = byte_offset - acc;
+  auto overflow =
+      insert_mapped_into(*node.children[idx], local, file, file_offset, length);
+  node.children.insert(node.children.begin() + idx + 1,
+                       std::make_move_iterator(overflow.begin()),
+                       std::make_move_iterator(overflow.end()));
+  recompute(node);
+  return split_fits(node);
+}
+
+void Rope::insert_mapped(
+    std::size_t byte_offset,
+    const std::shared_ptr<const platform::Mapped_file> &file,
+    std::uint64_t file_offset, std::size_t length) {
+  if (length == 0)
+    return;
+  if (!file)
+    throw std::out_of_range("Rope::insert_mapped");
+  if (byte_offset > byte_length())
+    throw std::out_of_range("Rope::insert_mapped");
+  if (length > (256u << 10))
+    shape_check_pending_ = true; // big edit: idle shape check
+  // Mapped leaves are chunk-sized (their bitmaps cover only a prefix; line
+  // queries memchr the span). 64 KiB keeps per-leaf scans short and the
+  // node count negligible for gigabyte inserts.
+  constexpr std::size_t kChunk = 64u << 10;
+  for (std::size_t done = 0; done < length;) {
+    std::size_t take = std::min(kChunk, length - done);
+    // Never split a UTF-8 character across leaves.
+    while (done + take < length &&
+           is_continuation(static_cast<unsigned char>(
+               file->view(file_offset + done + take, 1)[0])))
+      ++take;
+    auto overflow = insert_mapped_into(*root_, byte_offset + done, file,
+                                       file_offset + done, take);
+    if (!overflow.empty()) {
+      auto new_root = std::make_unique<RopeNode>();
+      new_root->is_leaf = false;
+      new_root->children.push_back(std::move(root_));
+      for (auto &piece : overflow)
+        new_root->children.push_back(std::move(piece));
+      auto more = split_fits(*new_root);
+      while (!more.empty()) {
+        auto next = std::make_unique<RopeNode>();
+        next->is_leaf = false;
+        next->children.push_back(std::move(new_root));
+        for (auto &piece : more)
+          next->children.push_back(std::move(piece));
+        new_root = std::move(next);
+        more = split_fits(*new_root);
+      }
+      root_ = std::move(new_root);
+    }
+    done += take;
+  }
+  recompute(*root_);
 }
 
 void Rope::erase(std::size_t byte_offset, std::size_t byte_len) {
@@ -879,6 +1035,41 @@ void Rope::for_each_span(
   (void)walk(*root_, 0);
 }
 
+Rope::Stats Rope::stats() const {
+  Stats out;
+  // Explicit stack: a degenerate tree can be thousands of levels deep and a
+  // recursive walk would risk the stack (the same reason maintain_shape uses
+  // one).
+  struct Item {
+    const RopeNode *node;
+    std::size_t depth;
+  };
+  std::vector<Item> stack{{root_.get(), 1}};
+  while (!stack.empty()) {
+    const auto [node, depth] = stack.back();
+    stack.pop_back();
+    ++out.nodes;
+    out.max_depth = std::max(out.max_depth, depth);
+    if (node->is_leaf) {
+      if (node->mapping) {
+        ++out.mapped_leaves;
+        out.mapped_bytes += node->map_length;
+        out.max_leaf_bytes = std::max(out.max_leaf_bytes, node->map_length);
+      } else {
+        ++out.heap_leaves;
+        out.heap_bytes += node->text.size();
+        out.heap_capacity += node->text.capacity();
+        out.max_leaf_bytes = std::max<std::uint64_t>(out.max_leaf_bytes,
+                                                     node->text.size());
+      }
+      continue;
+    }
+    for (const auto &child : node->children)
+      stack.push_back(Item{child.get(), depth + 1});
+  }
+  return out;
+}
+
 std::size_t Rope::mapped_leaf_count() const {
   std::size_t count = 0;
   std::function<void(const RopeNode &)> walk = [&](const RopeNode &node) {
@@ -1076,19 +1267,24 @@ struct Document::LineIndex {
                          const platform::Mapped_file *cache) const {
     if (line == 0)
       return 0;
-    const Checkpoint *cp = &checkpoints.front();
-    for (const auto &c : checkpoints) {
-      if (c.line <= line)
-        cp = &c;
-      else
-        break;
-    }
+    // Binary search: checkpoints are sorted by line (== by byte). A linear
+    // walk cost O(checkpoints) per query — tens of thousands of entries on
+    // a multi-GiB file, once per visible row.
+    const Checkpoint *cp =
+        &*(std::upper_bound(checkpoints.begin(), checkpoints.end(), line,
+                            [](std::size_t l, const Checkpoint &c) {
+                              return l < c.line;
+                            }) -
+           1);
     std::size_t need = line - cp->line; // newlines still to skip
     if (need == 0)
       return cp->byte;
+    const std::size_t need_before = need;
     std::size_t pos = cp->byte;
+    std::size_t visited = 0; // bytes actually walked (diagnostics only)
     rope.for_each_span(
         cp->byte, scanned_byte, [&](std::size_t off, std::string_view chunk) {
+          visited += chunk.size();
           std::size_t i = 0;
           while (i < chunk.size()) {
             const void *hit =
@@ -1110,6 +1306,18 @@ struct Document::LineIndex {
             cache->drop_cache(off, chunk.size());
           return true;
         });
+    // `need != 0` means the index disagreed with the document (every valid
+    // index satisfies the query within its checkpoint gap): always report.
+    // A multi-MiB walk with the variable set is the G-freeze signature.
+    if (need != 0 || (std::getenv("OTTER_DEBUG_LINEIDX") != nullptr &&
+                      visited > (16u << 20))) {
+      std::fprintf(
+          stderr,
+          "[lineidx] line=%zu cp=(%zu,%zu) need=%zu/%zu visited=%zu "
+          "frontier=(%zu,%zu) cps=%zu complete=%d\n",
+          line, cp->line, cp->byte, need, need_before, visited, scanned_line,
+          scanned_byte, checkpoints.size(), static_cast<int>(complete));
+    }
     return pos;
   }
 
@@ -1117,18 +1325,17 @@ struct Document::LineIndex {
   line_col(const Rope &rope, std::size_t byte,
            const platform::Mapped_file *cache) {
     scan_through(rope, byte, cache);
-    const Checkpoint *cp = &checkpoints.front();
-    for (const auto &c : checkpoints) {
-      if (c.byte <= byte)
-        cp = &c;
-      else
-        break;
-    }
-    std::size_t line = cp->line;
-    std::size_t pos = cp->byte;
-    if (cp->byte < byte) {
+    const Checkpoint &cp =
+        *(std::upper_bound(checkpoints.begin(), checkpoints.end(), byte,
+                           [](std::size_t b, const Checkpoint &c) {
+                             return b < c.byte;
+                           }) -
+          1);
+    std::size_t line = cp.line;
+    std::size_t pos = cp.byte;
+    if (cp.byte < byte) {
       rope.for_each_span(
-          cp->byte, byte, [&](std::size_t off, std::string_view chunk) {
+          cp.byte, byte, [&](std::size_t off, std::string_view chunk) {
             std::size_t i = 0;
             while (i < chunk.size()) {
               const void *hit =
@@ -1154,8 +1361,22 @@ struct Document::LineIndex {
   // An insert before a checkpoint shifts it by the edit's delta; the
   // checkpoint stays valid, so a click far from the edit remains a
   // <=1024-line rescan instead of a rescan from the edit point.
+  //
+  // `line_at` is the line number of `byte_offset` (the caller knows it;
+  // computing it here would rescan). `last_start` is the offset in the
+  // inserted text just past its last '\n' (kNo_pos when it has none) and
+  // `lines_before_last` the newline count up to it. When present, that
+  // line start lands in the index: a big paste — at the frontier OR in
+  // the middle of the document — would otherwise leave one giant
+  // checkpoint-less gap and every later line query would walk it (the
+  // 30 s G freeze). A checkpoint at the frontier itself is NOT valid: an
+  // append that does not end with '\n' leaves the frontier inside a line,
+  // and a mid-line checkpoint made line_start return it as a line start
+  // (wrong line_at; with repeated appends, whole-prefix scans).
   void note_insert(std::size_t byte_offset, std::size_t new_len,
-                   std::size_t newlines) {
+                   std::size_t newlines, std::size_t line_at,
+                   std::size_t last_start, std::size_t lines_before_last) {
+    static constexpr std::size_t kNo_pos = static_cast<std::size_t>(-1);
     auto first = std::upper_bound(
         checkpoints.begin(), checkpoints.end(), byte_offset,
         [](std::size_t byte, const Checkpoint &c) { return byte < c.byte; });
@@ -1163,28 +1384,22 @@ struct Document::LineIndex {
       it->byte += new_len;
       it->line += newlines;
     }
-    if (complete) {
-      // Only valid with the frontier at EOF (see scan_through): the inserted
-      // text is the new scanned tail; its newlines are counted here. An
-      // insert AT the frontier leaves a checkpoint behind it — without one
-      // a 2 GiB paste left the index with a single checkpoint at byte 0,
-      // and every end-of-document query walked the whole file (the 30 s
-      // G freeze).
-      if (byte_offset == scanned_byte)
-        checkpoints.push_back(Checkpoint{scanned_line, scanned_byte});
-      scanned_byte += new_len;
-      scanned_line += newlines;
-    } else if (scanned_byte > byte_offset) {
-      scanned_byte += new_len;
-      scanned_line += newlines;
-    } else if (scanned_byte == byte_offset) {
-      // An insert AT the scanned frontier (typing at the end, a
-      // progressive paste) extends it: the new bytes are counted here and
-      // a checkpoint marks the boundary, so later line queries start
-      // within one inserted chunk instead of rescanning from the old
-      // frontier (the 2 GiB paste stall: every visible row's line_start
-      // rescanned gigabytes because the frontier never advanced).
-      checkpoints.push_back(Checkpoint{scanned_line, scanned_byte});
+    // Only a checkpoint BEHIND the frontier is valid here: scans append
+    // their own checkpoints in frontier order, so one ahead of it would
+    // leave the vector unsorted (an insert past the scanned prefix — the
+    // frontier has not seen those bytes yet).
+    if (last_start != kNo_pos && (complete || byte_offset <= scanned_byte)) {
+      const Checkpoint cp{line_at + lines_before_last,
+                          byte_offset + last_start};
+      auto at = std::upper_bound(
+          checkpoints.begin(), checkpoints.end(), cp.line,
+          [](std::size_t line, const Checkpoint &c) { return line < c.line; });
+      if (at == checkpoints.begin() || (at - 1)->byte != cp.byte)
+        checkpoints.insert(at, cp);
+    }
+    // The frontier counts the inserted text when the insert touches the
+    // scanned prefix (a complete index always sits at EOF).
+    if (complete || scanned_byte >= byte_offset) {
       scanned_byte += new_len;
       scanned_line += newlines;
     }
@@ -1562,13 +1777,18 @@ void Document::insert(std::size_t byte_offset, std::string_view text) {
     on_insert(byte_offset, text.size(), newlines);
     return;
   }
+  const auto [last_start, lines_before_last] = last_line_start(text);
+  // The insert point's line/col (unchanged by the insert: nothing before
+  // byte_offset moves), computed BEFORE the insert so the line index learns
+  // the line number of the inserted line start without rescans.
+  const auto start = line_index_->line_col(rope_, byte_offset, backing_.get());
   rope_.insert(byte_offset, text);
-  line_index_->note_insert(byte_offset, text.size(), newlines);
+  line_index_->note_insert(byte_offset, text.size(), newlines, start.first,
+                           last_start, lines_before_last);
   ++edit_generation_;
   mapping_pristine_ = false;
   request_stop_background_scan();
   modified_ = true;
-  const auto start = line_index_->line_col(rope_, byte_offset, backing_.get());
   notify({Change::Kind::insert, byte_offset, 0, text.size(), start.first,
           static_cast<std::ptrdiff_t>(newlines), start.first, start.second});
 }
@@ -1583,13 +1803,63 @@ void Document::insert(std::size_t byte_offset, std::string_view text,
     on_insert(byte_offset, text.size(), newlines);
     return;
   }
-  line_index_->note_insert(byte_offset, text.size(), newlines);
+  const auto [last_start, lines_before_last] = last_line_start(text);
+  line_index_->note_insert(byte_offset, text.size(), newlines, line,
+                           last_start, lines_before_last);
   ++edit_generation_;
   mapping_pristine_ = false;
   request_stop_background_scan();
   modified_ = true;
   notify({Change::Kind::insert, byte_offset, 0, text.size(), line,
           static_cast<std::ptrdiff_t>(newlines), line, col});
+}
+
+Document::Mapped_scan Document::scan_mapped(
+    const platform::Mapped_file &file, std::uint64_t offset,
+    std::size_t length) {
+  Mapped_scan out;
+  constexpr std::size_t kChunk = 1u << 20;
+  std::size_t chars_at_last = 0;
+  for (std::size_t done = 0; done < length;) {
+    const std::size_t take = std::min(kChunk, length - done);
+    const std::string_view chunk = file.view(offset + done, take);
+    for (std::size_t i = 0; i < chunk.size(); ++i) {
+      const char c = chunk[i];
+      if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
+        ++out.chars;
+      if (c == '\n') {
+        ++out.newlines;
+        out.last_start = done + i + 1;
+        out.lines_before_last = out.newlines;
+        chars_at_last = out.chars;
+      }
+    }
+    done += take;
+  }
+  out.chars_after_last = out.chars - chars_at_last;
+  return out;
+}
+
+void Document::insert_mapped(
+    std::size_t byte_offset,
+    const std::shared_ptr<const platform::Mapped_file> &file,
+    std::uint64_t file_offset, std::size_t length, std::size_t line,
+    std::size_t col, const Mapped_scan &info) {
+  ++revision_;
+  rope_.insert_mapped(byte_offset, file, file_offset, length);
+  if (!streaming_) {
+    modified_ = true;
+    on_insert(byte_offset, length, info.newlines);
+    return;
+  }
+  line_index_->note_insert(byte_offset, length, info.newlines, line,
+                           info.last_start, info.lines_before_last);
+  ++edit_generation_;
+  mapping_pristine_ = false;
+  request_stop_background_scan();
+  modified_ = true;
+  notify({Change::Kind::insert, byte_offset, 0, length, line,
+          static_cast<std::ptrdiff_t>(info.newlines), line, col});
 }
 
 void Document::erase(std::size_t byte_offset, std::size_t byte_len) {
@@ -1697,6 +1967,61 @@ std::size_t Document::line_index_scanned_bytes() const {
   if (!streaming_)
     return rope_.byte_length();
   return line_index_->scanned_byte;
+}
+
+std::size_t Document::line_index_checkpoint_count() const {
+  if (!streaming_)
+    return 0;
+  return line_index_->checkpoints.size();
+}
+
+bool Document::line_index_consistent() const {
+  if (!streaming_ || !line_index_)
+    return true;
+  const LineIndex &li = *line_index_;
+  const std::size_t length = rope_.byte_length();
+  if (li.scanned_byte > length || (li.complete && li.scanned_byte != length))
+    return false;
+  bool broken = false;
+  std::size_t ci = 0;
+  std::size_t line = 0;        // number of the line starting at `pos`
+  std::size_t pos = 0;         // current line start
+  std::size_t nl_before = 0;   // newlines strictly before the frontier
+  auto match = [&](std::size_t at, std::size_t line_no) {
+    while (ci < li.checkpoints.size() && li.checkpoints[ci].byte < at) {
+      // a checkpoint that is not a line start in the current document
+      broken = true;
+      ++ci;
+    }
+    while (ci < li.checkpoints.size() && li.checkpoints[ci].byte == at) {
+      if (li.checkpoints[ci].line != line_no)
+        broken = true;
+      ++ci;
+    }
+  };
+  match(pos, line);
+  rope_.for_each_span(0, length, [&](std::size_t off, std::string_view chunk) {
+    std::size_t i = 0;
+    while (i < chunk.size()) {
+      const void *hit = std::memchr(chunk.data() + i, '\n', chunk.size() - i);
+      if (hit == nullptr)
+        break;
+      const std::size_t nl = static_cast<std::size_t>(
+          static_cast<const char *>(hit) - chunk.data());
+      if (off + nl < li.scanned_byte)
+        ++nl_before;
+      pos = off + nl + 1;
+      ++line;
+      match(pos, line);
+      i = nl + 1;
+    }
+    return true;
+  });
+  if (ci != li.checkpoints.size())
+    broken = true; // checkpoints past EOF / not on line starts
+  if (nl_before != li.scanned_line)
+    broken = true;
+  return !broken;
 }
 
 std::string Document::line_at(std::size_t line) const {
@@ -1820,6 +2145,8 @@ std::string_view Document::view_at(std::size_t offset) const {
 std::size_t Document::mapped_leaf_count() const {
   return rope_.mapped_leaf_count();
 }
+
+Rope::Stats Document::rope_stats() const { return rope_.stats(); }
 
 void Document::drop_cache(std::size_t offset, std::size_t length) const {
   if (backing_)

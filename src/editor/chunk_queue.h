@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,34 @@
 
 namespace otter::editor {
 
+// Adaptive per-frame work budget shared by every bulk pipeline (the paste
+// queue, the history replay): doubles while frames stay under the cap and
+// halves when they overshoot, so throughput scales toward the safe limit
+// instead of hard-coding one rate.
+class Rate_limiter {
+public:
+  using Clock = std::chrono::steady_clock;
+  Rate_limiter(std::uint64_t start, std::uint64_t low, std::uint64_t high)
+      : budget_(start), low_(low), high_(high) {}
+
+  std::uint64_t budget() const { return budget_; }
+
+  // Feed one frame's measurement: `spent_fully` says the frame used its
+  // whole budget (a frame that drained the backlog must not grow it).
+  void record(Clock::duration elapsed, std::chrono::milliseconds cap,
+              bool spent_fully) {
+    if (elapsed < cap && spent_fully)
+      budget_ = std::min<std::uint64_t>(budget_ * 2, high_);
+    else if (elapsed > cap)
+      budget_ = std::max<std::uint64_t>(budget_ / 2, low_);
+  }
+
+private:
+  std::uint64_t budget_;
+  std::uint64_t low_;
+  std::uint64_t high_;
+};
+
 class Chunk_queue {
 public:
   struct Source {
@@ -33,33 +62,38 @@ public:
     std::size_t offset = 0;  // consumed within the slot
   };
 
-  // Sink: apply one slice at the queue's running position. `first` marks
-  // the very first slice of this queue (callers replace a selection then).
-  using Sink = std::function<void(std::string_view slice, bool first)>;
-  // Reader for payload references (the journal's windowed read).
-  using Reader =
-      std::function<bool(std::uint64_t offset, std::uint64_t length,
-                         const std::function<bool(std::string_view)> &sink)>;
+  // One slice: inline sources carry the bytes, payload sources carry the
+  // reference so the caller can splice the store's mapping in ZERO-COPY
+  // (a 2 GiB paste then materializes nothing). `first` marks the very first
+  // slice of this queue (callers replace a selection then).
+  struct Slice {
+    std::string_view text;                     // inline sources only
+    const history::Payload_ref *ref = nullptr; // payload sources only
+    std::uint64_t source_offset = 0;           // within the payload
+    std::size_t take = 0;                      // bytes in this slice
+    bool first = false;
+  };
+  using Sink = std::function<void(const Slice &)>;
 
   void enqueue(history::Text_slot slot);
   bool empty() const { return sources_.empty(); }
 
-  // One frame's worth: bounded slices through `apply`; `read` resolves
-  // payload references. Returns false when the queue drained completely.
-  bool drain(const Sink &apply, const Reader &read);
+  // One frame's worth: bounded slices through `apply`. Returns false when
+  // the queue drained completely.
+  bool drain(const Sink &apply);
 
   // Progress surface (the status prompt reads this).
   std::uint64_t total() const { return total_; }
   std::uint64_t inserted() const { return inserted_; }
   std::uint64_t pending() const { return total_ - inserted_; }
   int percent() const;
-  std::uint64_t frame_budget() const { return frame_budget_; }
+  std::uint64_t frame_budget() const { return rate_.budget(); }
 
 private:
   std::deque<Source> sources_;
   std::uint64_t total_ = 0;
   std::uint64_t inserted_ = 0;
-  std::uint64_t frame_budget_ = 1u << 20; // adapts per frame
+  Rate_limiter rate_{1u << 20, 256u << 10, 16u << 20}; // adapts per frame
 };
 
 } // namespace otter::editor

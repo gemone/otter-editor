@@ -51,8 +51,14 @@ bool compare(Document &doc, const std::string &shadow) {
   if (doc.char_length() != shadow::chars(shadow))
     return false;
   CHECK(doc.line_count() == shadow::lines(shadow));
-  for (std::size_t line = 0; line < shadow::lines(shadow); ++line)
-    CHECK(doc.line_at(line) == shadow::line_at(shadow, line));
+  for (std::size_t line = 0; line < shadow::lines(shadow); ++line) {
+    const std::string got = doc.line_at(line);
+    const std::string want = shadow::line_at(shadow, line);
+    if (got != want)
+      MESSAGE("line " << line << " got=" << got.size() << " want="
+                      << want.size());
+    CHECK(got == want);
+  }
   return true;
 }
 
@@ -401,6 +407,7 @@ TEST_CASE("streaming line index survives edits") {
   text.insert(10, "XYZ\n");
   CHECK(doc.line_index_complete());
   CHECK(doc.line_index_scanned_bytes() == text.size());
+  REQUIRE(doc.line_index_consistent());
   CHECK(compare(doc, text));
 
   // An erase drops the checkpoints inside its range and shifts survivors.
@@ -408,12 +415,14 @@ TEST_CASE("streaming line index survives edits") {
   text.erase(40, 200);
   CHECK(doc.line_index_complete());
   CHECK(doc.line_index_scanned_bytes() == text.size());
+  REQUIRE(doc.line_index_consistent());
   CHECK(compare(doc, text));
 
   // Appending at EOF extends the scanned tail instead of invalidating it.
   doc.insert(doc.byte_length(), "tail\ntail\n");
   text += "tail\ntail\n";
   CHECK(doc.line_index_complete());
+  REQUIRE(doc.line_index_consistent());
   CHECK(compare(doc, text));
 }
 
@@ -434,6 +443,113 @@ TEST_CASE("streaming index keeps the frontier at EOF after a full scan") {
   CHECK(doc.line_at(2) == "");
   doc.insert(doc.line_col_to_offset(2, 0), "Z");
   CHECK(doc.text_in_range(0, doc.byte_length()) == "abc\ndefx\nZ");
+}
+
+TEST_CASE("streaming mid-document paste leaves checkpoints per insert") {
+  // A paste in the MIDDLE of a fully scanned document used to add no
+  // checkpoints at all (only appends at the frontier did), so a multi-GiB
+  // paste grew one checkpoint-less gap: every line query inside it walked
+  // the whole gap (seconds per frame). Each inserted slice must leave a
+  // real line start behind.
+  std::string text;
+  for (std::size_t i = 0; i < 32768; ++i) {
+    text += "0123456789012345678901234567890123456789012345678901234567890123";
+    text += '\n';
+  }
+  Mapped_blob blob = make_blob("otter_doc_midpaste_index.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 64);
+  CHECK(doc.line_count() == shadow::lines(text));
+  CHECK(doc.line_index_complete());
+  const std::size_t cps_before = doc.line_index_checkpoint_count();
+
+  std::string slice;
+  for (std::size_t i = 0; i < 16384; ++i) {
+    slice += "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz\n";
+  }
+  constexpr std::size_t kPiece = 256u << 10;
+  std::size_t at = 1000; // mid-line, like a paste at the cursor
+  int slices = 0;
+  while (!slice.empty()) {
+    const std::string_view piece(slice.data(),
+                                 std::min(kPiece, slice.size()));
+    const auto pos = doc.offset_to_line_col(at);
+    doc.insert(at, piece, pos.first, pos.second);
+    text.insert(at, piece.data(), piece.size());
+    at += piece.size();
+    slice.erase(0, piece.size());
+    ++slices;
+    REQUIRE(doc.line_index_consistent());
+  }
+  CHECK(slices >= 2);
+  // one checkpoint per non-empty inserted slice (all end with newlines)
+  CHECK(doc.line_index_checkpoint_count() >=
+        cps_before + static_cast<std::size_t>(slices));
+  // Sampled line check: shadow::line_at is O(n), so comparing every line
+  // would be O(n^2) on a multi-MiB document.
+  const std::size_t lines = shadow::lines(text);
+  for (std::size_t i = 0; i < 200; ++i) {
+    const std::size_t line = (i * 9973) % lines;
+    CHECK(doc.line_at(line) == shadow::line_at(text, line));
+  }
+}
+
+TEST_CASE("streaming line index stays consistent under replay-shaped edits") {
+  // Mirrors the undo/paste replay: slices inserted at a moving point with
+  // caller-supplied (line, col), sub-erases repeated at the SAME offset,
+  // full scans interleaved with queries. Every step re-checks the index
+  // invariants (the 2 GiB G freeze was a line_start scanning the whole
+  // prefix because a checkpoint disagreed with the frontier).
+  std::string text;
+  for (std::size_t i = 0; i < 16000; ++i) {
+    text += "0123456789012345678901234567890123456789012345678901234567890123";
+    text += '\n';
+  }
+  Mapped_blob blob = make_blob("otter_doc_replay_index.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 64);
+  REQUIRE(doc.line_index_consistent());
+
+  std::mt19937 rng(97);
+  std::string slice;
+  for (std::size_t i = 0; i < 4096; ++i) {
+    slice += "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz\n";
+  }
+  for (int step = 0; step < 120; ++step) {
+    const int op = static_cast<int>(rng() % 5);
+    if (op == 0) {
+      // fast-path insert with a tracked position (the paste/replay shape)
+      const std::size_t at = rng() % (doc.byte_length() + 1);
+      const auto pos = doc.offset_to_line_col(at);
+      const std::string_view piece(slice.data(), 1 + rng() % slice.size());
+      doc.insert(at, piece, pos.first, pos.second);
+      text.insert(at, piece.data(), piece.size());
+    } else if (op == 1) {
+      // sub-erases repeated at the same offset (the replay's erase side)
+      if (doc.byte_length() != 0) {
+        const std::size_t at = rng() % doc.byte_length();
+        std::size_t len = 1 + rng() % 8192;
+        len = std::min(len, doc.byte_length() - at);
+        doc.erase(at, len);
+        text.erase(at, len);
+      }
+    } else if (op == 2) {
+      // a full scan (G / total_lines) mid-sequence
+      doc.line_count();
+    } else {
+      // line queries in the scanned range
+      const std::size_t lines = doc.known_line_count();
+      if (lines != 0) {
+        const std::size_t line = rng() % lines;
+        if (doc.line_exists(line)) {
+          const std::size_t start = doc.byte_offset_of_line(line);
+          CHECK(start <= doc.byte_length());
+        }
+      }
+    }
+    INFO("step " << step << " op " << op);
+    REQUIRE(doc.line_index_consistent());
+  }
 }
 
 TEST_CASE("streaming erase to EOF shrinks the line count") {
@@ -637,4 +753,82 @@ TEST_CASE("set_text replaces a streamed buffer with a single insert") {
   REQUIRE(events.size() == 1);
   CHECK(events[0].kind == Change::Kind::insert);
   CHECK(events[0].new_len == 15);
+}
+
+TEST_CASE("a mapped insert splices bytes zero-copy") {
+  std::string text;
+  for (std::size_t i = 0; i < 16384; ++i) {
+    text += "0123456789012345678901234567890123456789012345678901234567890123";
+    text += '\n';
+  }
+  Mapped_blob src = make_blob("otter_inmap_src.txt", text);
+  Mapped_blob base = make_blob("otter_inmap_base.txt", "HEAD\nTAIL\n");
+  Document doc;
+  doc.open_mapped(base.file, 64);
+  REQUIRE(doc.streaming());
+
+  const Document::Mapped_scan info =
+      Document::scan_mapped(*src.file, 0, text.size());
+  CHECK(info.newlines == static_cast<std::size_t>(
+                             std::count(text.begin(), text.end(), '\n')));
+  CHECK(info.chars == text.size());
+  CHECK(info.last_start == text.size()); // the last byte IS a newline
+  CHECK(info.chars_after_last == 0);
+
+  doc.insert_mapped(5, src.file, 0, text.size(), 1, 0, info);
+  CHECK(doc.byte_length() == 5 + text.size() + 5);
+  CHECK(doc.text_in_range(0, 5) == "HEAD\n");
+  CHECK(doc.text_in_range(5, 5 + text.size()) == text);
+  CHECK(doc.text_in_range(5 + text.size(), doc.byte_length()) == "TAIL\n");
+  // Nothing was materialized into the heap: the inserted range is leaves
+  // backed by the source mapping.
+  const otter::document::Rope::Stats st = doc.rope_stats();
+  CHECK(st.heap_bytes == 0);
+  CHECK(st.mapped_leaves > 1);
+  // Line geometry across the splice.
+  CHECK(doc.line_count() == 2 + 16384 + 1);
+  CHECK(doc.line_at(0) == "HEAD");
+  CHECK(doc.line_at(1) ==
+        "0123456789012345678901234567890123456789012345678901234567890123");
+  CHECK(doc.line_at(16384) ==
+        "0123456789012345678901234567890123456789012345678901234567890123");
+  CHECK(doc.line_at(16385) == "TAIL");
+  CHECK(doc.byte_offset_of_line(16385) == 5 + text.size());
+  CHECK(doc.line_index_consistent());
+
+  // Erasing the spliced range restores the original text and drops the
+  // source mapping from the tree.
+  doc.erase(5, text.size());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "HEAD\nTAIL\n");
+  CHECK(doc.rope_stats().mapped_leaves <= 2);
+  CHECK(doc.line_index_consistent());
+}
+
+TEST_CASE("mapped and heap inserts produce the same geometry") {
+  std::string text;
+  for (std::size_t i = 0; i < 3000; ++i) {
+    text += "line ";
+    text += std::to_string(i);
+    text += " 中文 abc\n";
+  }
+  Mapped_blob src = make_blob("otter_inmap_same.txt", text);
+  Mapped_blob base = make_blob("otter_inmap_same_base.txt", "aa\nbb\n");
+  Document mappeddoc;
+  mappeddoc.open_mapped(base.file, 16);
+  Document heapdoc;
+  heapdoc.set_text("aa\nbb\n");
+  const auto info = Document::scan_mapped(*src.file, 0, text.size());
+  // insert mid-line so the splices split a line in both trees
+  const std::size_t at = 1;
+  mappeddoc.insert_mapped(at, src.file, 0, text.size(), 0, 1, info);
+  heapdoc.insert(at, text, 0, 1);
+  REQUIRE(mappeddoc.byte_length() == heapdoc.byte_length());
+  REQUIRE(mappeddoc.line_count() == heapdoc.line_count());
+  CHECK(mappeddoc.char_length() == heapdoc.char_length());
+  for (std::size_t line = 0; line < heapdoc.line_count(); ++line)
+    CHECK(mappeddoc.line_at(line) == heapdoc.line_at(line));
+  for (std::size_t byte = 0; byte <= heapdoc.byte_length(); byte += 97)
+    CHECK(mappeddoc.offset_to_line_col(byte) ==
+          heapdoc.offset_to_line_col(byte));
+  CHECK(mappeddoc.line_index_consistent());
 }

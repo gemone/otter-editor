@@ -13,7 +13,7 @@ int Chunk_queue::percent() const {
   return static_cast<int>(inserted_ * 100 / total_);
 }
 
-bool Chunk_queue::drain(const Sink &apply, const Reader &read) {
+bool Chunk_queue::drain(const Sink &apply) {
   const auto started = std::chrono::steady_clock::now();
   constexpr std::uint64_t kChunk = 256u << 10; // small inserts: short frames
   // Bulk pastes are the ONLY thing this queue does: a ~12 ms work slot
@@ -21,14 +21,16 @@ bool Chunk_queue::drain(const Sink &apply, const Reader &read) {
   // faster than the interactive-first 5 ms slot allowed.
   constexpr auto kFrameCap = std::chrono::milliseconds(12);
   std::uint64_t frame = 0;
-  while (!sources_.empty() && frame < frame_budget_) {
+  while (!sources_.empty() && frame < rate_.budget()) {
     Source &source = sources_.front();
-    std::string slice;
-    const bool first = inserted_ == 0;
+    Slice slice;
+    slice.first = inserted_ == 0;
     if (const std::string *text = history::inline_text(source.slot)) {
       const std::size_t remaining = text->size() - source.offset;
       const std::size_t take = std::min<std::size_t>(remaining, kChunk);
-      slice = text->substr(source.offset, take);
+      slice.text = std::string_view(*text).substr(source.offset, take);
+      slice.take = take;
+      apply(slice); // BEFORE the pop: `text` views the source's bytes
       source.offset += take;
       if (source.offset >= text->size())
         sources_.pop_front();
@@ -36,27 +38,24 @@ bool Chunk_queue::drain(const Sink &apply, const Reader &read) {
     } else {
       const history::Payload_ref &ref = *history::payload_of(source.slot);
       const std::uint64_t remaining = ref.length - source.offset;
-      const std::uint64_t take = std::min<std::uint64_t>(remaining, kChunk);
-      (void)read(ref.offset + source.offset, take, [&](std::string_view chunk) {
-        slice += chunk;
-        return true;
-      });
+      const std::size_t take = static_cast<std::size_t>(
+          std::min<std::uint64_t>(remaining, kChunk));
+      slice.ref = &ref;
+      slice.source_offset = source.offset;
+      slice.take = take;
+      apply(slice); // BEFORE the pop: `ref` points into the source slot
       source.offset += take;
       if (source.offset >= ref.length)
         sources_.pop_front();
       frame += take;
     }
-    apply(slice, first);
-    inserted_ += slice.size();
+    inserted_ += slice.take;
     if (std::chrono::steady_clock::now() - started > kFrameCap * 2)
       break; // way over: yield the frame even mid-budget
   }
   // Rate limiter: grow while drains stay under the cap, shrink past it.
   const auto elapsed = std::chrono::steady_clock::now() - started;
-  if (elapsed < kFrameCap && frame == frame_budget_)
-    frame_budget_ = std::min<std::uint64_t>(frame_budget_ * 2, 16u << 20);
-  else if (elapsed > kFrameCap)
-    frame_budget_ = std::max<std::uint64_t>(frame_budget_ / 2, 256u << 10);
+  rate_.record(elapsed, kFrameCap, frame == rate_.budget());
   return !sources_.empty();
 }
 

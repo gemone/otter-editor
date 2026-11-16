@@ -6061,6 +6061,19 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
   fprintf(stderr, "[user-file] line=%zu view_top=%zu len=%zu\n",
           app.editor().cursor().line(), app.viewport().first_line(),
           app.document().byte_length());
+  CHECK(app.document().line_index_consistent());
+  // Zero-copy round trip: after cut + paste + undo + undo the restored
+  // bytes must be MAPPED leaves over the payload store, not heap copies
+  // (the 8 GiB RSS/session that started this).
+  const otter::document::Rope::Stats stats = app.document().rope_stats();
+  fprintf(stderr,
+          "[user-file] heap=%.1fMiB mapped=%.1fMiB leaves(mapped=%zu heap=%zu) "
+          "nodes=%zu depth=%zu max_leaf=%.1fKiB\n",
+          stats.heap_bytes / 1048576.0, stats.mapped_bytes / 1048576.0,
+          stats.mapped_leaves, stats.heap_leaves, stats.nodes, stats.max_depth,
+          stats.max_leaf_bytes / 1024.0);
+  CHECK(stats.heap_bytes <= (4u << 20)); // no materialized document
+  CHECK(stats.mapped_leaves > 0);
   // full consistency: after cut + paste + undo + undo the bytes must equal
   // the file's content (windowed compare over the whole document)
   {

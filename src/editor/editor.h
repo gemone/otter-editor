@@ -531,6 +531,10 @@ public:
   // document, so normal frames render between ticks), input queues while
   // it runs, and the head commits once the last step lands.
   bool history_replay_active() const { return !history_replays_.empty(); }
+
+  // Debug (OTTER_DEBUG_MEM): one line of live-memory shaping — the rope
+  // tree, the journal, the register and any in-flight paste.
+  std::string debug_memory() const;
   int history_replay_percent() const;
   bool history_replay_redo() const { return history_replay_redo_; }
   void advance_history_replay();
@@ -582,6 +586,10 @@ public:
   std::unique_ptr<history::UndoJournal> journal_;
   // Progressive undo/redo: one resumable replay per typing-run step.
   std::deque<history::UndoJournal::Replay> history_replays_;
+  // The replay reuses the paste queue's adaptive meter: the same
+  // grow-while-under-cap rate, so a 2 GiB undo drains at the safe frame
+  // limit instead of a hard-coded 1 MiB per tick.
+  Rate_limiter replay_rate_{1u << 20, 256u << 10, 16u << 20};
   bool history_replay_redo_ = false;
   std::size_t history_cursor_before_ = 0;
   std::size_t history_cursor_after_ = 0;

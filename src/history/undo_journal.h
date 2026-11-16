@@ -36,6 +36,10 @@ namespace otter::document {
 class Document;
 }
 
+namespace otter::platform {
+class Mapped_file;
+}
+
 namespace otter::history {
 
 // Change sides at or under this ride inside the record payload; bigger
@@ -201,6 +205,14 @@ public:
   // True when payload references are usable (the store is open — a
   // persistent journal's payloads.bin or a RAM journal's temp file).
   bool payload_spill_available() const { return store_.opened(); }
+  // Debug (OTTER_DEBUG_MEM): bytes written into the payload store.
+  std::uint64_t payload_bytes() const { return store_.size(); }
+  // Zero-copy reads: a read-only mapping of the payload store (see
+  // Payload_store::mapping). The replay and the progressive paste splice
+  // payload ranges into the document as mapped leaves through this.
+  std::shared_ptr<const platform::Mapped_file> payload_mapping() const {
+    return store_.mapping();
+  }
   // Push buffered records to the OS without fsync. Appends batch on a
   // 64 KiB / 100 ms policy; a caller that needs a closed group visible to
   // a process crash (the Editor) calls this at the group boundary.

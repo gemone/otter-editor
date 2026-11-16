@@ -155,8 +155,21 @@ void Cursor::move_right(const document::Document &doc) {
 }
 
 std::size_t Cursor::byte_offset(const document::Document &doc) const {
-  const std::size_t line_start = doc.line_col_to_offset(line_, 0);
-  return doc.char_to_byte_on_line(line_start, char_col_);
+  // (line, col) is a DISPLAY position and can lag the document for a
+  // moment (a bulk edit or a jump leaves it on a line that no longer
+  // exists). The conversion clamps — throwing here aborted the whole
+  // editor (uncaught std::out_of_range from Document::line_col_to_offset
+  // right after a large delete shifted the line numbers).
+  std::size_t line = line_;
+  if (!doc.line_exists(line)) {
+    const std::size_t known = doc.known_line_count();
+    line = known == 0 ? 0 : known - 1;
+  }
+  const std::size_t line_start = doc.line_col_to_offset(line, 0);
+  const std::size_t next = doc.line_exists(line + 1)
+                               ? doc.line_col_to_offset(line + 1, 0)
+                               : doc.byte_length();
+  return std::min(doc.char_to_byte_on_line(line_start, char_col_), next);
 }
 
 // -- Selection --------------------------------------------------------------
@@ -1621,12 +1634,8 @@ bool Editor::begin_paste(bool linewise) {
 void Editor::advance_paste() {
   if (paste_ == nullptr)
     return;
-  const auto reader = [this](
-                          std::uint64_t offset, std::uint64_t length,
-                          const std::function<bool(std::string_view)> &sink) {
-    return journal_->read_payload_range(offset, length, sink).value_or(false);
-  };
-  const auto apply = [this](std::string_view slice, bool first) {
+  const auto apply = [this](const Chunk_queue::Slice &piece) {
+    const bool first = piece.first;
     // Slices land at the fixed paste point; carets shift with the
     // document. The user's caret is theirs — motions stay live.
     const std::size_t at = static_cast<std::size_t>(
@@ -1643,7 +1652,62 @@ void Editor::advance_paste() {
       ins_line = probe.line();
       ins_col = probe.char_col();
     }
-    doc_.insert(at, slice, ins_line, ins_col);
+    // Slice shape (newlines / chars / tail) and the insertion itself: a
+    // payload slice goes in as MAPPED leaves over payloads.bin (zero copy —
+    // a 2 GiB paste then materializes nothing) and its shape comes from the
+    // same scan; inline slices count from their bytes.
+    const auto shape_of = [](std::string_view text) {
+      const std::size_t nl = static_cast<std::size_t>(
+          std::count(text.begin(), text.end(), '\n'));
+      const std::size_t last_nl = text.rfind('\n');
+      const std::string_view tail =
+          last_nl == std::string_view::npos ? text : text.substr(last_nl + 1);
+      const auto count_cp = [](std::string_view t) {
+        std::size_t n = 0;
+        for (const char c : t)
+          if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
+            ++n;
+        return n;
+      };
+      const std::array<std::size_t, 3> out{nl, count_cp(text), count_cp(tail)};
+      return out;
+    };
+    std::size_t newlines = 0;
+    std::size_t total_chars = 0;
+    std::size_t tail_chars = 0;
+    if (piece.ref != nullptr) {
+      const auto mapping = journal_ ? journal_->payload_mapping() : nullptr;
+      if (mapping) {
+        const document::Document::Mapped_scan info =
+            document::Document::scan_mapped(
+                *mapping, piece.ref->offset + piece.source_offset, piece.take);
+        newlines = info.newlines;
+        total_chars = info.chars;
+        tail_chars = info.chars_after_last;
+        doc_.insert_mapped(at, mapping,
+                           piece.ref->offset + piece.source_offset, piece.take,
+                           ins_line, ins_col, info);
+      } else {
+        std::string window;
+        (void)journal_->read_payload_range(
+            piece.ref->offset + piece.source_offset, piece.take,
+            [&](std::string_view chunk) {
+              window += chunk;
+              return true;
+            });
+        const auto shape = shape_of(window);
+        newlines = shape[0];
+        total_chars = shape[1];
+        tail_chars = shape[2];
+        doc_.insert(at, window, ins_line, ins_col);
+      }
+    } else {
+      const auto shape = shape_of(piece.text);
+      newlines = shape[0];
+      total_chars = shape[1];
+      tail_chars = shape[2];
+      doc_.insert(at, piece.text, ins_line, ins_col);
+    }
     if (first && paste_->sel_len != 0) {
       // Selection replacement: exact byte mapping (once per paste).
       for (Selection &sel : selections_) {
@@ -1653,7 +1717,7 @@ void Editor::advance_paste() {
           else if (byte > paste_->base)
             byte = paste_->base;
           if (byte >= at)
-            byte += slice.size();
+            byte += piece.take;
           return byte;
         };
         std::size_t b = shift(sel.caret.byte_offset(doc_));
@@ -1674,23 +1738,9 @@ void Editor::advance_paste() {
       }
     } else {
       // Fast path: pure arithmetic from the tracked (byte, line, col).
-      const std::size_t newlines = static_cast<std::size_t>(
-          std::count(slice.begin(), slice.end(), '\n'));
-      const std::size_t last_nl = slice.rfind('\n');
-      const std::string_view tail =
-          last_nl == std::string_view::npos ? slice : slice.substr(last_nl + 1);
-      const auto count_cp = [](std::string_view text) {
-        std::size_t chars = 0;
-        for (const char c : text)
-          if ((static_cast<unsigned char>(c) & 0xC0) != 0x80)
-            ++chars;
-        return chars;
-      };
-      const std::size_t total_chars = count_cp(slice);
-      const std::size_t tail_chars = count_cp(tail);
       const std::size_t ins_line = paste_->end_line;
       const std::size_t ins_col = paste_->end_col;
-      const std::size_t len = slice.size();
+      const std::size_t len = piece.take;
       const auto map = [&](Paste_state::Track &track) {
         if (track.byte < at)
           return;
@@ -1746,7 +1796,7 @@ void Editor::advance_paste() {
   const auto before = paste_->queue.inserted();
   const std::uint64_t budget = paste_->queue.frame_budget();
   const auto started = std::chrono::steady_clock::now();
-  const bool more = paste_->queue.drain(apply, reader);
+  const bool more = paste_->queue.drain(apply);
   if (!more)
     finish_paste();
 }
@@ -2164,6 +2214,7 @@ bool Editor::undo() {
     return true;
   }
   history_replays_ = std::move(replays);
+  replay_rate_ = Rate_limiter(1u << 20, 256u << 10, 16u << 20);
   history_replay_redo_ = false;
   history_cursor_before_ = cursor_before;
   advance_history_replay();
@@ -2198,10 +2249,46 @@ bool Editor::redo() {
     return true;
   }
   history_replays_ = std::move(replays);
+  replay_rate_ = Rate_limiter(1u << 20, 256u << 10, 16u << 20);
   history_cursor_after_ = cursor_after;
   history_replay_redo_ = true;
   advance_history_replay();
   return true;
+}
+
+std::string Editor::debug_memory() const {
+  const auto st = doc_.rope_stats();
+  char buf[512];
+  std::snprintf(
+      buf, sizeof buf,
+      "doc=%.1fMiB nodes=%zu depth=%zu leaves(mapped=%zu %.1fMiB, heap=%zu "
+      "%.1fMiB cap=%.1fMiB) sels=%zu",
+      doc_.byte_length() / 1048576.0, st.nodes, st.max_depth, st.mapped_leaves,
+      st.mapped_bytes / 1048576.0, st.heap_leaves, st.heap_bytes / 1048576.0,
+      st.heap_capacity / 1048576.0, selections_.size());
+  std::string out = buf;
+  if (journal_) {
+    std::snprintf(buf, sizeof buf, " journal(entries=%zu payload=%.1fMiB)",
+                  journal_->entry_count(),
+                  journal_->payload_bytes() / 1048576.0);
+    out += buf;
+  }
+  const Register &reg = unnamed_register();
+  std::uint64_t reg_bytes = 0;
+  for (const auto &part : reg.parts)
+    reg_bytes += history::slot_length(part);
+  std::snprintf(buf, sizeof buf, " register(parts=%zu %.1fMiB)",
+                reg.parts.size(), reg_bytes / 1048576.0);
+  out += buf;
+  if (paste_) {
+    std::snprintf(buf, sizeof buf,
+                  " paste(pending=%.1fMiB sel_text=%.1fMiB parts=%zu)",
+                  paste_->queue.pending() / 1048576.0,
+                  paste_->sel_text.size() / 1048576.0,
+                  paste_->record_parts.size());
+    out += buf;
+  }
+  return out;
 }
 
 int Editor::history_replay_percent() const {
@@ -2219,14 +2306,17 @@ int Editor::history_replay_percent() const {
 void Editor::advance_history_replay() {
   if (history_replays_.empty())
     return;
-  constexpr std::uint64_t kTick_budget =
-      1u << 20; // short ticks: the viewport must keep up
+  // The paste queue's meter: a ~12 ms work slot keeps the viewport live
+  // while the budget scales toward the safe limit (a fixed 1 MiB tick made
+  // a 2 GiB undo take tens of seconds at 30-60 ticks/s).
+  const auto started = std::chrono::steady_clock::now();
+  constexpr auto kFrameCap = std::chrono::milliseconds(12);
+  const std::uint64_t budget = replay_rate_.budget();
   std::uint64_t spent = 0;
-  while (!history_replays_.empty() && spent < kTick_budget) {
+  while (!history_replays_.empty() && spent < budget) {
     auto &replay = history_replays_.front();
     const std::uint64_t before = replay.done;
-    const bool complete =
-        journal_->apply_step(replay, doc_, kTick_budget - spent);
+    const bool complete = journal_->apply_step(replay, doc_, budget - spent);
     spent += replay.done - before;
     if (complete) {
       journal_->commit(replay);
@@ -2234,7 +2324,11 @@ void Editor::advance_history_replay() {
       history_replays_.pop_front();
       continue;
     }
+    if (std::chrono::steady_clock::now() - started > kFrameCap * 2)
+      break; // way over: yield the frame even mid-budget
   }
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  replay_rate_.record(elapsed, kFrameCap, spent >= budget);
   if (!history_replays_.empty())
     return;
   // completion: the same post-steps a synchronous undo runs

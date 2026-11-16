@@ -6,7 +6,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
-#include <thread>
 
 #include "document/document.h"
 #include "editor/editor.h"
@@ -2461,14 +2460,29 @@ TEST_CASE("G jump on a streamed GiB document is fast") {
   doc.open_mapped(blob.file, 64 * 1024);
   REQUIRE(doc.streaming());
   Editor editor(doc);
-  std::this_thread::sleep_for(std::chrono::seconds(3)); // background scan
+  // Incomplete index (no App loop pumps the background scan here): G lands
+  // on the last CONFIRMED line — the user's rule — and never scans.
+  const std::size_t known = doc.known_line_count();
   const auto t0 = std::chrono::steady_clock::now();
   CHECK(editor.move_doc_end());
   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::steady_clock::now() - t0)
                       .count();
-  fprintf(stderr, "[G] move_doc_end %lld ms\n", (static_cast<long long>(ms)));
+  fprintf(stderr, "[G] incomplete move_doc_end %lld ms\n",
+          static_cast<long long>(ms));
+  CHECK(editor.cursor().line() + 1 == known);
+  CHECK(ms < 100);
+  // A completed index jumps to the true end, still without a scan.
+  REQUIRE(doc.line_count() > 1000);
+  const auto t1 = std::chrono::steady_clock::now();
+  CHECK(editor.move_doc_end());
+  const auto ms2 = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t1)
+                       .count();
+  fprintf(stderr, "[G] complete move_doc_end %lld ms\n",
+          static_cast<long long>(ms2));
   CHECK(editor.cursor().line() > 0);
+  CHECK(ms2 < 100);
 }
 
 TEST_CASE("the line index keeps up with a giant paste") {
@@ -2612,4 +2626,198 @@ TEST_CASE("G without a completed index never scans") {
           (static_cast<long long>(ms)), editor.cursor().line());
   CHECK(ms < 200);
   CHECK(editor.cursor().line() + 1 == doc.known_line_count());
+}
+
+TEST_CASE("a stale cursor line clamps instead of throwing") {
+  // A (line, col) cursor can lag the document for a moment after a bulk
+  // edit or a jump. Converting it to a byte offset used to throw from
+  // Document::line_col_to_offset; uncaught, that aborted the editor
+  // (live 2 GiB session). Both storage paths must clamp.
+  {
+    Document doc;
+    doc.set_text("aaa\nbbb\nccc\n");
+    Cursor c;
+    c.set(999, 5); // line and column both far past the document
+    CHECK(c.byte_offset(doc) <= doc.byte_length());
+    c.set(1, 0);
+    CHECK(c.byte_offset(doc) == 4);
+  }
+  {
+    std::string text;
+    for (std::size_t i = 0; i < 64; ++i)
+      text += "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+    otter::test::Mapped_blob blob =
+        otter::test::make_blob("otter_stale_cursor.txt", text);
+    Document doc;
+    doc.open_mapped(blob.file, 64);
+    REQUIRE(doc.streaming());
+    Cursor c;
+    c.set(999, 99); // beyond the unscanned index too
+    CHECK(c.byte_offset(doc) <= doc.byte_length());
+  }
+}
+
+TEST_CASE("deleting most of a streamed document keeps the cursor usable") {
+  std::string text;
+  for (std::size_t i = 0; i < 200; ++i)
+    text += "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_delete_most.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 64);
+  REQUIRE(doc.streaming());
+  Editor editor(doc);
+  REQUIRE(editor.move_doc_end()); // cursor on the last line
+  const std::size_t keep = 64;
+  REQUIRE(editor.select_range(0, doc.byte_length() - keep));
+  REQUIRE(editor.delete_selection());
+  // the crashed call: a caret left on a line the erase removed
+  Cursor stale;
+  stale.set(199, 0);
+  std::size_t byte = 0;
+  CHECK_NOTHROW(byte = stale.byte_offset(doc));
+  CHECK(byte <= doc.byte_length());
+  CHECK_NOTHROW(byte = editor.cursor().byte_offset(doc));
+  CHECK(byte <= doc.byte_length());
+}
+
+TEST_CASE("a 2 GiB paste and its undo stay mapped (zero copy)") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return;
+  const char *file = std::getenv("OTTER_BIG_FILE");
+  if (file == nullptr)
+    return;
+  auto opened = otter::platform::Mapped_file::open(file);
+  REQUIRE(opened);
+  auto shared = std::make_shared<const otter::platform::Mapped_file>(
+      std::move(*opened));
+  Document doc;
+  doc.open_mapped(shared);
+  Editor editor(doc);
+  const auto dump = [&](const char *when) {
+    const auto st = doc.rope_stats();
+    fprintf(stderr,
+            "[trace] %s len=%.0fMiB leaves(mapped=%zu heap=%zu) nodes=%zu "
+            "depth=%zu max_leaf=%.1fKiB heap=%.1fMiB\n",
+            when, doc.byte_length() / 1048576.0, st.mapped_leaves,
+            st.heap_leaves, st.nodes, st.max_depth,
+            st.max_leaf_bytes / 1024.0, st.heap_bytes / 1048576.0);
+  };
+  dump("load");
+  REQUIRE(editor.select_range(0, doc.byte_length()));
+  REQUIRE(editor.delete_selection());
+  editor.wait_pending_edits();
+  dump("cut");
+  const auto compare_to_file = [&](const char *when) {
+    std::ifstream check(file, std::ios::binary);
+    REQUIRE(check.good());
+    const std::size_t len = doc.byte_length();
+    const std::size_t file_len = std::filesystem::file_size(file);
+    if (len != file_len) {
+      fprintf(stderr, "[trace] %s: LENGTH %zu vs file %zu\n", when, len,
+              file_len);
+      return false;
+    }
+    for (std::size_t off = 0; off < len;) {
+      const std::size_t take = std::min<std::size_t>(1u << 20, len - off);
+      std::string want(take, '\0');
+      check.seekg(static_cast<std::streamoff>(off));
+      check.read(want.data(), static_cast<std::streamsize>(take));
+      const std::string got = doc.text_in_range(off, off + take);
+      if (got != want) {
+        std::size_t k = 0;
+        while (k < got.size() && got[k] == want[k])
+          ++k;
+        fprintf(stderr, "[trace] %s: MISMATCH at %zu\n", when, off + k);
+        return false;
+      }
+      off += take;
+    }
+    return true;
+  };
+  REQUIRE(editor.paste_unnamed());
+  int guard = 0;
+  while (editor.paste_active() && guard++ < 100000)
+    editor.advance_paste();
+  dump("paste");
+  CHECK(compare_to_file("paste"));
+  REQUIRE(editor.undo());
+  guard = 0;
+  while (editor.history_replay_active() && guard++ < 100000)
+    editor.advance_history_replay();
+  dump("undo-paste");
+  REQUIRE(editor.undo());
+  guard = 0;
+  while (editor.history_replay_active() && guard++ < 100000)
+    editor.advance_history_replay();
+  dump("undo-cut");
+  CHECK(compare_to_file("undo-cut"));
+  // The SAVE path reads the snapshot spans directly (span.mapping->view),
+  // not text_in_range: verify that view of the first windows too.
+  {
+    const otter::document::Document_snapshot snap = doc.snapshot();
+    REQUIRE(snap.byte_length == std::filesystem::file_size(file));
+    std::ifstream check(file, std::ios::binary);
+    bool ok = true;
+    std::uint64_t walked = 0;
+    for (const auto &span : snap.spans) {
+      const std::uint64_t span_len = span.mapping ? span.length : span.text.size();
+      std::string bytes;
+      if (span.mapping)
+        bytes = std::string(span.mapping->view(span.file_offset, span.length));
+      else
+        bytes = span.text;
+      if (walked < (8u << 20)) {
+        std::string want(bytes.size(), '\0');
+        check.seekg(static_cast<std::streamoff>(walked));
+        check.read(want.data(), static_cast<std::streamsize>(want.size()));
+        if (bytes != want) {
+          fprintf(stderr, "[trace] save-span mismatch at %llu\n",
+                  static_cast<unsigned long long>(walked));
+          ok = false;
+          break;
+        }
+      }
+      walked += span_len;
+      if (walked >= (8u << 20))
+        break;
+    }
+    CHECK(ok);
+  }
+  // The restored document must be mapped leaves only, and its bytes must
+  // match the file (the save path streams these spans verbatim).
+  const auto final_stats = doc.rope_stats();
+  CHECK(final_stats.heap_bytes == 0);
+  CHECK(final_stats.mapped_leaves > 1000);
+  CHECK(doc.line_index_consistent());
+  {
+    std::ifstream check(file, std::ios::binary);
+    REQUIRE(check.good());
+    const std::size_t len = doc.byte_length();
+    bool identical = len == std::filesystem::file_size(file);
+    for (std::size_t off = 0; off < len && identical;) {
+      const std::size_t take = std::min<std::size_t>(1u << 20, len - off);
+      std::string want(take, '\0');
+      check.seekg(static_cast<std::streamoff>(off));
+      check.read(want.data(), static_cast<std::streamsize>(take));
+      identical = doc.text_in_range(off, off + take) == want;
+      if (!identical) {
+        const std::string got = doc.text_in_range(off, off + take);
+        std::size_t k = 0;
+        while (k < got.size() && k < want.size() && got[k] == want[k])
+          ++k;
+        fprintf(stderr, "[trace] MISMATCH at %zu (window %zu)\n", off + k,
+                off);
+        for (std::size_t j = 0; j < 24 && k + j < got.size() &&
+                                k + j < want.size();
+             ++j)
+          fprintf(stderr, "  [%zu] got=%02x want=%02x (%c%c)\n", k + j,
+                  static_cast<unsigned char>(got[k + j]),
+                  static_cast<unsigned char>(want[k + j]), got[k + j],
+                  want[k + j]);
+      }
+      off += take;
+    }
+    CHECK(identical);
+  }
 }

@@ -712,6 +712,36 @@ bool UndoJournal::apply_step(Replay &replay, document::Document &doc,
         const Payload_ref &ref = *payload_of(insert_slot);
         take = std::min<std::uint64_t>(ref.length - offset_in_side,
                                        budget - spent);
+        // Zero copy: splice the payload range in as MAPPED leaves. The old
+        // path read the bytes into a string first, which is why undoing a
+        // 2 GiB cut materialized 2 GiB of heap text (4.5M leaves, ~1.7 GiB
+        // of nodes on top).
+        if (const auto mapping = store_.mapping()) {
+          if (!replay.positioned) {
+            const auto pos = doc.offset_to_line_col(at);
+            replay.line = pos.first;
+            replay.col = pos.second;
+            replay.positioned = true;
+          }
+          const document::Document::Mapped_scan info =
+              document::Document::scan_mapped(
+                  *mapping, ref.offset + offset_in_side,
+                  static_cast<std::size_t>(take));
+          doc.insert_mapped(at, mapping, ref.offset + offset_in_side,
+                            static_cast<std::size_t>(take),
+                            static_cast<std::size_t>(replay.line),
+                            static_cast<std::size_t>(replay.col), info);
+          if (info.newlines == 0) {
+            replay.col += info.chars;
+          } else {
+            replay.line += info.newlines;
+            replay.col = info.chars_after_last;
+          }
+          replay.within += take;
+          replay.done += take;
+          spent += take;
+          continue;
+        }
         std::string window;
         (void)store_.read_bytes(ref.offset + offset_in_side, take,
                                 [&](std::string_view piece) {

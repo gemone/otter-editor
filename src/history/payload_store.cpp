@@ -1,5 +1,7 @@
 #include "history/payload_store.h"
 
+#include "platform/mmap.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -59,7 +61,8 @@ Payload_store::Payload_store(Payload_store &&other) noexcept
     : file_(std::exchange(other.file_, nullptr)), path_(std::move(other.path_)),
       size_(other.size_), cache_(std::move(other.cache_)),
       use_clock_(other.use_clock_), cache_bytes_(other.cache_bytes_),
-      cache_used_(other.cache_used_) {}
+      cache_used_(other.cache_used_), map_(std::move(other.map_)),
+      map_size_(other.map_size_) {}
 
 Payload_store &Payload_store::operator=(Payload_store &&other) noexcept {
   if (this != &other) {
@@ -71,6 +74,8 @@ Payload_store &Payload_store::operator=(Payload_store &&other) noexcept {
     use_clock_ = other.use_clock_;
     cache_bytes_ = other.cache_bytes_;
     cache_used_ = other.cache_used_;
+    map_ = std::move(other.map_);
+    map_size_ = other.map_size_;
   }
   return *this;
 }
@@ -233,6 +238,8 @@ Result<void> Payload_store::move_into(const std::string &dir) {
   }
   path_ = target;
   temp_ = false;
+  map_.reset(); // a cross-device copy replaced the inode; re-map lazily
+  map_size_ = 0;
   return {};
 }
 
@@ -313,6 +320,20 @@ Result<bool> Payload_store::read_bytes(
   return true;
 }
 
+std::shared_ptr<const platform::Mapped_file> Payload_store::mapping() const {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
+  if (file_ == nullptr || path_.empty())
+    return nullptr;
+  if (map_ && map_size_ == size_)
+    return map_;
+  auto opened = platform::Mapped_file::open(path_);
+  if (!opened)
+    return nullptr;
+  map_ = std::make_shared<const platform::Mapped_file>(std::move(*opened));
+  map_size_ = size_;
+  return map_;
+}
+
 void Payload_store::close() {
   const std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (file_ != nullptr) {
@@ -321,6 +342,8 @@ void Payload_store::close() {
   }
   cache_.clear();
   cache_used_ = 0;
+  map_.reset();
+  map_size_ = 0;
 }
 
 Payload_store::Cache_entry *

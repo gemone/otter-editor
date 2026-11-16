@@ -23,6 +23,8 @@
 #include "ui/output_view.h"
 #include "ui/placeholder_view.h"
 #include <cstdio>
+#include <cstdlib>
+#include <malloc.h>
 
 #include <algorithm>
 #include <atomic>
@@ -600,129 +602,147 @@ int App::run() {
   layout_dirty_ = false;
   draw();
   while (!quit_requested_) {
-    // While a save runs, wake often enough to advance its progress bar. The
-    // fuzzy popup wants the same cadence: a late index has to repopulate the
-    // list within ~50 ms rather than a quarter second.
-    const bool jobs_running = save_ != nullptr ||
-                              editor_.has_pending_edit_job() ||
-                              editor_.paste_active();
-    std::optional<sdl::Event> waiting = sdl::wait(
-        editor_.paste_active() || editor_.history_replay_active()
-            ? 5u
-            : (jobs_running
-                   ? 33u
-                   : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u)));
-    if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
-      static auto last_report = std::chrono::steady_clock::now();
-      static std::uint64_t loops = 0;
-      static std::uint64_t idle = 0;
-      static std::atomic<int> last_type{-1};
-      ++loops;
-      if (!waiting)
-        ++idle;
-      else
-        last_type.store(static_cast<int>(waiting->type));
-      const auto now = std::chrono::steady_clock::now();
-      if (now - last_report >= std::chrono::seconds(1)) {
-        fprintf(stderr, "[loop] %llu iters, %llu idle, last_event_type=%d\n",
-                (unsigned long long)loops, (unsigned long long)idle,
-                last_type.load());
-        loops = idle = 0;
-        last_report = now;
+    std::optional<sdl::Event> waiting; // reset by the catch on a bad event
+    bool dirty = false;                // set by the catch too
+    try {
+      // While a save runs, wake often enough to advance its progress bar. The
+      // fuzzy popup wants the same cadence: a late index has to repopulate the
+      // list within ~50 ms rather than a quarter second.
+      const bool jobs_running = save_ != nullptr ||
+                                editor_.has_pending_edit_job() ||
+                                editor_.paste_active();
+      waiting = sdl::wait(
+          editor_.paste_active() || editor_.history_replay_active()
+              ? 5u
+              : (jobs_running
+                     ? 33u
+                     : (pending_keymap() != nullptr || fuzzy_ ? 50u : 250u)));
+      if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
+        static auto last_report = std::chrono::steady_clock::now();
+        static std::uint64_t loops = 0;
+        static std::uint64_t idle = 0;
+        static std::atomic<int> last_type{-1};
+        ++loops;
+        if (!waiting)
+          ++idle;
+        else
+          last_type.store(static_cast<int>(waiting->type));
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_report >= std::chrono::seconds(1)) {
+          fprintf(stderr, "[loop] %llu iters, %llu idle, last_event_type=%d\n",
+                  (unsigned long long)loops, (unsigned long long)idle,
+                  last_type.load());
+          loops = idle = 0;
+          last_report = now;
+        }
       }
-    }
 
-    // geometry first: scroll clamping needs the current row count
-    // (resize events refresh it again below)
-    update_geometry();
-    bool dirty = false;
-    // file-dialog answers arrive here: async callback -> main loop
-    if (const auto chosen = dialog_.poll()) {
-      if (dialog_intent_ == Dialog_intent::open)
-        load_file(*chosen);
-      else if (dialog_intent_ == Dialog_intent::save_as)
-        save_file_as(*chosen);
-      dialog_intent_ = Dialog_intent::none;
-      dirty = true;
-    }
-    while (waiting) {
-      // A visibility toggle earlier in this same drain left the panel rects
-      // stale; recompute before the next event so its pointer hit test sees
-      // the layout the user will actually be looking at (not the slot from
-      // before the toggle).
-      if (layout_dirty_) {
+      // geometry first: scroll clamping needs the current row count
+      // (resize events refresh it again below)
+      update_geometry();
+      dirty = false;
+      // file-dialog answers arrive here: async callback -> main loop
+      if (const auto chosen = dialog_.poll()) {
+        if (dialog_intent_ == Dialog_intent::open)
+          load_file(*chosen);
+        else if (dialog_intent_ == Dialog_intent::save_as)
+          save_file_as(*chosen);
+        dialog_intent_ = Dialog_intent::none;
+        dirty = true;
+      }
+      while (waiting) {
+        // A visibility toggle earlier in this same drain left the panel rects
+        // stale; recompute before the next event so its pointer hit test sees
+        // the layout the user will actually be looking at (not the slot from
+        // before the toggle).
+        if (layout_dirty_) {
+          update_geometry();
+          layout_dirty_ = false;
+          dirty = true;
+        }
+        handle_event(*waiting);
+        // the state-change hook already ended the typing run; keep the policy
+        // sync as a cheap net for in-place policy edits
+        sync_text_input();
+        if (waiting->type != sdl::Event_type::other)
+          dirty = true;
+        if (quit_requested_)
+          break;
+        waiting = sdl::poll();
+      }
+      if (!quit_requested_ && service_timers())
+        dirty = true;
+      // Queue work runs ONLY in idle time: no event was waiting, so the
+      // user's input (handled above) never sits behind a paste slice.
+      if (!quit_requested_ && !waiting) {
+        // Idle shape maintenance: a big edit flags the rope; the probe
+        // walks every node when flagged, so it is throttled and never runs
+        // during bulk replays (their 1 MiB sub-edits re-arm the flag每 tick).
+        const auto shape_now = std::chrono::steady_clock::now();
+        if (!editor_.paste_active() && !editor_.history_replay_active() &&
+            shape_now - last_shape_check_ >= std::chrono::seconds(5)) {
+          last_shape_check_ = shape_now;
+          doc_.maintain_shape();
+        }
+        if (editor_.paste_active()) {
+          editor_.advance_paste();
+          dirty = true;
+          if (!editor_.paste_active())
+            trim_heap(); // the bulk phase just ended
+        } else if (editor_.history_replay_active()) {
+          editor_.advance_history_replay();
+          dirty = true; // real frames render between ticks
+          if (!editor_.history_replay_active()) {
+            debug_memory_dump("replay-end");
+            trim_heap(); // the replay just ended
+          }
+        } else if (!paste_queue_.empty() && !editor_.has_pending_edit_job()) {
+          if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
+            const auto &reg = editor_.unnamed_register();
+            fprintf(stderr, "[replay] queue=%zu reg_parts=%zu linewise=%d\n",
+                    paste_queue_.size(), reg.parts.size(), (int)reg.linewise);
+          }
+          // the paste finished: replay queued input through the normal
+          // dispatch paths, preserving the key/text distinction
+          auto queue = std::move(paste_queue_);
+          paste_queue_.clear();
+          for (auto &entry : queue) {
+            if (auto *key = std::get_if<key::Key>(&entry))
+              dispatch_key(*key);
+            else
+              handle_text_input(std::get<std::string>(entry));
+          }
+          dirty = true;
+        }
+      }
+      // A visibility toggle inside the drained events changed the layout after
+      // this iteration's update_geometry: recompute before painting.
+      if (!quit_requested_ && layout_dirty_) {
         update_geometry();
         layout_dirty_ = false;
         dirty = true;
       }
-      handle_event(*waiting);
-      // the state-change hook already ended the typing run; keep the policy
-      // sync as a cheap net for in-place policy edits
-      sync_text_input();
-      if (waiting->type != sdl::Event_type::other)
-        dirty = true;
-      if (quit_requested_)
-        break;
-      waiting = sdl::poll();
-    }
-    if (!quit_requested_ && service_timers())
-      dirty = true;
-    // Queue work runs ONLY in idle time: no event was waiting, so the
-    // user's input (handled above) never sits behind a paste slice.
-    if (!quit_requested_ && !waiting) {
-      // Idle shape maintenance: a big edit flags the rope; the probe
-      // walks every node when flagged, so it is throttled and never runs
-      // during bulk replays (their 1 MiB sub-edits re-arm the flag每 tick).
-      const auto shape_now = std::chrono::steady_clock::now();
-      if (!editor_.paste_active() && !editor_.history_replay_active() &&
-          shape_now - last_shape_check_ >= std::chrono::seconds(5)) {
-        last_shape_check_ = shape_now;
-        doc_.maintain_shape();
-      }
-      if (editor_.paste_active()) {
-        editor_.advance_paste();
-        dirty = true;
-      } else if (editor_.history_replay_active()) {
-        editor_.advance_history_replay();
-        dirty = true; // real frames render between ticks
-      } else if (!paste_queue_.empty() && !editor_.has_pending_edit_job()) {
-        if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
-          const auto &reg = editor_.unnamed_register();
-          fprintf(stderr, "[replay] queue=%zu reg_parts=%zu linewise=%d\n",
-                  paste_queue_.size(), reg.parts.size(), (int)reg.linewise);
+      if (!quit_requested_ && dirty) {
+        const bool bulk = editor_.paste_active();
+        const auto now = std::chrono::steady_clock::now();
+        if (!bulk || now - last_bulk_draw_ >= std::chrono::milliseconds(100)) {
+          last_bulk_draw_ = now;
+          draw();
+        } else {
+          dirty = true; // keep the pending frame for the next draw window
         }
-        // the paste finished: replay queued input through the normal
-        // dispatch paths, preserving the key/text distinction
-        auto queue = std::move(paste_queue_);
-        paste_queue_.clear();
-        for (auto &entry : queue) {
-          if (auto *key = std::get_if<key::Key>(&entry))
-            dispatch_key(*key);
-          else
-            handle_text_input(std::get<std::string>(entry));
-        }
-        dirty = true;
       }
-    }
-    // A visibility toggle inside the drained events changed the layout after
-    // this iteration's update_geometry: recompute before painting.
-    if (!quit_requested_ && layout_dirty_) {
-      update_geometry();
-      layout_dirty_ = false;
+    } catch (const std::exception &error) {
+      // One bad command or frame (a stale position, a half-applied edit)
+      // must not take the editor down: report it and keep the session.
+      log_.error(std::string("event loop: ") + error.what());
+      show_status_notice(std::string("internal error: ") + error.what());
+      waiting.reset(); // drop the event that failed instead of replaying it
       dirty = true;
-    }
-    if (!quit_requested_ && dirty) {
-      const bool bulk = editor_.paste_active();
-      const auto now = std::chrono::steady_clock::now();
-      if (!bulk || now - last_bulk_draw_ >= std::chrono::milliseconds(100)) {
-        last_bulk_draw_ = now;
-        draw();
-      } else {
-        dirty = true; // keep the pending frame for the next draw window
-      }
     }
   }
 
+  debug_memory_dump("exit");
   flush_linear_history(); // the debounce must not drop the tail on quit
   if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
     fprintf(stderr,
@@ -2093,6 +2113,32 @@ bool App::start_save(const std::string &path, bool save_as) {
   return true;
 }
 
+void App::trim_heap() {
+#if defined(__GLIBC__)
+  malloc_trim(0);
+#endif
+}
+
+void App::debug_memory_dump(const char *when) const {
+  if (std::getenv("OTTER_DEBUG_MEM") == nullptr)
+    return;
+  std::size_t rss_kb = 0;
+  if (std::FILE *f = std::fopen("/proc/self/statm", "r")) {
+    long total_pages = 0;
+    long resident = 0;
+    if (std::fscanf(f, "%ld %ld", &total_pages, &resident) == 2)
+      rss_kb = static_cast<std::size_t>(resident) * 4; // 4 KiB pages
+    std::fclose(f);
+  }
+  const struct mallinfo2 mi = mallinfo2();
+  std::fprintf(stderr,
+               "[mem] %s rss=%.1fMiB inuse=%.1fMiB arena=%.1fMiB mmap=%.1fMiB "
+               "%s\n",
+               when, rss_kb / 1024.0, mi.uordblks / 1048576.0,
+               (mi.arena + mi.hblkhd) / 1048576.0, mi.hblkhd / 1048576.0,
+               editor_.debug_memory().c_str());
+}
+
 bool App::service_save() {
   if (!save_)
     return false;
@@ -2165,6 +2211,8 @@ bool App::service_save() {
     // history anchor settled — save and save-as both pass here.
     static_cast<void>(emit_script_hook("on_save", path));
     static_cast<void>(emit_script_hook("on_after_save", path));
+    debug_memory_dump("save");
+    trim_heap();
   }
   if (quit_after_save_ && !save_ && !editor_.has_pending_edit_job() &&
       !editor_.paste_active() && !editor_.history_replay_active() &&

@@ -1565,67 +1565,149 @@ bool Editor::begin_paste(bool linewise) {
     return paste_parts(linewise);
   }
   // -- progressive: the core Chunk_queue drains across frames, one undo
-  // step at the end (rate limiting lives in the queue).
-  const bool single = selections_.size() == 1;
-  if (linewise && !single)
-    return paste_parts(linewise); // multi-cursor linewise: materialized
+  // step at the end (rate limiting lives in the queue). Every selection
+  // gets its own LANE, so a multi-cursor paste behaves like paste_after /
+  // on_text_input did for small registers.
   if (paste_ != nullptr)
     return false; // a paste is already running
-  // A large replaced selection must be captured into payloads.bin BEFORE
-  // the first slice erases it. The record then cites one ref per segment
-  // (payload refs are length-capped) instead of a multi-GiB heap string.
-  std::size_t sel_first = 0;
-  std::size_t sel_len = 0;
-  if (!linewise && selections_.size() == 1) {
-    const auto [first, second] = primary().range(doc_);
-    sel_first = first;
-    sel_len = second - first;
-  }
-  const bool need_capture =
-      sel_len > kProgressive_paste_min && journal_ != nullptr &&
-      journal_->payload_spill_available();
-  if (need_capture &&
-      !(paste_capture_ready_ && paste_capture_first_ == sel_first &&
-        paste_capture_second_ == sel_first + sel_len)) {
-    paste_capture_ready_ = false;
-    paste_waiting_capture_ = true;
-    paste_waiting_linewise_ = linewise;
-    start_paste_capture(sel_first, sel_first + sel_len);
-    return false; // editing is gated; the completion retries this paste
-  }
-  close_group();
-  paste_ = std::make_unique<Paste_state>();
-  paste_->cursor_before = primary().caret.byte_offset(doc_);
-  if (linewise) {
-    // single selection: the paste point is the start of the line below
-    const std::size_t line = primary().caret.line();
-    const bool last_line = !doc_.line_exists(line + 1);
-    std::size_t at =
-        last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
-    if (last_line && doc_.byte_offset_of_line(line) < doc_.byte_length()) {
-      // The newline opener is a direct mutation that the completion
-      // record folds into its first change.
-      doc_.insert(at, "\n");
-      paste_->opener = true;
-      paste_->opener_at = at;
-      paste_->base = at + 1;
-      for (Selection &sel : selections_) {
-        std::size_t b = sel.caret.byte_offset(doc_);
-        if (b >= at)
-          place_cursor(sel.caret, doc_, b + 1);
-        b = sel.anchor.byte_offset(doc_);
-        if (b >= at)
-          place_cursor(sel.anchor, doc_, b + 1);
-      }
+  struct Plan {
+    std::size_t at = 0;  // pre-mutation insert point
+    std::size_t del = 0; // replaced bytes (charwise)
+    bool opener = false; // a "\n" opens the line at `at`
+  };
+  std::vector<Plan> plans;
+  plans.reserve(selections_.size());
+  std::vector<std::size_t> plan_of_selection(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    Plan plan;
+    if (linewise) {
+      const std::size_t line = selections_[i].caret.line();
+      const bool last_line = !doc_.line_exists(line + 1);
+      plan.at =
+          last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
+      plan.opener =
+          last_line && doc_.byte_offset_of_line(line) < doc_.byte_length();
     } else {
-      paste_->base = at;
+      const auto [first, second] = selections_[i].range(doc_);
+      plan.at = first;
+      plan.del = second - first;
     }
-  } else {
-    const auto [first, second] = primary().range(doc_);
-    paste_->base = first;
-    paste_->sel_len = second - first;
-    if (paste_->sel_len != 0 && !paste_capture_ready_)
-      paste_->sel_text = doc_.text_in_range(first, second);
+    plans.push_back(plan);
+    plan_of_selection[i] = i;
+  }
+  // Dedupe identical insert points: the executors collapse them too.
+  {
+    std::vector<std::size_t> order(plans.size());
+    for (std::size_t i = 0; i < order.size(); ++i)
+      order[i] = i;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::size_t a, std::size_t b) {
+                       return plans[a].at < plans[b].at;
+                     });
+    std::vector<Plan> unique;
+    std::vector<std::size_t> rep(plans.size());
+    for (std::size_t idx : order) {
+      const Plan &p = plans[idx];
+      if (unique.empty() || unique.back().at != p.at ||
+          unique.back().del != p.del || unique.back().opener != p.opener)
+        unique.push_back(p);
+      rep[idx] = unique.size() - 1;
+    }
+    for (std::size_t &v : plan_of_selection)
+      v = rep[v];
+    plans = std::move(unique);
+  }
+  // A large replaced range must be captured into payloads.bin BEFORE the
+  // mutations erase it; the record then cites one ref per segment instead
+  // of a multi-GiB heap string.
+  std::vector<std::pair<std::size_t, std::size_t>> capture_ranges;
+  bool any_big_del = false;
+  for (const Plan &p : plans) {
+    if (p.del == 0)
+      continue;
+    capture_ranges.emplace_back(p.at, p.del);
+    if (p.del > kProgressive_paste_min)
+      any_big_del = true;
+  }
+  bool captured = false;
+  if (any_big_del && journal_ != nullptr &&
+      journal_->payload_spill_available()) {
+    if (paste_capture_ready_ && paste_capture_ranges_ == capture_ranges) {
+      captured = true;
+    } else {
+      paste_capture_ready_ = false;
+      paste_waiting_capture_ = true;
+      paste_waiting_linewise_ = linewise;
+      start_paste_capture(capture_ranges);
+      return false; // editing is gated; the completion retries this paste
+    }
+  }
+  // Read the replaced text (uncaptured, small) and the pre-edit positions
+  // BEFORE any mutation shifts them.
+  std::vector<std::string> sel_texts(plans.size());
+  if (!captured) {
+    for (std::size_t i = 0; i < plans.size(); ++i)
+      if (plans[i].del != 0)
+        sel_texts[i] =
+            doc_.text_in_range(plans[i].at, plans[i].at + plans[i].del);
+  }
+  std::vector<std::size_t> caret_bytes(selections_.size());
+  std::vector<std::size_t> anchor_bytes(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    caret_bytes[i] = selections_[i].caret.byte_offset(doc_);
+    anchor_bytes[i] = selections_[i].anchor.byte_offset(doc_);
+  }
+  paste_ = std::make_unique<Paste_state>();
+  paste_->cursor_before =
+      selections_.empty() ? doc_.byte_length() : caret_bytes.front();
+  // First-frame mutations, largest point first: a lower insert or erase
+  // never invalidates a higher plan's point.
+  for (std::size_t i = plans.size(); i-- > 0;) {
+    if (plans[i].opener)
+      doc_.insert(plans[i].at, "\n");
+    else if (plans[i].del != 0)
+      doc_.erase(plans[i].at, plans[i].del);
+  }
+  // Net mutation below a byte (openers add one, erases remove `del`).
+  const auto shift_below = [&](std::size_t b) {
+    std::int64_t shift = 0;
+    for (const Plan &p : plans) {
+      if (b >= p.at + p.del)
+        shift += (p.opener ? 1 : 0) - static_cast<std::int64_t>(p.del);
+      else
+        break; // at/inside a mutated range: clamp to its start
+    }
+    return shift;
+  };
+  paste_->lanes.resize(plans.size());
+  for (std::size_t i = 0; i < plans.size(); ++i) {
+    Paste_state::Lane &lane = paste_->lanes[i];
+    lane.base = static_cast<std::size_t>(
+        static_cast<std::int64_t>(plans[i].at) + shift_below(plans[i].at) +
+        (plans[i].opener ? 1 : 0));
+    lane.del_len = plans[i].del;
+    lane.opener = plans[i].opener;
+  }
+  paste_->lane_of_selection = std::move(plan_of_selection);
+  paste_->sel_texts = std::move(sel_texts);
+  paste_->captured = captured;
+  if (captured) {
+    paste_->capture_parts = paste_capture_parts_;
+    paste_->capture_counts = paste_capture_counts_;
+    paste_capture_parts_.clear();
+    paste_capture_counts_.clear();
+    paste_capture_ready_ = false;
+  }
+  // Relocate the selections through the same shift.
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    place_cursor(
+        selections_[i].caret, doc_,
+        static_cast<std::size_t>(static_cast<std::int64_t>(caret_bytes[i]) +
+                                 shift_below(caret_bytes[i])));
+    place_cursor(
+        selections_[i].anchor, doc_,
+        static_cast<std::size_t>(static_cast<std::int64_t>(anchor_bytes[i]) +
+                                 shift_below(anchor_bytes[i])));
   }
   // Track every selection position incrementally from here on.
   paste_->tracks.reserve(selections_.size());
@@ -1639,16 +1721,12 @@ bool Editor::begin_paste(bool linewise) {
     track.anchor.byte = sel.anchor.byte_offset(doc_);
     paste_->tracks.push_back(track);
   }
-  {
-    // The insert point's position, converted ONCE (the only conversion
-    // the fast path needs).
-    const Cursor probe = [&] {
-      Cursor c;
-      place_cursor(c, doc_, paste_->base);
-      return c;
-    }();
-    paste_->end_line = probe.line();
-    paste_->end_col = probe.char_col();
+  // Each lane's insert position, converted ONCE.
+  for (Paste_state::Lane &lane : paste_->lanes) {
+    Cursor probe;
+    place_cursor(probe, doc_, lane.base);
+    lane.end_line = probe.line();
+    lane.end_col = probe.char_col();
   }
   for (const history::Text_slot &slot : reg.parts) {
     paste_->record_parts.push_back(slot);
@@ -1662,27 +1740,9 @@ void Editor::advance_paste() {
   if (paste_ == nullptr)
     return;
   const auto apply = [this](const Chunk_queue::Slice &piece) {
-    const bool first = piece.first;
-    // Slices land at the fixed paste point; carets shift with the
-    // document. The user's caret is theirs — motions stay live.
-    const std::size_t at = static_cast<std::size_t>(
-        paste_->base + (first ? 0 : paste_->queue.inserted()));
-    if (first && paste_->sel_len != 0)
-      doc_.erase(at, paste_->sel_len);
-    // the paste tracks the insert point's (line, col): skip the insert's
-    // line-index resolution (an O(distance) scan on huge lines)
-    std::size_t ins_line = paste_->end_line;
-    std::size_t ins_col = paste_->end_col;
-    if (first) {
-      Cursor probe;
-      place_cursor(probe, doc_, at);
-      ins_line = probe.line();
-      ins_col = probe.char_col();
-    }
-    // Slice shape (newlines / chars / tail) and the insertion itself: a
-    // payload slice goes in as MAPPED leaves over payloads.bin (zero copy —
-    // a 2 GiB paste then materializes nothing) and its shape comes from the
-    // same scan; inline slices count from their bytes.
+    const std::uint64_t before = paste_->queue.inserted();
+    // Slice shape (newlines / chars / tail) and its bytes. A payload slice
+    // is MAPPED (zero copy); inline slices view their source.
     const auto shape_of = [](std::string_view text) {
       const std::size_t nl = static_cast<std::size_t>(
           std::count(text.begin(), text.end(), '\n'));
@@ -1702,132 +1762,116 @@ void Editor::advance_paste() {
     std::size_t newlines = 0;
     std::size_t total_chars = 0;
     std::size_t tail_chars = 0;
+    std::shared_ptr<const platform::Mapped_file> mapping;
+    document::Document::Mapped_scan info;
+    bool have_mapping = false;
+    std::string materialized; // defensive fallback for an unavailable map
+    std::string_view source = piece.text;
     if (piece.is_payload) {
-      std::shared_ptr<const platform::Mapped_file> mapping;
       if (journal_ != nullptr) {
         const auto mapped = journal_->payload_mapping();
-        if (mapped)
+        if (mapped && *mapped != nullptr) {
           mapping = *mapped;
+          info = document::Document::scan_mapped(
+              *mapping, piece.ref.offset + piece.source_offset, piece.take);
+          newlines = info.newlines;
+          total_chars = info.chars;
+          tail_chars = info.chars_after_last;
+          have_mapping = true;
+        }
       }
-      if (mapping != nullptr) {
-        const document::Document::Mapped_scan info =
-            document::Document::scan_mapped(
-                *mapping, piece.ref.offset + piece.source_offset, piece.take);
-        newlines = info.newlines;
-        total_chars = info.chars;
-        tail_chars = info.chars_after_last;
-        doc_.insert_mapped(at, mapping,
-                           piece.ref.offset + piece.source_offset, piece.take,
-                           ins_line, ins_col, info);
-      } else {
-        std::string window;
+      if (!have_mapping) {
         (void)journal_->read_payload_range(
             piece.ref.offset + piece.source_offset, piece.take,
             [&](std::string_view chunk) {
-              window += chunk;
+              materialized += chunk;
               return true;
             });
-        const auto shape = shape_of(window);
-        newlines = shape[0];
-        total_chars = shape[1];
-        tail_chars = shape[2];
-        doc_.insert(at, window, ins_line, ins_col);
+        source = materialized;
       }
-    } else {
-      const auto shape = shape_of(piece.text);
+    }
+    if (!have_mapping) {
+      const auto shape = shape_of(source);
       newlines = shape[0];
       total_chars = shape[1];
       tail_chars = shape[2];
-      doc_.insert(at, piece.text, ins_line, ins_col);
     }
-    if (first && paste_->sel_len != 0) {
-      // Selection replacement: exact byte mapping (once per paste).
-      for (Selection &sel : selections_) {
-        const auto shift = [&](std::size_t byte) {
-          if (byte > paste_->base + paste_->sel_len)
-            byte -= paste_->sel_len;
-          else if (byte > paste_->base)
-            byte = paste_->base;
-          if (byte >= at)
-            byte += piece.take;
-          return byte;
-        };
-        std::size_t b = shift(sel.caret.byte_offset(doc_));
-        place_cursor(sel.caret, doc_, b);
-        b = shift(sel.anchor.byte_offset(doc_));
-        place_cursor(sel.anchor, doc_, b);
-      }
-      // re-anchor the incremental tracks to the new positions
-      for (std::size_t i = 0;
-           i < selections_.size() && i < paste_->tracks.size(); ++i) {
-        auto &track = paste_->tracks[i];
-        track.caret.line = selections_[i].caret.line();
-        track.caret.col = selections_[i].caret.char_col();
-        track.caret.byte = selections_[i].caret.byte_offset(doc_);
-        track.anchor.line = selections_[i].anchor.line();
-        track.anchor.col = selections_[i].anchor.char_col();
-        track.anchor.byte = selections_[i].anchor.byte_offset(doc_);
-      }
-    } else {
-      // Fast path: pure arithmetic from the tracked (byte, line, col).
-      const std::size_t ins_line = paste_->end_line;
-      const std::size_t ins_col = paste_->end_col;
-      const std::size_t len = piece.take;
-      const auto map = [&](Paste_state::Track &track) {
-        if (track.byte < at)
-          return;
-        if (track.byte == at) {
-          // at the insert point: land at its new end
-          track.line = ins_line + newlines;
-          track.col = newlines == 0 ? ins_col + total_chars : tail_chars;
-          track.byte += len;
-          return;
-        }
-        // strictly after the insert
-        if (newlines == 0) {
-          if (track.line == ins_line)
-            track.col += total_chars;
-        } else {
-          if (track.line == ins_line)
-            track.col = tail_chars + (track.col - ins_col);
-          track.line += newlines;
-        }
+    const std::size_t lane_count = paste_->lanes.size();
+    std::vector<std::size_t> ats(lane_count);
+    std::vector<std::size_t> pre_line(lane_count);
+    std::vector<std::size_t> pre_col(lane_count);
+    for (std::size_t k = 0; k < lane_count; ++k) {
+      // Lane k already holds its own `before` bytes plus one share per
+      // lower lane (each landed below it).
+      ats[k] = paste_->lanes[k].base + (k + 1) * before;
+      pre_line[k] = paste_->lanes[k].end_line;
+      pre_col[k] = paste_->lanes[k].end_col;
+    }
+    // Caret tracking: every selection follows the lane it started in.
+    const std::size_t len = piece.take;
+    const auto map = [&](Paste_state::Track &track, std::size_t at,
+                         std::size_t ins_line, std::size_t ins_col) {
+      if (track.byte < at)
+        return;
+      if (track.byte == at) {
+        // at the insert point: land at its new end
+        track.line = ins_line + newlines;
+        track.col = newlines == 0 ? ins_col + total_chars : tail_chars;
         track.byte += len;
-      };
-      // The user outranks the paste: if a selection no longer matches its
-      // track (a click, a motion), re-anchor that track to the live
-      // position instead of yanking the caret back to the paste point.
-      for (std::size_t i = 0;
-           i < selections_.size() && i < paste_->tracks.size(); ++i) {
-        auto &track = paste_->tracks[i];
-        if (selections_[i].caret.line() != track.caret.line ||
-            selections_[i].caret.char_col() != track.caret.col)
-          track.caret.byte =
-              selections_[i].caret.byte_offset(doc_); // one conversion
-        track.caret.line = selections_[i].caret.line();
-        track.caret.col = selections_[i].caret.char_col();
-        if (selections_[i].anchor.line() != track.anchor.line ||
-            selections_[i].anchor.char_col() != track.anchor.col)
-          track.anchor.byte = selections_[i].anchor.byte_offset(doc_);
-        track.anchor.line = selections_[i].anchor.line();
-        track.anchor.col = selections_[i].anchor.char_col();
-        map(track.caret);
-        map(track.anchor);
+        return;
       }
-      for (std::size_t i = 0;
-           i < selections_.size() && i < paste_->tracks.size(); ++i) {
-        selections_[i].caret.set(paste_->tracks[i].caret.line,
-                                 paste_->tracks[i].caret.col);
-        selections_[i].anchor.set(paste_->tracks[i].anchor.line,
-                                  paste_->tracks[i].anchor.col);
+      // strictly after the insert
+      if (newlines == 0) {
+        if (track.line == ins_line)
+          track.col += total_chars;
+      } else {
+        if (track.line == ins_line)
+          track.col = tail_chars + (track.col - ins_col);
+        track.line += newlines;
       }
-      paste_->end_line = ins_line + newlines;
-      paste_->end_col = newlines == 0 ? ins_col + total_chars : tail_chars;
+      track.byte += len;
+    };
+    // The user outranks the paste: if a selection no longer matches its
+    // track (a click, a motion), re-anchor that track to the live position
+    // instead of yanking the caret back to the paste point.
+    for (std::size_t i = 0;
+         i < selections_.size() && i < paste_->tracks.size(); ++i) {
+      auto &track = paste_->tracks[i];
+      if (selections_[i].caret.line() != track.caret.line ||
+          selections_[i].caret.char_col() != track.caret.col)
+        track.caret.byte = selections_[i].caret.byte_offset(doc_);
+      track.caret.line = selections_[i].caret.line();
+      track.caret.col = selections_[i].caret.char_col();
+      if (selections_[i].anchor.line() != track.anchor.line ||
+          selections_[i].anchor.char_col() != track.anchor.col)
+        track.anchor.byte = selections_[i].anchor.byte_offset(doc_);
+      track.anchor.line = selections_[i].anchor.line();
+      track.anchor.col = selections_[i].anchor.char_col();
+      const std::size_t k = paste_->lane_of_selection[i];
+      map(track.caret, ats[k], pre_line[k], pre_col[k]);
+      map(track.anchor, ats[k], pre_line[k], pre_col[k]);
+    }
+    for (std::size_t i = 0;
+         i < selections_.size() && i < paste_->tracks.size(); ++i) {
+      selections_[i].caret.set(paste_->tracks[i].caret.line,
+                               paste_->tracks[i].caret.col);
+      selections_[i].anchor.set(paste_->tracks[i].anchor.line,
+                                paste_->tracks[i].anchor.col);
+    }
+    // Insert at every lane, HIGHEST first so the lower positions stay
+    // valid while the slice is placed.
+    for (std::size_t k = lane_count; k-- > 0;) {
+      if (have_mapping) {
+        doc_.insert_mapped(ats[k], mapping, piece.ref.offset + piece.source_offset,
+                           piece.take, pre_line[k], pre_col[k], info);
+      } else {
+        doc_.insert(ats[k], source, pre_line[k], pre_col[k]);
+      }
+      paste_->lanes[k].end_line = pre_line[k] + newlines;
+      paste_->lanes[k].end_col =
+          newlines == 0 ? pre_col[k] + total_chars : tail_chars;
     }
   };
-  const auto before = paste_->queue.inserted();
-  const std::uint64_t budget = paste_->queue.frame_budget();
-  const auto started = std::chrono::steady_clock::now();
   const bool more = paste_->queue.drain(apply);
   if (!more)
     finish_paste();
@@ -1836,55 +1880,73 @@ void Editor::advance_paste() {
 void Editor::finish_paste() {
   if (paste_ == nullptr)
     return;
+  bool any_change = paste_->queue.inserted() != 0;
+  for (const Paste_state::Lane &lane : paste_->lanes)
+    any_change = any_change || lane.del_len != 0 || lane.opener;
   // One undo step assembled ONCE, citing the register's payload entries:
   // the pasted bytes are already in the store, so the record is
   // metadata-sized and closing costs nothing (no close-time spill).
-  if (journal_ != nullptr && (paste_->queue.inserted() != 0 ||
-                              paste_->sel_len != 0 || paste_->opener)) {
+  if (journal_ != nullptr && any_change) {
     history::Transaction txn;
     txn.cursor_before = paste_->cursor_before;
     txn.cursor_after = primary().caret.byte_offset(doc_);
     txn.tag = "paste";
     txn.timestamp = history::now_ms();
-    std::uint64_t off = paste_->opener ? paste_->opener_at : paste_->base;
-    bool first_change = true;
-    if (paste_->opener) {
-      history::Change change;
-      change.offset = off;
-      change.ins_text = std::string("\n");
-      txn.changes.push_back(std::move(change));
-      off += 1;
-    }
-    // The replaced selection's erase side. Captured segments are del-only
-    // changes at the paste point (same-offset convention: forward replay
-    // erases them one by one, reverse replay re-inserts them in reverse
-    // order — both restore the exact bytes); a small selection rides the
-    // first insert change as before.
-    const bool del_on_insert =
-        paste_->sel_len != 0 && !paste_capture_ready_;
-    if (paste_->sel_len != 0 && paste_capture_ready_) {
-      for (history::Text_slot &slot : paste_capture_parts_) {
-        history::Change del;
-        del.offset = paste_->base;
-        del.del_text = std::move(slot);
-        txn.changes.push_back(std::move(del));
+    std::uint64_t parts_total = 0;
+    for (const history::Text_slot &slot : paste_->record_parts)
+      parts_total += history::slot_length(slot);
+    // Lanes ASCENDING with a folded delta (the apply_edits convention):
+    // forward replay lands lane by lane, and reverse replay undoes the
+    // highest lane first, so only offsets ABOVE the pending changes move
+    // and every stored offset stays exact in both directions.
+    std::uint64_t delta = 0;
+    std::size_t capture_cursor = 0; // captured range index
+    std::size_t part_cursor = 0;    // flattened captured slot index
+    for (std::size_t k = 0; k < paste_->lanes.size(); ++k) {
+      const Paste_state::Lane &lane = paste_->lanes[k];
+      const std::uint64_t at = lane.base + delta;
+      if (lane.opener) {
+        history::Change change;
+        change.offset = static_cast<std::size_t>(at - 1);
+        change.ins_text = std::string("\n");
+        txn.changes.push_back(std::move(change));
       }
-    }
-    paste_capture_parts_.clear();
-    paste_capture_ready_ = false;
-    for (const history::Text_slot &slot : paste_->record_parts) {
-      history::Change change;
-      change.offset = off;
-      if (del_on_insert && first_change)
-        change.del_text = std::move(paste_->sel_text);
-      change.ins_text = slot;
-      txn.changes.push_back(std::move(change));
-      off += history::slot_length(slot);
-      first_change = false;
+      if (lane.del_len != 0) {
+        if (paste_->captured) {
+          const std::size_t count = paste_->capture_counts[capture_cursor++];
+          for (std::size_t j = 0; j < count; ++j) {
+            history::Change change;
+            change.offset = static_cast<std::size_t>(at);
+            change.del_text = paste_->capture_parts[part_cursor++];
+            txn.changes.push_back(std::move(change));
+          }
+        } else {
+          history::Change change;
+          change.offset = static_cast<std::size_t>(at);
+          change.del_text = std::move(paste_->sel_texts[k]);
+          txn.changes.push_back(std::move(change));
+        }
+      }
+      std::uint64_t off = at;
+      for (const history::Text_slot &slot : paste_->record_parts) {
+        history::Change change;
+        change.offset = static_cast<std::size_t>(off);
+        change.ins_text = slot;
+        txn.changes.push_back(std::move(change));
+        off += history::slot_length(slot);
+      }
+      // `lane.base` already folds the first-frame mutations (openers and
+      // erased selections) of every lane BELOW it, so the folded delta only
+      // carries the pasted bytes of those lanes.
+      delta += parts_total;
     }
     journal_->record(std::move(txn));
     journal_->flush_buffers();
   }
+  paste_capture_parts_.clear();
+  paste_capture_counts_.clear();
+  paste_->capture_parts.clear();
+  paste_->capture_counts.clear();
   paste_.reset();
 }
 
@@ -2330,11 +2392,14 @@ std::string Editor::debug_memory() const {
                 reg.parts.size(), reg_bytes / 1048576.0);
   out += buf;
   if (paste_) {
+    std::size_t replaced = 0;
+    for (const std::string &text : paste_->sel_texts)
+      replaced += text.size();
     std::snprintf(buf, sizeof buf,
-                  " paste(pending=%.1fMiB sel_text=%.1fMiB parts=%zu)",
+                  " paste(pending=%.1fMiB sel_text=%.1fMiB parts=%zu lanes=%zu)",
                   paste_->queue.pending() / 1048576.0,
-                  paste_->sel_text.size() / 1048576.0,
-                  paste_->record_parts.size());
+                  replaced / 1048576.0, paste_->record_parts.size(),
+                  paste_->lanes.size());
     out += buf;
   }
   return out;
@@ -2400,19 +2465,25 @@ void Editor::adopt_pending_job(std::unique_ptr<Pending_edit_job> job) {
     start_pending_worker(*pending_jobs_.front()); // only the front job runs
 }
 
-void Editor::start_paste_capture(std::size_t first, std::size_t second) {
+void Editor::start_paste_capture(
+    const std::vector<std::pair<std::size_t, std::size_t>> &ranges) {
   auto job = std::make_unique<Pending_edit_job>();
   job->paste_capture = true;
   job->snapshot = doc_.snapshot();
-  job->runs.push_back(Pending_run{first, second - first});
-  job->total = second - first;
-  job->register_parts.push_back(history::Text_slot{kPending_ref});
+  paste_capture_ranges_.clear();
+  for (const auto &[start, len] : ranges) {
+    if (len == 0)
+      continue;
+    job->runs.push_back(Pending_run{start, len});
+    job->total += len;
+    job->register_parts.push_back(history::Text_slot{kPending_ref});
+    paste_capture_ranges_.emplace_back(start, len);
+  }
   job->register_linewise = false;
   job->register_index = 0; // completion consumes the parts directly
-  paste_capture_first_ = first;
-  paste_capture_second_ = second;
   paste_capture_ready_ = false;
   paste_capture_parts_.clear();
+  paste_capture_counts_.clear();
   adopt_pending_job(std::move(job));
 }
 
@@ -2566,9 +2637,32 @@ void Editor::service_pending_edits() {
       parts = std::move(out);
     };
     if (job.paste_capture) {
-      std::vector<history::Text_slot> parts = std::move(job.register_parts);
-      resolve_parts(parts);
-      paste_capture_parts_ = std::move(parts);
+      // Resolve per captured range so the lane boundaries stay known.
+      std::vector<history::Text_slot> flat;
+      std::vector<std::size_t> counts;
+      for (std::size_t r = 0; r < job.runs.size(); ++r) {
+        std::size_t n = 0;
+        if (failed) {
+          std::string text;
+          const Pending_run &run = job.runs[r];
+          (void)document::for_each_snapshot_bytes(job.snapshot, run.start,
+                                                  run.start + run.removed,
+                                                  [&](std::string_view w) {
+                                                    text += w;
+                                                    return true;
+                                                  });
+          flat.push_back(std::move(text));
+          n = 1;
+        } else {
+          for (const history::Payload_ref &ref : refs[r]) {
+            flat.push_back(history::Text_slot{ref});
+            ++n;
+          }
+        }
+        counts.push_back(n);
+      }
+      paste_capture_parts_ = std::move(flat);
+      paste_capture_counts_ = std::move(counts);
       paste_capture_ready_ = true;
     } else if (job.register_only) {
       // A streamed YANK: the worker produced the references and the

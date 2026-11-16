@@ -611,12 +611,26 @@ public:
   struct Paste_state {
     Chunk_queue queue;
     std::vector<history::Text_slot> record_parts; // for the completion txn
-    std::size_t base = 0;
-    std::size_t sel_len = 0;
-    std::string sel_text;
     std::uint64_t cursor_before = 0;
-    bool opener = false; // a "\n" line opener landed at opener_at
-    std::size_t opener_at = 0;
+    // One LANE per DISTINCT insert point (cursors on the same line/offset
+    // collapse, exactly as apply_edits collapses them). Slices land at
+    // EVERY lane, highest lane first, so the remaining positions stay
+    // valid while one is placed.
+    struct Lane {
+      std::size_t base = 0;    // insert point, final coordinates
+      std::size_t del_len = 0; // bytes this lane replaces (charwise)
+      bool opener = false;     // a "\n" opens the line at base - 1
+      std::size_t end_line = 0;
+      std::size_t end_col = 0;
+    };
+    std::vector<Lane> lanes;
+    std::vector<std::size_t> lane_of_selection; // selection -> lane index
+    // Per-lane erase side for the record: captured refs (counts per lane)
+    // or the materialized text of a small replaced range.
+    std::vector<history::Text_slot> capture_parts;
+    std::vector<std::size_t> capture_counts;
+    std::vector<std::string> sel_texts;
+    bool captured = false; // the del sides are payload refs, not text
     // Incremental (byte, line, column) tracking: per-slice caret mapping
     // is pure arithmetic (newline count + UTF-8 tail count of the slice),
     // never a byte<->line/col conversion — those are O(distance) scans on
@@ -631,14 +645,12 @@ public:
       Track anchor;
     };
     std::vector<Selection_track> tracks;
-    std::size_t end_line = 0; // the insert point's position, updated per slice
-    std::size_t end_col = 0;
   };
   std::unique_ptr<Paste_state> paste_;
   // Replaced-selection capture for the paste (see start_paste_capture).
   std::vector<history::Text_slot> paste_capture_parts_;
-  std::size_t paste_capture_first_ = 0;
-  std::size_t paste_capture_second_ = 0;
+  std::vector<std::size_t> paste_capture_counts_; // refs per captured range
+  std::vector<std::pair<std::size_t, std::size_t>> paste_capture_ranges_;
   bool paste_capture_ready_ = false;
   // A paste asked for a capture: retry it when the job completes (the
   // command itself is not queued anywhere — the Editor owns the retry).
@@ -651,7 +663,8 @@ public:
   // Stream [first, second) into the payload store for a paste that replaces
   // a large selection; `begin_paste` then cites the refs instead of
   // materializing the range into paste_->sel_text.
-  void start_paste_capture(std::size_t first, std::size_t second);
+  void start_paste_capture(
+      const std::vector<std::pair<std::size_t, std::size_t>> &ranges);
   Group group_;
   std::uint64_t merge_window_ms_ = 500;
   std::string pending_tag_; // "paste": the next group opens under it

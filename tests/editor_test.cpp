@@ -2899,3 +2899,111 @@ TEST_CASE("pasting over a 2 GiB selection captures it without materializing") {
   CHECK(doc.rope_stats().heap_bytes <= (4u << 20));
   CHECK(doc.line_index_consistent());
 }
+
+namespace {
+std::string multi_lane_doc() {
+  std::string text;
+  for (std::size_t i = 0; i < 32768; ++i) {
+    text += "0123456789012345678901234567890123456789012345678901234567890123";
+    text += '\n';
+  }
+  return text;
+}
+} // namespace
+
+TEST_CASE("multi-cursor progressive paste inserts at every lane") {
+  const std::string text = multi_lane_doc();
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_multilane_lw.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 64);
+  Editor editor(doc);
+  // register = the whole file (streamed: payload references)
+  REQUIRE(editor.select_range(0, doc.byte_length()));
+  (void)editor.yank_selection();
+  editor.wait_pending_edits();
+  REQUIRE_FALSE(editor.unnamed_register().parts.empty());
+  const std::size_t p0 = doc.byte_offset_of_line(1);
+  const std::size_t p100 = doc.byte_offset_of_line(101);
+  REQUIRE(editor.select_ranges(
+      {{doc.byte_offset_of_line(0), doc.byte_offset_of_line(0) + 1},
+       {doc.byte_offset_of_line(100), doc.byte_offset_of_line(100) + 1}}));
+  std::string expect = text;
+  expect.insert(p100, text); // descending: the lower lane's index stays valid
+  expect.insert(p0, text);
+  REQUIRE(editor.paste_unnamed_after()); // linewise, progressive
+  int guard = 0;
+  while (editor.paste_active() && guard++ < 200000)
+    editor.advance_paste();
+  REQUIRE(doc.byte_length() == expect.size());
+  for (std::size_t off = 0; off < expect.size(); off += (1u << 20)) {
+    const std::size_t take = std::min<std::size_t>(1u << 20, expect.size() - off);
+    CHECK(doc.text_in_range(off, off + take) == expect.substr(off, take));
+  }
+  CHECK(doc.rope_stats().heap_bytes <= (1u << 20));
+  // one undo step restores the original text
+  REQUIRE(editor.undo());
+  while (editor.history_replay_active() && guard++ < 200000)
+    editor.advance_history_replay();
+  REQUIRE(doc.byte_length() == text.size());
+  {
+    const std::string got = doc.text_in_range(0, text.size());
+    std::size_t k = 0;
+    while (k < got.size() && got[k] == text[k])
+      ++k;
+    if (k != got.size())
+      fprintf(stderr, "[multilane] undo: first mismatch at %zu (got '%c' "
+                      "want '%c')\n", k, got[k], text[k]);
+    CHECK(got == text);
+  }
+}
+
+TEST_CASE("multi-cursor progressive paste replaces every selection") {
+  const std::string text = multi_lane_doc();
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_multilane_replace.txt", text);
+  Document doc;
+  doc.open_mapped(blob.file, 64);
+  Editor editor(doc);
+  REQUIRE(editor.select_range(0, doc.byte_length()));
+  (void)editor.yank_selection();
+  editor.wait_pending_edits();
+  REQUIRE_FALSE(editor.unnamed_register().parts.empty());
+  constexpr std::size_t a = 1000;
+  constexpr std::size_t b = 1000000;
+  constexpr std::size_t k = 100;
+  REQUIRE(editor.select_ranges({{a, a + k}, {b, b + k}}));
+  std::string expect = text;
+  expect.replace(b, k, text); // descending
+  expect.replace(a, k, text);
+  REQUIRE(editor.paste_unnamed()); // charwise: each selection is replaced
+  int guard = 0;
+  while (editor.paste_active() && guard++ < 200000)
+    editor.advance_paste();
+  fprintf(stderr, "[multilane] len=%zu expect=%zu\n", doc.byte_length(),
+          expect.size());
+  REQUIRE(doc.byte_length() == expect.size());
+  {
+    const std::string got = doc.text_in_range(0, expect.size());
+    std::size_t k = 0;
+    while (k < got.size() && got[k] == expect[k])
+      ++k;
+    if (k != got.size())
+      fprintf(stderr, "[multilane] paste: first mismatch at %zu\n", k);
+    CHECK(got == expect);
+  }
+  CHECK(doc.rope_stats().heap_bytes <= (1u << 20));
+  REQUIRE(editor.undo());
+  while (editor.history_replay_active() && guard++ < 200000)
+    editor.advance_history_replay();
+  REQUIRE(doc.byte_length() == text.size());
+  {
+    const std::string got = doc.text_in_range(0, text.size());
+    std::size_t m = 0;
+    while (m < got.size() && got[m] == text[m])
+      ++m;
+    if (m != got.size())
+      fprintf(stderr, "[multilane] undo: first mismatch at %zu\n", m);
+    CHECK(got == text);
+  }
+}

@@ -502,11 +502,6 @@ public:
   // glibc retains them in its arenas, and a 4M-node rope churn leaves GBs
   // behind even though nothing is live.
   static void trim_heap();
-  // The progressive paste places ONE lane (single insert point): a
-  // multi-cursor paste of a >1 MiB register would paste at the primary
-  // only (and the legacy path materialized gigabytes). Refuse it with a
-  // notice until the per-lane placement lands.
-  bool paste_multi_guard();
   using Mx_filter = std::function<std::vector<const command::Command *>(
       const std::string &, std::vector<const command::Command *>)>;
   void set_mx_filter(Mx_filter f) { mx_filter_ = std::move(f); }

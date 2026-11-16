@@ -159,14 +159,18 @@ std::size_t Cursor::byte_offset(const document::Document &doc) const {
   // moment (a bulk edit or a jump leaves it on a line that no longer
   // exists). The conversion clamps — throwing here aborted the whole
   // editor (uncaught std::out_of_range from Document::line_col_to_offset
-  // right after a large delete shifted the line numbers).
+  // right after a large delete shifted the line numbers). The clamp uses
+  // known_line_count(): line_exists() would SCAN to an unknown line on an
+  // incomplete index (gigabytes on a stale position), the very stall the
+  // G jump already avoids.
+  const std::size_t known = doc.known_line_count();
   std::size_t line = line_;
-  if (!doc.line_exists(line)) {
-    const std::size_t known = doc.known_line_count();
-    line = known == 0 ? 0 : known - 1;
-  }
+  if (known == 0)
+    line = 0;
+  else if (line >= known)
+    line = known - 1;
   const std::size_t line_start = doc.line_col_to_offset(line, 0);
-  const std::size_t next = doc.line_exists(line + 1)
+  const std::size_t next = (line + 1 < known)
                                ? doc.line_col_to_offset(line + 1, 0)
                                : doc.byte_length();
   return std::min(doc.char_to_byte_on_line(line_start, char_col_), next);
@@ -1675,22 +1679,22 @@ void Editor::advance_paste() {
     std::size_t newlines = 0;
     std::size_t total_chars = 0;
     std::size_t tail_chars = 0;
-    if (piece.ref != nullptr) {
+    if (piece.is_payload) {
       const auto mapping = journal_ ? journal_->payload_mapping() : nullptr;
       if (mapping) {
         const document::Document::Mapped_scan info =
             document::Document::scan_mapped(
-                *mapping, piece.ref->offset + piece.source_offset, piece.take);
+                *mapping, piece.ref.offset + piece.source_offset, piece.take);
         newlines = info.newlines;
         total_chars = info.chars;
         tail_chars = info.chars_after_last;
         doc_.insert_mapped(at, mapping,
-                           piece.ref->offset + piece.source_offset, piece.take,
+                           piece.ref.offset + piece.source_offset, piece.take,
                            ins_line, ins_col, info);
       } else {
         std::string window;
         (void)journal_->read_payload_range(
-            piece.ref->offset + piece.source_offset, piece.take,
+            piece.ref.offset + piece.source_offset, piece.take,
             [&](std::string_view chunk) {
               window += chunk;
               return true;

@@ -67,10 +67,14 @@ public:
   // (a 2 GiB paste then materializes nothing). `first` marks the very first
   // slice of this queue (callers replace a selection then).
   struct Slice {
-    std::string_view text;                     // inline sources only
-    const history::Payload_ref *ref = nullptr; // payload sources only
-    std::uint64_t source_offset = 0;           // within the payload
-    std::size_t take = 0;                      // bytes in this slice
+    std::string_view text;    // inline sources only
+    // BY VALUE: the source is consumed (and possibly popped) before the
+    // sink runs, so a dangling view is impossible and a throw from the
+    // sink cannot re-queue the same slice forever.
+    history::Payload_ref ref{};
+    bool is_payload = false;  // payload sources only
+    std::uint64_t source_offset = 0; // within the payload
+    std::size_t take = 0;            // bytes in this slice
     bool first = false;
   };
   using Sink = std::function<void(const Slice &)>;

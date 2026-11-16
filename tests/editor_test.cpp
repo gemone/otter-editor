@@ -2654,6 +2654,16 @@ TEST_CASE("a stale cursor line clamps instead of throwing") {
     Cursor c;
     c.set(999, 99); // beyond the unscanned index too
     CHECK(c.byte_offset(doc) <= doc.byte_length());
+    // ...and it must not SCAN to get there: the clamp compares against the
+    // known line count instead of line_exists() (which would walk the
+    // unscanned remainder — gigabytes on a real file).
+    const std::size_t known_before = doc.known_line_count();
+    Cursor far;
+    far.set(999999, 0);
+    CHECK(far.byte_offset(doc) <= doc.byte_length());
+    // Bounded: LineIndex::line_col_to_offset probes line + 1 internally, so
+    // at most ONE more line is scanned — never the unscanned remainder.
+    CHECK(doc.known_line_count() <= known_before + 1);
   }
 }
 

@@ -25,30 +25,33 @@ bool Chunk_queue::drain(const Sink &apply) {
     Source &source = sources_.front();
     Slice slice;
     slice.first = inserted_ == 0;
+    // The slice points AT this source's bytes (`text` views them, `ref` is
+    // copied by value), so consume it BEFORE the sink runs: a throw from
+    // the sink must not leave the same slice queued for the next tick.
     if (const std::string *text = history::inline_text(source.slot)) {
       const std::size_t remaining = text->size() - source.offset;
       const std::size_t take = std::min<std::size_t>(remaining, kChunk);
       slice.text = std::string_view(*text).substr(source.offset, take);
       slice.take = take;
-      apply(slice); // BEFORE the pop: `text` views the source's bytes
       source.offset += take;
       if (source.offset >= text->size())
-        sources_.pop_front();
+        sources_.pop_front(); // `text` stays valid: the slot owns the bytes
       frame += take;
     } else {
-      const history::Payload_ref &ref = *history::payload_of(source.slot);
+      const history::Payload_ref ref = *history::payload_of(source.slot);
       const std::uint64_t remaining = ref.length - source.offset;
       const std::size_t take = static_cast<std::size_t>(
           std::min<std::uint64_t>(remaining, kChunk));
-      slice.ref = &ref;
+      slice.is_payload = true;
+      slice.ref = ref;
       slice.source_offset = source.offset;
       slice.take = take;
-      apply(slice); // BEFORE the pop: `ref` points into the source slot
       source.offset += take;
       if (source.offset >= ref.length)
         sources_.pop_front();
       frame += take;
     }
+    apply(slice);
     inserted_ += slice.take;
     if (std::chrono::steady_clock::now() - started > kFrameCap * 2)
       break; // way over: yield the frame even mid-budget

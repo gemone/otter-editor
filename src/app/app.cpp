@@ -24,7 +24,9 @@
 #include "ui/placeholder_view.h"
 #include <cstdio>
 #include <cstdlib>
+#if defined(__GLIBC__)
 #include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -2130,6 +2132,7 @@ void App::debug_memory_dump(const char *when) const {
       rss_kb = static_cast<std::size_t>(resident) * 4; // 4 KiB pages
     std::fclose(f);
   }
+#if defined(__GLIBC__)
   const struct mallinfo2 mi = mallinfo2();
   std::fprintf(stderr,
                "[mem] %s rss=%.1fMiB inuse=%.1fMiB arena=%.1fMiB mmap=%.1fMiB "
@@ -2137,6 +2140,10 @@ void App::debug_memory_dump(const char *when) const {
                when, rss_kb / 1024.0, mi.uordblks / 1048576.0,
                (mi.arena + mi.hblkhd) / 1048576.0, mi.hblkhd / 1048576.0,
                editor_.debug_memory().c_str());
+#else
+  std::fprintf(stderr, "[mem] %s rss=%.1fMiB allocator=n/a %s\n", when,
+               rss_kb / 1024.0, editor_.debug_memory().c_str());
+#endif
 }
 
 bool App::service_save() {
@@ -5739,6 +5746,8 @@ bool App::service_timers() {
   if (editor_.has_pending_edit_job()) {
     editor_.service_pending_edits();
     dirty = true; // the Cutting… badge advances + completion re-assembles
+    if (!editor_.has_pending_edit_job())
+      trim_heap(); // a cut frees gigabytes of rope nodes: return the arena
   }
   // A quit (or quit_forget) asked to wait for a streaming edit/paste:
   // retry once everything drained.

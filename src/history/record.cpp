@@ -103,14 +103,28 @@ bool decode_side(std::span<const std::byte> buf, std::size_t &pos,
   return true;
 }
 
+namespace {
+
+// The encoded size of one change side, exactly as encode_side writes it:
+// inline text costs its bytes, a payload REFERENCE costs 12 bytes. Charging
+// slot_length() here charged the bytes a reference points at, so a record
+// citing a 2 GiB cut counted as 2 GiB and was rejected by the 256 MiB cap
+// even though its encoding is tiny (the "history attach failed" bug).
+std::size_t encoded_side_size(const Text_slot &slot) {
+  if (const std::string *text = inline_text(slot))
+    return sizeof(std::uint32_t) + text->size();
+  return sizeof(std::uint64_t) + sizeof(std::uint32_t);
+}
+
+} // namespace
+
 std::string encode_payload(const Transaction &txn) {
   std::string out;
   std::size_t hint =
       3 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t) + txn.tag.size();
   for (const Change &c : txn.changes)
     hint += sizeof(std::uint64_t) + 1 + 2 * sizeof(std::uint32_t) +
-            2 * sizeof(std::uint64_t) + slot_length(c.del_text) +
-            slot_length(c.ins_text);
+            encoded_side_size(c.del_text) + encoded_side_size(c.ins_text);
   out.reserve(hint);
   put_u64(out, static_cast<std::uint64_t>(txn.cursor_before));
   put_u64(out, static_cast<std::uint64_t>(txn.cursor_after));
@@ -174,12 +188,12 @@ std::size_t encoded_payload_size(const Record &record) {
   if (record.type == Record_type::head_move)
     return 2 * sizeof(std::uint64_t);
   // keeps in step with encode_payload: tag/count fields plus per-change
-  // offset, both lengths, and both texts
+  // offset and both sides
   std::size_t size = 3 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t) +
                      record.txn.tag.size();
   for (const Change &c : record.txn.changes)
-    size += sizeof(std::uint64_t) + 1 + 2 * sizeof(std::uint32_t) +
-            slot_length(c.del_text) + slot_length(c.ins_text);
+    size += sizeof(std::uint64_t) + 1 + encoded_side_size(c.del_text) +
+            encoded_side_size(c.ins_text);
   return size;
 }
 

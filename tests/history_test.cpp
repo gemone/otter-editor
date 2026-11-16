@@ -514,6 +514,34 @@ TEST_CASE("record: the payload cap matches the reader's limit") {
         encode_record(move).size() - kRecordHeaderSize);
 }
 
+TEST_CASE("record: a payload REFERENCE does not eat the payload cap") {
+  // A 2 GiB cut cites its bytes by reference; the encoded record is tiny,
+  // so it must fit the cap. Charging the bytes a reference points at (the
+  // old encoded_payload_size) rejected the user's history attach with
+  // "record payload exceeds the 268435456-byte cap".
+  Transaction txn;
+  Change cut;
+  cut.offset = 0;
+  cut.del_text = Text_slot{Payload_ref{0, 2u << 30}};
+  txn.changes.push_back(cut);
+  txn.tag = "cut";
+  Record record;
+  record.txn = txn;
+  CHECK(encoded_payload_size(record) < 1024);
+  CHECK(encoded_payload_size(record) ==
+        encode_record(record).size() - kRecordHeaderSize);
+  CHECK(payload_fits(encoded_payload_size(record)));
+  // ...and the reader accepts + decodes it with the reference intact.
+  const std::string bytes = encode_record(record);
+  const auto decoded = decode_record(std::span<const std::byte>(
+      reinterpret_cast<const std::byte *>(bytes.data()), bytes.size()));
+  REQUIRE(decoded.has_value());
+  REQUIRE(decoded->record.txn.changes.size() == 1);
+  const Text_slot &side = decoded->record.txn.changes[0].del_text;
+  REQUIRE(payload_of(side) != nullptr);
+  CHECK(payload_of(side)->length == (2u << 30));
+}
+
 TEST_CASE("manifest: JSON round trip and version rejection") {
   Manifest m;
   m.doc_id = "doc";

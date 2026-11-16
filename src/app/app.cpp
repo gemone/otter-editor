@@ -2115,6 +2115,19 @@ bool App::start_save(const std::string &path, bool save_as) {
 
 void App::trim_heap() { platform::trim_heap(); }
 
+bool App::paste_multi_guard() {
+  if (editor_.state().cursor_count <= 1)
+    return true;
+  std::uint64_t total = 0;
+  for (const history::Text_slot &slot : editor_.unnamed_register().parts)
+    total += history::slot_length(slot);
+  if (total <= (1u << 20))
+    return true; // small registers take the multi-selection streaming path
+  show_status_notice(
+      "Multi-cursor paste of a >1 MiB register is not supported yet");
+  return false;
+}
+
 void App::debug_memory_dump(const char *when) const {
   if (std::getenv("OTTER_DEBUG_MEM") == nullptr)
     return;
@@ -4682,13 +4695,19 @@ void App::setup_keymap() {
                 editor_.delete_selection();
               });
   add_command("paste", "Paste the unnamed register at the caret", "clipboard",
-              [this] { editor_.paste_unnamed(); });
+              [this] {
+                if (paste_multi_guard())
+                  editor_.paste_unnamed();
+              });
   add_command("yank_line", "Copy the current line to the clipboard",
               "clipboard",
               [this, sync_clipboard] { sync_clipboard(editor_.yank_line()); });
   add_command("paste_after",
               "Paste the unnamed register at/after the caret (line-wise below)",
-              "clipboard", [this] { editor_.paste_unnamed_after(); });
+              "clipboard", [this] {
+                if (paste_multi_guard())
+                  editor_.paste_unnamed_after();
+              });
   add_command("delete_selection", "Delete the selection", "edit",
               [this] { editor_.delete_selection(); });
   add_command("clear_selection", "Drop the selection, keep the caret", "edit",

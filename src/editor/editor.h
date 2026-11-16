@@ -569,6 +569,9 @@ public:
     // A yank job streams a selection's bytes and fills the register only:
     // nothing records, nothing mutates.
     bool register_only = false;
+    // Paste over a large selection: the replaced range streams into the
+    // store first; completion hands the parts to the paste (no heap copy).
+    bool paste_capture = false;
     std::jthread thread; // declared last: joins first-out
   };
   // True while a huge delete streams in the background (the record assembles
@@ -631,10 +634,23 @@ public:
     std::size_t end_col = 0;
   };
   std::unique_ptr<Paste_state> paste_;
+  // Replaced-selection capture for the paste (see start_paste_capture).
+  std::vector<history::Text_slot> paste_capture_parts_;
+  std::size_t paste_capture_first_ = 0;
+  std::size_t paste_capture_second_ = 0;
+  bool paste_capture_ready_ = false;
+  // A paste asked for a capture: retry it when the job completes (the
+  // command itself is not queued anywhere — the Editor owns the retry).
+  bool paste_waiting_capture_ = false;
+  bool paste_waiting_linewise_ = false;
   bool queued_undo_ = false;
   bool queued_redo_ = false;
   void adopt_pending_job(std::unique_ptr<Pending_edit_job> job);
   void start_pending_worker(Pending_edit_job &job);
+  // Stream [first, second) into the payload store for a paste that replaces
+  // a large selection; `begin_paste` then cites the refs instead of
+  // materializing the range into paste_->sel_text.
+  void start_paste_capture(std::size_t first, std::size_t second);
   Group group_;
   std::uint64_t merge_window_ms_ = 500;
   std::string pending_tag_; // "paste": the next group opens under it

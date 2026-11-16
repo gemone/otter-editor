@@ -2831,3 +2831,71 @@ TEST_CASE("a 2 GiB paste and its undo stay mapped (zero copy)") {
     CHECK(identical);
   }
 }
+
+TEST_CASE("pasting over a 2 GiB selection captures it without materializing") {
+  if (std::getenv("OTTER_BIG_TEST") == nullptr)
+    return;
+  const char *file = std::getenv("OTTER_BIG_FILE");
+  if (file == nullptr)
+    return;
+  auto opened = otter::platform::Mapped_file::open(file);
+  REQUIRE(opened);
+  auto shared = std::make_shared<const otter::platform::Mapped_file>(
+      std::move(*opened));
+  Document doc;
+  doc.open_mapped(shared);
+  Editor editor(doc);
+  const auto compare_to_file = [&](const char *when) {
+    std::ifstream check(file, std::ios::binary);
+    REQUIRE(check.good());
+    const std::size_t len = doc.byte_length();
+    if (len != std::filesystem::file_size(file)) {
+      fprintf(stderr, "[capture] %s: LENGTH %zu\n", when, len);
+      return false;
+    }
+    for (std::size_t off = 0; off < len;) {
+      const std::size_t take = std::min<std::size_t>(1u << 20, len - off);
+      std::string want(take, '\0');
+      check.seekg(static_cast<std::streamoff>(off));
+      check.read(want.data(), static_cast<std::streamsize>(take));
+      if (doc.text_in_range(off, off + take) != want) {
+        fprintf(stderr, "[capture] %s: MISMATCH at %zu\n", when, off);
+        return false;
+      }
+      off += take;
+    }
+    return true;
+  };
+  // Fill the unnamed register with the whole file (streamed: payload refs).
+  REQUIRE(editor.select_range(0, doc.byte_length()));
+  const auto yank = editor.yank_selection();
+  editor.wait_pending_edits();
+  // The streamed yank must install its resolved parts in the register.
+  CHECK_FALSE(yank.has_value());
+  CHECK_FALSE(editor.unnamed_register().parts.empty());
+  REQUIRE(doc.rope_stats().heap_bytes == 0);
+  // Paste it back over the whole-selection: the replaced range must be
+  // CAPTURED into the store, not materialized in paste_->sel_text.
+  REQUIRE(editor.select_range(0, doc.byte_length()));
+  const bool started = editor.paste_unnamed();
+  CHECK_FALSE(started);                         // the capture job starts
+  CHECK(editor.has_pending_edit_job());
+  editor.wait_pending_edits(); // the capture runs as a pending job
+  REQUIRE(editor.paste_active()); // completion retried the paste
+  int guard = 0;
+  while (editor.paste_active() && guard++ < 200000)
+    editor.advance_paste();
+  CHECK(compare_to_file("paste"));
+  const auto pasted = doc.rope_stats();
+  fprintf(stderr,
+          "[capture] paste: heap=%.1fMiB nodes=%zu leaves(mapped=%zu)\n",
+          pasted.heap_bytes / 1048576.0, pasted.nodes, pasted.mapped_leaves);
+  CHECK(pasted.heap_bytes <= (4u << 20));
+  // Undo: the captured del side restores the replaced bytes from the store.
+  REQUIRE(editor.undo());
+  while (editor.history_replay_active() && guard++ < 200000)
+    editor.advance_history_replay();
+  CHECK(compare_to_file("undo"));
+  CHECK(doc.rope_stats().heap_bytes <= (4u << 20));
+  CHECK(doc.line_index_consistent());
+}

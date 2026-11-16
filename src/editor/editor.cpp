@@ -1570,6 +1570,28 @@ bool Editor::begin_paste(bool linewise) {
     return paste_parts(linewise); // multi-cursor linewise: materialized
   if (paste_ != nullptr)
     return false; // a paste is already running
+  // A large replaced selection must be captured into payloads.bin BEFORE
+  // the first slice erases it. The record then cites one ref per segment
+  // (payload refs are length-capped) instead of a multi-GiB heap string.
+  std::size_t sel_first = 0;
+  std::size_t sel_len = 0;
+  if (!linewise && selections_.size() == 1) {
+    const auto [first, second] = primary().range(doc_);
+    sel_first = first;
+    sel_len = second - first;
+  }
+  const bool need_capture =
+      sel_len > kProgressive_paste_min && journal_ != nullptr &&
+      journal_->payload_spill_available();
+  if (need_capture &&
+      !(paste_capture_ready_ && paste_capture_first_ == sel_first &&
+        paste_capture_second_ == sel_first + sel_len)) {
+    paste_capture_ready_ = false;
+    paste_waiting_capture_ = true;
+    paste_waiting_linewise_ = linewise;
+    start_paste_capture(sel_first, sel_first + sel_len);
+    return false; // editing is gated; the completion retries this paste
+  }
   close_group();
   paste_ = std::make_unique<Paste_state>();
   paste_->cursor_before = primary().caret.byte_offset(doc_);
@@ -1601,7 +1623,7 @@ bool Editor::begin_paste(bool linewise) {
     const auto [first, second] = primary().range(doc_);
     paste_->base = first;
     paste_->sel_len = second - first;
-    if (paste_->sel_len != 0)
+    if (paste_->sel_len != 0 && !paste_capture_ready_)
       paste_->sel_text = doc_.text_in_range(first, second);
   }
   // Track every selection position incrementally from here on.
@@ -1827,10 +1849,27 @@ void Editor::finish_paste() {
       txn.changes.push_back(std::move(change));
       off += 1;
     }
+    // The replaced selection's erase side. Captured segments are del-only
+    // changes at the paste point (same-offset convention: forward replay
+    // erases them one by one, reverse replay re-inserts them in reverse
+    // order — both restore the exact bytes); a small selection rides the
+    // first insert change as before.
+    const bool del_on_insert =
+        paste_->sel_len != 0 && !paste_capture_ready_;
+    if (paste_->sel_len != 0 && paste_capture_ready_) {
+      for (history::Text_slot &slot : paste_capture_parts_) {
+        history::Change del;
+        del.offset = paste_->base;
+        del.del_text = std::move(slot);
+        txn.changes.push_back(std::move(del));
+      }
+    }
+    paste_capture_parts_.clear();
+    paste_capture_ready_ = false;
     for (const history::Text_slot &slot : paste_->record_parts) {
       history::Change change;
       change.offset = off;
-      if (first_change && paste_->sel_len != 0)
+      if (del_on_insert && first_change)
         change.del_text = std::move(paste_->sel_text);
       change.ins_text = slot;
       txn.changes.push_back(std::move(change));
@@ -2355,6 +2394,22 @@ void Editor::adopt_pending_job(std::unique_ptr<Pending_edit_job> job) {
     start_pending_worker(*pending_jobs_.front()); // only the front job runs
 }
 
+void Editor::start_paste_capture(std::size_t first, std::size_t second) {
+  auto job = std::make_unique<Pending_edit_job>();
+  job->paste_capture = true;
+  job->snapshot = doc_.snapshot();
+  job->runs.push_back(Pending_run{first, second - first});
+  job->total = second - first;
+  job->register_parts.push_back(history::Text_slot{kPending_ref});
+  job->register_linewise = false;
+  job->register_index = 0; // completion consumes the parts directly
+  paste_capture_first_ = first;
+  paste_capture_second_ = second;
+  paste_capture_ready_ = false;
+  paste_capture_parts_.clear();
+  adopt_pending_job(std::move(job));
+}
+
 void Editor::start_pending_worker(Pending_edit_job &job) {
   auto *raw = &job;
   auto *journal = journal_.get();
@@ -2504,8 +2559,24 @@ void Editor::service_pending_edits() {
       }
       parts = std::move(out);
     };
-    resolve_parts(registers_[job.register_index].parts);
-    resolve_parts(registers_[0].parts);
+    if (job.paste_capture) {
+      std::vector<history::Text_slot> parts = std::move(job.register_parts);
+      resolve_parts(parts);
+      paste_capture_parts_ = std::move(parts);
+      paste_capture_ready_ = true;
+    } else if (job.register_only) {
+      // A streamed YANK: the worker produced the references and the
+      // registers were left empty for it. Install them now (this is the
+      // only place they can land — nothing else calls
+      // write_yank_register_parts, so a >1 MiB copy used to paste nothing).
+      std::vector<history::Text_slot> parts = std::move(job.register_parts);
+      resolve_parts(parts);
+      write_yank_register_parts(std::move(parts), job.register_linewise);
+    } else {
+      resolve_parts(registers_[job.register_index].parts);
+      resolve_parts(registers_[0].parts);
+    }
+    const bool retry_paste = job.paste_capture && paste_waiting_capture_;
     // Record the bucket in order: the cut's own record first, then every
     // txn sealed while the job ran.
     for (history::Transaction &txn : job.deferred)
@@ -2514,6 +2585,12 @@ void Editor::service_pending_edits() {
     pending_jobs_.pop_front();
     if (!pending_jobs_.empty() && !pending_jobs_.front()->thread.joinable())
       start_pending_worker(*pending_jobs_.front());
+    if (retry_paste) {
+      paste_waiting_capture_ = false;
+      const bool lw = paste_waiting_linewise_;
+      paste_waiting_linewise_ = false;
+      (void)begin_paste(lw); // the capture is ready: the paste proceeds
+    }
   }
   // Queued history ops run once the queue is fully drained.
   if (pending_jobs_.empty()) {

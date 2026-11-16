@@ -12,9 +12,15 @@
 namespace otter::test {
 
 // A file under the system temp directory (/tmp on POSIX, %TEMP% on
-// Windows) — tests must not assume a POSIX root.
+// Windows) — tests must not assume a POSIX root. Returned CANONICALIZED:
+// macOS returns /var/folders/... which is a symlink to /private/var, and
+// the app records the resolved path, so a raw expectation never matches.
 inline std::string temp_path(const std::string &name) {
-  return (std::filesystem::temp_directory_path() / name).string();
+  const std::filesystem::path path =
+      std::filesystem::temp_directory_path() / name;
+  std::error_code ec;
+  const auto canonical = std::filesystem::weakly_canonical(path, ec);
+  return ec ? path.string() : canonical.string();
 }
 
 // A fresh directory for a test: drop anything left by a previous run.

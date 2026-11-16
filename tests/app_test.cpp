@@ -4898,7 +4898,7 @@ TEST_CASE("M-x records the executed command name") {
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("save_file");
   otter::sdl::push_key(Key::enter); // mx_confirm
   push_quit_cmd();
@@ -4926,7 +4926,7 @@ TEST_CASE("open_recent switches to the most recent other file") {
   REQUIRE(app.load_file(first));
   REQUIRE(app.load_file(second));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("open_recent");
   otter::sdl::push_key(Key::enter);
   push_quit_cmd();
@@ -5480,7 +5480,7 @@ TEST_CASE("open_recent keeps the unsaved-changes notice") {
   otter::sdl::push_raw_key('i');
   otter::sdl::push_text_input("dirty"); // buffer now has unsaved changes
   otter::sdl::push_key(Key::escape);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("open_recent");
   otter::sdl::push_key(Key::enter);
   push_forget();

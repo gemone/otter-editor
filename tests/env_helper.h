@@ -9,6 +9,12 @@
 #include <filesystem>
 #include <string>
 
+#ifdef _WIN32
+#include <windows.h>
+
+#include <vector>
+#endif
+
 namespace otter::test {
 
 // A file under the system temp directory (/tmp on POSIX, %TEMP% on
@@ -20,7 +26,18 @@ inline std::string temp_path(const std::string &name) {
       std::filesystem::temp_directory_path() / name;
   std::error_code ec;
   const auto canonical = std::filesystem::weakly_canonical(path, ec);
-  return ec ? path.string() : canonical.string();
+  std::string out = ec ? path.string() : canonical.string();
+#ifdef _WIN32
+  // temp_directory_path() hands out the 8.3 short form ("ADMINI~1") while
+  // the app records long paths; expand it so expectations match.
+  std::vector<wchar_t> wide(32768);
+  const DWORD n = ::GetLongPathNameW(
+      std::filesystem::path(out).wstring().c_str(), wide.data(),
+      static_cast<DWORD>(wide.size()));
+  if (n != 0 && n < wide.size())
+    out = std::filesystem::path(std::wstring(wide.data(), n)).string();
+#endif
+  return out;
 }
 
 // A fresh directory for a test: drop anything left by a previous run.

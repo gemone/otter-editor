@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <filesystem>
 #include <cstring>
 #include <thread>
 #include <utility>
@@ -55,20 +56,42 @@ Error io_error(std::string path, std::string detail) {
 Payload_store::~Payload_store() {
   if (file_ != nullptr)
     std::fclose(file_);
+  // A RAM journal's store dies with it (a migrated store is the journal's
+  // payloads.bin now and must stay).
+  if (temp_ && !path_.empty()) {
+#ifdef _WIN32
+    const std::wstring wide = std::filesystem::path(path_).wstring();
+    if (::DeleteFileW(wide.c_str()) == 0) {
+      // Zero-copy rope leaves still map payloads.bin: Windows refuses to
+      // delete a mapped file, so schedule it for the next reboot instead
+      // of leaking it forever.
+      (void)::MoveFileExW(wide.c_str(), nullptr,
+                          MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+#else
+    std::remove(path_.c_str());
+#endif
+  }
 }
 
 Payload_store::Payload_store(Payload_store &&other) noexcept
     : file_(std::exchange(other.file_, nullptr)), path_(std::move(other.path_)),
-      size_(other.size_), cache_(std::move(other.cache_)),
+      temp_(other.temp_), size_(other.size_), cache_(std::move(other.cache_)),
       use_clock_(other.use_clock_), cache_bytes_(other.cache_bytes_),
       cache_used_(other.cache_used_), map_(std::move(other.map_)),
-      map_size_(other.map_size_) {}
+      map_size_(other.map_size_) {
+  other.temp_ = false; // the moved-from store must not delete the file
+  other.path_.clear();
+}
 
 Payload_store &Payload_store::operator=(Payload_store &&other) noexcept {
   if (this != &other) {
     close();
     file_ = std::exchange(other.file_, nullptr);
     path_ = std::move(other.path_);
+    temp_ = other.temp_;
+    other.temp_ = false;
+    other.path_.clear();
     size_ = other.size_;
     cache_ = std::move(other.cache_);
     use_clock_ = other.use_clock_;

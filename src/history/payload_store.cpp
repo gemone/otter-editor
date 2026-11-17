@@ -111,7 +111,14 @@ Result<Payload_store> Payload_store::open(const std::string &dir,
           Error{Error_code::io, dir, platform::message(made)});
     }
   }
-  store.file_ = std::fopen(store.path_.c_str(), "ab+e");
+  // "e" (close-on-exec) is a glibc extension; MSVC rejects the mode string
+  // and the invalid-parameter handler aborts the process (0xC0000409).
+#ifdef _WIN32
+  constexpr const char *kMode = "ab+";
+#else
+  constexpr const char *kMode = "ab+e";
+#endif
+  store.file_ = std::fopen(store.path_.c_str(), kMode);
   if (store.file_ == nullptr)
     return std::unexpected(
         Error{Error_code::io, store.path_, "cannot open payloads.bin"});

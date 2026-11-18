@@ -2310,6 +2310,12 @@ void App::apply_theme() {
   static_cast<void>(emit_script_hook("on_theme_changed"));
 }
 
+void App::arm_swallow(const key::Key &k) {
+  swallow_next_text_ = text_producing(k);
+  swallow_composed_ = swallow_next_text_ && sdl::composes_alt() &&
+                      (k.mods & key::mod_alt) != 0;
+}
+
 void App::sync_text_input() {
   if (!window_)
     return;
@@ -2332,10 +2338,17 @@ void App::sync_text_input() {
     return;
   text_input_on_ = want;
   // A consumed printable arms the one-shot swallow guard for its paired
-  // text event. Across a text-input transition that event never arrives
-  // (off) or belongs to the old mode; a stale guard would eat the first
-  // real IME commit, so drop it with the transition.
-  swallow_next_text_ = false;
+  // text event. Turning text input OFF means that event never arrives, so
+  // drop the guard with the transition. Turning it ON keeps it ONLY for a
+  // macOS composed Option chord: that transition is usually caused by the
+  // very key that produced the text (opening M-x from a text-less NORMAL
+  // state would otherwise leak "≈" into the prompt, so the typed command
+  // became "≈quit_forget" and nothing ran). Any other guard must go: the
+  // first IME commit after entering insert mode is real text.
+  if (!want || !swallow_composed_) {
+    swallow_next_text_ = false;
+    swallow_composed_ = false;
+  }
   if (want)
     window_->start_text_input();
   else
@@ -3834,6 +3847,12 @@ void App::handle_event(const sdl::Event &event) {
     return;
   }
   case sdl::Event_type::text_input: {
+    if (std::getenv("OTTER_DEBUG_INPUT") != nullptr)
+      fprintf(stderr, "[tevent] '%s' pending=%d swallow=%d composed=%d\n",
+              event.text.c_str(),
+              static_cast<int>(pending_keymap() != nullptr),
+              static_cast<int>(swallow_next_text_),
+              static_cast<int>(swallow_composed_));
     // a commit always ends the composition, even if its text is swallowed
     clear_preedit();
     // a half-typed sequence swallows the text its keys would produce
@@ -3843,6 +3862,7 @@ void App::handle_event(const sdl::Event &event) {
     // died with the sequence, its text dies too (one event, one clear)
     if (swallow_next_text_) {
       swallow_next_text_ = false;
+      swallow_composed_ = false;
       return;
     }
     // A focused non-editor panel never inserts: a printable key and its
@@ -5408,6 +5428,10 @@ bool is_paste_live_command(std::string_view name) {
 }
 
 void App::execute(command::CommandId id) {
+  if (std::getenv("OTTER_DEBUG_INPUT") != nullptr) {
+    const command::Command *dbg = commands_.get(id);
+    fprintf(stderr, "[cmd] %s\n", dbg != nullptr ? dbg->name.c_str() : "?");
+  }
   // A progressive paste locks EDITING but leaves motions/view/focus live:
   // the slice inserts land at the recorded paste point and never touch
   // the caret, so moving around is safe while it runs.
@@ -5501,7 +5525,7 @@ bool App::feed_layer(const key::Key &k, keymap::Keymap &layer,
     // The layer consumed the key: its text dies UNCONDITIONALLY — evaluating
     // the policy here would read the OUTGOING state, while the command may
     // switch to insert and let the text through (the A/i/o bug).
-    swallow_next_text_ = text_producing(k);
+    arm_swallow(k);
     execute(r.command);
     return true;
   }
@@ -5517,6 +5541,13 @@ bool App::feed_layer(const key::Key &k, keymap::Keymap &layer,
 }
 
 void App::handle_text_input(const std::string &text) {
+  if (std::getenv("OTTER_DEBUG_INPUT") != nullptr) {
+    const auto *dbg_state = states_.active();
+    fprintf(stderr, "[text] '%s' policy=%d\n", text.c_str(),
+            dbg_state != nullptr
+                ? static_cast<int>(dbg_state->text_input_policy)
+                : -1);
+  }
   const auto *st = states_.active();
   const auto policy =
       st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
@@ -5538,6 +5569,16 @@ void App::handle_text_input(const std::string &text) {
 }
 
 void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
+  if (std::getenv("OTTER_DEBUG_INPUT") != nullptr) {
+    const auto *dbg_state = states_.active();
+    fprintf(stderr, "[key] code=%d mods=%d pending=%d policy=%d swallow=%d\n",
+            static_cast<int>(k.code), static_cast<int>(k.mods),
+            static_cast<int>(pending_keymap() != nullptr),
+            dbg_state != nullptr
+                ? static_cast<int>(dbg_state->text_input_policy)
+                : -1,
+            static_cast<int>(swallow_next_text_));
+  }
   last_key_ = k;
   // Holding a modifier to start a chord delivers key_downs for the
   // modifier ITSELF (scancodes) — those are never chords and must not
@@ -5550,6 +5591,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // platform that produced no text for the matched key (Linux alt chords
   // emit none) — the flag must never eat a later keystroke's character.
   swallow_next_text_ = false;
+  swallow_composed_ = false;
   // LSP panels own their keys while open (navigation, confirm, dismiss).
   if (handle_lsp_popup_key(k))
     return;
@@ -5589,7 +5631,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     if (r.status == keymap::Keymap::Status::matched) {
       // the key died with the sequence; its text dies too (set BEFORE
       // execute: the command may switch states and change the policy)
-      swallow_next_text_ = text_producing(k);
+      arm_swallow(k);
       pending_seq_.clear();
       execute(r.command);
       return;
@@ -5602,7 +5644,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     // not_found: the stray key dies with the sequence — and so does the
     // text it would have produced (covers the prefix_fired retry too:
     // its status is the retried key's outcome)
-    swallow_next_text_ = text_producing(k);
+    arm_swallow(k);
     return;
   }
 
@@ -5653,7 +5695,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
       return;
     // Nothing handled the key: it dies with the panel focus. No trigger
     // load and no on_key_unhandled hook — the base chain never ran.
-    swallow_next_text_ = text_producing(k);
+    arm_swallow(k);
     return;
   }
 

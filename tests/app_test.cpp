@@ -4977,7 +4977,7 @@ TEST_CASE("search_select_all builds one selection per match") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_select_all");
   otter::sdl::push_key(Key::enter);
   push_quit_cmd();
@@ -5000,7 +5000,7 @@ TEST_CASE("replace_all rewrites every match in one undo step") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace_all");
   otter::sdl::push_key(Key::enter); // opens the replacement prompt
   otter::sdl::push_text_input("baz");
@@ -5029,7 +5029,7 @@ TEST_CASE("replace rewrites the selected match and keeps searching") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace");
   otter::sdl::push_key(Key::enter); // opens "Replace:"
   otter::sdl::push_text_input("bar");
@@ -5058,7 +5058,7 @@ TEST_CASE("replace_all is a single undo step") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace_all");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("baz");
@@ -5157,7 +5157,7 @@ TEST_CASE("whole-word search toggles from M-x and re-searches") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter); // 3 matches, first selected
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_whole_word");
   otter::sdl::push_key(Key::enter);
   push_quit_cmd();
@@ -5183,12 +5183,12 @@ TEST_CASE("the replace prompt recalls the previous replacement with Up") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace");
   otter::sdl::push_key(Key::enter); // "Replace:"
   otter::sdl::push_text_input("bar");
   otter::sdl::push_key(Key::enter); // first match replaced
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_key(Key::up); // recall "bar"
@@ -5269,7 +5269,7 @@ TEST_CASE("select mode feeds multi-cursor edits") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_select_all");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_ctrl_key('w'); // base cut_selection on every selection
@@ -5320,7 +5320,7 @@ TEST_CASE("replace_all can be undone and redone as one step") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace_all");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("baz");
@@ -5348,7 +5348,7 @@ TEST_CASE("search_clear drops the active search without moving the caret") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_clear");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_raw_key('n'); // no active search any more
@@ -5369,14 +5369,14 @@ TEST_CASE("regex mode finds digit runs and replace_all rewrites them") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_regex"); // enable PCRE2 mode
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("\\d+");
   otter::sdl::push_key(Key::enter); // selects the first digit run
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace_all");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("N");
@@ -5399,7 +5399,7 @@ TEST_CASE("whole-word live typing no longer trusts prefix narrowing") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_whole_word");
   otter::sdl::push_key(Key::enter); // whole-word on
   otter::sdl::push_raw_key('/');
@@ -5446,13 +5446,13 @@ TEST_CASE("selecting zero-length matches reports nothing selectable") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_regex");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("x*");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_select_all");
   otter::sdl::push_key(Key::enter);
   push_quit_cmd();
@@ -5507,7 +5507,7 @@ TEST_CASE("literal search scans multi-megabyte files window by window") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("needle");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_select_all");
   otter::sdl::push_key(Key::enter);
   push_quit_cmd();
@@ -5713,7 +5713,7 @@ TEST_CASE("search highlights cover every match and clear with the search") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_clear");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_raw_key('n'); // no active search any more
@@ -5834,13 +5834,13 @@ TEST_CASE("regex replace_all expands capture backreferences") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_regex"); // enable PCRE2 mode
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input(R"((\w)=(\d+))");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace_all");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input(R"(\2:\1)");
@@ -5866,7 +5866,7 @@ TEST_CASE("literal replace keeps backreferences as text") {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace_all");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("\\1x");
@@ -5889,13 +5889,13 @@ TEST_CASE("replace-one expands captures and advances") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("search_regex");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("(\\w)=(\\d+)");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
+  push_alt_x();
   otter::sdl::push_text_input("replace");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("(\\1)");

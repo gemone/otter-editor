@@ -885,6 +885,12 @@ private:
   // printable). Real SDL pairs every printable press with a text_input —
   // the key died with the sequence, its text dies too.
   bool swallow_next_text_ = false;
+  // That text is a macOS Option-chord composition ("≈"): it must survive a
+  // text-input ON transition caused by the same key (opening M-x from a
+  // text-less NORMAL state), where an ordinary printable's stale guard
+  // would eat the first real IME commit instead.
+  bool swallow_composed_ = false;
+  void arm_swallow(const key::Key &k);
   bool which_key_enabled_ = true;
   std::uint32_t which_key_delay_ms_ = 300;
   bool which_key_visible_ = false;

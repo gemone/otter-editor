@@ -1543,6 +1543,58 @@ TEST_CASE("modal plugin: normal is the default state with the full vim face") {
   CHECK(app.states().active_name() == "normal");
 }
 
+TEST_CASE("modal plugin: ctrl-d and ctrl-u carry the caret with the page") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_half_page.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 400; ++i)
+      out << "line " << i << "\n";
+  }
+
+  // <C-d>: the caret travels half a page AND the window scrolls the same
+  // rows, so the caret keeps its screen row instead of being left behind.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    REQUIRE(app.load_plugin(plugin_path()));
+    for (int i = 0; i < 5; ++i)
+      otter::sdl::push_raw_key('j'); // NORMAL: start at line 5
+    otter::sdl::push_ctrl_key('d');
+    push_quit_cmd();
+    REQUIRE(app.run() == 0);
+
+    const std::size_t rows = app.viewport().visible_rows();
+    REQUIRE(rows > 8); // the assertions below assume the caret starts inside
+    const std::size_t half = rows / 2;
+    CHECK(app.editor().cursor().line() == 5 + half);
+    CHECK(app.viewport().first_line() == half);
+  }
+
+  // <C-u> mirrors it: two half pages down then one up land on the same
+  // (caret line, first line) pair as a single <C-d>.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    REQUIRE(app.load_plugin(plugin_path()));
+    for (int i = 0; i < 5; ++i)
+      otter::sdl::push_raw_key('j');
+    otter::sdl::push_ctrl_key('d');
+    otter::sdl::push_ctrl_key('d');
+    otter::sdl::push_ctrl_key('u');
+    push_quit_cmd();
+    REQUIRE(app.run() == 0);
+
+    const std::size_t rows = app.viewport().visible_rows();
+    REQUIRE(rows > 8);
+    const std::size_t half = rows / 2;
+    CHECK(app.editor().cursor().line() == 5 + half);
+    CHECK(app.viewport().first_line() == half);
+  }
+}
+
 TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_modal_open.txt");

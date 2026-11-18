@@ -34,6 +34,37 @@ local function cut_with(mark)
   end
 end
 
+-- vim's <C-d>/<C-u>: the window scrolls half a page AND the caret travels
+-- with it, keeping its screen row. The engine only offers the metrics
+-- (view_rows/caret_row) plus ordinary motion and scroll commands, so the
+-- bookkeeping lives here. Moving first may itself scroll (the caret pulls
+-- into view at the window edge); scrolling by exactly the rows the caret
+-- gained relative to the anchor restores its original screen row. At EOF
+-- the motion stops early, the measured delta shrinks with it, and the
+-- window scrolls less — vim's behaviour at the edges too.
+local function half_page(down, extend)
+  local rows = otter.editor.view_rows()
+  local step = math.max(1, math.floor((rows or 0) / 2))
+  local dir = down and "down" or "up"
+  local move = (extend and "extend_line_" or "move_line_") .. dir
+  local scroll = down and "scroll_line_down" or "scroll_line_up"
+  local before = otter.editor.caret_row()
+  for _ = 1, step do
+    otter.command.execute(move)
+  end
+  local after = otter.editor.caret_row()
+  -- Only a caret that STARTED inside the window keeps its row: one that
+  -- was scrolled away is simply brought back, so there the plain half-page
+  -- scroll is the whole move.
+  local n = step
+  if before ~= nil and after ~= nil and before < (rows or 0) then
+    n = math.abs(after - before)
+  end
+  for _ = 1, n do
+    otter.command.execute(scroll)
+  end
+end
+
 otter.state.define("normal", {
   display_name = "NORMAL",
   text_input = "swallow",
@@ -150,8 +181,8 @@ otter.state.define("normal", {
   J = "join_lines",
   -- Vim's keywordprg: the diagnostic on this line, else hover/docs
   K = "lsp_hover_or_diagnostic",
-  ["ctrl-d"] = "scroll_half_down",
-  ["ctrl-u"] = "scroll_half_up",
+  ["ctrl-d"] = function() half_page(true, false) end,
+  ["ctrl-u"] = function() half_page(false, false) end,
   z = { z = "view_center" },
   u = "undo",
   ["ctrl-r"] = "redo",
@@ -233,12 +264,14 @@ otter.state.define("visual", {
 
   -- the same base-key leak applies here: BS cuts the selection, Enter
   -- extends down a line, and Tab/Del must not reach the document. The
-  -- destructive chords (C-d/C-k/C-y/M-w) die here too.
+  -- other destructive chords (C-k/C-y/M-w) die here too; C-d/C-u keep
+  -- vim's scroll-and-extend meaning like the normal table does.
   ["<bspc>"] = operate("cut_selection"),
   ["<ret>"] = "extend_line_down",
   ["<del>"] = function() end,
   ["<tab>"] = function() end,
-  ["ctrl-d"] = function() end,
+  ["ctrl-d"] = function() half_page(true, true) end,
+  ["ctrl-u"] = function() half_page(false, true) end,
   ["ctrl-k"] = function() end,
   ["ctrl-y"] = function() end,
   ["alt-w"] = function() end,

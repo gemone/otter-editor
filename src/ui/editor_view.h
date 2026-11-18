@@ -112,6 +112,12 @@ public:
   void scroll_rows(int delta);    // clamps to the last full page
   void center_on_caret();         // vim zz semantics
   void ensure_caret_visible();    // primary caret
+  // The primary caret's visual row measured from the anchor row. nullopt
+  // when the caret sits above the window or on a line the document does
+  // not have; rows >= visible_rows() mean it is below the window. Exposed
+  // to Lua (otter.editor.caret_row) so a page motion can scroll by exactly
+  // the rows the caret travelled.
+  std::optional<int> caret_row();
   std::size_t first_line() const; // document line of the anchor row
   // Document line of the last drawn visual row (== first_line() when the
   // window is empty). Wrapping makes this smaller than the row count: a

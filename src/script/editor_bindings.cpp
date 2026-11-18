@@ -3,6 +3,7 @@
 #include "app/app.h"
 #include "editor/editor.h"
 #include "script/doc_usertype.h"
+#include "ui/editor_view.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -81,6 +82,32 @@ void Editor_bindings::bind_all(sol::state &lua) {
                         return out;
                       });
   record_api_entry(manifest, "editor.selection", "", "table|nil");
+
+  // Read-only view metrics for scripted page motions (vim <C-d>/<C-u> need
+  // to know how far the window moved and where the caret sat in it).
+  editor.set_function("view_rows", [&engine]() -> long long {
+    app::App *app = engine.app();
+    if (app == nullptr)
+      throw std::invalid_argument(
+          "otter.editor.view_rows needs an editor session");
+    return static_cast<long long>(app->editor_panel().visible_rows());
+  });
+  record_api_entry(manifest, "editor.view_rows", "", "number");
+
+  editor.set_function("caret_row",
+                      [&engine](sol::this_state ts) -> sol::object {
+                        app::App *app = engine.app();
+                        if (app == nullptr)
+                          throw std::invalid_argument(
+                              "otter.editor.caret_row needs an editor session");
+                        const std::optional<int> row =
+                            app->editor_panel().caret_row();
+                        if (!row)
+                          return sol::make_object(ts, sol::lua_nil);
+                        return sol::make_object(ts,
+                                                static_cast<long long>(*row));
+                      });
+  record_api_entry(manifest, "editor.caret_row", "", "number|nil");
 
   // The active editing state's name (normal/insert/...); nil when no
   // state is active. Lets key handlers and status lines read the mode.

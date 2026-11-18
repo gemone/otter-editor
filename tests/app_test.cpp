@@ -5274,6 +5274,30 @@ TEST_CASE("search past the match cap keeps n/N and highlights exact") {
   CHECK(highlights.back().first >= 200000);
 }
 
+TEST_CASE("repeating the last search is instant and lands on the next match") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_repeat.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter); // match 0 selected, caret at 3
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_key(Key::enter); // the prefill runs again from byte 3
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  const auto range = app.editor().selections().front().range(app.document());
+  CHECK(range.first == 8);
+  CHECK(range.second == 11);
+}
+
 TEST_CASE("search highlights persist after the prompt closes") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_search_persist.txt");

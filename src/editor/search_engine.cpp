@@ -34,10 +34,17 @@ void Search_engine::stop() {
 }
 
 void Search_engine::start(const Search_query &query, std::size_t total) {
-  stop();
-  query_ = query;
+  // Light cancel: bump the generation and drop queued work. The pool stays
+  // alive — joining it here would park the UI thread behind a worker's
+  // in-flight window (up to the regex deadline), which is exactly the
+  // "second search freezes" report.
+  generation_.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    pending_.clear();
+    pending_meta_.clear();
+  }
   total_ = total;
-  program_ = Regex_program{};
   timed_out_ = false;
   completed_chunks_ = 0;
   completed_bytes_ = 0;
@@ -47,26 +54,31 @@ void Search_engine::start(const Search_query &query, std::size_t total) {
   chunk_captures_.clear();
   last_ = Snapshot{};
   last_.total = total;
+  auto context = std::make_shared<Job_context>();
+  context->query = query;
   if (query.regex) {
     std::string error;
-    program_ = compile_regex(query.text, query.case_sensitive, error);
-    if (!program_.valid()) {
+    context->program = compile_regex(query.text, query.case_sensitive, error);
+    if (!context->program.valid()) {
+      context_ = std::move(context);
       last_.error = std::move(error);
       running_.store(false, std::memory_order_relaxed);
       return;
     }
   }
+  context_ = std::move(context);
   const std::size_t chunks = chunk_count();
   chunk_matches_.resize(chunks);
   chunk_hits_.assign(chunks, 0);
   chunk_captures_.resize(chunks);
   running_.store(true, std::memory_order_relaxed);
-  generation_.fetch_add(1, std::memory_order_relaxed);
-  const std::size_t workers =
-      worker_count_ != 0
-          ? worker_count_
-          : std::max<std::size_t>(1, std::thread::hardware_concurrency() - 1);
-  spawn_workers(std::min<std::size_t>(workers, 8));
+  if (workers_.empty()) {
+    const std::size_t workers =
+        worker_count_ != 0
+            ? worker_count_
+            : std::max<std::size_t>(1, std::thread::hardware_concurrency() - 1);
+    spawn_workers(std::min<std::size_t>(workers, 8));
+  }
 }
 
 void Search_engine::spawn_workers(std::size_t count) {
@@ -105,9 +117,10 @@ void Search_engine::scan_chunk(Pending_meta meta, std::string bytes) {
     const std::size_t start = meta.doc_offset + local_start;
     return start >= meta.window_start && start < meta.window_end;
   };
-  if (query_.regex) {
+  if (meta.context->query.regex) {
     Regex_window_result window = scan_regex_window(
-        program_, bytes, query_.whole_word, /*bol=*/meta.doc_offset == 0,
+        meta.context->program, bytes, meta.context->query.whole_word,
+        /*bol=*/meta.doc_offset == 0,
         /*eol=*/meta.doc_offset + bytes.size() >= total_, kRegex_deadline);
     done.timed_out = window.timed_out;
     const bool has_captures = !window.captures.empty();
@@ -124,8 +137,9 @@ void Search_engine::scan_chunk(Pending_meta meta, std::string bytes) {
       }
     }
   } else {
-    const auto matches =
-        find_all(bytes, query_.text, query_.case_sensitive, query_.whole_word);
+    const auto matches = find_all(bytes, meta.context->query.text,
+                                 meta.context->query.case_sensitive,
+                                 meta.context->query.whole_word);
     for (const Search_match &match : matches) {
       if (!keep(match.start))
         continue;
@@ -144,7 +158,7 @@ void Search_engine::feed(std::string bytes, std::size_t window_start,
                          std::size_t window_end, std::size_t doc_offset,
                          std::size_t chunk_index, bool inline_scan) {
   Pending_meta meta{window_start, window_end, doc_offset, chunk_index,
-                    generation_.load(std::memory_order_relaxed)};
+                    generation_.load(std::memory_order_relaxed), context_};
   if (inline_scan) {
     // Same-thread scan: no queue, no notify, no race with the pool.
     scan_chunk(meta, std::move(bytes));

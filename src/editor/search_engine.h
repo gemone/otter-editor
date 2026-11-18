@@ -41,6 +41,13 @@ struct Search_query {
 
 class Search_engine {
 public:
+  // Everything a scan needs, owned by the JOB instead of the engine: a new
+  // start() must never wait for (or race with) the previous job's workers
+  // still finishing a window.
+  struct Job_context {
+    Search_query query;
+    Regex_program program; // valid only for regex queries
+  };
   // What the caller materializes per feed: the chunk's own range plus
   // `overlap()` bytes of context on each side (a literal match can then be
   // seen whole by the window that owns it).
@@ -78,7 +85,10 @@ public:
   bool running() const { return running_.load(std::memory_order_relaxed); }
   // UI thread only: the job's query/options (the caller avoids restarting
   // a scan whose query it just re-set through the prompt).
-  const Search_query &query() const { return query_; }
+  const Search_query &query() const {
+    static const Search_query kEmpty;
+    return context_ ? context_->query : kEmpty;
+  }
 
   std::size_t total() const { return total_; }
   std::size_t chunk_count() const {
@@ -90,7 +100,9 @@ public:
   // Context each side of a chunk: a literal match never exceeds the query
   // length; a regex one is bounded by a small constant.
   std::size_t overlap() const {
-    return query_.regex ? kRegex_overlap : query_.text.size();
+    if (!context_)
+      return 0;
+    return context_->query.regex ? kRegex_overlap : context_->query.text.size();
   }
 
   // UI thread only: hand over one materialized window (ownership moves).
@@ -121,6 +133,7 @@ private:
     std::size_t doc_offset = 0;
     std::size_t chunk_index = 0;
     std::uint64_t generation = 0;
+    std::shared_ptr<const Job_context> context;
   };
   struct Done_chunk {
     std::size_t chunk_index = 0;
@@ -145,9 +158,9 @@ private:
   std::atomic<bool> running_{false};
   std::size_t worker_count_ = 0; // 0 = hardware default
 
-  // UI-thread-only job state.
-  Search_query query_;
-  Regex_program program_; // valid only when query_.regex
+  // UI-thread-only job state. The running job's context also rides each
+  // queued window (workers never read these members).
+  std::shared_ptr<const Job_context> context_;
   std::size_t total_ = 0;
   std::vector<std::vector<Search_match>> chunk_matches_;
   std::vector<std::vector<Regex_captures>> chunk_captures_;

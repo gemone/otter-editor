@@ -545,8 +545,15 @@ int App::run() {
     // stale frame, and a quit directly after an edit none at all). Above a
     // few MB the scan moves to the timer path: a highlight may lag one
     // frame, but typing stays responsive.
-    live_cache_.reset();
-    // The mergeable edit hook (ruling 4): no arguments, once per frame.
+    // The document changed under the search: restart the scan from the
+    // caret so highlights track the bytes just written. NO jump here — a
+    // pending selection would close the editor's undo group in the middle
+    // of the very batch that fired this change (select_range closes it).
+    search_jump_pending_ = false;
+    search_jump_record_ = false;
+    if (search_query_)
+      restart_search_scan();
+    // // The mergeable edit hook (ruling 4): no arguments, once per frame.
     if (script_)
       script_->hooks().queue("on_text_change");
   });
@@ -610,7 +617,8 @@ int App::run() {
       // list within ~50 ms rather than a quarter second.
       const bool jobs_running = save_ != nullptr ||
                                 editor_.has_pending_edit_job() ||
-                                editor_.paste_active();
+                                editor_.paste_active() ||
+                                (search_query_ && search_engine_.running());
       waiting = sdl::wait(
           editor_.paste_active() || editor_.history_replay_active()
               ? 5u
@@ -814,9 +822,12 @@ bool App::load_file(const std::string &path) {
   if (script_)
     script_->on_document_closed(doc_);
   history_deferred_dir_.clear();
+  search_engine_.stop();
   search_query_.reset();
-  live_cache_.reset();
-  search_highlights_dirty_ = true;
+  search_scan_ = {};
+  search_feed_ = 0;
+  search_jump_pending_ = false;
+  search_highlights_dirty_ = true;search_highlights_dirty_ = true;
 
   if (stream_open) {
     session_.adopt(path);
@@ -1183,6 +1194,22 @@ render::Color App::separator_color() const {
   // looking as before.
   return ui::resolve_color(&applied_theme_.styles, "panel.separator",
                            kSeparator);
+}
+
+// The dialog band's height, so update_geometry's content pass and
+// draw_band's own geometry can never disagree within a frame.
+float App::band_height() const {
+  if (backend_ == nullptr)
+    return 0.0f;
+  const float line_h = backend_->line_height();
+  if (prompt_ || confirm_)
+    return line_h + 10.0f;
+  if (fuzzy_) {
+    const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
+    const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
+    return static_cast<float>(band_rows) * line_h + 10.0f;
+  }
+  return 0.0f;
 }
 
 float App::draw_band(float height) {
@@ -2944,64 +2971,133 @@ void App::live_search(const std::string &query) {
   search_highlights_dirty_ = true;
   if (query.empty()) {
     search_query_.reset();
+    search_engine_.stop();
+    search_scan_ = {};
+    search_feed_ = 0;
+    search_jump_pending_ = false;
     refresh_search_highlights();
     const std::size_t origin = std::min(search_origin_, doc_.byte_length());
     editor_.select_range(origin, origin);
     return;
   }
   search_query_ = query;
+  search_jump_pending_ = true; // consumed by the restart's inline publish
+  search_jump_record_ = false; // typing is motion, not a jump
+  restart_search_scan();
+  refresh_search_highlights();
+}
+
+void App::restart_search_scan() {
+  if (!search_query_) {
+    search_engine_.stop();
+    search_scan_ = {};
+    search_feed_ = 0;
+    search_jump_pending_ = false;
+    return;
+  }
+  editor::Search_query job;
+  job.text = *search_query_;
+  job.regex = search_regex_;
+  // Smart case: an all-lowercase query folds, an upper-case letter searches
+  // exactly (the literal path's rule, now the only rule).
+  job.case_sensitive = editor::has_upper_ascii(job.text);
+  job.whole_word = search_whole_word_;
+  job.origin = std::min(editor_.cursor().byte_offset(doc_), doc_.byte_length());
+  search_origin_ = job.origin;
+  search_engine_.start(job, doc_.byte_length());
+  // Publish the fresh (empty) snapshot at once so the previous query's
+  // highlights disappear this frame, not one scan-tick later.
+  editor::Search_engine::Snapshot fresh;
+  static_cast<void>(search_engine_.poll(fresh));
+  search_scan_ = std::move(fresh);
+  search_feed_ = 0;
   search_highlights_dirty_ = true;
-  std::vector<editor::Search_match> narrowed;
-  // Prefix narrowing assumes every match of the longer query contains the
-  // shorter query at the same start AND is a non-overlapping greedy match.
-  // Whole-word breaks the first part (a longer word can extend past the old
-  // boundary, where the shorter query was not a word match), and regex has
-  // no such containment at all — both always take the full scan.
-  const bool can_narrow =
-      !search_regex_ && !search_whole_word_ && live_cache_.has_value() &&
-      query.size() >= live_cache_->query.size() &&
-      query.compare(0, live_cache_->query.size(), live_cache_->query) == 0;
-  if (can_narrow) {
-    const std::size_t length = doc_.byte_length();
-    const auto &cached = live_cache_->matches;
-    narrowed.reserve(cached.size());
-    if (!cached.empty()) {
-      // One contiguous fetch covers every candidate: per-byte rope descents
-      // would cost more than the windowed scan this path exists to avoid.
-      const std::size_t lo = cached.front().start;
-      // The span must cover the EXTENDED match length from every candidate
-      // start — the old match end is one byte short once the query grows.
-      const std::size_t hi =
-          std::min(cached.back().start + query.size(), length);
-      const std::string span = doc_.text_in_range(lo, hi);
-      const bool case_sensitive = editor::has_upper_ascii(query);
-      std::size_t previous_end = 0; // keep the list non-overlapping
-      for (const editor::Search_match &match : cached) {
-        const std::size_t end = match.start + query.size();
-        if (match.start < previous_end || end > length)
-          continue;
-        bool equal = true;
-        for (std::size_t i = 0; i < query.size(); ++i) {
-          if (!editor::chars_equal(span[match.start - lo + i], query[i],
-                                   case_sensitive)) {
-            equal = false;
-            break;
-          }
-        }
-        if (equal) {
-          narrowed.push_back({match.start, end});
-          previous_end = end;
+  if (!search_scan_.error.empty())
+    static_cast<void>(note_search_problem());
+  // Feed + scan + publish now when the job is small enough to scan
+  // inline: the query's first results (nearest the caret) land on the
+  // SAME event, like the old synchronous path. Bigger jobs leave the
+  // feeding to the service tick.
+  service_search();
+}
+
+void App::service_search() {
+  if (!search_query_)
+    return;
+  if (search_engine_.running()) {
+    // Feed windowed chunks within a per-frame budget: materializing 4 MiB
+    // of rope costs under a millisecond, so 16 MiB per frame keeps the UI
+    // at its full cadence while the scan drains about a gigabyte per
+    // second of feeding.
+    constexpr std::size_t kFeed_budget = 16u << 20;
+    std::size_t budget = kFeed_budget;
+    const std::size_t total = search_engine_.total();
+    const std::size_t chunks = search_engine_.chunk_count();
+    const std::size_t origin_chunk =
+        total == 0
+            ? 0
+            : std::min(search_origin_, total - 1) /
+                  editor::Search_engine::kChunk_bytes;
+    // Tiny documents scan on this thread so results publish on the SAME
+    // event as the keystroke; bigger jobs go through the pool.
+    const bool inline_scan =
+        search_engine_.total() <= 2 * editor::Search_engine::kChunk_bytes;
+    while (search_feed_ < chunks && budget > 0) {
+      // Schedule: forward from the origin's chunk, then the wrapped
+      // remainder — the matches nearest the caret land first (vim's
+      // "search from here outward").
+      const std::size_t chunk = origin_chunk + search_feed_ < chunks
+                                    ? origin_chunk + search_feed_
+                                    : (origin_chunk + search_feed_) - chunks;
+      ++search_feed_;
+      const std::size_t start = chunk * editor::Search_engine::kChunk_bytes;
+      const std::size_t end = search_engine_.chunk_end(chunk);
+      const std::size_t overlap = search_engine_.overlap();
+      const std::size_t window_start = start > overlap ? start - overlap : 0;
+      const std::size_t window_end = std::min(end + overlap, total);
+      std::string bytes = doc_.text_in_range(window_start, window_end);
+      budget = bytes.size() >= budget ? 0 : budget - bytes.size();
+      search_engine_.feed(std::move(bytes), start, end, window_start, chunk,
+                          inline_scan);
+    }
+  }
+  editor::Search_engine::Snapshot snapshot;
+  if (search_engine_.poll(snapshot)) {
+    search_scan_ = std::move(snapshot);
+    search_highlights_dirty_ = true;
+    refresh_search_highlights();
+    // Surface scan progress; a pending jump selects the nearest partial.
+    if (search_scan_.error.empty() && !search_scan_.timed_out) {
+      if (search_scan_.running) {
+        const int percent =
+            search_scan_.total == 0
+                ? 100
+                : static_cast<int>(search_scan_.scanned * 100 /
+                                   search_scan_.total);
+        status_notice_ = "Searching... " + std::to_string(search_scan_.count) +
+                         " hits (" + std::to_string(percent) + "%)";
+      } else if (search_scan_.count != 0) {
+        status_notice_ = std::to_string(search_scan_.count) + " hits";
+        if (search_scan_.count > search_scan_.matches.size()) {
+          status_notice_ += " (" +
+                            std::to_string(search_scan_.count -
+                                           search_scan_.matches.size()) +
+                            " more not listed)";
         }
       }
     }
-    live_cache_ = Live_search_cache{query, std::move(narrowed), {}};
-  } else {
-    static_cast<void>(search_matches()); // computes and fills the memo cache
   }
-  refresh_search_highlights();
-  // Incremental typing is motion, not a jump: no nav recording.
-  locate_and_select_match(search_origin_, /*forward=*/true,
-                          /*record_jump=*/false);
+  // A pending jump lands on partial results; a scan that finished with
+  // nothing must still say so ("No matches: ...") instead of leaving the
+  // last notice up. Runs on EVERY call: submitting the query the prompt
+  // already scanned publishes nothing new but must still land the jump
+  // (and record its nav pair).
+  if (search_jump_pending_ &&
+      (!search_scan_.matches.empty() || !search_scan_.running)) {
+    search_jump_pending_ = false;
+    locate_and_select_match(std::min(search_origin_, doc_.byte_length()),
+                            /*forward=*/true, search_jump_record_);
+  }
 }
 
 void App::select_search_match(const editor::Search_match &match) {
@@ -3029,73 +3125,21 @@ void App::note_search_result(std::size_t index, std::size_t count) {
 }
 
 const std::vector<editor::Search_match> &App::search_matches() const {
-  search_error_.clear();
-  search_timed_out_ = false;
   static const std::vector<editor::Search_match> kEmpty;
   if (!search_query_)
     return kEmpty;
-  // Memo: the change listener, load_file and the mode toggles reset the
-  // cache, so a query match here always means the document is unchanged
-  // since the last scan. Failed scans (bad regex, timeout) are NOT cached —
-  // the problem flags must recompute on every call.
-  if (live_cache_ && live_cache_->query == *search_query_)
-    return live_cache_->matches;
-  const std::size_t length = doc_.byte_length();
-  std::vector<editor::Search_match> matches;
-  std::vector<editor::Regex_captures> captures;
-  if (!search_regex_) {
-    matches = literal_search_matches();
-  } else {
-    const std::string text = doc_.text_in_range(0, length);
-    editor::Regex_result result = editor::find_all_regex(
-        text, *search_query_, editor::has_upper_ascii(*search_query_),
-        search_whole_word_, std::chrono::milliseconds(search_timeout_ms_));
-    search_error_ = std::move(result.error);
-    search_timed_out_ = result.timed_out;
-    matches = std::move(result.matches);
-    captures = std::move(result.captures);
-  }
-  if (search_error_.empty() && !search_timed_out_) {
-    live_cache_ = Live_search_cache{*search_query_, std::move(matches),
-                                    std::move(captures)};
-    return live_cache_->matches;
-  }
-  return kEmpty;
+  // The engine's published snapshot is the only match source now: no
+  // synchronous scan ever runs on the UI thread.
+  search_error_ = search_scan_.error;
+  search_timed_out_ = search_scan_.timed_out;
+  return search_scan_.matches;
 }
 
 const std::vector<editor::Regex_captures> &App::search_captures() const {
   static const std::vector<editor::Regex_captures> kEmpty;
-  return live_cache_ ? live_cache_->captures : kEmpty;
-}
-
-std::vector<editor::Search_match> App::literal_search_matches() const {
-  const std::size_t length = doc_.byte_length();
-  const std::string &query = *search_query_;
-  const std::size_t query_length = std::max<std::size_t>(query.size(), 1);
-  constexpr std::size_t kWindow = 1u << 20; // 1 MiB scan window
-  std::vector<editor::Search_match> out;
-  for (std::size_t window_start = 0; window_start < length;
-       window_start += kWindow) {
-    const std::size_t window_end = std::min(window_start + kWindow, length);
-    // One query length of context on each side: every kept match's word
-    // boundaries live inside the chunk.
-    const std::size_t chunk_start =
-        window_start > query_length ? window_start - query_length : 0;
-    const std::size_t chunk_end = std::min(window_end + query_length, length);
-    const std::string chunk = doc_.text_in_range(chunk_start, chunk_end);
-    const auto local = editor::find_all(
-        chunk, query, editor::has_upper_ascii(query), search_whole_word_);
-    for (const editor::Search_match &match : local) {
-      const std::size_t start = chunk_start + match.start;
-      const std::size_t end = chunk_start + match.end;
-      // Straddling occurrences belong to the window that contains them
-      // fully; keeping only these makes the windows duplicate-free.
-      if (start < window_start || end > window_end)
-        continue;
-      out.push_back({start, end});
-    }
-  }
-  return out;
+  if (!search_query_)
+    return kEmpty;
+  return search_scan_.captures;
 }
 
 bool App::note_search_problem() {
@@ -3113,8 +3157,6 @@ bool App::note_search_problem() {
 
 void App::toggle_whole_word_search() {
   search_whole_word_ = !search_whole_word_;
-  live_cache_.reset();
-  refresh_search_highlights();
   if (!search_query_) {
     status_notice_ =
         search_whole_word_ ? "Whole-word search: on" : "Whole-word search: off";
@@ -3122,27 +3164,30 @@ void App::toggle_whole_word_search() {
   }
   // Re-run the active query from the caret with the new boundary rule; this
   // is a view refresh, not a new history entry.
-  static_cast<void>(locate_and_select_match(editor_.cursor().byte_offset(doc_),
-                                            /*forward=*/true));
+  search_jump_pending_ = true;
+  search_jump_record_ = false;
+  restart_search_scan();
 }
 
 void App::clear_search() {
   search_query_.reset();
-  live_cache_.reset();
+  search_engine_.stop();
+  search_scan_ = {};
+  search_feed_ = 0;
+  search_jump_pending_ = false;
   refresh_search_highlights();
 }
 
 void App::toggle_regex_search() {
   search_regex_ = !search_regex_;
-  live_cache_.reset();
-  refresh_search_highlights();
   if (!search_query_) {
     status_notice_ = search_regex_ ? "Regex search: on" : "Regex search: off";
     return;
   }
   // Re-run the active query with the new engine from the caret.
-  static_cast<void>(locate_and_select_match(editor_.cursor().byte_offset(doc_),
-                                            /*forward=*/true));
+  search_jump_pending_ = true;
+  search_jump_record_ = false;
+  restart_search_scan();
 }
 
 void App::apply_search(std::string query) {
@@ -3150,34 +3195,57 @@ void App::apply_search(std::string query) {
   last_search_query_ = query;
   if (query.empty()) {
     search_query_.reset();
+    search_engine_.stop();
+    search_scan_ = {};
+    search_feed_ = 0;
+    search_jump_pending_ = false;
     refresh_search_highlights();
     return;
   }
   search_query_ = query;
   search_history_.touch(query);
   linear_history_dirty_ = true;
-  // The memo cache already holds what the last keystroke scanned; the jump
-  // pair goes into the nav timeline around the selection.
-  locate_and_select_match(std::min(search_origin_, doc_.byte_length()),
-                          /*forward=*/true, /*record_jump=*/true);
+  // The jump pair goes into the nav timeline around the selection.
+  search_jump_pending_ = true;
+  search_jump_record_ = true;
+  // Submitting the text the prompt already scanned does not restart the
+  // job; the inline publish then lands the jump on the same event either
+  // way (restart publishes it, or this direct tick does).
+  if (search_engine_.query().text != *search_query_ ||
+      search_engine_.query().regex != search_regex_ ||
+      search_engine_.query().whole_word != search_whole_word_)
+    restart_search_scan();
+  else
+    service_search();
 }
 
 void App::open_search_prompt() {
   Prompt prompt;
   prompt.title = "Search:";
-  live_cache_.reset();
-  for (const std::string *query : search_history_.recent(50))
-    prompt.history.push_back(*query);
+  for (const std::string *entry : search_history_.recent(50))
+    prompt.history.push_back(*entry);
   prompt.buffer = last_search_query_;
   prompt.caret = prompt.buffer.size();
-  search_origin_ = editor_.cursor().byte_offset(doc_);
+  search_origin_ = std::min(editor_.cursor().byte_offset(doc_), doc_.byte_length());
   prompt.change = [this](const std::string &text) { live_search(text); };
   prompt.cancel = [this] {
     const std::size_t origin = std::min(search_origin_, doc_.byte_length());
     editor_.select_range(origin, origin);
-    search_query_.reset();
-    live_cache_.reset();
-    refresh_search_highlights();
+    // Persistent highlights (vim's hlsearch): cancelling discards the DRAFT,
+    // not the last submitted pattern. The highlights stay until
+    // search_clear.
+    search_jump_pending_ = false;
+    // (set BEFORE the restart below; the restart's publish must not jump)
+    if (last_search_query_.empty()) {
+      clear_search();
+    } else {
+      if (!search_query_ || *search_query_ != last_search_query_) {
+        search_query_ = last_search_query_;
+        restart_search_scan();
+      }
+      search_highlights_dirty_ = true;
+      refresh_search_highlights();
+    }
   };
   prompt.submit = [this](const std::string &text) { apply_search(text); };
   open_prompt(std::move(prompt));
@@ -3433,7 +3501,10 @@ void App::set_regex_search(bool enabled) {
   if (search_regex_ == enabled)
     return;
   search_regex_ = enabled;
-  live_cache_.reset();
+  if (search_query_) {
+    restart_search_scan();
+    search_jump_pending_ = true;
+  }
 }
 
 void App::clear_search_history() {
@@ -5776,6 +5847,12 @@ bool App::service_timers() {
       dirty = true;
     }
     if (service_save())
+      dirty = true;
+  }
+  // The search scan feeds/publishes at the same cadence as the other jobs.
+  if (search_query_) {
+    service_search();
+    if (search_highlights_dirty_)
       dirty = true;
   }
   if (editor_.has_pending_edit_job()) {

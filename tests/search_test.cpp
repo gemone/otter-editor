@@ -6,11 +6,14 @@
 
 #include "editor/regex.h"
 #include "editor/search.h"
+#include "editor/search_engine.h"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace otter::editor;
@@ -272,4 +275,147 @@ TEST_CASE("capture slots beyond nine are out of replacement reach") {
   CHECK(result.captures[0].span[2] ==
         std::pair{std::size_t{1}, std::size_t{2}});
   CHECK(result.captures[0].span[9].first == otter::editor::k_no_group);
+}
+
+// -- the background engine --------------------------------------------------
+
+namespace {
+
+// Drive one job to completion through the public API: the same window
+// geometry the App uses, scanned inline so the test needs no timing.
+Search_engine::Snapshot run_engine_job(Search_query query,
+                                       std::string_view text) {
+  Search_engine engine;
+  engine.set_worker_count(1);
+  engine.start(query, text.size());
+  const std::size_t chunks = engine.chunk_count();
+  const std::size_t overlap = engine.overlap();
+  for (std::size_t k = 0; k < chunks; ++k) {
+    const std::size_t start = k * Search_engine::kChunk_bytes;
+    const std::size_t end = engine.chunk_end(k);
+    const std::size_t window_start = start > overlap ? start - overlap : 0;
+    const std::size_t window_end = std::min(end + overlap, text.size());
+    engine.feed(std::string(text.substr(window_start, window_end - window_start)),
+                start, end, window_start, k, /*inline_scan=*/true);
+  }
+  Search_engine::Snapshot snapshot;
+  for (int i = 0; i < 2000; ++i) {
+    engine.poll(snapshot);
+    if (!snapshot.running)
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return snapshot;
+}
+
+} // namespace
+
+TEST_CASE("engine: chunked scan matches the whole-text scan") {
+  // Needles at the start, right across a chunk boundary, and at the end.
+  std::string text(3 * Search_engine::kChunk_bytes + 3, '.');
+  text.replace(0, 4, "need");
+  text.replace(Search_engine::kChunk_bytes - 2, 4, "need");
+  text.replace(text.size() - 4, 4, "need");
+  Search_query query;
+  query.text = "need";
+  const Search_engine::Snapshot snapshot = run_engine_job(query, text);
+  REQUIRE_FALSE(snapshot.running);
+  REQUIRE(snapshot.count == 3);
+  REQUIRE(snapshot.matches.size() == 3);
+  const auto whole = find_all(text, "need", /*case_sensitive=*/false,
+                              /*whole_word=*/false);
+  REQUIRE(whole.size() == 3);
+  for (std::size_t i = 0; i < 3; ++i) {
+    CHECK(snapshot.matches[i].start == whole[i].start);
+    CHECK(snapshot.matches[i].end == whole[i].end);
+  }
+}
+
+TEST_CASE("engine: matches stay in document order whatever the feed order") {
+  std::string text(4 * Search_engine::kChunk_bytes, '.');
+  // one hit per chunk
+  for (std::size_t k = 0; k < 4; ++k)
+    text.replace(k * Search_engine::kChunk_bytes + 10, 3, "hit");
+  Search_query query;
+  query.text = "hit";
+  Search_engine engine;
+  engine.start(query, text.size());
+  // Wrapped schedule like the viewport-first one: 2,3,0,1.
+  const std::size_t order[4] = {2, 3, 0, 1};
+  for (const std::size_t k : order) {
+    const std::size_t start = k * Search_engine::kChunk_bytes;
+    const std::size_t end = engine.chunk_end(k);
+    const std::size_t window_start = start > 3 ? start - 3 : 0;
+    const std::size_t window_end = std::min(end + 3, text.size());
+    engine.feed(std::string(text.substr(window_start, window_end - window_start)),
+                start, end, window_start, k, /*inline_scan=*/true);
+  }
+  Search_engine::Snapshot snapshot;
+  engine.poll(snapshot);
+  REQUIRE(snapshot.count == 4);
+  REQUIRE(snapshot.matches.size() == 4);
+  for (std::size_t i = 1; i < snapshot.matches.size(); ++i)
+    CHECK(snapshot.matches[i - 1].start < snapshot.matches[i].start);
+}
+
+TEST_CASE("engine: the stored list is capped while the count keeps going") {
+  std::string text(Search_engine::kMatch_cap * 2, 'a');
+  Search_query query;
+  query.text = "a";
+  query.case_sensitive = true;
+  const Search_engine::Snapshot snapshot = run_engine_job(query, text);
+  CHECK(snapshot.count == Search_engine::kMatch_cap * 2);
+  CHECK(snapshot.matches.size() == Search_engine::kMatch_cap);
+}
+
+TEST_CASE("engine: starting a new query cancels the old one") {
+  std::string text(2 * Search_engine::kChunk_bytes, '.');
+  text.replace(0, 3, "old");
+  text.replace(Search_engine::kChunk_bytes, 3, "new");
+  Search_engine engine;
+  Search_query first;
+  first.text = "old";
+  engine.start(first, text.size());
+  engine.feed(std::string(text.substr(0, 8)), 0, 8, 0, 0,
+              /*inline_scan=*/true);
+  Search_query second;
+  second.text = "new";
+  engine.start(second, text.size());
+  const std::size_t start = Search_engine::kChunk_bytes;
+  const std::size_t end = std::min(start + 3, text.size());
+  engine.feed(std::string(text.substr(start - 3, end)), start, end, start - 3, 1,
+              /*inline_scan=*/true);
+  Search_engine::Snapshot snapshot;
+  engine.poll(snapshot);
+  REQUIRE(snapshot.count == 1);
+  REQUIRE(snapshot.matches.size() == 1);
+  CHECK(snapshot.matches[0].start == start);
+}
+
+TEST_CASE("engine: an invalid regex reports the error and never runs") {
+  Search_engine engine;
+  Search_query query;
+  query.text = "(";
+  query.regex = true;
+  engine.start(query, 100);
+  CHECK_FALSE(engine.running());
+  Search_engine::Snapshot snapshot;
+  engine.poll(snapshot);
+  CHECK_FALSE(snapshot.error.empty());
+  CHECK(snapshot.count == 0);
+}
+
+TEST_CASE("engine: ^ anchors to the document start, not a window start") {
+  // An 'x' sits at the second chunk's first byte: a window-local ^ would
+  // match it, the document-anchored one must not.
+  std::string text(2 * Search_engine::kChunk_bytes, '.');
+  text[0] = 'x';
+  text[Search_engine::kChunk_bytes] = 'x';
+  Search_query query;
+  query.text = "^x";
+  query.regex = true;
+  const Search_engine::Snapshot snapshot = run_engine_job(query, text);
+  REQUIRE(snapshot.count == 1);
+  REQUIRE(snapshot.matches.size() == 1);
+  CHECK(snapshot.matches[0].start == 0);
 }

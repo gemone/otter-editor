@@ -22,6 +22,7 @@
 #include "editor/editor.h"
 #include "editor/regex.h"
 #include "editor/search.h"
+#include "editor/search_engine.h"
 #include "editor/viewport.h"
 #include "file/browser.h"
 #include "file/file.h"
@@ -190,22 +191,29 @@ public:
   // The caret when the search prompt opened: incremental matches and the
   // submitted jump both start here, not from the live selection.
   std::size_t search_origin_ = 0;
-  // Memo + prefix-narrowing store for the live prompt. The change listener,
-  // load_file and the mode toggles reset it, so a query match here always
-  // means the document is unchanged since the last scan.
-  struct Live_search_cache {
-    std::string query;
-    std::vector<editor::Search_match> matches;
-    // Parallel to `matches` in regex mode with capturing groups; empty for
-    // literal searches and groupless patterns. Index-aligned replacements
-    // (\0..\9) read from here.
-    std::vector<editor::Regex_captures> captures;
-  };
-  mutable std::optional<Live_search_cache> live_cache_;
-  // Match highlights repaint on change only: a draw-frame refresh would
-  // re-run an untimed-out regex scan every frame on the timeout path.
+  // The background scan (editor/search_engine.h): the UI thread feeds
+  // immutable chunk windows, the pool scans them, results publish
+  // progressively. The feed schedule starts at the search origin (the
+  // caret) so the nearest matches land first, then wraps for the rest —
+  // vim's "search from here outward". The document is never copied whole:
+  // a 2 GiB buffer costs at most one chunk of materialization per frame.
+  editor::Search_engine search_engine_;
+  editor::Search_engine::Snapshot search_scan_;
+  // Schedule position (forward half from the origin's chunk, then wrap).
+  std::size_t search_feed_ = 0;
+  // A query change selects the nearest match as soon as results land.
+  bool search_jump_pending_ = false;
+  // Whether the landing writes the nav-timeline pair: a submitted '/' is a
+  // jump; incremental typing and option toggles are plain motion.
+  bool search_jump_record_ = false;
+  // Match highlights repaint when new results land or the query changes.
   bool search_highlights_dirty_ = true;
   void live_search(const std::string &query);
+  // (Re)start the background scan for the active query from the caret.
+  void restart_search_scan();
+  // One frame's worth of the search pipeline: feed chunks, publish
+  // results, land a pending jump.
+  void service_search();
   void toggle_whole_word_search();
   void toggle_regex_search();
   // Surface a compile error / timeout in the status line; true when one was
@@ -549,6 +557,9 @@ private:
   bool emit_script_hook(std::string_view name, const std::string &arg);
   void draw();
   void update_geometry();
+  // Height of the dialog band (search prompt, confirm, fuzzy popup) that
+  // must reserve space above the status bar instead of covering the editor.
+  float band_height() const;
   // Re-derive layout_.panels and every panel's rect from the current tree and
   // visibility (hidden panels get an empty rect so a stale slot is never
   // clickable). update_geometry sets the content bounds first and then runs
@@ -565,7 +576,11 @@ private:
       width = static_cast<float>(kWindowWidth);
       height = static_cast<float>(kWindowHeight) - kStatusBarHeight;
     }
-    const ui::Rect bounds{0.0f, 0.0f, width, height};
+    // A dialog band (search prompt, confirm, fuzzy) reserves space instead
+    // of covering the editor's last rows: the content area shrinks to end
+    // where the band begins.
+    const float band = band_height();
+    const ui::Rect bounds{0.0f, 0.0f, width, height > band ? height - band : 0.0f};
     const ui::Layout_node::Visible visible = visible_panels();
     layout_bounds_ = bounds;
     for (ui::Panel *panel : focus_manager_.all_panels())

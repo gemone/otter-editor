@@ -19,6 +19,8 @@
 
 #include "editor/search.h"
 
+struct pcre2_real_code_8; // the widths-specific struct pcre2.h typedefs
+
 namespace otter::editor {
 
 // One match's capture spans, addressed by the replacement language: index 0
@@ -51,5 +53,46 @@ struct Regex_result {
 Regex_result find_all_regex(std::string_view text, std::string_view pattern,
                             bool case_sensitive, bool whole_word,
                             std::chrono::milliseconds timeout);
+
+// Owning compiled pattern. PCRE2 codes are immutable after compile and
+// safe for CONCURRENT matching from several threads — each thread pairs
+// the code with its own match_data (scan_regex_window keeps one per
+// thread). The type is complete only where pcre2.h is included; the
+// members live in regex.cpp.
+class Regex_program {
+public:
+  Regex_program() = default;
+  ~Regex_program();
+  Regex_program(Regex_program &&) noexcept;
+  Regex_program &operator=(Regex_program &&) noexcept;
+  bool valid() const;
+  // Capture-group count of the pattern (0 when invalid).
+  std::uint32_t group_count() const;
+
+private:
+  friend class Regex_program_access; // keeps the code pointer managed here
+  pcre2_real_code_8 *code_ = nullptr;
+};
+
+// Compile `pattern`; on failure the program is invalid() and `error` holds
+// the PCRE2 message. Empty patterns produce an invalid program.
+Regex_program compile_regex(std::string_view pattern, bool case_sensitive,
+                            std::string &error);
+
+// One window scan (the background engine's unit). Non-overlapping matches,
+// the literal matcher's whole-word rule, and the per-window boundary flags:
+// `bol`/`eol` say whether this window's start/end coincide with the
+// document's — ^ and $ anchor to the document, so later windows pass
+// PCRE2_NOTBOL and the last one PCRE2_NOTEOL. Matches longer than the
+// window are skipped (they straddle both windows' keep-ranges).
+struct Regex_window_result {
+  std::vector<Search_match> matches;
+  std::vector<Regex_captures> captures; // empty for groupless patterns
+  bool timed_out = false;
+};
+Regex_window_result scan_regex_window(const Regex_program &program,
+                                      std::string_view text, bool whole_word,
+                                      bool bol, bool eol,
+                                      std::chrono::milliseconds deadline);
 
 } // namespace otter::editor

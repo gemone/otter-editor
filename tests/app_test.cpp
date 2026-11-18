@@ -5212,6 +5212,57 @@ TEST_CASE("replace_all is a single undo step") {
   CHECK(full_text(app.document()) == "foo bar foo\n");
 }
 
+TEST_CASE("search highlights persist after the prompt closes") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_persist.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter); // submit: highlights stay (hlsearch)
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("ba"); // a draft that matches nothing
+  otter::sdl::push_key(Key::escape); // Esc drops the DRAFT, keeps "foo"
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  // The last submitted query is still the active one: both matches stay
+  // highlighted, and the caret sits back at the second prompt's origin
+  // (byte 3, the end of the first jump's match).
+  CHECK(app.editor_panel().search_highlights().size() == 2);
+  CHECK(app.editor().selections().front().range(app.document()).first == 3);
+}
+
+TEST_CASE("search clears on request") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_clear.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);
+  push_alt_x();
+  otter::sdl::push_text_input("search_clear");
+  otter::sdl::push_key(Key::enter);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.editor_panel().search_highlights().empty());
+}
+
 TEST_CASE("a search jump is recorded in the navigation timeline") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_search_nav.txt");

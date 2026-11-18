@@ -223,6 +223,31 @@ public:
     editor::Regex_program program; // compiled once when the query is regex
   };
   Search_nav_job nav_job_;
+  // Streaming replace-all for documents too large (or too match-dense) for
+  // one batch: windows are replaced in document order across ticks, each
+  // window's edits are one undo step (a single record cannot hold a
+  // gigabyte of deleted text), input is queued like during a paste, and
+  // Esc stops after the current batch. It re-finds the matches itself, so
+  // the kMatch_cap list cannot limit coverage.
+  struct Replace_all_job {
+    bool active = false;
+    std::string replacement;
+    bool regex = false;
+    bool expandable = false; // regex with capture groups (\0..\9)
+    editor::Regex_program program;
+    std::size_t cursor = 0;  // next document byte (post-edit coordinates)
+    std::size_t replaced = 0;
+    std::size_t batches = 0;
+  };
+  Replace_all_job replace_all_job_;
+  bool replace_all_active() const { return replace_all_job_.active; }
+  // A document change only FLAGS the search for a restart: a batched edit
+  // (replace-all applies thousands of sub-edits) would otherwise restart
+  // the scan — and re-materialize a window — once per edit.
+  bool search_restart_pending_ = false;
+  void start_replace_all(std::string replacement);
+  void service_replace_all();
+  void cancel_replace_all();
   // The first visible line the current highlights were computed for: the
   // viewport-window scan refreshes when scrolling moves it.
   std::size_t search_highlight_first_line_ = static_cast<std::size_t>(-1);

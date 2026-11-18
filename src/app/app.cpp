@@ -545,14 +545,14 @@ int App::run() {
     // stale frame, and a quit directly after an edit none at all). Above a
     // few MB the scan moves to the timer path: a highlight may lag one
     // frame, but typing stays responsive.
-    // The document changed under the search: restart the scan from the
-    // caret so highlights track the bytes just written. NO jump here — a
-    // pending selection would close the editor's undo group in the middle
-    // of the very batch that fired this change (select_range closes it).
+    // The document changed under the search: flag a restart (the scan then
+    // follows the bytes just written) instead of restarting per sub-edit —
+    // a replace-all applies thousands of them. NO jump here: a pending
+    // selection would close the editor's undo group mid-batch.
     search_jump_pending_ = false;
     search_jump_record_ = false;
     if (search_query_)
-      restart_search_scan();
+      search_restart_pending_ = true;
     // // The mergeable edit hook (ruling 4): no arguments, once per frame.
     if (script_)
       script_->hooks().queue("on_text_change");
@@ -618,6 +618,7 @@ int App::run() {
       const bool jobs_running = save_ != nullptr ||
                                 editor_.has_pending_edit_job() ||
                                 editor_.paste_active() ||
+                                replace_all_active() ||
                                 (search_query_ && search_engine_.running());
       waiting = sdl::wait(
           editor_.paste_active() || editor_.history_replay_active()
@@ -704,7 +705,8 @@ int App::run() {
             debug_memory_dump("replay-end");
             trim_heap(); // the replay just ended
           }
-        } else if (!paste_queue_.empty() && !editor_.has_pending_edit_job()) {
+        } else if (!paste_queue_.empty() &&
+                   !editor_.has_pending_edit_job() && !replace_all_active()) {
           if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
             const auto &reg = editor_.unnamed_register();
             fprintf(stderr, "[replay] queue=%zu reg_parts=%zu linewise=%d\n",
@@ -822,6 +824,8 @@ bool App::load_file(const std::string &path) {
   if (script_)
     script_->on_document_closed(doc_);
   history_deferred_dir_.clear();
+  cancel_replace_all();
+  cancel_search_nav();
   search_engine_.stop();
   search_query_.reset();
   search_scan_ = {};
@@ -3012,6 +3016,10 @@ void App::restart_search_scan() {
 void App::service_search() {
   if (!search_query_)
     return;
+  if (search_restart_pending_ && !replace_all_active()) {
+    search_restart_pending_ = false;
+    restart_search_scan();
+  }
   if (search_engine_.running()) {
     // Feed windowed chunks within a per-frame budget: materializing 4 MiB
     // of rope costs under a millisecond, so 16 MiB per frame keeps the UI
@@ -3155,9 +3163,150 @@ void App::refresh_search_highlights() {
     search_highlight_first_line_ = editor_view_->first_line();
 }
 
+namespace {
+// Streaming replace-all bounds: one window per tick, and a batch is capped
+// by count AND by deleted bytes so a single undo record stays far below the
+// journal's 256 MiB record cap.
+constexpr std::size_t kReplace_window = 4u << 20;
+constexpr std::size_t kReplace_batch_max = 2000;
+constexpr std::uint64_t kReplace_batch_bytes = 64u << 20;
+} // namespace
+
 void App::note_search_result(std::size_t index, std::size_t count) {
   status_notice_ = std::to_string(index + 1) + "/" + std::to_string(count) +
                    ": " + *search_query_;
+}
+
+void App::start_replace_all(std::string replacement) {
+  cancel_replace_all();
+  replace_all_job_.replacement = std::move(replacement);
+  replace_all_job_.regex = search_regex_;
+  replace_all_job_.expandable = false;
+  replace_all_job_.program = editor::Regex_program{};
+  if (search_regex_) {
+    std::string error;
+    replace_all_job_.program = editor::compile_regex(
+        *search_query_, editor::has_upper_ascii(*search_query_), error);
+    if (!replace_all_job_.program.valid()) {
+      status_notice_ = error;
+      return;
+    }
+    replace_all_job_.expandable = replace_all_job_.program.group_count() > 0;
+  }
+  replace_all_job_.active = true;
+  replace_all_job_.cursor = 0;
+  replace_all_job_.replaced = 0;
+  replace_all_job_.batches = 0;
+  // Small documents finish on this event (the inline-scan policy); bigger
+  // ones replace one window per service tick.
+  if (doc_.byte_length() <= 2 * editor::Search_engine::kChunk_bytes) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+    while (replace_all_job_.active &&
+           std::chrono::steady_clock::now() < deadline)
+      service_replace_all();
+  } else {
+    service_replace_all();
+  }
+}
+
+void App::cancel_replace_all() {
+  if (!replace_all_job_.active)
+    return;
+  replace_all_job_.active = false;
+  replace_all_job_.program = editor::Regex_program{};
+}
+
+void App::service_replace_all() {
+  if (!replace_all_job_.active)
+    return;
+  if (!search_query_) {
+    cancel_replace_all();
+    return;
+  }
+  const std::size_t length = doc_.byte_length();
+  const std::size_t margin =
+      replace_all_job_.regex
+          ? editor::Search_engine::kRegex_overlap
+          : std::max<std::size_t>(search_query_->size(), 1);
+  const std::size_t w0 = replace_all_job_.cursor;
+  if (w0 >= length) {
+    status_notice_ = "Replaced " + std::to_string(replace_all_job_.replaced) +
+                     " occurrences (" +
+                     std::to_string(replace_all_job_.batches) + " undo steps)";
+    cancel_replace_all();
+    return;
+  }
+  const std::size_t w1 = std::min(w0 + kReplace_window, length);
+  const std::size_t lo = w0 > margin ? w0 - margin : 0;
+  const std::size_t hi = std::min(length, w1 + margin);
+  const std::string slice = doc_.text_in_range(lo, hi);
+  std::vector<editor::Search_match> found;
+  std::vector<editor::Regex_captures> capturers;
+  if (replace_all_job_.regex) {
+    editor::Regex_window_result window = editor::scan_regex_window(
+        replace_all_job_.program, slice, search_whole_word_, /*bol=*/lo == 0,
+        /*eol=*/hi >= length, std::chrono::milliseconds(search_timeout_ms_));
+    found = std::move(window.matches);
+    capturers = std::move(window.captures);
+  } else {
+    found = editor::find_all(slice, *search_query_,
+                             editor::has_upper_ascii(*search_query_),
+                             search_whole_word_);
+  }
+  // The window's own matches, in ascending order (both finders emit them
+  // ascending): attribute by START, exactly like the background engine.
+  std::vector<editor::Text_replacement> rows;
+  std::size_t last_end = w0;
+  std::ptrdiff_t delta = 0;
+  std::uint64_t deleted_bytes = 0;
+  for (std::size_t i = 0; i < found.size(); ++i) {
+    const std::size_t start = lo + found[i].start;
+    if (start < w0 || start >= w1)
+      continue;
+    const std::size_t end = lo + found[i].end;
+    const std::string text =
+        replace_all_job_.expandable && i < capturers.size()
+            ? expand_replacement(&capturers[i], replace_all_job_.replacement)
+            : replace_all_job_.replacement;
+    rows.push_back({start, end, text});
+    delta += static_cast<std::ptrdiff_t>(text.size()) -
+             static_cast<std::ptrdiff_t>(end - start);
+    last_end = end;
+    deleted_bytes += end - start;
+    if (rows.size() >= kReplace_batch_max ||
+        deleted_bytes >= kReplace_batch_bytes)
+      break; // the rest of the window is re-found next tick
+  }
+  if (rows.empty()) {
+    replace_all_job_.cursor = w1;
+    status_notice_ =
+        "Replacing... " +
+        std::to_string(length == 0 ? 100 : w1 * 100 / length) + "%";
+    return;
+  }
+  const std::size_t replaced_now = rows.size();
+  if (!editor_.apply_replacements(std::move(rows), "replace-all")) {
+    cancel_replace_all();
+    status_notice_ =
+        "Replace failed after " + std::to_string(replace_all_job_.replaced) +
+        " occurrences";
+    return;
+  }
+  replace_all_job_.replaced += replaced_now;
+  ++replace_all_job_.batches;
+  replace_all_job_.cursor =
+      static_cast<std::size_t>(static_cast<std::ptrdiff_t>(last_end) + delta);
+  const std::size_t now = doc_.byte_length();
+  if (replace_all_job_.cursor >= now) {
+    status_notice_ = "Replaced " + std::to_string(replace_all_job_.replaced) +
+                     " occurrences (" +
+                     std::to_string(replace_all_job_.batches) + " undo steps)";
+    cancel_replace_all();
+    return;
+  }
+  status_notice_ = "Replacing... " +
+                   std::to_string(replace_all_job_.cursor * 100 / now) + "%";
 }
 
 const std::vector<editor::Search_match> &App::search_matches() const {
@@ -3207,6 +3356,7 @@ void App::toggle_whole_word_search() {
 
 void App::clear_search() {
   cancel_search_nav();
+  cancel_replace_all();
   search_query_.reset();
   search_engine_.stop();
   search_scan_ = {};
@@ -3239,6 +3389,7 @@ void App::apply_search(std::string query) {
     refresh_search_highlights();
     return;
   }
+  cancel_replace_all(); // a new query needs the document to stand still
   search_query_ = query;
   search_history_.touch(query);
   linear_history_dirty_ = true;
@@ -3257,6 +3408,7 @@ void App::apply_search(std::string query) {
 }
 
 void App::open_search_prompt() {
+  cancel_replace_all(); // a new query needs the document to stand still
   Prompt prompt;
   prompt.title = "Search:";
   for (const std::string *entry : search_history_.recent(50))
@@ -3536,6 +3688,16 @@ void App::replace_current(bool all, std::string replacement) {
   const bool expandable = search_regex_ && !captures.empty();
 
   if (all) {
+    // A single batch is fine for a small document with a complete list;
+    // the moment either bound breaks, stream the windows instead (the
+    // streamed job re-finds its own matches, so kMatch_cap cannot limit
+    // its coverage).
+    if (doc_.byte_length() > 2 * editor::Search_engine::kChunk_bytes ||
+        search_scan_.count > matches.size() ||
+        matches.size() > kReplace_batch_max) {
+      start_replace_all(std::move(replacement));
+      return;
+    }
     std::vector<editor::Text_replacement> rows;
     rows.reserve(matches.size());
     for (std::size_t i = 0; i < matches.size(); ++i) {
@@ -5720,7 +5882,8 @@ void App::execute(command::CommandId id) {
     paste_queue_.push_back(last_key_);
     return;
   }
-  if ((editor_.paste_active() || editor_.history_replay_active()) &&
+  if ((editor_.paste_active() || editor_.history_replay_active() ||
+       replace_all_active()) &&
       gate_cmd != nullptr && !is_paste_live_command(gate_cmd->name)) {
     for (const key::Key &k : pending_seq_)
       paste_queue_.push_back(k);
@@ -5747,6 +5910,12 @@ void App::execute(command::CommandId id) {
   // for. The scan is the visible slice only.
   if (search_query_ && !no_caret_pull)
     refresh_search_highlights();
+  // Coalesced document-change restart: one per command, never during a
+  // streaming replace (it restarts once its batch lands).
+  if (search_restart_pending_ && !replace_all_active()) {
+    search_restart_pending_ = false;
+    restart_search_scan();
+  }
 }
 
 bool App::echo_active() const {
@@ -5825,6 +5994,12 @@ void App::handle_text_input(const std::string &text) {
                 ? static_cast<int>(dbg_state->text_input_policy)
                 : -1);
   }
+  // A streaming replace-all rewrites byte ranges window by window: typed
+  // text queues (and replays) exactly like during a paste.
+  if (replace_all_active()) {
+    paste_queue_.push_back(text);
+    return;
+  }
   const auto *st = states_.active();
   const auto policy =
       st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
@@ -5848,11 +6023,21 @@ void App::handle_text_input(const std::string &text) {
 void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // A queued replace-all is cancelled by Esc before any layer sees it: the
   // waiting window has no prompt of its own.
-  if ((pending_replace_all_ || nav_job_.active) && k.code == key::kEsc) {
-    const bool replacing = pending_replace_all_.has_value();
+  if ((pending_replace_all_ || nav_job_.active || replace_all_active()) &&
+      k.code == key::kEsc) {
+    const bool replacing =
+        pending_replace_all_.has_value() || replace_all_active();
     pending_replace_all_.reset();
     cancel_search_nav();
-    status_notice_ = replacing ? "Replace all cancelled" : "Search cancelled";
+    if (replace_all_active()) {
+      const std::size_t done = replace_all_job_.replaced;
+      const std::size_t steps = replace_all_job_.batches;
+      cancel_replace_all();
+      status_notice_ = "Replace cancelled after " + std::to_string(done) +
+                       " occurrences (" + std::to_string(steps) + " undo steps)";
+    } else {
+      status_notice_ = replacing ? "Replace all cancelled" : "Search cancelled";
+    }
     return;
   }
   if (std::getenv("OTTER_DEBUG_INPUT") != nullptr) {
@@ -6072,6 +6257,10 @@ bool App::service_timers() {
     if (search_highlights_dirty_ || nav_job_.active)
       dirty = true;
   }
+  if (replace_all_active()) {
+    service_replace_all();
+    dirty = true;
+  }
   if (editor_.has_pending_edit_job()) {
     editor_.service_pending_edits();
     dirty = true; // the Cutting… badge advances + completion re-assembles
@@ -6210,7 +6399,8 @@ void App::request_quit() {
     return;
   }
   if (editor_.has_pending_edit_job() || editor_.paste_active() ||
-      editor_.history_replay_active() || !paste_queue_.empty()) {
+      editor_.history_replay_active() || !paste_queue_.empty() ||
+      replace_all_active()) {
     quit_after_save_ = true; // reuses the same finish-then-retry hook
     status_notice_ = "Finishing the edit... will quit when it drains";
     return;

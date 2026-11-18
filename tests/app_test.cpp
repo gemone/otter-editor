@@ -5274,6 +5274,76 @@ TEST_CASE("search past the match cap keeps n/N and highlights exact") {
   CHECK(highlights.back().first >= 200000);
 }
 
+TEST_CASE("a streaming replace-all stops on Esc after the current batch") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_cancel.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 20000; ++i)
+      out << "a\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("a");
+  otter::sdl::push_key(Key::enter);
+  push_alt_x();
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("b");
+  otter::sdl::push_key(Key::enter); // starts streaming (one batch inline)
+  otter::sdl::push_key(Key::escape); // cancels after that batch
+  push_forget();
+  REQUIRE(app.run() == 0);
+
+  const std::string text = full_text(app.document());
+  std::size_t left = 0;
+  for (char c : text)
+    if (c == 'a')
+      ++left;
+  CHECK(left > 0);     // not everything was replaced
+  CHECK(left < 20000); // but the first batch did land
+}
+
+TEST_CASE("replace_all past the match cap streams in undo-sized batches") {
+  // 200k matches, twice the stored-list cap: replace_all must cover ALL of
+  // them (it re-finds its own windows), in batches small enough to undo
+  // one at a time.
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_stream.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 200000; ++i)
+      out << "a\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("a");
+  otter::sdl::push_key(Key::enter);
+  push_alt_x();
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter); // opens "Replace all:"
+  otter::sdl::push_text_input("b");
+  otter::sdl::push_key(Key::enter); // the streamed replace starts
+  // The job keeps the loop alive until it drains; the typed forget queues
+  // behind it (input is gated like during a paste) and quits afterwards.
+  push_forget();
+  REQUIRE(app.run() == 0);
+
+  const std::string text = full_text(app.document());
+  REQUIRE(text.size() == 400000);
+  CHECK(text.find('a') == std::string::npos); // every hit replaced, cap or not
+  CHECK(app.status_notice().find("200000") != std::string::npos);
+  CHECK(app.status_notice().find("undo steps") != std::string::npos);
+}
+
 TEST_CASE("repeating the last search is instant and lands on the next match") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_search_repeat.txt");

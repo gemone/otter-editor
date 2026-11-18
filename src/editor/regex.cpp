@@ -41,28 +41,6 @@ int deadline_callout(pcre2_callout_block *, void *data) {
   return 0;
 }
 
-// Per-thread match_data: a PCRE2 code may be matched concurrently, but
-// each concurrent match needs its own ovector. The cache is keyed by the
-// code it was created from; a slot mismatch re-creates (cheap, once per
-// thread per pattern).
-struct Thread_match {
-  const pcre2_code *code = nullptr;
-  std::unique_ptr<pcre2_match_data,
-                  decltype(&pcre2_match_data_free)>
-      data{nullptr, &pcre2_match_data_free};
-};
-thread_local Thread_match t_match_data;
-
-Thread_match &thread_match_data(const Regex_program &program) {
-  Thread_match &slot = t_match_data;
-  const pcre2_code *code = Regex_program_access::get(program);
-  if (slot.code != code || slot.data == nullptr) {
-    slot.data.reset(pcre2_match_data_create_from_pattern(code, nullptr));
-    slot.code = code;
-  }
-  return slot;
-}
-
 } // namespace
 
 Regex_program::~Regex_program() {
@@ -133,8 +111,14 @@ scan_regex_window(const Regex_program &program, std::string_view text,
   pcre2_set_match_limit(context, 10'000'000);
   pcre2_set_depth_limit(context, 10'000);
 
-  Thread_match &slot = thread_match_data(program);
-  if (slot.data == nullptr)
+  // One match_data per window call: a PCRE2 code is safe to match from
+  // several threads at once, each with its own ovector. (Caching it by
+  // code pointer is WRONG — a freed program's address can be reused by a
+  // different pattern, and the stale ovector then reports old captures.)
+  const std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)>
+      match_data{pcre2_match_data_create_from_pattern(code, nullptr),
+                 &pcre2_match_data_free};
+  if (match_data == nullptr)
     return out; // allocation failed; the window reports no matches
 
   // Replacement backreferences address slots \0..\9; groups beyond 9 stay
@@ -152,7 +136,7 @@ scan_regex_window(const Regex_program &program, std::string_view text,
     window_flags |= PCRE2_NOTEOL;
   while (offset <= length) {
     const int rc = pcre2_match(code, reinterpret_cast<PCRE2_SPTR>(text.data()),
-                               length, offset, window_flags, slot.data.get(),
+                               length, offset, window_flags, match_data.get(),
                                context);
     if (rc == PCRE2_ERROR_NOMATCH)
       break;
@@ -163,7 +147,7 @@ scan_regex_window(const Regex_program &program, std::string_view text,
     }
     if (rc < 0)
       break; // malformed input or an engine error: stop, keep what we have
-    const PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(slot.data.get());
+    const PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(match_data.get());
     const std::size_t start = ovector[0];
     const std::size_t end = ovector[1];
     const bool left_ok = start == 0 || !whole_word || !word_byte(text[start - 1]);

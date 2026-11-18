@@ -5212,6 +5212,31 @@ TEST_CASE("replace_all is a single undo step") {
   CHECK(full_text(app.document()) == "foo bar foo\n");
 }
 
+TEST_CASE("search on a real big file streams instead of blocking") {
+  // Gated (OTTER_BIG_TEST + OTTER_BIG_FILE): the exact scenario that used to
+  // freeze the UI and then die with std::bad_alloc — a literal search over
+  // the 2 GiB sample. The pump frames stand in for the live event loop:
+  // each one services the scan, and the run fails loudly if a bad_alloc or
+  // a multi-gigabyte materialization ever happens again.
+  if (std::getenv("OTTER_BIG_TEST") == nullptr ||
+      std::getenv("OTTER_BIG_FILE") == nullptr)
+    return;
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(std::getenv("OTTER_BIG_FILE")));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("0123"); // present in both big-file samples
+  otter::sdl::push_key(Key::enter);
+  for (int i = 0; i < 400; ++i)
+    otter::sdl::push_raw_key(0x0FFFFF); // unbound keys: one service frame each
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  // Hits near the caret (the schedule starts at the origin) are painted.
+  CHECK(!app.editor_panel().search_highlights().empty());
+}
+
 TEST_CASE("search highlights persist after the prompt closes") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_search_persist.txt");

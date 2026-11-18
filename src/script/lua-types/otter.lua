@@ -180,11 +180,6 @@ function otter.editor.mode() end
 ---@return integer
 function otter.editor.view_rows() end
 
----The primary caret's visual row from the top of the window; nil when it
----sits above the window (scrolled away).
----@return integer?
-function otter.editor.caret_row() end
-
 ---Clipboard mirroring for explicit copies/cuts. Off by default: the
 ---editor's registers are the paste source and the system clipboard is
 ---only written when this is on. Called with a value it sets the option;

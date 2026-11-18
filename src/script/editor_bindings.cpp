@@ -94,21 +94,6 @@ void Editor_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "editor.view_rows", "", "number");
 
-  editor.set_function("caret_row",
-                      [&engine](sol::this_state ts) -> sol::object {
-                        app::App *app = engine.app();
-                        if (app == nullptr)
-                          throw std::invalid_argument(
-                              "otter.editor.caret_row needs an editor session");
-                        const std::optional<int> row =
-                            app->editor_panel().caret_row();
-                        if (!row)
-                          return sol::make_object(ts, sol::lua_nil);
-                        return sol::make_object(ts,
-                                                static_cast<long long>(*row));
-                      });
-  record_api_entry(manifest, "editor.caret_row", "", "number|nil");
-
   // The active editing state's name (normal/insert/...); nil when no
   // state is active. Lets key handlers and status lines read the mode.
   editor.set_function("mode", [&engine](sol::this_state ts) -> sol::object {

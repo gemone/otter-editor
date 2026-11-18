@@ -1595,6 +1595,96 @@ TEST_CASE("modal plugin: ctrl-d and ctrl-u carry the caret with the page") {
   }
 }
 
+TEST_CASE("modal plugin: half-page edges and off-screen carets") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_half_page.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 400; ++i)
+      out << "line " << i << "\n";
+  }
+
+  // C-d with the caret already at EOF: the motion stops immediately and
+  // the window is clamped at the last page, so nothing may move at all.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    REQUIRE(app.load_plugin(plugin_path()));
+
+    otter::sdl::push_raw_key('g', true); // G: the last line, window clamped
+    push_quit_cmd();
+    REQUIRE(app.run() == 0);
+    const std::size_t eof_line = app.editor().cursor().line();
+    const std::size_t eof_first = app.viewport().first_line();
+
+    App again;
+    otter::test::hide_files_panel(again);
+    REQUIRE(again.load_file(path));
+    REQUIRE(again.load_plugin(plugin_path()));
+    otter::sdl::push_raw_key('g', true); // G
+    otter::sdl::push_ctrl_key('d');
+    push_quit_cmd();
+    REQUIRE(again.run() == 0);
+    CHECK(again.editor().cursor().line() == eof_line);
+    CHECK(again.viewport().first_line() == eof_first);
+  }
+
+  // A caret scrolled out ABOVE the window (wheel/ctrl-e browsing) and then
+  // C-d: vim keeps the cursor visible — the motion's own ensure-visible
+  // pulls bring it back, nothing is scrolled on top of them. The landing
+  // is deterministic: the first move parks the caret at the window top
+  // (anchor = caret, retreat rows-1), the rest walk inside it.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    REQUIRE(app.load_plugin(plugin_path()));
+    for (int i = 0; i < 5; ++i)
+      otter::sdl::push_raw_key('j'); // caret line 5
+    for (int i = 0; i < 40; ++i)
+      otter::sdl::push_ctrl_key('e'); // the view browses 40 rows away
+    otter::sdl::push_ctrl_key('d');
+    push_quit_cmd();
+    REQUIRE(app.run() == 0);
+
+    const std::size_t rows = app.viewport().visible_rows();
+    const std::size_t half = rows / 2;
+    const std::size_t caret = 5 + half;
+    // one pull runs AFTER the whole half page (otter.command.execute
+    // bypasses App::execute's per-command pull): an above-window caret
+    // lands at the window TOP row, anchor = caret
+    CHECK(app.editor().cursor().line() == caret);
+    CHECK(app.viewport().first_line() == caret); // the caret at the top row
+  }
+
+  // The mirrored C-u: caret below the window (the view scrolled up away
+  // from it), the motion pulls it back into view, no over-scroll. The
+  // first move parks the caret at the window BOTTOM row, then the rest
+  // walk up inside the window.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(path));
+    REQUIRE(app.load_plugin(plugin_path()));
+    for (int i = 0; i < 60; ++i)
+      otter::sdl::push_raw_key('j'); // the caret drags the view down with it
+    for (int i = 0; i < 20; ++i)
+      otter::sdl::push_ctrl_key('y'); // the view browses up, caret now below
+    otter::sdl::push_ctrl_key('u');
+    push_quit_cmd();
+    REQUIRE(app.run() == 0);
+
+    const std::size_t rows = app.viewport().visible_rows();
+    const std::size_t half = rows / 2;
+    const std::size_t caret = 60 - half;
+    // one pull runs AFTER the whole half page: a below-window caret lands
+    // at the window BOTTOM row (anchor = caret, retreat rows-1)
+    CHECK(app.editor().cursor().line() == caret);
+    CHECK(app.viewport().first_line() == caret - (rows - 1)); // bottom row
+  }
+}
+
 TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_modal_open.txt");

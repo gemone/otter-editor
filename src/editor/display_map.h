@@ -62,10 +62,6 @@ public:
   // Segment containing `byte_in_line`; nullopt when the line is unknown.
   std::optional<std::uint32_t> segment_of(std::size_t line,
                                           std::size_t byte_in_line);
-  // Visual row of (line, segment), 0 = the anchor row. nullopt when the
-  // position is above the anchor or on a line the document does not have.
-  // May return rows >= set_rows(): the caller decides what "visible" means.
-  std::optional<int> row_of(std::size_t line, std::uint32_t segment);
   // Break offsets for a line (empty vector when the line does not exist).
   const std::vector<std::uint32_t> &wrap_starts(std::size_t line);
 

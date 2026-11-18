@@ -212,26 +212,6 @@ std::optional<std::uint32_t> Display_map::segment_of(std::size_t line,
   return static_cast<std::uint32_t>((it - starts.begin()) - 1);
 }
 
-std::optional<int> Display_map::row_of(std::size_t line,
-                                       std::uint32_t segment) {
-  if (!line_exists(line) || segment >= segment_count(line))
-    return std::nullopt;
-  if (line < anchor_line_ ||
-      (line == anchor_line_ && segment < anchor_segment_))
-    return std::nullopt;
-  if (line == anchor_line_)
-    return static_cast<int>(segment - anchor_segment_);
-  // Rows left on the anchor line, then every wrapped row of the lines in
-  // between, then the segment inside `line` itself.
-  int row = static_cast<int>(segment_count(anchor_line_) - anchor_segment_);
-  for (std::size_t l = anchor_line_ + 1; l < line; ++l) {
-    if (!line_exists(l))
-      return std::nullopt;
-    row += static_cast<int>(segment_count(l));
-  }
-  return row + static_cast<int>(segment);
-}
-
 void Display_map::clamp_anchor() {
   if (!line_exists(anchor_line_)) {
     // The document shrank under the view: step back to the last real line.

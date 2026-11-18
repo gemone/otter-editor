@@ -1,3 +1,5 @@
+#include <cstdio>
+
 #include "ui/editor_view.h"
 
 #include <algorithm>
@@ -508,16 +510,6 @@ void Editor_view::ensure_caret_visible() {
 }
 
 std::size_t Editor_view::first_line() const { return display_.anchor().line; }
-
-std::optional<int> Editor_view::caret_row() {
-  const editor::Cursor &caret = editor_.cursor();
-  const std::size_t line = caret.line();
-  const std::size_t in_line = byte_in_line(line, caret.byte_offset(doc_));
-  const auto segment = display_.segment_of(line, in_line);
-  if (!segment)
-    return std::nullopt;
-  return display_.row_of(line, *segment);
-}
 
 std::size_t Editor_view::last_visible_line() {
   display_.fill(rows_, rows_scratch_);

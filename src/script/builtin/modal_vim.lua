@@ -34,34 +34,27 @@ local function cut_with(mark)
   end
 end
 
--- vim's <C-d>/<C-u>: the window scrolls half a page AND the caret travels
--- with it, keeping its screen row. The engine only offers the metrics
--- (view_rows/caret_row) plus ordinary motion and scroll commands, so the
--- bookkeeping lives here. Moving first may itself scroll (the caret pulls
--- into view at the window edge); scrolling by exactly the rows the caret
--- gained relative to the anchor restores its original screen row. At EOF
--- the motion stops early, the measured delta shrinks with it, and the
--- window scrolls less — vim's behaviour at the edges too.
+-- vim's <C-d>/<C-u>: scroll the window half a page, then move the caret
+-- the same number of lines. Scrolling FIRST is what makes the arithmetic
+-- trivial: the caret's screen row is unchanged by construction, the
+-- full half page always scrolls, and the edges fall out of the commands
+-- themselves — the window clamps at the last page, the motion clamps at
+-- the first/last line, and a caret that started outside the window is
+-- pulled back into view by the single ensure-visible pull that runs after
+-- the whole key handler. Under soft wrap the row drifts by the wrap
+-- difference (motions are buffer lines, the scroll is visual rows); the
+-- pull keeps the caret visible regardless.
 local function half_page(down, extend)
   local rows = otter.editor.view_rows()
   local step = math.max(1, math.floor((rows or 0) / 2))
   local dir = down and "down" or "up"
   local move = (extend and "extend_line_" or "move_line_") .. dir
   local scroll = down and "scroll_line_down" or "scroll_line_up"
-  local before = otter.editor.caret_row()
+  for _ = 1, step do
+    otter.command.execute(scroll)
+  end
   for _ = 1, step do
     otter.command.execute(move)
-  end
-  local after = otter.editor.caret_row()
-  -- Only a caret that STARTED inside the window keeps its row: one that
-  -- was scrolled away is simply brought back, so there the plain half-page
-  -- scroll is the whole move.
-  local n = step
-  if before ~= nil and after ~= nil and before < (rows or 0) then
-    n = math.abs(after - before)
-  end
-  for _ = 1, n do
-    otter.command.execute(scroll)
   end
 end
 
@@ -265,7 +258,8 @@ otter.state.define("visual", {
   -- the same base-key leak applies here: BS cuts the selection, Enter
   -- extends down a line, and Tab/Del must not reach the document. The
   -- other destructive chords (C-k/C-y/M-w) die here too; C-d/C-u keep
-  -- vim's scroll-and-extend meaning like the normal table does.
+  -- vim's scroll-and-extend (the cursor moves with the page, stretching
+  -- the live selection end as it goes).
   ["<bspc>"] = operate("cut_selection"),
   ["<ret>"] = "extend_line_down",
   ["<del>"] = function() end,

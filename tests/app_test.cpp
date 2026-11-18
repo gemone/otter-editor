@@ -5237,6 +5237,43 @@ TEST_CASE("search on a real big file streams instead of blocking") {
   CHECK(!app.editor_panel().search_highlights().empty());
 }
 
+TEST_CASE("search past the match cap keeps n/N and highlights exact") {
+  // 200k lines = 200k matches, twice the stored-list cap: positions past it
+  // must still be reachable (on-demand sweep) and the visible window must
+  // still paint its own highlights (viewport scan, not the stored list).
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_cap.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 200000; ++i)
+      out << "a\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("a");
+  otter::sdl::push_key(Key::enter);       // 200k hits, list capped at 100k
+  otter::sdl::push_raw_key('g', true);   // G: last line (byte 400000)
+  otter::sdl::push_raw_key('n', true);   // N: the last match, past the cap
+  for (int i = 0; i < 8; ++i)
+    otter::sdl::push_raw_key(0x0FFFFF);  // service ticks for the sweep + paint
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == 199999);
+  const auto range = app.editor().selections().front().range(app.document());
+  CHECK(range.first == 399998);
+  CHECK(range.second == 399999);
+  CHECK(app.status_notice().find("200000") != std::string::npos);
+  // The tail window paints the tail matches; the stored list knows none.
+  const auto &highlights = app.editor_panel().search_highlights();
+  REQUIRE(!highlights.empty());
+  CHECK(highlights.back().first >= 200000);
+}
+
 TEST_CASE("search highlights persist after the prompt closes") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_search_persist.txt");
@@ -5311,7 +5348,7 @@ TEST_CASE("a search jump is recorded in the navigation timeline") {
         app.document().byte_length());
 }
 
-TEST_CASE("search prompt updates incrementally and Esc restores the origin") {
+TEST_CASE("search waits for Enter; Esc drops the draft") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_search_live.txt");
   {
@@ -5325,11 +5362,14 @@ TEST_CASE("search prompt updates incrementally and Esc restores the origin") {
 
   otter::sdl::push_raw_key('g', /*shift=*/true); // G: end of document
   otter::sdl::push_raw_key('/');
-  otter::sdl::push_text_input("fo"); // live: selects 1/2 without Enter
+  otter::sdl::push_text_input("fo"); // typing must NOT scan (no Enter)
   otter::sdl::push_key(Key::escape);
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(app.status_notice() == "1/2: fo");
+  // No query ran: no status notice, no highlights, and Esc put the caret
+  // back at the origin.
+  CHECK(app.status_notice().empty());
+  CHECK(app.editor_panel().search_highlights().empty());
   CHECK(app.editor().selections().front().range(app.document()).first ==
         app.document().byte_length());
 }
@@ -5350,14 +5390,14 @@ TEST_CASE("the search prompt recalls history with Up") {
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter); // caret now at the end of match 0
   otter::sdl::push_raw_key('/');
-  otter::sdl::push_key(Key::up); // recall "foo"; live search from byte 3
-  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_key(Key::up);    // recall "foo" into the draft
+  otter::sdl::push_key(Key::enter); // Enter runs it from byte 3
   push_quit_cmd();
   REQUIRE(app.run() == 0);
   CHECK(app.status_notice() == "2/2: foo");
   const auto range = app.editor().selections().front().range(app.document());
-  CHECK(range.first == 3);
-  CHECK(range.second == 3);
+  CHECK(range.first == 8);
+  CHECK(range.second == 11);
 }
 
 TEST_CASE("whole-word search toggles from M-x and re-searches") {

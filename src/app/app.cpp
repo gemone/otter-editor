@@ -2537,6 +2537,13 @@ void App::draw() {
   // are absent from the list entirely, so nothing paints outside its slot.
   editor_view_->set_frame(
       {echo_mode, preedit_, preedit_cursor_, preedit_sel_end_});
+  // Highlights are viewport-scoped: a scroll invalidates them even when the
+  // query and the document did not change.
+  if (search_query_ && editor_view_ != nullptr &&
+      editor_view_->first_line() != search_highlight_first_line_)
+    search_highlights_dirty_ = true;
+  if (search_highlights_dirty_)
+    refresh_search_highlights();
   const ui::Chrome chrome{&applied_theme_.styles};
   for (const ui::Panel_rect &entry : layout_.panels) {
     ui::Panel *panel = focus_manager_.find(entry.id);
@@ -2967,27 +2974,8 @@ bool App::locate_and_select_match(std::size_t from, bool forward,
   return true;
 }
 
-void App::live_search(const std::string &query) {
-  search_highlights_dirty_ = true;
-  if (query.empty()) {
-    search_query_.reset();
-    search_engine_.stop();
-    search_scan_ = {};
-    search_feed_ = 0;
-    search_jump_pending_ = false;
-    refresh_search_highlights();
-    const std::size_t origin = std::min(search_origin_, doc_.byte_length());
-    editor_.select_range(origin, origin);
-    return;
-  }
-  search_query_ = query;
-  search_jump_pending_ = true; // consumed by the restart's inline publish
-  search_jump_record_ = false; // typing is motion, not a jump
-  restart_search_scan();
-  refresh_search_highlights();
-}
-
 void App::restart_search_scan() {
+  cancel_search_nav();
   if (!search_query_) {
     search_engine_.stop();
     search_scan_ = {};
@@ -3087,6 +3075,15 @@ void App::service_search() {
       }
     }
   }
+  // A queued replace-all runs as soon as the scan completes (the matches
+  // it will use are the full, capped list).
+  if (pending_replace_all_ && !search_scan_.running &&
+      search_scan_.error.empty()) {
+    const std::string text = std::move(*pending_replace_all_);
+    pending_replace_all_.reset();
+    replace_current(true, text);
+    return;
+  }
   // A pending jump lands on partial results; a scan that finished with
   // nothing must still say so ("No matches: ...") instead of leaving the
   // last notice up. Runs on EVERY call: submitting the query the prompt
@@ -3109,14 +3106,53 @@ void App::refresh_search_highlights() {
   if (editor_view_ == nullptr)
     return;
   std::vector<ui::Editor_view::Search_range> ranges;
-  if (search_query_) {
-    const std::vector<editor::Search_match> &matches = search_matches();
+  if (search_query_ && doc_.byte_length() != 0) {
+    // Only the visible window is painted — a few KiB of text per refresh.
+    // The stored match list is irrelevant here, so highlights stay correct
+    // in files whose match count runs past kMatch_cap, and scrolling
+    // refreshes them like every other painted window.
+    const std::size_t first_line = editor_view_->first_line();
+    const std::size_t last_line = editor_view_->last_visible_line();
+    search_highlight_first_line_ = first_line;
+    const std::size_t known = doc_.known_line_count();
+    const std::size_t length = doc_.byte_length();
+    const std::size_t first = viewport_.line_offset(first_line);
+    const std::size_t last =
+        last_line + 1 < known ? viewport_.line_offset(last_line + 1) : length;
+    const std::size_t margin = std::max<std::size_t>(search_query_->size(), 1);
+    const std::size_t lo = first > margin ? first - margin : 0;
+    const std::size_t hi = std::min(length, last + margin);
+    const std::string slice = doc_.text_in_range(lo, hi);
+    std::vector<editor::Search_match> found;
+    if (search_regex_) {
+      std::string error;
+      const editor::Regex_program program =
+          editor::compile_regex(*search_query_, editor::has_upper_ascii(*search_query_),
+                                error);
+      if (program.valid()) {
+        editor::Regex_window_result window = editor::scan_regex_window(
+            program, slice, search_whole_word_, /*bol=*/lo == 0,
+            /*eol=*/hi >= length, std::chrono::milliseconds(search_timeout_ms_));
+        found = std::move(window.matches);
+      }
+    } else {
+      found = editor::find_all(slice, *search_query_,
+                               editor::has_upper_ascii(*search_query_),
+                               search_whole_word_);
+    }
     constexpr std::size_t kMaxHighlights = 10000;
-    ranges.reserve(std::min(matches.size(), kMaxHighlights));
-    for (std::size_t i = 0; i < matches.size() && i < kMaxHighlights; ++i)
-      ranges.push_back({matches[i].start, matches[i].end});
+    for (const editor::Search_match &match : found) {
+      const std::size_t start = lo + match.start;
+      if (start < first || start >= last)
+        continue; // a match starting in the view is the view's to paint
+      ranges.push_back({start, lo + match.end});
+      if (ranges.size() >= kMaxHighlights)
+        break;
+    }
   }
   editor_view_->set_search_highlights(std::move(ranges));
+  if (search_query_)
+    search_highlight_first_line_ = editor_view_->first_line();
 }
 
 void App::note_search_result(std::size_t index, std::size_t count) {
@@ -3170,6 +3206,7 @@ void App::toggle_whole_word_search() {
 }
 
 void App::clear_search() {
+  cancel_search_nav();
   search_query_.reset();
   search_engine_.stop();
   search_scan_ = {};
@@ -3227,7 +3264,9 @@ void App::open_search_prompt() {
   prompt.buffer = last_search_query_;
   prompt.caret = prompt.buffer.size();
   search_origin_ = std::min(editor_.cursor().byte_offset(doc_), doc_.byte_length());
-  prompt.change = [this](const std::string &text) { live_search(text); };
+  // Typing edits the draft only: NO scan per keystroke (a 2 GiB restart
+  // per key blocks the UI while joining the pool). Enter submits and
+  // starts the scan; Esc drops the draft.
   prompt.cancel = [this] {
     const std::size_t origin = std::min(search_origin_, doc_.byte_length());
     editor_.select_range(origin, origin);
@@ -3257,9 +3296,133 @@ void App::search_move(bool forward) {
     return;
   }
   const auto [first, second] = editor_.selections().front().range(doc_);
+  // Past the stored list (the count outgrew kMatch_cap) the remaining
+  // positions were never kept: sweep from the caret on demand.
+  if (!search_scan_.running &&
+      search_scan_.count > search_scan_.matches.size()) {
+    cancel_search_nav();
+    nav_job_.active = true;
+    nav_job_.forward = forward;
+    nav_job_.wrapped = false;
+    nav_job_.from = forward ? second : first;
+    nav_job_.swept = 0;
+    nav_job_.cursor = forward ? nav_job_.from : std::min(nav_job_.from, doc_.byte_length());
+    nav_job_.program = {};
+    if (search_regex_) {
+      std::string error;
+      nav_job_.program = editor::compile_regex(
+          *search_query_, editor::has_upper_ascii(*search_query_), error);
+      if (!nav_job_.program.valid()) {
+        nav_job_.active = false;
+        status_notice_ = error;
+        return;
+      }
+    }
+    status_notice_ = "Searching for the next match...";
+    // A small document finds it on this frame: one window is the whole
+    // thing, same policy as the inline scan.
+    if (doc_.byte_length() <= 2 * editor::Search_engine::kChunk_bytes)
+      service_search_nav();
+    return;
+  }
   // Forward starts after the current match (or caret); backward starts at
   // its beginning, so a repeated press always advances.
   locate_and_select_match(forward ? second : first, forward);
+}
+
+void App::cancel_search_nav() {
+  if (!nav_job_.active)
+    return;
+  nav_job_.active = false;
+  nav_job_.program = {};
+}
+
+void App::service_search_nav() {
+  if (!nav_job_.active)
+    return;
+  if (!search_query_) {
+    cancel_search_nav();
+    return;
+  }
+  constexpr std::size_t kWindow = 4u << 20;
+  const std::size_t length = doc_.byte_length();
+  if (length == 0) {
+    cancel_search_nav();
+    status_notice_ = "No matches: " + *search_query_;
+    return;
+  }
+  // One window per tick: forward walks up, backward walks down, each wraps
+  // once at its edge (a wrapped sweep looks for ANY match — the first/last
+  // one in the document).
+  const bool forward = nav_job_.forward;
+  std::size_t w0 = forward ? nav_job_.cursor
+                           : (nav_job_.cursor > kWindow ? nav_job_.cursor - kWindow : 0);
+  std::size_t w1 = forward ? std::min(w0 + kWindow, length) : nav_job_.cursor;
+  if (w1 <= w0) { // past the end: wrap once and start over from the far edge
+    if (nav_job_.wrapped) {
+      cancel_search_nav();
+      status_notice_ = "No matches: " + *search_query_;
+      return;
+    }
+    nav_job_.wrapped = true;
+    nav_job_.cursor = forward ? 0 : length;
+    w0 = forward ? 0 : (length > kWindow ? length - kWindow : 0);
+    w1 = forward ? std::min(kWindow, length) : length;
+  }
+  const std::size_t margin = std::max<std::size_t>(search_query_->size(), 1);
+  const std::size_t lo = w0 > margin ? w0 - margin : 0;
+  const std::size_t hi = std::min(length, w1 + margin);
+  const std::string slice = doc_.text_in_range(lo, hi);
+  std::vector<editor::Search_match> found;
+  if (search_regex_) {
+    if (!nav_job_.program.valid()) {
+      cancel_search_nav();
+      return;
+    }
+    editor::Regex_window_result window = editor::scan_regex_window(
+        nav_job_.program, slice, search_whole_word_, /*bol=*/lo == 0,
+        /*eol=*/hi >= length, std::chrono::milliseconds(search_timeout_ms_));
+    found = std::move(window.matches);
+  } else {
+    found = editor::find_all(slice, *search_query_,
+                             editor::has_upper_ascii(*search_query_),
+                             search_whole_word_);
+  }
+  std::optional<editor::Search_match> best;
+  for (const editor::Search_match &match : found) {
+    const editor::Search_match absolute{lo + match.start, lo + match.end};
+    if (absolute.start < w0 || absolute.start >= w1)
+      continue; // attributed to another window
+    if (forward) {
+      if (!nav_job_.wrapped && absolute.start < nav_job_.from)
+        continue; // the pre-wrap sweep starts at the caret
+      if (!best || absolute.start < best->start)
+        best = absolute;
+    } else {
+      if (!nav_job_.wrapped && absolute.end > nav_job_.from)
+        continue;
+      if (!best || absolute.end > best->end)
+        best = absolute;
+    }
+  }
+  if (best) {
+    cancel_search_nav();
+    select_search_match(*best);
+    status_notice_ = std::to_string(search_scan_.count) + " hits (position " +
+                     std::to_string(best->start) + ")";
+    return;
+  }
+  nav_job_.cursor = forward ? w1 : w0;
+  nav_job_.swept += w1 - w0;
+  if (nav_job_.swept >= length + 1) { // the whole document plus the wrap step
+    cancel_search_nav();
+    status_notice_ = "No matches: " + *search_query_;
+    return;
+  }
+  const int percent =
+      static_cast<int>(std::min<std::size_t>(nav_job_.swept, length) * 100 / length);
+  status_notice_ = "Searching for the next match... " +
+                   std::to_string(percent) + "%";
 }
 
 void App::search_select_all() {
@@ -3310,6 +3473,13 @@ void App::open_replace_prompt(bool all) {
     if (search_query_) {
       replace_history_.touch(history::ReplacePair{*search_query_, text});
       linear_history_dirty_ = true;
+    }
+    // Replace-all on a scan that is still streaming would silently cover
+    // only the matches known so far. Queue it instead: "all" means all.
+    if (all && search_engine_.running()) {
+      pending_replace_all_ = text;
+      status_notice_ = "Waiting for search to finish before replacing all";
+      return;
     }
     replace_current(all, text);
   };
@@ -3378,8 +3548,14 @@ void App::replace_current(bool all, std::string replacement) {
       status_notice_ = "Replace failed";
       return;
     }
-    status_notice_ =
+    std::string notice =
         "Replaced " + std::to_string(matches.size()) + " occurrences";
+    if (search_scan_.count > matches.size()) {
+      notice += " (cap reached: " +
+                std::to_string(search_scan_.count - matches.size()) +
+                " more not replaced)";
+    }
+    status_notice_ = std::move(notice);
     return;
   }
 
@@ -3397,15 +3573,40 @@ void App::replace_current(bool all, std::string replacement) {
     status_notice_ = "Replace failed";
     return;
   }
-  // Move to the next match after the inserted text, recomputed because the
-  // replacement changed the document.
-  const std::size_t after = match.start + text.size();
-  const std::vector<editor::Search_match> fresh = search_matches();
-  const std::optional<std::size_t> next =
-      editor::next_match_index(fresh, after, /*forward=*/true);
-  if (next) {
-    select_search_match(fresh[*next]);
-    note_search_result(*next, fresh.size());
+  // Advance through the KNOWN list instead of waiting for a rescan: the
+  // document change restarts the scan, and on a big file the fresh results
+  // arrive ticks later (the old code showed "No matches" meanwhile). The
+  // replaced match is gone; everything after it shifted by the edit delta.
+  const std::ptrdiff_t delta = static_cast<std::ptrdiff_t>(text.size()) -
+                               static_cast<std::ptrdiff_t>(match.end -
+                                                           match.start);
+  auto &known = search_scan_.matches;
+  if (*index < known.size() &&
+      known[*index].start == match.start && known[*index].end == match.end)
+    known.erase(known.begin() + static_cast<std::ptrdiff_t>(*index));
+  for (std::size_t i = *index; i < known.size(); ++i) {
+    known[i].start = static_cast<std::size_t>(
+        static_cast<std::ptrdiff_t>(known[i].start) + delta);
+    known[i].end = static_cast<std::size_t>(
+        static_cast<std::ptrdiff_t>(known[i].end) + delta);
+  }
+  auto &known_captures = search_scan_.captures;
+  if (*index < known_captures.size())
+    known_captures.erase(known_captures.begin() +
+                         static_cast<std::ptrdiff_t>(*index));
+  for (editor::Regex_captures &captures_row : known_captures) {
+    for (auto &[first, second] : captures_row.span) {
+      if (first == editor::k_no_group)
+        continue;
+      first = static_cast<std::size_t>(
+          static_cast<std::ptrdiff_t>(first) + delta);
+      second = static_cast<std::size_t>(
+          static_cast<std::ptrdiff_t>(second) + delta);
+    }
+  }
+  if (*index < known.size()) {
+    select_search_match(known[*index]);
+    note_search_result(*index, known.size());
   } else {
     status_notice_ = "No matches: " + *search_query_;
   }
@@ -5541,6 +5742,11 @@ void App::execute(command::CommandId id) {
                          cmd->category == "list");
   if (!no_caret_pull && !echo_active())
     editor_view_->ensure_caret_visible();
+  // Highlights are viewport-scoped: a command that moved the caret (and
+  // pulled the view) invalidates them with the window they were painted
+  // for. The scan is the visible slice only.
+  if (search_query_ && !no_caret_pull)
+    refresh_search_highlights();
 }
 
 bool App::echo_active() const {
@@ -5640,6 +5846,15 @@ void App::handle_text_input(const std::string &text) {
 }
 
 void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
+  // A queued replace-all is cancelled by Esc before any layer sees it: the
+  // waiting window has no prompt of its own.
+  if ((pending_replace_all_ || nav_job_.active) && k.code == key::kEsc) {
+    const bool replacing = pending_replace_all_.has_value();
+    pending_replace_all_.reset();
+    cancel_search_nav();
+    status_notice_ = replacing ? "Replace all cancelled" : "Search cancelled";
+    return;
+  }
   if (std::getenv("OTTER_DEBUG_INPUT") != nullptr) {
     const auto *dbg_state = states_.active();
     fprintf(stderr, "[key] code=%d mods=%d pending=%d policy=%d swallow=%d\n",
@@ -5849,10 +6064,12 @@ bool App::service_timers() {
     if (service_save())
       dirty = true;
   }
-  // The search scan feeds/publishes at the same cadence as the other jobs.
+  // The search scan feeds/publishes at the same cadence as the other jobs;
+  // the on-demand next-match sweep rides it too.
   if (search_query_) {
     service_search();
-    if (search_highlights_dirty_)
+    service_search_nav();
+    if (search_highlights_dirty_ || nav_job_.active)
       dirty = true;
   }
   if (editor_.has_pending_edit_job()) {

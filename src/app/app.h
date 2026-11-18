@@ -206,9 +206,30 @@ public:
   // Whether the landing writes the nav-timeline pair: a submitted '/' is a
   // jump; incremental typing and option toggles are plain motion.
   bool search_jump_record_ = false;
+  // A replace-all submitted while the scan was still running: it waits for
+  // the scan to finish (so "replace all" really means all known matches),
+  // shows "Waiting for search...", and Esc cancels it.
+  std::optional<std::string> pending_replace_all_;
+  // Past kMatch_cap the stored list ends, but n/N must still reach the
+  // remaining matches: this job sweeps one window per service tick from
+  // the caret outward (wrapping once) and stops on the first hit.
+  struct Search_nav_job {
+    bool active = false;
+    bool forward = true;
+    bool wrapped = false;
+    std::size_t from = 0;   // the caret byte at the press
+    std::size_t cursor = 0; // the next window's start (forward) / end (backward)
+    std::size_t swept = 0;  // bytes evaluated since the press
+    editor::Regex_program program; // compiled once when the query is regex
+  };
+  Search_nav_job nav_job_;
+  // The first visible line the current highlights were computed for: the
+  // viewport-window scan refreshes when scrolling moves it.
+  std::size_t search_highlight_first_line_ = static_cast<std::size_t>(-1);
+  void service_search_nav();
+  void cancel_search_nav();
   // Match highlights repaint when new results land or the query changes.
   bool search_highlights_dirty_ = true;
-  void live_search(const std::string &query);
   // (Re)start the background scan for the active query from the caret.
   void restart_search_scan();
   // One frame's worth of the search pipeline: feed chunks, publish

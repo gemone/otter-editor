@@ -15,14 +15,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             shell: bash
           # pwsh on purpose: a bash/MSYS shell makes xmake detect the
           # msys platform, which then compiles packages with -fPIC
           # against the MSVC target and fails.
           - os: windows-2022
             shell: pwsh
-          - os: macos-14
+          - os: macos-26
             shell: bash
     runs-on: ${{ matrix.os }}
     defaults:

@@ -66,17 +66,33 @@ public:
   Regex_program(Regex_program &&) noexcept;
   Regex_program &operator=(Regex_program &&) noexcept;
   bool valid() const;
+  // True when the code is JIT-compiled (the scan then skips the callout
+  // deadline and relies on the match/depth limits plus caller cancellation).
+  bool jit() const;
   // Capture-group count of the pattern (0 when invalid).
   std::uint32_t group_count() const;
 
 private:
   friend class Regex_program_access; // keeps the code pointer managed here
   pcre2_real_code_8 *code_ = nullptr;
+  bool jit_ = false;
 };
 
 // Compile `pattern`; on failure the program is invalid() and `error` holds
 // the PCRE2 message. Empty patterns produce an invalid program.
+//
+// `literal` treats the pattern as plain text (PCRE2_LITERAL): the unified
+// engine compiles literal queries through the same PCRE2 path as regexes,
+// so JIT's first-byte fast-forward replaces a bespoke literal scanner.
+// `whole_word` sets PCRE2_EXTRA_MATCH_WORD on the compile context.
+//
+// JIT: the program is JIT-compiled when possible (PCRE2_JIT_COMPLETE). A
+// JIT code cannot carry the callout deadline (JIT ignores callouts), so a
+// pattern whose JIT compile fails falls back to an interpreter program
+// compiled WITH PCRE2_AUTO_CALLOUT, and scan_regex_window arms the
+// wall-clock deadline for it.
 Regex_program compile_regex(std::string_view pattern, bool case_sensitive,
+                            bool literal, bool whole_word,
                             std::string &error);
 
 // One window scan (the background engine's unit). Non-overlapping matches,

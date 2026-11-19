@@ -459,6 +459,15 @@ function otter.search.regex() end
 ---@return boolean
 function otter.search.set_timeout(milliseconds) end
 
+---Live-search debounce in milliseconds (0 scans on the same event). Typing
+---arms the deadline; Enter flushes it. Default 150.
+---@param milliseconds integer
+---@return boolean
+function otter.search.set_debounce(milliseconds) end
+
+---@return integer
+function otter.search.debounce() end
+
 ---@return integer
 function otter.search.timeout() end
 

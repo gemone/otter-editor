@@ -245,6 +245,12 @@ public:
   // (replace-all applies thousands of sub-edits) would otherwise restart
   // the scan — and re-materialize a window — once per edit.
   bool search_restart_pending_ = false;
+  // Live search debounce (doc's SearchConfig.debounce_ms): typing arms a
+  // deadline instead of scanning per keystroke; the service tick (or the
+  // post-event check) runs the query when it expires. Enter flushes it.
+  std::uint32_t search_debounce_ms_ = 150;
+  std::optional<std::chrono::steady_clock::time_point> search_debounce_due_;
+  void service_search_debounce();
   void start_replace_all(std::string replacement);
   void service_replace_all();
   void cancel_replace_all();
@@ -359,6 +365,12 @@ public:
   }
 
   void set_regex_search(bool enabled);
+  // Debounce for live search (0 scans on the same event; tests and Lua use
+  // it); the submitted '/' path is unaffected.
+  void set_search_debounce_ms(std::uint32_t milliseconds) {
+    search_debounce_ms_ = milliseconds;
+  }
+  std::uint32_t search_debounce_ms() const { return search_debounce_ms_; }
   bool regex_search() const { return search_regex_; }
   void set_replace_max_size(std::size_t size);
   // Open recent entry `index` (0 = newest) through the normal

@@ -615,11 +615,11 @@ int App::run() {
       // While a save runs, wake often enough to advance its progress bar. The
       // fuzzy popup wants the same cadence: a late index has to repopulate the
       // list within ~50 ms rather than a quarter second.
-      const bool jobs_running = save_ != nullptr ||
-                                editor_.has_pending_edit_job() ||
-                                editor_.paste_active() ||
-                                replace_all_active() ||
-                                (search_query_ && search_engine_.running());
+      const bool jobs_running =
+          save_ != nullptr || editor_.has_pending_edit_job() ||
+          editor_.paste_active() || replace_all_active() ||
+          search_debounce_due_.has_value() ||
+          (search_query_ && search_engine_.running());
       waiting = sdl::wait(
           editor_.paste_active() || editor_.history_replay_active()
               ? 5u
@@ -3013,6 +3013,39 @@ void App::restart_search_scan() {
   service_search();
 }
 
+void App::service_search_debounce() {
+  if (!search_debounce_due_)
+    return;
+  if (!prompt_) {
+    // The prompt closed (submit/cancel/superseded): the deadline is moot.
+    // Clearing it matters — a stale deadline keeps the loop in the fast
+    // job cadence forever.
+    search_debounce_due_.reset();
+    return;
+  }
+  if (std::chrono::steady_clock::now() < *search_debounce_due_)
+    return;
+  search_debounce_due_.reset();
+  // The DRAFT is the query: it runs from the prompt-open origin and selects
+  // the nearest match, exactly like the previously synchronous live search
+  // — just delayed by the debounce. An emptied draft clears the search.
+  if (prompt_->buffer.empty()) {
+    search_query_.reset();
+    search_engine_.stop();
+    search_scan_ = {};
+    search_feed_ = 0;
+    search_jump_pending_ = false;
+    refresh_search_highlights();
+    const std::size_t origin = std::min(search_origin_, doc_.byte_length());
+    editor_.select_range(origin, origin);
+    return;
+  }
+  search_query_ = prompt_->buffer;
+  search_jump_pending_ = true;
+  search_jump_record_ = false; // typing is motion, not a jump
+  restart_search_scan();
+}
+
 void App::service_search() {
   if (!search_query_)
     return;
@@ -3132,21 +3165,17 @@ void App::refresh_search_highlights() {
     const std::size_t hi = std::min(length, last + margin);
     const std::string slice = doc_.text_in_range(lo, hi);
     std::vector<editor::Search_match> found;
-    if (search_regex_) {
+    {
       std::string error;
-      const editor::Regex_program program =
-          editor::compile_regex(*search_query_, editor::has_upper_ascii(*search_query_),
-                                error);
+      const editor::Regex_program program = editor::compile_regex(
+          *search_query_, editor::has_upper_ascii(*search_query_),
+          /*literal=*/!search_regex_, search_whole_word_, error);
       if (program.valid()) {
         editor::Regex_window_result window = editor::scan_regex_window(
-            program, slice, search_whole_word_, /*bol=*/lo == 0,
+            program, slice, /*whole_word=*/false, /*bol=*/lo == 0,
             /*eol=*/hi >= length, std::chrono::milliseconds(search_timeout_ms_));
         found = std::move(window.matches);
       }
-    } else {
-      found = editor::find_all(slice, *search_query_,
-                               editor::has_upper_ascii(*search_query_),
-                               search_whole_word_);
     }
     constexpr std::size_t kMaxHighlights = 10000;
     for (const editor::Search_match &match : found) {
@@ -3183,15 +3212,17 @@ void App::start_replace_all(std::string replacement) {
   replace_all_job_.regex = search_regex_;
   replace_all_job_.expandable = false;
   replace_all_job_.program = editor::Regex_program{};
-  if (search_regex_) {
+  {
     std::string error;
     replace_all_job_.program = editor::compile_regex(
-        *search_query_, editor::has_upper_ascii(*search_query_), error);
+        *search_query_, editor::has_upper_ascii(*search_query_),
+        /*literal=*/!replace_all_job_.regex, search_whole_word_, error);
     if (!replace_all_job_.program.valid()) {
       status_notice_ = error;
       return;
     }
-    replace_all_job_.expandable = replace_all_job_.program.group_count() > 0;
+    replace_all_job_.expandable =
+        replace_all_job_.regex && replace_all_job_.program.group_count() > 0;
   }
   replace_all_job_.active = true;
   replace_all_job_.cursor = 0;
@@ -3243,16 +3274,12 @@ void App::service_replace_all() {
   const std::string slice = doc_.text_in_range(lo, hi);
   std::vector<editor::Search_match> found;
   std::vector<editor::Regex_captures> capturers;
-  if (replace_all_job_.regex) {
+  {
     editor::Regex_window_result window = editor::scan_regex_window(
-        replace_all_job_.program, slice, search_whole_word_, /*bol=*/lo == 0,
+        replace_all_job_.program, slice, /*whole_word=*/false, /*bol=*/lo == 0,
         /*eol=*/hi >= length, std::chrono::milliseconds(search_timeout_ms_));
     found = std::move(window.matches);
     capturers = std::move(window.captures);
-  } else {
-    found = editor::find_all(slice, *search_query_,
-                             editor::has_upper_ascii(*search_query_),
-                             search_whole_word_);
   }
   // The window's own matches, in ascending order (both finders emit them
   // ascending): attribute by START, exactly like the background engine.
@@ -3426,6 +3453,7 @@ void App::apply_search(std::string query) {
     return;
   }
   cancel_replace_all(); // a new query needs the document to stand still
+  search_debounce_due_.reset(); // the submit replaces the pending tick
   search_query_ = query;
   search_history_.touch(query);
   linear_history_dirty_ = true;
@@ -3452,10 +3480,19 @@ void App::open_search_prompt() {
   prompt.buffer = last_search_query_;
   prompt.caret = prompt.buffer.size();
   search_origin_ = std::min(editor_.cursor().byte_offset(doc_), doc_.byte_length());
-  // Typing edits the draft only: NO scan per keystroke (a 2 GiB restart
-  // per key blocks the UI while joining the pool). Enter submits and
-  // starts the scan; Esc drops the draft.
+  // Typing edits the draft and arms the debounce (default 150 ms): the
+  // scan runs from the service tick when it expires, so a fast burst of
+  // keystrokes starts at most one scan. Enter flushes immediately; Esc
+  // drops the draft and the pending deadline.
+  prompt.change = [this](const std::string &) {
+    search_debounce_due_ = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(search_debounce_ms_);
+    // A zero debounce runs on this very edit (tests/config); the default
+    // 150 ms waits for the service tick.
+    service_search_debounce();
+  };
   prompt.cancel = [this] {
+    search_debounce_due_.reset();
     const std::size_t origin = std::min(search_origin_, doc_.byte_length());
     editor_.select_range(origin, origin);
     // Persistent highlights (vim's hlsearch): cancelling discards the DRAFT,
@@ -3496,10 +3533,11 @@ void App::search_move(bool forward) {
     nav_job_.swept = 0;
     nav_job_.cursor = forward ? nav_job_.from : std::min(nav_job_.from, doc_.byte_length());
     nav_job_.program = {};
-    if (search_regex_) {
+    {
       std::string error;
       nav_job_.program = editor::compile_regex(
-          *search_query_, editor::has_upper_ascii(*search_query_), error);
+          *search_query_, editor::has_upper_ascii(*search_query_),
+          /*literal=*/!search_regex_, search_whole_word_, error);
       if (!nav_job_.program.valid()) {
         nav_job_.active = false;
         status_notice_ = error;
@@ -3561,20 +3599,18 @@ void App::service_search_nav() {
   const std::size_t lo = w0 > margin ? w0 - margin : 0;
   const std::size_t hi = std::min(length, w1 + margin);
   const std::string slice = doc_.text_in_range(lo, hi);
+  // One engine for both modes: the compiled program covers literal queries
+  // (PCRE2_LITERAL) as well as regexes.
   std::vector<editor::Search_match> found;
-  if (search_regex_) {
-    if (!nav_job_.program.valid()) {
-      cancel_search_nav();
-      return;
-    }
+  if (!nav_job_.program.valid()) {
+    cancel_search_nav();
+    return;
+  }
+  {
     editor::Regex_window_result window = editor::scan_regex_window(
-        nav_job_.program, slice, search_whole_word_, /*bol=*/lo == 0,
+        nav_job_.program, slice, /*whole_word=*/false, /*bol=*/lo == 0,
         /*eol=*/hi >= length, std::chrono::milliseconds(search_timeout_ms_));
     found = std::move(window.matches);
-  } else {
-    found = editor::find_all(slice, *search_query_,
-                             editor::has_upper_ascii(*search_query_),
-                             search_whole_word_);
   }
   std::optional<editor::Search_match> best;
   for (const editor::Search_match &match : found) {
@@ -5946,6 +5982,7 @@ void App::execute(command::CommandId id) {
   // for. The scan is the visible slice only.
   if (search_query_ && !no_caret_pull)
     refresh_search_highlights();
+  service_search_debounce();
   // Coalesced document-change restart: one per command, never during a
   // streaming replace (it restarts once its batch lands).
   if (search_restart_pending_ && !replace_all_active()) {
@@ -6285,6 +6322,9 @@ bool App::service_timers() {
     if (service_save())
       dirty = true;
   }
+  // The debounce runs BEFORE a query exists (the first query is born here),
+  // so it cannot live inside the search_query_ gate below.
+  service_search_debounce();
   // The search scan feeds/publishes at the same cadence as the other jobs;
   // the on-demand next-match sweep rides it too.
   if (search_query_) {

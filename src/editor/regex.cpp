@@ -14,7 +14,10 @@ namespace otter::editor {
 class Regex_program_access {
 public:
   static pcre2_code *get(const Regex_program &p) { return p.code_; }
-  static void set(Regex_program &p, pcre2_code *code) { p.code_ = code; }
+  static void set(Regex_program &p, pcre2_code *code, bool jit) {
+    p.code_ = code;
+    p.jit_ = jit;
+  }
 };
 
 namespace {
@@ -48,16 +51,19 @@ Regex_program::~Regex_program() {
     pcre2_code_free(code_);
 }
 Regex_program::Regex_program(Regex_program &&other) noexcept
-    : code_(std::exchange(other.code_, nullptr)) {}
+    : code_(std::exchange(other.code_, nullptr)),
+      jit_(std::exchange(other.jit_, false)) {}
 Regex_program &Regex_program::operator=(Regex_program &&other) noexcept {
   if (this != &other) {
     if (code_ != nullptr)
       pcre2_code_free(code_);
     code_ = std::exchange(other.code_, nullptr);
+    jit_ = std::exchange(other.jit_, false);
   }
   return *this;
 }
 bool Regex_program::valid() const { return code_ != nullptr; }
+bool Regex_program::jit() const { return jit_; }
 std::uint32_t Regex_program::group_count() const {
   std::uint32_t groups = 0;
   if (code_ != nullptr)
@@ -66,19 +72,38 @@ std::uint32_t Regex_program::group_count() const {
 }
 
 Regex_program compile_regex(std::string_view pattern, bool case_sensitive,
+                            bool literal, bool whole_word,
                             std::string &error) {
   Regex_program program;
   if (pattern.empty())
     return program; // invalid: the engine rejects empty queries up front
   error.clear();
-  std::uint32_t flags = PCRE2_AUTO_CALLOUT;
+  std::uint32_t flags = 0;
+  if (literal)
+    flags |= PCRE2_LITERAL;
   if (!case_sensitive)
     flags |= PCRE2_CASELESS;
-  int error_code = 0;
-  PCRE2_SIZE error_offset = 0;
-  pcre2_code *code = pcre2_compile(
-      reinterpret_cast<PCRE2_SPTR>(pattern.data()), pattern.size(), flags,
-      &error_code, &error_offset, nullptr);
+  const auto compile_once = [&](std::uint32_t compile_flags,
+                                pcre2_code **code_out) {
+    pcre2_compile_context *context = nullptr;
+    if (whole_word) {
+      context = pcre2_compile_context_create(nullptr);
+      if (context == nullptr)
+        return static_cast<int>(PCRE2_ERROR_NOMEMORY);
+      pcre2_set_compile_extra_options(context, PCRE2_EXTRA_MATCH_WORD);
+    }
+    int error_code = 0;
+    PCRE2_SIZE error_offset = 0;
+    pcre2_code *code = pcre2_compile(
+        reinterpret_cast<PCRE2_SPTR>(pattern.data()), pattern.size(),
+        compile_flags, &error_code, &error_offset, context);
+    if (context != nullptr)
+      pcre2_compile_context_free(context);
+    *code_out = code;
+    return error_code;
+  };
+  pcre2_code *code = nullptr;
+  const int error_code = compile_once(flags, &code);
   if (code == nullptr) {
     PCRE2_UCHAR message[256];
     pcre2_get_error_message(error_code, message, sizeof(message));
@@ -86,7 +111,28 @@ Regex_program compile_regex(std::string_view pattern, bool case_sensitive,
             std::string(reinterpret_cast<const char *>(message));
     return program;
   }
-  Regex_program_access::set(program, code);
+  // JIT first: its first-byte fast-forward is the literal search engine.
+  bool jit = pcre2_jit_compile(code, PCRE2_JIT_COMPLETE) == 0;
+  if (!jit) {
+    // Interpreter fallback compiled WITH the callout so the wall-clock
+    // deadline (armed in scan_regex_window) still bounds a catastrophic
+    // pattern — JIT cannot carry callouts.
+    pcre2_code_free(code);
+    code = nullptr;
+    static_cast<void>(
+        compile_once(flags | PCRE2_AUTO_CALLOUT | PCRE2_NO_JIT, &code));
+    if (code == nullptr) {
+      // PCRE2_LITERAL cannot carry callouts: keep the interpreter without
+      // the deadline (a literal pattern cannot backtrack catastrophically;
+      // the match/depth limits still bound it).
+      static_cast<void>(compile_once(flags | PCRE2_NO_JIT, &code));
+    }
+    if (code == nullptr) {
+      error = "Regex engine unavailable";
+      return program;
+    }
+  }
+  Regex_program_access::set(program, code, jit);
   return program;
 }
 
@@ -106,7 +152,8 @@ scan_regex_window(const Regex_program &program, std::string_view text,
   const Context_ptr context_guard{context, &pcre2_match_context_free};
 
   Callout_clock clock{std::chrono::steady_clock::now() + deadline, false};
-  pcre2_set_callout(context, deadline_callout, &clock);
+  if (!program.jit())
+    pcre2_set_callout(context, deadline_callout, &clock);
   // Secondary guards for interpreters/builds where callouts are sparse.
   pcre2_set_match_limit(context, 10'000'000);
   pcre2_set_depth_limit(context, 10'000);
@@ -176,14 +223,18 @@ Regex_result find_all_regex(std::string_view text, std::string_view pattern,
   if (pattern.empty())
     return result;
   std::string error;
-  Regex_program program = compile_regex(pattern, case_sensitive, error);
+  Regex_program program =
+      compile_regex(pattern, case_sensitive, /*literal=*/false, whole_word,
+                    error);
   if (!program.valid()) {
     result.error = std::move(error);
     return result;
   }
+  // Whole-word is compiled in (PCRE2_EXTRA_MATCH_WORD); the scalar check
+  // would double-filter and is off here.
   Regex_window_result window =
-      scan_regex_window(program, text, whole_word, /*bol=*/true, /*eol=*/true,
-                        timeout);
+      scan_regex_window(program, text, /*whole_word=*/false, /*bol=*/true,
+                        /*eol=*/true, timeout);
   result.matches = std::move(window.matches);
   result.captures = std::move(window.captures);
   result.timed_out = window.timed_out;

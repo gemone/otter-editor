@@ -5504,9 +5504,70 @@ TEST_CASE("a search jump is recorded in the navigation timeline") {
         app.document().byte_length());
 }
 
-TEST_CASE("search waits for Enter; Esc drops the draft") {
+TEST_CASE("live search runs on the debounce, without Enter") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_search_live.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  app.set_search_debounce_ms(0); // fire on the text event itself
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("fo"); // no Enter: the debounce scans
+  otter::sdl::push_key(Key::escape); // close the prompt (it owns C-x C-c)
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  // The debounced jump selected the first match; Esc then restored the
+  // origin but left the notice (and the persistent-highlight rule applies:
+  // no submitted query existed, so nothing stays highlighted).
+  CHECK(app.status_notice() == "1/2: fo");
+  CHECK(app.editor().selections().front().range(app.document()).first == 0);
+}
+
+TEST_CASE("the debounce fires from the service tick without further input") {
+  REQUIRE(g_dummy_env);
+  const std::string path =
+      otter::test::temp_path("otter_search_debounce_tick.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  app.set_search_debounce_ms(50);
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("fo");
+  // Nothing else arrives: the armed deadline has to fire from the service
+  // tick (the first query is born there — search_query_ is still empty).
+  std::atomic<bool> done{false};
+  std::thread quitter([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    if (!done.load(std::memory_order_relaxed)) {
+      otter::sdl::push_key(Key::escape); // close the prompt (it owns C-x C-c)
+      push_quit_cmd();
+    }
+  });
+  REQUIRE(app.run() == 0);
+  done = true;
+  quitter.join();
+  CHECK(app.status_notice() == "1/2: fo");
+  CHECK(app.editor().selections().front().range(app.document()).first == 0);
+}
+
+TEST_CASE("search waits for Enter; Esc drops the draft") {
+  REQUIRE(g_dummy_env);
+  // A distinct path per test: the persisted undo journal is keyed by path,
+  // and the live-search test above rewrites its own file (a changed mtime
+  // with an empty journal is now tolerated, but tests should not share).
+  const std::string path = otter::test::temp_path("otter_search_enter.txt");
   {
     std::ofstream out(path, std::ios::binary);
     out << "foo bar foo\n";
@@ -5516,6 +5577,9 @@ TEST_CASE("search waits for Enter; Esc drops the draft") {
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
 
+  // A long debounce makes "typing does not scan before Enter" deterministic
+  // (the default 150 ms could elapse between events on a loaded machine).
+  app.set_search_debounce_ms(60000);
   otter::sdl::push_raw_key('g', /*shift=*/true); // G: end of document
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("fo"); // typing must NOT scan (no Enter)
@@ -5524,7 +5588,7 @@ TEST_CASE("search waits for Enter; Esc drops the draft") {
   REQUIRE(app.run() == 0);
   // No query ran: no status notice, no highlights, and Esc put the caret
   // back at the origin.
-  CHECK(app.status_notice().empty());
+  CHECK_MESSAGE(app.status_notice().empty(), app.status_notice());
   CHECK(app.editor_panel().search_highlights().empty());
   CHECK(app.editor().selections().front().range(app.document()).first ==
         app.document().byte_length());

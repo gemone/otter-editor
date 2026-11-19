@@ -54,11 +54,15 @@ void Search_engine::start(const Search_query &query, std::size_t total) {
   chunk_captures_.clear();
   last_ = Snapshot{};
   last_.total = total;
+  // One engine for both modes: literal queries compile through PCRE2 with
+  // PCRE2_LITERAL (JIT's first-byte fast-forward is the literal scanner).
   auto context = std::make_shared<Job_context>();
   context->query = query;
-  if (query.regex) {
+  {
     std::string error;
-    context->program = compile_regex(query.text, query.case_sensitive, error);
+    context->program = compile_regex(query.text, query.case_sensitive,
+                                     /*literal=*/!query.regex,
+                                     query.whole_word, error);
     if (!context->program.valid()) {
       context_ = std::move(context);
       last_.error = std::move(error);
@@ -117,9 +121,12 @@ void Search_engine::scan_chunk(Pending_meta meta, std::string bytes) {
     const std::size_t start = meta.doc_offset + local_start;
     return start >= meta.window_start && start < meta.window_end;
   };
-  if (meta.context->query.regex) {
+  {
+    // Whole-word is compiled in (PCRE2_EXTRA_MATCH_WORD), so the scalar
+    // boundary check stays off. Captures only exist for regex patterns
+    // with groups.
     Regex_window_result window = scan_regex_window(
-        meta.context->program, bytes, meta.context->query.whole_word,
+        meta.context->program, bytes, /*whole_word=*/false,
         /*bol=*/meta.doc_offset == 0,
         /*eol=*/meta.doc_offset + bytes.size() >= total_, kRegex_deadline);
     done.timed_out = window.timed_out;
@@ -134,19 +141,6 @@ void Search_engine::scan_chunk(Pending_meta meta, std::string bytes) {
                                 meta.doc_offset + match.end});
         if (has_captures && i < window.captures.size())
           done.captures.push_back(window.captures[i]);
-      }
-    }
-  } else {
-    const auto matches = find_all(bytes, meta.context->query.text,
-                                 meta.context->query.case_sensitive,
-                                 meta.context->query.whole_word);
-    for (const Search_match &match : matches) {
-      if (!keep(match.start))
-        continue;
-      ++done.hits;
-      if (done.matches.size() < kMatch_cap) {
-        done.matches.push_back({meta.doc_offset + match.start,
-                                meta.doc_offset + match.end});
       }
     }
   }

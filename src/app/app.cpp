@@ -3256,10 +3256,30 @@ void App::service_replace_all() {
   }
   // The window's own matches, in ascending order (both finders emit them
   // ascending): attribute by START, exactly like the background engine.
+  // Nearby matches merge into one replacement row: a dense window then
+  // costs ONE document edit instead of thousands (each edit on a streamed
+  // document pays ~1.5 ms in line-index/rope work), while a sparse window
+  // still pays one edit per hit.
+  constexpr std::size_t kRun_gap = 64u << 10;
   std::vector<editor::Text_replacement> rows;
   std::size_t last_end = w0;
   std::ptrdiff_t delta = 0;
   std::uint64_t deleted_bytes = 0;
+  std::size_t replaced_matches = 0;
+  std::size_t run_start = 0;
+  std::size_t run_end = 0;
+  std::string run_text;
+  bool have_run = false;
+  const auto flush_run = [&] {
+    if (!have_run)
+      return;
+    rows.push_back({run_start, run_end, std::move(run_text)});
+    delta += static_cast<std::ptrdiff_t>(run_text.size()) -
+             static_cast<std::ptrdiff_t>(run_end - run_start);
+    last_end = run_end;
+    have_run = false;
+    run_text.clear();
+  };
   for (std::size_t i = 0; i < found.size(); ++i) {
     const std::size_t start = lo + found[i].start;
     if (start < w0 || start >= w1)
@@ -3269,15 +3289,24 @@ void App::service_replace_all() {
         replace_all_job_.expandable && i < capturers.size()
             ? expand_replacement(&capturers[i], replace_all_job_.replacement)
             : replace_all_job_.replacement;
-    rows.push_back({start, end, text});
-    delta += static_cast<std::ptrdiff_t>(text.size()) -
-             static_cast<std::ptrdiff_t>(end - start);
-    last_end = end;
+    const bool extend = have_run && start - run_end <= kRun_gap;
+    if (extend) {
+      run_text.append(slice, run_end - lo, start - run_end);
+    } else {
+      flush_run();
+      run_start = start;
+      run_text.clear();
+    }
+    run_text += text;
+    run_end = end;
+    have_run = true;
+    ++replaced_matches;
     deleted_bytes += end - start;
-    if (rows.size() >= kReplace_batch_max ||
+    if (replaced_matches >= kReplace_batch_max ||
         deleted_bytes >= kReplace_batch_bytes)
       break; // the rest of the window is re-found next tick
   }
+  flush_run();
   if (rows.empty()) {
     replace_all_job_.cursor = w1;
     status_notice_ =
@@ -3285,7 +3314,7 @@ void App::service_replace_all() {
         std::to_string(length == 0 ? 100 : w1 * 100 / length) + "%";
     return;
   }
-  const std::size_t replaced_now = rows.size();
+  const std::size_t replaced_now = replaced_matches;
   if (!editor_.apply_replacements(std::move(rows), "replace-all")) {
     cancel_replace_all();
     status_notice_ =

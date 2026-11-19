@@ -5274,12 +5274,52 @@ TEST_CASE("search past the match cap keeps n/N and highlights exact") {
   CHECK(highlights.back().first >= 200000);
 }
 
-TEST_CASE("a streaming replace-all stops on Esc after the current batch") {
+TEST_CASE("replace_all on a streamed document survives the mapped leaves") {
+  // A >1 MiB file opens as a STREAMED rope (mapped skeleton leaves); the
+  // replace then edits those mapped regions. The Windows crash report for
+  // this path was a stack overflow, so the shape is pinned here on every
+  // platform: a few hundred matches inside a 2 MiB streamed buffer.
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_replace_stream_big.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    std::string line = "the quick brown fox jumps over the lazy dog 0123456789\n";
+    std::string block;
+    for (int i = 0; i < 1000; ++i)
+      block += line; // ~56 KiB
+    for (int i = 0; i < 40; ++i)
+      out << block; // ~2.2 MiB
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("quick");
+  otter::sdl::push_key(Key::enter);
+  push_alt_x();
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("slow");
+  otter::sdl::push_key(Key::enter);
+  push_forget();
+  REQUIRE(app.run() == 0);
+
+  const std::string text = full_text(app.document());
+  CHECK(text.find("quick") == std::string::npos);
+  CHECK(text.find("slow") != std::string::npos);
+}
+
+TEST_CASE("a replace-all queued behind the scan is cancelled by Esc") {
+  // 16 MiB of hits: the background scan is still running when the replace
+  // is submitted, so it QUEUES ("Waiting for search..."); Esc must drop it
+  // before anything is written.
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_replace_cancel.txt");
   {
     std::ofstream out(path, std::ios::binary);
-    for (int i = 0; i < 20000; ++i)
+    for (int i = 0; i < 8'000'000; ++i)
       out << "a\n";
   }
   App app;
@@ -5294,18 +5334,14 @@ TEST_CASE("a streaming replace-all stops on Esc after the current batch") {
   otter::sdl::push_text_input("replace_all");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("b");
-  otter::sdl::push_key(Key::enter); // starts streaming (one batch inline)
-  otter::sdl::push_key(Key::escape); // cancels after that batch
+  otter::sdl::push_key(Key::enter); // queues behind the running scan
+  otter::sdl::push_key(Key::escape); // drops the queued job
   push_forget();
   REQUIRE(app.run() == 0);
 
   const std::string text = full_text(app.document());
-  std::size_t left = 0;
-  for (char c : text)
-    if (c == 'a')
-      ++left;
-  CHECK(left > 0);     // not everything was replaced
-  CHECK(left < 20000); // but the first batch did land
+  CHECK(text.find('b') == std::string::npos); // nothing was replaced
+  CHECK(text.find('a') != std::string::npos);
 }
 
 TEST_CASE("replace_all past the match cap streams in undo-sized batches") {

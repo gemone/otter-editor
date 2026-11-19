@@ -3324,6 +3324,13 @@ void App::service_replace_all() {
   }
   replace_all_job_.replaced += replaced_now;
   ++replace_all_job_.batches;
+  // Each batch edits at a moving boundary; the rope splices those edits as
+  // siblings, so the spine grows one level per batch. Left alone, a long
+  // streamed replace builds a many-hundred-level caterpillar and overflows
+  // the stack in a recursive descent (MSVC's default 1 MiB stack dies well
+  // before Linux's 8 MiB one did). maintain_shape probes the depth (capped
+  // at 64) and rebuilds from the leaves when it is too deep.
+  doc_.maintain_shape();
   replace_all_job_.cursor =
       static_cast<std::size_t>(static_cast<std::ptrdiff_t>(last_end) + delta);
   const std::size_t now = doc_.byte_length();

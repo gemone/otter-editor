@@ -5212,6 +5212,32 @@ TEST_CASE("replace_all is a single undo step") {
   CHECK(full_text(app.document()) == "foo bar foo\n");
 }
 
+TEST_CASE("streamed replace keeps the rope spine shallow") {
+  // Gated: a long streamed replace edits at a moving boundary once per
+  // window; without shape maintenance the spine grows a level per edit
+  // (the Windows stack overflow at ~1 MiB of stack). The depth must stay
+  // bounded, and the replace must survive to the end.
+  if (std::getenv("OTTER_BIG_TEST") == nullptr ||
+      std::getenv("OTTER_BIG_FILE") == nullptr)
+    return;
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(std::getenv("OTTER_BIG_FILE")));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("0123");
+  otter::sdl::push_key(Key::enter);
+  push_alt_x();
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("zz");
+  otter::sdl::push_key(Key::enter);
+  push_forget();
+  REQUIRE(app.run() == 0);
+  CHECK(app.document().rope_stats().max_depth <= 70);
+}
+
 TEST_CASE("search on a real big file streams instead of blocking") {
   // Gated (OTTER_BIG_TEST + OTTER_BIG_FILE): the exact scenario that used to
   // freeze the UI and then die with std::bad_alloc — a literal search over

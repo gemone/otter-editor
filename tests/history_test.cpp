@@ -199,6 +199,51 @@ TEST_CASE("anchor: a fresh never-saved journal matches the file identity") {
   std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("anchor: a touched but never-saved journal keeps its identity") {
+  const std::string dir = fresh_temp_dir("otter_anchor_fresh_touched");
+  const File_metadata meta{12, 444, "dev:11"};
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, {}));
+    REQUIRE(opened);
+    CHECK((*opened)->entry_count() == 0);
+  }
+  // An external touch changes the metadata but not the content: with no
+  // history and no save anchor there is nothing to protect or verify, so
+  // the reopen must not claim the disk file changed.
+  File_metadata touched = meta;
+  touched.mtime_ns += 7;
+  {
+    auto reopened = UndoJournal::open(dir, make_witness(touched, {}));
+    REQUIRE(reopened);
+    CHECK_FALSE((*reopened)->anchor_discarded());
+    CHECK((*reopened)->entry_count() == 0);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: history without a save anchor is refused on a touch") {
+  const std::string dir = fresh_temp_dir("otter_anchor_history_touch");
+  const File_metadata meta{12, 444, "dev:11"};
+  {
+    auto opened = UndoJournal::open(dir, make_witness(meta, {}));
+    REQUIRE(opened);
+    Transaction txn;
+    txn.changes = {{0, "", "x"}};
+    (void)(*opened)->record(std::move(txn));
+  }
+  // Recorded history with no whole-document hash to check: the touched
+  // file cannot be proven identical, so the journal resets (conservative).
+  File_metadata touched = meta;
+  touched.mtime_ns += 7;
+  {
+    auto refused = UndoJournal::open(dir, make_witness(touched, {}));
+    REQUIRE(refused);
+    CHECK((*refused)->anchor_discarded());
+    CHECK((*refused)->entry_count() == 0);
+  }
+  std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("anchor: a tail appended past the last block is refused") {
   const std::string dir = fresh_temp_dir("otter_anchor_tail");
   const auto block = static_cast<std::size_t>(hash_block_size);

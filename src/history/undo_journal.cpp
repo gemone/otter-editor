@@ -229,7 +229,18 @@ UndoJournal::open(const std::string &dir, const Anchor_witness &witness,
     // Load first: the required-block set comes from the journal's own
     // changesets, and a failed check simply throws the candidate away.
     if (journal->load_existing(*scaffold->manifest).has_value()) {
-      if (journal->anchor_matches(*scaffold->manifest, witness))
+      // A journal that never recorded an edit and never saved carries only
+      // the file identity: there is no history to protect and no anchor to
+      // verify against, so a touched file (mtime changed, content the same)
+      // must not raise a spurious "disk file changed" notice. Any recorded
+      // history or saved anchor still goes through the full check.
+      const Manifest &manifest = *scaffold->manifest;
+      const bool has_anchor =
+          manifest.base_block_count > 0 || !manifest.base_doc_hash.empty();
+      if (!has_anchor && journal->entry_count() == 0 &&
+          journal->redo_path().empty())
+        valid = true;
+      else if (journal->anchor_matches(manifest, witness))
         valid = true;
       else
         journal->anchor_discarded_ = true;

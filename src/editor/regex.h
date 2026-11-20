@@ -67,7 +67,7 @@ public:
   Regex_program &operator=(Regex_program &&) noexcept;
   bool valid() const;
   // True when the code is JIT-compiled (the scan then skips the callout
-  // deadline and relies on the match/depth limits plus caller cancellation).
+  // deadline; the match/depth limits still bound it).
   bool jit() const;
   // Capture-group count of the pattern (0 when invalid).
   std::uint32_t group_count() const;
@@ -84,7 +84,9 @@ private:
 // `literal` treats the pattern as plain text (PCRE2_LITERAL): the unified
 // engine compiles literal queries through the same PCRE2 path as regexes,
 // so JIT's first-byte fast-forward replaces a bespoke literal scanner.
-// `whole_word` sets PCRE2_EXTRA_MATCH_WORD on the compile context.
+// Whole-word is a scan-time boundary filter (scan_regex_window), not a
+// compile option: the documented rule is "neither side is an ASCII letter,
+// digit, or underscore", which differs from wrapping the pattern in \b.
 //
 // JIT: the program is JIT-compiled when possible (PCRE2_JIT_COMPLETE). A
 // JIT code cannot carry the callout deadline (JIT ignores callouts), so a
@@ -92,11 +94,11 @@ private:
 // compiled WITH PCRE2_AUTO_CALLOUT, and scan_regex_window arms the
 // wall-clock deadline for it.
 Regex_program compile_regex(std::string_view pattern, bool case_sensitive,
-                            bool literal, bool whole_word,
-                            std::string &error);
+                            bool literal, std::string &error);
 
 // One window scan (the background engine's unit). Non-overlapping matches,
-// the literal matcher's whole-word rule, and the per-window boundary flags:
+// the whole-word rule (neither side may be an ASCII letter, digit or
+// underscore — literal and regex queries alike), and the boundary flags:
 // `bol`/`eol` say whether this window's start/end coincide with the
 // document's — ^ and $ anchor to the document, so later windows pass
 // PCRE2_NOTBOL and the last one PCRE2_NOTEOL. Matches longer than the

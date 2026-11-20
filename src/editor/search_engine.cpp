@@ -58,17 +58,14 @@ void Search_engine::start(const Search_query &query, std::size_t total) {
   // PCRE2_LITERAL (JIT's first-byte fast-forward is the literal scanner).
   auto context = std::make_shared<Job_context>();
   context->query = query;
-  {
-    std::string error;
-    context->program = compile_regex(query.text, query.case_sensitive,
-                                     /*literal=*/!query.regex,
-                                     query.whole_word, error);
-    if (!context->program.valid()) {
-      context_ = std::move(context);
-      last_.error = std::move(error);
-      running_.store(false, std::memory_order_relaxed);
-      return;
-    }
+  std::string error;
+  context->program = compile_regex(query.text, query.case_sensitive,
+                                   /*literal=*/!query.regex, error);
+  if (!context->program.valid()) {
+    context_ = std::move(context);
+    last_.error = std::move(error);
+    running_.store(false, std::memory_order_relaxed);
+    return;
   }
   context_ = std::move(context);
   const std::size_t chunks = chunk_count();
@@ -121,27 +118,24 @@ void Search_engine::scan_chunk(Pending_meta meta, std::string bytes) {
     const std::size_t start = meta.doc_offset + local_start;
     return start >= meta.window_start && start < meta.window_end;
   };
-  {
-    // Whole-word is compiled in (PCRE2_EXTRA_MATCH_WORD), so the scalar
-    // boundary check stays off. Captures only exist for regex patterns
-    // with groups.
-    Regex_window_result window = scan_regex_window(
-        meta.context->program, bytes, /*whole_word=*/false,
-        /*bol=*/meta.doc_offset == 0,
-        /*eol=*/meta.doc_offset + bytes.size() >= total_, kRegex_deadline);
-    done.timed_out = window.timed_out;
-    const bool has_captures = !window.captures.empty();
-    for (std::size_t i = 0; i < window.matches.size(); ++i) {
-      const Search_match &match = window.matches[i];
-      if (!keep(match.start))
-        continue;
-      ++done.hits;
-      if (done.matches.size() < kMatch_cap) {
-        done.matches.push_back({meta.doc_offset + match.start,
-                                meta.doc_offset + match.end});
-        if (has_captures && i < window.captures.size())
-          done.captures.push_back(window.captures[i]);
-      }
+  // Whole-word is a scan-time boundary filter; captures only exist for
+  // regex patterns with groups.
+  Regex_window_result window = scan_regex_window(
+      meta.context->program, bytes, meta.context->query.whole_word,
+      /*bol=*/meta.doc_offset == 0,
+      /*eol=*/meta.doc_offset + bytes.size() >= total_, kRegex_deadline);
+  done.timed_out = window.timed_out;
+  const bool has_captures = !window.captures.empty();
+  for (std::size_t i = 0; i < window.matches.size(); ++i) {
+    const Search_match &match = window.matches[i];
+    if (!keep(match.start))
+      continue;
+    ++done.hits;
+    if (done.matches.size() < kMatch_cap) {
+      done.matches.push_back(
+          {meta.doc_offset + match.start, meta.doc_offset + match.end});
+      if (has_captures && i < window.captures.size())
+        done.captures.push_back(window.captures[i]);
     }
   }
   std::lock_guard<std::mutex> lock(results_mutex_);

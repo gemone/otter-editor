@@ -220,7 +220,10 @@ public:
     std::size_t from = 0;   // the caret byte at the press
     std::size_t cursor = 0; // the next window's start (forward) / end (backward)
     std::size_t swept = 0;  // bytes evaluated since the press
-    editor::Regex_program program; // compiled once when the query is regex
+    // The boundary rule the job was started with: scanning with the LIVE
+    // flag would silently change which matches the sweep accepts.
+    bool whole_word = false;
+    editor::Regex_program program; // compiled once from the query
   };
   Search_nav_job nav_job_;
   // Streaming replace-all for documents too large (or too match-dense) for
@@ -233,6 +236,8 @@ public:
     bool active = false;
     std::string replacement;
     bool regex = false;
+    bool whole_word =
+        false; // captured with the program: the live flag may toggle
     bool expandable = false; // regex with capture groups (\0..\9)
     editor::Regex_program program;
     std::size_t cursor = 0;  // next document byte (post-edit coordinates)
@@ -241,13 +246,28 @@ public:
   };
   Replace_all_job replace_all_job_;
   bool replace_all_active() const { return replace_all_job_.active; }
-  // A document change only FLAGS the search for a restart: a batched edit
-  // (replace-all applies thousands of sub-edits) would otherwise restart
-  // the scan — and re-materialize a window — once per edit.
-  bool search_restart_pending_ = false;
-  // Live search debounce (doc's SearchConfig.debounce_ms): typing arms a
-  // deadline instead of scanning per keystroke; the service tick (or the
-  // post-event check) runs the query when it expires. Enter flushes it.
+  // A document change marks the results STALE instead of re-scanning the
+  // whole document: a burst of typing would otherwise restart the scan once
+  // per keystroke (a 2 GiB file pays a full pass each time). A non-empty
+  // deadline IS the stale predicate — the rescan runs when it expires, or
+  // at once when navigation needs the offsets (n/N, Enter, a mode toggle).
+  std::optional<std::chrono::steady_clock::time_point> search_rescan_due_;
+  std::uint32_t search_rescan_delay_ms_ = 300;
+  // Reset the scan's results and pending jumps but KEEP the query (a
+  // restart), and the full "no results, no query" reset every path that
+  // drops the search must run.
+  void reset_scan_state();
+  void drop_search_results();
+  // The viewport-highlight scan recompiles the query on every refresh (each
+  // edit frame, each scroll). Compilation is pure — the pattern's flags are
+  // the only inputs — so the program is cached until the query or the regex
+  // mode changes (whole-word is a scan-time filter, not a compile option).
+  std::optional<std::string> highlight_program_query_;
+  bool highlight_program_regex_ = false;
+  editor::Regex_program highlight_program_;
+  // Live search debounce: typing arms a deadline instead of scanning per
+  // keystroke; the service tick (or the post-event check) runs the query
+  // when it expires. Enter submits immediately and drops the deadline.
   std::uint32_t search_debounce_ms_ = 150;
   std::optional<std::chrono::steady_clock::time_point> search_debounce_due_;
   void service_search_debounce();
@@ -276,6 +296,9 @@ public:
   void clear_search();
   void notify_prompt_change();
   void open_search_prompt();
+  // Search/replace prompt titles carry the sticky whole-word state: without
+  // a visible marker a leftover "on" filters every later query silently.
+  std::string search_prompt_title(std::string_view base) const;
   void apply_search(std::string query);
   void search_move(bool forward);
   void search_select_all();
@@ -365,12 +388,21 @@ public:
   }
 
   void set_regex_search(bool enabled);
-  // Debounce for live search (0 scans on the same event; tests and Lua use
-  // it); the submitted '/' path is unaffected.
+  // Live-search debounce in milliseconds (0 scans on the same event; tests
+  // and Lua use it). Enter submits immediately and bypasses the deadline.
   void set_search_debounce_ms(std::uint32_t milliseconds) {
     search_debounce_ms_ = milliseconds;
   }
   std::uint32_t search_debounce_ms() const { return search_debounce_ms_; }
+  // Idle delay before an edit's stale search results are re-scanned (0
+  // rescans on the next service tick; tests use it).
+  void set_search_rescan_delay_ms(std::uint32_t milliseconds) {
+    search_rescan_delay_ms_ = milliseconds;
+  }
+  std::uint32_t search_rescan_delay_ms() const {
+    return search_rescan_delay_ms_;
+  }
+  bool search_results_stale() const { return search_rescan_due_.has_value(); }
   bool regex_search() const { return search_regex_; }
   void set_replace_max_size(std::size_t size);
   // Open recent entry `index` (0 = newest) through the normal
@@ -562,6 +594,11 @@ public:
   }
   // The current notice (tests assert operation failures land here).
   const std::string &status_notice() const { return status_notice_; }
+  // The open dialog's title, empty when no dialog is up (tests read the
+  // search prompt's whole-word badge through it).
+  std::string prompt_title() const {
+    return prompt_ ? prompt_->title : std::string();
+  }
   // Debug (OTTER_DEBUG_MEM): RSS + allocator + rope/journal/register shapes.
   void debug_memory_dump(const char *when) const;
   // Hand freed pages back after a bulk phase (pasting / undo replay / save):
@@ -1009,7 +1046,8 @@ private:
     std::size_t caret = 0; // byte offset into buffer
     std::function<void(const std::string &)> submit;
     // Called after every buffer edit (typing, backspace, kill). The search
-    // prompt uses it for incremental matching; other prompts leave it empty.
+    // prompt uses it to arm the live-search debounce; other prompts leave
+    // it empty.
     std::function<void(const std::string &)> change;
     std::function<void()> cancel;
     // Search-history recall (newest first). index 0 is the draft the user
@@ -1107,7 +1145,6 @@ private:
                       std::string_view text, std::size_t caret);
   // The band above the status bar: label + buffer + caret (prompt) or the
   // message + [y/N] (confirm).
-  void draw_dialog(float line_h);
 
   // -- file operations (tree panel commands) -------------------------------
   // The default target is the focused tree selection, else the open document.

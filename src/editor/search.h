@@ -23,6 +23,10 @@ struct Search_match {
 // no matches. `case_sensitive` compares bytes exactly; otherwise ASCII
 // letters fold to lower case (non-ASCII bytes compare exactly, so a
 // multi-byte code point still matches itself).
+//
+// The App's search path now compiles literal queries through PCRE2
+// (compile_regex with PCRE2_LITERAL); this scanner remains as the
+// independent literal reference the tests compare against.
 std::vector<Search_match> find_all(std::string_view text,
                                    std::string_view query,
                                    bool case_sensitive = false,

@@ -72,8 +72,7 @@ std::uint32_t Regex_program::group_count() const {
 }
 
 Regex_program compile_regex(std::string_view pattern, bool case_sensitive,
-                            bool literal, bool whole_word,
-                            std::string &error) {
+                            bool literal, std::string &error) {
   Regex_program program;
   if (pattern.empty())
     return program; // invalid: the engine rejects empty queries up front
@@ -85,21 +84,11 @@ Regex_program compile_regex(std::string_view pattern, bool case_sensitive,
     flags |= PCRE2_CASELESS;
   const auto compile_once = [&](std::uint32_t compile_flags,
                                 pcre2_code **code_out) {
-    pcre2_compile_context *context = nullptr;
-    if (whole_word) {
-      context = pcre2_compile_context_create(nullptr);
-      if (context == nullptr)
-        return static_cast<int>(PCRE2_ERROR_NOMEMORY);
-      pcre2_set_compile_extra_options(context, PCRE2_EXTRA_MATCH_WORD);
-    }
     int error_code = 0;
     PCRE2_SIZE error_offset = 0;
-    pcre2_code *code = pcre2_compile(
-        reinterpret_cast<PCRE2_SPTR>(pattern.data()), pattern.size(),
-        compile_flags, &error_code, &error_offset, context);
-    if (context != nullptr)
-      pcre2_compile_context_free(context);
-    *code_out = code;
+    *code_out = pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern.data()),
+                              pattern.size(), compile_flags, &error_code,
+                              &error_offset, nullptr);
     return error_code;
   };
   pcre2_code *code = nullptr;
@@ -224,17 +213,13 @@ Regex_result find_all_regex(std::string_view text, std::string_view pattern,
     return result;
   std::string error;
   Regex_program program =
-      compile_regex(pattern, case_sensitive, /*literal=*/false, whole_word,
-                    error);
+      compile_regex(pattern, case_sensitive, /*literal=*/false, error);
   if (!program.valid()) {
     result.error = std::move(error);
     return result;
   }
-  // Whole-word is compiled in (PCRE2_EXTRA_MATCH_WORD); the scalar check
-  // would double-filter and is off here.
-  Regex_window_result window =
-      scan_regex_window(program, text, /*whole_word=*/false, /*bol=*/true,
-                        /*eol=*/true, timeout);
+  Regex_window_result window = scan_regex_window(
+      program, text, whole_word, /*bol=*/true, /*eol=*/true, timeout);
   result.matches = std::move(window.matches);
   result.captures = std::move(window.captures);
   result.timed_out = window.timed_out;

@@ -106,6 +106,40 @@ const char *plugin_path() {
   return path.c_str();
 }
 
+// A 16 MiB "a\n" document with the search for "a" just submitted: the
+// background scan is still running, so a replace-all submitted now QUEUES
+// behind it (the supersede tests below all start from that state).
+std::string open_scanning_hits(App &app, const char *name) {
+  const std::string path = otter::test::temp_path(name);
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (int i = 0; i < 8'000'000; ++i)
+      out << "a\n";
+  }
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("a");
+  otter::sdl::push_key(Key::enter);
+  return path;
+}
+
+// Replace every "a" with "b": queued behind the running scan.
+void push_queued_replace_all() {
+  push_alt_x();
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_text_input("b");
+  otter::sdl::push_key(Key::enter);
+}
+
+// One loop iteration per unbound key: lets the service tick advance jobs.
+void pump_frames(int frames) {
+  for (int i = 0; i < frames; ++i)
+    otter::sdl::push_raw_key(0x0FFFFF);
+}
+
 std::string full_text(const otter::document::Document &doc) {
   return doc.text_in_range(0, doc.byte_length());
 }
@@ -5338,29 +5372,12 @@ TEST_CASE("replace_all on a streamed document survives the mapped leaves") {
 }
 
 TEST_CASE("a replace-all queued behind the scan is cancelled by Esc") {
-  // 16 MiB of hits: the background scan is still running when the replace
-  // is submitted, so it QUEUES ("Waiting for search..."); Esc must drop it
-  // before anything is written.
+  // The replace is submitted while the scan is still running, so it QUEUES;
+  // Esc must drop it before anything is written.
   REQUIRE(g_dummy_env);
-  const std::string path = otter::test::temp_path("otter_replace_cancel.txt");
-  {
-    std::ofstream out(path, std::ios::binary);
-    for (int i = 0; i < 8'000'000; ++i)
-      out << "a\n";
-  }
   App app;
-  otter::test::hide_files_panel(app);
-  REQUIRE(app.load_file(path));
-  REQUIRE(app.load_plugin(plugin_path()));
-
-  otter::sdl::push_raw_key('/');
-  otter::sdl::push_text_input("a");
-  otter::sdl::push_key(Key::enter);
-  push_alt_x();
-  otter::sdl::push_text_input("replace_all");
-  otter::sdl::push_key(Key::enter);
-  otter::sdl::push_text_input("b");
-  otter::sdl::push_key(Key::enter); // queues behind the running scan
+  static_cast<void>(open_scanning_hits(app, "otter_replace_cancel.txt"));
+  push_queued_replace_all();
   otter::sdl::push_key(Key::escape); // drops the queued job
   push_forget();
   REQUIRE(app.run() == 0);
@@ -5368,6 +5385,44 @@ TEST_CASE("a replace-all queued behind the scan is cancelled by Esc") {
   const std::string text = full_text(app.document());
   CHECK(text.find('b') == std::string::npos); // nothing was replaced
   CHECK(text.find('a') != std::string::npos);
+}
+
+TEST_CASE("a queued replace-all does not survive a new search") {
+  // A new query supersedes the queued replace: it belongs to the query that
+  // queued it, and firing later would rewrite matches the user never asked
+  // about.
+  REQUIRE(g_dummy_env);
+  App app;
+  static_cast<void>(open_scanning_hits(app, "otter_replace_rebind.txt"));
+  push_queued_replace_all();
+  // The draft pre-fills "a", so clear it and submit the same text again.
+  otter::sdl::push_raw_key('/');
+  for (int i = 0; i < 4; ++i)
+    otter::sdl::push_key(Key::backspace);
+  otter::sdl::push_text_input("a");
+  otter::sdl::push_key(Key::enter);
+  pump_frames(400); // the scan completes
+  push_forget();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()).find('b') == std::string::npos);
+}
+
+TEST_CASE("a queued replace-all does not survive a search-mode toggle") {
+  // Toggling the boundary rule changes which matches the query means, so the
+  // queued job must be dropped instead of firing against the toggled query.
+  REQUIRE(g_dummy_env);
+  App app;
+  static_cast<void>(open_scanning_hits(app, "otter_replace_toggle.txt"));
+  push_queued_replace_all();
+  push_alt_x();
+  otter::sdl::push_text_input("search_whole_word");
+  otter::sdl::push_key(Key::enter); // toggles the rule the queued job used
+  pump_frames(400);
+  push_forget();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()).find('b') == std::string::npos);
 }
 
 TEST_CASE("replace_all past the match cap streams in undo-sized batches") {
@@ -5618,6 +5673,96 @@ TEST_CASE("the search prompt recalls history with Up") {
   const auto range = app.editor().selections().front().range(app.document());
   CHECK(range.first == 8);
   CHECK(range.second == 11);
+}
+
+TEST_CASE("an edit marks the search stale instead of re-scanning") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_stale.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  app.set_search_debounce_ms(0);
+  app.set_search_rescan_delay_ms(60000); // never idle-rescans in this test
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);  // selects 0..3
+  otter::sdl::push_raw_key('i');     // NORMAL mode ignores plain text
+  otter::sdl::push_text_input("X");  // an edit under the search
+  otter::sdl::push_key(Key::escape); // back to NORMAL (INSERT eats C-x C-c)
+  // n/N must not trust the stale offsets: the windowed sweep finds the next
+  // hit from the caret without rescanning the document.
+  otter::sdl::push_raw_key('n');
+  push_save(); // a clean buffer may quit; the edit still marked the search
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  // The sweep found a real "foo" from the live bytes — the position depends
+  // on where INSERT put the caret, the text does not.
+  const auto range = app.editor().selections().front().range(app.document());
+  CHECK_MESSAGE(
+      app.document().text_in_range(range.first, range.second) == "foo",
+      (std::string("doc=") + full_text(app.document()) + " sel=" +
+       std::to_string(range.first) + ".." + std::to_string(range.second)));
+  // The stored offsets were invalidated, but no full rescan ran yet.
+  CHECK(app.search_results_stale());
+}
+
+TEST_CASE("the idle deadline re-scans an edit's stale results") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_search_rescan.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar foo\n";
+  }
+  App app;
+  app.set_search_debounce_ms(0);
+  app.set_search_rescan_delay_ms(0); // the next service tick re-scans
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('/');
+  otter::sdl::push_text_input("foo");
+  otter::sdl::push_key(Key::enter);   // selects 0..3
+  otter::sdl::push_raw_key('i');      // NORMAL mode ignores plain text
+  otter::sdl::push_text_input("X");   // still two matches, shifted by one
+  otter::sdl::push_key(Key::escape);  // back to NORMAL (INSERT eats C-x C-c)
+  otter::sdl::push_raw_key(0x0FFFFF); // an unbound key: one service frame
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK_FALSE(app.search_results_stale());
+}
+
+TEST_CASE("the search prompt title carries the sticky whole-word state") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const auto run = [&](const char *name) {
+    const auto *cmd = app.commands().find_by_name(name);
+    REQUIRE(cmd != nullptr);
+    REQUIRE(app.commands().execute(cmd->id).has_value());
+  };
+  run("search");
+  CHECK(app.prompt_title() == "Search:");
+  run("search_whole_word"); // sticky: the next prompt must say so
+  run("search");            // supersedes the open prompt
+  CHECK(app.prompt_title() == "Search: (whole word)");
+  run("search_whole_word");
+  run("search");
+  CHECK(app.prompt_title() == "Search:");
+  // Regex is sticky too: the title carries it, alone and combined.
+  run("search_regex");
+  run("search");
+  CHECK(app.prompt_title() == "Search: (regex)");
+  run("search_whole_word");
+  run("search");
+  CHECK(app.prompt_title() == "Search: (regex, whole word)");
 }
 
 TEST_CASE("whole-word search toggles from M-x and re-searches") {

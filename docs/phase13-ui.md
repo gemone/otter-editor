@@ -293,7 +293,7 @@ LuaLS 按该配置启动；补全/悬停来自 stub，真实诊断来自 LuaLS�
 | `<f6>` / `shift-<f6>` | `focus_next_panel` / `focus_prev_panel` | 焦点下一个/上一个面板 |
 | `ctrl-b` / `ctrl-p` | `move_char_left` / `move_line_up` | 保留 Emacs 语义，未被侧栏或查找占用 |
 | `<f12>` | `lsp_goto_definition` | 跳转到定义 |
-| `/`（normal） | `search` | 文档内搜索（`n`/`N` 下一个/上一个；提示内 `↑`/`↓` 召回历史） |
+| `/`（normal） | `search` | 命令行走在**状态栏那一行**（不再单独占一行、不压缩编辑器）；文档内搜索（`n`/`N` 下一个/上一个；提示内 `↑`/`↓` 召回历史；整词/正则开启时提示标题显示 `Search: (whole word)` / `Search: (regex)` / `Search: (regex, whole word)`） |
 | `ctrl-o` / `ctrl-i`（normal）、`alt-<left>`（base） | `nav_back` / `nav_forward` | 在跳转历史中后退/前进（当前来源：LSP 跳转定义）；跨文件时重新加载目标文件；`lsp_nav_back` 保留为 `nav_back` 的别名 |
 
 面板键层（文件树/输出）见 §4.1、§4.5；`Esc` 在任一非编辑器面板中返回编辑器。
@@ -306,13 +306,13 @@ LuaLS 按该配置启动；补全/悬停来自 stub，真实诊断来自 LuaLS�
 
 | 命令 | normal 键 | 作用 |
 |---|---|---|
-| `search` | `/` | 打开搜索提示；**输入时增量选中**（查询前缀扩展时只在上一次匹配集内收窄，避免每次击键全量扫描）光标处/之后的第一个匹配（字面量、无正则；smart case：查询含大写字母时区分大小写，否则 ASCII 大小写不敏感）；Enter 提交；提示内 `↑`/`↓`（或 `ctrl-p`/`ctrl-n`）召回搜索历史，Esc 取消并把光标恢复到搜索起点；搜索历史跨会话持久化，重启后可用 `↑` 召回 |
+| `search` | `/` | 在状态栏命令行打开搜索提示；输入停顿后（默认 150 ms，`otter.search.set_debounce` 可调，0 表示同事件立即扫描）从当前光标处重扫并选中最近的匹配，连续输入只在停顿后扫描一次；Enter 立即提交并跳过待触发的防抖；查询为字面量（无正则；smart case：查询含大写字母时区分大小写，否则 ASCII 大小写不敏感）；提示内 `↑`/`↓`（或 `ctrl-p`/`ctrl-n`）召回搜索历史，Esc 取消并把光标恢复到搜索起点；搜索历史跨会话持久化，重启后可用 `↑` 召回 |
 | `search_next` / `search_prev` | `n` / `N` | 选中下一个/上一个匹配，末尾自动回绕 |
 | `search_select_all` | `g s` | 选择模式：为每个匹配建立一个多选（上限 10,000，超出时在状态栏说明） |
-| `search_whole_word` | — | 切换整词搜索（匹配两侧不能是 ASCII 字母/数字/下划线）；对当前搜索立即重算 |
+| `search_whole_word` | — | 切换整词搜索（字面量与正则同一规则：匹配两侧不能是 ASCII 字母/数字/下划线）；对当前搜索立即重算；开启期间搜索与替换提示的标题带 `(whole word)` 标记，避免粘性状态静默生效 |
 | `search_clear` | `g c` | 清除活动搜索（保留当前选区；`n`/`N` 之后会提示无活动搜索） |
 | 非当前匹配高亮 | — | 实色 `search.match` 样式（默认暗琥珀，非半透明），当前命中保持选区色；随编辑即时刷新 |
-| `search_regex` | — | 切换 PCRE2 正则搜索；对当前搜索立即重算。正则按**字节**匹配。替换模板支持反向引用：`\0` 整个匹配、`\1`…`\9` 捕获组（未参与匹配的组展开为空、超出组数的槽保持字面量、`\\` 为字面量反斜杠；字面量搜索模式下替换文本不做展开） |
+| `search_regex` | — | 切换 PCRE2 正则搜索（状态栏提示 `Regex search: on/off`，提示标题显示 `(regex)`）；对当前搜索立即重算。正则按**字节**匹配。替换模板支持反向引用：`\0` 整个匹配、`\1`…`\9` 捕获组（未参与匹配的组展开为空、超出组数的槽保持字面量、`\\` 为字面量反斜杠；字面量搜索模式下替换文本不做展开） |
 | `replace` | `g r` | 打开替换提示（`↑`/`↓` 召回历史替换文本），替换当前选中的匹配并跳到下一个 |
 | `replace_all` | `g R` | 打开替换提示，一次替换所有匹配（单个 undo 组） |
 
@@ -361,7 +361,7 @@ RAM journal 保持全内联、首次保存随迁。undo 历史的内存占用从
 （>4 KiB）同样溢出进 payloads.bin（寄存器只存引用，paste 按需物化）——128 MiB 级剪切的常驻
 内存从多份全量拷贝降到零常驻。
 
-正则搜索的超时通过 Lua 配置：`otter.search.set_timeout(100)`（1..10000 ms，默认 100）；超时通过 PCRE2 callout 在回溯期间中止匹配，状态栏提示且不会执行替换。正则模式用 `otter.search.set_regex(true)` 或 M-x `search_regex` 切换。
+正则搜索的超时通过 Lua 配置：`otter.search.set_timeout(100)`（1..10000 ms，默认 100）；解释器路径经 PCRE2 callout 在回溯期间中止匹配，JIT 路径由 match/depth 上限约束；超时状态栏提示且不会执行替换。实时搜索防抖通过 `otter.search.set_debounce(150)` 配置（0..10000 ms，默认 150；0 表示同一事件内立即扫描），Enter 提交不受防抖影响。编辑文档**不会**逐次重扫全文：改动只把已有匹配标记为过期（可见窗口的高亮仍按当前字节即时重算），停顿约 300 ms 后才重跑一次整篇扫描；`n`/`N`、Enter 与搜索模式切换会立即开始重扫，跳转在结果到达时完成（大文件分帧），因此跳转偏移始终对应屏幕上的字节。正则模式用 `otter.search.set_regex(true)` 或 M-x `search_regex` 切换。
 
 持久化文件：`<data_dir>/navigation.json`、`recent.json`、`command_history`、`search_history`、`replace_history`（原子写；损坏时按空历史加载；替换对的字段做 tab/换行转义）。
 跳转历史来源：LSP 跳转定义和 `/` 搜索落点（`n`/`N` 不算跳转）。`nav_back` / `nav_forward` 为 normal 模式 `ctrl-o` / `ctrl-i`，base 层 `alt-<left>` 也可回退；回溯本身不会再产生新条目。

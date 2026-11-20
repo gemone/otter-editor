@@ -196,6 +196,19 @@ TEST_CASE("regex whole-word applies ASCII boundaries") {
   CHECK(result.matches[4].start == 26);
 }
 
+TEST_CASE("regex whole-word checks the characters outside the match") {
+  // The documented rule looks at the neighbours; wrapping the pattern in
+  // \b would wrongly accept a non-word match between two letters.
+  const auto joined =
+      find_all_regex("a-b", "-", true, /*whole_word=*/true, 100ms);
+  REQUIRE(joined.error.empty());
+  CHECK(joined.matches.empty());
+  const auto spaced =
+      find_all_regex("a - b", "-", true, /*whole_word=*/true, 100ms);
+  REQUIRE(spaced.matches.size() == 1);
+  CHECK(spaced.matches[0].start == 2);
+}
+
 TEST_CASE("an invalid regex reports an error instead of throwing") {
   const auto result = find_all_regex("abc", "(", true, false, 100ms);
   CHECK_FALSE(result.error.empty());

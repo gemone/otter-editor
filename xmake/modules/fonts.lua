@@ -33,8 +33,9 @@ function define_default_font(target)
 end
 
 -- Copy one asset next to the binary. A RUNNING binary keeps its shipped
--- fonts open on Windows, so a locked destination is not a build failure —
--- the file is already there and current. A missing destination still is.
+-- fonts open on Windows, so a locked destination is not a build failure: the
+-- file is the package's (the same source), it just cannot be overwritten. A
+-- missing destination still is.
 local function ship_asset(src, dir)
     local dst = path.join(dir, path.filename(src))
     local copied = true

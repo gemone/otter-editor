@@ -249,8 +249,9 @@ public:
   // A document change marks the results STALE instead of re-scanning the
   // whole document: a burst of typing would otherwise restart the scan once
   // per keystroke (a 2 GiB file pays a full pass each time). A non-empty
-  // deadline IS the stale predicate — the rescan runs when it expires, or
-  // at once when navigation needs the offsets (n/N, Enter, a mode toggle).
+  // deadline IS the stale predicate — the rescan runs when it expires.
+  // Enter and a mode toggle restart at once; n/N never reads the stale
+  // offsets (it sweeps from the caret instead).
   std::optional<std::chrono::steady_clock::time_point> search_rescan_due_;
   std::uint32_t search_rescan_delay_ms_ = 300;
   // Reset the scan's results and pending jumps but KEEP the query (a
@@ -594,8 +595,8 @@ public:
   }
   // The current notice (tests assert operation failures land here).
   const std::string &status_notice() const { return status_notice_; }
-  // The open dialog's title, empty when no dialog is up (tests read the
-  // search prompt's whole-word badge through it).
+  // The open prompt's title, empty when no prompt is up (a confirm has no
+  // title; tests read the search prompt's badges through it).
   std::string prompt_title() const {
     return prompt_ ? prompt_->title : std::string();
   }
@@ -652,8 +653,9 @@ private:
   bool emit_script_hook(std::string_view name, const std::string &arg);
   void draw();
   void update_geometry();
-  // Height of the dialog band (search prompt, confirm, fuzzy popup) that
-  // must reserve space above the status bar instead of covering the editor.
+  // Height of the band that must reserve space above the status bar instead
+  // of covering the editor. Only the fuzzy popup has one: the prompt and the
+  // confirm line live in the status row itself.
   float band_height() const;
   // Re-derive layout_.panels and every panel's rect from the current tree and
   // visibility (hidden panels get an empty rect so a stale slot is never
@@ -671,9 +673,8 @@ private:
       width = static_cast<float>(kWindowWidth);
       height = static_cast<float>(kWindowHeight) - kStatusBarHeight;
     }
-    // A dialog band (search prompt, confirm, fuzzy) reserves space instead
-    // of covering the editor's last rows: the content area shrinks to end
-    // where the band begins.
+    // A band (the fuzzy popup) reserves space instead of covering the
+    // editor's last rows: the content area shrinks to end where it begins.
     const float band = band_height();
     const ui::Rect bounds{0.0f, 0.0f, width, height > band ? height - band : 0.0f};
     const ui::Layout_node::Visible visible = visible_panels();
@@ -1035,7 +1036,7 @@ private:
   // text policy ("prompt" edits a line, "confirm" is yes/no). One redirect
   // state owns the keyboard ahead of every panel layer, so the dialog stays
   // typable while a non-editor panel holds focus. The two STATE NAMES keep
-  // the keymaps minimal; this storage and draw_dialog() are shared.
+  // the keymaps minimal; this storage is shared by every redirect surface.
   //
   // Lifecycle: submit/yes move the optional out and reset it BEFORE
   // switch_state_back(), so the state's on_exit only routes the cancel/no
@@ -1143,8 +1144,6 @@ private:
   // anchored at that offset. Used by the prompt and the fuzzy query line.
   void draw_edit_line(float x, float y, float line_h, std::string_view prefix,
                       std::string_view text, std::size_t caret);
-  // The band above the status bar: label + buffer + caret (prompt) or the
-  // message + [y/N] (confirm).
 
   // -- file operations (tree panel commands) -------------------------------
   // The default target is the focused tree selection, else the open document.

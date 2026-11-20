@@ -109,7 +109,7 @@ const char *plugin_path() {
 // A 16 MiB "a\n" document with the search for "a" just submitted: the
 // background scan is still running, so a replace-all submitted now QUEUES
 // behind it (the supersede tests below all start from that state).
-std::string open_scanning_hits(App &app, const char *name) {
+void open_scanning_hits(App &app, const char *name) {
   const std::string path = otter::test::temp_path(name);
   {
     std::ofstream out(path, std::ios::binary);
@@ -122,7 +122,6 @@ std::string open_scanning_hits(App &app, const char *name) {
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("a");
   otter::sdl::push_key(Key::enter);
-  return path;
 }
 
 // Replace every "a" with "b": queued behind the running scan.
@@ -5376,7 +5375,7 @@ TEST_CASE("a replace-all queued behind the scan is cancelled by Esc") {
   // Esc must drop it before anything is written.
   REQUIRE(g_dummy_env);
   App app;
-  static_cast<void>(open_scanning_hits(app, "otter_replace_cancel.txt"));
+  open_scanning_hits(app, "otter_replace_cancel.txt");
   push_queued_replace_all();
   otter::sdl::push_key(Key::escape); // drops the queued job
   push_forget();
@@ -5393,7 +5392,7 @@ TEST_CASE("a queued replace-all does not survive a new search") {
   // about.
   REQUIRE(g_dummy_env);
   App app;
-  static_cast<void>(open_scanning_hits(app, "otter_replace_rebind.txt"));
+  open_scanning_hits(app, "otter_replace_rebind.txt");
   push_queued_replace_all();
   // The draft pre-fills "a", so clear it and submit the same text again.
   otter::sdl::push_raw_key('/');
@@ -5413,7 +5412,7 @@ TEST_CASE("a queued replace-all does not survive a search-mode toggle") {
   // queued job must be dropped instead of firing against the toggled query.
   REQUIRE(g_dummy_env);
   App app;
-  static_cast<void>(open_scanning_hits(app, "otter_replace_toggle.txt"));
+  open_scanning_hits(app, "otter_replace_toggle.txt");
   push_queued_replace_all();
   push_alt_x();
   otter::sdl::push_text_input("search_whole_word");

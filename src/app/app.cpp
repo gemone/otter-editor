@@ -1219,8 +1219,9 @@ render::Color App::separator_color() const {
                            kSeparator);
 }
 
-// The dialog band's height, so update_geometry's content pass and
-// draw_band's own geometry can never disagree within a frame.
+// The band's height (the fuzzy popup only — the command line lives in the
+// status row), so update_geometry's content pass and draw_band's own
+// geometry can never disagree within a frame.
 float App::band_height() const {
   if (backend_ == nullptr)
     return 0.0f;
@@ -1379,8 +1380,8 @@ void App::draw_fuzzy(float line_h) {
     return;
   const float win_w = static_cast<float>(window_->size().first);
   // One query line plus up to ten result rows, in the same full-width band
-  // above the status bar as the prompt/confirm dialog (draw_dialog). With no
-  // results the "indexing.../no matches" line still needs a row of its own.
+  // above the status bar. With no results the "indexing.../no matches" line
+  // still needs a row of its own.
   const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
   const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);

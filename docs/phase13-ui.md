@@ -361,7 +361,7 @@ RAM journal 保持全内联、首次保存随迁。undo 历史的内存占用从
 （>4 KiB）同样溢出进 payloads.bin（寄存器只存引用，paste 按需物化）——128 MiB 级剪切的常驻
 内存从多份全量拷贝降到零常驻。
 
-正则搜索的超时通过 Lua 配置：`otter.search.set_timeout(100)`（1..10000 ms，默认 100）；解释器路径经 PCRE2 callout 在回溯期间中止匹配，JIT 路径由 match/depth 上限约束；超时状态栏提示且不会执行替换。实时搜索防抖通过 `otter.search.set_debounce(150)` 配置（0..10000 ms，默认 150；0 表示同一事件内立即扫描），Enter 提交不受防抖影响。编辑文档**不会**逐次重扫全文：改动只把已有匹配标记为过期（可见窗口的高亮仍按当前字节即时重算），停顿约 300 ms 后才重跑一次整篇扫描；`n`/`N`、Enter 与搜索模式切换会立即开始重扫，跳转在结果到达时完成（大文件分帧），因此跳转偏移始终对应屏幕上的字节。正则模式用 `otter.search.set_regex(true)` 或 M-x `search_regex` 切换。
+正则搜索的超时通过 Lua 配置：`otter.search.set_timeout(100)`（1..10000 ms，默认 100）；解释器路径经 PCRE2 callout 在回溯期间中止匹配，JIT 路径由 match/depth 上限约束；超时状态栏提示且不会执行替换。实时搜索防抖通过 `otter.search.set_debounce(150)` 配置（0..10000 ms，默认 150；0 表示同一事件内立即扫描），Enter 提交不受防抖影响。编辑文档**不会**逐次重扫全文：改动只把已有匹配标记为过期（可见窗口的高亮仍按当前字节即时重算），停顿约 300 ms 后才重跑一次整篇扫描；Enter 与搜索模式切换会立即重扫；`n`/`N` 不读过期偏移，而是从光标处做**有界窗口扫描**（每次 4 MiB，命中即跳），过期结果由空闲重扫在后台刷新。因此跳转偏移始终对应屏幕上的字节，而大文件上按一次 `n` 不会重扫全篇。正则模式用 `otter.search.set_regex(true)` 或 M-x `search_regex` 切换。
 
 持久化文件：`<data_dir>/navigation.json`、`recent.json`、`command_history`、`search_history`、`replace_history`（原子写；损坏时按空历史加载；替换对的字段做 tab/换行转义）。
 跳转历史来源：LSP 跳转定义和 `/` 搜索落点（`n`/`N` 不算跳转）。`nav_back` / `nav_forward` 为 normal 模式 `ctrl-o` / `ctrl-i`，base 层 `alt-<left>` 也可回退；回溯本身不会再产生新条目。

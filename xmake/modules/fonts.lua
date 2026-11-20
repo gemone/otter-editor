@@ -32,21 +32,42 @@ function define_default_font(target)
     end
 end
 
+-- Copy one asset next to the binary. A RUNNING binary keeps its shipped
+-- fonts open on Windows, so a locked destination is not a build failure —
+-- the file is already there and current. A missing destination still is.
+local function ship_asset(src, dir)
+    local dst = path.join(dir, path.filename(src))
+    local copied = true
+    try {
+        function ()
+            os.cp(src, dst)
+        end,
+        catch {
+            function (errors)
+                copied = false
+            end
+        }
+    }
+    if not copied and not os.isfile(dst) then
+        raise("cannot ship " .. src .. " to " .. dst)
+    end
+end
+
 -- Copy the fonts next to a binary so SDL_GetBasePath() finds them.
 function ship_font(target)
     local pkg = target:pkgs()["ttf-jetbrains-mono"]
     local font = pkg and font_asset_path(pkg)
     if font and os.isfile(font) then
-        os.cp(font, target:targetdir())
+        ship_asset(font, target:targetdir())
     end
     local uni = target:pkgs()["ttf-unifont"]
     local otf = uni and unifont_asset_path(uni)
     if otf and os.isfile(otf) then
-        os.cp(otf, target:targetdir())
+        ship_asset(otf, target:targetdir())
     end
     local upper = target:pkgs()["ttf-unifont-upper"]
     local upper_otf = upper and unifont_asset_path(upper)
     if upper_otf and os.isfile(upper_otf) then
-        os.cp(upper_otf, target:targetdir())
+        ship_asset(upper_otf, target:targetdir())
     end
 end

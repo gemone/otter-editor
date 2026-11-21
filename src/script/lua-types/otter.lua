@@ -454,6 +454,29 @@ function otter.search.set_regex(enabled) end
 ---@return boolean
 function otter.search.regex() end
 
+---Post a one-off message through the notification centre. Severity is
+---"info" | "success" | "warn" | "error" (info/success 3 s, warn 6 s, error
+---sticky). options: {detail:string, source:string, duration_ms:integer}.
+---@param severity string
+---@param text string
+---@param options table|nil
+---@return number id (0 when burst-limited)
+function otter.message.post(severity, text, options) end
+
+---Dismiss one message by id.
+---@param id number
+---@return boolean
+function otter.message.dismiss(id) end
+
+---The visible message, or nil.
+---@return table|nil
+function otter.message.current() end
+
+---Recent messages, newest first: {id, severity, text, detail, source, count}.
+---@param limit integer|nil
+---@return table[]
+function otter.message.history(limit) end
+
 ---Wall-clock timeout for one regex search (1..10000 ms, default 100).
 ---@param milliseconds integer
 ---@return boolean

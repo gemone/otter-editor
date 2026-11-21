@@ -141,7 +141,9 @@ id、深度上限 64、根必须是带非空 `children` 数组的 split）后才
 | `file_delete` | 先 confirm；只删空目录，不递归 |
 | `file_copy` / `file_move` | prompt 输入目标；目录复制被拒绝 |
 
-Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方负责交互；失败只写状态栏 notice。
+Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方负责交互；失败经 `otter.message.post("error", ...)` 走消息中心（见 `docs/notifications.md`）。
+
+状态栏中间是**消息槽**：一次性事件（保存成功/失败、打开失败、文件操作结果）走消息中心，按级别着色并带图标（✓ / ⓘ / ⚠ / ✕），success/info 3 s、warn 6 s 自动消失，error 粘性需 Esc 关闭；命令行输入或粘贴/替换期间计时暂停；同文本去重显示 ×N。实时状态（`Searching... N hits`、`Saving... N%`）仍是普通状态文本，不排队。
 
 ### 4.3 模糊查找
 

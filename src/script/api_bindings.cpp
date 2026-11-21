@@ -7,6 +7,7 @@
 #include "script/hook_bindings.h"
 #include "script/language_bindings.h"
 #include "script/legacy_bindings.h"
+#include "script/message_bindings.h"
 #include "script/misc_bindings.h"
 #include "script/property_bindings.h"
 #include "script/rule_bindings.h"
@@ -40,6 +41,7 @@ void ApiBindings::bind_all(LuaState &state) {
   Workspace_bindings(engine_, &manifest_).bind_all(lua);
   History_bindings(engine_, &manifest_).bind_all(lua);
   Search_bindings(engine_, &manifest_).bind_all(lua);
+  Message_bindings(engine_, &manifest_).bind_all(lua);
   Legacy_bindings(engine_, &manifest_).bind_all(lua);
 }
 

@@ -188,6 +188,46 @@ constexpr render::Color kLineNoCurFg = ui::kLineNoCurFg;
 constexpr render::Color kStatusFg{170, 170, 170, 255};
 constexpr render::Color kSeparator = ui::kSeparator;
 constexpr render::Color kNoticeFg{230, 192, 100, 255}; // warnings, amber
+constexpr render::Color kMessage_success{120, 200, 120, 255};
+constexpr render::Color kMessage_error{235, 120, 110, 255};
+
+// The message lane's one-line label: a severity marker, the text and the
+// dedup count. Kept pure so the tests can reason about what is shown.
+std::string message_label(const Message &message) {
+  std::string label;
+  switch (message.severity) {
+  case Severity::success:
+    label = "\xE2\x9C\x93 "; // U+2713 check
+    break;
+  case Severity::info:
+    label = "\xE2\x93\x98 "; // U+24D8 circled i
+    break;
+  case Severity::warn:
+    label = "\xE2\x9A\xA0 "; // U+26A0 warning
+    break;
+  case Severity::error:
+    label = "\xE2\x9C\x95 "; // U+2715 multiplication x
+    break;
+  }
+  label += message.text;
+  if (message.count > 1)
+    label += " \xC3\x97" + std::to_string(message.count); // ×N
+  return label;
+}
+
+render::Color message_color(Severity severity) {
+  switch (severity) {
+  case Severity::success:
+    return kMessage_success;
+  case Severity::error:
+    return kMessage_error;
+  case Severity::warn:
+    return kNoticeFg;
+  case Severity::info:
+    return kStatusFg;
+  }
+  return kStatusFg;
+}
 // The status line's "working" notice for the n/N window sweep (progress is
 // appended where the sweep reports a percentage).
 constexpr std::string_view kSearching_notice =
@@ -627,6 +667,7 @@ int App::run() {
       const bool jobs_running =
           save_ != nullptr || editor_.has_pending_edit_job() ||
           editor_.paste_active() || replace_all_active() ||
+          notifications_.current() != nullptr ||
           (search_query_ && search_engine_.running());
       unsigned wait_ms =
           editor_.paste_active() || editor_.history_replay_active()
@@ -816,7 +857,7 @@ bool App::load_file(const std::string &path) {
     if (!opened) {
       const std::string why = platform::message(opened.error());
       log_.warning("open failed: " + why);
-      status_notice_ = "Open failed — " + why;
+      post_message(Severity::error, "Open failed — " + why);
       return false;
     }
     mapped = std::move(*opened);
@@ -825,7 +866,7 @@ bool App::load_file(const std::string &path) {
     if (!loaded) {
       const std::string why = file::message(loaded.error());
       log_.warning("open failed: " + why);
-      status_notice_ = "Open failed — " + why;
+      post_message(Severity::error, "Open failed — " + why);
       return false;
     }
     content = std::move(*loaded);
@@ -936,7 +977,8 @@ bool App::load_file(const std::string &path) {
   note_history_error(history_error);
   if (!history_error) {
     if (anchor_discarded)
-      status_notice_ = "Disk file changed outside Otter — undo history reset";
+      post_message(Severity::warn,
+                   "Disk file changed outside Otter — undo history reset");
     else if (weak_base)
       log_.warning(
           "undo history: weak base (identity differs, checked blocks match)");
@@ -1093,7 +1135,7 @@ bool App::apply_watch_event(const file::Watch_event &event) {
     // Keep the buffer (and its undo history) exactly as it is; only the
     // session path and the watch go away, so a later save asks for a name
     // instead of recreating the deleted file.
-    status_notice_ = "file deleted on disk";
+    post_message(Severity::warn, "file deleted on disk");
     clear_watch();
     session_.adopt("");
     update_title();
@@ -1104,7 +1146,7 @@ bool App::apply_watch_event(const file::Watch_event &event) {
     if (doc_dirty()) {
       // Local edits are newer than the disk copy: never discard them
       // silently, just say the file changed.
-      status_notice_ = "file changed on disk";
+      post_message(Severity::warn, "file changed on disk");
       return true;
     }
     // Clean buffer: adopt the disk content silently and put the caret back
@@ -1819,7 +1861,8 @@ bool App::apply_file_new(const std::filesystem::path &target, bool directory) {
     return false;
   }
   refresh_tree_after_operation(target);
-  status_notice_ = (directory ? "Created directory " : "Created file ") + *text;
+  post_message(Severity::success,
+               (directory ? "Created directory " : "Created file ") + *text);
   return true;
 }
 
@@ -1846,7 +1889,7 @@ bool App::apply_file_rename(const std::filesystem::path &old_path,
     update_title();
   }
   refresh_tree_after_operation(new_path);
-  status_notice_ = "Renamed to " + *new_text;
+  post_message(Severity::success, "Renamed to " + *new_text);
   return true;
 }
 
@@ -1883,7 +1926,7 @@ bool App::apply_file_delete(const std::filesystem::path &target) {
     update_title();
   }
   refresh_tree_after_operation({});
-  status_notice_ = "Deleted " + *text;
+  post_message(Severity::success, "Deleted " + *text);
   return true;
 }
 
@@ -1901,7 +1944,7 @@ bool App::apply_file_copy(const std::filesystem::path &source,
   }
   // A copy leaves the original as the document's path.
   refresh_tree_after_operation(destination);
-  status_notice_ = "Copied to " + *destination_text;
+  post_message(Severity::success, "Copied to " + *destination_text);
   return true;
 }
 
@@ -1926,7 +1969,7 @@ bool App::apply_file_move(const std::filesystem::path &source,
     update_title();
   }
   refresh_tree_after_operation(destination);
-  status_notice_ = "Moved to " + *destination_text;
+  post_message(Severity::success, "Moved to " + *destination_text);
   return true;
 }
 
@@ -2193,7 +2236,7 @@ bool App::service_save() {
   if (!outcome->written) {
     const std::string why = file::message(outcome->written.error());
     log_.error("save failed for " + path + ": " + why);
-    status_notice_ = "Save failed — " + why;
+    post_message(Severity::error, "Save failed — " + why);
   } else {
     if (!outcome->written->empty())
       deferred_unlink_ = *outcome->written; // Windows: old file moved aside
@@ -2225,7 +2268,8 @@ bool App::service_save() {
           // the bytes are saved; the old path's history stays behind (a
           // live instance owns the target, or the target is not writable)
           log_.warning("save-as: " + history::message(moved.error()));
-          status_notice_ = "Saved — undo history did not move to the new path";
+          post_message(Severity::warn,
+                       "Saved — undo history did not move to the new path");
           history_deferred_dir_ = undo_dir; // retry on the next save
         } else {
           history_deferred_dir_.clear();
@@ -2296,7 +2340,8 @@ void App::finish_save_history(const history::Save_anchor &anchor,
         !attached) {
       log_.warning("history attach failed: " +
                    history::message(attached.error()));
-      status_notice_ = "Saved — undo history did not attach to this path";
+      post_message(Severity::warn,
+                   "Saved — undo history did not attach to this path");
       return; // retried on the next save
     }
     history_deferred_dir_.clear();
@@ -2636,7 +2681,7 @@ void App::draw() {
     float reserved = 0.0f;
     if (save_)
       reserved += backend_->measure_text("Saving... 100%") + 24.0f;
-    if (!status_notice_.empty())
+    if (!status_notice().empty())
       reserved += 2.0f * kNoticePadding + backend_->measure_text("...") + 24.0f;
     statusline = fit_status_text(
         *backend_, statusline,
@@ -2699,19 +2744,24 @@ void App::draw() {
     backend_->draw_text(left, status_y, pasting, kStatusFg);
     left += backend_->measure_text(pasting) + 24.0f;
   }
-  // transient warning (blocked close, I/O errors): center it in the free
-  // span only. On narrow windows it is ellipsized instead of colliding
-  // with the position/mode text or the line count.
-  if (!status_notice_.empty()) {
+  // The message lane: a toast (one-off event, with its severity marker and
+  // dedup count) owns the free span while it is visible; otherwise the live
+  // status text draws there. Both are ellipsized instead of colliding with
+  // the position/mode text or the line count.
+  const Message *toast = notifications_.current();
+  const std::string lane =
+      toast != nullptr ? message_label(*toast) : status_notice_;
+  const render::Color lane_color =
+      toast != nullptr ? message_color(toast->severity) : kNoticeFg;
+  if (!lane.empty()) {
     const float gap =
         window_width - kMargin - total_w - left - 2.0f * kNoticePadding;
     if (gap > 0.0f) {
-      const std::string notice =
-          fit_status_text(*backend_, status_notice_, gap);
+      const std::string notice = fit_status_text(*backend_, lane, gap);
       if (!notice.empty()) {
         const float notice_w = backend_->measure_text(notice);
         backend_->draw_text(left + kNoticePadding + (gap - notice_w) / 2.0f,
-                            status_y, notice, kNoticeFg);
+                            status_y, notice, lane_color);
       }
     }
   }
@@ -5356,6 +5406,7 @@ void App::setup_keymap() {
                   return;
                 if (!status_notice_.empty())
                   status_notice_.clear();
+                notifications_.dismiss_current();
               });
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
     if (states_.find("mx")) {
@@ -6359,6 +6410,15 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
 
 bool App::service_timers() {
   bool dirty = false;
+  // Messages tick every loop iteration: the countdown freezes while the user
+  // is typing in the command line or a bulk paste/replace owns the editor.
+  {
+    const bool paused = prompt_.has_value() || editor_.paste_active() ||
+                        editor_.has_pending_edit_job() ||
+                        editor_.history_replay_active() || replace_all_active();
+    if (notifications_.tick(std::chrono::steady_clock::now(), paused))
+      dirty = true;
+  }
   if (linear_history_dirty_) {
     const std::uint64_t now = history::now_ms();
     if (now - linear_history_last_write_ms_ >= 1000) {

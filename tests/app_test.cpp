@@ -5738,6 +5738,126 @@ TEST_CASE("the idle deadline re-scans an edit's stale results") {
   CHECK_FALSE(app.search_results_stale());
 }
 
+TEST_CASE("notifications: lifetimes, dedup, pause and priority") {
+  using otter::app::Message_options;
+
+  otter::app::Notifications centre;
+  const auto t0 = otter::app::Notifications::Clock::now();
+  centre.tick(t0, false); // open the burst window
+
+  const auto info = centre.post(otter::app::Severity::info, "hello");
+  REQUIRE(info != 0);
+  REQUIRE(centre.current() != nullptr);
+  CHECK(centre.current()->duration_ms == 3000);
+  centre.tick(t0, false); // baseline
+  centre.tick(t0 + std::chrono::milliseconds(2999), false);
+  CHECK(centre.current() != nullptr);
+  centre.tick(t0 + std::chrono::milliseconds(3001), false);
+  CHECK(centre.current() == nullptr);
+
+  // Sticky error: no countdown, dismissed by hand.
+  const auto err = centre.post(otter::app::Severity::error, "boom");
+  REQUIRE(err != 0);
+  CHECK(centre.current()->duration_ms == 0);
+  centre.tick(t0 + std::chrono::hours(1), false);
+  REQUIRE(centre.current() != nullptr);
+  CHECK(centre.dismiss_current());
+  CHECK(centre.current() == nullptr);
+
+  // Dedup: the same message folds into one with a count and restarts its
+  // lifetime.
+  const auto a = centre.post(otter::app::Severity::info, "same",
+                             Message_options{.source = "t"});
+  const auto b = centre.post(otter::app::Severity::info, "same",
+                             Message_options{.source = "t"});
+  CHECK(a == b);
+  REQUIRE(centre.current() != nullptr);
+  CHECK(centre.current()->count == 2);
+  centre.dismiss_current();
+
+  // Pause freezes the countdown.
+  centre.post(otter::app::Severity::info, "paced",
+              Message_options{.duration_ms = 1000});
+  centre.tick(t0, true);
+  centre.tick(t0 + std::chrono::milliseconds(900), true);
+  CHECK(centre.current() != nullptr);
+  centre.tick(t0 + std::chrono::milliseconds(1000), false); // 100ms elapsed
+  CHECK(centre.current() != nullptr);
+  centre.tick(t0 + std::chrono::milliseconds(2000), false);
+  CHECK(centre.current() == nullptr);
+
+  // Priority: an error preempts an info, which returns (with its remaining
+  // time) when the error is dismissed.
+  centre.post(otter::app::Severity::info, "lower");
+  centre.post(otter::app::Severity::error, "higher");
+  REQUIRE(centre.current() != nullptr);
+  CHECK(centre.current()->severity == otter::app::Severity::error);
+  CHECK(centre.dismiss_current());
+  REQUIRE(centre.current() != nullptr);
+  CHECK(centre.current()->text == "lower");
+}
+
+TEST_CASE("a message shows in the status lane and expires on its own") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_message_toast.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "x\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  app.post_message(otter::app::Severity::info, "toast",
+                   otter::app::Message_options{.duration_ms = 300});
+  CHECK(app.status_notice() == "toast");
+  std::atomic<bool> done{false};
+  std::thread quitter([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    if (!done.load(std::memory_order_relaxed))
+      push_quit_cmd();
+  });
+  REQUIRE(app.run() == 0);
+  done = true;
+  quitter.join();
+  CHECK(app.status_notice().empty());
+}
+
+TEST_CASE("Esc dismisses a sticky message") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_message_esc.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "x\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  app.post_message(otter::app::Severity::error, "sticky error");
+  CHECK(app.status_notice() == "sticky error");
+  otter::sdl::push_key(Key::escape);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.status_notice().empty());
+}
+
+TEST_CASE("notifications: history and burst limiting") {
+  otter::app::Notifications centre;
+  const auto t0 = otter::app::Notifications::Clock::now();
+  centre.tick(t0, false);
+
+  for (int i = 0; i < 7; ++i)
+    (void)centre.post(otter::app::Severity::info, "m" + std::to_string(i));
+  // Five reach the queue per window; the rest collapse into the overflow
+  // line at the next window.
+  CHECK(centre.queued() + (centre.current() ? 1u : 0u) == 5u);
+  CHECK(centre.history().size() == 5u);
+  centre.tick(t0 + std::chrono::seconds(1), false);
+  bool saw_overflow = false;
+  for (const auto &m : centre.history())
+    saw_overflow = saw_overflow || m.text == "2 more messages";
+  CHECK(saw_overflow);
+}
+
 TEST_CASE("the search prompt title carries the sticky whole-word state") {
   REQUIRE(g_dummy_env);
   App app;

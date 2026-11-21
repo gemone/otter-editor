@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/notifications.h"
 #include "command/command.h"
 #include "document/document.h"
 #include "editor/editor.h"
@@ -590,11 +591,34 @@ public:
   // failed runtime grammar compile — the script engine forwards through
   // its notice channel). Drawn centered in the free span until the next
   // open/save clears it.
+  // A one-off notice goes through the message centre (info, 3 s) so it
+  // expires instead of sitting on the status line until the next event.
   void show_status_notice(std::string text) {
-    status_notice_ = std::move(text);
+    notifications_.post(Severity::info, std::move(text),
+                        Message_options{.duration_ms = 3000});
   }
-  // The current notice (tests assert operation failures land here).
-  const std::string &status_notice() const { return status_notice_; }
+  // Post through the centre with an explicit level (errors are sticky by
+  // default: a failed save must not vanish on its own).
+  void post_message(Severity severity, std::string text,
+                    Message_options options = {}) {
+    notifications_.post(severity, std::move(text), std::move(options));
+  }
+  // The visible message, else the live status text (tests assert operation
+  // failures through this).
+  std::string status_notice() const {
+    if (const Message *message = notifications_.current())
+      return message->text;
+    return status_notice_;
+  }
+  const Notifications &notifications() const { return notifications_; }
+  // Lua bridge (otter.message.*).
+  std::uint64_t post_lua_message(Severity severity, std::string text,
+                                 Message_options options) {
+    return notifications_.post(severity, std::move(text), std::move(options));
+  }
+  bool dismiss_lua_message(std::uint64_t id) {
+    return notifications_.dismiss(id);
+  }
   // The open prompt's title, empty when no prompt is up (a confirm has no
   // title; tests read the search prompt's badges through it).
   std::string prompt_title() const {
@@ -920,7 +944,10 @@ private:
   std::size_t preedit_sel_end_ = 0; // byte end of the composed selection
   // Transient status-bar warning (unsaved-changes close block, I/O
   // errors); cleared by a successful open/save.
+  // The live status text (search progress, mode lines). One-off events go
+  // through notifications_ instead; draw() lets the message win the slot.
   std::string status_notice_;
+  Notifications notifications_;
   // The statusline string the last frame actually drew (empty when the
   // built-in segments drew): the fitted slot answer, so tests can assert
   // the ruling-9 fit/truncation without pixel access.

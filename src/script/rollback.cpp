@@ -38,6 +38,9 @@ Snapshot take_snapshot(ScriptEngine &engine) {
   s.aliases = engine.aliases().list();
   s.leader = key::leader_key();
   s.active_state = engine.app() ? engine.app()->states().active_name() : "";
+  if (engine.app() != nullptr)
+    s.popup_position =
+        std::string(app::popup_anchor_name(engine.app()->popup_anchor()));
   s.hooks = engine.hooks().snapshot();
   s.slots = engine.slots().snapshot();
   s.actions = engine.actions().snapshot();
@@ -105,6 +108,10 @@ std::string restore_snapshot(ScriptEngine &engine, const Snapshot &s,
     if (!s.active_state.empty() &&
         app->states().find(s.active_state) != nullptr)
       (void)app->states().switch_to(s.active_state);
+    if (!s.popup_position.empty()) {
+      if (const auto anchor = app::parse_popup_anchor(s.popup_position))
+        app->set_popup_anchor(*anchor);
+    }
   }
 
   // aliases + leader are engine-level (rollback restores them without

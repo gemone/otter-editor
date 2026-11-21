@@ -2925,6 +2925,41 @@ TEST_CASE("otter.message.post opts.actions validation matrix") {
   CHECK(app.states().active_name().empty());
 }
 
+TEST_CASE("otter.message.configure sets the popup anchor") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const auto run = [&](const std::string &expression) -> sol::object {
+    const sol::protected_function_result r =
+        view.safe_script("return " + expression, sol::script_pass_on_error);
+    REQUIRE(r.valid());
+    return r.get<sol::object>(0);
+  };
+
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::top_center);
+  const sol::object ok =
+      run(R"(otter.message.configure({ popup_position = "bottom-right" }))");
+  CHECK(ok.get_type() == sol::type::boolean);
+  CHECK(ok.as<bool>());
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::bottom_right);
+
+  // An unknown name or a non-string keeps the last good anchor.
+  const sol::object bad =
+      run(R"(otter.message.configure({ popup_position = "middle" }))");
+  CHECK_FALSE(bad.as<bool>());
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::bottom_right);
+  const sol::object wrong_type =
+      run(R"(otter.message.configure({ popup_position = 1 }))");
+  CHECK_FALSE(wrong_type.as<bool>());
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::bottom_right);
+
+  // No options is a harmless no-op.
+  const sol::object empty = run(R"(otter.message.configure())");
+  CHECK(empty.as<bool>());
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::bottom_right);
+}
+
 TEST_CASE("otter.message.post accepts the full nine actions") {
   Quiet_app_env quiet_env;
   otter::app::App app;

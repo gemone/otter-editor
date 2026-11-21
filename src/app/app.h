@@ -146,6 +146,33 @@ struct Action_window {
 Action_window popup_action_window(std::span<const Popup_action> actions,
                                   std::size_t selected);
 
+// Where a floating card anchors inside the content band. Nine anchors; the
+// default (top-center) reproduces the pre-configuration geometry.
+enum class Popup_anchor {
+  top_left,
+  top_center,
+  top_right,
+  center_left,
+  center,
+  center_right,
+  bottom_left,
+  bottom_center,
+  bottom_right,
+};
+// The API/Lua spelling ("top-left", "center", "bottom-right", ...).
+std::optional<Popup_anchor> parse_popup_anchor(std::string_view name);
+std::string_view popup_anchor_name(Popup_anchor anchor);
+// The card's top-left corner for a card of `panel_w` x `panel_h` inside
+// [kMargin, content_bottom] (the status bar's top edge). Pure and pinned by
+// the tests; the drawer only paints at the returned origin.
+struct Popup_origin {
+  float x = 0.0f;
+  float y = 0.0f;
+};
+Popup_origin popup_origin_at(Popup_anchor anchor, float win_w,
+                             float content_bottom, float panel_w,
+                             float panel_h);
+
 class App {
   static const otter::log::Logger log_;
 
@@ -752,6 +779,9 @@ public:
                            Severity severity = Severity::info);
   // The live (front) popup is modal.
   bool popup_modal_active() const;
+  // Where popup cards anchor (otter.message.configure). Default top-center.
+  Popup_anchor popup_anchor() const { return popup_anchor_; }
+  void set_popup_anchor(Popup_anchor anchor) { popup_anchor_ = anchor; }
   // Give the keyboard to the front queued modal when the "popup" state is
   // not already active (the promotion is identical on every path: answer,
   // deferred exit, service tick).
@@ -1292,6 +1322,12 @@ private:
   };
   std::optional<Prompt> prompt_;
   std::deque<Popup> popups_;
+  // otter.message.configure({popup_position=...}); all popup cards share it.
+  Popup_anchor popup_anchor_ = Popup_anchor::top_center;
+  // The non-modal card's own focus layer: its keys win while the card is the
+  // front, everything else falls through to the editor/mode (a card is a
+  // focus level, not a keyboard grab). Modal cards use the "popup" state.
+  keymap::Keymap message_card_keymap_;
   // The front card's drawn rect from the last frame (empty with no popup):
   // a press inside a non-modal card closes it.
   ui::Rect popup_rect_;

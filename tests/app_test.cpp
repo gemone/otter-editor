@@ -1718,6 +1718,57 @@ TEST_CASE("modal plugin: normal is the default state with the full vim face") {
   CHECK(app.states().active_name() == "normal");
 }
 
+TEST_CASE("modal plugin: a non-modal message card owns Esc, keys fall through") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_modal_card_focus.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\ntwo\nthree\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+  REQUIRE(app.states().active_name() == "normal");
+  const std::size_t start_line = app.editor().cursor().line();
+
+  app.open_nonmodal_popup("detail", "long text");
+  CHECK(app.popup_count() == 1);
+  // The card is a focus level, not a keyboard grab: an unbound key still
+  // reaches the vim mode underneath...
+  otter::sdl::push_raw_key('j');
+  // ...while Esc belongs to the card's own key layer, not to normal mode
+  // (which would otherwise stay put and leave the card up).
+  otter::sdl::push_key(Key::escape);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.editor().cursor().line() == start_line + 1);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name() == "normal"); // Esc did not leave the mode
+}
+
+TEST_CASE("modal plugin: Ctrl-g closes a non-modal card from normal") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_modal_cg_card.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+  REQUIRE(app.states().active_name() == "normal");
+  app.open_nonmodal_popup("detail", "long text");
+  CHECK(app.popup_count() == 1);
+  otter::sdl::push_ctrl_key('g');
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name() == "normal");
+}
+
 TEST_CASE("modal plugin: ctrl-d and ctrl-u carry the caret with the page") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_half_page.txt");
@@ -5262,6 +5313,72 @@ TEST_CASE("popup_action_window bytes are pinned") {
   CHECK(otter::app::popup_action_window(nine, 8).rows ==
         std::vector<std::string>{"\xE2\x86\x91 more", "[7] G", "[8] H",
                                  "[9] I"});
+}
+
+TEST_CASE("popup anchors round-trip their names and pin the geometry") {
+  using otter::app::Popup_anchor;
+  const Popup_anchor all[] = {
+      Popup_anchor::top_left,     Popup_anchor::top_center,
+      Popup_anchor::top_right,    Popup_anchor::center_left,
+      Popup_anchor::center,       Popup_anchor::center_right,
+      Popup_anchor::bottom_left,  Popup_anchor::bottom_center,
+      Popup_anchor::bottom_right,
+  };
+  for (const Popup_anchor anchor : all) {
+    const std::string_view name = otter::app::popup_anchor_name(anchor);
+    const auto parsed = otter::app::parse_popup_anchor(name);
+    REQUIRE(parsed.has_value());
+    CHECK(*parsed == anchor);
+  }
+  CHECK_FALSE(otter::app::parse_popup_anchor("middle").has_value());
+  CHECK_FALSE(otter::app::parse_popup_anchor("").has_value());
+
+  // A 1000-wide window with the status bar at 576 and a 560x200 card.
+  const auto at = [](Popup_anchor anchor) {
+    return otter::app::popup_origin_at(anchor, 1000.0f, 576.0f, 560.0f,
+                                       200.0f);
+  };
+  CHECK(at(Popup_anchor::top_center).x == 220.0f);
+  CHECK(at(Popup_anchor::top_center).y == 12.0f);
+  CHECK(at(Popup_anchor::top_right).x == 400.0f);
+  CHECK(at(Popup_anchor::top_right).y == 12.0f);
+  CHECK(at(Popup_anchor::center_left).x == 40.0f);
+  CHECK(at(Popup_anchor::center_left).y == 188.0f);
+  CHECK(at(Popup_anchor::center).x == 220.0f);
+  CHECK(at(Popup_anchor::center).y == 188.0f);
+  CHECK(at(Popup_anchor::center_right).x == 400.0f);
+  CHECK(at(Popup_anchor::center_right).y == 188.0f);
+  CHECK(at(Popup_anchor::bottom_left).x == 40.0f);
+  CHECK(at(Popup_anchor::bottom_left).y == 372.0f);
+  CHECK(at(Popup_anchor::bottom_center).x == 220.0f);
+  CHECK(at(Popup_anchor::bottom_center).y == 372.0f);
+  CHECK(at(Popup_anchor::bottom_right).x == 400.0f);
+  CHECK(at(Popup_anchor::bottom_right).y == 372.0f);
+
+  // A card wider than the window clamps to the left edge instead of
+  // overflowing it.
+  const auto narrow =
+      otter::app::popup_origin_at(Popup_anchor::top_right, 200.0f, 100.0f,
+                                  560.0f, 50.0f);
+  CHECK(narrow.x == 40.0f);
+}
+
+TEST_CASE("a failing config rolls the popup anchor back") {
+  REQUIRE(g_dummy_env);
+  const std::string bad = otter::test::temp_path("otter_anchor_bad.lua");
+  {
+    std::ofstream out(bad, std::ios::binary);
+    out << R"lua(
+otter.message.configure({ popup_position = "bottom-right" })
+error("boom")
+)lua";
+  }
+  App app;
+  REQUIRE(app.popup_anchor() == otter::app::Popup_anchor::top_center);
+  CHECK_FALSE(app.load_config(bad));
+  // The anchor is part of the rollback snapshot: the failing file's change
+  // does not survive.
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::top_center);
 }
 
 TEST_CASE(

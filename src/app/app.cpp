@@ -19,6 +19,7 @@
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/script.h"
+#include "ui/bind_defaults.h"
 #include "ui/editor_view.h"
 #include "ui/file_tree_view.h"
 #include "ui/list_view.h"
@@ -101,6 +102,39 @@ Action_window popup_action_window(std::span<const Popup_action> actions,
   if (window.more_below)
     window.rows.push_back("\xE2\x86\x93 more");
   return window;
+}
+
+namespace {
+// The one table both directions read: name <-> anchor cannot drift.
+struct Anchor_name {
+  Popup_anchor anchor;
+  std::string_view name;
+};
+constexpr Anchor_name kAnchor_names[] = {
+    {Popup_anchor::top_left, "top-left"},
+    {Popup_anchor::top_center, "top-center"},
+    {Popup_anchor::top_right, "top-right"},
+    {Popup_anchor::center_left, "center-left"},
+    {Popup_anchor::center, "center"},
+    {Popup_anchor::center_right, "center-right"},
+    {Popup_anchor::bottom_left, "bottom-left"},
+    {Popup_anchor::bottom_center, "bottom-center"},
+    {Popup_anchor::bottom_right, "bottom-right"},
+};
+} // namespace
+
+std::optional<Popup_anchor> parse_popup_anchor(std::string_view name) {
+  for (const Anchor_name &row : kAnchor_names)
+    if (row.name == name)
+      return row.anchor;
+  return std::nullopt;
+}
+
+std::string_view popup_anchor_name(Popup_anchor anchor) {
+  for (const Anchor_name &row : kAnchor_names)
+    if (row.anchor == anchor)
+      return row.name;
+  return "top-center";
 }
 
 namespace {
@@ -4766,13 +4800,10 @@ void App::draw_popup(float line_h) {
   if (popups_.empty())
     return;
   const Popup &popup = popups_.front();
-  // The palette's card geometry (shared constants): a centred 1px frame near
-  // the top of the window, so the modal and M-x surfaces cannot drift apart.
+  // The card's width is the palette's cap; its origin comes from the
+  // configured anchor (all popup cards share the one geometry helper).
   const float win_w = static_cast<float>(window_->size().first);
   const float panel_w = std::min(kOverlayWidth, win_w - 2.0f * kMargin);
-  const float panel_x = (win_w - panel_w) / 2.0f;
-  const float panel_y = kOverlayTop;
-  const float text_x = panel_x + kOverlayPad;
 
   // Body lines: keep explicit newlines, and reserve one row for an empty
   // body so a title-only card still has a readable shape.
@@ -4794,13 +4825,19 @@ void App::draw_popup(float line_h) {
       popup_action_window(popup.actions, popup.action_selected);
   const float action_rows = static_cast<float>(window.rows.size());
   const float extra_rows = (popup.modal ? 2.0f : 1.0f) + action_rows;
-  const float max_h = std::max(0.0f, layout_.status_top - panel_y) - 14.0f;
+  const float max_h =
+      std::max(0.0f, layout_.status_top - kOverlayTop) - 14.0f;
   const auto max_rows = static_cast<std::size_t>(
       std::max(1.0f, max_h / line_h - extra_rows));
   if (body.size() > max_rows)
     body.resize(max_rows);
   const float panel_h =
       (static_cast<float>(body.size()) + extra_rows) * line_h + 14.0f;
+  const Popup_origin origin = popup_origin_at(
+      popup_anchor_, win_w, layout_.status_top, panel_w, panel_h);
+  const float panel_x = origin.x;
+  const float panel_y = origin.y;
+  const float text_x = panel_x + kOverlayPad;
   // Store the drawn card: a non-modal card closes on a press inside it.
   popup_rect_ = {panel_x, panel_y, panel_w, panel_h};
   // The message-centre theme keys (docs/notifications.md §6): a theme that
@@ -5090,8 +5127,9 @@ void App::handle_event(const sdl::Event &event) {
 
     // A non-modal card closes on any press inside it (the pointer is its
     // second dismissal, beside Esc; it owns no keyboard, so there is no
-    // other way to answer it). The rect comes from the last draw.
-    if (!popups_.empty() && !popups_.front().modal &&
+    // other way to answer it). The rect comes from the last draw; a live
+    // redirect hides the card, so its stale rect must not dismiss it.
+    if (!echo_active() && !popups_.empty() && !popups_.front().modal &&
         popup_rect_.contains(event.mouse_x, event.mouse_y)) {
       popup_dismiss(false);
       return;
@@ -5970,7 +6008,9 @@ void App::setup_keymap() {
   // Esc's base rung: dismiss inward-out — cursors, selection, notice, a
   // non-modal popup, then the toast. Esc never quits; quitting is C-x C-c
   // (or M-x quit). A MODAL popup never reaches this command: the "popup"
-  // redirect state owns Esc (popup_no), so its behaviour is unchanged.
+  // redirect state owns Esc (popup_no). A NON-modal card owns Esc through
+  // its own focus layer (dismiss_message_card), so this rung only sees the
+  // key when no card is up.
   add_command("cancel", "Esc: clear extra cursors, selection or notice", "app",
               [this] {
                 if (editor_.clear_extra_cursors())
@@ -5987,6 +6027,21 @@ void App::setup_keymap() {
                 }
                 notifications_.dismiss_current();
               });
+  // A non-modal message card is a focus level with its own minimal key
+  // layer: its keys win while it is the front, everything else falls
+  // through to the editor/mode. Modal cards own the keyboard through the
+  // "popup" redirect state instead.
+  add_command("dismiss_message_card", "Message card: close", "app", [this] {
+    if (!popups_.empty() && !popups_.front().modal)
+      popup_dismiss(false);
+  });
+  {
+    constexpr ui::Binding kCard_bindings[] = {
+        {"<esc>", "dismiss_message_card"},
+        {"ctrl-g", "dismiss_message_card"},
+    };
+    ui::bind_defaults(message_card_keymap_, commands_, kCard_bindings);
+  }
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
     // Like the prompt/fuzzy openers: the palette REPLACES the popup surface
     // (its on_exit declines the live card), so a queued card must not take
@@ -6746,6 +6801,10 @@ bool App::feed_layer(const key::Key &k, keymap::Keymap &layer,
   if (r.prefix_fired)
     execute(r.prefix_fired);
   if (r.status == keymap::Keymap::Status::matched) {
+    // A layer outside the command-unregister sweep (the message-card layer)
+    // can hold a dangling id: fall through instead of swallowing the key.
+    if (commands_.get(r.command) == nullptr)
+      return false;
     // The layer consumed the key: its text dies UNCONDITIONALLY — evaluating
     // the policy here would read the OUTGOING state, while the command may
     // switch to insert and let the text through (the A/i/o bug).
@@ -6881,6 +6940,15 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // ahead of the pending-sequence layer: a card owns the keyboard, so a
   // printable never starts a chord behind it.
   if (handle_action_card_key(k))
+    return;
+
+  // A non-modal card is a focus level with its own minimal key layer: its
+  // keys win while it is the front; everything else falls through to the
+  // editor/mode below, so typing and j/k keep working. A half-typed chord
+  // keeps the pending layer: C-g must not abandon it behind the card.
+  if (!popups_.empty() && !popups_.front().modal &&
+      pending_keymap() == nullptr &&
+      feed_layer(k, message_card_keymap_))
     return;
 
   // 1. a pending sequence only continues in the keymap it started in
@@ -7230,6 +7298,39 @@ bool App::doc_dirty() {
   // the raw flag says "some edit happened"; the save point says whether
   // undos walked the content back to what is on disk
   return doc_.modified() && !editor_.at_saved_position();
+}
+
+Popup_origin popup_origin_at(Popup_anchor anchor, float win_w,
+                             float content_bottom, float panel_w,
+                             float panel_h) {
+  const bool on_left = anchor == Popup_anchor::top_left ||
+                       anchor == Popup_anchor::center_left ||
+                       anchor == Popup_anchor::bottom_left;
+  const bool on_right = anchor == Popup_anchor::top_right ||
+                        anchor == Popup_anchor::center_right ||
+                        anchor == Popup_anchor::bottom_right;
+  const bool on_bottom = anchor == Popup_anchor::bottom_left ||
+                         anchor == Popup_anchor::bottom_center ||
+                         anchor == Popup_anchor::bottom_right;
+
+  Popup_origin origin;
+  origin.x = (win_w - panel_w) / 2.0f; // centred column by default
+  if (on_left)
+    origin.x = kMargin;
+  else if (on_right)
+    origin.x = win_w - panel_w - kMargin;
+  origin.x = std::clamp(origin.x, kMargin,
+                        std::max(kMargin, win_w - panel_w - kMargin));
+
+  origin.y = kOverlayTop; // the palette's historical top offset
+  if (anchor == Popup_anchor::center ||
+      anchor == Popup_anchor::center_left ||
+      anchor == Popup_anchor::center_right)
+    origin.y = (content_bottom - panel_h) / 2.0f;
+  else if (on_bottom)
+    origin.y = content_bottom - panel_h - 4.0f; // just above the status bar
+  origin.y = std::max(kOverlayTop, origin.y);
+  return origin;
 }
 
 } // namespace otter::app

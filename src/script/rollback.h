@@ -48,6 +48,8 @@ struct Snapshot {
   // Written for diagnostics only: the live registry owns the counter (a
   // reload bumps it; a rollback never rewrites it).
   std::uint64_t action_generation = 0;
+  // otter.message.configure's anchor at snapshot time ("" = no App).
+  std::string popup_position;
   std::vector<RuleDef> rules;
   ConfigStore::Rows config;
   std::vector<Mode_snapshot> modes;
@@ -60,10 +62,11 @@ Snapshot take_snapshot(ScriptEngine &engine);
 // Put everything back (the rollback path). The restore order is fixed:
 // switch_to_none -> commands -> keymaps -> states set upkeep -> aliases/
 // leader -> active_state -> hooks/slots/modes/rules/config/doc_states_
-// wholesale replacement. Returns a restore-failure note (empty on a
-// clean restore); never throws. `announce_actions` false keeps the stale
-// action-card warnings quiet (a detection probe's side effects always roll
-// back, so announcing them would be noise).
+// wholesale replacement, plus the App's message.popup_position anchor.
+// Returns a restore-failure note (empty on a clean restore); never throws.
+// `announce_actions` false keeps the stale action-card warnings quiet (a
+// detection probe's side effects always roll back, so announcing them would
+// be noise).
 std::string restore_snapshot(ScriptEngine &engine, const Snapshot &snapshot,
                              bool announce_actions = true);
 

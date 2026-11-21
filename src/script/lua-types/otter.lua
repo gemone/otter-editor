@@ -483,6 +483,15 @@ function otter.message.current() end
 ---@return table[]
 function otter.message.history(limit) end
 
+---Configure the message surface. popup_position anchors every popup card
+---(modal action/confirm cards, non-modal details and M-x messages):
+---"top-left" | "top-center" (default) | "top-right" | "center-left" |
+---"center" | "center-right" | "bottom-left" | "bottom-center" |
+---"bottom-right". An unknown name keeps the previous anchor and returns false.
+---@param options table|nil
+---@return boolean
+function otter.message.configure(options) end
+
 ---Wall-clock timeout for one regex search (1..10000 ms, default 100).
 ---@param milliseconds integer
 ---@return boolean

@@ -203,6 +203,29 @@ void Message_bindings::bind_all(sol::state &lua) {
     return out;
   });
   record_api_entry(manifest, "message.history", "limit?:number", "table");
+
+  messages.set_function(
+      "configure",
+      [app](sol::optional<sol::table> options) {
+        if (app == nullptr)
+          return warn_false("otter.message.configure", "no editor session");
+        if (!options)
+          return true;
+        const sol::object position = options->get<sol::object>("popup_position");
+        if (!position.valid() ||
+            position.get_type() == sol::type::lua_nil)
+          return true;
+        const auto name = read_string("otter.message.configure", position);
+        if (!name)
+          return false;
+        const auto anchor = app::parse_popup_anchor(*name);
+        if (!anchor)
+          return warn_false("otter.message.configure",
+                            "unknown popup_position '" + *name + "'");
+        app->set_popup_anchor(*anchor);
+        return true;
+      });
+  record_api_entry(manifest, "message.configure", "options?:table", "boolean");
 }
 
 } // namespace otter::script

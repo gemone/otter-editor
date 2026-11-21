@@ -75,9 +75,17 @@ Lua 回调 ref（§5）。
 
 ### b) Popup —— 浮动卡片（P2；P5 扩充动作卡）
 
-- 标题 + 正文（可多行）+ 动作行，顶部居中，风格同 M-x 调色板。
+- 标题 + 正文（可多行）+ 动作行，风格同 M-x 调色板。
+- **位置**：默认顶部居中；`otter.message.configure({popup_position="..."})` 可改为九宫格
+  任意锚点（`top-left` … `bottom-right`），所有 popup 卡片共用。卡片在内容带内定位：
+  左右 40px、上方 12px 边距，底部卡离状态栏 4px（窗口过小时按最小边距落位，内容可能超出）。
 - **模态**：确认框、数据丢失警告——抢焦点，Esc/Enter 关闭；用于替代现有 `confirm_`（y/n 语义保留）。
 - **非模态**：错误详情、长信息——不抢焦点，可继续编辑；Esc 关闭，点击关闭。
+- **焦点与键位**：非模态卡是一个**焦点层**，拥有自己的最小键位层（Esc / Ctrl-g 关闭卡片）；
+  未绑定的键继续落到编辑器与 mode（vim 的 `j`/`k`、插入文本都不受影响）。该层在面板与
+  mode 键之前、`on_key_press` 之后；正输入一半的键序列（pending）仍由序列层优先，
+  C-g 不会在序列中途被卡片吞掉。模态卡的键盘由 `popup` redirect 状态独占，不会与编辑器
+  mode 共享。
 - **动作卡 ⇒ 模态**：动作需要一个明确决策，非模态卡不拥有键盘，所以带动作的卡片必定模态。
   最多 **9 个槽位**（`kPopupActionSlots`），固定 **3 行窗口**（`kPopupActionVisible`）；
   第 10 个及之后的动作入队时被丢弃并写日志。
@@ -144,8 +152,9 @@ Lua 回调 ref（§5）。
 - **停顿（dwell）**：消息满时长显示后才关闭；最后 300 ms 淡出（按帧插值背景透明度）。
 - **暂停计时**：`prompt_` 打开（命令行输入）、粘贴或流式替换进行中 → 倒计时冻结，
   结束后继续。错误（粘性）不受影响。
-- **Esc**：命令行的其它层优先（先关 prompt、清选区），最后才关闭 Toast——
-  即 Esc 的现有「由内向外」顺序里新增最外一层。
+- **Esc**：有非模态卡时，卡片自己的焦点层先接 Esc/C-g（关闭卡片）；否则命令行的其它层
+  优先（先关 prompt、清选区），最后才关闭 Toast——即 Esc 的现有「由内向外」顺序里新增
+  最外一层。
 - **点击** Toast → 打开详情 Popup（P2）；无详情时仅关闭。命令行或 M-x/选择器
   正在输入时点击不打开卡片（否则会盖住正在输入的表面），Toast 保留。
 - **历史**：环形缓冲 100 条；`M-x messages` 打开非模态弹层，显示最新 20 条
@@ -161,7 +170,13 @@ otter.message.post(severity, text, opts?)   -- 返回 id
 otter.message.dismiss(id)
 otter.message.current()                     -- 当前可见消息，或 nil
 otter.message.history(n)                    -- 新→旧，{id, severity, text, detail, source, count, at}
+otter.message.configure{popup_position="..."} -- 九宫格锚点，返回 boolean
 ```
+
+`configure` 校验：`popup_position` 必须是九个字符串之一
+（`top-left`/`top-center`/`top-right`/`center-left`/`center`/`center-right`/
+`bottom-left`/`bottom-center`/`bottom-right`）；未知名称或非字符串返回 false 并写
+warning，保留上一个有效锚点。该值参与脚本 rollback 快照。
 
 校验：severity 必须是四个字符串之一；duration 0..30000；非法值返回 false 并写 warning（与 `otter.search.*` 一致）。
 
@@ -228,6 +243,9 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
   限流合并、历史环形缓冲、Lua 参数校验、Esc 关闭顺序。
 - `M-x messages` 卡片：行序（新→旧）、级别标记、×N、`[source]`、20 条上限与标题、
   空历史、非模态不抢键盘（打字仍进文档）、Esc 关闭。
+- 焦点与位置（P7）：非模态卡自己的键位层关闭卡片（Esc/C-g），未绑定键仍到 mode；
+  九宫格锚点的几何字节、名称往返、未知名称回退；`otter.message.configure` 校验与
+  rollback 恢复。
 - 动作卡（P4/P5）：
   - 模态归属 `popup` 状态；`1..9` 每个槽位各只运行一次；越界数字空操作；
     第 10 个动作被截断；Esc/`n` 不运行；`Enter`/`y` 运行**高亮行**。
@@ -266,5 +284,8 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 - **P6**：完成 Toast——cut（≥ 1 MiB）与 replay（≥ 500 ms 且字节 > 0）的 `Cut` /
   `Redid|Undid` 行、`format_size`、渐进粘贴 Toast 改报总插入量、`App::pump_idle()`
   测试缝与 8 MiB 粘贴 e2e。
+- **P7**：卡片焦点与位置——非模态卡拥有独立的最小键位层（Esc/C-g 关闭，其余键回落给
+  编辑器/mode，不再依赖 base `cancel` 是否被 mode 的 Esc 挡住）；九宫格
+  `popup_position` 与 `otter.message.configure`，所有 popup 卡片共用，参与 rollback。
   延后：Toast 上的动作（由 §1 的裁决在构造上就不可能）、Progress 动作、
   每个动作单独的主题键。

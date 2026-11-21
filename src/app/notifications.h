@@ -32,6 +32,26 @@ struct Message {
   std::size_t count = 1; // identical posts collapse into one with a count
 };
 
+// The message lane's one-line label: a severity marker, the text and the
+// dedup count. Shared by the status lane and the history card, and pure so
+// the tests can pin the exact bytes.
+std::string message_label(const Message &message);
+
+// How many history entries the `M-x messages` card shows, and the Lua
+// `otter.message.history(n)` default: the newest slice, more than a card
+// can fit, so the two views cannot drift apart.
+inline constexpr std::size_t kHistory_view = 20;
+
+// The `M-x messages` card: a plain-text snapshot of the history, newest
+// first, capped to kHistory_view entries. Pure so the tests pin the exact
+// bytes shown.
+struct Messages_card {
+  std::string title;
+  std::string body;
+};
+Messages_card history_card(const std::deque<Message> &history,
+                           std::size_t limit = kHistory_view);
+
 // The message center: ONE visible toast, a priority queue behind it, a
 // bounded history, dedup and burst limiting. Time is advanced explicitly by
 // tick() so tests drive it without sleeping.

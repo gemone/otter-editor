@@ -52,6 +52,61 @@ int Notifications::priority(Severity severity) {
   return 0;
 }
 
+std::string message_label(const Message &message) {
+  std::string label;
+  switch (message.severity) {
+  case Severity::success:
+    label = "\xE2\x9C\x93 "; // U+2713 check
+    break;
+  case Severity::info:
+    label = "\xE2\x93\x98 "; // U+24D8 circled i
+    break;
+  case Severity::warn:
+    label = "\xE2\x9A\xA0 "; // U+26A0 warning
+    break;
+  case Severity::error:
+    label = "\xE2\x9C\x95 "; // U+2715 multiplication x
+    break;
+  }
+  label += message.text;
+  if (message.count > 1)
+    label += " \xC3\x97" + std::to_string(message.count); // ×N
+  return label;
+}
+
+// One line per message, newest first; the source module rides along in
+// brackets only when the post named one. The title says how much of the
+// history is on screen, so a full card never looks like the whole story.
+Messages_card history_card(const std::deque<Message> &history,
+                           std::size_t limit) {
+  Messages_card card;
+  if (history.empty()) {
+    card.title = "Messages";
+    card.body = "No messages";
+    return card;
+  }
+  if (history.size() <= limit)
+    card.title = "Messages (" + std::to_string(history.size()) + ")";
+  else
+    card.title = "Messages (" + std::to_string(limit) + " of " +
+                 std::to_string(history.size()) + ")";
+
+  const std::size_t shown = std::min(history.size(), limit);
+  card.body.reserve(shown * 32);
+  for (std::size_t i = 0; i < shown; ++i) {
+    if (i != 0)
+      card.body += '\n';
+    const Message &message = history[i];
+    card.body += message_label(message);
+    if (!message.source.empty()) {
+      card.body += " [";
+      card.body += message.source;
+      card.body += ']';
+    }
+  }
+  return card;
+}
+
 // No clock here: tick() owns time, so tests drive the whole centre
 // deterministically. A message that becomes visible starts counting at the
 // next tick.
@@ -64,6 +119,13 @@ std::uint64_t Notifications::post(Severity severity, std::string text,
     return 0;
   }
   ++burst_count_;
+
+  // `text` is the single-line summary of the event (spec §2): flatten a
+  // caller's embedded newline before dedup compares it, or one message
+  // would span several rows of the history card.
+  for (char &c : text)
+    if (c == '\n' || c == '\r')
+      c = ' ';
 
   // Dedup: the same (severity, text, source) still live collapses into one
   // message with a count, and its countdown restarts.

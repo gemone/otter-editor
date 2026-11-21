@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -4496,6 +4497,92 @@ TEST_CASE("non-modal popup: no state switch, stays until Esc") {
   REQUIRE(app.run() == 0);
   CHECK(app.popup_count() == 0);
   CHECK(app.states().active_name().empty());
+}
+
+TEST_CASE("messages overlay: newest first, markers, dedup and sources") {
+  using otter::app::Message_options;
+  otter::app::Notifications centre;
+  const auto t0 = otter::app::Notifications::Clock::now();
+  centre.tick(t0, false); // open the burst window
+
+  centre.post(otter::app::Severity::info, "first");
+  centre.post(otter::app::Severity::warn, "second",
+              Message_options{.source = "file"});
+  centre.post(otter::app::Severity::info, "same");
+  centre.post(otter::app::Severity::info, "same"); // dedups into ×2
+  centre.post(otter::app::Severity::error, "third");
+
+  const auto card = otter::app::history_card(centre.history());
+  CHECK(card.title == "Messages (4)");
+  CHECK(card.body == "\xE2\x9C\x95 third\n"
+                     "\xE2\x93\x98 same \xC3\x97"
+                     "2\n"
+                     "\xE2\x9A\xA0 second [file]\n"
+                     "\xE2\x93\x98 first");
+
+  otter::app::Notifications none;
+  const auto empty = otter::app::history_card(none.history());
+  CHECK(empty.title == "Messages");
+  CHECK(empty.body == "No messages");
+}
+
+TEST_CASE("messages overlay: caps the body and says how much it shows") {
+  const auto make_history = [](int n) {
+    std::deque<otter::app::Message> history;
+    for (int i = 0; i < n; ++i) {
+      otter::app::Message message;
+      message.text = "m" + std::to_string(i);
+      history.push_front(message); // newest first
+    }
+    return history;
+  };
+
+  const auto capped = otter::app::history_card(make_history(25));
+  CHECK(capped.title == "Messages (20 of 25)");
+  CHECK(shadow::lines(capped.body) == 20u);
+  CHECK(capped.body.rfind("\xE2\x93\x98 m24", 0) == 0); // newest kept
+  CHECK(capped.body.find("\xE2\x93\x98 m4\n") == std::string::npos);
+
+  const auto full = otter::app::history_card(make_history(7));
+  CHECK(full.title == "Messages (7)");
+
+  // Exactly the cap is not "truncated": the title states the count only.
+  const auto exact = otter::app::history_card(make_history(20));
+  CHECK(exact.title == "Messages (20)");
+}
+
+TEST_CASE("a message's text is flattened to one card row") {
+  otter::app::Notifications centre;
+  centre.tick(otter::app::Notifications::Clock::now(), false);
+  centre.post(otter::app::Severity::info, "two\nlines");
+  const auto card = otter::app::history_card(centre.history());
+  CHECK(card.body == "\xE2\x93\x98 two lines");
+}
+
+TEST_CASE("M-x messages raises one non-modal card that frees the keyboard") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_messages_card.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "abc\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  app.post_message(otter::app::Severity::info, "hello");
+
+  const auto *cmd = app.commands().find_by_name("messages");
+  REQUIRE(cmd != nullptr);
+  REQUIRE(app.commands().execute(cmd->id).has_value());
+  CHECK(app.popup_count() == 1);
+
+  // The card owns no keyboard: a printable key still lands in the document.
+  // A modal card would swallow it, so this also pins the non-modal shape.
+  otter::sdl::push_text_input("Z");
+  push_save(); // the typed key dirtied the buffer; quit would want a confirm
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(full_text(app.document()) == "Zabc\n");
 }
 
 TEST_CASE("a modal queued behind a non-modal takes the keyboard after Esc") {

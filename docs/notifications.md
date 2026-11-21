@@ -81,7 +81,9 @@ Message {
   即 Esc 的现有「由内向外」顺序里新增最外一层。
 - **点击** Toast → 打开详情 Popup（P2）；无详情时仅关闭。命令行或 M-x/选择器
   正在输入时点击不打开卡片（否则会盖住正在输入的表面），Toast 保留。
-- **历史**：环形缓冲 100 条；`M-x messages` 打开非模态弹层（P2），Lua 可读。
+- **历史**：环形缓冲 100 条；`M-x messages` 打开非模态弹层，显示最新 20 条
+  （标题 `Messages (N)`，截断时 `Messages (20 of N)`），每行
+  `级别标记 + 文本 ×N + [source]`；空历史显示 `No messages`。Lua 可读。
 
 ## 5. Lua API（P1 起）
 
@@ -117,11 +119,13 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 - 可注入时钟：`Notifications::tick(now, paused)` 由调用方推进，测试确定性。
 - 覆盖：默认时长、粘性错误、暂停/恢复、去重计数与计时重置、优先级抢占与回队、
   限流合并、历史环形缓冲、Lua 参数校验、Esc 关闭顺序。
+- `M-x messages` 卡片：行序（新→旧）、级别标记、×N、`[source]`、20 条上限与标题、
+  空历史、非模态不抢键盘（打字仍进文档）、Esc 关闭。
 
 ## 9. 分期
 
 - **P1**：`Notifications` 核心 + Toast 渲染 + 暂停 + Esc + 去重/限流 + 历史缓冲 + Lua post/dismiss/history + 迁移 `show_status_notice` 与关键错误点 + 测试。
 - **P2**：Popup —— 模态卡片与非模态详情卡已实现（队列、Esc 提升、主题键、
   Toast 点击打开详情、Esc/点击关闭；提升会等待仍在输入的 prompt/M-x/选择器，
-  非模态卡在这些表面之前让位而不是覆盖）；`M-x messages` 历史弹层、动作键仍待实现。
+  非模态卡在这些表面之前让位而不是覆盖）、`M-x messages` 历史弹层；动作键仍待实现。
 - **P3**：Progress 消息化（Saving/Pasting/Cutting 收敛到同一模型）、主题键完善。

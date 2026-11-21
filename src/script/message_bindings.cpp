@@ -105,8 +105,8 @@ void Message_bindings::bind_all(sol::state &lua) {
     sol::table out = lua.create_table();
     if (app == nullptr)
       return out;
-    const std::size_t count =
-        static_cast<std::size_t>(limit && *limit > 0 ? *limit : 20);
+    const std::size_t count = static_cast<std::size_t>(
+        limit && *limit > 0 ? *limit : app::kHistory_view);
     std::size_t index = 1;
     for (const app::Message &message : app->notifications().history()) {
       if (index > count)

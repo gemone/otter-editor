@@ -197,30 +197,6 @@ constexpr float kOverlayWidth = 560.0f;
 constexpr float kOverlayTop = 12.0f;
 constexpr float kOverlayPad = 12.0f;
 
-// The message lane's one-line label: a severity marker, the text and the
-// dedup count. Kept pure so the tests can reason about what is shown.
-std::string message_label(const Message &message) {
-  std::string label;
-  switch (message.severity) {
-  case Severity::success:
-    label = "\xE2\x9C\x93 "; // U+2713 check
-    break;
-  case Severity::info:
-    label = "\xE2\x93\x98 "; // U+24D8 circled i
-    break;
-  case Severity::warn:
-    label = "\xE2\x9A\xA0 "; // U+26A0 warning
-    break;
-  case Severity::error:
-    label = "\xE2\x9C\x95 "; // U+2715 multiplication x
-    break;
-  }
-  label += message.text;
-  if (message.count > 1)
-    label += " \xC3\x97" + std::to_string(message.count); // ×N
-  return label;
-}
-
 render::Color message_color(Severity severity) {
   switch (severity) {
   case Severity::success:
@@ -5828,6 +5804,14 @@ void App::setup_keymap() {
                 // declines), so a destructive default still needs y.
                 if (!popups_.empty())
                   popup_dismiss(popups_.front().default_yes);
+              });
+  // The history card is a read-only view: one non-modal popup, no key
+  // binding of its own (M-x only), so it never competes for the keyboard.
+  add_command("messages", "Messages: show the recent message history", "app",
+              [this] {
+                Messages_card card = history_card(notifications_.history());
+                open_nonmodal_popup(std::move(card.title),
+                                    std::move(card.body));
               });
 
   // -- state skeleton: only mx is engine-owned (the echo line mechanism).

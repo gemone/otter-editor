@@ -80,10 +80,16 @@ Message {
   未作答的卡片永不触发动作。动作回调必须不抛异常（与所有命令处理器同一契约）。
 - 同时最多一个 Popup；其余排队，前一个关闭后出现。
 
-### c) Progress —— 粘性进度（P1 接入状态行）
+### c) Progress —— 粘性进度（P1 接入状态行，P3 收敛）
 
-- `progress` 消息固定在状态行左侧（现 Saving/Pasting/Cutting 的位置语义）。
-- 完成后**转化**为该事件的 Toast（`Saved` / `Pasted 2.1 GiB`），而非无声消失。
+- 进度**不进消息队列**（§1）：Saving / Cutting / Redoing|Undoing / Pasting
+  四个徽标固定在状态行左侧，由 `app/progress.h` 的纯采样器
+  `progress_badges` 统一给出文本与顺序。绘制、Lua 状态行槽位的宽度预留与
+  测试共用这一个来源，字符串与顺序不会漂移。
+- 完成的正面信号是一个 Toast（而非无声消失）：保存成功 `Saved`；若同一次
+  完成已经发出撤销历史警告，则只保留那条警告。渐进粘贴在第一个可见帧捕获
+  待插入总量，≥ 1 MiB 时在排空后发 `Pasted <N> MiB`；小粘贴不发。
+- 延后：Progress-as-Message（把进度放进消息队列）、cut / replay 的完成 Toast。
 
 ## 4. 行为细节
 
@@ -114,11 +120,14 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 
 ## 6. 主题键
 
-- `message.info` / `message.success` / `message.warn` / `message.error`（文字与图标色；P1 目前用固定色，主题化在 P3）
+- `message.info` / `message.success` / `message.warn` / `message.error`
+  （文字与图标色；P3 起生效：Toast 与 Popup 标题共用）
 - `message.popup.bg` / `message.popup.border`（模态卡片底色与边框）
-- `message.progress`（进度行底色，P1 可选）
+- `message.progress`（状态行进度徽标色；P3 起生效）
 
 默认：info 灰、success 绿、warn 琥珀（沿用现 `kNoticeFg`）、error 红。
+五个 message.* 键都已写进 `themes/dark.json`，取值就是今天的像素；缺省的键
+回退到编译期常量（`ui::resolve_color` 契约），所以旧主题观感不变。
 
 ## 7. 迁移
 
@@ -140,6 +149,11 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 - 动作卡：模态归属 `popup` 状态、`1/2/3` 各只运行一次、Esc 不运行、Enter/y 运行槽位 1、
   越界槽位空操作、第 4 个动作被截断、排队提升、M-x 活跃时延后而不是顶替、
   行/提示字节固定、保存失败的重试（只在 `start_save` 接受时才关掉该错误消息）。
+- Progress（P3）：`progress_badges` 纯函数——空读数、各任务单独、save+cut+paste
+  的顺序、Redoing/Undoing 措辞、1 MiB 边界（含与不含 `N MiB queued`）；保存完成
+  发 `Saved`，小粘贴（观测不到渐进任务）不发 Toast。
+- 主题（P3）：`themes/dark.json` 携带五个 message.* 键；`resolve_color` 覆盖命中
+  与缺省回退。
 
 ## 9. 分期
 
@@ -149,4 +163,7 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
   非模态卡在这些表面之前让位而不是覆盖）、`M-x messages` 历史弹层；
   **动作键已实现**（模态卡片固定槽 1..3、仅 C++ 回调；首个调用点是异步保存失败的重试）。
   延后：Lua 动作回调、选择行导航、>3 个动作、动态键、Toast 上的动作、Progress 动作。
-- **P3**：Progress 消息化（Saving/Pasting/Cutting 收敛到同一模型）、主题键完善。
+- **P3**：Progress 收敛——`progress_badges` 采样器（状态行的文本与顺序单点化，
+  徽标文本字节不变）+ 完成 Toast（`Saved`、`Pasted <N> MiB`）+ 五个 message.*
+  主题键（`themes/dark.json`，缺省回退到编译期常量）。
+  延后：Progress-as-Message（进度进队列）、cut / replay 的完成 Toast、Toast 上的动作。

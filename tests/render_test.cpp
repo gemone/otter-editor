@@ -8,6 +8,7 @@
 #include "render/segment.h"
 #include "render/style.h"
 #include "render/theme.h"
+#include "ui/metrics.h"
 
 #include <filesystem>
 #include <fstream>
@@ -215,8 +216,37 @@ TEST_CASE("theme: shipped dark.json carries the icon and chrome styles") {
   for (const std::string_view style :
        {"icon.dir", "icon.source", "icon.doc", "icon.config", "icon.image",
         "icon.binary", "icon.unknown", "line.number", "line.number.current",
-        "tree.text", "tree.selection", "panel.separator"})
+        "tree.text", "tree.selection", "panel.separator", "message.info",
+        "message.success", "message.warn", "message.error",
+        "message.progress"})
     CHECK(theme.styles.count(std::string(style)) == 1);
+}
+
+TEST_CASE("theme: message.* resolves by key and falls back when omitted") {
+  // The App resolves the toast/notice colours through ui::resolve_color with
+  // the pre-theme palette as the fallback; this is the same contract.
+  ThemeDef theme;
+  theme.styles = {
+      {"message.success", {1, 2, 3, 255}},
+      {"message.warn", {4, 5, 6, 255}},
+  };
+  Applied_theme applied;
+  apply_theme(theme, applied);
+  const Color fallback{9, 9, 9, 255};
+  const Color success =
+      otter::ui::resolve_color(&applied.styles, "message.success", fallback);
+  CHECK(success.r == 1);
+  CHECK(success.g == 2);
+  CHECK(success.b == 3);
+  const Color warn =
+      otter::ui::resolve_color(&applied.styles, "message.warn", fallback);
+  CHECK(warn.r == 4);
+  // An omitted key keeps the compiled constant (an old theme's pixels).
+  const Color error =
+      otter::ui::resolve_color(&applied.styles, "message.error", fallback);
+  CHECK(error.r == 9);
+  CHECK(error.g == 9);
+  CHECK(error.b == 9);
 }
 
 TEST_CASE("theme: JSON load and apply") {

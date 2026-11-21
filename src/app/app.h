@@ -731,6 +731,18 @@ private:
   bool emit_script_hook(std::string_view name);
   bool emit_script_hook(std::string_view name, const std::string &arg);
   void draw();
+  // The live job badges, in draw order (save, cut, replay, paste). One
+  // sampler feeds the status lane and its Lua-slot width reservation, so the
+  // two can never disagree (docs/notifications.md §1: progress is status
+  // text, never a queued message).
+  std::vector<std::string> sample_progress() const;
+  // A progressive paste drains between frames: the first frame it is
+  // visible captures the backlog, the first frame after it drains posts the
+  // completion toast (a small paste shows no badge and posts none).
+  void track_paste_completion();
+  // Severity colours resolve the message.* theme keys, falling back to the
+  // pre-theme palette (docs/notifications.md §6).
+  render::Color message_color(Severity severity) const;
   void update_geometry();
   // Height of the band that must reserve space above the status bar instead
   // of covering the editor. Only the fuzzy popup has one: the prompt line
@@ -800,6 +812,9 @@ private:
   // run live. last_key_/pending_seq_ capture the full chord for the
   // queued entry so the replay reproduces it.
   std::deque<std::variant<key::Key, std::string>> paste_queue_;
+  // Backlog captured on the first frame a progressive paste was visible
+  // (0 = not tracking); draining it posts one completion toast.
+  std::uint64_t paste_total_pending_ = 0;
   // Bulk paste redraw throttle: every slice marks dirty, but the software
   // rasterizer cannot afford a full window at that rate — the badge and
   // the view update at ~10 fps while the queue gets the freed time.
@@ -905,7 +920,9 @@ private:
   int save_percent() const;
   // A successful write: anchor the journal, or persist a RAM journal that
   // was deferred because a streamed file could not be hashed at open.
-  void finish_save_history(const history::Save_anchor &anchor,
+  // True when a failed attach already posted the completion's undo-history
+  // warning (the plain "Saved" toast then stays silent).
+  bool finish_save_history(const history::Save_anchor &anchor,
                            std::optional<std::uint64_t> token);
   void note_history_error(const std::optional<history::Error> &error);
   // Remove a Windows aside file once the old mapping has been released.

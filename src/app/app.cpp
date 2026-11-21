@@ -1,4 +1,5 @@
 #include "app/app.h"
+#include "app/progress.h"
 #include "document/property.h"
 #include "editor/wrap.h"
 #include "file/operations.h"
@@ -212,19 +213,6 @@ constexpr float kOverlayWidth = 560.0f;
 constexpr float kOverlayTop = 12.0f;
 constexpr float kOverlayPad = 12.0f;
 
-render::Color message_color(Severity severity) {
-  switch (severity) {
-  case Severity::success:
-    return kMessage_success;
-  case Severity::error:
-    return kMessage_error;
-  case Severity::warn:
-    return kNoticeFg;
-  case Severity::info:
-    return kStatusFg;
-  }
-  return kStatusFg;
-}
 // The status line's "working" notice for the n/N window sweep (progress is
 // appended where the sweep reports a percentage).
 constexpr std::string_view kSearching_notice =
@@ -326,6 +314,24 @@ std::string watch_key(const std::filesystem::path &path) {
 }
 
 } // namespace
+
+render::Color App::message_color(Severity severity) const {
+  // Severity colours are theme keys (docs/notifications.md §6); a theme that
+  // omits one keeps the palette's exact pixels.
+  switch (severity) {
+  case Severity::success:
+    return ui::resolve_color(&applied_theme_.styles, "message.success",
+                             kMessage_success);
+  case Severity::error:
+    return ui::resolve_color(&applied_theme_.styles, "message.error",
+                             kMessage_error);
+  case Severity::warn:
+    return ui::resolve_color(&applied_theme_.styles, "message.warn", kNoticeFg);
+  case Severity::info:
+    break; // info is the fallback colour (and the unreachable default)
+  }
+  return ui::resolve_color(&applied_theme_.styles, "message.info", kStatusFg);
+}
 
 App::App() {
   // The workspace (and, through it, the file tree root): OTTER_ROOT when set
@@ -786,6 +792,10 @@ int App::run() {
           dirty = true;
         }
       }
+      // A progressive paste drains inside those slices: sample it every
+      // iteration so the completion toast cannot miss a job that ends
+      // between two (throttled) redraws.
+      track_paste_completion();
       // A visibility toggle inside the drained events changed the layout after
       // this iteration's update_geometry: recompute before painting.
       if (!quit_requested_ && layout_dirty_) {
@@ -2357,6 +2367,40 @@ void App::debug_memory_dump(const char *when) const {
             rss_kb / 1024.0, editor_.debug_memory().c_str());
 }
 
+std::vector<std::string> App::sample_progress() const {
+  Progress_readings readings;
+  readings.saving = save_ != nullptr;
+  readings.save_percent = save_percent();
+  readings.cutting = editor_.has_pending_edit_job();
+  readings.cut_percent = editor_.pending_edit_percent();
+  readings.replaying = editor_.history_replay_active();
+  readings.replay_redo = editor_.history_replay_redo();
+  readings.replay_percent = editor_.history_replay_percent();
+  readings.pasting = editor_.paste_active();
+  readings.paste_percent = editor_.paste_percent();
+  readings.paste_pending = editor_.paste_pending();
+  return otter::app::progress_badges(readings);
+}
+
+void App::track_paste_completion() {
+  if (editor_.paste_active()) {
+    // First visible frame of the job: capture the backlog it started with
+    // (0 doubles as the not-tracking marker; an active paste is never
+    // drained, so its pending count is always non-zero).
+    if (paste_total_pending_ == 0)
+      paste_total_pending_ = editor_.paste_pending();
+    return;
+  }
+  if (paste_total_pending_ == 0)
+    return; // no paste was ever visible between frames
+  const std::uint64_t total = paste_total_pending_;
+  paste_total_pending_ = 0;
+  // The badge vanishing is the signal for a small paste; a large one gets
+  // the positive toast the docs promise (docs/notifications.md §3c).
+  if (total >= kProgressive_paste_min)
+    post_message(Severity::success, "Pasted " + format_mib(total));
+}
+
 bool App::service_save() {
   if (!save_)
     return false;
@@ -2397,6 +2441,7 @@ bool App::service_save() {
                                     }}},
                       Severity::error);
   } else {
+    bool history_warned = false;
     if (!outcome->written->empty())
       deferred_unlink_ = *outcome->written; // Windows: old file moved aside
     if (save_as) {
@@ -2429,6 +2474,7 @@ bool App::service_save() {
           log_.warning("save-as: " + history::message(moved.error()));
           post_message(Severity::warn,
                        "Saved — undo history did not move to the new path");
+          history_warned = true;
           history_deferred_dir_ = undo_dir; // retry on the next save
         } else {
           history_deferred_dir_.clear();
@@ -2439,8 +2485,14 @@ bool App::service_save() {
       }
     } else {
       status_notice_.clear();
-      finish_save_history(anchor, token);
+      history_warned = finish_save_history(anchor, token);
     }
+    // Completion signal: a plain save's badge vanishing is otherwise the
+    // only feedback, so success names the outcome. The undo-history warning
+    // (if the same completion posted one) already says the bytes landed, so
+    // it stands alone.
+    if (!history_warned)
+      post_message(Severity::success, "Saved");
     update_title();
     // (B2) The save hooks (path argument), once the write landed and the
     // history anchor settled — save and save-as both pass here.
@@ -2491,7 +2543,7 @@ int App::save_percent() const {
   return static_cast<int>(done * 100 / save_->total);
 }
 
-void App::finish_save_history(const history::Save_anchor &anchor,
+bool App::finish_save_history(const history::Save_anchor &anchor,
                               std::optional<std::uint64_t> token) {
   if (!history_deferred_dir_.empty()) {
     if (auto attached =
@@ -2501,12 +2553,13 @@ void App::finish_save_history(const history::Save_anchor &anchor,
                    history::message(attached.error()));
       post_message(Severity::warn,
                    "Saved — undo history did not attach to this path");
-      return; // retried on the next save
+      return true; // retried on the next save
     }
     history_deferred_dir_.clear();
-    return;
+    return false;
   }
   editor_.mark_saved(anchor, token);
+  return false;
 }
 
 void App::note_history_error(const std::optional<history::Error> &error) {
@@ -2802,8 +2855,8 @@ void App::draw() {
   }
 
   // status bar: the statusline slot owns the whole line while it answers
-  // (ruling 9); otherwise the built-ins draw. Saving N% and the notice
-  // ALWAYS overlay, no matter which segment drew the left side.
+  // (ruling 9); otherwise the built-ins draw. The progress badges and the
+  // notice ALWAYS overlay, no matter which segment drew the left side.
   backend_->draw_rect(0.0f, layout_.status_top,
                       static_cast<float>(window_->size().first), kStatusHeight,
                       kPanelBg);
@@ -2830,16 +2883,22 @@ void App::draw() {
   float left = kMargin;
   float total_w = 0.0f;
   constexpr float kNoticePadding = 16.0f;
+  // Live job progress (save, cut, replay, paste): one sampler owns the
+  // strings and their order; the lane and the slot's width reservation both
+  // read this vector so the two cannot drift apart.
+  const std::vector<std::string> badges = sample_progress();
+  const render::Color progress_fg =
+      ui::resolve_color(&applied_theme_.styles, "message.progress", kStatusFg);
   if (!statusline.empty()) {
     // The slot owns the line, but the mandatory overlays keep their room
-    // (ruling 9): a whole-window Lua bar must not push "Saving... N%" or
-    // the notice off-window. Fit the string to the space the overlays
-    // reserve (their worst-case widths plus the gaps they travel with);
+    // (ruling 9): a whole-window Lua bar must not push the progress badges
+    // or the notice off-window. Fit the string to the space the overlays
+    // reserve (the text drawn this frame plus the gaps they travel with);
     // nothing surviving the fit falls back to the built-in segments, the
     // same single-frame fallback an errored slot takes.
     float reserved = 0.0f;
-    if (save_)
-      reserved += backend_->measure_text("Saving... 100%") + 24.0f;
+    for (const std::string &badge : badges)
+      reserved += backend_->measure_text(badge) + 24.0f;
     if (!status_notice().empty())
       reserved += 2.0f * kNoticePadding + backend_->measure_text("...") + 24.0f;
     statusline = fit_status_text(
@@ -2871,37 +2930,12 @@ void App::draw() {
     backend_->draw_text(window_width - kMargin - total_w, status_y, total,
                         kStatusFg);
   }
-  // a background save owns no dialog: progress lives inline
-  if (save_) {
-    const std::string saving =
-        "Saving... " + std::to_string(save_percent()) + "%";
-    backend_->draw_text(left, status_y, saving, kStatusFg);
-    left += backend_->measure_text(saving) + 24.0f;
-  }
-  // a huge cut/delete streaming in the background rides the same slot
-  if (editor_.has_pending_edit_job()) {
-    const std::string cutting =
-        "Cutting... " + std::to_string(editor_.pending_edit_percent()) + "%";
-    backend_->draw_text(left, status_y, cutting, kStatusFg);
-    left += backend_->measure_text(cutting) + 24.0f;
-  }
-  if (editor_.history_replay_active()) {
-    const std::string replay =
-        std::string(editor_.history_replay_redo() ? "Redoing... "
-                                                  : "Undoing... ") +
-        std::to_string(editor_.history_replay_percent()) + "%";
-    backend_->draw_text(left, status_y, replay, kStatusFg);
-    left += backend_->measure_text(replay) + 24.0f;
-  }
-  if (editor_.paste_active()) {
-    // the queue prompt: progress plus the backlog still to insert
-    const std::uint64_t pending = editor_.paste_pending();
-    std::string pasting =
-        "Pasting... " + std::to_string(editor_.paste_percent()) + "%";
-    if (pending >= (1u << 20))
-      pasting += " (" + std::to_string(pending >> 20) + " MiB queued)";
-    backend_->draw_text(left, status_y, pasting, kStatusFg);
-    left += backend_->measure_text(pasting) + 24.0f;
+  // The job badges, in the sampler's order (save, cut, replay, paste): a
+  // background save owns no dialog, a huge cut/delete streams through the
+  // same slot, and a replay names its direction.
+  for (const std::string &badge : badges) {
+    backend_->draw_text(left, status_y, badge, progress_fg);
+    left += backend_->measure_text(badge) + 24.0f;
   }
   // The message lane: a toast (one-off event, with its severity marker and
   // dedup count) owns the free span while it is visible; otherwise the live

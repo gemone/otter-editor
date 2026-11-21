@@ -12,12 +12,15 @@
 #include <doctest/doctest.h>
 
 #include "app/app.h"
+#include "app/progress.h"
 #include "app_helper.h"
 #include "document/document.h"
 #include "env_helper.h"
 #include "file/file.h"
+#include "history/paths.h"
 #include "key/key.h"
 #include "key_helpers.h"
+#include "platform/file_lock.h"
 #include "platform/uri.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
@@ -242,6 +245,63 @@ void check_files_split(const otter::ui::Rect &files,
 }
 
 } // namespace
+
+// -- progress badges (pure sampler) -----------------------------------------
+
+TEST_CASE("progress badges: each job alone, and the 1 MiB paste suffix") {
+  using otter::app::Progress_readings;
+  CHECK(otter::app::progress_badges(Progress_readings{}).empty());
+
+  Progress_readings r;
+  r.saving = true;
+  r.save_percent = 7;
+  CHECK(otter::app::progress_badges(r) ==
+        std::vector<std::string>{"Saving... 7%"});
+  r = {};
+  r.cutting = true;
+  r.cut_percent = 100;
+  CHECK(otter::app::progress_badges(r) ==
+        std::vector<std::string>{"Cutting... 100%"});
+  r = {};
+  r.replaying = true;
+  r.replay_percent = 42;
+  CHECK(otter::app::progress_badges(r) ==
+        std::vector<std::string>{"Undoing... 42%"});
+  r.replay_redo = true;
+  CHECK(otter::app::progress_badges(r) ==
+        std::vector<std::string>{"Redoing... 42%"});
+
+  // The backlog suffix appears exactly at 1 MiB (bytes, not decimals).
+  r = {};
+  r.pasting = true;
+  r.paste_percent = 3;
+  r.paste_pending = (1u << 20) - 1;
+  CHECK(otter::app::progress_badges(r) ==
+        std::vector<std::string>{"Pasting... 3%"});
+  r.paste_pending = 1u << 20;
+  CHECK(otter::app::progress_badges(r) ==
+        std::vector<std::string>{"Pasting... 3% (1 MiB queued)"});
+  r.paste_pending = 3u << 20;
+  CHECK(otter::app::progress_badges(r) ==
+        std::vector<std::string>{"Pasting... 3% (3 MiB queued)"});
+}
+
+TEST_CASE("progress badges: the draw order is save, cut, replay, paste") {
+  otter::app::Progress_readings r;
+  r.saving = true;
+  r.save_percent = 10;
+  r.cutting = true;
+  r.cut_percent = 20;
+  r.replaying = true;
+  r.replay_percent = 30;
+  r.pasting = true;
+  r.paste_percent = 40;
+  r.paste_pending = 2u << 20;
+  CHECK(otter::app::progress_badges(r) ==
+        std::vector<std::string>{"Saving... 10%", "Cutting... 20%",
+                                 "Undoing... 30%",
+                                 "Pasting... 40% (2 MiB queued)"});
+}
 
 TEST_CASE("typed input drives the document through the event loop") {
   REQUIRE(g_dummy_env);
@@ -836,8 +896,12 @@ TEST_CASE("a failed save offers a retry action that dismisses the error and "
   done = true;
   retry.join();
 
-  // The retry dismissed the sticky failure it answered...
-  CHECK(app.notifications().current() == nullptr);
+  // The retry dismissed the sticky failure it answered; the completed write
+  // then posted its own success toast.
+  const otter::app::Message *toast = app.notifications().current();
+  REQUIRE(toast != nullptr);
+  CHECK(toast->text == "Saved");
+  CHECK(toast->severity == otter::app::Severity::success);
   // ...and the card is gone (answering closes it).
   CHECK(app.popup_count() == 0);
   // The retried write landed the snapshot.
@@ -6412,6 +6476,87 @@ TEST_CASE("a message shows in the status lane and expires on its own") {
   done = true;
   quitter.join();
   CHECK(app.status_notice().empty());
+}
+
+TEST_CASE("a completed save posts one Saved toast") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_saved_toast.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_text_input("X"); // dirty
+  push_save();
+  push_quit_cmd(); // the close guard waits for the write
+  REQUIRE(app.run() == 0);
+
+  // The badge vanishing is otherwise the only feedback: success names it.
+  const otter::app::Message *toast = app.notifications().current();
+  REQUIRE(toast != nullptr);
+  CHECK(toast->text == "Saved");
+  CHECK(toast->severity == otter::app::Severity::success);
+  CHECK(app.notifications().history().size() == 1); // exactly one post
+}
+
+TEST_CASE("a save whose undo-history attach fails warns instead of Saved") {
+  REQUIRE(g_dummy_env);
+  const std::string path =
+      otter::test::temp_path("otter_saved_history_warn.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "streamed body\n";
+  }
+  // A streamed open with no journal defers its undo journal to the first
+  // save; another owner holding the target directory's lock makes that
+  // attach fail, so the completion must keep the warning and drop "Saved".
+  const std::string undo_dir = otter::history::undo_dir_for(path);
+  REQUIRE_FALSE(undo_dir.empty());
+  REQUIRE(std::filesystem::create_directories(undo_dir));
+  otter::platform::File_lock owner;
+  REQUIRE(owner.try_acquire(std::filesystem::path(undo_dir) / "lock")
+              .has_value());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_stream_threshold(0); // stream even this tiny fixture
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_text_input("X"); // dirty
+  push_save();
+  push_quit_cmd(); // the bytes still land; only the history attach fails
+  REQUIRE(app.run() == 0);
+
+  const otter::app::Message *toast = app.notifications().current();
+  REQUIRE(toast != nullptr);
+  CHECK(toast->text == "Saved — undo history did not attach to this path");
+  CHECK(toast->severity == otter::app::Severity::warn);
+  CHECK(app.notifications().history().size() == 1); // no second "Saved"
+}
+
+TEST_CASE("a small paste posts no completion toast") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_paste_no_toast.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "foo bar\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_mouse_button(35.0f, 45.0f, 2); // double-click "foo"
+  push_cut();
+  push_paste(); // under 1 MiB: the register path never goes progressive
+  push_save();  // the cut+paste pair still marks the buffer dirty
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(full_text(app.document()) == "foo bar\n"); // the cut+paste round trip
+  // The save toasted; the paste itself posted nothing (a small register
+  // never becomes a progressive job, so no "Pasted ..." completion).
+  REQUIRE(app.notifications().history().size() == 1);
+  CHECK(app.notifications().history().front().text == "Saved");
 }
 
 TEST_CASE("Esc dismisses a sticky message") {

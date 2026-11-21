@@ -23,13 +23,16 @@ Message {
   text          // 单行摘要
   detail        // 可选，多行（错误详情、路径列表）
   source        // 可选，模块名（"lua"、"file"、"lsp"…）
-  actions       // 可选，[{key, label}]，P2
   duration_ms   // 0 = 粘性；否则默认值见下
   remaining_ms  // 倒计时（暂停时不减）
   count         // 去重计数（×N）
   progress      // 可选，0..100（Progress 形态）
 }
 ```
+
+动作**不属于 Message**，而是 Popup 卡片的固定槽位（`Popup_action{label, run}`，见 §3b）：
+消息可以只存在于历史/Toast 中，动作则需要一个明确决策，只能由持有键盘的模态卡片提供；
+且动作目前只允许 C++ 回调，避免 `sol::function` 跨 Lua reload 存活（§5）。
 
 ### 默认时长
 
@@ -65,6 +68,16 @@ Message {
 - 标题 + 正文（可多行）+ 动作行，顶部居中，风格同 M-x 调色板。
 - **模态**：确认框、数据丢失警告——抢焦点，Esc/Enter 关闭；用于替代现有 `confirm_`（y/n 语义保留）。
 - **非模态**：错误详情、长信息——不抢焦点，可继续编辑；Esc 关闭，点击关闭。
+- **动作卡 ⇒ 模态**：动作需要一个明确决策，非模态卡不拥有键盘，所以带动作的卡片必定模态。
+  最多 3 个固定槽位，渲染为 `[1] 标签` … `[3] 标签`；`1..3` 在 `popup` 状态下绑定到
+  `popup_action_1..3`（与其它默认键一样可重绑），Enter/`popup_yes` 运行槽位 1，
+  Esc/`popup_no` 关闭且不运行任何动作；越界数字是空操作（卡片保留）。
+  提示行是 `Enter: <标签1>  Esc dismiss`（无动作的确认卡仍是 `[Y/n] Esc cancels`）。
+  第 4 个及之后的动作入队时被丢弃并写日志。
+- 动作卡**不抢占**仍在输入的 prompt/M-x/选择器：它排队，等该表面关闭后由既有提升路径接管
+  （异步保存失败不能打断半行命令）。
+- 动作在卡片出队之后运行且只运行一次；`discard_popups` 与状态 `on_exit` 只走 `no`，
+  未作答的卡片永不触发动作。动作回调必须不抛异常（与所有命令处理器同一契约）。
 - 同时最多一个 Popup；其余排队，前一个关闭后出现。
 
 ### c) Progress —— 粘性进度（P1 接入状态行）
@@ -96,6 +109,9 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 
 校验：severity 必须是四个字符串之一；duration 0..30000；非法值返回 false 并写 warning（与 `otter.search.*` 一致）。
 
+动作回调**暂无 Lua 入口**：`sol::function` 放进卡片队列会跨 reload/rollback 存活（回滚只清扫注册表），
+需要带 generation 标记的动作注册表之后再开放；当前动作只由 C++ 调用点提供。
+
 ## 6. 主题键
 
 - `message.info` / `message.success` / `message.warn` / `message.error`（文字与图标色；P1 目前用固定色，主题化在 P3）
@@ -121,11 +137,16 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
   限流合并、历史环形缓冲、Lua 参数校验、Esc 关闭顺序。
 - `M-x messages` 卡片：行序（新→旧）、级别标记、×N、`[source]`、20 条上限与标题、
   空历史、非模态不抢键盘（打字仍进文档）、Esc 关闭。
+- 动作卡：模态归属 `popup` 状态、`1/2/3` 各只运行一次、Esc 不运行、Enter/y 运行槽位 1、
+  越界槽位空操作、第 4 个动作被截断、排队提升、M-x 活跃时延后而不是顶替、
+  行/提示字节固定、保存失败的重试（只在 `start_save` 接受时才关掉该错误消息）。
 
 ## 9. 分期
 
 - **P1**：`Notifications` 核心 + Toast 渲染 + 暂停 + Esc + 去重/限流 + 历史缓冲 + Lua post/dismiss/history + 迁移 `show_status_notice` 与关键错误点 + 测试。
 - **P2**：Popup —— 模态卡片与非模态详情卡已实现（队列、Esc 提升、主题键、
   Toast 点击打开详情、Esc/点击关闭；提升会等待仍在输入的 prompt/M-x/选择器，
-  非模态卡在这些表面之前让位而不是覆盖）、`M-x messages` 历史弹层；动作键仍待实现。
+  非模态卡在这些表面之前让位而不是覆盖）、`M-x messages` 历史弹层；
+  **动作键已实现**（模态卡片固定槽 1..3、仅 C++ 回调；首个调用点是异步保存失败的重试）。
+  延后：Lua 动作回调、选择行导航、>3 个动作、动态键、Toast 上的动作、Progress 动作。
 - **P3**：Progress 消息化（Saving/Pasting/Cutting 收敛到同一模型）、主题键完善。

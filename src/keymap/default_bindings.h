@@ -170,7 +170,8 @@ inline constexpr Default_binding k_default_bindings[] = {
     // ---- popup: y/Y accept, n/N decline, Enter takes the default -----------
     // [y/N] (the delete confirmation) needs an explicit y; Enter declines.
     // Esc/C-g also exit through the dispatcher's redirect early-exit; these
-    // rows only exist for a rebindable record.
+    // rows only exist for a rebindable record. An action card adds fixed
+    // slots: 1..3 run its actions (out-of-range digits are no-ops).
     {"popup", "y", "popup_yes"},
     {"popup", "Y", "popup_yes"},
     {"popup", "n", "popup_no"},
@@ -178,6 +179,9 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"popup", "<ret>", "popup_accept"},
     {"popup", "<esc>", "popup_no"},
     {"popup", "ctrl-g", "popup_no"},
+    {"popup", "1", "popup_action_1"},
+    {"popup", "2", "popup_action_2"},
+    {"popup", "3", "popup_action_3"},
 
     // ---- fuzzy: the echo-line vocabulary plus the result navigation --------
     // Esc/C-g also exit through the dispatcher's redirect early-exit; these

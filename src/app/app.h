@@ -89,6 +89,22 @@ inline constexpr float kStatusBarHeight = 24.0f;
 // the whole main column.
 ui::Layout_node make_default_panel_layout();
 
+// One fixed action slot on a modal card. Actions are C++-only: a sol::function
+// queued here would outlive a Lua reload/rollback (docs/notifications.md §5).
+struct Popup_action {
+  std::string label;
+  std::function<void()> run; // must not throw (like every command handler)
+};
+
+// Fixed slots per card; extras are dropped with a log line.
+inline constexpr std::size_t kPopupActionSlots = 3;
+
+// Pure byte-pinned helpers used to build a card's row and hint strings (and
+// by the tests). `popup_action_row(0, "Retry save") == "[1] Retry save"`.
+std::string popup_action_row(std::size_t slot, std::string_view label);
+// `popup_action_hint("Retry save") == "Enter: Retry save  Esc dismiss"`.
+std::string popup_action_hint(std::string_view label);
+
 class App {
   static const otter::log::Logger log_;
 
@@ -598,10 +614,11 @@ public:
                         Message_options{.duration_ms = 3000});
   }
   // Post through the centre with an explicit level (errors are sticky by
-  // default: a failed save must not vanish on its own).
-  void post_message(Severity severity, std::string text,
-                    Message_options options = {}) {
-    notifications_.post(severity, std::move(text), std::move(options));
+  // default: a failed save must not vanish on its own). Returns the message
+  // id so a caller can dismiss exactly this message later (e.g. a retry).
+  std::uint64_t post_message(Severity severity, std::string text,
+                             Message_options options = {}) {
+    return notifications_.post(severity, std::move(text), std::move(options));
   }
   // The visible message, else the live status text (tests assert operation
   // failures through this).
@@ -654,6 +671,19 @@ public:
   void open_modal_popup(std::string title, std::string body, bool default_yes,
                         std::function<void()> yes, std::function<void()> no,
                         Severity severity = Severity::info);
+  // Queue an ACTION card (always modal; up to kPopupActionSlots slots, extras
+  // dropped with a log line). Key semantics live in docs/notifications.md
+  // §3b; an action card queued behind a live prompt/M-x/picker waits for that
+  // surface instead of superseding it.
+  void open_action_popup(std::string title, std::string body,
+                         std::vector<Popup_action> actions,
+                         Severity severity = Severity::info);
+  // Run slot `index` (0-based) of the live card's actions. Out of range (or
+  // no live action) is a no-op: the card stays.
+  void popup_run_action(std::size_t index);
+  // Action slots on the live card (test seam: production input goes through
+  // popup_run_action).
+  std::size_t popup_action_count() const;
   // Queue a non-modal card (title + body). It joins the same queue but never
   // takes the keyboard: no state switch, no dimming, no IME/focus move. It
   // stays until Esc or a click dismisses it; a modal queued behind it waits
@@ -1124,9 +1154,19 @@ private:
     std::string body;
     Severity severity = Severity::info;
     bool modal = false;
+    // This card must not supersede a live prompt/M-x/picker (async failures
+    // must not kill a half-typed command line); it queues instead.
+    bool defer_while_redirect = false;
     bool default_yes = false; // Enter picks "yes"
     std::function<void()> yes;
     std::function<void()> no;
+    // Fixed action slots (action cards are always modal; an action card also
+    // stores slot 0 as `yes`). `no` never runs an action.
+    std::vector<Popup_action> actions;
+    // Presentation is built once at open, not per frame: one `[n] label` row
+    // per action and the modal hint line. The renderer only ellipsizes them.
+    std::vector<std::string> action_rows;
+    std::string hint;
   };
   std::optional<Prompt> prompt_;
   std::deque<Popup> popups_;
@@ -1208,6 +1248,12 @@ private:
   // most one popup is live). A non-modal front keeps the slot even when a
   // modal is queued behind it.
   void open_popup(Popup popup);
+  // Build a card's shared chrome (title/body/severity/modal).
+  Popup make_card(std::string title, std::string body, Severity severity,
+                  bool modal);
+  // Move the live (front) popup out of the queue and, if it owns the "popup"
+  // state, leave that state BEFORE its callback runs.
+  Popup take_front_popup();
   // Decline the live popup and drop it (used by the state's on_exit: the
   // registry has already left "popup").
   void dismiss_top_popup();

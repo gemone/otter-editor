@@ -44,6 +44,21 @@ namespace otter::app {
 
 const otter::log::Logger App::log_;
 
+std::string popup_action_row(std::size_t slot, std::string_view label) {
+  return "[" + std::to_string(slot + 1) + "] " + std::string(label);
+}
+
+std::string popup_action_hint(std::string_view label) {
+  return "Enter: " + std::string(label) + "  Esc dismiss";
+}
+
+namespace {
+// The confirm card's answer hint: the visible default plus the universal exit.
+std::string popup_confirm_hint(bool default_yes) {
+  return std::string(default_yes ? "[Y/n]" : "[y/N]") + "  Esc cancels";
+}
+} // namespace
+
 ui::Layout_node make_default_panel_layout() {
   // Editor 3 / output 1 inside the main column (75/25 of its height). Built
   // as a value and weighted so the whole column competes with the sidebar at
@@ -1187,6 +1202,15 @@ void App::open_prompt(Prompt prompt) {
 }
 
 void App::open_popup(Popup popup) {
+  // An ACTION card never supersedes a live prompt/M-x/picker: an async
+  // failure (the save retry is the first caller) must not kill a half-typed
+  // command line. It queues and the existing promote path takes over once
+  // the surface closes. A confirm card keeps the older supersede behavior.
+  if (popup.defer_while_redirect && echo_active()) {
+    popups_.push_back(std::move(popup));
+    popup_promote_pending_ = true;
+    return;
+  }
   // A non-modal card joins the same queue but never takes the keyboard: no
   // state switch, no focus/IME move. It draws as the front card until Esc or
   // a click dismisses it. A modal queued behind a non-modal front waits too:
@@ -1246,19 +1270,24 @@ void App::discard_popups() {
     dismiss_top_popup();
 }
 
-void App::popup_dismiss(bool accepted) {
-  if (popups_.empty())
-    return;
+App::Popup App::take_front_popup() {
   Popup outgoing = std::move(popups_.front());
   popups_.pop_front();
-  // Leave the state BEFORE the callback (the popup_yes contract): the
-  // data is already out, and the flag keeps the state's on_exit from
-  // declining the popup that is now at the front.
+  // Leave the state BEFORE the callback (the popup_yes contract): the data is
+  // already out, and the flag keeps the state's on_exit from declining the
+  // popup that is now at the front.
   if (outgoing.modal && states_.active_name() == "popup") {
     popup_dismissing_ = true;
     switch_state_back();
     popup_dismissing_ = false;
   }
+  return outgoing;
+}
+
+void App::popup_dismiss(bool accepted) {
+  if (popups_.empty())
+    return;
+  Popup outgoing = take_front_popup();
   if (accepted) {
     if (outgoing.yes)
       outgoing.yes();
@@ -1267,6 +1296,23 @@ void App::popup_dismiss(bool accepted) {
   }
   // A queued modal becomes live: the front is the only card to show/key now.
   promote_queued_popup();
+}
+
+void App::popup_run_action(std::size_t index) {
+  if (popups_.empty() || index >= popups_.front().actions.size())
+    return; // out of range (or no action at all): the card stays live
+  Popup outgoing = take_front_popup();
+  // Promote first so a queued card takes the keyboard even if the action
+  // opens another surface.
+  promote_queued_popup();
+  // Exactly once: the card is out of the deque before its callback runs.
+  std::function<void()> run = std::move(outgoing.actions[index].run);
+  if (run)
+    run();
+}
+
+std::size_t App::popup_action_count() const {
+  return popups_.empty() ? 0 : popups_.front().actions.size();
 }
 
 void App::promote_queued_popup() {
@@ -1294,27 +1340,57 @@ bool App::popup_modal_active() const {
   return !popups_.empty() && popups_.front().modal;
 }
 
-void App::open_modal_popup(std::string title, std::string body,
-                           bool default_yes, std::function<void()> yes,
-                           std::function<void()> no, Severity severity) {
+App::Popup App::make_card(std::string title, std::string body,
+                          Severity severity, bool modal) {
   Popup popup;
   popup.title = std::move(title);
   popup.body = std::move(body);
   popup.severity = severity;
-  popup.modal = true;
+  popup.modal = modal;
+  return popup;
+}
+
+void App::open_modal_popup(std::string title, std::string body,
+                           bool default_yes, std::function<void()> yes,
+                           std::function<void()> no, Severity severity) {
+  Popup popup = make_card(std::move(title), std::move(body), severity, true);
   popup.default_yes = default_yes;
   popup.yes = std::move(yes);
   popup.no = std::move(no);
+  popup.hint = popup_confirm_hint(default_yes);
+  open_popup(std::move(popup));
+}
+
+void App::open_action_popup(std::string title, std::string body,
+                            std::vector<Popup_action> actions,
+                            Severity severity) {
+  if (actions.size() > kPopupActionSlots) {
+    log_.warning("action card truncated from " +
+                 std::to_string(actions.size()) + " to " +
+                 std::to_string(kPopupActionSlots) + " actions");
+    actions.resize(kPopupActionSlots);
+  }
+  Popup popup = make_card(std::move(title), std::move(body), severity, true);
+  // Actions require a decision: an action card is always modal, and Enter
+  // answers "yes".
+  popup.default_yes = true;
+  // Enter/y are the "run the visible default" keys: store slot 0 as `yes` so
+  // the generic accept path needs no action special case.
+  if (!actions.empty())
+    popup.yes = actions.front().run;
+  popup.defer_while_redirect = true;
+  popup.actions = std::move(actions);
+  for (std::size_t i = 0; i < popup.actions.size(); ++i)
+    popup.action_rows.push_back(popup_action_row(i, popup.actions[i].label));
+  popup.hint = popup.actions.empty()
+                   ? popup_confirm_hint(popup.default_yes)
+                   : popup_action_hint(popup.actions.front().label);
   open_popup(std::move(popup));
 }
 
 void App::open_nonmodal_popup(std::string title, std::string body,
                               Severity severity) {
-  Popup popup;
-  popup.title = std::move(title);
-  popup.body = std::move(body);
-  popup.severity = severity;
-  popup.modal = false;
+  Popup popup = make_card(std::move(title), std::move(body), severity, false);
   open_popup(std::move(popup));
 }
 
@@ -2303,7 +2379,23 @@ bool App::service_save() {
   if (!outcome->written) {
     const std::string why = file::message(outcome->written.error());
     log_.error("save failed for " + path + ": " + why);
-    post_message(Severity::error, "Save failed — " + why);
+    // Keep the sticky error (the failure must not vanish on its own) and
+    // offer the retry on a modal card. The action must be non-throwing, like
+    // every command handler. Retry dismisses the failure it answers and
+    // re-runs the same save; Esc leaves the message alone.
+    const std::uint64_t message_id =
+        post_message(Severity::error, "Save failed — " + why);
+    open_action_popup("Save failed", why,
+                      {Popup_action{"Retry save",
+                                    [this, path, save_as, message_id] {
+                                      // Only a retry that actually starts
+                                      // consumes the failure it answers; a
+                                      // refused start (another save in
+                                      // flight) leaves the sticky error up.
+                                      if (start_save(path, save_as))
+                                        notifications_.dismiss(message_id);
+                                    }}},
+                      Severity::error);
   } else {
     if (!outcome->written->empty())
       deferred_unlink_ = *outcome->written; // Windows: old file moved aside
@@ -2864,7 +2956,14 @@ void App::draw() {
                         layout_.status_top, {0, 0, 0, 130});
   // Hit rects are per-frame: the card branch re-arms it below.
   popup_rect_ = {};
-  if (popup_modal_active())
+  // A modal card whose keyboard is still deferred to another redirect
+  // surface (only a background card queues that way) stays hidden: showing
+  // its keys while the prompt/M-x owns typing would promise a decision the
+  // keys cannot make. It appears when promotion happens.
+  const bool modal_card_waiting =
+      popup_modal_active() && popups_.front().defer_while_redirect &&
+      echo_active() && states_.active_name() != "popup";
+  if (popup_modal_active() && !modal_card_waiting)
     draw_popup(line_h);
   else if (fuzzy_)
     draw_fuzzy(line_h);
@@ -4431,8 +4530,10 @@ void App::draw_popup(float line_h) {
   }
   // The card must stay on screen: cap the body rows to what fits above the
   // status bar (a long body is clipped, not spilled over the editor). A
-  // modal card also reserves its action hint row; a non-modal one does not.
-  const float extra_rows = popup.modal ? 2.0f : 1.0f;
+  // modal card also reserves its action rows and hint row; a non-modal one
+  // does not.
+  const float action_rows = static_cast<float>(popup.action_rows.size());
+  const float extra_rows = (popup.modal ? 2.0f : 1.0f) + action_rows;
   const float max_h = std::max(0.0f, layout_.status_top - panel_y) - 14.0f;
   const auto max_rows = static_cast<std::size_t>(
       std::max(1.0f, max_h / line_h - extra_rows));
@@ -4469,16 +4570,22 @@ void App::draw_popup(float line_h) {
   for (std::size_t i = 0; i < body.size(); ++i)
     backend_->draw_text(text_x, body_y + static_cast<float>(i) * line_h,
                         fit_status_text(*backend_, body[i], text_w), kStatusFg);
-  // The action hint names the visible default ([Y/n] vs [y/N]) and the
-  // universal exit, mirroring the old status-row dialog hint. A non-modal
-  // card has no answer keys; it closes on Esc or a click.
-  if (popup.modal) {
-    const std::string hint =
-        std::string(popup.default_yes ? "[Y/n]" : "[y/N]") + "  Esc cancels";
+  // Action rows: one fixed slot per line ([1] label ...). They sit between
+  // the body and the hint so a long body is clipped, never the choices.
+  float row_y = body_y + static_cast<float>(body.size()) * line_h + 2.0f;
+  for (std::size_t i = 0; i < popup.action_rows.size(); ++i) {
     backend_->draw_text(
-        text_x, body_y + static_cast<float>(body.size()) * line_h + 2.0f,
-        fit_status_text(*backend_, hint, text_w), kLineNoFg);
+        text_x, row_y,
+        fit_status_text(*backend_, popup.action_rows[i], text_w), kStatusFg);
+    row_y += line_h;
   }
+  // The hint names the visible default ([Y/n] vs [y/N]) and the universal
+  // exit, or the Enter action for an action card. A non-modal card has no
+  // answer keys; it closes on Esc or a click.
+  if (popup.modal)
+    backend_->draw_text(text_x, row_y,
+                        fit_status_text(*backend_, popup.hint, text_w),
+                        kLineNoFg);
 }
 
 void App::draw_mx_panel(float line_h) {
@@ -5801,10 +5908,18 @@ void App::setup_keymap() {
   add_command("popup_accept", "Popup: choose the default answer", "app",
               [this] {
                 // Enter takes the visible default ([Y/n] accepts, [y/N]
-                // declines), so a destructive default still needs y.
+                // declines), so a destructive default still needs y. An
+                // action card's default is "yes": slot 1 runs.
                 if (!popups_.empty())
                   popup_dismiss(popups_.front().default_yes);
               });
+  // Fixed action slots on an action card. A digit with no matching action is
+  // a no-op (popup_run_action leaves the card live).
+  for (std::size_t slot = 0; slot < kPopupActionSlots; ++slot) {
+    const std::string n = std::to_string(slot + 1);
+    add_command("popup_action_" + n, "Popup: choose action " + n, "app",
+                [this, slot] { popup_run_action(slot); });
+  }
   // The history card is a read-only view: one non-modal popup, no key
   // binding of its own (M-x only), so it never competes for the keyboard.
   add_command("messages", "Messages: show the recent message history", "app",

@@ -792,6 +792,63 @@ TEST_CASE("a failed save keeps the document dirty and the file intact") {
       temp_left = true;
   CHECK_FALSE(temp_left);
 }
+
+TEST_CASE("a failed save offers a retry action that dismisses the error and "
+          "re-runs the save") {
+  REQUIRE(g_dummy_env);
+  if (::geteuid() == 0)
+    return; // root ignores the directory mode: the write cannot fail
+
+  const std::string dir = otter::test::temp_path("otter_save_retry_dir");
+  std::filesystem::create_directories(dir);
+  ::chmod(dir.c_str(), 0700); // reset a mode a previous run may have left
+  const std::string path = dir + "/file.txt";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "original\n";
+  }
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(::chmod(dir.c_str(), 0500) == 0); // the tmp file cannot be created
+  struct Restore {
+    std::string dir;
+    ~Restore() { ::chmod(dir.c_str(), 0700); }
+  } guard{dir};
+
+  otter::sdl::push_text_input("X"); // dirty
+  push_save();                      // C-x C-s: the write fails
+  // The failure is asynchronous: once the error is posted the action card
+  // joins the surface. Unlock the directory, answer it with "1" (Retry
+  // save), wait for the retried write, then quit (the buffer is clean now).
+  std::atomic<bool> done{false};
+  std::thread retry([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    ::chmod(dir.c_str(), 0700);
+    if (!done.load(std::memory_order_relaxed))
+      otter::sdl::push_raw_key('1');
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    if (!done.load(std::memory_order_relaxed))
+      push_quit_cmd();
+  });
+  REQUIRE(app.run() == 0);
+  done = true;
+  retry.join();
+
+  // The retry dismissed the sticky failure it answered...
+  CHECK(app.notifications().current() == nullptr);
+  // ...and the card is gone (answering closes it).
+  CHECK(app.popup_count() == 0);
+  // The retried write landed the snapshot.
+  CHECK_FALSE(app.document().modified());
+  std::string on_disk;
+  {
+    std::ifstream in(path, std::ios::binary);
+    std::getline(in, on_disk);
+  }
+  CHECK(on_disk == "Xoriginal");
+}
 #endif
 
 TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
@@ -4704,6 +4761,196 @@ TEST_CASE("a toast click opens its card while the tree has focus") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(app.popup_count() == 1); // the detail card is still reachable
+}
+
+TEST_CASE("action card: modal, owns the popup state, plain cards have none") {
+  REQUIRE(g_dummy_env);
+  App app;
+  app.open_action_popup("Save failed", "disk full", {{"Retry save", [] {}}},
+                        otter::app::Severity::error);
+  CHECK(app.popup_modal_active());
+  CHECK(app.states().active_name() == "popup");
+  CHECK(app.popup_action_count() == 1);
+  // Esc/decline drops the card without running an action.
+  app.popup_dismiss(false);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
+
+  // A confirm card keeps today's shape: modal, no action slots.
+  app.open_modal_popup("Confirm", "body", false, nullptr, nullptr);
+  CHECK(app.popup_modal_active());
+  CHECK(app.popup_action_count() == 0);
+  app.popup_dismiss(false);
+}
+
+TEST_CASE(
+    "action slots 1..3 run once and close; Esc runs none; Enter/y run 1") {
+  REQUIRE(g_dummy_env);
+  App app;
+  const auto named = [&](const char *n) {
+    const auto *cmd = app.commands().find_by_name(n);
+    REQUIRE(cmd != nullptr);
+    return cmd->id;
+  };
+  const auto *popup_state = app.states().find("popup");
+  REQUIRE(popup_state != nullptr);
+  CHECK(popup_state->keymap.lookup(otter::test::seq_of("1")).value() ==
+        named("popup_action_1"));
+  CHECK(popup_state->keymap.lookup(otter::test::seq_of("2")).value() ==
+        named("popup_action_2"));
+  CHECK(popup_state->keymap.lookup(otter::test::seq_of("3")).value() ==
+        named("popup_action_3"));
+
+  int runs[3] = {0, 0, 0};
+  const auto open = [&] {
+    app.open_action_popup("Pick", "body",
+                          {{"One", [&] { ++runs[0]; }},
+                           {"Two", [&] { ++runs[1]; }},
+                           {"Three", [&] { ++runs[2]; }}});
+    REQUIRE(app.popup_action_count() == 3);
+  };
+
+  // Each slot runs exactly once and the card closes (state left too).
+  for (std::size_t i = 0; i < 3; ++i) {
+    runs[0] = runs[1] = runs[2] = 0;
+    open();
+    app.popup_run_action(i);
+    CHECK(runs[i] == 1);
+    CHECK(runs[(i + 1) % 3] == 0);
+    CHECK(runs[(i + 2) % 3] == 0);
+    CHECK(app.popup_count() == 0);
+    CHECK(app.states().active_name().empty());
+  }
+
+  // Esc / popup_no runs no action.
+  runs[0] = runs[1] = runs[2] = 0;
+  open();
+  app.popup_dismiss(false);
+  CHECK(runs[0] == 0);
+  CHECK(runs[1] == 0);
+  CHECK(runs[2] == 0);
+  CHECK(app.popup_count() == 0);
+
+  // Enter (popup_accept) takes the action card's default: slot 1.
+  runs[0] = runs[1] = runs[2] = 0;
+  open();
+  REQUIRE(app.commands().execute(named("popup_accept")).has_value());
+  CHECK(runs[0] == 1);
+  CHECK(runs[1] == 0);
+  CHECK(runs[2] == 0);
+  CHECK(app.popup_count() == 0);
+
+  // y (popup_yes) is the same accept path.
+  runs[0] = runs[1] = runs[2] = 0;
+  open();
+  REQUIRE(app.commands().execute(named("popup_yes")).has_value());
+  CHECK(runs[0] == 1);
+  CHECK(app.popup_count() == 0);
+}
+
+TEST_CASE("an out-of-range action slot leaves the card live") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int runs = 0;
+  app.open_action_popup("Pick", "body", {{"Only", [&] { ++runs; }}});
+  app.popup_run_action(1); // no second slot
+  CHECK(runs == 0);
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.states().active_name() == "popup");
+
+  app.popup_run_action(0);
+  CHECK(runs == 1);
+  CHECK(app.popup_count() == 0);
+}
+
+TEST_CASE("a fourth action is dropped; only the first three slots exist") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int runs[4] = {0, 0, 0, 0};
+  app.open_action_popup("Pick", "body",
+                        {{"One", [&] { ++runs[0]; }},
+                         {"Two", [&] { ++runs[1]; }},
+                         {"Three", [&] { ++runs[2]; }},
+                         {"Four", [&] { ++runs[3]; }}});
+  CHECK(app.popup_action_count() == otter::app::kPopupActionSlots);
+  app.popup_run_action(3); // truncated: no such slot
+  CHECK(runs[3] == 0);
+  CHECK(app.popup_count() == 1);
+  app.popup_run_action(2);
+  CHECK(runs[2] == 1);
+  CHECK(runs[3] == 0);
+  CHECK(app.popup_count() == 0);
+}
+
+TEST_CASE("an action card queued behind a confirm promotes after dismissal") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int runs = 0;
+  app.open_modal_popup("Confirm", "body", false, nullptr, nullptr);
+  app.open_action_popup("Save failed", "why",
+                        {{"Retry save", [&] { ++runs; }}});
+  CHECK(app.popup_count() == 2);
+  CHECK(app.popup_action_count() == 0); // the confirm front has no actions
+
+  app.popup_dismiss(false); // answer the confirm; the action card promotes
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.states().active_name() == "popup");
+  CHECK(app.popup_action_count() == 1);
+
+  app.popup_run_action(0);
+  CHECK(runs == 1);
+  CHECK(app.popup_count() == 0);
+}
+
+TEST_CASE("an action card waits for a live M-x instead of superseding it") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int runs = 0;
+  std::string state_at_open;
+  bool card_queued = false;
+  // M-x needs the frame's backend to measure candidates, so the card is
+  // opened from a command bound inside the live palette (the real async
+  // failure path runs on the same UI thread mid-surface).
+  otter::command::Command action_cmd;
+  action_cmd.name = "test_action_card";
+  action_cmd.category = "test";
+  action_cmd.handler = [&]() -> otter::command::Result<void> {
+    state_at_open = app.states().active_name();
+    app.open_action_popup("Save failed", "why",
+                          {{"Retry save", [&] { ++runs; }}});
+    card_queued = app.states().active_name() == "mx" &&
+                  app.popup_count() == 1 && app.popup_modal_active();
+    return {};
+  };
+  auto id = app.commands().register_command(std::move(action_cmd));
+  REQUIRE(id.has_value());
+  auto *mx_state = app.states().find("mx");
+  REQUIRE(mx_state != nullptr);
+  REQUIRE(
+      mx_state->keymap.bind(otter::test::seq_of("ctrl-t"), *id).has_value());
+
+  push_alt_x();                      // opens M-x
+  otter::sdl::push_ctrl_key('t');    // queues the action card mid-palette
+  otter::sdl::push_key(Key::escape); // closes M-x
+  otter::sdl::push_raw_key('1');     // promotes the card, then runs slot 1
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(state_at_open == "mx");
+  CHECK(card_queued); // did not steal the palette
+  CHECK(runs == 1);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
+}
+
+TEST_CASE("action row and hint bytes are pinned") {
+  CHECK(otter::app::popup_action_row(0, "Retry save") == "[1] Retry save");
+  CHECK(otter::app::popup_action_row(1, "Discard") == "[2] Discard");
+  CHECK(otter::app::popup_action_row(2, "Close") == "[3] Close");
+  CHECK(otter::app::popup_action_hint("Retry save") ==
+        "Enter: Retry save  Esc dismiss");
 }
 
 TEST_CASE("file operations: rename updates the tree and the selection") {

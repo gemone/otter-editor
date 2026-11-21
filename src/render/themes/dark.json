@@ -1,33 +1,95 @@
 {
   "name": "otter-dark",
   "styles": {
-    "default": { "fg": "#d0d0d0" },
-    "keyword": { "fg": "#c678dd" },
-    "string": { "fg": "#98c379" },
-    "comment": { "fg": "#5c6e7d" },
-    "number": { "fg": "#d19a66" },
-    "function": { "fg": "#61afef" },
-    "type": { "fg": "#e5c07b" },
-    "constant": { "fg": "#d19a66" },
-    "operator": { "fg": "#56b6c2" },
-    "diag.error": { "fg": "#e06c75", "underline": true },
-    "diag.warning": { "fg": "#e5c07b", "underline": true },
-    "diag.info": { "fg": "#61afef" },
-    "diag.hint": { "fg": "#56b6c2" },
-    "line.number": { "fg": "#787878" },
-    "line.number.current": { "fg": "#f0f0f0" },
-    "tree.text": { "fg": "#b0b0b0" },
-    "tree.selection": { "fg": "#4060c85a" },
-    "panel.separator": { "fg": "#5a5a5a" },
-    "scrollbar.track": { "fg": "#343434" },
-    "scrollbar.thumb": { "fg": "#787878" },
-    "icon.dir": { "fg": "#61afef" },
-    "icon.source": { "fg": "#98c379" },
-    "icon.doc": { "fg": "#c678dd" },
-    "icon.config": { "fg": "#d19a66" },
-    "icon.image": { "fg": "#56b6c2" },
-    "icon.binary": { "fg": "#8c8c8c" },
-    "icon.unknown": { "fg": "#787878" }
+    "default": {
+      "fg": "#d0d0d0"
+    },
+    "keyword": {
+      "fg": "#c678dd"
+    },
+    "string": {
+      "fg": "#98c379"
+    },
+    "comment": {
+      "fg": "#5c6e7d"
+    },
+    "number": {
+      "fg": "#d19a66"
+    },
+    "function": {
+      "fg": "#61afef"
+    },
+    "type": {
+      "fg": "#e5c07b"
+    },
+    "constant": {
+      "fg": "#d19a66"
+    },
+    "operator": {
+      "fg": "#56b6c2"
+    },
+    "diag.error": {
+      "fg": "#e06c75",
+      "underline": true
+    },
+    "diag.warning": {
+      "fg": "#e5c07b",
+      "underline": true
+    },
+    "diag.info": {
+      "fg": "#61afef"
+    },
+    "diag.hint": {
+      "fg": "#56b6c2"
+    },
+    "line.number": {
+      "fg": "#787878"
+    },
+    "line.number.current": {
+      "fg": "#f0f0f0"
+    },
+    "tree.text": {
+      "fg": "#b0b0b0"
+    },
+    "tree.selection": {
+      "fg": "#4060c85a"
+    },
+    "panel.separator": {
+      "fg": "#5a5a5a"
+    },
+    "message.popup.bg": {
+      "fg": "#181818"
+    },
+    "message.popup.border": {
+      "fg": "#5a5a5a"
+    },
+    "scrollbar.track": {
+      "fg": "#343434"
+    },
+    "scrollbar.thumb": {
+      "fg": "#787878"
+    },
+    "icon.dir": {
+      "fg": "#61afef"
+    },
+    "icon.source": {
+      "fg": "#98c379"
+    },
+    "icon.doc": {
+      "fg": "#c678dd"
+    },
+    "icon.config": {
+      "fg": "#d19a66"
+    },
+    "icon.image": {
+      "fg": "#56b6c2"
+    },
+    "icon.binary": {
+      "fg": "#8c8c8c"
+    },
+    "icon.unknown": {
+      "fg": "#787878"
+    }
   },
   "captures": {
     "keyword": "keyword",

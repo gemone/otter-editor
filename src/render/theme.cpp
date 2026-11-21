@@ -81,6 +81,11 @@ ThemeDef default_theme() {
       {"tree.text", rgb(176, 176, 176)},
       {"tree.selection", rgba(64, 96, 200, 90)},
       {"panel.separator", rgb(90, 90, 90)},
+      // Message-centre modal popup card: its fill and 1px border. A theme
+      // that omits them keeps the palette's exact look (app resolves with
+      // kPanelBg/panel.separator fallbacks).
+      {"message.popup.bg", rgb(24, 24, 24)},
+      {"message.popup.border", rgb(90, 90, 90)},
       // Overlay scrollbar palette; the panel falls back to the chrome
       // separator/line-number colors when a theme omits these.
       {"scrollbar.track", rgb(52, 52, 52)},

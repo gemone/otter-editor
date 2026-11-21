@@ -4361,6 +4361,85 @@ TEST_CASE("file operations: delete needs confirmation; n keeps, y removes") {
   }
 }
 
+TEST_CASE("modal popup: a queued popup waits for the live one; each answer "
+          "runs once") {
+  REQUIRE(g_dummy_env);
+  App app;
+
+  int yes_count = 0;
+  int no_count = 0;
+  int second_yes = 0;
+  int second_no = 0;
+  app.open_modal_popup(
+      "First", "first body", false, [&] { ++yes_count; }, [&] { ++no_count; });
+  CHECK(app.popup_modal_active());
+  CHECK(app.states().active_name() == "popup");
+
+  // The second modal does not supersede the first: it queues behind it and
+  // the first stays live.
+  app.open_modal_popup(
+      "Second", "second body", false, [&] { ++second_yes; },
+      [&] { ++second_no; });
+  CHECK(app.popup_count() == 2);
+  CHECK(app.popup_modal_active());
+
+  // Enter takes the visible default: [y/N] declines, and the queued popup
+  // becomes live.
+  const auto *accept = app.commands().find_by_name("popup_accept");
+  REQUIRE(accept != nullptr);
+  REQUIRE(app.commands().execute(accept->id).has_value());
+  CHECK(yes_count == 0);
+  CHECK(no_count == 1);
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.states().active_name() == "popup");
+
+  // Accepting the second runs its yes exactly once and leaves no state.
+  app.popup_dismiss(true);
+  CHECK(second_yes == 1);
+  CHECK(second_no == 0);
+  CHECK(app.popup_count() == 0);
+  CHECK_FALSE(app.popup_modal_active());
+  CHECK(app.states().active_name().empty());
+  // The first popup's callbacks were never duplicated by the second one.
+  CHECK(yes_count == 0);
+  CHECK(no_count == 1);
+}
+
+TEST_CASE("Esc on the live popup promotes the next queued one") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int first_no = 0;
+  int second_no = 0;
+  app.open_modal_popup("First", "body", false, nullptr, [&] { ++first_no; });
+  app.open_modal_popup("Second", "body", false, nullptr, [&] { ++second_no; });
+  otter::sdl::push_key(Key::escape);  // declines the first
+  otter::sdl::push_raw_key(0x0FFFFF); // one frame: the promotion tick
+  otter::sdl::push_key(Key::escape);  // declines the promoted second
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(first_no == 1);
+  CHECK(second_no == 1);
+  CHECK(app.popup_count() == 0);
+  CHECK_FALSE(app.popup_modal_active());
+  CHECK(app.states().active_name().empty());
+}
+
+TEST_CASE("opening the command line discards queued popups") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int declined = 0;
+  app.open_modal_popup("First", "body", false, nullptr, [&] { ++declined; });
+  app.open_modal_popup("Second", "body", false, nullptr, [&] { ++declined; });
+  const auto *search = app.commands().find_by_name("search");
+  REQUIRE(search != nullptr);
+  REQUIRE(app.commands().execute(search->id).has_value());
+  CHECK(declined == 2); // every dropped card still ran its decline once
+  CHECK(app.popup_count() == 0);
+  CHECK_FALSE(app.popup_modal_active());
+  CHECK(app.states().active_name() == "prompt");
+}
+
 TEST_CASE("file operations: rename updates the tree and the selection") {
   REQUIRE(g_dummy_env);
   Temp_tree tree("otter_ft_rename");

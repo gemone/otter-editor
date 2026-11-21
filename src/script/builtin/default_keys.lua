@@ -1,5 +1,5 @@
 -- The built-in NON-BASE key layers: panel vocabularies (file tree, output)
--- and the redirect/surface states (M-x, prompt, confirm, fuzzy, browser).
+-- and the redirect/surface states (M-x, prompt, popup, fuzzy, browser).
 -- The C++ side registers the surfaces; this file is the single source of
 -- their default keys, so every row is user-configurable: bind after this
 -- file to override, otter.panel.unbind / otter.state.unbind to remove.
@@ -92,15 +92,18 @@ otter.state.keys("prompt", {
   ["ctrl-n"] = "prompt_history_next",
 })
 
--- -- confirm: y/Y accept, n/N decline, Enter takes the default -------------
-otter.state.keys("confirm", {
-  ["y"] = "confirm_yes",
-  ["Y"] = "confirm_yes",
-  ["n"] = "confirm_no",
-  ["N"] = "confirm_no",
-  ["<ret>"] = "confirm_accept",
-  ["<esc>"] = "confirm_no",
-  ["ctrl-g"] = "confirm_no",
+-- -- popup: y/Y accept, n/N decline, Enter takes the default ---------------
+-- Renamed from the old "confirm" state in the modal-popup migration; user
+-- configs that bound "confirm" must switch to "popup" (see
+-- docs/notifications.md).
+otter.state.keys("popup", {
+  ["y"] = "popup_yes",
+  ["Y"] = "popup_yes",
+  ["n"] = "popup_no",
+  ["N"] = "popup_no",
+  ["<ret>"] = "popup_accept",
+  ["<esc>"] = "popup_no",
+  ["ctrl-g"] = "popup_no",
 })
 
 -- -- fuzzy: echo-line vocabulary plus result navigation --------------------

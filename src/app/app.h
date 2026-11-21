@@ -619,8 +619,8 @@ public:
   bool dismiss_lua_message(std::uint64_t id) {
     return notifications_.dismiss(id);
   }
-  // The open prompt's title, empty when no prompt is up (a confirm has no
-  // title; tests read the search prompt's badges through it).
+  // The open prompt's title, empty when no prompt is up (popups live in
+  // their own queue; tests read the search prompt's badges through it).
   std::string prompt_title() const {
     return prompt_ ? prompt_->title : std::string();
   }
@@ -645,6 +645,26 @@ public:
   // owner memory through it; the panel reads the same source). Null =
   // no pending sequence anywhere.
   const keymap::Keymap *pending_owner() const;
+
+  // -- modal popup surface (tests drive the queue directly) -----------------
+  // Queue a modal card (title + body + yes/no; Enter takes default_yes)
+  // through the same surface the file-delete confirmation uses. At most one
+  // popup is live (the front); the rest wait and become live in order. Only
+  // modal popups are queued this round — the non-modal card is a later phase.
+  // `severity` colours the title (the delete confirmation uses warn).
+  void open_modal_popup(std::string title, std::string body, bool default_yes,
+                        std::function<void()> yes, std::function<void()> no,
+                        Severity severity = Severity::info);
+  // The live (front) popup is modal.
+  bool popup_modal_active() const;
+  // Give the keyboard to the front queued modal when the "popup" state is
+  // not already active (the promotion is identical on every path: answer,
+  // deferred exit, service tick).
+  void promote_queued_popup();
+  std::size_t popup_count() const { return popups_.size(); }
+  // Resolve the live popup: true runs yes, false runs no, then the next
+  // queued modal becomes live.
+  void popup_dismiss(bool accepted);
 
 private:
   // Derived window geometry: the status bar's top edge plus the visible
@@ -678,8 +698,8 @@ private:
   void draw();
   void update_geometry();
   // Height of the band that must reserve space above the status bar instead
-  // of covering the editor. Only the fuzzy popup has one: the prompt and the
-  // confirm line live in the status row itself.
+  // of covering the editor. Only the fuzzy popup has one: the prompt line
+  // lives in the status row itself and a modal popup draws its own card.
   float band_height() const;
   // Re-derive layout_.panels and every panel's rect from the current tree and
   // visibility (hidden panels get an empty rect so a stale slot is never
@@ -1053,21 +1073,25 @@ private:
   // wheel pager command ids, resolved at setup (get() re-checks liveness)
   command::CommandId mx_pager_[2] = {0, 0};
   void draw_mx_panel(float line_h);
+  // The modal popup card: title, body lines and the action hint, in the
+  // palette's centred frame. Only the live (front) modal popup draws.
+  void draw_popup(float line_h);
   void draw_which_key(float line_h);
   std::size_t mx_max_visible_ = 8;
   Mx_filter mx_filter_;
   void mx_refilter();
 
-  // -- prompt / confirm dialogs --------------------------------------------
+  // -- prompt / popup dialogs ----------------------------------------------
   // Both reuse the M-x machinery: a keymap::state::State with the redirect
-  // text policy ("prompt" edits a line, "confirm" is yes/no). One redirect
-  // state owns the keyboard ahead of every panel layer, so the dialog stays
-  // typable while a non-editor panel holds focus. The two STATE NAMES keep
-  // the keymaps minimal; this storage is shared by every redirect surface.
+  // text policy ("prompt" edits a line, "popup" is the yes/no modal card).
+  // One redirect state owns the keyboard ahead of every panel layer, so the
+  // dialog stays typable while a non-editor panel holds focus. The two STATE
+  // NAMES keep the keymaps minimal; this storage is shared by every redirect
+  // surface.
   //
-  // Lifecycle: submit/yes move the optional out and reset it BEFORE
-  // switch_state_back(), so the state's on_exit only routes the cancel/no
-  // callback for a dialog that is still open (Esc, C-g, a focus click).
+  // Lifecycle: submit/dismiss move the data out BEFORE switch_state_back(),
+  // so the state's on_exit only routes the cancel/no callback for a dialog
+  // that is still open (Esc, C-g, a focus click).
   struct Prompt {
     std::string title;
     std::string buffer;    // UTF-8
@@ -1084,20 +1108,32 @@ private:
     std::size_t history_index = 0;
     std::string draft;
   };
-  struct Confirm {
-    std::string message;
-    bool default_yes = false; // [Y/n] vs [y/N]
+  // A modal floating card. Its storage is a deque: the front is the live
+  // popup, the rest wait behind it (at most one is drawn/keyed at a time).
+  struct Popup {
+    std::string title;
+    std::string body;
+    Severity severity = Severity::info;
+    bool modal = false;
+    bool default_yes = false; // Enter picks "yes"
     std::function<void()> yes;
     std::function<void()> no;
   };
   std::optional<Prompt> prompt_;
-  std::optional<Confirm> confirm_;
+  std::deque<Popup> popups_;
+  // Set when a popup is dismissed from inside the state's own on_exit:
+  // re-entering "popup" there would switch states mid-transition, so the
+  // promotion is deferred to the next service tick.
+  bool popup_promote_pending_ = false;
+  // Set while popup_dismiss() itself leaves the "popup" state, so the
+  // state's on_exit does not decline the next queued popup by mistake.
+  bool popup_dismissing_ = false;
 
   // -- fuzzy file finder ----------------------------------------------------
   // A third redirect surface: the "fuzzy" state owns typing (like M-x and the
   // prompt), the popup draws a query line plus the ranked paths. Opening it
-  // supersedes an open prompt/confirm (and vice versa), so at most one of the
-  // three optionals is ever set.
+  // supersedes an open prompt or modal popup (and vice versa), so only one
+  // redirect surface ever owns the keyboard.
   struct Fuzzy_popup {
     std::string query;
     std::size_t caret = 0; // byte offset into query
@@ -1153,10 +1189,20 @@ private:
   void draw_fuzzy(float line_h);
 
   void open_prompt(Prompt prompt);
-  void open_confirm(Confirm confirm);
-  // One keyboard-owning redirect surface (M-x, prompt, confirm, fuzzy) may be
-  // open at a time. Opening a new one supersedes the old; clear the old state
-  // FIRST so switch_to() records "" as its return target. Otherwise
+  // Queue a popup. A modal one switches to the "popup" state when it becomes
+  // the live front; the other redirect surfaces are superseded the same way
+  // open_prompt supersedes them, but an already-live popup is NOT: a new
+  // popup waits behind it (at most one popup is live).
+  void open_popup(Popup popup);
+  // Decline the live popup and drop it (used by the state's on_exit: the
+  // registry has already left "popup").
+  void dismiss_top_popup();
+  // Decline and drop every queued popup (a different redirect surface is
+  // taking the keyboard). Each no callback runs once.
+  void discard_popups();
+  // One keyboard-owning redirect surface (M-x, prompt, popup, fuzzy, browser)
+  // may be open at a time. Opening a new one supersedes the old; clear the old
+  // state FIRST so switch_to() records "" as its return target. Otherwise
   // switch_state_back() would later re-enter the emptied surface and its Esc
   // would ping-pong between the two.
   void clear_superseded_redirect(std::string_view target);

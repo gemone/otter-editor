@@ -96,7 +96,7 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 ## 6. 主题键
 
 - `message.info` / `message.success` / `message.warn` / `message.error`（文字与图标色）
-- `message.popup.bg` / `message.popup.border`（P2）
+- `message.popup.bg` / `message.popup.border`（模态卡片底色与边框）
 - `message.progress`（进度行底色，P1 可选）
 
 默认：info 灰、success 绿、warn 琥珀（沿用现 `kNoticeFg`）、error 红。
@@ -107,6 +107,9 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 - 直接写 `status_notice_` 的**实时状态**保持不变；一次性**事件**改走 `post`，
   并显式给出级别（保存失败 = error 粘性、剪贴板超限 = warn、撤销历史不可用 = warn）。
 - `confirm_` 在 P2 并入 Modal Popup（y/n 行为与回调不变）。
+- 状态名 `confirm` 改为 `popup`；命令 `confirm_yes` / `confirm_no` / `confirm_accept`
+  改为 `popup_yes` / `popup_no` / `popup_accept`。用户配置中的旧绑定会在加载时因
+  `unknown state 'confirm'` 报错，需要同步改名。
 
 ## 8. 测试
 
@@ -117,5 +120,5 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 ## 9. 分期
 
 - **P1**：`Notifications` 核心 + Toast 渲染 + 暂停 + Esc + 去重/限流 + 历史缓冲 + Lua post/dismiss/history + 迁移 `show_status_notice` 与关键错误点 + 测试。
-- **P2**：Popup（模态/非模态）与 `confirm_` 合并、`M-x messages` 历史弹层、详情与动作键、点击交互。
+- **P2**：Popup —— 模态卡片已实现（`confirm_` 已合并，含队列、Esc 提升、主题键）；`M-x messages` 历史弹层、详情与动作键、点击交互仍待实现。
 - **P3**：Progress 消息化（Saving/Pasting/Cutting 收敛到同一模型）、主题键完善。

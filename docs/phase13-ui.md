@@ -22,12 +22,12 @@ Focus_manager：持有 Panel，决定焦点与切换顺序
 - **Widget 是内容**：`Widget_kind { editor, filetree, output, placeholder }`，实现
   `render(Backend&, Rect, Chrome)`、`key_layer()`、`on_mouse_press()` 以及焦点/可见性回调。
 - 编辑器正文的 wrap、滚动条、行号都在 `Editor_view` 内；文件树只是挂在 `files` 面板里的内容。
-- 键位分发顺序：pending 续接 → redirect state（M-x/prompt/confirm/fuzzy）→ 面板键层（非编辑器
+- 键位分发顺序：pending 续接 → redirect state（M-x/prompt/popup/fuzzy）→ 面板键层（非编辑器
   焦点时旁路 state/mode）→ base；文本输入只在**普通**非编辑器面板焦点时被吞掉（redirect state
   活跃时 `keyboard_panel()` 返回空，prompt/fuzzy/M-x 仍可输入并绘制 IME 组字）。
-- redirect 状态同一时刻最多一个（M-x 也属于该类）：新开 prompt/confirm/fuzzy 会取消/拒绝前一个，
+- redirect 状态同一时刻最多一个（M-x 也属于该类）：新开 prompt/popup/fuzzy 会取消/拒绝前一个，
   并丢弃 LSP 弹窗（切换 M-x 时由前一个状态的 `on_exit` 完成取消/拒绝）；`Esc`/`C-g` 取消
-  prompt/fuzzy、拒绝 confirm；`Enter` 提交 prompt、确认 confirm（默认 `[y/N]` 即 No），fuzzy 中
+  prompt/fuzzy、拒绝 popup；`Enter` 提交 prompt、确认 popup（默认 `[y/N]` 即 No），fuzzy 中
   `Enter` 打开选中项、`Esc` 关闭。
 
 ## 2. 布局与焦点
@@ -138,10 +138,10 @@ id、深度上限 64、根必须是带非空 `children` 数组的 split）后才
 |---|---|
 | `file_new` / `file_new_dir` | prompt 输入路径；拒绝覆盖 |
 | `file_rename` | prompt 预填当前名；拒绝覆盖；打开中的文档会同步会话路径与监视目标 |
-| `file_delete` | 先 confirm；只删空目录，不递归 |
+| `file_delete` | 先 popup（模态卡片）；只删空目录，不递归 |
 | `file_copy` / `file_move` | prompt 输入目标；目录复制被拒绝 |
 
-Lua 的 `otter.file.*` **直接执行、不弹 prompt/confirm**，由调用方负责交互；失败经 `otter.message.post("error", ...)` 走消息中心（见 `docs/notifications.md`）。
+Lua 的 `otter.file.*` **直接执行、不弹 prompt/popup**，由调用方负责交互；失败经 `otter.message.post("error", ...)` 走消息中心（见 `docs/notifications.md`）。
 
 状态栏中间是**消息槽**：一次性事件（保存成功/失败、打开失败、文件操作结果）走消息中心，按级别着色并带图标（✓ / ⓘ / ⚠ / ✕），success/info 3 s、warn 6 s 自动消失，error 粘性需 Esc 关闭；命令行输入或粘贴/替换期间计时暂停；同文本去重显示 ×N。实时状态（`Searching... N hits`、`Saving... N%`）仍是普通状态文本，不排队。
 

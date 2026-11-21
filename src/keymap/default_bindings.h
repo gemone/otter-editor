@@ -167,15 +167,17 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"prompt", "ctrl-p", "prompt_history_prev"},
     {"prompt", "ctrl-n", "prompt_history_next"},
 
-    // ---- confirm: y/Y accept, n/N decline, Enter takes the default ---------
+    // ---- popup: y/Y accept, n/N decline, Enter takes the default -----------
     // [y/N] (the delete confirmation) needs an explicit y; Enter declines.
-    {"confirm", "y", "confirm_yes"},
-    {"confirm", "Y", "confirm_yes"},
-    {"confirm", "n", "confirm_no"},
-    {"confirm", "N", "confirm_no"},
-    {"confirm", "<ret>", "confirm_accept"},
-    {"confirm", "<esc>", "confirm_no"},
-    {"confirm", "ctrl-g", "confirm_no"},
+    // Esc/C-g also exit through the dispatcher's redirect early-exit; these
+    // rows only exist for a rebindable record.
+    {"popup", "y", "popup_yes"},
+    {"popup", "Y", "popup_yes"},
+    {"popup", "n", "popup_no"},
+    {"popup", "N", "popup_no"},
+    {"popup", "<ret>", "popup_accept"},
+    {"popup", "<esc>", "popup_no"},
+    {"popup", "ctrl-g", "popup_no"},
 
     // ---- fuzzy: the echo-line vocabulary plus the result navigation --------
     // Esc/C-g also exit through the dispatcher's redirect early-exit; these

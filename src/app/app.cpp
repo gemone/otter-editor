@@ -191,6 +191,12 @@ constexpr render::Color kNoticeFg{230, 192, 100, 255}; // warnings, amber
 constexpr render::Color kMessage_success{120, 200, 120, 255};
 constexpr render::Color kMessage_error{235, 120, 110, 255};
 
+// The M-x palette and the modal popup are one card: same width cap, top
+// offset and text padding, so the two surfaces cannot drift apart.
+constexpr float kOverlayWidth = 560.0f;
+constexpr float kOverlayTop = 12.0f;
+constexpr float kOverlayPad = 12.0f;
+
 // The message lane's one-line label: a severity marker, the text and the
 // dedup count. Kept pure so the tests can reason about what is shown.
 std::string message_label(const Message &message) {
@@ -1167,7 +1173,7 @@ bool App::apply_watch_event(const file::Watch_event &event) {
   return false;
 }
 
-// -- prompt / confirm dialogs ------------------------------------------------
+// -- prompt / popup dialogs ------------------------------------------------
 
 void App::open_prompt(Prompt prompt) {
   // A new dialog supersedes whatever is open. Route the outgoing dialog's
@@ -1181,12 +1187,7 @@ void App::open_prompt(Prompt prompt) {
     if (outgoing.cancel)
       outgoing.cancel();
   }
-  if (confirm_) {
-    Confirm outgoing = std::move(*confirm_);
-    confirm_.reset();
-    if (outgoing.no)
-      outgoing.no();
-  }
+  discard_popups();
   // At most one redirect surface may be open; the fuzzy popup is superseded
   // like the other dialog (its on_exit only clears the storage).
   fuzzy_.reset();
@@ -1209,15 +1210,15 @@ void App::open_prompt(Prompt prompt) {
   }
 }
 
-void App::open_confirm(Confirm confirm) {
-  // Same supersede rule as open_prompt: an already-open dialog is declined
-  // (its no/cancel runs once) before it is replaced.
-  if (confirm_) {
-    Confirm outgoing = std::move(*confirm_);
-    confirm_.reset();
-    if (outgoing.no)
-      outgoing.no();
-  }
+void App::open_popup(Popup popup) {
+  // This round is the modal card only; the non-modal popup arrives with the
+  // message-centre detail surface (docs/notifications.md, phase P2).
+  if (!popup.modal)
+    return;
+  // A new dialog supersedes the OTHER redirect surfaces exactly like
+  // open_prompt does: their cancel/no runs once, then they are dropped. A
+  // live popup is not superseded — the new one queues behind it, so at most
+  // one popup is ever visible/keyed.
   if (prompt_) {
     Prompt outgoing = std::move(*prompt_);
     prompt_.reset();
@@ -1227,15 +1228,90 @@ void App::open_confirm(Confirm confirm) {
   fuzzy_.reset();
   completion_panel_.reset();
   hover_panel_.reset();
-  confirm_ = std::move(confirm);
+  const bool live = popup_modal_active();
+  popups_.push_back(std::move(popup));
+  if (live)
+    return; // "popup" already owns the keyboard; this one waits its turn
   cancel_pending();
   clear_preedit();
-  clear_superseded_redirect("confirm");
-  if (auto switched = states_.switch_to("confirm"); !switched) {
-    log_.warning("confirm switch failed: " +
+  clear_superseded_redirect("popup");
+  if (auto switched = states_.switch_to("popup"); !switched) {
+    log_.warning("popup switch failed: " +
                  keymap::state::message(switched.error()));
-    confirm_.reset();
+    // Never leave a card with no state to dismiss it — but every queued
+    // card still gets its decline callback exactly once.
+    discard_popups();
   }
+}
+
+void App::dismiss_top_popup() {
+  if (popups_.empty())
+    return;
+  Popup outgoing = std::move(popups_.front());
+  popups_.pop_front();
+  if (outgoing.no)
+    outgoing.no();
+  // The state is already gone on this path (Esc, C-g, a focus click): the
+  // next queued card must take the keyboard, or the remaining popups would
+  // draw without any way to answer them and freeze the toast countdown.
+  // Switching inside on_exit would transition mid-exit, so the next key
+  // dispatch (or the service tick) performs it.
+  if (popup_modal_active() && states_.active_name() != "popup")
+    popup_promote_pending_ = true;
+}
+
+void App::discard_popups() {
+  while (!popups_.empty())
+    dismiss_top_popup();
+}
+
+void App::popup_dismiss(bool accepted) {
+  if (popups_.empty())
+    return;
+  Popup outgoing = std::move(popups_.front());
+  popups_.pop_front();
+  // Leave the state BEFORE the callback (the popup_yes contract): the
+  // data is already out, and the flag keeps the state's on_exit from
+  // declining the popup that is now at the front.
+  if (outgoing.modal && states_.active_name() == "popup") {
+    popup_dismissing_ = true;
+    switch_state_back();
+    popup_dismissing_ = false;
+  }
+  if (accepted) {
+    if (outgoing.yes)
+      outgoing.yes();
+  } else if (outgoing.no) {
+    outgoing.no();
+  }
+  // A queued modal becomes live: the front is the only card to show/key now.
+  promote_queued_popup();
+}
+
+void App::promote_queued_popup() {
+  if (!popup_modal_active() || states_.active_name() == "popup")
+    return;
+  if (auto switched = states_.switch_to("popup"); !switched)
+    log_.warning("popup switch failed: " +
+                 keymap::state::message(switched.error()));
+}
+
+bool App::popup_modal_active() const {
+  return !popups_.empty() && popups_.front().modal;
+}
+
+void App::open_modal_popup(std::string title, std::string body,
+                           bool default_yes, std::function<void()> yes,
+                           std::function<void()> no, Severity severity) {
+  Popup popup;
+  popup.title = std::move(title);
+  popup.body = std::move(body);
+  popup.severity = severity;
+  popup.modal = true;
+  popup.default_yes = default_yes;
+  popup.yes = std::move(yes);
+  popup.no = std::move(no);
+  open_popup(std::move(popup));
 }
 
 void App::clear_superseded_redirect(std::string_view target) {
@@ -1243,9 +1319,9 @@ void App::clear_superseded_redirect(std::string_view target) {
   if (active.empty() || active == target)
     return;
   // "mx" is a redirect surface too (its echo line owns typing), even though it
-  // predates the prompt/confirm/fuzzy triad. Only these names are cleared; a
+  // predates the prompt/popup/fuzzy triad. Only these names are cleared; a
   // mode or plugin state is legitimately something to return to.
-  if (active == "mx" || active == "prompt" || active == "confirm" ||
+  if (active == "mx" || active == "prompt" || active == "popup" ||
       active == "fuzzy" || active == "browser")
     // Return to the state the redirect was opened FROM (normal/visual), not
     // to none: clearing to none would silently turn a modal config into
@@ -1268,8 +1344,9 @@ float App::band_height() const {
   if (backend_ == nullptr)
     return 0.0f;
   const float line_h = backend_->line_height();
-  // The prompt/confirm line renders IN the status row (a command line), so it
-  // reserves no band: the editor keeps its height while the line is up.
+  // The prompt line renders IN the status row (a command line) and a modal
+  // popup owns its own card, so neither reserves a band: the editor keeps
+  // its height while they are up.
   if (fuzzy_) {
     const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
     const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
@@ -1318,7 +1395,7 @@ void App::open_fuzzy() {
     show_status_notice("Fuzzy find: no file tree root");
     return;
   }
-  // Supersede an open dialog the same way open_prompt/open_confirm do: route
+  // Supersede an open dialog the same way open_prompt/open_popup do: route
   // the outgoing cancel/no once, then switch states (whose on_exit no longer
   // sees the storage).
   if (prompt_) {
@@ -1327,12 +1404,7 @@ void App::open_fuzzy() {
     if (outgoing.cancel)
       outgoing.cancel();
   }
-  if (confirm_) {
-    Confirm outgoing = std::move(*confirm_);
-    confirm_.reset();
-    if (outgoing.no)
-      outgoing.no();
-  }
+  discard_popups();
   // An LSP popup is consulted BEFORE the redirect layer in dispatch_key and
   // would steal Esc/Up/Down/Enter; the finder owns the keyboard now.
   completion_panel_.reset();
@@ -1354,7 +1426,7 @@ void App::open_fuzzy() {
     fuzzy_finder_.rebuild_index(root);
   fuzzy_->index_seen = fuzzy_finder_.index_ready();
   fuzzy_refilter();
-  // Same supersede rule as the dialogs: an open prompt/confirm/M-x was reset
+  // Same supersede rule as the dialogs: an open prompt/popup/M-x was reset
   // above, so clear its state before switching (otherwise switch_back would
   // return into the emptied surface). A mode state is left as the return.
   clear_superseded_redirect("fuzzy");
@@ -1515,12 +1587,7 @@ void App::open_browser(const std::filesystem::path &dir, Browser_mode mode) {
     if (outgoing.cancel)
       outgoing.cancel();
   }
-  if (confirm_) {
-    Confirm outgoing = std::move(*confirm_);
-    confirm_.reset();
-    if (outgoing.no)
-      outgoing.no();
-  }
+  discard_popups();
   if (fuzzy_) {
     fuzzy_.reset();
   }
@@ -2048,16 +2115,12 @@ void App::start_file_delete() {
     status_notice_ = "Cannot use this path";
     return;
   }
-  Confirm confirm;
-  // The draw path appends " [y/N]" (the default is no), so the confirmation
-  // reads "Delete <path>? [y/N]".
-  confirm.message = "Delete " + *text + "?";
-  confirm.default_yes = false;
-  confirm.yes = [this, path = *selection] {
-    static_cast<void>(apply_file_delete(path));
-  };
-  confirm.no = [] {};
-  open_confirm(std::move(confirm));
+  // The card appends its own " [y/N]" hint (the default is no), so the
+  // confirmation reads "Delete <path>?" with Enter declining.
+  open_modal_popup(
+      "Delete", "Delete " + *text + "?", /*default_yes=*/false,
+      [this, path = *selection] { static_cast<void>(apply_file_delete(path)); },
+      [] {}, Severity::warn);
 }
 
 void App::start_file_copy(bool move) {
@@ -2399,7 +2462,7 @@ void App::sync_text_input() {
   const keymap::state::State *active = states_.active();
   // insert (no state) and redirect-with-a-line (M-x, a prompt) want text/IME
   // input; swallow (NORMAL/VISUAL) must keep the IME from stealing the
-  // alphabet. A redirect state with NO text hook is a yes/no confirm: it has
+  // alphabet. A redirect state with NO text hook is a yes/no popup: it has
   // no field to compose into, and an active IME would otherwise swallow y/n
   // before the keymap saw them. A non-editor panel focus stops input
   // regardless: its keys are commands, and a printable must never reach the
@@ -2766,24 +2829,15 @@ void App::draw() {
     }
   }
 
-  // The command line (vim's `/` and `:` row): an open prompt or confirm owns
-  // the status row itself. Painting it here, after the segments, is what lets
-  // it replace them without a second row.
-  if (prompt_ || confirm_) {
+  // The command line (vim's `/` and `:` row): an open prompt owns the
+  // status row itself. Painting it here, after the segments, is what lets
+  // it replace them without a second row. A modal popup does NOT live here:
+  // it owns its own card (draw_popup).
+  if (prompt_) {
     backend_->draw_rect(0.0f, layout_.status_top, window_width, kStatusHeight,
                         kPanelBg);
-    if (prompt_) {
-      draw_edit_line(kMargin, status_y, line_h, prompt_->title, prompt_->buffer,
-                     prompt_->caret);
-    } else {
-      // The default answer is visible in the hint: [Y/n] vs [y/N]. A caller
-      // may bake the hint into its message; only add one when it is absent.
-      std::string line = confirm_->message;
-      if (line.find("[y/N]") == std::string::npos &&
-          line.find("[Y/n]") == std::string::npos)
-        line += confirm_->default_yes ? " [Y/n]" : " [y/N]";
-      backend_->draw_text(kMargin, status_y, line, kNoticeFg);
-    }
+    draw_edit_line(kMargin, status_y, line_h, prompt_->title, prompt_->buffer,
+                   prompt_->caret);
   }
 
   // -- floating panels above the status bar ---------------------------------
@@ -2796,7 +2850,9 @@ void App::draw() {
   if (dim_surface)
     backend_->draw_rect(0.0f, 0.0f, static_cast<float>(window_->size().first),
                         layout_.status_top, {0, 0, 0, 130});
-  if (fuzzy_)
+  if (popup_modal_active())
+    draw_popup(line_h);
+  else if (fuzzy_)
     draw_fuzzy(line_h);
   else if (browser_)
     draw_browser(line_h);
@@ -4326,14 +4382,72 @@ void App::draw_lsp_panels(float line_h) {
   }
 }
 
+void App::draw_popup(float line_h) {
+  if (popups_.empty())
+    return;
+  const Popup &popup = popups_.front();
+  // The palette's card geometry (shared constants): a centred 1px frame near
+  // the top of the window, so the modal and M-x surfaces cannot drift apart.
+  const float win_w = static_cast<float>(window_->size().first);
+  const float panel_w = std::min(kOverlayWidth, win_w - 2.0f * kMargin);
+  const float panel_x = (win_w - panel_w) / 2.0f;
+  const float panel_y = kOverlayTop;
+  const float text_x = panel_x + kOverlayPad;
+
+  // Body lines: keep explicit newlines, and reserve one row for an empty
+  // body so a title-only card still has a readable shape.
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t nl = popup.body.find('\n', start);
+    body.push_back(popup.body.substr(
+        start, nl == std::string::npos ? std::string::npos : nl - start));
+    if (nl == std::string::npos)
+      break;
+    start = nl + 1;
+  }
+  const float panel_h =
+      (static_cast<float>(body.size()) + 2.0f) * line_h + 14.0f;
+  // The message-centre theme keys (docs/notifications.md §6): a theme that
+  // omits them keeps the palette's exact pixels.
+  const render::Color frame = ui::resolve_color(
+      &applied_theme_.styles, "message.popup.border", separator_color());
+  const render::Color background =
+      ui::resolve_color(&applied_theme_.styles, "message.popup.bg", kPanelBg);
+
+  // 1px frame from two nested rects (as draw_mx_panel).
+  backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, frame);
+  backend_->draw_rect(panel_x + 1.0f, panel_y + 1.0f, panel_w - 2.0f,
+                      panel_h - 2.0f, background);
+
+  const float title_y = panel_y + 6.0f;
+  backend_->draw_text(text_x, title_y, popup.title,
+                      message_color(popup.severity));
+  // A hairline under the title separates it from the body (the palette's
+  // input separator).
+  backend_->draw_rect(panel_x + 1.0f, title_y + line_h + 1.0f, panel_w - 2.0f,
+                      1.0f, frame);
+  const float body_y = title_y + line_h + 4.0f;
+  for (std::size_t i = 0; i < body.size(); ++i)
+    backend_->draw_text(text_x, body_y + static_cast<float>(i) * line_h,
+                        body[i], kStatusFg);
+  // The action hint names the visible default ([Y/n] vs [y/N]) and the
+  // universal exit, mirroring the old status-row dialog hint.
+  const std::string hint =
+      std::string(popup.default_yes ? "[Y/n]" : "[y/N]") + "  Esc cancels";
+  backend_->draw_text(text_x,
+                      body_y + static_cast<float>(body.size()) * line_h + 2.0f,
+                      hint, kLineNoFg);
+}
+
 void App::draw_mx_panel(float line_h) {
   const float win_w = static_cast<float>(window_->size().first);
-  const float panel_w = std::min(560.0f, win_w - 2.0f * kMargin);
+  const float panel_w = std::min(kOverlayWidth, win_w - 2.0f * kMargin);
   const float panel_x = (win_w - panel_w) / 2.0f;
-  const float panel_y = 12.0f;
+  const float panel_y = kOverlayTop;
   const std::size_t rows = std::min(mx_.filtered.size(), mx_max_visible_);
   const float panel_h = (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
-  const float text_x = panel_x + 12.0f;
+  const float text_x = panel_x + kOverlayPad;
   // The palette's frame and input hairline share the themed chrome edge.
   const render::Color frame = separator_color();
 
@@ -4455,7 +4569,7 @@ void App::handle_event(const sdl::Event &event) {
     const auto policy =
         st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
     // The editor inserts, and a redirect line (M-x, prompt) composes into its
-    // buffer; a confirm has no text field and draws no composition.
+    // buffer; a popup has no text field and draws no composition.
     const bool edits_line =
         policy == keymap::state::Text_input_policy::insert ||
         (policy == keymap::state::Text_input_policy::redirect &&
@@ -5409,6 +5523,13 @@ void App::setup_keymap() {
                 notifications_.dismiss_current();
               });
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
+    // Like the prompt/fuzzy openers: the palette REPLACES the popup surface
+    // (its on_exit declines the live card), so a queued card must not take
+    // the keyboard back and draw over the palette.
+    discard_popups();
+    // An emptied "popup" state must not be recorded as the palette's return
+    // target: Esc would land in a state with nothing to draw or answer.
+    clear_superseded_redirect("mx");
     if (states_.find("mx")) {
       if (auto switched = states_.switch_to("mx"); !switched)
         log_.warning("mx switch failed: " +
@@ -5498,7 +5619,7 @@ void App::setup_keymap() {
   add_command("mx_cancel", "M-x: dismiss without running", "app",
               [this] { switch_state_back(); });
 
-  // -- prompt / confirm dialog commands --------------------------------------
+  // -- prompt / popup dialog commands ----------------------------------------
   // Prompt editing mirrors the M-x caret math (UTF-8 aware, byte offsets).
   // Every command guards on prompt_: an overridden binding may fire late.
   add_command("prompt_backspace",
@@ -5599,29 +5720,19 @@ void App::setup_keymap() {
   });
   add_command("prompt_cancel", "Prompt: dismiss without submitting", "app",
               [this] { switch_state_back(); });
-  // The yes path also moves the data out before switching back; the no path
-  // leaves it for on_exit, so Esc/C-g (which borrow the registry's exit)
-  // route the same callback.
-  const auto confirm_yes_now = [this] {
-    if (!confirm_)
-      return;
-    Confirm accepted = std::move(*confirm_);
-    confirm_.reset();
-    switch_state_back();
-    if (accepted.yes)
-      accepted.yes();
-  };
-  add_command("confirm_yes", "Confirm: accept", "app", confirm_yes_now);
-  add_command("confirm_no", "Confirm: decline", "app",
-              [this] { switch_state_back(); });
-  add_command("confirm_accept", "Confirm: choose the default answer", "app",
-              [this, confirm_yes_now] {
+  // The popup commands route through popup_dismiss, which moves the live
+  // popup out BEFORE leaving the state, so the state's on_exit (Esc/C-g and
+  // any other exit) only runs the decline callback exactly once.
+  add_command("popup_yes", "Popup: accept", "app",
+              [this] { popup_dismiss(true); });
+  add_command("popup_no", "Popup: decline", "app",
+              [this] { popup_dismiss(false); });
+  add_command("popup_accept", "Popup: choose the default answer", "app",
+              [this] {
                 // Enter takes the visible default ([Y/n] accepts, [y/N]
                 // declines), so a destructive default still needs y.
-                if (confirm_ && confirm_->default_yes)
-                  confirm_yes_now();
-                else
-                  switch_state_back();
+                if (!popups_.empty())
+                  popup_dismiss(popups_.front().default_yes);
               });
 
   // -- state skeleton: only mx is engine-owned (the echo line mechanism).
@@ -5648,8 +5759,8 @@ void App::setup_keymap() {
                keymap::state::message(added.error()));
 
   // -- dialog states: reuse the redirect machinery ---------------------------
-  // "prompt" edits a UTF-8 line (text_input redirect), "confirm" is a yes/no
-  // surface whose keys live in its keymap. Both are redirect states on
+  // "prompt" edits a UTF-8 line (text_input redirect), "popup" is the yes/no
+  // modal card whose keys live in its keymap. Both are redirect states on
   // purpose: a redirect owns the keyboard ahead of the panel layer, so a
   // prompt stays typable while the file list holds focus.
   keymap::state::State prompt;
@@ -5678,21 +5789,21 @@ void App::setup_keymap() {
     log_.error("prompt state registration failed: " +
                keymap::state::message(added.error()));
 
-  keymap::state::State confirm;
-  confirm.name = "confirm";
-  confirm.display_name = "CONFIRM";
-  confirm.text_input_policy = keymap::state::Text_input_policy::redirect;
-  confirm.on_exit = keymap::state::as_hook([this] {
-    if (!confirm_)
+  keymap::state::State popup;
+  popup.name = "popup";
+  popup.display_name = "POPUP";
+  popup.text_input_policy = keymap::state::Text_input_policy::redirect;
+  popup.on_exit = keymap::state::as_hook([this] {
+    // popup_dismiss() leaves the state itself; its data is already out and
+    // the flag keeps this hook from declining the next queued popup.
+    if (popup_dismissing_)
       return;
-    // An exit that is not an accept is a decline.
-    Confirm open = std::move(*confirm_);
-    confirm_.reset();
-    if (open.no)
-      open.no();
+    // An exit that is not an accept is a decline: Esc, C-g or a focus click
+    // runs the live popup's no callback once.
+    dismiss_top_popup();
   });
-  if (auto added = states_.register_state(std::move(confirm)); !added)
-    log_.error("confirm state registration failed: " +
+  if (auto added = states_.register_state(std::move(popup)); !added)
+    log_.error("popup state registration failed: " +
                keymap::state::message(added.error()));
 
   // -- fuzzy finder commands and state ---------------------------------------
@@ -6116,7 +6227,7 @@ bool App::text_would_insert() const {
     return true;
   // A redirect state with a text hook composes into its own line (M-x, the
   // prompt): its text is consumed there, never in the document. A redirect
-  // without one (a yes/no confirm) has no text field at all.
+  // without one (a yes/no popup) has no text field at all.
   return st->text_input_policy == keymap::state::Text_input_policy::insert ||
          (st->text_input_policy == keymap::state::Text_input_policy::redirect &&
           st->on_text_input);
@@ -6201,6 +6312,14 @@ void App::handle_text_input(const std::string &text) {
 }
 
 void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
+  // A queued popup promoted by the previous key's exit takes the keyboard
+  // BEFORE this key is routed: doing it inside on_exit would switch states
+  // mid-transition, and waiting for the service tick would let the next
+  // key (Esc) fall through to the editor.
+  if (popup_promote_pending_) {
+    popup_promote_pending_ = false;
+    promote_queued_popup();
+  }
   // A queued replace-all is cancelled by Esc before any layer sees it: the
   // waiting window has no prompt of its own.
   if ((pending_replace_all_ || nav_job_.active || replace_all_active()) &&
@@ -6299,7 +6418,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     return;
   }
 
-  // 1a. A redirect state (the M-x echo line, a prompt, a confirm) owns the
+  // 1a. A redirect state (the M-x echo line, a prompt, a popup) owns the
   // keyboard AHEAD of the panel layer. A focused file list must never eat a
   // dialog key first, and an unmatched dialog key dies here rather than
   // falling through to a panel/base binding: text_input is the only text
@@ -6410,14 +6529,20 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
 
 bool App::service_timers() {
   bool dirty = false;
-  // Messages tick every loop iteration: the countdown freezes while the user
-  // is typing in the command line or a bulk paste/replace owns the editor.
+  // Messages tick every loop iteration: the countdown freezes while a modal
+  // popup or the command line owns the keyboard, or a bulk paste/replace/replay
+  // owns the editor (including pending line-index work).
   {
-    const bool paused = prompt_.has_value() || editor_.paste_active() ||
+    const bool paused = prompt_.has_value() || popup_modal_active() ||
+                        editor_.paste_active() ||
                         editor_.has_pending_edit_job() ||
                         editor_.history_replay_active() || replace_all_active();
     if (notifications_.tick(std::chrono::steady_clock::now(), paused))
       dirty = true;
+  }
+  if (popup_promote_pending_) {
+    popup_promote_pending_ = false;
+    promote_queued_popup();
   }
   if (linear_history_dirty_) {
     const std::uint64_t now = history::now_ms();

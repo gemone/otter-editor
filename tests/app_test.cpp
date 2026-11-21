@@ -4361,6 +4361,48 @@ TEST_CASE("file operations: delete needs confirmation; n keeps, y removes") {
   }
 }
 
+TEST_CASE("file operations: delete declines on Enter and Esc") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_delete_default");
+  for (const auto decline_key : {Key::enter, Key::escape}) {
+    tree.file("victim.txt", "keep me\n");
+    App app;
+    otter::test::hide_files_panel(app);
+    app.set_file_tree_root(tree.root);
+    show_files_panel(app);
+    REQUIRE(app.file_tree().select_path(tree / "victim.txt"));
+    const auto *cmd = app.commands().find_by_name("file_delete");
+    REQUIRE(cmd != nullptr);
+    REQUIRE(app.commands().execute(cmd->id).has_value());
+    otter::sdl::push_key(decline_key); // [y/N]: Enter and Esc both decline
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    CHECK(std::filesystem::exists(tree / "victim.txt"));
+  }
+}
+
+TEST_CASE("a toast does not expire while a modal popup is up") {
+  REQUIRE(g_dummy_env);
+  App app;
+  app.post_message(otter::app::Severity::info, "toast",
+                   otter::app::Message_options{.duration_ms = 300});
+  app.open_modal_popup("Held", "body", false, nullptr, nullptr);
+  std::atomic<bool> done{false};
+  std::thread release([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    if (!done.load(std::memory_order_relaxed)) {
+      otter::sdl::push_key(Key::escape); // declines the popup
+      push_quit_cmd();
+    }
+  });
+  REQUIRE(app.run() == 0);
+  done = true;
+  release.join();
+  // 700 ms passed with the popup up: the countdown was frozen, so the toast
+  // is still visible when the popup closes.
+  CHECK(app.notifications().current() != nullptr);
+}
+
 TEST_CASE("modal popup: a queued popup waits for the live one; each answer "
           "runs once") {
   REQUIRE(g_dummy_env);

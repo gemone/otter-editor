@@ -1123,7 +1123,7 @@ private:
   std::deque<Popup> popups_;
   // Set when a popup is dismissed from inside the state's own on_exit:
   // re-entering "popup" there would switch states mid-transition, so the
-  // promotion is deferred to the next service tick.
+  // next key dispatch (or the service tick) promotes the queued card.
   bool popup_promote_pending_ = false;
   // Set while popup_dismiss() itself leaves the "popup" state, so the
   // state's on_exit does not decline the next queued popup by mistake.

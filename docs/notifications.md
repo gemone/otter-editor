@@ -95,7 +95,7 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 
 ## 6. 主题键
 
-- `message.info` / `message.success` / `message.warn` / `message.error`（文字与图标色）
+- `message.info` / `message.success` / `message.warn` / `message.error`（文字与图标色；P1 目前用固定色，主题化在 P3）
 - `message.popup.bg` / `message.popup.border`（模态卡片底色与边框）
 - `message.progress`（进度行底色，P1 可选）
 

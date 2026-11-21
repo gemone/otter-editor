@@ -1213,8 +1213,13 @@ void App::open_prompt(Prompt prompt) {
 void App::open_popup(Popup popup) {
   // This round is the modal card only; the non-modal popup arrives with the
   // message-centre detail surface (docs/notifications.md, phase P2).
-  if (!popup.modal)
+  if (!popup.modal) {
+    // Non-modal cards arrive with the message-centre detail surface (P2
+    // remainder): say so instead of dropping the caller's card silently.
+    log_.warning("non-modal popup ignored (not implemented yet): " +
+                 popup.title);
     return;
+  }
   // A new dialog supersedes the OTHER redirect surfaces exactly like
   // open_prompt does: their cancel/no runs once, then they are dropped. A
   // live popup is not superseded — the new one queues behind it, so at most
@@ -4406,6 +4411,13 @@ void App::draw_popup(float line_h) {
       break;
     start = nl + 1;
   }
+  // The card must stay on screen: cap the body rows to what fits above the
+  // status bar (a long body is clipped, not spilled over the editor).
+  const float max_h = std::max(0.0f, layout_.status_top - panel_y) - 14.0f;
+  const auto max_rows =
+      static_cast<std::size_t>(std::max(1.0f, max_h / line_h - 2.0f));
+  if (body.size() > max_rows)
+    body.resize(max_rows);
   const float panel_h =
       (static_cast<float>(body.size()) + 2.0f) * line_h + 14.0f;
   // The message-centre theme keys (docs/notifications.md §6): a theme that
@@ -4420,8 +4432,12 @@ void App::draw_popup(float line_h) {
   backend_->draw_rect(panel_x + 1.0f, panel_y + 1.0f, panel_w - 2.0f,
                       panel_h - 2.0f, background);
 
+  // TextRenderer does not clip: fit each line to the card's inner width so a
+  // long path or body line is ellipsized instead of painted over the editor.
+  const float text_w = panel_w - 2.0f * kOverlayPad;
   const float title_y = panel_y + 6.0f;
-  backend_->draw_text(text_x, title_y, popup.title,
+  backend_->draw_text(text_x, title_y,
+                      fit_status_text(*backend_, popup.title, text_w),
                       message_color(popup.severity));
   // A hairline under the title separates it from the body (the palette's
   // input separator).
@@ -4430,14 +4446,14 @@ void App::draw_popup(float line_h) {
   const float body_y = title_y + line_h + 4.0f;
   for (std::size_t i = 0; i < body.size(); ++i)
     backend_->draw_text(text_x, body_y + static_cast<float>(i) * line_h,
-                        body[i], kStatusFg);
+                        fit_status_text(*backend_, body[i], text_w), kStatusFg);
   // The action hint names the visible default ([Y/n] vs [y/N]) and the
   // universal exit, mirroring the old status-row dialog hint.
   const std::string hint =
       std::string(popup.default_yes ? "[Y/n]" : "[y/N]") + "  Esc cancels";
   backend_->draw_text(text_x,
                       body_y + static_cast<float>(body.size()) * line_h + 2.0f,
-                      hint, kLineNoFg);
+                      fit_status_text(*backend_, hint, text_w), kLineNoFg);
 }
 
 void App::draw_mx_panel(float line_h) {

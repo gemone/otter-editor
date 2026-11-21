@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "script/action_registry.h"
 #include "script/config_store.h"
 #include "script/hook_dispatcher.h"
 #include "script/mode_manager.h"
@@ -18,6 +19,7 @@
 #include "keymap/state.h"
 #include "sol/sol.hpp"
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +44,10 @@ struct Snapshot {
   // -- the A4 additions -------------------------------------------------
   std::vector<HookDispatcher::Row> hooks;
   std::vector<SlotRegistry::Row> slots;
+  ActionRegistry::Rows actions;
+  // Written for diagnostics only: the live registry owns the counter (a
+  // reload bumps it; a rollback never rewrites it).
+  std::uint64_t action_generation = 0;
   std::vector<RuleDef> rules;
   ConfigStore::Rows config;
   std::vector<Mode_snapshot> modes;
@@ -55,7 +61,10 @@ Snapshot take_snapshot(ScriptEngine &engine);
 // switch_to_none -> commands -> keymaps -> states set upkeep -> aliases/
 // leader -> active_state -> hooks/slots/modes/rules/config/doc_states_
 // wholesale replacement. Returns a restore-failure note (empty on a
-// clean restore); never throws.
-std::string restore_snapshot(ScriptEngine &engine, const Snapshot &snapshot);
+// clean restore); never throws. `announce_actions` false keeps the stale
+// action-card warnings quiet (a detection probe's side effects always roll
+// back, so announcing them would be noise).
+std::string restore_snapshot(ScriptEngine &engine, const Snapshot &snapshot,
+                             bool announce_actions = true);
 
 } // namespace otter::script

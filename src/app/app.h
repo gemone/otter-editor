@@ -89,11 +89,27 @@ inline constexpr float kStatusBarHeight = 24.0f;
 // the whole main column.
 ui::Layout_node make_default_panel_layout();
 
-// One fixed action slot on a modal card. Actions are C++-only: a sol::function
-// queued here would outlive a Lua reload/rollback (docs/notifications.md §5).
+// One fixed action slot on a modal card. A Lua-provided action carries a
+// generation-tagged `lua_ref` that resolves through ScriptEngine::actions()
+// (a sol handle in the App would outlive a Lua reload/rollback,
+// docs/notifications.md §5).
 struct Popup_action {
   std::string label;
-  std::function<void()> run; // must not throw (like every command handler)
+  std::string key;              // one printable byte; "" = numbered slot
+  std::function<void()> run;    // must not throw (like every command handler)
+  std::uint64_t lua_ref = 0;    // 0 = C++ callback
+  // Keeps every existing 2-field brace-init compiling:
+  // Popup_action{"Retry save", [] {}}.
+  Popup_action() = default;
+  Popup_action(std::string l, std::function<void()> r)
+      : label(std::move(l)), run(std::move(r)) {}
+};
+
+// A Lua-provided action: `ref` resolves through ScriptEngine::actions().
+struct Script_action {
+  std::string label;
+  std::string key;
+  std::uint64_t ref = 0;
 };
 
 // Fixed slots per card; extras are dropped with a log line.
@@ -633,6 +649,11 @@ public:
                                  Message_options options) {
     return notifications_.post(severity, std::move(text), std::move(options));
   }
+  // Record a Lua message in the history ring (no toast lane) and open its
+  // action card. Returns the history id.
+  std::uint64_t post_lua_action_message(Severity severity, std::string text,
+                                        Message_options options,
+                                        std::vector<Script_action> actions);
   bool dismiss_lua_message(std::uint64_t id) {
     return notifications_.dismiss(id);
   }
@@ -681,6 +702,13 @@ public:
   // Run slot `index` (0-based) of the live card's actions. Out of range (or
   // no live action) is a no-op: the card stays.
   void popup_run_action(std::size_t index);
+  // Sweep cards whose Lua refs no longer resolve (reload / rollback). The
+  // quiet form drops them without posting the two "Action unavailable"
+  // warnings (the loader's detection probe runs file bodies whose side
+  // effects always roll back, so announcing there would be noise).
+  void prune_script_actions(bool announce = true);
+  // Test seam: the highlighted row of the live card (0 when none).
+  std::size_t popup_selected_action() const;
   // Action slots on the live card (test seam: production input goes through
   // popup_run_action).
   std::size_t popup_action_count() const;
@@ -700,6 +728,11 @@ public:
   // Resolve the live popup: true runs yes, false runs no, then the next
   // queued modal becomes live.
   void popup_dismiss(bool accepted);
+  // Script rollback support: while set, leaving a state does not decline the
+  // live popup. restore_snapshot exits the active state BEFORE putting the
+  // script data back; an App-owned card must survive that exit (it is pruned
+  // afterwards if its Lua refs vanished).
+  void set_popup_exit_guard(bool guard) { popup_dismissing_ = guard; }
 
 private:
   // Derived window geometry: the status bar's top edge plus the visible
@@ -1177,9 +1210,12 @@ private:
     bool default_yes = false; // Enter picks "yes"
     std::function<void()> yes;
     std::function<void()> no;
-    // Fixed action slots (action cards are always modal; an action card also
-    // stores slot 0 as `yes`). `no` never runs an action.
+    // Fixed action slots (action cards are always modal). `no` never runs an
+    // action; the accept path runs the highlighted row.
     std::vector<Popup_action> actions;
+    // The highlighted row of an action card (0 until P5's navigation moves
+    // it). Enter/y run this row.
+    std::size_t action_selected = 0;
     // Presentation is built once at open, not per frame: one `[n] label` row
     // per action and the modal hint line. The renderer only ellipsizes them.
     std::vector<std::string> action_rows;
@@ -1274,6 +1310,12 @@ private:
   // Decline the live popup and drop it (used by the state's on_exit: the
   // registry has already left "popup").
   void dismiss_top_popup();
+  // Run one action of an outgoing card: a Lua ref resolves through the
+  // engine (a stale ref is never called), else the C++ callback runs. Shared
+  // by popup_run_action and popup_dismiss so exactly-once still holds.
+  void run_action(const Popup &outgoing, std::size_t index);
+  // The clamped highlighted row of `card` (0 for a card without actions).
+  static std::size_t selected_action(const Popup &card);
   // Decline and drop every queued popup (a different redirect surface is
   // taking the keyboard). Each no callback runs once.
   void discard_popups();

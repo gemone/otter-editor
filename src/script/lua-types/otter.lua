@@ -456,11 +456,15 @@ function otter.search.regex() end
 
 ---Post a one-off message through the notification centre. Severity is
 ---"info" | "success" | "warn" | "error" (info/success 3 s, warn 6 s, error
----sticky). options: {detail:string, source:string, duration_ms:integer}.
+---sticky). options: {detail:string, source:string, duration_ms:integer,
+---actions:{{label:string, run:function, key?:string}, ...}|nil}
+---A message with actions opens a MODAL action card instead of a toast and
+---is recorded in otter.message.history only.
 ---@param severity string
 ---@param text string
 ---@param options table|nil
----@return number id (0 when burst-limited)
+---@return number id (0 when a toast is burst-limited; an action message
+---always returns its history id)
 function otter.message.post(severity, text, options) end
 
 ---Dismiss one message by id.

@@ -366,7 +366,7 @@ bool ScriptLoader::probe(const std::string &name, const std::string &path) {
   probe_define_seen_ = false;
   const script::Result<void> ran = run_file(path, &env);
   probing_ = false;
-  restore_snapshot(engine_, snapshot);
+  restore_snapshot(engine_, snapshot, /*announce_actions=*/false);
 
   Pending_plugin &plugin = pending_.at(name);
   if (ran) {

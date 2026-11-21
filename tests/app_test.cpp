@@ -5009,6 +5009,167 @@ TEST_CASE("an action card waits for a live M-x instead of superseding it") {
   CHECK(app.states().active_name().empty());
 }
 
+TEST_CASE("Lua actions open a modal action card and run exactly once") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  const std::uint64_t toast =
+      app.post_lua_message(otter::app::Severity::info, "toast", {});
+
+  const std::string cfg = otter::test::temp_path("otter_lua_action_card.lua");
+  {
+    std::ofstream out(cfg, std::ios::binary);
+    out << R"lua(
+lua_action_runs = 0
+lua_action_posted = otter.message.post("warn", "Save failed", {
+  detail = "disk full",
+  source = "lua",
+  actions = {
+    { label = "Retry save", run = function()
+        lua_action_runs = lua_action_runs + 1
+      end },
+  },
+})
+assert(type(lua_action_posted) == "number" and lua_action_posted > 0)
+)lua";
+  }
+  REQUIRE(app.load_config(cfg));
+
+  // One modal card, recorded in the history only: the toast lane is untouched.
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.states().active_name() == "popup");
+  CHECK(app.popup_action_count() == 1);
+  CHECK(app.popup_selected_action() == 0);
+  REQUIRE(app.notifications().current() != nullptr);
+  CHECK(app.notifications().current()->id == toast);
+  CHECK(app.notifications().current()->text == "toast");
+  REQUIRE_FALSE(app.notifications().history().empty());
+  CHECK(app.notifications().history().front().text == "Save failed");
+  CHECK(app.notifications().history().front().detail == "disk full");
+
+  // The absolute slot key runs the row exactly once and closes the card.
+  otter::sdl::push_raw_key('1');
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  sol::state_view view(app.script()->lua_state()->raw());
+  CHECK(view["lua_action_runs"].get<int>() == 1);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
+
+  // A second run of the slot is a no-op: the card left the queue first.
+  app.popup_run_action(0);
+  CHECK(view["lua_action_runs"].get<int>() == 1);
+}
+
+TEST_CASE("a reload prunes live Lua action cards with one warn") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  const std::string cfg = otter::test::temp_path("otter_lua_action_reload.lua");
+  {
+    std::ofstream out(cfg, std::ios::binary);
+    out << R"lua(
+assert(otter.message.post("warn", "Save failed", {
+  actions = {
+    { label = "Retry save", run = function()
+        otter.message.post("info", "ACTION RAN")
+      end },
+  },
+}) > 0)
+)lua";
+  }
+  REQUIRE(app.load_config(cfg));
+  REQUIRE(app.popup_count() == 1);
+  REQUIRE(app.states().active_name() == "popup");
+
+  app.script()->reload();
+
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
+  std::size_t pruned = 0;
+  std::size_t ran = 0;
+  for (const otter::app::Message &message : app.notifications().history()) {
+    if (message.text == "Action unavailable — script reloaded")
+      ++pruned;
+    if (message.text == "ACTION RAN")
+      ++ran;
+  }
+  CHECK(pruned == 1);
+  CHECK(ran == 0);
+}
+
+TEST_CASE("a failing config's action card is rolled back") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+
+  const std::string good = otter::test::temp_path("otter_lua_action_good.lua");
+  {
+    std::ofstream out(good, std::ios::binary);
+    out << R"lua(
+assert(otter.message.post("warn", "Good card", {
+  actions = {
+    { label = "Good run", run = function()
+        otter.message.post("info", "GOOD RAN")
+      end },
+  },
+}) > 0)
+)lua";
+  }
+  REQUIRE(app.load_config(good));
+  REQUIRE(app.popup_count() == 1);
+  REQUIRE(app.popup_action_count() == 1);
+  REQUIRE(app.states().active_name() == "popup");
+
+  // The bad file queues its card behind the good one, then raises: the
+  // per-file rollback must drop only the bad card.
+  const std::string bad = otter::test::temp_path("otter_lua_action_bad.lua");
+  {
+    std::ofstream out(bad, std::ios::binary);
+    out << R"lua(
+assert(otter.message.post("warn", "Bad card", {
+  actions = {
+    { label = "Bad run", run = function()
+        otter.message.post("info", "BAD RAN")
+      end },
+  },
+}) > 0)
+error("boom")
+)lua";
+  }
+  CHECK_FALSE(app.load_config(bad));
+
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.popup_action_count() == 1);
+  CHECK(app.states().active_name() == "popup");
+  std::size_t removed = 0;
+  for (const otter::app::Message &message : app.notifications().history())
+    if (message.text == "Action unavailable — script removed it")
+      ++removed;
+  CHECK(removed == 1);
+
+  // The surviving row is the good file's ref: running it works, and the
+  // bad row can never run.
+  app.popup_run_action(0);
+  bool good_ran = false;
+  bool bad_ran = false;
+  for (const otter::app::Message &message : app.notifications().history()) {
+    if (message.text == "GOOD RAN")
+      good_ran = true;
+    if (message.text == "BAD RAN")
+      bad_ran = true;
+  }
+  CHECK(good_ran);
+  CHECK_FALSE(bad_ran);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
+}
+
 TEST_CASE("action row and hint bytes are pinned") {
   CHECK(otter::app::popup_action_row(0, "Retry save") == "[1] Retry save");
   CHECK(otter::app::popup_action_row(1, "Discard") == "[2] Discard");

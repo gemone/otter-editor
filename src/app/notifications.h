@@ -69,6 +69,10 @@ public:
   // Post a message; returns its id (0 when burst-dropped).
   std::uint64_t post(Severity severity, std::string text,
                      Message_options options = {});
+  // History-only insert: same Message shape, no visible slot, no burst
+  // limiter, no dedup. dismiss(id) on such an id returns false.
+  std::uint64_t record(Severity severity, std::string text,
+                       Message_options options = {});
   // Drop one message (visible or queued) by id; false when it is gone.
   bool dismiss(std::uint64_t id);
   // Drop whatever owns the visible slot (Esc); false when nothing was shown.
@@ -91,6 +95,11 @@ public:
 private:
   void promote();
   static int priority(Severity severity);
+  // One Message built from the caller's fields (post and record share it).
+  Message make_message(Severity severity, std::string text,
+                       Message_options options);
+  // Push into the history ring and trim it to kHistory.
+  void push_history(Message message);
 
   std::uint64_t next_id_ = 1;
   std::optional<Message> current_;

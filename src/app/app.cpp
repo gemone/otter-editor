@@ -54,6 +54,12 @@ std::string popup_action_hint(std::string_view label) {
 }
 
 namespace {
+// Stale action cards post one of these two warnings (bytes pinned by tests).
+constexpr std::string_view kAction_unavailable_reloaded =
+    "Action unavailable — script reloaded";
+constexpr std::string_view kAction_unavailable_removed =
+    "Action unavailable — script removed it";
+
 // The confirm card's answer hint: the visible default plus the universal exit.
 std::string popup_confirm_hint(bool default_yes) {
   return std::string(default_yes ? "[Y/n]" : "[y/N]") + "  Esc cancels";
@@ -1299,8 +1305,11 @@ void App::popup_dismiss(bool accepted) {
     return;
   Popup outgoing = take_front_popup();
   if (accepted) {
-    if (outgoing.yes)
+    if (!outgoing.actions.empty()) {
+      run_action(outgoing, selected_action(outgoing));
+    } else if (outgoing.yes) {
       outgoing.yes();
+    }
   } else if (outgoing.no) {
     outgoing.no();
   }
@@ -1316,9 +1325,96 @@ void App::popup_run_action(std::size_t index) {
   // opens another surface.
   promote_queued_popup();
   // Exactly once: the card is out of the deque before its callback runs.
-  std::function<void()> run = std::move(outgoing.actions[index].run);
-  if (run)
-    run();
+  run_action(outgoing, index);
+}
+
+void App::run_action(const Popup &outgoing, std::size_t index) {
+  if (index >= outgoing.actions.size())
+    return;
+  const Popup_action &action = outgoing.actions[index];
+  if (action.lua_ref != 0 && script_ != nullptr) {
+    switch (script_->actions().run(action.lua_ref)) {
+    case script::ActionRegistry::Outcome::ran:
+      break;
+    case script::ActionRegistry::Outcome::stale_generation: // reload path
+    case script::ActionRegistry::Outcome::gone:             // rollback path
+      log_.warning("stale action on card: " + outgoing.title);
+      post_message(Severity::warn, std::string(kAction_unavailable_reloaded),
+                   Message_options{.source = "lua"});
+      break;
+    }
+    return;
+  }
+  if (action.run)
+    action.run();
+}
+
+void App::prune_script_actions(bool announce) {
+  if (script_ == nullptr)
+    return; // no Lua refs can exist without the engine
+  script::ActionRegistry &registry = script_->actions();
+  const std::uint64_t generation = registry.generation();
+
+  // Every stale ref on a card counts: one card may mix a reloaded ref with
+  // one the rollback removed, and each reason gets its own warning.
+  bool any_reloaded = false;
+  bool any_removed = false;
+  const auto drop = [&](const Popup &card) {
+    bool reloaded = false;
+    bool removed = false;
+    for (const Popup_action &action : card.actions) {
+      if (action.lua_ref == 0 || registry.alive(action.lua_ref))
+        continue;
+      if (registry.generation_of(action.lua_ref) != generation)
+        reloaded = true;
+      else
+        removed = true;
+    }
+    if (!reloaded && !removed)
+      return false;
+    any_reloaded |= reloaded;
+    any_removed |= removed;
+    log_.warning("action card dropped: " + card.title + " (" +
+                 (reloaded ? "reloaded" : "removed") + ")");
+    return true;
+  };
+
+  // The front leaves through take_front_popup() so the "popup" state exits
+  // exactly as popup_dismiss does (its on_exit must not decline twice).
+  if (!popups_.empty() && drop(popups_.front()))
+    (void)take_front_popup();
+  std::erase_if(popups_, drop);
+
+  // At most one message per reason; the centre's dedup collapses repeats.
+  // A detection probe is quiet: its file body runs but always rolls back.
+  if (announce) {
+    if (any_reloaded)
+      post_message(Severity::warn, std::string(kAction_unavailable_reloaded),
+                   Message_options{.source = "lua"});
+    if (any_removed)
+      post_message(Severity::warn, std::string(kAction_unavailable_removed),
+                   Message_options{.source = "lua"});
+  }
+  // A live modal card must own the keyboard. This covers both a dropped
+  // front and a C++ card that survived the exit guard while restore put the
+  // baseline state back: without the re-arm it would be drawn but unkeyed.
+  if (!popups_.empty() && popup_modal_active() &&
+      states_.active_name() != "popup")
+    popup_promote_pending_ = true;
+  if (popups_.empty() && states_.active_name() == "popup")
+    switch_state_back();
+}
+
+std::size_t App::selected_action(const Popup &card) {
+  if (card.actions.empty())
+    return 0;
+  return std::min(card.action_selected, card.actions.size() - 1);
+}
+
+std::size_t App::popup_selected_action() const {
+  if (popups_.empty())
+    return 0;
+  return selected_action(popups_.front());
 }
 
 std::size_t App::popup_action_count() const {
@@ -1381,13 +1477,10 @@ void App::open_action_popup(std::string title, std::string body,
     actions.resize(kPopupActionSlots);
   }
   Popup popup = make_card(std::move(title), std::move(body), severity, true);
-  // Actions require a decision: an action card is always modal, and Enter
-  // answers "yes".
+  // Actions require a decision: an action card is always modal and Enter
+  // accepts. The accept path runs the HIGHLIGHTED row (action_selected), so
+  // `yes` is not set for action cards — y/Enter share one code path.
   popup.default_yes = true;
-  // Enter/y are the "run the visible default" keys: store slot 0 as `yes` so
-  // the generic accept path needs no action special case.
-  if (!actions.empty())
-    popup.yes = actions.front().run;
   popup.defer_while_redirect = true;
   popup.actions = std::move(actions);
   for (std::size_t i = 0; i < popup.actions.size(); ++i)
@@ -1396,6 +1489,25 @@ void App::open_action_popup(std::string title, std::string body,
                    ? popup_confirm_hint(popup.default_yes)
                    : popup_action_hint(popup.actions.front().label);
   open_popup(std::move(popup));
+}
+
+std::uint64_t App::post_lua_action_message(Severity severity, std::string text,
+                                           Message_options options,
+                                           std::vector<Script_action> actions) {
+  std::vector<Popup_action> rows;
+  rows.reserve(actions.size());
+  for (Script_action &action : actions) {
+    Popup_action row;
+    row.label = std::move(action.label);
+    row.key = std::move(action.key);
+    row.lua_ref = action.ref;
+    rows.push_back(std::move(row));
+  }
+  // title = the message text, body = its detail — the same shape the C++
+  // Save-failed card uses. Always modal (open_action_popup forces it) and
+  // deferring (it must not kill a half-typed prompt).
+  open_action_popup(text, options.detail, std::move(rows), severity);
+  return notifications_.record(severity, std::move(text), std::move(options));
 }
 
 void App::open_nonmodal_popup(std::string title, std::string body,

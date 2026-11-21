@@ -395,6 +395,11 @@ void ScriptEngine::reload() {
   // registries refill from the baseline below.
   hooks_.clear();
   slots_.clear();
+  // Bump BEFORE clearing: every ref the dying generation handed to the App
+  // then reads stale_generation (the App's cards are pruned below, inside
+  // restore_snapshot, while the state can still free these refs).
+  actions_.next_generation();
+  actions_.clear();
   rules_.clear();
   config_.clear();
   if (modes_ != nullptr)

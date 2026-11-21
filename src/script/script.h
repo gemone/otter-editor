@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "script/action_registry.h"
 #include "script/config_store.h"
 #include "script/hook_dispatcher.h"
 #include "script/memory_guard.h"
@@ -239,6 +240,7 @@ public:
   Grammar_loader *grammar_loader() { return grammar_loader_.get(); }
   HookDispatcher &hooks() { return hooks_; }
   SlotRegistry &slots() { return slots_; }
+  ActionRegistry &actions() { return actions_; }
   RuleRegistry &rules() { return rules_; }
   MemoryGuard &memory_guard() { return memory_; }
   ConfigStore &config() { return config_; }
@@ -314,6 +316,7 @@ private:
   std::unique_ptr<ModeManager> modes_;
   HookDispatcher hooks_;
   SlotRegistry slots_;
+  ActionRegistry actions_;
   RuleRegistry rules_;
   MemoryGuard memory_;
   ConfigStore config_;

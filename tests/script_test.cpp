@@ -5,6 +5,8 @@
 
 #include "document/document.h"
 #include "env_helper.h"
+#include "app/app.h"
+#include "script/action_registry.h"
 #include "script/config_store.h"
 #include "script/hook_dispatcher.h"
 #include "script/memory_guard.h"
@@ -29,8 +31,28 @@ const bool g_test_env = [] {
       "OTTER_CONFIG_DIR",
       otter::test::fresh_temp_dir("otter_script_test").c_str());
   otter::test::unset_env_var("OTTER_CONFIG");
+  // The opts.actions validation case constructs an App for the real
+  // otter.message.post path; SDL must never need a display there.
+  otter::test::set_env_var("SDL_VIDEODRIVER", "dummy");
+  otter::test::set_env_var("SDL_AUDIODRIVER", "dummy");
+  otter::test::set_env_var(
+      "OTTER_DATA_DIR",
+      otter::test::fresh_temp_dir("otter_script_test_data").c_str());
   return true;
 }();
+
+// The App-based P4 cases load no user config or plugins. Scope the switches
+// to those cases: the rest of the suite expects the developer's environment.
+struct Quiet_app_env {
+  Quiet_app_env() {
+    otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+    otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  }
+  ~Quiet_app_env() {
+    otter::test::unset_env_var("OTTER_NO_CONFIG");
+    otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  }
+};
 
 std::string error_text(const sol::protected_function_result &r) {
   const sol::error e = r;
@@ -2720,4 +2742,176 @@ TEST_CASE("the registry rejects an out-of-range ABI version") {
       "abi_reject", reinterpret_cast<const TSLanguage *>(&ancient), {"x"}, "",
       otter::platform::Dynamic_library{});
   CHECK_FALSE(rejected.has_value());
+}
+
+// -- P4: Lua action registry + otter.message.post opts.actions --------------
+
+TEST_CASE("action registry: generation tagging and run outcomes") {
+  using Outcome = otter::script::ActionRegistry::Outcome;
+  sol::state lua;
+  lua.open_libraries(sol::lib::base);
+  lua.script(R"lua(
+    runs_a = 0
+    runs_b = 0
+    function action_a() runs_a = runs_a + 1 end
+    function action_b() runs_b = runs_b + 1 end
+    function action_error() error("boom") end
+  )lua");
+
+  otter::script::ActionRegistry registry;
+  const std::uint64_t ref_a = registry.add("A", "r", lua["action_a"]);
+  CHECK(ref_a != 0);
+  CHECK(registry.generation_of(ref_a) == registry.generation());
+  CHECK(registry.alive(ref_a));
+  CHECK_FALSE(registry.alive(0));
+  CHECK(registry.run(ref_a) == Outcome::ran);
+  CHECK(lua["runs_a"].get<int>() == 1);
+
+  // Rollback: rows copied into a snapshot survive, rows added later are
+  // gone on the SAME generation (a rollback never bumps it).
+  auto snapshot = registry.snapshot();
+  const std::uint64_t ref_b = registry.add("B", "", lua["action_b"]);
+  CHECK(ref_b != ref_a);
+  CHECK(registry.generation_of(ref_b) == registry.generation_of(ref_a));
+  CHECK(registry.size() == 2);
+  registry.restore(std::move(snapshot));
+  CHECK(registry.alive(ref_a));
+  CHECK_FALSE(registry.alive(ref_b));
+  CHECK(registry.run(ref_b) == Outcome::gone);
+  CHECK(registry.run(ref_a) == Outcome::ran);
+  CHECK(lua["runs_b"].get<int>() == 0);
+
+  // Reload: the generation bump + clear makes every old ref stale.
+  const std::uint64_t generation_before = registry.generation();
+  registry.next_generation();
+  registry.clear();
+  CHECK(registry.generation() == generation_before + 1);
+  CHECK_FALSE(registry.alive(ref_a));
+  CHECK(registry.run(ref_a) == Outcome::stale_generation);
+
+  // The rebuilt generation is alive; ids stay monotonic across generations.
+  const std::uint64_t ref_c = registry.add("C", "", lua["action_a"]);
+  CHECK(registry.generation_of(ref_c) == registry.generation());
+  CHECK(ref_c != ref_a);
+  CHECK(registry.run(ref_c) == Outcome::ran);
+  CHECK(lua["runs_a"].get<int>() == 3);
+
+  // A raising action still reports `ran`: the App never sees an exception.
+  const std::uint64_t ref_err = registry.add("E", "", lua["action_error"]);
+  CHECK(registry.run(ref_err) == Outcome::ran);
+
+  // An unknown id in the live generation reads as gone, never dereferenced.
+  CHECK(registry.run((registry.generation() << 32) | 9999) == Outcome::gone);
+}
+
+TEST_CASE("otter.message.post opts.actions validation matrix") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  REQUIRE(app.notifications().current() == nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  otter::script::ActionRegistry &registry = app.script()->actions();
+
+  const auto run = [&](const std::string &expression) -> sol::object {
+    const sol::protected_function_result r =
+        view.safe_script("return " + expression, sol::script_pass_on_error);
+    const std::string failure = r.valid() ? std::string{} : error_text(r);
+    REQUIRE_MESSAGE(r.valid(), failure);
+    return r.get<sol::object>(0);
+  };
+  const auto history_size = [&] { return app.notifications().history().size(); };
+  const auto rows = [&] { return registry.size(); };
+  const auto rejected = [&](const std::string &expression) {
+    const std::size_t before_history = history_size();
+    const std::size_t before_rows = rows();
+    const sol::object result = run(expression);
+    CHECK(result.get_type() == sol::type::boolean);
+    CHECK_FALSE(result.as<bool>());
+    CHECK(history_size() == before_history);
+    CHECK(rows() == before_rows);
+    CHECK(app.popup_count() == 0);
+  };
+
+  // A plain post keeps the toast path: no card and no registry row.
+  const sol::object plain =
+      run(R"(otter.message.post("info", "plain"))");
+  CHECK(plain.get_type() == sol::type::number);
+  CHECK(rows() == 0);
+  CHECK(app.popup_count() == 0);
+  REQUIRE(app.notifications().current() != nullptr);
+  const std::uint64_t toast_id = app.notifications().current()->id;
+
+  // Every invalid shape is one false, with nothing recorded or opened.
+  rejected(R"(otter.message.post("info", "m", { actions = "nope" }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {} }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = function() end },
+    { label = "b", run = function() end },
+    { label = "c", run = function() end },
+    { label = "d", run = function() end },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = { "row" } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { run = function() end },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "", run = function() end },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = 1, run = function() end },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a" },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = 1 },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = function() end, key = 1 },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = function() end, key = "ab" },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = function() end, key = "1" },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = function() end, key = " " },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = function() end, key = "y" },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = function() end, key = "r" },
+    { label = "b", run = function() end, key = "r" },
+  } }))");
+
+  // A valid table records one history row and opens one modal action card;
+  // the visible toast lane is untouched.
+  const sol::object posted = run(R"(otter.message.post("warn", "Save failed", {
+    detail = "disk full",
+    source = "lua",
+    actions = { { label = "Retry save", run = function() end, key = "r" } },
+  }))");
+  REQUIRE(posted.get_type() == sol::type::number);
+  CHECK(posted.as<double>() > 0);
+  CHECK(rows() == 1);
+  CHECK(history_size() == 2);
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.states().active_name() == "popup");
+  CHECK(app.popup_action_count() == 1);
+  CHECK(app.popup_selected_action() == 0);
+  const otter::app::Message &row = app.notifications().history().front();
+  CHECK(row.text == "Save failed");
+  CHECK(row.detail == "disk full");
+  CHECK(row.source == "lua");
+  CHECK(row.severity == otter::app::Severity::warn);
+  REQUIRE(app.notifications().current() != nullptr);
+  CHECK(app.notifications().current()->id == toast_id);
+  CHECK(app.notifications().current()->text == "plain");
+
+  app.popup_dismiss(false); // drop the card so the case leaves clean UI state
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
 }

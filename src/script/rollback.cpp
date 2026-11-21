@@ -11,6 +11,8 @@ namespace otter::script {
 
 namespace {
 
+const otter::log::Logger log_ = {};
+
 // One protected on_exit during rollback is allowed to fail: the note
 // goes into the returned string, the rest of the restore continues.
 std::string exit_note(const keymap::state::Result<void> &off) {
@@ -38,6 +40,8 @@ Snapshot take_snapshot(ScriptEngine &engine) {
   s.active_state = engine.app() ? engine.app()->states().active_name() : "";
   s.hooks = engine.hooks().snapshot();
   s.slots = engine.slots().snapshot();
+  s.actions = engine.actions().snapshot();
+  s.action_generation = engine.actions().generation();
   s.rules = engine.rules().snapshot();
   s.config = engine.config().snapshot();
   if (ModeManager *modes = engine.mode_manager()) {
@@ -47,12 +51,19 @@ Snapshot take_snapshot(ScriptEngine &engine) {
   return s;
 }
 
-std::string restore_snapshot(ScriptEngine &engine, const Snapshot &s) {
+std::string restore_snapshot(ScriptEngine &engine, const Snapshot &s,
+                             bool announce_actions) {
   std::string rollback;
   // A failing on_exit must not abort the rest of the rollback;
   // switch_to_none already cleared the active name before the hook ran.
   if (app::App *app = engine.app()) {
+    // The exit below runs the active state's on_exit. The popup state's
+    // hook declines its front card, but the card is App state the snapshot
+    // cannot put back: hold it through the exit and let the prune at the
+    // end drop only the refs that actually died.
+    app->set_popup_exit_guard(true);
     rollback = exit_note(app->states().switch_to_none());
+    app->set_popup_exit_guard(false);
 
     // commands: whatever holds a snapshotted name now is dropped, the
     // snapshot goes back under its ORIGINAL id — bindings keep working.
@@ -107,12 +118,21 @@ std::string restore_snapshot(ScriptEngine &engine, const Snapshot &s) {
   // The new registries restore wholesale (ruling: clear + assign).
   engine.hooks().restore(s.hooks);
   engine.slots().restore(s.slots);
+  engine.actions().restore(s.actions);
+  if (s.action_generation != engine.actions().generation())
+    log_.debug("restore: action snapshot generation {} != live {}",
+               s.action_generation, engine.actions().generation());
   engine.rules().restore(s.rules);
   engine.config().restore(s.config);
   if (ModeManager *modes = engine.mode_manager()) {
     modes->restore(s.modes);
     modes->restore_doc_states(s.doc_states);
   }
+  // Ordering is load-bearing: prune only AFTER the rows were restored, or
+  // the failing file's own (still-registered) rows would mask its dead refs.
+  // This single call serves reload AND probe AND per-file rollback.
+  if (app::App *app = engine.app())
+    app->prune_script_actions(announce_actions);
   return rollback;
 }
 

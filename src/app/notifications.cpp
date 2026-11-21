@@ -9,6 +9,14 @@ namespace {
 std::uint32_t clamp_duration(std::uint32_t ms) {
   return std::clamp(ms, Notifications::kMin_ms, Notifications::kMax_ms);
 }
+
+// The single-line summary of the event (spec §2): embedded newlines would
+// span several rows of the history card.
+void flatten_text(std::string &text) {
+  for (char &c : text)
+    if (c == '\n' || c == '\r')
+      c = ' ';
+}
 } // namespace
 
 std::uint32_t Notifications::default_duration(Severity severity) {
@@ -123,9 +131,7 @@ std::uint64_t Notifications::post(Severity severity, std::string text,
   // `text` is the single-line summary of the event (spec §2): flatten a
   // caller's embedded newline before dedup compares it, or one message
   // would span several rows of the history card.
-  for (char &c : text)
-    if (c == '\n' || c == '\r')
-      c = ' ';
+  flatten_text(text);
 
   // Dedup: the same (severity, text, source) still live collapses into one
   // message with a count, and its countdown restarts.
@@ -153,20 +159,8 @@ std::uint64_t Notifications::post(Severity severity, std::string text,
       return queued.id;
     }
 
-  Message message;
-  message.id = next_id_++;
-  message.severity = severity;
-  message.text = std::move(text);
-  message.detail = std::move(options.detail);
-  message.source = std::move(options.source);
-  message.duration_ms = options.duration_ms == 0
-                            ? default_duration(severity)
-                            : clamp_duration(options.duration_ms);
-  message.remaining_ms = message.duration_ms;
-
-  history_.push_front(message);
-  if (history_.size() > kHistory)
-    history_.pop_back();
+  Message message = make_message(severity, std::move(text), std::move(options));
+  push_history(message);
 
   if (!current_) {
     current_ = std::move(message);
@@ -181,6 +175,37 @@ std::uint64_t Notifications::post(Severity severity, std::string text,
     queue_.push_back(std::move(message));
   }
   return history_.front().id;
+}
+
+std::uint64_t Notifications::record(Severity severity, std::string text,
+                                    Message_options options) {
+  // Same construction as post(), but this message never enters the visible
+  // lane or the burst window: it exists for the history card only.
+  flatten_text(text);
+  Message message = make_message(severity, std::move(text), std::move(options));
+  push_history(std::move(message));
+  return history_.front().id;
+}
+
+Message Notifications::make_message(Severity severity, std::string text,
+                                    Message_options options) {
+  Message message;
+  message.id = next_id_++;
+  message.severity = severity;
+  message.text = std::move(text);
+  message.detail = std::move(options.detail);
+  message.source = std::move(options.source);
+  message.duration_ms = options.duration_ms == 0
+                            ? default_duration(severity)
+                            : clamp_duration(options.duration_ms);
+  message.remaining_ms = message.duration_ms;
+  return message;
+}
+
+void Notifications::push_history(Message message) {
+  history_.push_front(std::move(message));
+  if (history_.size() > kHistory)
+    history_.pop_back();
 }
 
 bool Notifications::dismiss(std::uint64_t id) {

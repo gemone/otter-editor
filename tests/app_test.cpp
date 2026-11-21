@@ -4482,6 +4482,143 @@ TEST_CASE("opening the command line discards queued popups") {
   CHECK(app.states().active_name() == "prompt");
 }
 
+TEST_CASE("non-modal popup: no state switch, stays until Esc") {
+  REQUIRE(g_dummy_env);
+  App app;
+  app.open_nonmodal_popup("detail", "long text", otter::app::Severity::error);
+  CHECK(app.popup_count() == 1);
+  CHECK_FALSE(app.popup_modal_active());
+  // It owns no keyboard: no redirect state, no focus grab.
+  CHECK(app.states().active_name().empty());
+
+  otter::sdl::push_key(Key::escape); // closes the non-modal card
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
+}
+
+TEST_CASE("a modal queued behind a non-modal takes the keyboard after Esc") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int yes = 0;
+  int no = 0;
+  app.open_nonmodal_popup("detail", "long text");
+  app.open_modal_popup("Confirm", "body", true, [&] { ++yes; },
+                       [&] { ++no; });
+  CHECK(app.popup_count() == 2);
+  // The non-modal front keeps the slot, so the modal does not grab the
+  // keyboard yet.
+  CHECK_FALSE(app.popup_modal_active());
+  CHECK(app.states().active_name().empty());
+
+  otter::sdl::push_key(Key::escape); // closes the non-modal, promotes the modal
+  otter::sdl::push_raw_key('y');     // answers the now-live modal
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(yes == 1);
+  CHECK(no == 0);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
+}
+
+TEST_CASE("clicking a toast with a detail opens a non-modal card") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_toast_click.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "x\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  app.post_message(otter::app::Severity::warn, "boom",
+                   otter::app::Message_options{.detail = "stack trace"});
+  // The toast lane sits in the status row; the first frame of run() stores
+  // its rect, then this press hits it.
+  otter::sdl::push_mouse_button(600.0f, 705.0f);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.notifications().current() == nullptr); // toast dismissed
+  CHECK(app.popup_count() == 1);                   // detail card queued
+  CHECK_FALSE(app.popup_modal_active());           // it is non-modal
+  CHECK(app.states().active_name().empty());       // and took no keyboard
+}
+
+TEST_CASE("promoting a queued modal waits for a live command line") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int yes = 0;
+  int no = 0;
+  const auto *search = app.commands().find_by_name("search");
+  REQUIRE(search != nullptr);
+  REQUIRE(app.commands().execute(search->id).has_value());
+  REQUIRE(app.states().active_name() == "prompt");
+  app.open_nonmodal_popup("detail", "long text");
+  app.open_modal_popup("Confirm", "body", true, [&] { ++yes; },
+                       [&] { ++no; });
+  // Dropping the front card must not steal the prompt: switching to the card
+  // would run the prompt's on_exit and record it as the return target, so
+  // closing the card would land in an empty command line.
+  app.popup_dismiss(false);
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.states().active_name() == "prompt");
+
+  // Closing the prompt lets the next key promote the modal, which answers on
+  // the key that follows.
+  otter::sdl::push_key(Key::escape); // closes the prompt
+  otter::sdl::push_raw_key('y');     // answers the now-live modal
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(yes == 1);
+  CHECK(no == 0);
+  CHECK(app.popup_count() == 0);
+}
+
+TEST_CASE("a toast click raises no card while the command line is open") {
+  REQUIRE(g_dummy_env);
+  App app;
+  app.post_message(otter::app::Severity::warn, "boom",
+                   otter::app::Message_options{.detail = "stack trace"});
+  pump_frames(1); // a frame arms the toast's drawn rect
+  otter::sdl::push_raw_key('/');      // opens the search prompt
+  otter::sdl::push_mouse_button(600.0f, 705.0f); // the toast lane, hidden
+  otter::sdl::push_key(Key::escape);             // closes the prompt
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0); // no detail card was raised over the prompt
+}
+
+TEST_CASE("a toast click raises no card while the palette is open") {
+  REQUIRE(g_dummy_env);
+  App app;
+  app.post_message(otter::app::Severity::warn, "boom",
+                   otter::app::Message_options{.detail = "stack trace"});
+  pump_frames(1); // a frame arms the toast's drawn rect
+  push_alt_x();                       // opens M-x
+  otter::sdl::push_mouse_button(600.0f, 705.0f); // the toast lane
+  otter::sdl::push_key(Key::escape);             // mx_cancel
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0); // the palette was not covered by a card
+}
+
+TEST_CASE("a toast click opens its card while the tree has focus") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  show_files_panel(app); // a focused tree is not a keyboard surface
+  app.post_message(otter::app::Severity::warn, "boom",
+                   otter::app::Message_options{.detail = "stack trace"});
+  pump_frames(1);                                // arms the toast's drawn rect
+  otter::sdl::push_mouse_button(600.0f, 705.0f); // the toast lane
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 1); // the detail card is still reachable
+}
+
 TEST_CASE("file operations: rename updates the tree and the selection") {
   REQUIRE(g_dummy_env);
   Temp_tree tree("otter_ft_rename");

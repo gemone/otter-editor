@@ -649,12 +649,17 @@ public:
   // -- modal popup surface (tests drive the queue directly) -----------------
   // Queue a modal card (title + body + yes/no; Enter takes default_yes)
   // through the same surface the file-delete confirmation uses. At most one
-  // popup is live (the front); the rest wait and become live in order. Only
-  // modal popups are queued this round — the non-modal card is a later phase.
+  // popup is live (the front); the rest wait and become live in order.
   // `severity` colours the title (the delete confirmation uses warn).
   void open_modal_popup(std::string title, std::string body, bool default_yes,
                         std::function<void()> yes, std::function<void()> no,
                         Severity severity = Severity::info);
+  // Queue a non-modal card (title + body). It joins the same queue but never
+  // takes the keyboard: no state switch, no dimming, no IME/focus move. It
+  // stays until Esc or a click dismisses it; a modal queued behind it waits
+  // and then takes over. Used by the toast's click-through detail surface.
+  void open_nonmodal_popup(std::string title, std::string body,
+                           Severity severity = Severity::info);
   // The live (front) popup is modal.
   bool popup_modal_active() const;
   // Give the keyboard to the front queued modal when the "popup" state is
@@ -968,6 +973,9 @@ private:
   // through notifications_ instead; draw() lets the message win the slot.
   std::string status_notice_;
   Notifications notifications_;
+  // The toast lane's drawn rect from the last frame (empty without a toast):
+  // a press inside it opens the detail card, or just dismisses the toast.
+  ui::Rect toast_rect_;
   // The statusline string the last frame actually drew (empty when the
   // built-in segments drew): the fitted slot answer, so tests can assert
   // the ruling-9 fit/truncation without pixel access.
@@ -1108,8 +1116,9 @@ private:
     std::size_t history_index = 0;
     std::string draft;
   };
-  // A modal floating card. Its storage is a deque: the front is the live
-  // popup, the rest wait behind it (at most one is drawn/keyed at a time).
+  // A floating card. Its storage is a deque: the front is the live popup,
+  // the rest wait behind it (at most one is drawn/keyed at a time). Only a
+  // modal front takes the keyboard; a non-modal front draws only.
   struct Popup {
     std::string title;
     std::string body;
@@ -1121,6 +1130,9 @@ private:
   };
   std::optional<Prompt> prompt_;
   std::deque<Popup> popups_;
+  // The front card's drawn rect from the last frame (empty with no popup):
+  // a press inside a non-modal card closes it.
+  ui::Rect popup_rect_;
   // Set when a popup is dismissed from inside the state's own on_exit:
   // re-entering "popup" there would switch states mid-transition, so the
   // next key dispatch (or the service tick) promotes the queued card.
@@ -1190,9 +1202,11 @@ private:
 
   void open_prompt(Prompt prompt);
   // Queue a popup. A modal one switches to the "popup" state when it becomes
-  // the live front; the other redirect surfaces are superseded the same way
-  // open_prompt supersedes them, but an already-live popup is NOT: a new
-  // popup waits behind it (at most one popup is live).
+  // the live front; a non-modal one never touches the keyboard. The other
+  // redirect surfaces are superseded the same way open_prompt supersedes
+  // them, but an already-live popup is NOT: a new popup waits behind it (at
+  // most one popup is live). A non-modal front keeps the slot even when a
+  // modal is queued behind it.
   void open_popup(Popup popup);
   // Decline the live popup and drop it (used by the state's on_exit: the
   // registry has already left "popup").

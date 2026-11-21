@@ -1211,13 +1211,13 @@ void App::open_prompt(Prompt prompt) {
 }
 
 void App::open_popup(Popup popup) {
-  // This round is the modal card only; the non-modal popup arrives with the
-  // message-centre detail surface (docs/notifications.md, phase P2).
-  if (!popup.modal) {
-    // Non-modal cards arrive with the message-centre detail surface (P2
-    // remainder): say so instead of dropping the caller's card silently.
-    log_.warning("non-modal popup ignored (not implemented yet): " +
-                 popup.title);
+  // A non-modal card joins the same queue but never takes the keyboard: no
+  // state switch, no focus/IME move. It draws as the front card until Esc or
+  // a click dismisses it. A modal queued behind a non-modal front waits too:
+  // that card still owns the one visible slot, and the modal takes the
+  // keyboard only once it is dismissed (promote_queued_popup).
+  if (!popup.modal || (!popups_.empty() && !popups_.front().modal)) {
+    popups_.push_back(std::move(popup));
     return;
   }
   // A new dialog supersedes the OTHER redirect surfaces exactly like
@@ -1294,8 +1294,21 @@ void App::popup_dismiss(bool accepted) {
 }
 
 void App::promote_queued_popup() {
-  if (!popup_modal_active() || states_.active_name() == "popup")
+  // A non-modal front owns no keyboard, so there is nothing to promote and
+  // nothing to re-arm: the flag must not pin itself on such a queue.
+  if (!popup_modal_active())
     return;
+  if (states_.active_name() == "popup")
+    return;
+  // Another redirect surface (prompt, M-x, a picker) still owns the keyboard
+  // — the user may be mid-typing. Switching to the card would run that
+  // surface's on_exit (dropping its query) and record it as the state to
+  // return to, so answering the card would land in a blank M-x/prompt.
+  // Wait for it to close: dispatch_key and the service tick retry this.
+  if (echo_active()) {
+    popup_promote_pending_ = true;
+    return;
+  }
   if (auto switched = states_.switch_to("popup"); !switched)
     log_.warning("popup switch failed: " +
                  keymap::state::message(switched.error()));
@@ -1316,6 +1329,16 @@ void App::open_modal_popup(std::string title, std::string body,
   popup.default_yes = default_yes;
   popup.yes = std::move(yes);
   popup.no = std::move(no);
+  open_popup(std::move(popup));
+}
+
+void App::open_nonmodal_popup(std::string title, std::string body,
+                              Severity severity) {
+  Popup popup;
+  popup.title = std::move(title);
+  popup.body = std::move(body);
+  popup.severity = severity;
+  popup.modal = false;
   open_popup(std::move(popup));
 }
 
@@ -2816,6 +2839,7 @@ void App::draw() {
   // dedup count) owns the free span while it is visible; otherwise the live
   // status text draws there. Both are ellipsized instead of colliding with
   // the position/mode text or the line count.
+  toast_rect_ = {};
   const Message *toast = notifications_.current();
   const std::string lane =
       toast != nullptr ? message_label(*toast) : status_notice_;
@@ -2830,6 +2854,10 @@ void App::draw() {
         const float notice_w = backend_->measure_text(notice);
         backend_->draw_text(left + kNoticePadding + (gap - notice_w) / 2.0f,
                             status_y, notice, lane_color);
+        // Only a real toast is clickable: a plain status notice has no
+        // detail surface to open.
+        if (toast != nullptr)
+          toast_rect_ = {left, status_y, gap, line_h};
       }
     }
   }
@@ -2843,6 +2871,9 @@ void App::draw() {
                         kPanelBg);
     draw_edit_line(kMargin, status_y, line_h, prompt_->title, prompt_->buffer,
                    prompt_->caret);
+    // The command line paints over the toast lane: the toast is not on
+    // screen, so it must not keep a clickable rect from earlier in the frame.
+    toast_rect_ = {};
   }
 
   // -- floating panels above the status bar ---------------------------------
@@ -2855,6 +2886,8 @@ void App::draw() {
   if (dim_surface)
     backend_->draw_rect(0.0f, 0.0f, static_cast<float>(window_->size().first),
                         layout_.status_top, {0, 0, 0, 130});
+  // Hit rects are per-frame: the card branch re-arms it below.
+  popup_rect_ = {};
   if (popup_modal_active())
     draw_popup(line_h);
   else if (fuzzy_)
@@ -2869,6 +2902,14 @@ void App::draw() {
     draw_which_key(line_h);
   else
     draw_lsp_panels(line_h);
+  // A non-modal card draws on top but owns nothing: no dim, no band, no
+  // state, no keyboard. It yields to a redirect surface (M-x, a picker, the
+  // command line) — the card's top-centre frame would cover the palette the
+  // user is typing into — and appears once that surface closes. A focused
+  // tree/panel is not a conflict: the card stays readable beside it. Only
+  // the front card is ever drawn.
+  if (!popup_modal_active() && !popups_.empty() && !echo_active())
+    draw_popup(line_h);
 
   // the title tracks the modified flag's edges only (setting it every
   // frame can make the window system flicker)
@@ -4388,6 +4429,7 @@ void App::draw_lsp_panels(float line_h) {
 }
 
 void App::draw_popup(float line_h) {
+  popup_rect_ = {};
   if (popups_.empty())
     return;
   const Popup &popup = popups_.front();
@@ -4412,14 +4454,18 @@ void App::draw_popup(float line_h) {
     start = nl + 1;
   }
   // The card must stay on screen: cap the body rows to what fits above the
-  // status bar (a long body is clipped, not spilled over the editor).
+  // status bar (a long body is clipped, not spilled over the editor). A
+  // modal card also reserves its action hint row; a non-modal one does not.
+  const float extra_rows = popup.modal ? 2.0f : 1.0f;
   const float max_h = std::max(0.0f, layout_.status_top - panel_y) - 14.0f;
-  const auto max_rows =
-      static_cast<std::size_t>(std::max(1.0f, max_h / line_h - 2.0f));
+  const auto max_rows = static_cast<std::size_t>(
+      std::max(1.0f, max_h / line_h - extra_rows));
   if (body.size() > max_rows)
     body.resize(max_rows);
   const float panel_h =
-      (static_cast<float>(body.size()) + 2.0f) * line_h + 14.0f;
+      (static_cast<float>(body.size()) + extra_rows) * line_h + 14.0f;
+  // Store the drawn card: a non-modal card closes on a press inside it.
+  popup_rect_ = {panel_x, panel_y, panel_w, panel_h};
   // The message-centre theme keys (docs/notifications.md §6): a theme that
   // omits them keeps the palette's exact pixels.
   const render::Color frame = ui::resolve_color(
@@ -4448,12 +4494,15 @@ void App::draw_popup(float line_h) {
     backend_->draw_text(text_x, body_y + static_cast<float>(i) * line_h,
                         fit_status_text(*backend_, body[i], text_w), kStatusFg);
   // The action hint names the visible default ([Y/n] vs [y/N]) and the
-  // universal exit, mirroring the old status-row dialog hint.
-  const std::string hint =
-      std::string(popup.default_yes ? "[Y/n]" : "[y/N]") + "  Esc cancels";
-  backend_->draw_text(text_x,
-                      body_y + static_cast<float>(body.size()) * line_h + 2.0f,
-                      fit_status_text(*backend_, hint, text_w), kLineNoFg);
+  // universal exit, mirroring the old status-row dialog hint. A non-modal
+  // card has no answer keys; it closes on Esc or a click.
+  if (popup.modal) {
+    const std::string hint =
+        std::string(popup.default_yes ? "[Y/n]" : "[y/N]") + "  Esc cancels";
+    backend_->draw_text(
+        text_x, body_y + static_cast<float>(body.size()) * line_h + 2.0f,
+        fit_status_text(*backend_, hint, text_w), kLineNoFg);
+  }
 }
 
 void App::draw_mx_panel(float line_h) {
@@ -4668,6 +4717,28 @@ void App::handle_event(const sdl::Event &event) {
     clear_preedit();           // clicking cancels an IME composition
     completion_panel_.reset(); // a click leaves any LSP panel
     hover_panel_.reset();
+
+    // A non-modal card closes on any press inside it (the pointer is its
+    // second dismissal, beside Esc; it owns no keyboard, so there is no
+    // other way to answer it). The rect comes from the last draw.
+    if (!popups_.empty() && !popups_.front().modal &&
+        popup_rect_.contains(event.mouse_x, event.mouse_y)) {
+      popup_dismiss(false);
+      return;
+    }
+    // Clicking the visible toast opens its detail card (non-modal) and drops
+    // the toast; a toast without a detail is simply dismissed. A live
+    // redirect (M-x, a picker, the command line) owns the press's intent, and
+    // a card raised there would cover the surface being typed into — the
+    // toast waits for that surface to close.
+    if (const Message *toast = notifications_.current();
+        toast != nullptr && !echo_active() &&
+        toast_rect_.contains(event.mouse_x, event.mouse_y)) {
+      if (!toast->detail.empty())
+        open_nonmodal_popup(toast->text, toast->detail, toast->severity);
+      notifications_.dismiss_current();
+      return;
+    }
 
     // Click-to-focus BEFORE the editor's scrollbar hit test: the topmost
     // visible panel under the pointer owns the press. A press in a
@@ -5526,8 +5597,10 @@ void App::setup_keymap() {
           log_.warning("quit_forget: " + history::message(discarded.error()));
         quit_requested_ = true;
       });
-  // Esc's base rung: dismiss inward-out — selection, then a status
-  // notice. Esc never quits; quitting is C-x C-c (or M-x quit).
+  // Esc's base rung: dismiss inward-out — cursors, selection, notice, a
+  // non-modal popup, then the toast. Esc never quits; quitting is C-x C-c
+  // (or M-x quit). A MODAL popup never reaches this command: the "popup"
+  // redirect state owns Esc (popup_no), so its behaviour is unchanged.
   add_command("cancel", "Esc: clear extra cursors, selection or notice", "app",
               [this] {
                 if (editor_.clear_extra_cursors())
@@ -5536,6 +5609,12 @@ void App::setup_keymap() {
                   return;
                 if (!status_notice_.empty())
                   status_notice_.clear();
+                // A non-modal card closes before its toast. Dismissing it may
+                // expose a queued modal, which then takes the keyboard.
+                if (!popups_.empty() && !popups_.front().modal) {
+                  popup_dismiss(false);
+                  return;
+                }
                 notifications_.dismiss_current();
               });
   add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {

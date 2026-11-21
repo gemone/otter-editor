@@ -28,14 +28,20 @@ bool Chunk_queue::drain(const Sink &apply) {
     // The slice points AT this source's bytes (`text` views them, `ref` is
     // copied by value), so consume it BEFORE the sink runs: a throw from
     // the sink must not leave the same slice queued for the next tick.
+    // The LAST slice of an inline source cannot view the slot after the
+    // pop destroys it, so that one slice owns a copy.
+    std::string owned;
     if (const std::string *text = history::inline_text(source.slot)) {
       const std::size_t remaining = text->size() - source.offset;
       const std::size_t take = std::min<std::size_t>(remaining, kChunk);
       slice.text = std::string_view(*text).substr(source.offset, take);
       slice.take = take;
       source.offset += take;
-      if (source.offset >= text->size())
-        sources_.pop_front(); // `text` stays valid: the slot owns the bytes
+      if (source.offset >= text->size()) {
+        owned.assign(slice.text);
+        slice.text = owned;
+        sources_.pop_front();
+      }
       frame += take;
     } else {
       const history::Payload_ref ref = *history::payload_of(source.slot);

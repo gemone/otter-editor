@@ -171,7 +171,8 @@ inline constexpr Default_binding k_default_bindings[] = {
     // [y/N] (the delete confirmation) needs an explicit y; Enter declines.
     // Esc/C-g also exit through the dispatcher's redirect early-exit; these
     // rows only exist for a rebindable record. An action card adds fixed
-    // slots: 1..3 run its actions (out-of-range digits are no-ops).
+    // slots: 1..9 run its actions (out-of-range digits are no-ops); up/down
+    // (and C-n/C-p) move the highlighted row, wrapping.
     {"popup", "y", "popup_yes"},
     {"popup", "Y", "popup_yes"},
     {"popup", "n", "popup_no"},
@@ -179,9 +180,19 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"popup", "<ret>", "popup_accept"},
     {"popup", "<esc>", "popup_no"},
     {"popup", "ctrl-g", "popup_no"},
+    {"popup", "<up>", "popup_action_prev"},
+    {"popup", "<down>", "popup_action_next"},
+    {"popup", "ctrl-p", "popup_action_prev"},
+    {"popup", "ctrl-n", "popup_action_next"},
     {"popup", "1", "popup_action_1"},
     {"popup", "2", "popup_action_2"},
     {"popup", "3", "popup_action_3"},
+    {"popup", "4", "popup_action_4"},
+    {"popup", "5", "popup_action_5"},
+    {"popup", "6", "popup_action_6"},
+    {"popup", "7", "popup_action_7"},
+    {"popup", "8", "popup_action_8"},
+    {"popup", "9", "popup_action_9"},
 
     // ---- fuzzy: the echo-line vocabulary plus the result navigation --------
     // Esc/C-g also exit through the dispatcher's redirect early-exit; these

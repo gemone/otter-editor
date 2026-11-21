@@ -2849,6 +2849,12 @@ TEST_CASE("otter.message.post opts.actions validation matrix") {
     { label = "b", run = function() end },
     { label = "c", run = function() end },
     { label = "d", run = function() end },
+    { label = "e", run = function() end },
+    { label = "f", run = function() end },
+    { label = "g", run = function() end },
+    { label = "h", run = function() end },
+    { label = "i", run = function() end },
+    { label = "j", run = function() end },
   } }))");
   rejected(R"(otter.message.post("info", "m", { actions = { "row" } }))");
   rejected(R"(otter.message.post("info", "m", { actions = {
@@ -2877,6 +2883,9 @@ TEST_CASE("otter.message.post opts.actions validation matrix") {
   } }))");
   rejected(R"(otter.message.post("info", "m", { actions = {
     { label = "a", run = function() end, key = " " },
+  } }))");
+  rejected(R"(otter.message.post("info", "m", { actions = {
+    { label = "a", run = function() end, key = "R" },
   } }))");
   rejected(R"(otter.message.post("info", "m", { actions = {
     { label = "a", run = function() end, key = "y" },
@@ -2912,6 +2921,35 @@ TEST_CASE("otter.message.post opts.actions validation matrix") {
   CHECK(app.notifications().current()->text == "plain");
 
   app.popup_dismiss(false); // drop the card so the case leaves clean UI state
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name().empty());
+}
+
+TEST_CASE("otter.message.post accepts the full nine actions") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const sol::protected_function_result r = view.safe_script(
+      R"(return otter.message.post("info", "nine", {
+        actions = (function()
+          local t = {}
+          for i = 1, 9 do
+            t[i] = { label = "a" .. i, run = function() end }
+          end
+          return t
+        end)(),
+      }))",
+      sol::script_pass_on_error);
+  REQUIRE(r.valid());
+  const sol::object posted = r.get<sol::object>(0);
+  CHECK(posted.get_type() == sol::type::number);
+  CHECK(app.script()->actions().size() == 9);
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.popup_action_count() == 9);
+  CHECK(app.popup_selected_action() == 0);
+  app.popup_dismiss(false);
   CHECK(app.popup_count() == 0);
   CHECK(app.states().active_name().empty());
 }

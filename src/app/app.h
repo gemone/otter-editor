@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -95,7 +96,7 @@ ui::Layout_node make_default_panel_layout();
 // docs/notifications.md §5).
 struct Popup_action {
   std::string label;
-  std::string key;              // one printable byte; "" = numbered slot
+  std::string key;              // one printable; letters lowercase; "" = slot
   std::function<void()> run;    // must not throw (like every command handler)
   std::uint64_t lua_ref = 0;    // 0 = C++ callback
   // Keeps every existing 2-field brace-init compiling:
@@ -113,13 +114,36 @@ struct Script_action {
 };
 
 // Fixed slots per card; extras are dropped with a log line.
-inline constexpr std::size_t kPopupActionSlots = 3;
+inline constexpr std::size_t kPopupActionSlots = 9;
+// Rows visible at once: a taller card scrolls one row at a time.
+inline constexpr std::size_t kPopupActionVisible = 3;
 
 // Pure byte-pinned helpers used to build a card's row and hint strings (and
 // by the tests). `popup_action_row(0, "Retry save") == "[1] Retry save"`.
 std::string popup_action_row(std::size_t slot, std::string_view label);
+// `popup_action_key_rows("r", "Retry save") == "[r] Retry save"`. A DISTINCT
+// name on purpose: an overload taking std::string_view would make
+// popup_action_row(0, "x") ambiguous (0 is a null-pointer constant).
+std::string popup_action_key_rows(std::string_view key,
+                                  std::string_view label);
+// Exactly one action keeps the OLD bytes ("Enter: <label>  Esc dismiss");
+// two or more get the navigation hint. Overload, not a defaulted argument.
 // `popup_action_hint("Retry save") == "Enter: Retry save  Esc dismiss"`.
 std::string popup_action_hint(std::string_view label);
+std::string popup_action_hint(std::string_view label, std::size_t count);
+// The visible window: `scroll` chosen so `selected` is inside
+// [scroll, scroll + visible); `rows` are the rendered lines including the
+// pinned "↑ more" / "↓ more" indicators. Pure; the flags let the drawer
+// paint indicators and rows separately instead of reverse-mapping indexes.
+struct Action_window {
+  std::size_t scroll = 0;
+  std::size_t visible = 0;
+  bool more_above = false;
+  bool more_below = false;
+  std::vector<std::string> rows;
+};
+Action_window popup_action_window(std::span<const Popup_action> actions,
+                                  std::size_t selected);
 
 class App {
   static const otter::log::Logger log_;
@@ -837,6 +861,12 @@ private:
   // same key re-dispatches once with triggers disabled); unbound keys
   // fall to the text-input policy and the on_key_unhandled hook.
   void dispatch_key(const key::Key &k, bool evaluate_triggers = true);
+  // True when a live modal action card owns the keyboard and `k` is a
+  // printable that equals one of its declared keys. Runs that row.
+  bool handle_action_card_key(const key::Key &k);
+  // Move the live card's highlight by `delta` (wrapping); no-op on a card
+  // with at most one action.
+  void move_action_selection(int delta);
   // The text-input policy chain (insert/swallow/redirect), shared by the
   // event path and the progressive-paste replay.
   void handle_text_input(const std::string &text);
@@ -1213,12 +1243,11 @@ private:
     // Fixed action slots (action cards are always modal). `no` never runs an
     // action; the accept path runs the highlighted row.
     std::vector<Popup_action> actions;
-    // The highlighted row of an action card (0 until P5's navigation moves
-    // it). Enter/y run this row.
+    // The highlighted row of an action card: an ABSOLUTE index into actions.
+    // Enter/y and the dynamic-key path run this row; next/prev wrap it.
     std::size_t action_selected = 0;
-    // Presentation is built once at open, not per frame: one `[n] label` row
-    // per action and the modal hint line. The renderer only ellipsizes them.
-    std::vector<std::string> action_rows;
+    // The confirm hint (action cards derive theirs per frame from the
+    // highlighted label and the action count).
     std::string hint;
   };
   std::optional<Prompt> prompt_;

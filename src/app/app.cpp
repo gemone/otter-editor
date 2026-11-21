@@ -21,6 +21,7 @@
 #include "script/script.h"
 #include "ui/editor_view.h"
 #include "ui/file_tree_view.h"
+#include "ui/list_view.h"
 #include "ui/metrics.h"
 #include "ui/output_view.h"
 #include "ui/placeholder_view.h"
@@ -37,6 +38,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -45,12 +47,60 @@ namespace otter::app {
 
 const otter::log::Logger App::log_;
 
+namespace {
+std::string action_row_text(std::string_view tag, std::string_view label) {
+  return "[" + std::string(tag) + "] " + std::string(label);
+}
+} // namespace
+
 std::string popup_action_row(std::size_t slot, std::string_view label) {
-  return "[" + std::to_string(slot + 1) + "] " + std::string(label);
+  return action_row_text(std::to_string(slot + 1), label);
+}
+
+std::string popup_action_key_rows(std::string_view key,
+                                  std::string_view label) {
+  return action_row_text(key, label);
 }
 
 std::string popup_action_hint(std::string_view label) {
   return "Enter: " + std::string(label) + "  Esc dismiss";
+}
+
+std::string popup_action_hint(std::string_view label, std::size_t count) {
+  if (count > 1)
+    return "Enter: " + std::string(label) + "  \xE2\x86\x91\xE2\x86\x93 select"
+                                            "  Esc dismiss";
+  return popup_action_hint(label);
+}
+
+Action_window popup_action_window(std::span<const Popup_action> actions,
+                                  std::size_t selected) {
+  Action_window window;
+  if (actions.empty())
+    return window;
+  window.visible = std::min(actions.size(), kPopupActionVisible);
+  // Keep the selection inside the window (the shared list-view rule, so the
+  // reveal edge cannot drift from the panels).
+  window.scroll =
+      ui::list_view::scroll_to_show(0, std::min(selected, actions.size() - 1),
+                                    actions.size(), window.visible);
+  window.more_above = window.scroll > 0;
+  window.more_below = window.scroll + window.visible < actions.size();
+  window.rows.reserve(window.visible + 2);
+  if (window.more_above)
+    window.rows.push_back("\xE2\x86\x91 more");
+  for (std::size_t i = window.scroll; i < window.scroll + window.visible; ++i) {
+    const Popup_action &action = actions[i];
+    // The number is the ABSOLUTE slot, so digits keep matching the rows the
+    // card renders even while the window is scrolled.
+    window.rows.push_back(
+        action.key.empty()
+            ? popup_action_row(i, action.label)
+            : popup_action_key_rows(action.key, action.label));
+  }
+  if (window.more_below)
+    window.rows.push_back("\xE2\x86\x93 more");
+  return window;
 }
 
 namespace {
@@ -1421,6 +1471,44 @@ std::size_t App::popup_action_count() const {
   return popups_.empty() ? 0 : popups_.front().actions.size();
 }
 
+bool App::handle_action_card_key(const key::Key &k) {
+  // Only the LIVE card owns the keyboard; a deferred card (opened mid-M-x or
+  // behind a prompt) must let the character reach that surface instead.
+  if (!popup_modal_active() || states_.active_name() != "popup")
+    return false;
+  if (k.mods != key::mod_none)
+    return false;
+  // A declared key is a printable (letters lowercase; punctuation may arrive
+  // shift-folded). Other keys keep their normal route, so digits never fight
+  // the slots.
+  if (k.code < 0x21 || k.code > 0x7E)
+    return false;
+  const Popup &card = popups_.front();
+  for (std::size_t i = 0; i < card.actions.size(); ++i) {
+    const Popup_action &action = card.actions[i];
+    if (!action.key.empty() &&
+        static_cast<unsigned char>(action.key.front()) == k.code) {
+      // Run first: closing the card switches states, and the switch's
+      // sync_text_input would clear a swallow armed before it. Arm after so
+      // the key's TEXT_INPUT cannot land in the document it returns to.
+      popup_run_action(i);
+      arm_swallow(k);
+      return true;
+    }
+  }
+  return false;
+}
+
+void App::move_action_selection(int delta) {
+  if (popups_.empty() || popups_.front().actions.size() <= 1)
+    return;
+  Popup &card = popups_.front();
+  const std::size_t count = card.actions.size();
+  const std::size_t current = std::min(card.action_selected, count - 1);
+  card.action_selected =
+      delta > 0 ? (current + 1) % count : (current + count - 1) % count;
+}
+
 void App::promote_queued_popup() {
   // A non-modal front owns no keyboard, so there is nothing to promote and
   // nothing to re-arm: the flag must not pin itself on such a queue.
@@ -1483,11 +1571,10 @@ void App::open_action_popup(std::string title, std::string body,
   popup.default_yes = true;
   popup.defer_while_redirect = true;
   popup.actions = std::move(actions);
-  for (std::size_t i = 0; i < popup.actions.size(); ++i)
-    popup.action_rows.push_back(popup_action_row(i, popup.actions[i].label));
-  popup.hint = popup.actions.empty()
-                   ? popup_confirm_hint(popup.default_yes)
-                   : popup_action_hint(popup.actions.front().label);
+  // Only a confirm card keeps the stored hint; an action card derives it
+  // per frame from the highlighted row (action_selected moves).
+  if (popup.actions.empty())
+    popup.hint = popup_confirm_hint(popup.default_yes);
   open_popup(std::move(popup));
 }
 
@@ -4677,8 +4764,10 @@ void App::draw_popup(float line_h) {
   // The card must stay on screen: cap the body rows to what fits above the
   // status bar (a long body is clipped, not spilled over the editor). A
   // modal card also reserves its action rows and hint row; a non-modal one
-  // does not.
-  const float action_rows = static_cast<float>(popup.action_rows.size());
+  // does not. The action window is derived per frame: the highlight moves.
+  const Action_window window =
+      popup_action_window(popup.actions, popup.action_selected);
+  const float action_rows = static_cast<float>(window.rows.size());
   const float extra_rows = (popup.modal ? 2.0f : 1.0f) + action_rows;
   const float max_h = std::max(0.0f, layout_.status_top - panel_y) - 14.0f;
   const auto max_rows = static_cast<std::size_t>(
@@ -4716,22 +4805,49 @@ void App::draw_popup(float line_h) {
   for (std::size_t i = 0; i < body.size(); ++i)
     backend_->draw_text(text_x, body_y + static_cast<float>(i) * line_h,
                         fit_status_text(*backend_, body[i], text_w), kStatusFg);
-  // Action rows: one fixed slot per line ([1] label ...). They sit between
-  // the body and the hint so a long body is clipped, never the choices.
+  // Action window: optional "↑ more", the visible action rows (numbered by
+  // their ABSOLUTE slot), optional "↓ more", then the hint. The selected row
+  // mirrors the mx-panel style (kCurrentLineBg across the card's inner
+  // width). It sits between the body and the hint so a long body is clipped,
+  // never the choices.
+  const std::size_t selected = selected_action(popup);
   float row_y = body_y + static_cast<float>(body.size()) * line_h + 2.0f;
-  for (std::size_t i = 0; i < popup.action_rows.size(); ++i) {
+  std::size_t row = 0;
+  if (window.more_above) {
+    backend_->draw_text(text_x, row_y,
+                        fit_status_text(*backend_, window.rows[row++], text_w),
+                        kLineNoFg);
+    row_y += line_h;
+  }
+  for (std::size_t i = 0; i < window.visible; ++i) {
+    const bool is_selected = window.scroll + i == selected;
+    if (is_selected)
+      backend_->draw_rect(panel_x + 1.0f, row_y, panel_w - 2.0f, line_h,
+                          kCurrentLineBg);
     backend_->draw_text(
-        text_x, row_y,
-        fit_status_text(*backend_, popup.action_rows[i], text_w), kStatusFg);
+        text_x, row_y, fit_status_text(*backend_, window.rows[row++], text_w),
+        is_selected ? kLineNoCurFg : kStatusFg);
+    row_y += line_h;
+  }
+  if (window.more_below) {
+    backend_->draw_text(text_x, row_y,
+                        fit_status_text(*backend_, window.rows[row++], text_w),
+                        kLineNoFg);
     row_y += line_h;
   }
   // The hint names the visible default ([Y/n] vs [y/N]) and the universal
-  // exit, or the Enter action for an action card. A non-modal card has no
-  // answer keys; it closes on Esc or a click.
-  if (popup.modal)
+  // exit, or the highlighted Enter action plus the navigation hint when the
+  // card has more than one. A non-modal card has no answer keys; it closes
+  // on Esc or a click.
+  if (popup.modal) {
+    const std::string hint =
+        popup.actions.empty()
+            ? popup.hint
+            : popup_action_hint(popup.actions[selected].label,
+                                popup.actions.size());
     backend_->draw_text(text_x, row_y,
-                        fit_status_text(*backend_, popup.hint, text_w),
-                        kLineNoFg);
+                        fit_status_text(*backend_, hint, text_w), kLineNoFg);
+  }
 }
 
 void App::draw_mx_panel(float line_h) {
@@ -6054,8 +6170,8 @@ void App::setup_keymap() {
   add_command("popup_accept", "Popup: choose the default answer", "app",
               [this] {
                 // Enter takes the visible default ([Y/n] accepts, [y/N]
-                // declines), so a destructive default still needs y. An
-                // action card's default is "yes": slot 1 runs.
+                // declines), so a destructive default still needs y. On an
+                // action card it runs the highlighted row.
                 if (!popups_.empty())
                   popup_dismiss(popups_.front().default_yes);
               });
@@ -6066,6 +6182,12 @@ void App::setup_keymap() {
     add_command("popup_action_" + n, "Popup: choose action " + n, "app",
                 [this, slot] { popup_run_action(slot); });
   }
+  // Selection navigation: a card with at most one action has nothing to
+  // move; otherwise the highlight wraps so up/down never wedge.
+  add_command("popup_action_next", "Popup: select the next action", "app",
+              [this] { move_action_selection(+1); });
+  add_command("popup_action_prev", "Popup: select the previous action", "app",
+              [this] { move_action_selection(-1); });
   // The history card is a read-only view: one non-modal popup, no key
   // binding of its own (M-x only), so it never competes for the keyboard.
   add_command("messages", "Messages: show the recent message history", "app",
@@ -6728,6 +6850,12 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // (B2) The on_key_press hook: any callback returning boolean false
   // swallows the key — it reaches no layer, no policy and no hook.
   if (emit_script_hook("on_key_press"))
+    return;
+
+  // The live modal action card's declared keys run their row. This sits
+  // ahead of the pending-sequence layer: a card owns the keyboard, so a
+  // printable never starts a chord behind it.
+  if (handle_action_card_key(k))
     return;
 
   // 1. a pending sequence only continues in the keymap it started in

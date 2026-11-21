@@ -131,10 +131,18 @@ void Message_bindings::bind_all(sol::state &lua) {
             if (key.size() != 1)
               return fail("action key must be a one-character string");
             const auto byte = static_cast<unsigned char>(key[0]);
+            // SDL folds shift-only punctuation to that character with no
+            // modifier (":" on shift+;), so punctuation is safe; an uppercase
+            // LETTER arrives as a lowercase code plus Shift and could never
+            // match the unmodified-key dispatcher. Digits stay reserved for
+            // the numbered slots.
             if (byte < 0x21 || byte > 0x7E ||
                 (byte >= '1' && byte <= '9'))
               return fail("action key must be a printable non-digit character");
-            if (byte == 'y' || byte == 'Y' || byte == 'n' || byte == 'N')
+            if (byte >= 'A' && byte <= 'Z')
+              return fail("action key must be lowercase (Shift+letter cannot "
+                          "reach the card)");
+            if (byte == 'y' || byte == 'n')
               return fail("action key '" + key +
                           "' conflicts with popup_yes (use the row instead)");
             if (std::find(keys.begin(), keys.end(), key) != keys.end())

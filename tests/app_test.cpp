@@ -30,6 +30,7 @@
 #include "ui/file_tree_view.h"
 #include "ui/output_view.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -101,6 +102,17 @@ void push_redo() { otter::sdl::push_raw_key('/', true, true); }
 void push_copy() { push_alt('w', "∑"); }
 void push_cut() { otter::sdl::push_ctrl_key('w'); }
 void push_paste() { otter::sdl::push_ctrl_key('y'); }
+
+// Build one action row (the struct has constructors, so no designated init).
+otter::app::Popup_action action_row(std::string label,
+                                    std::function<void()> run,
+                                    std::string key = {}) {
+  otter::app::Popup_action row;
+  row.label = std::move(label);
+  row.key = std::move(key);
+  row.run = std::move(run);
+  return row;
+}
 
 // The modal plugin ships beside this binary (tests.lua after_build).
 const char *plugin_path() {
@@ -4848,7 +4860,8 @@ TEST_CASE("action card: modal, owns the popup state, plain cards have none") {
 }
 
 TEST_CASE(
-    "action slots 1..3 run once and close; Esc runs none; Enter/y run 1") {
+    "action slots 1..9 run once and close; Esc runs none; Enter/y run the "
+    "highlighted row") {
   REQUIRE(g_dummy_env);
   App app;
   const auto named = [&](const char *n) {
@@ -4858,54 +4871,53 @@ TEST_CASE(
   };
   const auto *popup_state = app.states().find("popup");
   REQUIRE(popup_state != nullptr);
-  CHECK(popup_state->keymap.lookup(otter::test::seq_of("1")).value() ==
-        named("popup_action_1"));
-  CHECK(popup_state->keymap.lookup(otter::test::seq_of("2")).value() ==
-        named("popup_action_2"));
-  CHECK(popup_state->keymap.lookup(otter::test::seq_of("3")).value() ==
-        named("popup_action_3"));
+  for (std::size_t slot = 1; slot <= otter::app::kPopupActionSlots; ++slot) {
+    const std::string name = "popup_action_" + std::to_string(slot);
+    CHECK(popup_state->keymap.lookup(otter::test::seq_of(std::to_string(slot)))
+              .value() == named(name.c_str()));
+  }
 
-  int runs[3] = {0, 0, 0};
+  std::array<int, otter::app::kPopupActionSlots> runs{};
   const auto open = [&] {
-    app.open_action_popup("Pick", "body",
-                          {{"One", [&] { ++runs[0]; }},
-                           {"Two", [&] { ++runs[1]; }},
-                           {"Three", [&] { ++runs[2]; }}});
-    REQUIRE(app.popup_action_count() == 3);
+    std::vector<otter::app::Popup_action> actions;
+    for (std::size_t i = 0; i < runs.size(); ++i)
+      actions.push_back(otter::app::Popup_action{
+          std::string(1, static_cast<char>('A' + i)), [&runs, i] { ++runs[i]; }});
+    app.open_action_popup("Pick", "body", std::move(actions));
+    REQUIRE(app.popup_action_count() == otter::app::kPopupActionSlots);
   };
 
-  // Each slot runs exactly once and the card closes (state left too).
-  for (std::size_t i = 0; i < 3; ++i) {
-    runs[0] = runs[1] = runs[2] = 0;
+  // Each slot runs exactly once and the card closes (state left too). Slot 4
+  // and slot 9 are asserted explicitly: the capacity lift, not a prefix.
+  for (std::size_t i = 0; i < runs.size(); ++i) {
+    runs.fill(0);
     open();
     app.popup_run_action(i);
-    CHECK(runs[i] == 1);
-    CHECK(runs[(i + 1) % 3] == 0);
-    CHECK(runs[(i + 2) % 3] == 0);
+    for (std::size_t j = 0; j < runs.size(); ++j)
+      CHECK(runs[j] == (j == i ? 1 : 0));
     CHECK(app.popup_count() == 0);
     CHECK(app.states().active_name().empty());
   }
 
   // Esc / popup_no runs no action.
-  runs[0] = runs[1] = runs[2] = 0;
+  runs.fill(0);
   open();
   app.popup_dismiss(false);
-  CHECK(runs[0] == 0);
-  CHECK(runs[1] == 0);
-  CHECK(runs[2] == 0);
+  for (const int count : runs)
+    CHECK(count == 0);
   CHECK(app.popup_count() == 0);
 
-  // Enter (popup_accept) takes the action card's default: slot 1.
-  runs[0] = runs[1] = runs[2] = 0;
+  // Enter (popup_accept) runs the highlighted row; it starts at slot 1.
+  runs.fill(0);
   open();
   REQUIRE(app.commands().execute(named("popup_accept")).has_value());
   CHECK(runs[0] == 1);
-  CHECK(runs[1] == 0);
-  CHECK(runs[2] == 0);
+  for (std::size_t j = 1; j < runs.size(); ++j)
+    CHECK(runs[j] == 0);
   CHECK(app.popup_count() == 0);
 
   // y (popup_yes) is the same accept path.
-  runs[0] = runs[1] = runs[2] = 0;
+  runs.fill(0);
   open();
   REQUIRE(app.commands().execute(named("popup_yes")).has_value());
   CHECK(runs[0] == 1);
@@ -4928,22 +4940,22 @@ TEST_CASE("an out-of-range action slot leaves the card live") {
   CHECK(app.popup_count() == 0);
 }
 
-TEST_CASE("a fourth action is dropped; only the first three slots exist") {
+TEST_CASE("a tenth action is dropped; only the first nine slots exist") {
   REQUIRE(g_dummy_env);
   App app;
-  int runs[4] = {0, 0, 0, 0};
-  app.open_action_popup("Pick", "body",
-                        {{"One", [&] { ++runs[0]; }},
-                         {"Two", [&] { ++runs[1]; }},
-                         {"Three", [&] { ++runs[2]; }},
-                         {"Four", [&] { ++runs[3]; }}});
+  std::array<int, 10> runs{};
+  std::vector<otter::app::Popup_action> actions;
+  for (std::size_t i = 0; i < runs.size(); ++i)
+    actions.push_back(otter::app::Popup_action{
+        std::string(1, static_cast<char>('A' + i)), [&runs, i] { ++runs[i]; }});
+  app.open_action_popup("Pick", "body", std::move(actions));
   CHECK(app.popup_action_count() == otter::app::kPopupActionSlots);
-  app.popup_run_action(3); // truncated: no such slot
-  CHECK(runs[3] == 0);
+  app.popup_run_action(9); // truncated: no such slot
+  CHECK(runs[9] == 0);
   CHECK(app.popup_count() == 1);
-  app.popup_run_action(2);
-  CHECK(runs[2] == 1);
-  CHECK(runs[3] == 0);
+  app.popup_run_action(8); // the last surviving slot still runs
+  CHECK(runs[8] == 1);
+  CHECK(runs[9] == 0);
   CHECK(app.popup_count() == 0);
 }
 
@@ -5174,8 +5186,236 @@ TEST_CASE("action row and hint bytes are pinned") {
   CHECK(otter::app::popup_action_row(0, "Retry save") == "[1] Retry save");
   CHECK(otter::app::popup_action_row(1, "Discard") == "[2] Discard");
   CHECK(otter::app::popup_action_row(2, "Close") == "[3] Close");
+  CHECK(otter::app::popup_action_row(8, "Last") == "[9] Last");
+  CHECK(otter::app::popup_action_key_rows("r", "Retry save") ==
+        "[r] Retry save");
   CHECK(otter::app::popup_action_hint("Retry save") ==
         "Enter: Retry save  Esc dismiss");
+  // One action keeps the old bytes; two or more add the navigation hint.
+  CHECK(otter::app::popup_action_hint("Retry save", 1) ==
+        "Enter: Retry save  Esc dismiss");
+  CHECK(otter::app::popup_action_hint("Save", 2) ==
+        "Enter: Save  \xE2\x86\x91\xE2\x86\x93 select  Esc dismiss");
+}
+
+TEST_CASE("popup_action_window bytes are pinned") {
+  const auto make_actions = [](std::size_t count) {
+    std::vector<otter::app::Popup_action> rows;
+    for (std::size_t i = 0; i < count; ++i)
+      rows.push_back(action_row(std::string(1, static_cast<char>('A' + i)),
+                                [] {}));
+    return rows;
+  };
+  const std::vector<otter::app::Popup_action> none;
+  const otter::app::Action_window empty =
+      otter::app::popup_action_window(none, 0);
+  CHECK(empty.scroll == 0);
+  CHECK(empty.rows.empty());
+
+  // One and three actions fill the window without indicators.
+  const auto one = make_actions(1);
+  CHECK(otter::app::popup_action_window(one, 0).scroll == 0);
+  CHECK(otter::app::popup_action_window(one, 0).rows ==
+        std::vector<std::string>{"[1] A"});
+  const auto three = make_actions(3);
+  CHECK(otter::app::popup_action_window(three, 0).scroll == 0);
+  CHECK(otter::app::popup_action_window(three, 2).scroll == 0);
+  CHECK(otter::app::popup_action_window(three, 2).rows ==
+        std::vector<std::string>{"[1] A", "[2] B", "[3] C"});
+
+  // Four actions: a bottom indicator at the top, a top one at the end.
+  const auto four = make_actions(4);
+  CHECK(otter::app::popup_action_window(four, 0).scroll == 0);
+  CHECK(otter::app::popup_action_window(four, 0).rows ==
+        std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
+  CHECK(otter::app::popup_action_window(four, 1).scroll == 0); // middle
+  CHECK(otter::app::popup_action_window(four, 3).scroll == 1); // last
+  CHECK(otter::app::popup_action_window(four, 3).rows ==
+        std::vector<std::string>{"\xE2\x86\x91 more", "[2] B", "[3] C",
+                                 "[4] D"});
+
+  // Nine actions keep the absolute slot numbers while scrolling.
+  const auto nine = make_actions(9);
+  CHECK(otter::app::popup_action_window(nine, 0).scroll == 0);
+  CHECK(otter::app::popup_action_window(nine, 0).visible == 3);
+  CHECK_FALSE(otter::app::popup_action_window(nine, 0).more_above);
+  CHECK(otter::app::popup_action_window(nine, 0).more_below);
+  CHECK(otter::app::popup_action_window(nine, 0).rows ==
+        std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
+  CHECK(otter::app::popup_action_window(nine, 4).scroll == 2); // middle
+  CHECK(otter::app::popup_action_window(nine, 4).more_above);
+  CHECK(otter::app::popup_action_window(nine, 4).more_below);
+  CHECK(otter::app::popup_action_window(nine, 4).rows ==
+        std::vector<std::string>{"\xE2\x86\x91 more", "[3] C", "[4] D",
+                                 "[5] E", "\xE2\x86\x93 more"});
+  CHECK(otter::app::popup_action_window(nine, 8).scroll == 6); // last
+  CHECK(otter::app::popup_action_window(nine, 8).more_above);
+  CHECK_FALSE(otter::app::popup_action_window(nine, 8).more_below);
+  CHECK(otter::app::popup_action_window(nine, 8).rows ==
+        std::vector<std::string>{"\xE2\x86\x91 more", "[7] G", "[8] H",
+                                 "[9] I"});
+}
+
+TEST_CASE(
+    "action navigation: arrows move the highlight and scroll the 3-row "
+    "window") {
+  REQUIRE(g_dummy_env);
+  App app;
+  std::vector<otter::app::Popup_action> five;
+  for (std::size_t i = 0; i < 5; ++i)
+    five.push_back(action_row(std::string(1, static_cast<char>('A' + i)),
+                              [] {}));
+  app.open_action_popup("Pick", "body", five);
+  CHECK(app.popup_selected_action() == 0);
+  CHECK(otter::app::popup_action_window(five, 0).rows ==
+        std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
+  CHECK(otter::app::popup_action_window(five, 4).scroll == 2);
+  CHECK(otter::app::popup_action_window(five, 4).rows ==
+        std::vector<std::string>{"\xE2\x86\x91 more", "[3] C", "[4] D",
+                                 "[5] E"});
+
+  const auto id_of = [&](const char *name) {
+    const auto *cmd = app.commands().find_by_name(name);
+    REQUIRE(cmd != nullptr);
+    return cmd->id;
+  };
+  const auto next = id_of("popup_action_next");
+  const auto prev = id_of("popup_action_prev");
+
+  // Down from 0 four times lands on the last row.
+  for (int i = 0; i < 4; ++i)
+    REQUIRE(app.commands().execute(next).has_value());
+  CHECK(app.popup_selected_action() == 4);
+  // Down from the last wraps to 0; up from 0 wraps to the last.
+  REQUIRE(app.commands().execute(next).has_value());
+  CHECK(app.popup_selected_action() == 0);
+  REQUIRE(app.commands().execute(prev).has_value());
+  CHECK(app.popup_selected_action() == 4);
+
+  // A card with one action has nothing to move.
+  app.popup_dismiss(false);
+  app.open_action_popup("Pick", "body", {action_row("Only", [] {})});
+  REQUIRE(app.commands().execute(next).has_value());
+  REQUIRE(app.commands().execute(prev).has_value());
+  CHECK(app.popup_selected_action() == 0);
+  app.popup_dismiss(false);
+}
+
+TEST_CASE("dynamic action keys run their row and beat digits") {
+  REQUIRE(g_dummy_env);
+  // A non-empty document skips the demo seed, so the baseline is stable.
+  const std::string path = otter::test::temp_path("otter_action_dynamic.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "body\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  int first = 0;
+  int second = 0;
+  int rebound = 0;
+
+  // A user rebinding of the same printable in the popup state must not
+  // shadow the card's declared key.
+  otter::command::Command rebound_cmd;
+  rebound_cmd.name = "test_popup_r_rebind";
+  rebound_cmd.category = "test";
+  rebound_cmd.handler = [&]() -> otter::command::Result<void> {
+    ++rebound;
+    return {};
+  };
+  auto rebound_id = app.commands().register_command(std::move(rebound_cmd));
+  REQUIRE(rebound_id.has_value());
+  auto *popup_state = app.states().find("popup");
+  REQUIRE(popup_state != nullptr);
+  REQUIRE(popup_state->keymap.bind(otter::test::seq_of("r"), *rebound_id)
+              .has_value());
+
+  const std::size_t before = app.document().byte_length();
+  app.open_action_popup(
+      "Pick", "body",
+      {action_row("Dismiss", [&] { ++first; }, "d"),
+       action_row("Retry", [&] { ++second; }, "r")});
+  CHECK(app.popup_action_count() == 2);
+  otter::sdl::push_raw_key('r');  // row 2's declared key
+  otter::sdl::push_text_input("r"); // its text must not land in the document
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(second == 1);
+  CHECK(first == 0);
+  CHECK(rebound == 0);
+  CHECK(app.document().byte_length() == before);
+  CHECK(app.popup_count() == 0);
+
+  // A card deferred behind M-x does not see the key: it lands in the
+  // palette's text and the action never runs.
+  int deferred_runs = 0;
+  otter::command::Command card_cmd;
+  card_cmd.name = "test_dynamic_card_deferred";
+  card_cmd.category = "test";
+  card_cmd.handler = [&]() -> otter::command::Result<void> {
+    app.open_action_popup("Pick", "body",
+                          {action_row("Retry", [&] { ++deferred_runs; }, "r")});
+    return {};
+  };
+  auto card_id = app.commands().register_command(std::move(card_cmd));
+  REQUIRE(card_id.has_value());
+  auto *mx_state = app.states().find("mx");
+  REQUIRE(mx_state != nullptr);
+  REQUIRE(mx_state->keymap.bind(otter::test::seq_of("ctrl-t"), *card_id)
+              .has_value());
+
+  const std::size_t deferred_before = app.document().byte_length();
+  push_alt_x();                   // opens M-x
+  otter::sdl::push_ctrl_key('t'); // queues the card mid-palette
+  otter::sdl::push_raw_key('r');  // goes to the palette, not the card
+  otter::sdl::push_text_input("r");
+  otter::sdl::push_key(Key::escape); // closes M-x
+  otter::sdl::push_key(Key::escape); // declines the promoted card
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(deferred_runs == 0);
+  CHECK(app.document().byte_length() == deferred_before);
+  CHECK(app.popup_count() == 0);
+}
+
+TEST_CASE("Enter runs the highlighted row, y is its alias") {
+  REQUIRE(g_dummy_env);
+  App app;
+  int runs[3] = {0, 0, 0};
+  const auto open = [&] {
+    app.open_action_popup("Pick", "body",
+                          {action_row("One", [&] { ++runs[0]; }),
+                           action_row("Two", [&] { ++runs[1]; }),
+                           action_row("Three", [&] { ++runs[2]; })});
+    REQUIRE(app.popup_action_count() == 3);
+  };
+  const auto id_of = [&](const char *name) {
+    const auto *cmd = app.commands().find_by_name(name);
+    REQUIRE(cmd != nullptr);
+    return cmd->id;
+  };
+
+  // Highlight row 2, then Enter runs row 2 (not slot 1).
+  runs[0] = runs[1] = runs[2] = 0;
+  open();
+  REQUIRE(app.commands().execute(id_of("popup_action_next")).has_value());
+  REQUIRE(app.commands().execute(id_of("popup_accept")).has_value());
+  CHECK(runs[0] == 0);
+  CHECK(runs[1] == 1);
+  CHECK(runs[2] == 0);
+  CHECK(app.popup_count() == 0);
+
+  // y is the same accept path: it runs the highlighted row too.
+  runs[0] = runs[1] = runs[2] = 0;
+  open();
+  REQUIRE(app.commands().execute(id_of("popup_action_next")).has_value());
+  REQUIRE(app.commands().execute(id_of("popup_yes")).has_value());
+  CHECK(runs[0] == 0);
+  CHECK(runs[1] == 1);
+  CHECK(runs[2] == 0);
+  CHECK(app.popup_count() == 0);
 }
 
 TEST_CASE("file operations: rename updates the tree and the selection") {

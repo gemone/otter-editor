@@ -95,8 +95,9 @@ otter.state.keys("prompt", {
 -- -- popup: y/Y accept, n/N decline, Enter takes the default ---------------
 -- Renamed from the old "confirm" state in the modal-popup migration; user
 -- configs that bound "confirm" must switch to "popup" (see
--- docs/notifications.md). An action card adds fixed slots: 1..3 run its
--- actions (out-of-range digits are no-ops and leave the card live).
+-- docs/notifications.md). An action card adds fixed slots: 1..9 run its
+-- actions (out-of-range digits are no-ops and leave the card live); up/down
+-- (and C-n/C-p) move the highlighted row, wrapping.
 local popup_keys = {
   ["y"] = "popup_yes",
   ["Y"] = "popup_yes",
@@ -105,9 +106,13 @@ local popup_keys = {
   ["<ret>"] = "popup_accept",
   ["<esc>"] = "popup_no",
   ["ctrl-g"] = "popup_no",
+  ["<up>"] = "popup_action_prev",
+  ["<down>"] = "popup_action_next",
+  ["ctrl-p"] = "popup_action_prev",
+  ["ctrl-n"] = "popup_action_next",
 }
 -- Keep in sync with kPopupActionSlots (src/app/app.h).
-for slot = 1, 3 do
+for slot = 1, 9 do
   popup_keys[tostring(slot)] = "popup_action_" .. slot
 end
 otter.state.keys("popup", popup_keys)

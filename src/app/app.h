@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -158,6 +159,13 @@ public:
   App &operator=(App &&) = delete;
 
   int run();
+
+  // One idle iteration of the event loop: when no event is waiting and no
+  // quit was requested, it runs one paste/replay slice or the queued-input
+  // replay; it always samples the bulk jobs for completion toasts. run()
+  // calls this every iteration, so the test seam IS the production path.
+  // Returns true when the frame changed.
+  bool pump_idle(bool event_waiting = false);
 
   // Replace the document with a file's bytes (the demo seed is skipped
   // when the document is non-empty). False + notice when unsaved changes
@@ -793,10 +801,40 @@ private:
   // two can never disagree (docs/notifications.md §1: progress is status
   // text, never a queued message).
   std::vector<std::string> sample_progress() const;
-  // A progressive paste drains between frames: the first frame it is
-  // visible captures the backlog, the first frame after it drains posts the
-  // completion toast (a small paste shows no badge and posts none).
-  void track_paste_completion();
+  // Bulk jobs (paste, cut, replay) share one completion shape: the first
+  // frame a job is visible captures its sample, and the first frame after it
+  // ends returns that sample so the caller can decide whether to toast.
+  struct Completion_tracker {
+    struct Sample {
+      std::uint64_t bytes = 0;
+      std::chrono::steady_clock::time_point started{};
+      bool redo = false; // replay direction; unused by paste/cut
+    };
+    std::optional<Sample> armed;
+
+    // Capture `bytes` (and `redo`) on the job's first visible frame; return
+    // the captured sample exactly once, on the frame the job is gone.
+    std::optional<Sample> sample(bool active, std::uint64_t bytes,
+                                 bool redo = false) {
+      if (active) {
+        if (!armed)
+          armed = Sample{bytes, std::chrono::steady_clock::now(), redo};
+        return std::nullopt;
+      }
+      std::optional<Sample> done;
+      done.swap(armed);
+      return done;
+    }
+  };
+  // Post the completion toasts for the three bulk jobs: a paste >= 1 MiB
+  // posts `Pasted <N MiB>` (a small paste shows no badge and posts none), a
+  // cut >= 1 MiB posts `Cut <N MiB>` (a streamed yank / paste capture never
+  // toasts), and a replay that stayed live >= 500 ms posts
+  // `Redid/Undid <size>` (a metadata-only chain stays silent).
+  void sample_completions();
+  // Queue work runs ONLY in idle time (no event waiting): one paste or
+  // replay slice, or the queued-input replay. pump_idle() calls this.
+  bool idle_services();
   // Severity colours resolve the message.* theme keys, falling back to the
   // pre-theme palette (docs/notifications.md §6).
   render::Color message_color(Severity severity) const;
@@ -875,9 +913,11 @@ private:
   // run live. last_key_/pending_seq_ capture the full chord for the
   // queued entry so the replay reproduces it.
   std::deque<std::variant<key::Key, std::string>> paste_queue_;
-  // Backlog captured on the first frame a progressive paste was visible
-  // (0 = not tracking); draining it posts one completion toast.
-  std::uint64_t paste_total_pending_ = 0;
+  // One completion tracker per bulk job; each arms on its first visible
+  // frame and fires once when the job ends.
+  Completion_tracker paste_tracker_;
+  Completion_tracker cut_tracker_;
+  Completion_tracker replay_tracker_;
   // Bulk paste redraw throttle: every slice marks dirty, but the software
   // rasterizer cannot afford a full window at that rate — the badge and
   // the view update at ~10 fps while the queue gets the freed time.

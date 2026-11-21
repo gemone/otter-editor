@@ -18,6 +18,7 @@
 #include "env_helper.h"
 #include "file/file.h"
 #include "history/paths.h"
+#include "history/transaction.h"
 #include "key/key.h"
 #include "key_helpers.h"
 #include "platform/file_lock.h"
@@ -296,6 +297,13 @@ TEST_CASE("progress badges: each job alone, and the 1 MiB paste suffix") {
   r.paste_pending = 3u << 20;
   CHECK(otter::app::progress_badges(r) ==
         std::vector<std::string>{"Pasting... 3% (3 MiB queued)"});
+}
+
+TEST_CASE("format_size: KiB below 1 MiB, whole MiB above") {
+  CHECK(otter::app::format_size(0) == "0 KiB");
+  CHECK(otter::app::format_size(1023) == "1 KiB");
+  CHECK(otter::app::format_size(1u << 20) == "1 MiB");
+  CHECK(otter::app::format_size(8u << 20) == "8 MiB");
 }
 
 TEST_CASE("progress badges: the draw order is save, cut, replay, paste") {
@@ -6958,6 +6966,49 @@ TEST_CASE("a small paste posts no completion toast") {
   // never becomes a progressive job, so no "Pasted ..." completion).
   REQUIRE(app.notifications().history().size() == 1);
   CHECK(app.notifications().history().front().text == "Saved");
+}
+
+TEST_CASE("a large paste posts one Pasted N MiB toast") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_paste_toast.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "head\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+
+  // The register seam: no streamed cut, no pending job, no timing.
+  std::vector<otter::history::Text_slot> parts;
+  parts.push_back(otter::history::Text_slot{std::string(8u << 20, 'q')});
+  app.editor().write_yank_register_parts(std::move(parts), /*linewise=*/false);
+  REQUIRE(app.editor().paste_unnamed()); // > 1 MiB → progressive
+  REQUIRE(app.editor().paste_active());
+
+  // Drive the exact idle iteration run() uses. Every slice lands at least
+  // one 256 KiB chunk, so 8 MiB needs far fewer than the hard 512 cap; a
+  // paste that never drains fails in bounded time instead of hanging.
+  int iterations = 0;
+  while (iterations < 512) {
+    app.pump_idle();
+    ++iterations;
+    if (!app.editor().paste_active() &&
+        app.notifications().current() != nullptr)
+      break;
+  }
+  REQUIRE_FALSE(app.editor().paste_active());
+  REQUIRE(iterations < 512); // the drain made progress
+
+  std::size_t pasted = 0;
+  for (const auto &message : app.notifications().history())
+    if (message.text == "Pasted 8 MiB")
+      ++pasted;
+  CHECK(pasted == 1); // exactly one completion line
+  const otter::app::Message *toast = app.notifications().current();
+  REQUIRE(toast != nullptr);
+  CHECK(toast->text == "Pasted 8 MiB");
+  CHECK(toast->severity == otter::app::Severity::success);
 }
 
 TEST_CASE("Esc dismisses a sticky message") {

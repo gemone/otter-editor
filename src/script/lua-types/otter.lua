@@ -459,7 +459,9 @@ function otter.search.regex() end
 ---sticky). options: {detail:string, source:string, duration_ms:integer,
 ---actions:{{label:string, run:function, key?:string}, ...}|nil}
 ---A message with actions opens a MODAL action card instead of a toast and
----is recorded in otter.message.history only.
+---is recorded in otter.message.history only. At most 9 actions. An optional
+---key is one lowercase letter or shift-folded printable punctuation; digits
+---1..9, y/n, uppercase letters and duplicate keys are rejected.
 ---@param severity string
 ---@param text string
 ---@param options table|nil

@@ -1992,6 +1992,26 @@ std::uint64_t Editor::paste_pending() const {
   return paste_ == nullptr ? 0 : paste_->queue.pending();
 }
 
+std::uint64_t Editor::paste_total() const {
+  return paste_ == nullptr ? 0 : paste_->queue.total();
+}
+
+std::optional<Editor::Pending_edit_info> Editor::pending_edit_info() const {
+  if (pending_jobs_.empty())
+    return std::nullopt;
+  const Pending_edit_job &job = *pending_jobs_.front();
+  // A streamed yank fills a register only; a paste capture streams the
+  // replaced selection. Neither is a cut, so neither gets the completion.
+  return Pending_edit_info{job.total, !job.register_only && !job.paste_capture};
+}
+
+std::uint64_t Editor::history_replay_bytes() const {
+  std::uint64_t total = 0;
+  for (const history::UndoJournal::Replay &replay : history_replays_)
+    total += replay.total;
+  return total;
+}
+
 std::optional<std::string> Editor::yank_selection() {
   close_group(); // a copy is a cursor-adjacent action, not a typing burst
   // Per-selection ranges and total: the stream-or-inline decision needs

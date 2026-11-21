@@ -281,6 +281,9 @@ public:
   int paste_percent() const;
   // Bytes still queued (the status prompt shows the backlog).
   std::uint64_t paste_pending() const;
+  // Total bytes the running paste will insert (0 when none). The completion
+  // toast reports the whole job, not the backlog left after the first slice.
+  std::uint64_t paste_total() const;
   // Insert the next slice (the App calls this once per frame).
   void advance_paste();
   // Drop an in-flight paste (the inserted bytes stay; the group closes).
@@ -538,6 +541,9 @@ public:
   std::string debug_memory() const;
   int history_replay_percent() const;
   bool history_replay_redo() const { return history_replay_redo_; }
+  // Bytes the current replay chain will move (sum of Replay::total; 0 when
+  // none). Read-only: the completion toast samples it once per job.
+  std::uint64_t history_replay_bytes() const;
   void advance_history_replay();
 
   // -- background streaming (huge deletes/cuts, big yanks) ------------------
@@ -578,6 +584,15 @@ public:
   // True while a huge delete streams in the background (the record assembles
   // on completion; undo/redo queue until then).
   bool has_pending_edit_job() const { return !pending_jobs_.empty(); }
+  // One frame's view of the front streaming job: its byte total and whether
+  // its completion is a CUT (not a streamed yank or paste capture). nullopt
+  // when no job is pending; the App's completion tracker samples it once per
+  // visible job.
+  struct Pending_edit_info {
+    std::uint64_t total = 0;
+    bool completes_as_cut = false;
+  };
+  std::optional<Pending_edit_info> pending_edit_info() const;
   int pending_edit_percent() const;
   // Drain finished jobs (assemble records on the UI thread); the App calls
   // this every frame.

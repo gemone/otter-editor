@@ -14,6 +14,9 @@ Toast 计时在用户输入或重活（粘贴/替换）期间暂停。
 
 消息存在时**覆盖**状态行的状态文本；消息消失后状态文本立即回到原样。
 
+裁决：**Progress-as-Message 永久关闭**。实时进度只属于状态行（§3c），不进入消息队列，
+也不参与去重、优先级或历史。
+
 ## 2. 数据模型
 
 ```
@@ -26,13 +29,20 @@ Message {
   duration_ms   // 0 = 粘性；否则默认值见下
   remaining_ms  // 倒计时（暂停时不减）
   count         // 去重计数（×N）
-  progress      // 可选，0..100（Progress 形态）
 }
 ```
 
-动作**不属于 Message**，而是 Popup 卡片的固定槽位（`Popup_action{label, run}`，见 §3b）：
-消息可以只存在于历史/Toast 中，动作则需要一个明确决策，只能由持有键盘的模态卡片提供；
-且动作目前只允许 C++ 回调，避免 `sol::function` 跨 Lua reload 存活（§5）。
+两条写入路径：
+
+- `post`：可见 Toast。去重、限流、优先级见下。
+- `record`：**仅历史**。同样的 `Message` 形状，但不占可见槽、不进限流、不去重；
+  `M-x messages` 与 `otter.message.history` 可见，`otter.message.current()` 永不返回它。
+  `dismiss(id)` 对仅历史的消息返回 false（历史是一条日志）。
+
+动作**不属于 Message**，而是 Popup 卡片的固定槽位（`Popup_action{label, key?, run, lua_ref}`，
+见 §3b）：消息可以只存在于历史/Toast 中，动作则需要一个明确决策，只能由持有键盘的
+模态卡片提供。动作来源有二：C++ lambda（如保存失败的重试），或经过 generation 标记的
+Lua 回调 ref（§5）。
 
 ### 默认时长
 
@@ -63,33 +73,71 @@ Message {
 - 超宽省略号；无边框、不遮挡内容（状态行本来就在底部）。
 - 不抢焦点、不影响键盘。
 
-### b) Popup —— 浮动卡片（P2）
+### b) Popup —— 浮动卡片（P2；P5 扩充动作卡）
 
 - 标题 + 正文（可多行）+ 动作行，顶部居中，风格同 M-x 调色板。
 - **模态**：确认框、数据丢失警告——抢焦点，Esc/Enter 关闭；用于替代现有 `confirm_`（y/n 语义保留）。
 - **非模态**：错误详情、长信息——不抢焦点，可继续编辑；Esc 关闭，点击关闭。
 - **动作卡 ⇒ 模态**：动作需要一个明确决策，非模态卡不拥有键盘，所以带动作的卡片必定模态。
-  最多 3 个固定槽位，渲染为 `[1] 标签` … `[3] 标签`；`1..3` 在 `popup` 状态下绑定到
-  `popup_action_1..3`（与其它默认键一样可重绑），Enter/`popup_yes` 运行槽位 1，
-  Esc/`popup_no` 关闭且不运行任何动作；越界数字是空操作（卡片保留）。
-  提示行是 `Enter: <标签1>  Esc dismiss`（无动作的确认卡仍是 `[Y/n] Esc cancels`）。
-  第 4 个及之后的动作入队时被丢弃并写日志。
-- 动作卡**不抢占**仍在输入的 prompt/M-x/选择器：它排队，等该表面关闭后由既有提升路径接管
-  （异步保存失败不能打断半行命令）。
-- 动作在卡片出队之后运行且只运行一次；`discard_popups` 与状态 `on_exit` 只走 `no`，
-  未作答的卡片永不触发动作。动作回调必须不抛异常（与所有命令处理器同一契约）。
+  最多 **9 个槽位**（`kPopupActionSlots`），固定 **3 行窗口**（`kPopupActionVisible`）；
+  第 10 个及之后的动作入队时被丢弃并写日志。
+- **渲染**：
+  - 无 `key` 的行是 `[n] 标签`，`n` 是**绝对槽位**（不是高亮位置），所以数字键始终
+    对应屏幕上印出的编号；声明了 `key` 的行是 `[k] 标签`（`[k]` 是该行自己的快捷键）。
+  - 窗口之外还有动作时，在首/尾插入指示行 `↑ more` / `↓ more`；滚动位置由共享的
+    列表规则决定，高亮行永远落在窗口内。
+  - 高亮行用 `kCurrentLineBg` 背景，其余动作行用 `kStatusFg`；指示行用 `kLineNoFg`。
+  - 提示行：只有一个动作时 `Enter: <标签>  Esc dismiss`；两个及以上时
+    `Enter: <标签>  ↑↓ select  Esc dismiss`（`<标签>` 是高亮行）。
+- **选择与执行**：
+  - `↑`/`↓`（以及 `Ctrl-p`/`Ctrl-n`，命令 `popup_action_prev`/`popup_action_next`）
+    移动高亮并在 3 行窗口内滚动；首尾**环绕**，所以方向键永远不会卡死。
+    动作不超过 1 个时为空操作。
+  - `Enter` / `popup_yes` / `y` 运行**高亮行**（不是固定槽位 1）；`y`/`Y` 是 Enter 的别名。
+  - 数字 `1`..`9` 直接运行**绝对槽位**；越界数字是空操作（卡片保留）。
+  - `Esc` / `popup_no` / `n` / `N` 关闭且不运行任何动作。
+  - 动作在卡片出队之后运行且只运行一次；`discard_popups` 与状态 `on_exit` 只走 `no`，
+    未作答的卡片永不触发动作。动作回调必须不抛异常（与所有命令处理器同一契约）。
+  - 数字与方向键都是 `popup` 状态下的默认绑定，与其它默认键一样可由用户重绑
+    （`popup_action_1..9`、`popup_action_prev/next`）。
+- **动态键（每行一个单字符）**：
+  - 允许：小写字母，以及可打印的非数字标点（SDL 会把 Shift+标点折叠成该字符，例如 `:`）。
+  - 拒绝：数字 `1..9`（与绝对槽位冲突）、`y`/`n`（与 yes/no 冲突）、大写字母
+    （Shift+字母只能以一个带 shift 的键码到达，无修饰分派永远匹配不到）、
+    非 `0x21..0x7E` 的字节、同一张卡内重复的 key。
+  - 分派优先级：`on_key_press` 钩子**最先**（Lua 返回 false 可以吞掉一切，包括已声明的
+    动作键——刻意为之，Lua 有最后发言权）；然后是活动动作卡的动态键；最后才是用户
+    键位与数字槽位。声明过的动作键即使被用户重绑到同一字符，也优先执行该行。
+  - 只有真正持有键盘的 `popup` 状态响应动态键。被延后的卡片不响应，字符落到正在输入的
+    M-x/prompt/选择器（不会丢字，也不会误触动作）。
+- **延后（defer_while_redirect）**：动作卡**不抢占**仍在输入的 prompt/M-x/选择器：
+  它排队，等该表面关闭后由既有提升路径接管（异步保存失败不能打断半行命令）。
+- **过期卡片（stale）**：卡片持有的是 Lua 注册表中的 ref，而不是 `sol::function`。脚本
+  reload 或 per-file rollback 之后 ref 可能失效：
+  - 每次 `restore_snapshot` 结束时主动清扫（`prune_script_actions`），按原因各发一条
+    去重后的 warn：`Action unavailable — script reloaded` 与
+    `Action unavailable — script removed it`（`source = "lua"`），并写一条日志；
+  - 按键时仍再校验一次存活（防御竞态）：ref 失效则关闭卡片、不运行回调。
 - 同时最多一个 Popup；其余排队，前一个关闭后出现。
 
-### c) Progress —— 粘性进度（P1 接入状态行，P3 收敛）
+### c) Progress —— 粘性进度（P1 接入状态行，P3/P6 收敛）
 
 - 进度**不进消息队列**（§1）：Saving / Cutting / Redoing|Undoing / Pasting
   四个徽标固定在状态行左侧，由 `app/progress.h` 的纯采样器
   `progress_badges` 统一给出文本与顺序。绘制、Lua 状态行槽位的宽度预留与
   测试共用这一个来源，字符串与顺序不会漂移。
-- 完成的正面信号是一个 Toast（而非无声消失）：保存成功 `Saved`；若同一次
-  完成已经发出撤销历史警告，则只保留那条警告。渐进粘贴在第一个可见帧捕获
-  待插入总量，≥ 1 MiB 时在排空后发 `Pasted <N> MiB`；小粘贴不发。
-- 延后：Progress-as-Message（把进度放进消息队列）、cut / replay 的完成 Toast。
+- 完成的正面信号是一个 Toast（而非无声消失），级别统一 `success`、默认 3 s
+  （与 `Saved` 相同），不新增主题键：
+  - **保存**：成功 `Saved`；若同一次完成已经发出撤销历史警告，则只保留那条警告。
+  - **渐进粘贴**：第一个可见帧捕获**待插入总量**（不是首片之后的剩余量），
+    总量 ≥ 1 MiB 时在排空后发 `Pasted <N> MiB`；小粘贴不发。
+  - **cut**：后台流式作业完成时，若总量 ≥ 1 MiB（`kCut_toast_min`）且该作业确实是
+    删除（流式 yank 只填寄存器、粘贴替换捕获只服务粘贴，两者都不发）→ `Cut <N MiB>`。
+  - **replay**：撤销/重做链保持可见 ≥ 500 ms（`kReplay_toast_min`）且字节数 > 0 →
+    `Redid <大小>` / `Undid <大小>`（`<大小>` 在 1 MiB 以下用 KiB，否则用 MiB）；
+    低于 500 ms，或只是元数据链（0 字节，读出来
+    会是 `0 KiB`）时保持静默。
+- Progress-as-Message 已裁决永久关闭（§1）。
 
 ## 4. 行为细节
 
@@ -104,19 +152,52 @@ Message {
   （标题 `Messages (N)`，截断时 `Messages (20 of N)`），每行
   `级别标记 + 文本 ×N + [source]`；空历史显示 `No messages`。Lua 可读。
 
-## 5. Lua API（P1 起）
+## 5. Lua API（P1 起；P4 起支持动作）
 
 ```lua
-otter.message.post(severity, text, opts?)   -- 返回 id；opts: detail, source, duration_ms
+otter.message.post(severity, text, opts?)   -- 返回 id
+-- opts: detail:string, source:string, duration_ms:integer,
+--       actions:{{label:string, run:function, key?:string}, ...}|nil
 otter.message.dismiss(id)
-otter.message.current()                     -- 当前可见消息或 nil
+otter.message.current()                     -- 当前可见消息，或 nil
 otter.message.history(n)                    -- 新→旧，{id, severity, text, detail, source, count, at}
 ```
 
 校验：severity 必须是四个字符串之一；duration 0..30000；非法值返回 false 并写 warning（与 `otter.search.*` 一致）。
 
-动作回调**暂无 Lua 入口**：`sol::function` 放进卡片队列会跨 reload/rollback 存活（回滚只清扫注册表），
-需要带 generation 标记的动作注册表之后再开放；当前动作只由 C++ 调用点提供。
+`actions` 的形状与校验（整张表**先全部校验，再注册**；被拒绝的 post 不留下注册行、
+不写历史）：
+
+| 输入 | warning 文本 |
+|---|---|
+| `actions` 不是 table | `actions must be a table` |
+| 条目数为 0 或 > 9 | `actions must hold 1..9 entries` |
+| 条目不是 table | `each action must be a table {label, run, key?}` |
+| `label` 缺失/空 | `action label must be a non-empty string` |
+| `run` 不是函数 | `action run must be a function` |
+| `key` 非字符串或长度 ≠ 1 字节 | `action key must be a one-character string` |
+| `key` 在 `0x21..0x7E` 之外，或是数字 `1..9` | `action key must be a printable non-digit character` |
+| `key` 是大写字母 | `action key must be lowercase (Shift+letter cannot reach the card)` |
+| `key` 是 `y`/`n` | `action key 'y' conflicts with popup_yes (use the row instead)` |
+| 同一张卡内 key 重复 | `action keys must be unique` |
+
+语义：
+
+- 带 `actions` 的 post：消息通过 `Notifications::record` **只进历史**（`M-x messages`
+  与 `otter.message.history` 可见，`current()` 看不到），并打开一张模态动作卡；
+  返回历史 id。
+- 不带 `actions` 的 post：走可见 Toast，返回可见 id（被限流时为 0）。
+- **generation 标记的注册表**：`run` 存为 `sol::protected_function`，由 script 层
+  `ActionRegistry` 持有；每行拿到 `(generation << 32) | id` 的纯数字 ref，App 的卡片
+  只存 ref，从不存 sol handle。
+  - `ScriptEngine::reload()` 先递增 generation 再清空注册表：旧 ref 一律读作
+    stale_generation，不可能碰到已销毁的 Lua state。
+  - per-file rollback 恢复快照：较早文件的行原样保留（同一 generation、同一 id 与
+    sol state），随后 `prune_script_actions` 关闭失效卡片（§3b）。
+  - 运行期 Lua 错误只写一条限速 warning，不抛异常（与命令处理器同一契约）。
+
+`otter.message.current()` 仍只回答可见 Toast；仅历史消息（含动作卡）不出现在这里。
+`dismiss(id)` 对仅历史消息返回 false（历史是日志）。
 
 ## 6. 主题键
 
@@ -128,6 +209,7 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 默认：info 灰、success 绿、warn 琥珀（沿用现 `kNoticeFg`）、error 红。
 五个 message.* 键都已写进 `themes/dark.json`，取值就是今天的像素；缺省的键
 回退到编译期常量（`ui::resolve_color` 契约），所以旧主题观感不变。
+动作行复用 `kStatusFg` / `kCurrentLineBg`，没有单独的主题键。
 
 ## 7. 迁移
 
@@ -146,12 +228,22 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
   限流合并、历史环形缓冲、Lua 参数校验、Esc 关闭顺序。
 - `M-x messages` 卡片：行序（新→旧）、级别标记、×N、`[source]`、20 条上限与标题、
   空历史、非模态不抢键盘（打字仍进文档）、Esc 关闭。
-- 动作卡：模态归属 `popup` 状态、`1/2/3` 各只运行一次、Esc 不运行、Enter/y 运行槽位 1、
-  越界槽位空操作、第 4 个动作被截断、排队提升、M-x 活跃时延后而不是顶替、
-  行/提示字节固定、保存失败的重试（只在 `start_save` 接受时才关掉该错误消息）。
-- Progress（P3）：`progress_badges` 纯函数——空读数、各任务单独、save+cut+paste
+- 动作卡（P4/P5）：
+  - 模态归属 `popup` 状态；`1..9` 每个槽位各只运行一次；越界数字空操作；
+    第 10 个动作被截断；Esc/`n` 不运行；`Enter`/`y` 运行**高亮行**。
+  - 3 行窗口与 `↑ more`/`↓ more` 指示的字节；高亮导航首尾环绕；≤1 个动作时导航空操作；
+    队列提升；M-x 活跃时延后而不是顶替；两种提示行字节。
+  - 动态键：运行自己的行、压过同字符的键位、被延后的卡片不响应（字符进入 M-x 文本）。
+  - 过期卡片：reload 与 rollback 各清扫一次并只发对应的 warn；失败配置的卡片被
+    rollback 清掉，较早文件的卡片存活。
+  - Lua 侧：`opts.actions` 校验矩阵；generation 标记、reload 后 stale、按行恰好运行一次。
+  - 保存失败的重试（只在 `start_save` 接受时才关掉该错误消息）。
+- Progress（P3/P6）：`progress_badges` 纯函数——空读数、各任务单独、save+cut+paste
   的顺序、Redoing/Undoing 措辞、1 MiB 边界（含与不含 `N MiB queued`）；保存完成
-  发 `Saved`，小粘贴（观测不到渐进任务）不发 Toast。
+  发 `Saved`；小粘贴（观测不到渐进任务）不发 Toast；`format_size` 字节
+  （`0 KiB` / `1023 → 1 KiB` / `1 MiB` / `8 MiB`）；cut/replay 完成 Toast；
+  8 MiB 渐进粘贴经 `App::pump_idle()` 在有界迭代内排空，只发一条
+  `Pasted 8 MiB`（无事件洪泛、无线程、无 quit 管道）。
 - 主题（P3）：`themes/dark.json` 携带五个 message.* 键；`resolve_color` 覆盖命中
   与缺省回退。
 
@@ -161,9 +253,18 @@ otter.message.history(n)                    -- 新→旧，{id, severity, text, 
 - **P2**：Popup —— 模态卡片与非模态详情卡已实现（队列、Esc 提升、主题键、
   Toast 点击打开详情、Esc/点击关闭；提升会等待仍在输入的 prompt/M-x/选择器，
   非模态卡在这些表面之前让位而不是覆盖）、`M-x messages` 历史弹层；
-  **动作键已实现**（模态卡片固定槽 1..3、仅 C++ 回调；首个调用点是异步保存失败的重试）。
-  延后：Lua 动作回调、选择行导航、>3 个动作、动态键、Toast 上的动作、Progress 动作。
+  **动作键已实现**（模态卡片、仅 C++ 回调；首个调用点是异步保存失败的重试）。
 - **P3**：Progress 收敛——`progress_badges` 采样器（状态行的文本与顺序单点化，
   徽标文本字节不变）+ 完成 Toast（`Saved`、`Pasted <N> MiB`）+ 五个 message.*
   主题键（`themes/dark.json`，缺省回退到编译期常量）。
-  延后：Progress-as-Message（进度进队列）、cut / replay 的完成 Toast、Toast 上的动作。
+- **P4**：Lua 动作——generation 标记的 `ActionRegistry`（App 只存 ref；reload 递增
+  generation 并清空，rollback 参与快照）、`otter.message.post opts.actions` 的整表校验、
+  仅历史的 `Notifications::record` 与模态动作卡、reload/rollback 的卡片清扫。
+- **P5**：动作卡扩容——9 个槽位、固定 3 行窗口与 `↑ more`/`↓ more`、`↑`/`↓`/`C-p`/`C-n`
+  高亮导航、`Enter`/`y` 运行高亮行、数字 `1..9` 绝对槽位、每行动态键（校验与分派优先级）、
+  两种提示行。
+- **P6**：完成 Toast——cut（≥ 1 MiB）与 replay（≥ 500 ms 且字节 > 0）的 `Cut` /
+  `Redid|Undid` 行、`format_size`、渐进粘贴 Toast 改报总插入量、`App::pump_idle()`
+  测试缝与 8 MiB 粘贴 e2e。
+  延后：Toast 上的动作（由 §1 的裁决在构造上就不可能）、Progress 动作、
+  每个动作单独的主题键。

@@ -6,21 +6,32 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace otter::app {
 
+// One mebibyte, the unit both thresholds below count in.
+inline constexpr std::uint64_t kMiB = 1u << 20;
 // Mirrors Editor's progressive-paste threshold (src/editor/editor.cpp): from
 // this size a paste drains across frames and its backlog/completion is
 // reported in MiB. The app layer cannot include the editor's private
 // constant, so keep the two equal. The badge, the completion toast and the
 // formatter all read THIS one.
-inline constexpr std::uint64_t kProgressive_paste_min = 1u << 20;
+inline constexpr std::uint64_t kProgressive_paste_min = kMiB;
 
-// "N MiB" for a byte count of at least kProgressive_paste_min.
-std::string format_mib(std::uint64_t bytes);
+// Completion-toast thresholds (pinned): a cut smaller than 1 MiB and a
+// replay that stayed live for less than half a second would only add noise,
+// so both stay silent.
+inline constexpr std::uint64_t kCut_toast_min = kMiB;
+inline constexpr std::chrono::milliseconds kReplay_toast_min{500};
+
+// Human byte count for a badge or completion line: "N MiB" at/above 1 MiB,
+// else "N KiB" (whole KiB, at least 1 for any non-zero count). Pure; every
+// byte-count formatter in the app uses it.
+std::string format_size(std::uint64_t bytes);
 
 // Raw readings from the job owners (App + Editor) at one frame.
 struct Progress_readings {

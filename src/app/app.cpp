@@ -804,54 +804,11 @@ int App::run() {
       }
       if (!quit_requested_ && service_timers())
         dirty = true;
-      // Queue work runs ONLY in idle time: no event was waiting, so the
-      // user's input (handled above) never sits behind a paste slice.
-      if (!quit_requested_ && !waiting) {
-        // Idle shape maintenance: a big edit flags the rope; the probe
-        // walks every node when flagged, so it is throttled and never runs
-        // during bulk replays (their 1 MiB sub-edits re-arm the flag每 tick).
-        const auto shape_now = std::chrono::steady_clock::now();
-        if (!editor_.paste_active() && !editor_.history_replay_active() &&
-            shape_now - last_shape_check_ >= std::chrono::seconds(5)) {
-          last_shape_check_ = shape_now;
-          doc_.maintain_shape();
-        }
-        if (editor_.paste_active()) {
-          editor_.advance_paste();
-          dirty = true;
-          if (!editor_.paste_active())
-            trim_heap(); // the bulk phase just ended
-        } else if (editor_.history_replay_active()) {
-          editor_.advance_history_replay();
-          dirty = true; // real frames render between ticks
-          if (!editor_.history_replay_active()) {
-            debug_memory_dump("replay-end");
-            trim_heap(); // the replay just ended
-          }
-        } else if (!paste_queue_.empty() &&
-                   !editor_.has_pending_edit_job() && !replace_all_active()) {
-          if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
-            const auto &reg = editor_.unnamed_register();
-            fprintf(stderr, "[replay] queue=%zu reg_parts=%zu linewise=%d\n",
-                    paste_queue_.size(), reg.parts.size(), (int)reg.linewise);
-          }
-          // the paste finished: replay queued input through the normal
-          // dispatch paths, preserving the key/text distinction
-          auto queue = std::move(paste_queue_);
-          paste_queue_.clear();
-          for (auto &entry : queue) {
-            if (auto *key = std::get_if<key::Key>(&entry))
-              dispatch_key(*key);
-            else
-              handle_text_input(std::get<std::string>(entry));
-          }
-          dirty = true;
-        }
-      }
-      // A progressive paste drains inside those slices: sample it every
-      // iteration so the completion toast cannot miss a job that ends
-      // between two (throttled) redraws.
-      track_paste_completion();
+      // One idle iteration: queue work runs only when no event was waiting
+      // (so the user's input never sits behind a paste slice), then the bulk
+      // jobs are sampled every iteration so a completion toast cannot miss
+      // one that ends between two (throttled) redraws.
+      dirty = pump_idle(waiting.has_value()) || dirty;
       // A visibility toggle inside the drained events changed the layout after
       // this iteration's update_geometry: recompute before painting.
       if (!quit_requested_ && layout_dirty_) {
@@ -889,6 +846,64 @@ int App::run() {
             (int)editor_.has_pending_edit_job(), (int)editor_.paste_active(),
             paste_queue_.size());
   return 0;
+}
+
+bool App::idle_services() {
+  bool dirty = false;
+  // Idle shape maintenance: a big edit flags the rope; the probe
+  // walks every node when flagged, so it is throttled and never runs
+  // during bulk replays (their 1 MiB sub-edits re-arm the flag every tick).
+  if (!editor_.paste_active() && !editor_.history_replay_active()) {
+    const auto shape_now = std::chrono::steady_clock::now();
+    if (shape_now - last_shape_check_ >= std::chrono::seconds(5)) {
+      last_shape_check_ = shape_now;
+      doc_.maintain_shape();
+    }
+  }
+  if (editor_.paste_active()) {
+    editor_.advance_paste();
+    dirty = true;
+    if (!editor_.paste_active())
+      trim_heap(); // the bulk phase just ended
+  } else if (editor_.history_replay_active()) {
+    editor_.advance_history_replay();
+    dirty = true; // real frames render between ticks
+    if (!editor_.history_replay_active()) {
+      debug_memory_dump("replay-end");
+      trim_heap(); // the replay just ended
+    }
+  } else if (!paste_queue_.empty() && !editor_.has_pending_edit_job() &&
+             !replace_all_active()) {
+    if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
+      const auto &reg = editor_.unnamed_register();
+      fprintf(stderr, "[replay] queue=%zu reg_parts=%zu linewise=%d\n",
+              paste_queue_.size(), reg.parts.size(), (int)reg.linewise);
+    }
+    // the paste finished: replay queued input through the normal
+    // dispatch paths, preserving the key/text distinction
+    auto queue = std::move(paste_queue_);
+    paste_queue_.clear();
+    for (auto &entry : queue) {
+      if (auto *key = std::get_if<key::Key>(&entry))
+        dispatch_key(*key);
+      else
+        handle_text_input(std::get<std::string>(entry));
+    }
+    dirty = true;
+  }
+  return dirty;
+}
+
+bool App::pump_idle(bool event_waiting) {
+  bool dirty = false;
+  // Queue work runs ONLY in idle time: no event was waiting, so the user's
+  // input (handled above) never sits behind a paste slice.
+  if (!quit_requested_ && !event_waiting)
+    dirty = idle_services();
+  // Sample the bulk jobs every iteration so a completion toast cannot miss
+  // a job that ends between two (throttled) redraws.
+  sample_completions();
+  return dirty;
 }
 
 bool App::load_file(const std::string &path) {
@@ -2581,23 +2596,33 @@ std::vector<std::string> App::sample_progress() const {
   return otter::app::progress_badges(readings);
 }
 
-void App::track_paste_completion() {
-  if (editor_.paste_active()) {
-    // First visible frame of the job: capture the backlog it started with
-    // (0 doubles as the not-tracking marker; an active paste is never
-    // drained, so its pending count is always non-zero).
-    if (paste_total_pending_ == 0)
-      paste_total_pending_ = editor_.paste_pending();
-    return;
+void App::sample_completions() {
+  if (const auto done = paste_tracker_.sample(editor_.paste_active(),
+                                              editor_.paste_total())) {
+    // The badge vanishing is the signal for a small paste; a large one gets
+    // the positive toast the docs promise (docs/notifications.md §3c).
+    if (done->bytes >= kProgressive_paste_min)
+      post_message(Severity::success, "Pasted " + format_size(done->bytes));
   }
-  if (paste_total_pending_ == 0)
-    return; // no paste was ever visible between frames
-  const std::uint64_t total = paste_total_pending_;
-  paste_total_pending_ = 0;
-  // The badge vanishing is the signal for a small paste; a large one gets
-  // the positive toast the docs promise (docs/notifications.md §3c).
-  if (total >= kProgressive_paste_min)
-    post_message(Severity::success, "Pasted " + format_mib(total));
+
+  const std::optional<editor::Editor::Pending_edit_info> cut =
+      editor_.pending_edit_info();
+  if (const auto done = cut_tracker_.sample(cut && cut->completes_as_cut,
+                                            cut ? cut->total : 0)) {
+    if (done->bytes >= kCut_toast_min)
+      post_message(Severity::success, "Cut " + format_size(done->bytes));
+  }
+
+  if (const auto done = replay_tracker_.sample(
+          editor_.history_replay_active(), editor_.history_replay_bytes(),
+          editor_.history_replay_redo())) {
+    // A metadata-only chain would read "0 KiB": stay silent. A quick replay
+    // is already its own feedback through the content change.
+    const auto elapsed = std::chrono::steady_clock::now() - done->started;
+    if (elapsed >= kReplay_toast_min && done->bytes > 0)
+      post_message(Severity::success, (done->redo ? "Redid " : "Undid ") +
+                                          format_size(done->bytes));
+  }
 }
 
 bool App::service_save() {

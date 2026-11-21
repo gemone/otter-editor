@@ -4,8 +4,13 @@
 
 namespace otter::app {
 
-std::string format_mib(std::uint64_t bytes) {
-  return std::to_string(bytes >> 20) + " MiB";
+std::string format_size(std::uint64_t bytes) {
+  if (bytes == 0)
+    return "0 KiB";
+  if (bytes >= kProgressive_paste_min)
+    return std::to_string(bytes >> 20) + " MiB";
+  // Whole KiB, rounding up so a non-empty byte count never reads "0 KiB".
+  return std::to_string((bytes + 1023) >> 10) + " KiB";
 }
 
 std::vector<std::string> progress_badges(const Progress_readings &readings) {
@@ -25,7 +30,7 @@ std::vector<std::string> progress_badges(const Progress_readings &readings) {
     std::string pasting =
         "Pasting... " + std::to_string(readings.paste_percent) + "%";
     if (readings.paste_pending >= kProgressive_paste_min)
-      pasting += " (" + format_mib(readings.paste_pending) + " queued)";
+      pasting += " (" + format_size(readings.paste_pending) + " queued)";
     badges.push_back(std::move(pasting));
   }
   return badges;

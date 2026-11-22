@@ -2,6 +2,7 @@
 
 #include "app/app.h"
 #include "editor/editor.h"
+#include "script/binding_support.h"
 #include "script/doc_usertype.h"
 #include "ui/editor_view.h"
 
@@ -106,6 +107,49 @@ void Editor_bindings::bind_all(sol::state &lua) {
     return sol::make_object(ts, active->name);
   });
   record_api_entry(manifest, "editor.mode", "", "string|nil");
+
+  // otter.editor.configure{padding={top,bottom,left,right}} — blank space
+  // around the text (pixels, 0..400); omitted fields keep their value.
+  editor.set_function(
+      "configure",
+      [&engine](sol::optional<sol::table> options) -> bool {
+        app::App *app = engine.app();
+        if (app == nullptr)
+          return warn_false("otter.editor.configure", "no editor session");
+        if (!options)
+          return true;
+        sol::object padding_value = options->get<sol::object>("padding");
+        if (!padding_value.valid() ||
+            padding_value.get_type() == sol::type::lua_nil)
+          return true;
+        if (padding_value.get_type() != sol::type::table)
+          return warn_false("otter.editor.configure",
+                            "padding must be a table");
+        sol::table padding = padding_value.as<sol::table>();
+        ui::Editor_padding next = app->editor_panel().padding();
+        const auto read = [&](const char *name, float &out) -> bool {
+          sol::object value = padding[name];
+          if (!value.valid() || value.get_type() == sol::type::lua_nil)
+            return true;
+          if (value.get_type() != sol::type::number)
+            return warn_false("otter.editor.configure",
+                              std::string("padding.") + name +
+                                  " must be a number 0..400");
+          const double number = value.as<double>();
+          if (!(number >= 0.0 && number <= 400.0))
+            return warn_false("otter.editor.configure",
+                              std::string("padding.") + name +
+                                  " must be a number 0..400");
+          out = static_cast<float>(number);
+          return true;
+        };
+        if (!read("top", next.top) || !read("bottom", next.bottom) ||
+            !read("left", next.left) || !read("right", next.right))
+          return false;
+        app->editor_panel().set_padding(next);
+        return true;
+      });
+  record_api_entry(manifest, "editor.configure", "options?:table", "boolean");
 
   // otter.option: editor-wide settings knobs (grows as real options appear).
   // Pass a value to set, none to read the current one.

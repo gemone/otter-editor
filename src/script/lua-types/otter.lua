@@ -180,6 +180,15 @@ function otter.editor.mode() end
 ---@return integer
 function otter.editor.view_rows() end
 
+---Blank space around the editor text, in pixels (0..400). Every field is
+---optional and omitted fields keep their current value; `right` only
+---narrows the wrap column. Defaults: top 40, bottom 10, left 40, right 0.
+---options: {padding:{top?:number, bottom?:number, left?:number,
+---right?:number}} — an invalid field returns false and changes nothing.
+---@param options table|nil
+---@return boolean
+function otter.editor.configure(options) end
+
 ---Clipboard mirroring for explicit copies/cuts. Off by default: the
 ---editor's registers are the paste source and the system clipboard is
 ---only written when this is on. Called with a value it sets the option;
@@ -483,9 +492,10 @@ function otter.message.current() end
 ---@return table[]
 function otter.message.history(limit) end
 
----Configure the message surface. popup_position anchors every popup card
----(modal action/confirm cards, non-modal details and M-x messages):
----"top-left" | "top-center" (default) | "top-right" | "center-left" |
+---Configure the message surface. popup_position anchors MESSAGE cards (modal
+---action cards, non-modal details and M-x messages); destructive confirm
+---cards always stay centred. Default: "top-right".
+---"top-left" | "top-center" | "top-right" | "center-left" |
 ---"center" | "center-right" | "bottom-left" | "bottom-center" |
 ---"bottom-right". An unknown name keeps the previous anchor and returns false.
 ---@param options table|nil

@@ -15,6 +15,7 @@
 #include "script/rule_registry.h"
 #include "script/script.h"
 #include "script/slot_registry.h"
+#include "ui/editor_view.h"
 
 #include <sol/sol.hpp>
 
@@ -2937,7 +2938,7 @@ TEST_CASE("otter.message.configure sets the popup anchor") {
     return r.get<sol::object>(0);
   };
 
-  CHECK(app.popup_anchor() == otter::app::Popup_anchor::top_center);
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::top_right);
   const sol::object ok =
       run(R"(otter.message.configure({ popup_position = "bottom-right" }))");
   CHECK(ok.get_type() == sol::type::boolean);
@@ -2958,6 +2959,50 @@ TEST_CASE("otter.message.configure sets the popup anchor") {
   const sol::object empty = run(R"(otter.message.configure())");
   CHECK(empty.as<bool>());
   CHECK(app.popup_anchor() == otter::app::Popup_anchor::bottom_right);
+}
+
+TEST_CASE("otter.editor.configure sets the text padding") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const auto run = [&](const std::string &expression) -> sol::object {
+    const sol::protected_function_result r =
+        view.safe_script("return " + expression, sol::script_pass_on_error);
+    REQUIRE(r.valid());
+    return r.get<sol::object>(0);
+  };
+
+  const auto defaults = app.editor_panel().padding();
+  CHECK(defaults.top == 40.0f);
+  CHECK(defaults.bottom == 10.0f);
+  CHECK(defaults.left == 40.0f);
+  CHECK(defaults.right == 0.0f);
+
+  const sol::object ok = run(R"(otter.editor.configure({
+    padding = { top = 12, bottom = 4, left = 16, right = 8 },
+  }))");
+  CHECK(ok.get_type() == sol::type::boolean);
+  CHECK(ok.as<bool>());
+  const auto set = app.editor_panel().padding();
+  CHECK(set.top == 12.0f);
+  CHECK(set.bottom == 4.0f);
+  CHECK(set.left == 16.0f);
+  CHECK(set.right == 8.0f);
+
+  // Omitted fields keep their value; a bad field changes nothing.
+  CHECK(run(R"(otter.editor.configure({ padding = { top = 20 } }))").as<bool>());
+  CHECK(app.editor_panel().padding().top == 20.0f);
+  CHECK(app.editor_panel().padding().left == 16.0f);
+  CHECK_FALSE(
+      run(R"(otter.editor.configure({ padding = { left = 1000 } }))").as<bool>());
+  CHECK(app.editor_panel().padding().left == 16.0f);
+  CHECK_FALSE(
+      run(R"(otter.editor.configure({ padding = { top = "x" } }))").as<bool>());
+  CHECK(app.editor_panel().padding().top == 20.0f);
+  CHECK_FALSE(
+      run(R"(otter.editor.configure({ padding = 3 }))").as<bool>());
+  CHECK(run(R"(otter.editor.configure())").as<bool>());
 }
 
 TEST_CASE("otter.message.post accepts the full nine actions") {

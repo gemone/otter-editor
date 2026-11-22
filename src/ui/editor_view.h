@@ -17,6 +17,7 @@
 
 #include "editor/display_map.h"
 #include "render/render.h"
+#include "ui/metrics.h"
 #include "ui/scrollbar.h"
 #include "ui/widget.h"
 
@@ -34,6 +35,17 @@ struct Visual_row;
 } // namespace otter::editor
 
 namespace otter::ui {
+
+// Blank space around the editor text: vertical insets bound the content
+// band (row count), the left inset sits between the gutter and the text, and
+// the right inset narrows the wrap column. Defaults are the pre-configuration
+// pixels (otter.editor.configure can change them).
+struct Editor_padding {
+  float top = kMargin;
+  float bottom = kBottomPad;
+  float left = kMargin;
+  float right = 0.0f;
+};
 
 class Editor_view final : public Widget {
 public:
@@ -139,6 +151,10 @@ public:
 
   // -- geometry outputs (App's overlays align with the body) ----------------
   float text_left() const { return text_left_; }
+  // Text insets (otter.editor.configure); a change takes effect on the next
+  // metrics pass.
+  void set_padding(const Editor_padding &padding) { padding_ = padding; }
+  const Editor_padding &padding() const { return padding_; }
 
   // -- overlay scrollbars ---------------------------------------------------
   // Axis under (x, y), or none when neither bar is visible there.
@@ -217,6 +233,7 @@ private:
   float content_top_ = 0.0f;
   float content_bottom_ = 0.0f;
   float text_left_ = 0.0f;
+  Editor_padding padding_;
   float line_h_ = 1.0f;
   // Borrowed for pixel measurement only; App owns the backend for the whole
   // session. Refreshed on every geometry pass and render.

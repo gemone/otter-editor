@@ -5363,6 +5363,27 @@ TEST_CASE("popup anchors round-trip their names and pin the geometry") {
   CHECK(narrow.x == 40.0f);
 }
 
+TEST_CASE("message cards default to the top-right; confirms stay centred") {
+  REQUIRE(g_dummy_env);
+  App app;
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::top_right);
+
+  app.open_nonmodal_popup("detail", "body");
+  CHECK(app.popup_front_anchor() == otter::app::Popup_anchor::top_right);
+  app.popup_dismiss(false);
+
+  // A destructive confirm keeps the centred anchor regardless of the
+  // configure setting.
+  app.open_modal_popup("Confirm", "body", false, nullptr, nullptr);
+  CHECK(app.popup_front_anchor() == otter::app::Popup_anchor::top_center);
+  app.popup_dismiss(false);
+
+  app.set_popup_anchor(otter::app::Popup_anchor::bottom_left);
+  app.open_action_popup("Pick", "body", {action_row("Go", [] {})});
+  CHECK(app.popup_front_anchor() == otter::app::Popup_anchor::bottom_left);
+  app.popup_dismiss(false);
+}
+
 TEST_CASE("a failing config rolls the popup anchor back") {
   REQUIRE(g_dummy_env);
   const std::string bad = otter::test::temp_path("otter_anchor_bad.lua");
@@ -5374,11 +5395,11 @@ error("boom")
 )lua";
   }
   App app;
-  REQUIRE(app.popup_anchor() == otter::app::Popup_anchor::top_center);
+  REQUIRE(app.popup_anchor() == otter::app::Popup_anchor::top_right);
   CHECK_FALSE(app.load_config(bad));
   // The anchor is part of the rollback snapshot: the failing file's change
   // does not survive.
-  CHECK(app.popup_anchor() == otter::app::Popup_anchor::top_center);
+  CHECK(app.popup_anchor() == otter::app::Popup_anchor::top_right);
 }
 
 TEST_CASE(

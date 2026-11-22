@@ -210,6 +210,7 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/popup**，由调用方负�
 | `otter.editor.set_wrap(b)` / `wrap()` | 软换行开关与查询 |
 | `otter.editor.set_tab_width(n)` / `tab_width()` | Tab 停位列数（1..32，默认 4） |
 | `otter.editor.set_whitespace(spec)` / `whitespace()` | 空白标记：`false`（默认，Tab 展开为空格）/ `true`（`→`、`·`、`$`）/ `{tab,trail,eol,space}`；标记须恰好一列宽 |
+| `otter.editor.configure({padding={top,bottom,left,right}})` | 文字四周留白（像素 0..400，默认 40/10/40/0；省略字段保持当前值，`right` 收窄换行列宽；坏字段整次拒绝） |
 | `otter.workspace.root()` | workspace（当前目录）路径，无则 `""` |
 | `otter.workspace.set_root(path)` | 切换 workspace 并重挂文件树；相对路径基于进程 CWD；非目录返回 false 且保留旧值 |
 | `otter.workspace.switch()` | 打开 workspace 选择器（`Enter` 浏览、`ctrl-enter` 确认） |

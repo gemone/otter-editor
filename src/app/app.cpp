@@ -1597,6 +1597,9 @@ void App::open_modal_popup(std::string title, std::string body,
                            bool default_yes, std::function<void()> yes,
                            std::function<void()> no, Severity severity) {
   Popup popup = make_card(std::move(title), std::move(body), severity, true);
+  // A confirm card keeps the centred default (a destructive question should
+  // not jump to a corner); message cards follow the configured anchor.
+  popup.anchor = Popup_anchor::top_center;
   popup.default_yes = default_yes;
   popup.yes = std::move(yes);
   popup.no = std::move(no);
@@ -1614,6 +1617,7 @@ void App::open_action_popup(std::string title, std::string body,
     actions.resize(kPopupActionSlots);
   }
   Popup popup = make_card(std::move(title), std::move(body), severity, true);
+  popup.anchor = popup_anchor_;
   // Actions require a decision: an action card is always modal and Enter
   // accepts. The accept path runs the HIGHLIGHTED row (action_selected), so
   // `yes` is not set for action cards — y/Enter share one code path.
@@ -1649,6 +1653,7 @@ std::uint64_t App::post_lua_action_message(Severity severity, std::string text,
 void App::open_nonmodal_popup(std::string title, std::string body,
                               Severity severity) {
   Popup popup = make_card(std::move(title), std::move(body), severity, false);
+  popup.anchor = popup_anchor_;
   open_popup(std::move(popup));
 }
 
@@ -4834,7 +4839,7 @@ void App::draw_popup(float line_h) {
   const float panel_h =
       (static_cast<float>(body.size()) + extra_rows) * line_h + 14.0f;
   const Popup_origin origin = popup_origin_at(
-      popup_anchor_, win_w, layout_.status_top, panel_w, panel_h);
+      popup.anchor, win_w, layout_.status_top, panel_w, panel_h);
   const float panel_x = origin.x;
   const float panel_y = origin.y;
   const float text_x = panel_x + kOverlayPad;

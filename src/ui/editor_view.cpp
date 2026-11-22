@@ -60,9 +60,9 @@ void Editor_view::update_metrics(render::Backend &backend, const Rect &rect) {
   // column model below.
   const float zero = backend.measure_text("0");
   gutter_width_ = static_cast<float>(digits) * zero + kGutterPad + 4.0f;
-  content_top_ = rect_.y + kMargin;
-  content_bottom_ = rect_.y + rect_.h - kBottomPad;
-  text_left_ = rect_.x + gutter_width_ + kMargin;
+  content_top_ = rect_.y + padding_.top;
+  content_bottom_ = rect_.y + rect_.h - padding_.bottom;
+  text_left_ = rect_.x + gutter_width_ + padding_.left;
 
   const auto rows = static_cast<std::size_t>(
       std::max(0.0f, (content_bottom_ - content_top_) / line_h_));
@@ -76,7 +76,9 @@ void Editor_view::update_metrics(render::Backend &backend, const Rect &rect) {
   rules.enabled = wrap_enabled_;
   rules.columns =
       zero > 0.0f ? static_cast<std::uint32_t>(
-                        std::max(0.0f, rect_.x + rect_.w - text_left_) / zero)
+                        std::max(0.0f, rect_.x + rect_.w - padding_.right -
+                                           text_left_) /
+                        zero)
                   : 0;
   rules.tab_width = static_cast<std::uint8_t>(std::clamp(tab_width_, 1u, 32u));
   rules.max_bytes = editor::kMaxWrapBytes;

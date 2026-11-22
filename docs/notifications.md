@@ -76,9 +76,10 @@ Lua 回调 ref（§5）。
 ### b) Popup —— 浮动卡片（P2；P5 扩充动作卡）
 
 - 标题 + 正文（可多行）+ 动作行，风格同 M-x 调色板。
-- **位置**：默认顶部居中；`otter.message.configure({popup_position="..."})` 可改为九宫格
-  任意锚点（`top-left` … `bottom-right`），所有 popup 卡片共用。卡片在内容带内定位：
-  左右 40px、上方 12px 边距，底部卡离状态栏 4px（窗口过小时按最小边距落位，内容可能超出）。
+- **位置**：消息卡（历史/详情/动作）默认**右上角**；确认卡（删除等）固定居中，不随配置移动。
+  `otter.message.configure({popup_position="..."})` 改为九宫格任意锚点（`top-left` … `bottom-right`），
+  只作用于消息卡。卡片在内容带内定位：左右 40px、上方 12px 边距，底部卡离状态栏 4px
+  （窗口过小时按最小边距落位，内容可能超出）。
 - **模态**：确认框、数据丢失警告——抢焦点，Esc/Enter 关闭；用于替代现有 `confirm_`（y/n 语义保留）。
 - **非模态**：错误详情、长信息——不抢焦点，可继续编辑；Esc 关闭，点击关闭。
 - **焦点与键位**：非模态卡是一个**焦点层**，拥有自己的最小键位层（Esc / Ctrl-g 关闭卡片）；
@@ -175,8 +176,9 @@ otter.message.configure{popup_position="..."} -- 九宫格锚点，返回 boolea
 
 `configure` 校验：`popup_position` 必须是九个字符串之一
 （`top-left`/`top-center`/`top-right`/`center-left`/`center`/`center-right`/
-`bottom-left`/`bottom-center`/`bottom-right`）；未知名称或非字符串返回 false 并写
-warning，保留上一个有效锚点。该值参与脚本 rollback 快照。
+`bottom-left`/`bottom-center`/`bottom-right`），默认 `top-right`；只移动消息卡，
+确认卡保持居中。未知名称或非字符串返回 false 并写 warning，保留上一个有效锚点。
+该值参与脚本 rollback 快照。
 
 校验：severity 必须是四个字符串之一；duration 0..30000；非法值返回 false 并写 warning（与 `otter.search.*` 一致）。
 
@@ -244,8 +246,9 @@ warning，保留上一个有效锚点。该值参与脚本 rollback 快照。
 - `M-x messages` 卡片：行序（新→旧）、级别标记、×N、`[source]`、20 条上限与标题、
   空历史、非模态不抢键盘（打字仍进文档）、Esc 关闭。
 - 焦点与位置（P7）：非模态卡自己的键位层关闭卡片（Esc/C-g），未绑定键仍到 mode；
-  九宫格锚点的几何字节、名称往返、未知名称回退；`otter.message.configure` 校验与
-  rollback 恢复。
+  九宫格锚点的几何字节、名称往返、未知名称回退；消息卡默认右上/确认卡居中；
+  `otter.message.configure` 校验与 rollback 恢复；`otter.editor.configure` 的
+  padding 生效与校验。
 - 动作卡（P4/P5）：
   - 模态归属 `popup` 状态；`1..9` 每个槽位各只运行一次；越界数字空操作；
     第 10 个动作被截断；Esc/`n` 不运行；`Enter`/`y` 运行**高亮行**。

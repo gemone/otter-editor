@@ -779,9 +779,16 @@ public:
                            Severity severity = Severity::info);
   // The live (front) popup is modal.
   bool popup_modal_active() const;
-  // Where popup cards anchor (otter.message.configure). Default top-center.
+  // Where popup cards anchor (otter.message.configure). Message cards
+  // (history/detail/action) default to the top-right; confirm cards keep the
+  // centred default. Default top-right.
   Popup_anchor popup_anchor() const { return popup_anchor_; }
   void set_popup_anchor(Popup_anchor anchor) { popup_anchor_ = anchor; }
+  // Test seam: the anchor the live card draws at (the configured message
+  // anchor when no card is up).
+  Popup_anchor popup_front_anchor() const {
+    return popups_.empty() ? popup_anchor_ : popups_.front().anchor;
+  }
   // Give the keyboard to the front queued modal when the "popup" state is
   // not already active (the promotion is identical on every path: answer,
   // deferred exit, service tick).
@@ -1304,6 +1311,9 @@ private:
     std::string body;
     Severity severity = Severity::info;
     bool modal = false;
+    // Where this card draws: message cards take the configured anchor;
+    // confirm cards keep top-center.
+    Popup_anchor anchor = Popup_anchor::top_center;
     // This card must not supersede a live prompt/M-x/picker (async failures
     // must not kill a half-typed command line); it queues instead.
     bool defer_while_redirect = false;
@@ -1322,8 +1332,8 @@ private:
   };
   std::optional<Prompt> prompt_;
   std::deque<Popup> popups_;
-  // otter.message.configure({popup_position=...}); all popup cards share it.
-  Popup_anchor popup_anchor_ = Popup_anchor::top_center;
+  // otter.message.configure({popup_position=...}); message cards share it.
+  Popup_anchor popup_anchor_ = Popup_anchor::top_right;
   // The non-modal card's own focus layer: its keys win while the card is the
   // front, everything else falls through to the editor/mode (a card is a
   // focus level, not a keyboard grab). Modal cards use the "popup" state.

@@ -4,7 +4,7 @@
 
 namespace otter::editor {
 
-Display_map::Display_map(Viewport &viewport) : viewport_(viewport) {}
+Display_map::Display_map(Viewport &viewport) : viewport_(&viewport) {}
 
 void Display_map::set_rows(std::size_t rows) { rows_ = rows == 0 ? 1 : rows; }
 
@@ -44,7 +44,7 @@ const Display_map::Line_wrap &Display_map::wrap_of(std::size_t line) {
     wraps_.clear(); // crude bound: the cache is a scrolling aid, not a store
   Line_wrap wrap;
   if (line_exists(line))
-    wrap.starts = wrap_line(viewport_.line_text(line), rules_);
+    wrap.starts = wrap_line(viewport_->line_text(line), rules_);
   else
     wrap.starts.push_back(0);
   return wraps_.emplace(line, std::move(wrap)).first->second;
@@ -71,7 +71,7 @@ std::uint32_t Display_map::segment_end(std::size_t line,
     return starts[segment + 1];
   if (!line_exists(line))
     return 0;
-  const std::string_view text = viewport_.line_text(line);
+  const std::string_view text = viewport_->line_text(line);
   return static_cast<std::uint32_t>(
       std::min<std::size_t>(text.size(), rules_.max_bytes));
 }
@@ -236,11 +236,13 @@ void Display_map::on_document_change(const document::Change &change) {
   clamp_anchor();
 }
 
-void Display_map::drop_all() {
+void Display_map::rebind(Viewport &viewport, Visual_row anchor) {
+  viewport_ = &viewport;
   wraps_.clear();
-  anchor_line_ = 0;
-  anchor_segment_ = 0;
+  anchor_line_ = anchor.line;
+  anchor_segment_ = anchor.segment;
   left_column_ = 0;
+  clamp_anchor();
 }
 
 } // namespace otter::editor

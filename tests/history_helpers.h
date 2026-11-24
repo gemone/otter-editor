@@ -1,5 +1,5 @@
-// Shared helpers for the history test suites: document text, journal
-// crash images, deterministic documents, and the primitive edit actions
+// Shared helpers for the history test suites: journal crash images,
+// deterministic documents, and the primitive edit actions
 // (record one transaction, then mutate the document the same way).
 
 #pragma once
@@ -14,6 +14,7 @@
 #include <string_view>
 
 #include "document/document.h"
+#include "document_helpers.h"
 #include "history/transaction.h"
 #include "history/undo_journal.h"
 
@@ -26,10 +27,6 @@ open_journal(const std::string &dir, std::string_view doc_hash) {
   auto opened = history::UndoJournal::open(dir, doc_hash);
   REQUIRE(opened);
   return std::move(*opened);
-}
-
-inline std::string text_of(const document::Document &doc) {
-  return doc.text_in_range(0, doc.byte_length());
 }
 
 // Copy the journal's files only: a crash image as it sits on disk, with

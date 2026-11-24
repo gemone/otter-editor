@@ -6,9 +6,10 @@
 -- the helpers in xmake/modules/test_assets.lua through import(): a
 -- script-local helper called from the sandboxed hook body loses `os` and
 -- `import`, while an imported module keeps them.
-local function ship_assets(target, lua, grammar, examples)
+local function ship_assets(target, lua, grammar, examples, font)
     after_build(function (target)
-        local assets = import("test_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")})
+        local modules = path.join(os.projectdir(), "xmake", "modules")
+        local assets = import("test_assets", {rootdir = modules})
         if grammar then
             assets.ship_grammar_fixture(target)
         end
@@ -18,7 +19,40 @@ local function ship_assets(target, lua, grammar, examples)
         if examples then
             assets.ship_examples(target)
         end
+        if font then
+            import("fonts", {rootdir = modules}).ship_font(target)
+        end
     end)
+end
+
+-- sol2's compat header includes <lua/lauxlib.h>, which lives one level up
+-- from the package's include root: the app target's workaround, shared by
+-- every test target that compiles sol2 code. (import() is only available
+-- inside hook bodies here, so the hook itself is the helper.)
+local function sol2_include_root()
+    on_config(function (target)
+        for _, pkg in ipairs(target:orderpkgs()) do
+            if pkg:name() == "lua" then
+                target:add("sysincludedirs", path.join(pkg:installdir(), "include"))
+            end
+        end
+    end)
+end
+
+-- A headless app loop (SDL dummy driver + pushed events): the binary links
+-- the app and ships the built-in Lua assets and the font next to itself.
+local function headless_app_test(name)
+    target("test_" .. name)
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++23")
+        add_deps("app")
+        add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont",
+                     "ttf-unifont-upper", "doctest", "lua", "sol2")
+        add_files("$(projectdir)/tests/" .. name .. "_test.cpp")
+        add_tests(name)
+        ship_assets(target("test_" .. name), true, false, false, true)
+        sol2_include_root()
 end
 
 local function otter_test(name, deps)
@@ -115,8 +149,8 @@ target("test_file_power_loss")
 
 -- Config layer: the legacy otter.* surface driven through App::load_config
 -- (no window needed; the Lua/sol2 packages arrive through the app
--- dependency, sol2's include-root workaround below matches the app
--- target's).
+-- dependency; sol2's include-root workaround arrives through
+-- sol2_include_root()).
 target("test_config")
     set_kind("binary")
     set_default(false)
@@ -129,15 +163,7 @@ target("test_config")
     -- loader phase reads, plus the shipped example config the end-to-end
     -- example test loads.
     ship_assets(target("test_config"), true, false, true)
-    on_config(function (target)
-        -- same workaround as the app target: sol2's compat header
-        -- includes <lua/lauxlib.h>, which lives one level up
-        for _, pkg in ipairs(target:orderpkgs()) do
-            if pkg:name() == "lua" then
-                target:add("sysincludedirs", path.join(pkg:installdir(), "include"))
-            end
-        end
-    end)
+    sol2_include_root()
 
 -- Script engine (batch A1): registries + guards, no window needed.
 -- src/script compiles into BOTH the app library and this binary (the spec
@@ -178,39 +204,13 @@ target("test_script")
     add_tests("script")
     -- The grammar fixture and the built-in Lua assets (see ship_assets).
     ship_assets(target("test_script"), true, true)
-    on_config(function (target)
-        -- same workaround as the app target: sol2's compat header
-        -- includes <lua/lauxlib.h>, which lives one level up
-        for _, pkg in ipairs(target:orderpkgs()) do
-            if pkg:name() == "lua" then
-                target:add("sysincludedirs", path.join(pkg:installdir(), "include"))
-            end
-        end
-    end)
+    sol2_include_root()
 
--- Headless app loop (SDL dummy driver + pushed events).
-target("test_app")
-    set_kind("binary")
-    set_default(false)
-    set_languages("c++23")
-    add_deps("app")
-    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont",
-                 "ttf-unifont-upper", "doctest", "lua", "sol2")
-    add_files("$(projectdir)/tests/app_test.cpp")
-    add_tests("app")
-    after_build(function (target)
-        import("test_assets", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_script_assets(target)
-        import("fonts", {rootdir = path.join(os.projectdir(), "xmake", "modules")}).ship_font(target)
-    end)
-    on_config(function (target)
-        -- same workaround as the app target: sol2's compat header
-        -- includes <lua/lauxlib.h>, which lives one level up
-        for _, pkg in ipairs(target:orderpkgs()) do
-            if pkg:name() == "lua" then
-                target:add("sysincludedirs", path.join(pkg:installdir(), "include"))
-            end
-        end
-    end)
+-- test_app: the headless app loop itself. test_tabs (stage 14): the tab
+-- list (open/switch/close, per-tab state, the save job's owner routing, the
+-- watcher's background latch) on the same loop.
+headless_app_test("app")
+headless_app_test("tabs")
 
 -- tree-sitter grammars + queries ship next to this binary so the dlopen
 -- fallback and highlight loading find them.

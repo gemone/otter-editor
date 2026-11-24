@@ -119,6 +119,11 @@ void Watcher_base::unwatch(const std::filesystem::path &path) {
   targets_.erase(it);
 }
 
+bool Watcher_base::watching(const std::filesystem::path &path) const {
+  const auto normalized = normalize(path);
+  return normalized && targets_.contains(*normalized);
+}
+
 void Watcher_base::unwatch_all() {
   clear_targets();
   targets_.clear();

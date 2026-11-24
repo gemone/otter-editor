@@ -31,7 +31,7 @@ struct Visual_row {
 
 class Display_map {
 public:
-  // Viewport caches line text lazily, so the reference is mutable.
+  // The viewport caches line text lazily and is reached non-const.
   explicit Display_map(Viewport &viewport);
 
   // Re-wrap with new rules. The anchor is preserved by BYTE: the segment
@@ -67,8 +67,11 @@ public:
 
   // Document edit: drop the wrap cache from the first affected line on.
   void on_document_change(const document::Change &change);
-  // Document replaced: anchor and caches reset.
-  void drop_all();
+  // Another buffer's viewport (a tab switch) or new bytes for the same
+  // one: the wrap cache and the horizontal offset belonged to the old
+  // buffer and reset, and the anchor re-seats at `anchor` (clamped into the
+  // new buffer).
+  void rebind(Viewport &viewport, Visual_row anchor = {});
 
 private:
   struct Line_wrap {
@@ -80,13 +83,15 @@ private:
   std::uint32_t segment_begin(std::size_t line, std::uint32_t segment);
   std::uint32_t segment_end(std::size_t line, std::uint32_t segment);
   bool line_exists(std::size_t line) const {
-    return viewport_.line_exists(line);
+    return viewport_->line_exists(line);
   }
   bool advance();
   bool retreat();
   void clamp_anchor();
 
-  Viewport &viewport_;
+  // The buffer's viewport; a pointer because one Display_map serves every
+  // tab (rebind moves it).
+  Viewport *viewport_;
   Wrap_rules rules_;
   std::size_t rows_ = 1;
   std::size_t anchor_line_ = 0;

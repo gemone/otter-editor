@@ -48,9 +48,13 @@ public:
   // Relative paths are resolved against the process cwd. Returns false
   // silently when the parent cannot be watched (missing, not a directory,
   // permissions).
+  // watch_file is idempotent for a path already registered; unwatch of an
+  // unregistered path is a no-op.
   virtual bool watch_file(const std::filesystem::path &path) = 0;
   virtual void unwatch(const std::filesystem::path &path) = 0;
   virtual void unwatch_all() = 0;
+  // True while `path` is registered (same normalization as watch_file).
+  virtual bool watching(const std::filesystem::path &path) const = 0;
 
   // Drain pending events without blocking or sleeping. An empty vector means
   // "nothing happened"; the caller decides how often to call this.
@@ -73,6 +77,7 @@ public:
   bool watch_file(const std::filesystem::path &path) override;
   void unwatch(const std::filesystem::path &path) override;
   void unwatch_all() override;
+  bool watching(const std::filesystem::path &path) const override;
   bool degraded() const override { return degraded_; }
 
 protected:

@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,5 +51,33 @@ struct Progress_readings {
 // The status lane's badges, in draw order (save, cut, replay, paste). The
 // text is byte-identical to what the lane has always drawn.
 std::vector<std::string> progress_badges(const Progress_readings &readings);
+
+// The bulk jobs (paste, cut, replay) share one completion shape: the first
+// frame a job is visible captures its sample, and the first frame after it
+// ends returns that sample so the caller can decide whether to toast. One
+// tracker per job PER BUFFER: a cut may finish while its tab is in the
+// background, and the toast belongs to the job, not to the active tab.
+struct Completion_tracker {
+  struct Sample {
+    std::uint64_t bytes = 0;
+    std::chrono::steady_clock::time_point started{};
+    bool redo = false; // replay direction; unused by paste/cut
+  };
+  std::optional<Sample> armed;
+
+  // Capture `bytes` (and `redo`) on the job's first visible frame; return
+  // the captured sample exactly once, on the frame the job is gone.
+  std::optional<Sample> sample(bool active, std::uint64_t bytes,
+                               bool redo = false) {
+    if (active) {
+      if (!armed)
+        armed = Sample{bytes, std::chrono::steady_clock::now(), redo};
+      return std::nullopt;
+    }
+    std::optional<Sample> done;
+    done.swap(armed);
+    return done;
+  }
+};
 
 } // namespace otter::app

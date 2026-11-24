@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "app/notifications.h"
+#include "app/tab.h"
 #include "command/command.h"
 #include "document/document.h"
 #include "editor/editor.h"
@@ -70,6 +71,10 @@ class File_tree_view;
 class Output_view;
 } // namespace otter::ui
 
+namespace otter::platform {
+class Mapped_file;
+}
+
 namespace otter::app {
 
 // The client size the shell opens (and the headless tests drive). One source
@@ -97,9 +102,9 @@ ui::Layout_node make_default_panel_layout();
 // docs/notifications.md §5).
 struct Popup_action {
   std::string label;
-  std::string key;              // one printable; letters lowercase; "" = slot
-  std::function<void()> run;    // must not throw (like every command handler)
-  std::uint64_t lua_ref = 0;    // 0 = C++ callback
+  std::string key;           // one printable; letters lowercase; "" = slot
+  std::function<void()> run; // must not throw (like every command handler)
+  std::uint64_t lua_ref = 0; // 0 = C++ callback
   // Keeps every existing 2-field brace-init compiling:
   // Popup_action{"Retry save", [] {}}.
   Popup_action() = default;
@@ -125,8 +130,7 @@ std::string popup_action_row(std::size_t slot, std::string_view label);
 // `popup_action_key_rows("r", "Retry save") == "[r] Retry save"`. A DISTINCT
 // name on purpose: an overload taking std::string_view would make
 // popup_action_row(0, "x") ambiguous (0 is a null-pointer constant).
-std::string popup_action_key_rows(std::string_view key,
-                                  std::string_view label);
+std::string popup_action_key_rows(std::string_view key, std::string_view label);
 // Exactly one action keeps the OLD bytes ("Enter: <label>  Esc dismiss");
 // two or more get the navigation hint. Overload, not a defaulted argument.
 // `popup_action_hint("Retry save") == "Enter: Retry save  Esc dismiss"`.
@@ -194,10 +198,45 @@ public:
   // Returns true when the frame changed.
   bool pump_idle(bool event_waiting = false);
 
-  // Replace the document with a file's bytes (the demo seed is skipped
-  // when the document is non-empty). False + notice when unsaved changes
-  // would be discarded or the file is unreadable.
+  // Open-or-switch: a file already open in a tab switches to it; otherwise
+  // the file opens in a NEW tab (an untitled, clean active tab is a
+  // placeholder the file takes the place of). Opening never discards the
+  // active buffer (that guard belongs to closing a tab), and the active
+  // tab's cut job or save keeps running on its own buffer — so the only
+  // failure modes are an unreadable file and a streaming edit (below) on
+  // the ACTIVE tab.
   bool load_file(const std::string &path);
+
+  // -- tabs (stage 14) -----------------------------------------------------
+  // Every tab keeps its own cursor, scroll, selection, undo journal and
+  // view state; switching rebinds the shared surfaces (editor body, syntax
+  // parse, LSP panels) to the new active buffer in O(1).
+  std::size_t tab_count() const { return tabs_.size(); }
+  std::size_t active_tab_index() const { return active_tab_; }
+  // The tab holding `path`, or null. Compared by file identity, so a
+  // relative path, a symlink or an 8.3 alias still finds the tab.
+  Tab *find_tab_by_path(const std::string &path) const;
+  // False for an out-of-range or already-active index, or while a streaming
+  // edit (a progressive paste, a replay, the input queued behind a paste)
+  // runs on the ACTIVE editor: its queued keys must never reach another
+  // buffer. A cut job or a save on either tab is no obstacle — each keeps
+  // acting on its own buffer.
+  bool switch_tab(std::size_t index);
+  // Close one tab. Refused when the tab has unsaved edits (stage 14 wires
+  // the Save / Don't save / Cancel card in front) or a busy save/edit job.
+  // Closing the active tab activates its neighbor; closing the last tab
+  // opens a fresh untitled one, so the list never empties.
+  bool close_tab(std::size_t index);
+  // Any tab with unsaved work (the quit guard; the status bar's dot tracks
+  // the ACTIVE tab through doc_dirty()).
+  bool any_tab_dirty() const;
+  // Per-tab state behind the active one (tests and the Lua tab info read
+  // these; the active tab's own accessors above answer for it). A bad
+  // index throws: silently answering for tab 0 would hide the caller's bug.
+  const document::Document &tab_document(std::size_t index) const;
+  bool tab_dirty(std::size_t index) const;
+  // A cut streams into the tab's document, or its save is being written.
+  bool tab_busy(std::size_t index) const;
 
   // -- open-document watching (test seams) --------------------------------
   // The watcher services events from the main loop, but the policy is a
@@ -211,12 +250,12 @@ public:
   // path inside the 500 ms window are ignored).
   void note_save_for_watch(const std::string &path, std::uint64_t now_ms);
   // The session's path ("" after the open file was deleted on disk).
-  const std::string &session_path() const { return session_.path(); }
+  const std::string &session_path() const { return tab().session.path(); }
 
   // Text state (status display and tests read through these).
-  document::Document &document() { return doc_; }
-  editor::Editor &editor() { return editor_; }
-  editor::Viewport &viewport() { return viewport_; }
+  document::Document &document() { return tab().doc; }
+  editor::Editor &editor() { return tab().editor; }
+  editor::Viewport &viewport() { return tab().viewport; }
   // The editor body content; tests and the shell query its scrollbar hit test
   // and geometry. It owns no document state of its own.
   ui::Editor_view &editor_panel() { return *editor_view_; }
@@ -309,9 +348,10 @@ public:
     bool active = false;
     bool forward = true;
     bool wrapped = false;
-    std::size_t from = 0;   // the caret byte at the press
-    std::size_t cursor = 0; // the next window's start (forward) / end (backward)
-    std::size_t swept = 0;  // bytes evaluated since the press
+    std::size_t from = 0; // the caret byte at the press
+    std::size_t cursor =
+        0;                 // the next window's start (forward) / end (backward)
+    std::size_t swept = 0; // bytes evaluated since the press
     // The boundary rule the job was started with: scanning with the LIVE
     // flag would silently change which matches the sweep accepts.
     bool whole_word = false;
@@ -332,7 +372,7 @@ public:
         false; // captured with the program: the live flag may toggle
     bool expandable = false; // regex with capture groups (\0..\9)
     editor::Regex_program program;
-    std::size_t cursor = 0;  // next document byte (post-edit coordinates)
+    std::size_t cursor = 0; // next document byte (post-edit coordinates)
     std::size_t replaced = 0;
     std::size_t batches = 0;
   };
@@ -473,11 +513,13 @@ public:
     clipboard_max_bytes_ = bytes;
   }
   // The undo journal's payload-cache budget (applied to journals opened
-  // after the change, via the Editor).
+  // after the change, through every tab's Editor; a tab opened later gets
+  // it through wire_tab).
   std::size_t history_cache_bytes() const { return history_cache_bytes_; }
   void set_history_cache_bytes(std::size_t bytes) {
     history_cache_bytes_ = bytes;
-    editor_.set_journal_payload_cache_bytes(bytes);
+    for (const auto &t : tabs_)
+      t->editor.set_journal_payload_cache_bytes(bytes);
   }
 
   void set_regex_search(bool enabled);
@@ -524,9 +566,10 @@ public:
   // data; this is the widget the Lua binding drives (reveal, expand, icons).
   ui::File_tree_view *file_tree_panel() { return file_tree_view_; }
   const ui::File_tree_view *file_tree_panel() const { return file_tree_view_; }
-  // The watcher's registered key (absolute, normalized); "" when nothing is
-  // watched or the platform has no watcher. A test seam for retargeting.
-  const std::string &watched_path() const { return watched_path_; }
+  // The ACTIVE tab's registered key (absolute, normalized) — the tests'
+  // single-path seam; "" when it has no path, is not registered, or the
+  // platform has no watcher.
+  std::string watched_path() const;
   // Open a FILE path through the session's unsaved/IO guard and hand the
   // keyboard to the editor on success. The tree panel's activate callback and
   // otter.filetree.open share this one body.
@@ -838,36 +881,12 @@ private:
   // two can never disagree (docs/notifications.md §1: progress is status
   // text, never a queued message).
   std::vector<std::string> sample_progress() const;
-  // Bulk jobs (paste, cut, replay) share one completion shape: the first
-  // frame a job is visible captures its sample, and the first frame after it
-  // ends returns that sample so the caller can decide whether to toast.
-  struct Completion_tracker {
-    struct Sample {
-      std::uint64_t bytes = 0;
-      std::chrono::steady_clock::time_point started{};
-      bool redo = false; // replay direction; unused by paste/cut
-    };
-    std::optional<Sample> armed;
-
-    // Capture `bytes` (and `redo`) on the job's first visible frame; return
-    // the captured sample exactly once, on the frame the job is gone.
-    std::optional<Sample> sample(bool active, std::uint64_t bytes,
-                                 bool redo = false) {
-      if (active) {
-        if (!armed)
-          armed = Sample{bytes, std::chrono::steady_clock::now(), redo};
-        return std::nullopt;
-      }
-      std::optional<Sample> done;
-      done.swap(armed);
-      return done;
-    }
-  };
-  // Post the completion toasts for the three bulk jobs: a paste >= 1 MiB
-  // posts `Pasted <N MiB>` (a small paste shows no badge and posts none), a
-  // cut >= 1 MiB posts `Cut <N MiB>` (a streamed yank / paste capture never
-  // toasts), and a replay that stayed live >= 500 ms posts
-  // `Redid/Undid <size>` (a metadata-only chain stays silent).
+  // Post the completion toasts for the three bulk jobs, sampled on EVERY
+  // tab's editor and tracker: a paste >= 1 MiB posts `Pasted <N MiB>` (a
+  // small paste shows no badge and posts none), a cut >= 1 MiB posts
+  // `Cut <N MiB>` (a streamed yank / paste capture never toasts), and a
+  // replay that stayed live >= 500 ms posts `Redid/Undid <size>` (a
+  // metadata-only chain stays silent).
   void sample_completions();
   // Queue work runs ONLY in idle time (no event waiting): one paste or
   // replay slice, or the queued-input replay. pump_idle() calls this.
@@ -899,7 +918,8 @@ private:
     // A band (the fuzzy popup) reserves space instead of covering the
     // editor's last rows: the content area shrinks to end where it begins.
     const float band = band_height();
-    const ui::Rect bounds{0.0f, 0.0f, width, height > band ? height - band : 0.0f};
+    const ui::Rect bounds{0.0f, 0.0f, width,
+                          height > band ? height - band : 0.0f};
     const ui::Layout_node::Visible visible = visible_panels();
     layout_bounds_ = bounds;
     for (ui::Panel *panel : focus_manager_.all_panels())
@@ -950,11 +970,6 @@ private:
   // run live. last_key_/pending_seq_ capture the full chord for the
   // queued entry so the replay reproduces it.
   std::deque<std::variant<key::Key, std::string>> paste_queue_;
-  // One completion tracker per bulk job; each arms on its first visible
-  // frame and fires once when the job ends.
-  Completion_tracker paste_tracker_;
-  Completion_tracker cut_tracker_;
-  Completion_tracker replay_tracker_;
   // Bulk paste redraw throttle: every slice marks dirty, but the software
   // rasterizer cannot afford a full window at that rate — the badge and
   // the view update at ~10 fps while the queue gets the freed time.
@@ -962,6 +977,8 @@ private:
   // Shape maintenance throttle: its depth probe walks every node, so it
   // must never run per idle tick (a replay's 1 MiB sub-edits re-arm it).
   std::chrono::steady_clock::time_point last_shape_check_{};
+  // Round-robin cursor for that pass: one tab per tick.
+  std::size_t shape_tab_ = 0;
   key::Key last_key_;
   std::vector<key::Key> pending_seq_;
   // True while an unmatched printable's text_input lands in the document
@@ -999,6 +1016,14 @@ private:
   bool service_timers();
   // Quit with the unsaved-changes guard (window X and the quit command).
   void request_quit();
+  // An edit the ACTIVE editor streams frame by frame (a progressive paste,
+  // a history replay, the input queued behind a paste): opening a file,
+  // switching and closing the ACTIVE tab refuse while one runs, so its
+  // queued keys never reach another buffer.
+  bool active_streaming_edit() const;
+  // quit_forget's discard, across EVERY tab (it quits now; a dirty
+  // background tab is discarded explicitly, never dropped silently).
+  void discard_all_unsaved();
   // True when the buffer differs from what was last saved: the raw
   // modified flag AND the editor's undo save point (undoing back to the
   // on-disk content clears this, unlike the flag alone).
@@ -1008,9 +1033,9 @@ private:
   bool echo_active() const;
 
   // -- command handlers ----------------------------------------------------
-  // Bind name -> lambda over editor_/viewport_/dialog_ etc. The void
-  // overload wraps the common "cannot fail" handler; the Handler overload
-  // carries a failure value up to execute().
+  // Bind name -> lambda over the active tab's editor/viewport, dialog_
+  // etc. The void overload wraps the common "cannot fail" handler; the
+  // Handler overload carries a failure value up to execute().
   void add_command(std::string name, std::string description,
                    std::string category, std::function<void()> handler);
   void add_command(std::string name, std::string description,
@@ -1025,14 +1050,105 @@ private:
   // back atomically. Failures land in the status bar, not dialogs.
   void save_file();
   void save_file_as(const std::string &path);
-  // Point the watcher at the open document's path (unwatch old, watch new).
-  // Lazily creates the backend on the first successful open; a platform
-  // without a watcher simply keeps watcher_ null.
-  void retarget_watch(const std::string &path);
-  // Drop the current registration and any queued events (open doc deleted).
-  void clear_watch();
-  // The policy for one debounced event; true when the UI changed.
+  // Register `path` with the watcher (one registration per open tab; a
+  // save-as or a rename on disk moves it under the new name through
+  // rewatch_path). Lazily creates the backend on the first successful
+  // open; a platform without a watcher simply keeps watcher_ null. The
+  // watcher's own registration table is the record of what is watched.
+  void watch_path(const std::string &path);
+  // Move a registration to a new name (save-as, rename on disk): the old
+  // key's queued events go with it.
+  void rewatch_path(const std::string &old_path, const std::string &new_path);
+  // Drop one registration and its queued events.
+  void unwatch_key(const std::string &key);
+  // The tab's file vanished (the watcher said so, or the tree deleted it):
+  // drop the registration and the name, so a later save asks for one
+  // instead of recreating the file.
+  void forget_path(Tab &t);
+  // The policy for one debounced event; true when the UI changed. Events
+  // for a background tab only latch Tab::external_change.
   bool apply_watch_event(const file::Watch_event &event);
+  // What a disk change means for the ACTIVE buffer, shared by the live
+  // event and the switch-in replay: a deletion, or a change under a dirty
+  // buffer, only announces itself (true: the UI changed); a clean buffer
+  // wants the adoption.
+  bool announce_change(Tab::External_change kind);
+  // The tab whose file the watcher's `key` names (the key IS the identity
+  // a registration was made under).
+  Tab *find_tab_by_key(const std::string &key) const;
+
+  // -- tabs: the open/switch/close machinery --------------------------------
+  // Read `path` the way an open does: a mapping for a streamed file, else
+  // heap bytes with `session` adopting the path. Nothing live is touched,
+  // and a failure posts "Open failed — …". Exactly one of `content` (then
+  // non-empty only for a non-empty file) and `mapped` is set.
+  bool read_for_open(const std::string &path, file::File_session &session,
+                     std::string &content,
+                     std::shared_ptr<const platform::Mapped_file> &mapped);
+  // Open `path` in a NEW tab and make it active (an untitled, clean active
+  // tab is a placeholder the file takes the place of). The read happens
+  // first so a failure leaves the tab list untouched.
+  bool open_tab(const std::string &path);
+  // Add a tab and make it active. The constructor's first tab, a new
+  // file's tab and the fresh tab after closing the last one all come
+  // through here.
+  Tab &append_tab();
+  // Adopt `content` (heap) or `mapped` (streaming) as the ACTIVE tab's
+  // buffer — exactly one carries data — and run the open wiring: journal,
+  // syntax, LSP, script open flow, hooks, watch, title. For a buffer being
+  // replaced (the placeholder, a reload) the close side runs for the
+  // outgoing body first; a brand-new tab's document was never opened, so
+  // both close calls are no-ops there.
+  void finish_buffer_swap(const std::string &path, std::string content,
+                          std::shared_ptr<const platform::Mapped_file> mapped);
+  // Open the single syntax parse for `t`'s buffer (the extension picks the
+  // grammar; streamed documents parse only a viewport window).
+  void open_syntax_for(Tab &t);
+  // The ACTIVE buffer's transient surfaces: search, replace-all, the LSP
+  // panels and every in-flight request (they answer for the old buffer).
+  // Dropped before a buffer swap and before a switch alike.
+  void drop_buffer_surfaces();
+  // The outgoing tab keeps its scroll anchor, and leaving it ends its
+  // typing run (a switch is an explicit action, like a click or an undo).
+  void park_active_tab();
+  // Make tab `index` active: the active-tab surfaces drop and rebind to
+  // tab(), then a latched external change resolves. Out-of-range is a
+  // no-op; the caller parks the outgoing tab first (it may already be gone
+  // when close_tab calls this).
+  void activate_tab(std::size_t index);
+  // The shared half of every activation (switch, close, fresh tab): the
+  // editor body, the syntax parse, the script focus, the watch mirror and
+  // the title all move to tab().
+  void rebind_active_surfaces();
+  // Resolve the ACTIVE tab's latched external change (the live watcher
+  // policy, replayed). False when there is none, or when the adopt has to
+  // wait for the tab's own save or an edit: the latch then stays for the
+  // service tick.
+  bool resolve_external_change();
+  // The active buffer cannot be re-read in place right now: an edit job,
+  // the tab's own save or a streaming edit is working on it.
+  bool reload_blocked() const;
+  // True while a background save writes `t`'s snapshot: its buffer must
+  // not be re-read or closed until the completion lands.
+  bool save_in_flight_for(const Tab &t) const;
+  // A clean ACTIVE tab adopts the disk content silently (the buffer is
+  // re-read in place, a full identity reset) and the caret goes back where
+  // it was when the position still exists — the watcher's modified policy,
+  // shared by the live path and the switch-in replay. Callers gate on
+  // reload_blocked(); false keeps the buffer (the read failed and said so).
+  bool adopt_external_content(const std::string &path);
+  // Per-buffer wiring every tab gets at creation (the constructor's first
+  // tab and each later one): the indent ask-point and the document change
+  // listener. The listener names its own tab by address — a background
+  // tab's edit (a cut job finishing) must not route through the active-tab
+  // accessors.
+  void wire_tab(Tab &t);
+  // Any tab with a cut job in flight (the quit gates wait for them all:
+  // each keeps writing into its own journal).
+  bool any_tab_busy() const;
+  // Any tab's journal stopped writing to disk (one notice per session).
+  bool any_history_broken() const;
+  std::optional<std::size_t> index_of_tab(const Tab *t) const;
   // Background save: the document is snapshotted on this thread, a worker
   // writes + hashes it. The buffer stays editable; open/save/quit wait.
   struct Save_outcome {
@@ -1040,6 +1156,9 @@ private:
     std::vector<history::Block_digest> blocks;
   };
   struct Save_job {
+    // The tab the snapshot came from: the completion routes back to it even
+    // when another tab is active by the time the worker finishes.
+    Tab *owner = nullptr;
     std::size_t total = 0;
     std::string path;
     bool save_as = false;
@@ -1062,7 +1181,7 @@ private:
   // was deferred because a streamed file could not be hashed at open.
   // True when a failed attach already posted the completion's undo-history
   // warning (the plain "Saved" toast then stays silent).
-  bool finish_save_history(const history::Save_anchor &anchor,
+  bool finish_save_history(Tab &owner, const history::Save_anchor &anchor,
                            std::optional<std::uint64_t> token);
   void note_history_error(const std::optional<history::Error> &error);
   // Remove a Windows aside file once the old mapping has been released.
@@ -1101,13 +1220,11 @@ private:
   void end_seam_drag();
   ui::Layout_node::Visible visible_panels();
 
-  file::File_session session_;
   // Open-document watcher (null until the first successful open, or on a
-  // platform without one). watched_path_ is the absolute key of the file
-  // currently registered; pending_watch_ is the App-owned trailing
-  // debounce (path key -> last event + due time).
+  // platform without one). Its registration table is the record of every
+  // open tab's file (one registration each); pending_watch_ is the
+  // App-owned trailing debounce (path key -> last event + due time).
   std::unique_ptr<file::File_watcher> watcher_;
-  std::string watched_path_;
   struct Pending_watch_event {
     file::Watch_event event;
     std::uint64_t due_ms = 0;
@@ -1125,10 +1242,6 @@ private:
   // 1 MiB keeps the 1/2/4 MiB experience on one line: the heap read+copy
   // path costs ~17-27 ms while the mapped path opens in microseconds.
   std::uintmax_t stream_threshold_ = 1ull * 1024 * 1024;
-  // A streamed open with no existing journal uses the RAM journal and
-  // attaches it to this directory on the first save (hashing a huge file at
-  // open would defeat the streaming startup).
-  std::string history_deferred_dir_;
   // Windows: a mapped target renamed aside during save; removed once the
   // old mapping is gone (load/close).
   std::string deferred_unlink_;
@@ -1462,10 +1575,21 @@ private:
   void start_file_copy(bool move);
   // The focused tree's selected path, else the open document's path.
   std::optional<std::filesystem::path> file_selection() const;
-  // True when `path` names the open document. Compared by file identity, so a
-  // relative session path still matches an absolute panel path; falls back to
-  // a lexical compare of the absolute forms when the target is already gone.
-  bool open_document_is(const std::filesystem::path &path) const;
+  // Every tab whose buffer names `path` (by file identity, see
+  // find_tab_by_path), so a rename/move/delete on disk carries all of them
+  // along — a background tab just as well as the active one. Callers
+  // compute it BEFORE touching the disk: the compare needs the file.
+  std::vector<Tab *> tabs_holding(const std::filesystem::path &path) const;
+  // A rename/move on disk: every tab in `holders` adopts `new_text` and the
+  // registration under `old_path` moves with it. True when the ACTIVE tab
+  // was among them (the title and status line follow).
+  bool tabs_follow_rename(const std::vector<Tab *> &holders,
+                          const std::filesystem::path &old_path,
+                          const std::string &new_text);
+  // rename and move are one operation on disk (file::rename) with two
+  // success messages; the open tabs follow either way.
+  bool rename_on_disk(const std::filesystem::path &from,
+                      const std::filesystem::path &to, const char *verb);
   // The directory an operation applies in: the selected directory itself, the
   // selected file's parent, the open document's parent, or the tree root.
   // Null when there is neither a selection, a document nor a valid tree root.
@@ -1489,17 +1613,24 @@ private:
   // Declared after window_: the backend borrows the renderer owned by
   // Window and must be destroyed before it.
   std::unique_ptr<render::Backend> backend_;
-  // Text state; doc_ must outlive editor_ (which holds a reference to it).
-  document::Document doc_;
-  editor::Editor editor_{doc_};
-  editor::Viewport viewport_{doc_};
+  // The open buffers. Declared before the view state: panels/views borrow
+  // the active tab's objects, so the tabs must outlive focus_manager_'s
+  // panels (declared later, destroyed first). The first tab exists from the
+  // constructor on; the list never empties (closing the last tab opens a
+  // fresh untitled one).
+  std::vector<std::unique_ptr<Tab>> tabs_;
+  std::size_t active_tab_ = 0;
+  // The active tab. The list never empties once the constructor has run,
+  // so this is only unsafe before the first tab exists.
+  Tab &tab() { return *tabs_[active_tab_]; }
+  const Tab &tab() const { return *tabs_[active_tab_]; }
   // The sidebar model. Declared BEFORE the panel registry: the registered
   // file tree panel borrows it, so the panel (destroyed with focus_manager_
   // first) never outlives the tree.
   file::Tree file_tree_;
   // The view layer owns the editor body and the file-tree/output content;
   // each is hosted by a registered Panel owned by focus_manager_. Declared
-  // AFTER the state they reference (doc_/editor_/viewport_/file_tree_) so the
+  // AFTER the state they reference (the tabs, file_tree_) so the
   // panels (and their widgets) are destroyed first. The container pointers
   // drive slot operations (rect/visibility/focus); the view pointers are the
   // content APIs above, resolved once at construction.

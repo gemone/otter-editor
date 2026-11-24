@@ -49,40 +49,25 @@
 
 using otter::app::App;
 using otter::sdl::Key;
+using otter::test::push_quit_cmd;
+using otter::test::text_of;
 
 namespace {
 
 // SDL is initialized once (App owns the Instance); doctest runs cases
 // sequentially in one process, so set the dummy drivers before any of it.
-const bool g_dummy_env = [] {
-  otter::test::set_env_var("SDL_VIDEODRIVER", "dummy");
-  otter::test::set_env_var("SDL_AUDIODRIVER", "dummy");
-  // never pick up the developer's real init.lua in tests
-  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
-  // nor the built-in plugin (modal cases load it explicitly)
-  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
-  // The file sidebar is visible by default (20% of the content width). This
-  // suite predates that flip: its pixel presses assume the editor starts at
-  // x=0 with the full window, so each case hides the sidebar through
-  // otter::test::hide_files_panel right after constructing the App. The
-  // dedicated "default panels" cases skip that call to assert the real
-  // production default.
-  // undo journals must never land in the developer's real data dir, and
-  // every run starts clean (a leftover journal could replay old edits)
-  const std::string data_dir =
-      otter::test::fresh_temp_dir("otter_app_test_data");
-  otter::test::set_env_var("OTTER_DATA_DIR", data_dir.c_str());
-  return true;
-}();
+// The file sidebar is visible by default (20% of the content width). This
+// suite predates that flip: its pixel presses assume the editor starts at
+// x=0 with the full window, so each case hides the sidebar through
+// otter::test::hide_files_panel right after constructing the App. The
+// dedicated "default panels" cases skip that call to assert the real
+// production default.
+const bool g_dummy_env = otter::test::headless_app_env("otter_app_test_data");
 
 // Emacs-chord seams: each helper pushes the events of one binding.
 void push_save() {
   otter::sdl::push_ctrl_key('x');
   otter::sdl::push_ctrl_key('s');
-}
-void push_quit_cmd() {
-  otter::sdl::push_ctrl_key('x');
-  otter::sdl::push_ctrl_key('c');
 }
 // macOS composes Option chords into text (Option+x emits "≈"): the app
 // swallows that text at the chord, so tests must mirror the platform or
@@ -154,10 +139,6 @@ void push_queued_replace_all() {
 void pump_frames(int frames) {
   for (int i = 0; i < frames; ++i)
     otter::sdl::push_raw_key(0x0FFFFF);
-}
-
-std::string full_text(const otter::document::Document &doc) {
-  return doc.text_in_range(0, doc.byte_length());
 }
 
 // A disposable directory the App roots its file tree in. Without this the
@@ -352,7 +333,7 @@ TEST_CASE("typed input drives the document through the event loop") {
   REQUIRE(app.run() == 0);
 
   const auto &doc = app.document();
-  const std::string text = full_text(doc);
+  const std::string text = text_of(doc);
 
   CHECK(text.find("hi hi hi ") == 0); // typed at line start
   CHECK(text.find("Otter — an SDL3") != std::string::npos); // seed intact
@@ -386,7 +367,7 @@ TEST_CASE("backspace at column zero joins lines") {
 
   const auto &doc = app.document();
   CHECK(doc.line_count() == 3); // 4 seed lines - 1 join
-  CHECK(full_text(doc).find("making.编辑器") != std::string::npos);
+  CHECK(text_of(doc).find("making.编辑器") != std::string::npos);
   CHECK(app.editor().cursor().line() == 0); // caret at the junction
 }
 
@@ -407,7 +388,7 @@ TEST_CASE("ctrl-alt-down adds a cursor below") {
   otter::sdl::push_quit();
 
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "Qabc\nQdef\n");
+  CHECK(text_of(app.document()) == "Qabc\nQdef\n");
   CHECK(app.editor().cursor_count() == 2);
 }
 
@@ -429,7 +410,7 @@ TEST_CASE("ctrl-shift-d selects the next occurrence") {
   otter::sdl::push_quit();
 
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "X bar X\n");
+  CHECK(text_of(app.document()) == "X bar X\n");
   CHECK(app.editor().cursor_count() == 2);
 }
 
@@ -614,7 +595,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   otter::sdl::push_quit();
   REQUIRE(app5.run() == 0);
   CHECK(app5.editor().has_selection() == false);
-  CHECK(full_text(app5.document()) == "Zsecond line\n");
+  CHECK(text_of(app5.document()) == "Zsecond line\n");
 }
 
 TEST_CASE("clipboard: copy, cut and paste through the event loop") {
@@ -652,7 +633,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   REQUIRE(app2.run() == 0);
   CHECK(app2.editor().register_text(0) == "baz"); // unnamed mirrors it
   CHECK(otter::sdl::clipboard_text() == "baz");
-  CHECK(full_text(app2.document()) == "foo bar \nsecond line\n");
+  CHECK(text_of(app2.document()) == "foo bar \nsecond line\n");
 
   // paste reads the unnamed register, not the clipboard: a fresh session
   // starts empty, so this paste is a no-op (the register dies with app2).
@@ -668,7 +649,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   push_save();  // chord C-x C-s
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
-  CHECK(full_text(app3.document()) == "foo bar baz\nsecond line\n");
+  CHECK(text_of(app3.document()) == "foo bar baz\nsecond line\n");
 
   // the register roundtrip inside one session: cut the first word, paste
   // it back (the register is session state — no system clipboard needed)
@@ -685,7 +666,7 @@ TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   push_save(); // the cut+paste pair still marks the buffer dirty
   otter::sdl::push_quit();
   REQUIRE(app4.run() == 0);
-  CHECK(full_text(app4.document()) == "foo bar baz\nsecond line\n");
+  CHECK(text_of(app4.document()) == "foo bar baz\nsecond line\n");
 }
 
 TEST_CASE("undo/redo through the event loop") {
@@ -710,7 +691,7 @@ TEST_CASE("undo/redo through the event loop") {
     push_save(); // chord C-x C-s // save: the close guard then lets quit
     otter::sdl::push_quit();
     REQUIRE(app.run() == 0);
-    CHECK(full_text(app.document()) == "foo bar baz\nsecond line\n");
+    CHECK(text_of(app.document()) == "foo bar baz\nsecond line\n");
   }
 
   {
@@ -726,7 +707,7 @@ TEST_CASE("undo/redo through the event loop") {
     push_save(); // chord C-x C-s // save: the close guard then lets quit
     otter::sdl::push_quit();
     REQUIRE(app2.run() == 0);
-    CHECK(full_text(app2.document()) == "\nsecond line\n");
+    CHECK(text_of(app2.document()) == "\nsecond line\n");
   }
 
   // redo on a fresh document is a no-op (re-seed: app2 saved over it)
@@ -741,7 +722,7 @@ TEST_CASE("undo/redo through the event loop") {
     push_redo();
     otter::sdl::push_quit();
     REQUIRE(app3.run() == 0);
-    CHECK(full_text(app3.document()) == "foo bar baz\nsecond line\n");
+    CHECK(text_of(app3.document()) == "foo bar baz\nsecond line\n");
   }
 }
 
@@ -761,8 +742,8 @@ TEST_CASE("load_file replaces the document and skips the demo seed") {
 
   const auto &doc = app.document();
   CHECK(doc.line_count() == 4); // 3 lines + implied last
-  CHECK(full_text(doc).find("第二行") != std::string::npos);
-  CHECK(full_text(doc).find("Otter — an SDL3") ==
+  CHECK(text_of(doc).find("第二行") != std::string::npos);
+  CHECK(text_of(doc).find("Otter — an SDL3") ==
         std::string::npos); // demo seed suppressed
 
   // a missing file leaves the document untouched
@@ -789,32 +770,31 @@ TEST_CASE("an empty file loaded before run is not seeded with the demo text") {
   CHECK_FALSE(app.document().modified());
 }
 
-TEST_CASE("load_file refuses to replace a dirty buffer") {
+TEST_CASE("load_file opens a new tab beside a dirty buffer") {
   REQUIRE(g_dummy_env);
-  const std::string path_a = otter::test::temp_path("otter_dirty_load_a.txt");
-  const std::string path_b = otter::test::temp_path("otter_dirty_load_b.txt");
-  {
-    std::ofstream out(path_a, std::ios::binary);
-    out << "alpha\n";
-  }
-  {
-    std::ofstream out(path_b, std::ios::binary);
-    out << "beta\n";
-  }
+  const std::string path_a =
+      otter::test::write_file("otter_dirty_load_a.txt", "alpha\n");
+  const std::string path_b =
+      otter::test::write_file("otter_dirty_load_b.txt", "beta\n");
 
   App app;
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path_a));
   // pushed events are not processed until run(), so dirty the buffer
-  // through the editor directly to probe the guard now
+  // through the editor directly to probe the tab list now
   REQUIRE(app.editor().on_text_input("X"));
-  CHECK(full_text(app.document()) == "Xalpha\n");
-  CHECK_FALSE(app.load_file(path_b)); // the dirty buffer is not replaced
-  CHECK(full_text(app.document()) == "Xalpha\n");
+  CHECK(text_of(app.document()) == "Xalpha\n");
+  REQUIRE(app.load_file(path_b)); // a NEW tab takes the file...
+  CHECK(app.tab_count() == 2);
+  CHECK(text_of(app.document()) == "beta\n"); // ...and becomes active
+  REQUIRE(app.switch_tab(0)); // the dirty buffer is untouched behind it
+  CHECK(text_of(app.document()) == "Xalpha\n");
+  CHECK_FALSE(app.close_tab(0)); // unsaved edits refuse the close
+  CHECK(app.tab_count() == 2);
 
   push_forget(); // leave, discarding the edit
   REQUIRE(app.run() == 0);
-  REQUIRE(app.document().modified()); // the buffer bytes are untouched
+  CHECK(app.tab_document(0).modified()); // the buffer bytes are untouched
 }
 
 #ifndef _WIN32
@@ -965,7 +945,7 @@ TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
   reissue.join();
 
   // the buffer kept the later edit; the file holds only the snapshot
-  CHECK(full_text(app.document()) == "XYoriginal\n");
+  CHECK(text_of(app.document()) == "XYoriginal\n");
   CHECK(app.document().modified());
   std::string on_disk;
   {
@@ -978,7 +958,7 @@ TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
     App reopened;
     otter::test::hide_files_panel(reopened);
     REQUIRE(reopened.load_file(path));
-    CHECK(full_text(reopened.document()) == "Xoriginal\n");
+    CHECK(text_of(reopened.document()) == "Xoriginal\n");
   }
 }
 
@@ -1015,7 +995,7 @@ TEST_CASE("an edit made after quit_forget is saved, not lost with the race") {
   done = true;
   reissue.join();
 
-  CHECK(full_text(app.document()) == "ABbase\n");
+  CHECK(text_of(app.document()) == "ABbase\n");
   CHECK_FALSE(app.document().modified());
   std::string on_disk;
   {
@@ -1119,7 +1099,7 @@ TEST_CASE("modal plugin: hjkl move and i enters insert") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "one\ntwXo\nthree\n");
+  CHECK(text_of(app.document()) == "one\ntwXo\nthree\n");
   CHECK(app.editor().cursor().char_col() == 3);
   CHECK(app.editor().cursor().line() == 1);
 }
@@ -1168,7 +1148,7 @@ TEST_CASE("modal plugin: esc cancels a pending g-sequence without quitting") {
 
   CHECK(app.editor().cursor().line() == 1);
   CHECK(app.editor().cursor().char_col() == 0);
-  CHECK(full_text(app.document()) == "one\ntwo\nthree\n"); // unedited
+  CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // unedited
 }
 
 TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
@@ -1196,7 +1176,7 @@ TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "Zone\ntwo\nthree\n");
+  CHECK(text_of(app.document()) == "Zone\ntwo\nthree\n");
   // "one\ntwo\nthree\n" has a trailing empty line 3 — doc end sits there
   CHECK(app.editor().cursor().line() == 3);
   CHECK(app.editor().cursor().char_col() == 0);
@@ -1226,7 +1206,7 @@ TEST_CASE("esc clears a selection before it could ever quit") {
 
   CHECK_FALSE(app.editor().has_selection()); // dropped by esc, not by quit
   CHECK(app.editor().cursor().char_col() == 2);
-  CHECK(full_text(app.document()) == "one two three\n"); // unedited
+  CHECK(text_of(app.document()) == "one two three\n"); // unedited
 }
 
 TEST_CASE("esc dismisses a status notice; quitting is C-x C-c, never esc") {
@@ -1300,7 +1280,7 @@ TEST_CASE("mx: backspace edits the query, never the document") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "hello\n"); // body untouched by bspc
+  CHECK(text_of(app.document()) == "hello\n"); // body untouched by bspc
   CHECK(app.states().active() == nullptr);       // esc returned to base
 }
 
@@ -1419,12 +1399,12 @@ TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
     App app;
     otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
-    CHECK(full_text(app.document()) == "Akeep me\n");
+    CHECK(text_of(app.document()) == "Akeep me\n");
     push_undo(); // the pre-save history survives: back to the loaded bytes
     push_forget();
     REQUIRE(app.run() == 0);
-    CHECK(full_text(app.document()) == "keep me\n");
-    CHECK(full_text(app.document()).find("junk") == std::string::npos);
+    CHECK(text_of(app.document()) == "keep me\n");
+    CHECK(text_of(app.document()).find("junk") == std::string::npos);
   }
 }
 
@@ -1457,7 +1437,7 @@ TEST_CASE("real events: mx query takes each character exactly once") {
   // with the old double-feed the query read "mmoonnee..." and matched
   // nothing; only a clean query runs move_doc_end
   CHECK(app.editor().cursor().line() == 1); // doc end: past "one\n"
-  CHECK(full_text(app.document()) == "one\n");
+  CHECK(text_of(app.document()) == "one\n");
 }
 
 TEST_CASE("real events: edit, save, re-edit, undo back — quit without saving") {
@@ -1509,7 +1489,7 @@ TEST_CASE("a body click pulls focus out of the M-x line") {
   REQUIRE(app.run() == 0);
 
   CHECK(app.states().active() == nullptr); // the echo line yielded
-  CHECK(full_text(app.document()) == "alpha\nbeta\n");
+  CHECK(text_of(app.document()) == "alpha\nbeta\n");
 }
 
 TEST_CASE("mx exits: C-g works, the wheel pages candidates not the body") {
@@ -1562,7 +1542,7 @@ TEST_CASE("mx speaks the base vocabulary: C-n/C-p drive the candidates") {
 
   // _fwd removes the 'c' UNDER the caret; the list's first entry
   // (delete_char_back) would have removed 'b' leaving "ac"
-  CHECK(full_text(app.document()) == "ab\n");
+  CHECK(text_of(app.document()) == "ab\n");
   CHECK(app.editor().cursor().char_col() == 2);
 }
 
@@ -1601,7 +1581,7 @@ TEST_CASE("real events: a matched base sequence types nothing after itself") {
 
   CHECK(app.editor().cursor().line() == 0); // move_doc_start ran
   CHECK(app.editor().cursor().char_col() == 0);
-  CHECK(full_text(app.document()) == "one\ntwo\nthree\n"); // no 'g' typed
+  CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // no 'g' typed
 }
 
 TEST_CASE("real events: a stray key ending a sequence types nothing") {
@@ -1627,7 +1607,7 @@ TEST_CASE("real events: a stray key ending a sequence types nothing") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "one\ntwo\nthree\n"); // no 'z' typed
+  CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // no 'z' typed
   CHECK(app.editor().cursor().line() == 0); // nothing ran, nothing moved
 }
 
@@ -1652,7 +1632,7 @@ TEST_CASE("real events: a bound bare key runs without typing its letter") {
   REQUIRE(app.run() == 0);
 
   CHECK(app.editor().cursor().line() == 3);                // move_doc_end ran
-  CHECK(full_text(app.document()) == "one\ntwo\nthree\n"); // no 'q' typed
+  CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // no 'q' typed
 }
 
 TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
@@ -1682,7 +1662,7 @@ TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0); // the old lookup->id deref crashed the process
 
-  CHECK(full_text(app.document()) == "one\ntwo\n");
+  CHECK(text_of(app.document()) == "one\ntwo\n");
   CHECK(app.viewport().first_line() == 0); // the body never scrolled
 }
 
@@ -1714,7 +1694,7 @@ TEST_CASE("modal plugin: normal is the default state with the full vim face") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "Xone\ntwo\nthree\n");
+  CHECK(text_of(app.document()) == "Xone\ntwo\nthree\n");
   CHECK(app.states().active_name() == "normal");
 }
 
@@ -1936,7 +1916,7 @@ TEST_CASE("modal plugin: o opens a line below and A appends at line end") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "one!\ndeep\n");
+  CHECK(text_of(app.document()) == "one!\ndeep\n");
 }
 
 TEST_CASE("modal plugin: V marks lines; visual d cuts them whole") {
@@ -1961,7 +1941,7 @@ TEST_CASE("modal plugin: V marks lines; visual d cuts them whole") {
   REQUIRE(app.run() == 0);
 
   CHECK(app.editor().register_text(0) == "beta\ngamma\n"); // the cut carried
-  CHECK(full_text(app.document()) == "alpha\nbeta\ngamma\n");
+  CHECK(text_of(app.document()) == "alpha\nbeta\ngamma\n");
   CHECK(app.states().active_name() == "normal"); // esc-less exit stays normal
 }
 
@@ -1989,7 +1969,7 @@ TEST_CASE("modal plugin: visual d cuts charwise and p restores it") {
   REQUIRE(app.run() == 0);
 
   CHECK(app.editor().register_text(0) == "on");     // the cut carried
-  CHECK(full_text(app.document()) == "one\ntwo\n"); // p restored the cut
+  CHECK(text_of(app.document()) == "one\ntwo\n"); // p restored the cut
   CHECK(app.states().active_name() == "normal");
 }
 
@@ -2017,7 +1997,7 @@ TEST_CASE("modal plugin: visual c cuts, types over, register keeps the cut") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "Xone\ntwo\n");
+  CHECK(text_of(app.document()) == "Xone\ntwo\n");
   CHECK(app.states().active_name() == "normal"); // esc lands in normal
 }
 
@@ -2048,7 +2028,7 @@ TEST_CASE("modal plugin: insert exits via esc, ctrl-c and ctrl-[") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "abcx\n");
+  CHECK(text_of(app.document()) == "abcx\n");
 }
 
 TEST_CASE("modal plugin: A and o enter insert with no stray text") {
@@ -2074,7 +2054,7 @@ TEST_CASE("modal plugin: A and o enter insert with no stray text") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "tailhi\nsecond\n");
+  CHECK(text_of(app.document()) == "tailhi\nsecond\n");
 }
 
 TEST_CASE("holding ctrl mid-sequence never kills the pending") {
@@ -2121,7 +2101,7 @@ TEST_CASE("modal plugin: insert C-h and C-w edit before the caret") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "seed\nne !\n");
+  CHECK(text_of(app.document()) == "seed\nne !\n");
 }
 
 TEST_CASE("mouse bindings are rebindable like any chord") {
@@ -2199,7 +2179,7 @@ TEST_CASE("ctrl-alt-up retracts the cursor below") {
   otter::sdl::push_quit();
 
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "Qabc\nQdef\nghi\n");
+  CHECK(text_of(app.document()) == "Qabc\nQdef\nghi\n");
   CHECK(app.editor().cursor_count() == 2);
 }
 
@@ -2224,7 +2204,7 @@ TEST_CASE("modal plugin: ctrl-shift-d selections survive i and replace") {
   otter::sdl::push_quit();
 
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "BAR bar BAR\n");
+  CHECK(text_of(app.document()) == "BAR bar BAR\n");
 }
 
 TEST_CASE("edits at the middle and end of a file save correctly") {
@@ -2256,7 +2236,7 @@ TEST_CASE("edits at the middle and end of a file save correctly") {
     want.insert(pos + delta, "ZZ");
     delta += 2;
   }
-  CHECK(full_text(app.document()) == want);
+  CHECK(text_of(app.document()) == want);
   std::ifstream in(path, std::ios::binary);
   const std::string on_disk((std::istreambuf_iterator<char>(in)),
                             std::istreambuf_iterator<char>());
@@ -2281,7 +2261,7 @@ TEST_CASE("emoji typed through the event loop save intact") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "😀🎉a\n");
+  CHECK(text_of(app.document()) == "😀🎉a\n");
   std::ifstream in(path, std::ios::binary);
   const std::string on_disk((std::istreambuf_iterator<char>(in)),
                             std::istreambuf_iterator<char>());
@@ -2309,7 +2289,7 @@ TEST_CASE("modal plugin: a multi-byte IME commit undoes and redoes once") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "你哈哦seed\n");
+  CHECK(text_of(app.document()) == "你哈哦seed\n");
 }
 
 TEST_CASE("modal plugin: a mode switch ends the typing undo run") {
@@ -2335,7 +2315,7 @@ TEST_CASE("modal plugin: a mode switch ends the typing undo run") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "abseed\n");
+  CHECK(text_of(app.document()) == "abseed\n");
 }
 
 TEST_CASE("IME preedit draws at the caret and never edits the document") {
@@ -2357,7 +2337,7 @@ TEST_CASE("IME preedit draws at the caret and never edits the document") {
 
   CHECK(app.preedit() == "你a"); // still held when the loop exited
   CHECK(app.preedit_cursor() == 3);
-  CHECK(full_text(app.document()) == "seed\n");
+  CHECK(text_of(app.document()) == "seed\n");
 }
 
 TEST_CASE("modal plugin: a commit ends the composition; esc cancels it") {
@@ -2381,7 +2361,7 @@ TEST_CASE("modal plugin: a commit ends the composition; esc cancels it") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "你seed\n");
+  CHECK(text_of(app.document()) == "你seed\n");
   CHECK(app.preedit().empty());
 }
 
@@ -2403,7 +2383,7 @@ TEST_CASE("modal plugin: normal ignores IME composition updates") {
   REQUIRE(app.run() == 0);
 
   CHECK(app.preedit().empty());
-  CHECK(full_text(app.document()) == "seed\n");
+  CHECK(text_of(app.document()) == "seed\n");
 }
 
 TEST_CASE("the default stream threshold is 1 MiB") {
@@ -2475,7 +2455,7 @@ TEST_CASE("streamed files edit, save and reopen through the app") {
     app2.set_stream_threshold(0);
     REQUIRE(app2.load_file(path));
     CHECK(app2.document().streaming());
-    CHECK(full_text(app2.document()) == "X" + text);
+    CHECK(text_of(app2.document()) == "X" + text);
 
     push_undo();
     push_save();
@@ -2987,7 +2967,7 @@ TEST_CASE("on_undo and on_redo fire from their commands") {
   CHECK(view["UNDO"].get<int>() == 1);
   REQUIRE(app.commands().execute(redo->id).has_value());
   CHECK(view["REDO"].get<int>() == 1);
-  CHECK(full_text(app.document()) == "Xone\ntwo\nthree\n"); // redo restored
+  CHECK(text_of(app.document()) == "Xone\ntwo\nthree\n"); // redo restored
 }
 
 TEST_CASE("on_open and on_load fire on a successful load_file, with the path") {
@@ -3100,7 +3080,7 @@ TEST_CASE("indent slot drives Tab and Enter; one undo step per action") {
 
   // the enter landed as "\n" + the slot's three blanks and undoes as one
   // step, leaving the tab's re-indent in place
-  CHECK(full_text(app.document()) == "    deep\n   flat\n");
+  CHECK(text_of(app.document()) == "    deep\n   flat\n");
 }
 
 TEST_CASE("a nil indent slot falls to the built-in default") {
@@ -3126,7 +3106,7 @@ TEST_CASE("a nil indent slot falls to the built-in default") {
   push_save(); // the close guard lets quit through once the bytes land
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "  one\n  flat\n");
+  CHECK(text_of(app.document()) == "  one\n  flat\n");
 }
 
 TEST_CASE("format.before_save applies as one undo step and writes formatted") {
@@ -3161,9 +3141,9 @@ TEST_CASE("format.before_save applies as one undo step and writes formatted") {
   // the whole format batch is ONE undo step (the typing before it is the
   // second), verified directly on the exited app
   REQUIRE(app.editor().undo());
-  CHECK(full_text(app.document()) == "Xalpha\nbeta\ngamma\n");
+  CHECK(text_of(app.document()) == "Xalpha\nbeta\ngamma\n");
   REQUIRE(app.editor().undo());
-  CHECK(full_text(app.document()) == "alpha\nbeta\ngamma\n");
+  CHECK(text_of(app.document()) == "alpha\nbeta\ngamma\n");
 }
 
 TEST_CASE("a failing or nil format slot still saves the file unchanged") {
@@ -3472,7 +3452,7 @@ TEST_CASE("panel focus: a panel-local binding runs only while focused") {
     App app;
     otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
-    const std::string original = full_text(app.document());
+    const std::string original = text_of(app.document());
     int hits = 0;
     otter::command::Command probe;
     probe.name = "probe_panel_layer";
@@ -3493,7 +3473,7 @@ TEST_CASE("panel focus: a panel-local binding runs only while focused") {
     REQUIRE(app.run() == 0);
 
     CHECK(hits == 0);
-    CHECK(full_text(app.document()) == original);
+    CHECK(text_of(app.document()) == original);
   }
 
   // File tree focused: the same chord runs the command.
@@ -3537,7 +3517,7 @@ TEST_CASE("panel focus: a printable never reaches the document") {
   App app;
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
-  const std::string original = full_text(app.document());
+  const std::string original = text_of(app.document());
 
   auto &focus = app.focus_manager();
   REQUIRE(focus.find("files") != nullptr);
@@ -3553,7 +3533,7 @@ TEST_CASE("panel focus: a printable never reaches the document") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == original);
+  CHECK(text_of(app.document()) == original);
   CHECK(app.focus_manager().focus()->id() == "files");
 }
 
@@ -3590,7 +3570,7 @@ TEST_CASE("panel focus: focus_editor restores the active mode's keys") {
 
   CHECK(app.editor().cursor().line() == 1);
   CHECK(app.states().active_name() == "normal");
-  CHECK(full_text(app.document()) == "one\ntwo\nthree\n");
+  CHECK(text_of(app.document()) == "one\ntwo\nthree\n");
 }
 
 TEST_CASE(
@@ -3886,7 +3866,7 @@ TEST_CASE(
   otter::test::hide_files_panel(app);
   app.set_file_tree_root(tree.root);
   REQUIRE(app.load_file(path));
-  const std::string original = full_text(app.document());
+  const std::string original = text_of(app.document());
 
   // Park the caret on line 1 so a stray click would be observable.
   const auto *move = app.commands().find_by_name("move_line_down");
@@ -3910,7 +3890,7 @@ TEST_CASE(
   CHECK(app.editor().cursor().line() == cursor_line);
   CHECK(app.viewport().first_line() == first_line);
   CHECK(app.editor().selections().size() == selection_count);
-  CHECK(full_text(app.document()) == original);
+  CHECK(text_of(app.document()) == original);
   std::filesystem::remove(path);
 }
 
@@ -3929,7 +3909,7 @@ TEST_CASE(
   otter::test::hide_files_panel(app);
   app.set_file_tree_root(tree.root);
   REQUIRE(app.load_file(path));
-  const std::string original = full_text(app.document());
+  const std::string original = text_of(app.document());
 
   const auto *move = app.commands().find_by_name("move_line_down");
   REQUIRE(move != nullptr);
@@ -3948,7 +3928,7 @@ TEST_CASE(
   REQUIRE(focus.focus() != nullptr);
   CHECK(focus.focus()->id() == "editor");
   CHECK(app.editor().cursor().line() == 0); // y=45 maps to the first line
-  CHECK(full_text(app.document()) == original);
+  CHECK(text_of(app.document()) == original);
   std::filesystem::remove(path);
 }
 
@@ -3990,7 +3970,7 @@ TEST_CASE("layout: a status-bar click does not move the caret") {
   REQUIRE(move != nullptr);
   REQUIRE(app.commands().execute(move->id).has_value());
   REQUIRE(app.editor().cursor().line() == 1);
-  const std::string original = full_text(app.document());
+  const std::string original = text_of(app.document());
 
   // The content area ends at 720-24=696; y=700 is in the status bar. A press
   // there must not reach byte_at (which would clamp onto the last line).
@@ -3999,7 +3979,7 @@ TEST_CASE("layout: a status-bar click does not move the caret") {
   REQUIRE(app.run() == 0);
 
   CHECK(app.editor().cursor().line() == 1);
-  CHECK(full_text(app.document()) == original);
+  CHECK(text_of(app.document()) == original);
   std::filesystem::remove(path);
 }
 
@@ -4392,7 +4372,7 @@ TEST_CASE("file tree: list_activate opens a file and keeps the tree focused") {
   REQUIRE(activate != nullptr);
   REQUIRE(app.commands().execute(activate->id).has_value());
 
-  CHECK(full_text(app.document()) == "opened through the tree\n");
+  CHECK(text_of(app.document()) == "opened through the tree\n");
   REQUIRE(app.focus_manager().focus() != nullptr);
   CHECK(app.focus_manager().focus()->id() == "files");
 }
@@ -4415,7 +4395,7 @@ TEST_CASE("file tree: a click selects the row and opens the file") {
   REQUIRE(app.file_tree().selected_index().has_value());
   CHECK(*app.file_tree().selected_index() == 0);
   CHECK(app.file_tree().selected().filename() == "click_target.txt");
-  CHECK(full_text(app.document()) == "clicked open\n");
+  CHECK(text_of(app.document()) == "clicked open\n");
   REQUIRE(app.focus_manager().focus() != nullptr);
   CHECK(app.focus_manager().focus()->id() == "files");
 
@@ -4510,7 +4490,7 @@ TEST_CASE("file operations: Esc cancels the prompt and creates nothing") {
   CHECK_FALSE(std::filesystem::exists(tree / "canceled.txt"));
   CHECK(app.states().active_name().empty());
   // Prompt text never reached the document (the seed text is intact).
-  CHECK(full_text(app.document()).find("canceled.txt") == std::string::npos);
+  CHECK(text_of(app.document()).find("canceled.txt") == std::string::npos);
 }
 
 TEST_CASE("file operations: delete needs confirmation; n keeps, y removes") {
@@ -4774,7 +4754,7 @@ TEST_CASE("M-x messages raises one non-modal card that frees the keyboard") {
   push_save(); // the typed key dirtied the buffer; quit would want a confirm
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "Zabc\n");
+  CHECK(text_of(app.document()) == "Zabc\n");
 }
 
 TEST_CASE("a modal queued behind a non-modal takes the keyboard after Esc") {
@@ -5772,7 +5752,7 @@ TEST_CASE("browser: fuzzy filter, Enter opens and restores the state") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "ALPHA\n");
+  CHECK(text_of(app.document()) == "ALPHA\n");
   CHECK_FALSE(app.browser_popup_open());
   CHECK(app.states().active_name().empty());
   REQUIRE(app.focus_manager().focus() != nullptr);
@@ -5884,7 +5864,7 @@ TEST_CASE("browser: Esc closes without opening a file") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "seed\n");
+  CHECK(text_of(app.document()) == "seed\n");
   CHECK_FALSE(app.browser_popup_open());
   CHECK(app.states().active_name().empty());
 }
@@ -5905,7 +5885,7 @@ TEST_CASE("fuzzy: Enter opens the selected file and closes the popup") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "ALPHA\n");
+  CHECK(text_of(app.document()) == "ALPHA\n");
   CHECK_FALSE(app.fuzzy_popup_open());
   CHECK(app.states().active_name().empty());
   REQUIRE(app.focus_manager().focus() != nullptr);
@@ -5933,7 +5913,7 @@ TEST_CASE("fuzzy: Esc closes the popup without opening a file") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "seed\n");
+  CHECK(text_of(app.document()) == "seed\n");
   CHECK_FALSE(app.fuzzy_popup_open());
   CHECK(app.states().active_name().empty());
 }
@@ -5966,7 +5946,7 @@ TEST_CASE("fuzzy: typing reaches the finder while the files panel is focused") {
 
   CHECK(app.fuzzy_popup_open());
   CHECK(app.fuzzy_popup_query() == "alpha");
-  CHECK(full_text(app.document()) == "seed\n"); // never typed into the buffer
+  CHECK(text_of(app.document()) == "seed\n"); // never typed into the buffer
   REQUIRE(app.focus_manager().focus() != nullptr);
   CHECK(app.focus_manager().focus()->id() == "files");
 }
@@ -6033,7 +6013,7 @@ TEST_CASE(
                          1000);
   CHECK_FALSE(app.watch_events_due(1149)); // still inside the debounce
   CHECK(app.watch_events_due(1150));
-  CHECK(full_text(app.document()) == "new0\nnew1\nnew2\n");
+  CHECK(text_of(app.document()) == "new0\nnew1\nnew2\n");
   CHECK(app.editor().cursor().line() == 2);
   CHECK(app.editor().cursor().char_col() == 1);
 }
@@ -6056,7 +6036,7 @@ TEST_CASE("watch: a dirty buffer keeps its text and warns") {
   app.handle_watch_event(watch_event(otter::file::Watch_kind::modified, path),
                          1000);
   CHECK(app.watch_events_due(1150));
-  CHECK(full_text(app.document()) == "Xdisk\n"); // local text survives
+  CHECK(text_of(app.document()) == "Xdisk\n"); // local text survives
   CHECK(app.status_notice() == "file changed on disk");
 }
 
@@ -6079,7 +6059,7 @@ TEST_CASE(
                          1000);
   CHECK(app.watch_events_due(1150));
   CHECK(app.session_path().empty());
-  CHECK(full_text(app.document()) == "still here\n");
+  CHECK(text_of(app.document()) == "still here\n");
   CHECK(app.status_notice() == "file deleted on disk");
 }
 
@@ -6123,7 +6103,7 @@ TEST_CASE("watch: events inside the debounce collapse to the last one") {
   CHECK(app.watch_events_due(1250));
   // Only the later deletion applied: no reload, path cleared, text kept.
   CHECK(app.session_path().empty());
-  CHECK(full_text(app.document()) == "original\n");
+  CHECK(text_of(app.document()) == "original\n");
   CHECK(app.status_notice() == "file deleted on disk");
 }
 
@@ -6386,7 +6366,7 @@ TEST_CASE("replace_all rewrites every match in one undo step") {
   push_save();                      // the edit must reach disk before quit
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "baz bar baz\n");
+  CHECK(text_of(app.document()) == "baz bar baz\n");
   REQUIRE(app.replace_history().size() >= 1);
   CHECK(app.replace_history().from_end(0)->find == "foo");
   CHECK(app.replace_history().from_end(0)->replace == "baz");
@@ -6415,7 +6395,7 @@ TEST_CASE("replace rewrites the selected match and keeps searching") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "bar foo\n");
+  CHECK(text_of(app.document()) == "bar foo\n");
   const auto range = app.editor().selections().front().range(app.document());
   CHECK(range.first == 4);
   CHECK(range.second == 7);
@@ -6445,7 +6425,7 @@ TEST_CASE("replace_all is a single undo step") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "foo bar foo\n");
+  CHECK(text_of(app.document()) == "foo bar foo\n");
 }
 
 TEST_CASE("streamed replace keeps the rope spine shallow") {
@@ -6568,7 +6548,7 @@ TEST_CASE("replace_all on a streamed document survives the mapped leaves") {
   push_forget();
   REQUIRE(app.run() == 0);
 
-  const std::string text = full_text(app.document());
+  const std::string text = text_of(app.document());
   CHECK(text.find("quick") == std::string::npos);
   CHECK(text.find("slow") != std::string::npos);
 }
@@ -6584,7 +6564,7 @@ TEST_CASE("a replace-all queued behind the scan is cancelled by Esc") {
   push_forget();
   REQUIRE(app.run() == 0);
 
-  const std::string text = full_text(app.document());
+  const std::string text = text_of(app.document());
   CHECK(text.find('b') == std::string::npos); // nothing was replaced
   CHECK(text.find('a') != std::string::npos);
 }
@@ -6607,7 +6587,7 @@ TEST_CASE("a queued replace-all does not survive a new search") {
   push_forget();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()).find('b') == std::string::npos);
+  CHECK(text_of(app.document()).find('b') == std::string::npos);
 }
 
 TEST_CASE("a queued replace-all does not survive a search-mode toggle") {
@@ -6624,7 +6604,7 @@ TEST_CASE("a queued replace-all does not survive a search-mode toggle") {
   push_forget();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()).find('b') == std::string::npos);
+  CHECK(text_of(app.document()).find('b') == std::string::npos);
 }
 
 TEST_CASE("replace_all past the match cap streams in undo-sized batches") {
@@ -6656,7 +6636,7 @@ TEST_CASE("replace_all past the match cap streams in undo-sized batches") {
   push_forget();
   REQUIRE(app.run() == 0);
 
-  const std::string text = full_text(app.document());
+  const std::string text = text_of(app.document());
   REQUIRE(text.size() == 400000);
   CHECK(text.find('a') == std::string::npos); // every hit replaced, cap or not
   CHECK(app.status_notice().find("200000") != std::string::npos);
@@ -6908,7 +6888,7 @@ TEST_CASE("an edit marks the search stale instead of re-scanning") {
   const auto range = app.editor().selections().front().range(app.document());
   CHECK_MESSAGE(
       app.document().text_in_range(range.first, range.second) == "foo",
-      (std::string("doc=") + full_text(app.document()) + " sel=" +
+      (std::string("doc=") + text_of(app.document()) + " sel=" +
        std::to_string(range.first) + ".." + std::to_string(range.second)));
   // The stored offsets were invalidated, but no full rescan ran yet.
   CHECK(app.search_results_stale());
@@ -7099,7 +7079,7 @@ TEST_CASE("a small paste posts no completion toast") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(full_text(app.document()) == "foo bar\n"); // the cut+paste round trip
+  CHECK(text_of(app.document()) == "foo bar\n"); // the cut+paste round trip
   // The save toasted; the paste itself posted nothing (a small register
   // never becomes a progressive job, so no "Pasted ..." completion).
   REQUIRE(app.notifications().history().size() == 1);
@@ -7265,7 +7245,7 @@ TEST_CASE("the replace prompt recalls the previous replacement with Up") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "bar bar\n");
+  CHECK(text_of(app.document()) == "bar bar\n");
 }
 
 TEST_CASE("the persisted search history is recallable across sessions") {
@@ -7345,7 +7325,7 @@ TEST_CASE("select mode feeds multi-cursor edits") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == " bar \n");
+  CHECK(text_of(app.document()) == " bar \n");
 }
 
 TEST_CASE("search jumps walk backward and forward through the timeline") {
@@ -7399,7 +7379,7 @@ TEST_CASE("replace_all can be undone and redone as one step") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "baz bar baz\n");
+  CHECK(text_of(app.document()) == "baz bar baz\n");
 }
 
 TEST_CASE("search_clear drops the active search without moving the caret") {
@@ -7453,7 +7433,7 @@ TEST_CASE("regex mode finds digit runs and replace_all rewrites them") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "aN bN\n");
+  CHECK(text_of(app.document()) == "aN bN\n");
 }
 
 TEST_CASE("whole-word live typing no longer trusts prefix narrowing") {
@@ -7530,7 +7510,7 @@ TEST_CASE("selecting zero-length matches reports nothing selectable") {
   CHECK(app.editor().cursor_count() == 1);
 }
 
-TEST_CASE("open_recent keeps the unsaved-changes notice") {
+TEST_CASE("open_recent switches beside a dirty buffer; quit still guards it") {
   REQUIRE(g_dummy_env);
   const std::string open_path = otter::test::temp_path("otter_recent_cur.txt");
   const std::string other = otter::test::temp_path("otter_recent_old.txt");
@@ -7545,17 +7525,18 @@ TEST_CASE("open_recent keeps the unsaved-changes notice") {
   App app;
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(other));
-  REQUIRE(app.load_file(open_path)); // recent: [open_path, other]
+  REQUIRE(app.load_file(open_path)); // recent: [open_path, other]; two tabs
   otter::sdl::push_raw_key('i');
   otter::sdl::push_text_input("dirty"); // buffer now has unsaved changes
   otter::sdl::push_key(Key::escape);
   push_alt_x();
   otter::sdl::push_text_input("open_recent");
-  otter::sdl::push_key(Key::enter);
-  push_forget();
+  otter::sdl::push_key(Key::enter); // switches to the OTHER tab, no refusal
+  push_quit_cmd(); // the dirty background tab still blocks a plain quit
+  push_forget();   // then leave, discarding every tab's unsaved edits
   REQUIRE(app.run() == 0);
   CHECK(app.status_notice() ==
-        "Unsaved changes — save or M-x quit_forget first");
+        "Unsaved changes — C-x C-s saves; M-x quit_forget discards");
 }
 
 TEST_CASE("literal search scans multi-megabyte files window by window") {
@@ -7600,7 +7581,7 @@ TEST_CASE("normal mode remaps the base editing keys like vim") {
   otter::sdl::push_key(Key::tab);   // inert in normal
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "ab\ncd\n");
+  CHECK(text_of(app.document()) == "ab\ncd\n");
   CHECK(app.editor().cursor().line() == 1);
   CHECK(app.editor().cursor().char_col() == 0);
 }
@@ -7625,7 +7606,7 @@ TEST_CASE("visual backspace cuts the selection like d") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "d\n");
+  CHECK(text_of(app.document()) == "d\n");
 }
 
 TEST_CASE("visual Enter extends down and Del does not delete") {
@@ -7648,7 +7629,7 @@ TEST_CASE("visual Enter extends down and Del does not delete") {
   otter::sdl::push_key(Key::del);   // inert in visual: must not delete
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "abc\ndef\n");
+  CHECK(text_of(app.document()) == "abc\ndef\n");
   CHECK(app.editor().cursor().line() == 1);
 }
 
@@ -7818,7 +7799,7 @@ TEST_CASE("destructive base chords die in normal and visual modes") {
   otter::sdl::push_key(Key::escape);
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "foo\n");
+  CHECK(text_of(app.document()) == "foo\n");
 }
 
 TEST_CASE("normal dd cuts the line") {
@@ -7838,7 +7819,7 @@ TEST_CASE("normal dd cuts the line") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "");
+  CHECK(text_of(app.document()) == "");
 }
 
 TEST_CASE("mouse selection enters visual; a bare click lands back in normal") {
@@ -7865,7 +7846,7 @@ TEST_CASE("mouse selection enters visual; a bare click lands back in normal") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
   CHECK(app.states().active_name() == "normal");
-  CHECK(full_text(app.document()) == ""); // dd cut the whole line
+  CHECK(text_of(app.document()) == ""); // dd cut the whole line
 }
 
 TEST_CASE("mouse drag selects and stays in visual until it acts") {
@@ -7888,7 +7869,7 @@ TEST_CASE("mouse drag selects and stays in visual until it acts") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
   CHECK(app.states().active_name() == "normal");
-  CHECK(full_text(app.document()).find("abcdefgh") == std::string::npos);
+  CHECK(text_of(app.document()).find("abcdefgh") == std::string::npos);
 }
 
 TEST_CASE("regex replace_all expands capture backreferences") {
@@ -7917,7 +7898,7 @@ TEST_CASE("regex replace_all expands capture backreferences") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "1:a 22:b\n");
+  CHECK(text_of(app.document()) == "1:a 22:b\n");
 }
 
 TEST_CASE("literal replace keeps backreferences as text") {
@@ -7943,7 +7924,7 @@ TEST_CASE("literal replace keeps backreferences as text") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "\\1x bar\n");
+  CHECK(text_of(app.document()) == "\\1x bar\n");
 }
 
 TEST_CASE("replace-one expands captures and advances") {
@@ -7974,7 +7955,7 @@ TEST_CASE("replace-one expands captures and advances") {
   REQUIRE(app.run() == 0);
   // Only the current match was rewritten (\1 -> group 1); the second match
   // stays for n / g r to continue over.
-  CHECK(full_text(app.document()) == "(a) b=22\n");
+  CHECK(text_of(app.document()) == "(a) b=22\n");
 }
 
 TEST_CASE("modal g chords drive the match vocabulary") {
@@ -8004,7 +7985,7 @@ TEST_CASE("modal g chords drive the match vocabulary") {
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);
-  CHECK(full_text(app.document()) == "baz bar baz\n");
+  CHECK(text_of(app.document()) == "baz bar baz\n");
   CHECK(app.search_matches().empty()); // g c dropped the query
 }
 
@@ -8032,7 +8013,7 @@ TEST_CASE("modal g r replaces the current match and advances") {
   REQUIRE(app.run() == 0);
   // Only the first match was rewritten; the second is where n / g r
   // continue from.
-  CHECK(full_text(app.document()) == "qux bar foo\n");
+  CHECK(text_of(app.document()) == "qux bar foo\n");
 }
 
 TEST_CASE("app: gg then j lands on line 1 on a streamed document") {

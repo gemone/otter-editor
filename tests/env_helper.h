@@ -63,4 +63,20 @@ inline void unset_env_var(const char *name) {
 #endif
 }
 
+// The headless App environment, shared by the app-level suites: SDL dummy
+// drivers, no user config or plugin (modal cases load the plugin
+// explicitly), and a fresh OTTER_DATA_DIR per suite — undo journals must
+// never land in the developer's real data dir, and every run starts clean
+// (a leftover journal could replay old edits). Meant for a namespace-scope
+// initializer: `const bool g_env = headless_app_env("...");`.
+inline bool headless_app_env(const char *data_dir_name) {
+  set_env_var("SDL_VIDEODRIVER", "dummy");
+  set_env_var("SDL_AUDIODRIVER", "dummy");
+  set_env_var("OTTER_NO_CONFIG", "1");
+  set_env_var("OTTER_NO_PLUGIN", "1");
+  const std::string data_dir = fresh_temp_dir(data_dir_name);
+  set_env_var("OTTER_DATA_DIR", data_dir.c_str());
+  return true;
+}
+
 } // namespace otter::test

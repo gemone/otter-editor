@@ -69,8 +69,9 @@ std::string popup_action_hint(std::string_view label) {
 
 std::string popup_action_hint(std::string_view label, std::size_t count) {
   if (count > 1)
-    return "Enter: " + std::string(label) + "  \xE2\x86\x91\xE2\x86\x93 select"
-                                            "  Esc dismiss";
+    return "Enter: " + std::string(label) +
+           "  \xE2\x86\x91\xE2\x86\x93 select"
+           "  Esc dismiss";
   return popup_action_hint(label);
 }
 
@@ -95,9 +96,8 @@ Action_window popup_action_window(std::span<const Popup_action> actions,
     // The number is the ABSOLUTE slot, so digits keep matching the rows the
     // card renders even while the window is scrolled.
     window.rows.push_back(
-        action.key.empty()
-            ? popup_action_row(i, action.label)
-            : popup_action_key_rows(action.key, action.label));
+        action.key.empty() ? popup_action_row(i, action.label)
+                           : popup_action_key_rows(action.key, action.label));
   }
   if (window.more_below)
     window.rows.push_back("\xE2\x86\x93 more");
@@ -403,6 +403,14 @@ std::string watch_key(const std::filesystem::path &path) {
   return path_string(absolute_path(path).lexically_normal()).value_or("");
 }
 
+// True when a tab's buffer differs from what was last saved: the raw
+// modified flag AND the editor's undo save point (undoing back to the
+// on-disk content clears this, unlike the flag alone). One predicate for
+// the status dot, the close guard, the quit guard and the tab info.
+bool unsaved(const Tab &t) {
+  return t.doc.modified() && !t.editor.at_saved_position();
+}
+
 } // namespace
 
 render::Color App::message_color(Severity severity) const {
@@ -436,6 +444,11 @@ App::App() {
       static_cast<void>(set_workspace(cwd));
   }
 
+  // The first buffer exists from construction on: every accessor and the
+  // panel wiring below dereference the active tab, and the list never
+  // empties (closing the last tab opens a fresh untitled one).
+  append_tab();
+
   // Registration order IS the focus cycle order, so register in layout
   // pre-order: "files" first, then "editor". Each Panel is a container; the
   // File_tree_view/Editor_view/Output_view it hosts owns only content state.
@@ -457,10 +470,11 @@ App::App() {
     tree_click_open_ = false;
     return opened;
   });
-  // The editor body is a view over the state App keeps: doc_, editor_ and
-  // viewport_ are already constructed by member order.
-  auto editor_view =
-      std::make_unique<ui::Editor_view>(doc_, editor_, viewport_);
+  // The editor body is a view over the active tab's state (doc, editor,
+  // viewport); the first tab already exists, and attach() rebinds the body
+  // on every later switch.
+  auto editor_view = std::make_unique<ui::Editor_view>(tab().doc, tab().editor,
+                                                       tab().viewport);
   editor_view_ = editor_view.get();
   editor_container_ = focus_manager_.register_panel(
       std::make_unique<ui::Panel>("editor", std::move(editor_view)));
@@ -580,22 +594,148 @@ App::App() {
   // otter.buffer sugar, hooks and the rule driver all resolve through
   // it (load_file re-notifies open + focus when a file replaces it).
   if (script_) {
-    script_->set_focused_doc(&doc_);
+    script_->set_focused_doc(&tab().doc);
     // otter.ts.spans reads the focused document's syntax chain; the
-    // App-owned engine serves App::doc_ (the single document).
+    // App-owned engine holds the ACTIVE document's parse.
     script_->set_syntax(&syntax_);
     // Compile failures surface through the status bar's notice lane.
     script_->set_notice_channel(
         [this](const std::string &text) { show_status_notice(text); });
   }
+}
 
-  // (B3, ruling 7) The Editor's indent ask-point: the slot answers along
-  // the focused mode stack; no engine, nil or an error → -1 → the
-  // Editor's built-in default (copy the previous line's blanks).
-  editor_.set_indent_provider([this](std::size_t line, std::size_t prev_line) {
+void App::wire_tab(Tab &t) {
+  t.editor.set_journal_payload_cache_bytes(history_cache_bytes_);
+  // (B3, ruling 7) The indent ask-point answers along the focused mode
+  // stack; no engine, nil or an error → -1 → the Editor's built-in default
+  // (copy the previous line's blanks).
+  t.editor.set_indent_provider([this, doc = &t.doc](std::size_t line,
+                                                    std::size_t prev_line) {
     return script_ == nullptr ? -1
-                              : script_->indent_columns(doc_, line, prev_line);
+                              : script_->indent_columns(*doc, line, prev_line);
   });
+  // The listener names its own tab by address. The active-tab-only
+  // surfaces (the editor body's wrap cache, the single syntax parse, the
+  // active search) are guarded; the per-buffer ones (its viewport cache,
+  // the LSP didChange) always run, so a background tab's cut job finishing
+  // keeps its own state coherent.
+  t.doc.set_change_listener([this, &t](const document::Change &c) {
+    const bool active = &t == &tab();
+    t.viewport.on_change(c);
+    if (active) {
+      // The editor view owns the wrap cache over the same viewport; both see
+      // the edit before anything queries line text again.
+      editor_view_->on_document_change(c);
+      syntax_.consume(c, t.doc);
+    }
+    lsp_.on_document_changed(t.doc);
+    // The document changed under the search: mark the stored offsets stale
+    // and let the idle deadline re-scan (a burst of typing must not restart
+    // the whole-document scan once per keystroke). The visible window's
+    // highlights are repainted from the live bytes on the next frame (draw()
+    // honours search_highlights_dirty_ before it paints), so they never lag
+    // the edit — and the flag collapses a burst of sub-edits into one scan.
+    // NO jump here: a pending selection would close the editor's undo group
+    // mid-batch.
+    if (active) {
+      search_jump_pending_ = false;
+      search_jump_record_ = false;
+      if (search_query_) {
+        // Re-arm on every edit: the rescan must wait for the typing to STOP
+        // (arming once would rescan mid-burst, once per window). A clock
+        // read per sub-edit is noise beside the edit itself.
+        search_rescan_due_ = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(search_rescan_delay_ms_);
+        search_highlights_dirty_ = true;
+      }
+    }
+    // // The mergeable edit hook (ruling 4): no arguments, once per frame.
+    if (script_)
+      script_->hooks().queue("on_text_change");
+  });
+}
+
+std::optional<std::size_t> App::index_of_tab(const Tab *t) const {
+  for (std::size_t i = 0; i < tabs_.size(); ++i)
+    if (tabs_[i].get() == t)
+      return i;
+  return std::nullopt;
+}
+
+// The identity compare the single-document open_document_is made:
+// equivalent() first, so a relative session path, a symlink or a Windows
+// 8.3 alias still match; the lexical absolute forms only when the target is
+// already gone (or the compare failed for another reason).
+std::vector<Tab *> App::tabs_holding(const std::filesystem::path &path) const {
+  std::vector<Tab *> out;
+  const std::string want = watch_key(path);
+  for (const auto &t : tabs_) {
+    if (!t->session.has_path())
+      continue;
+    const std::filesystem::path open(t->session.path());
+    // The common case first (same spelling): a string compare, no syscalls.
+    if (!want.empty() && watch_key(open) == want) {
+      out.push_back(t.get());
+      continue;
+    }
+    // The identity compare resolves symlinks, Windows 8.3 aliases and other
+    // spellings of one file.
+    std::error_code ec;
+    if (std::filesystem::equivalent(open, path, ec))
+      out.push_back(t.get());
+  }
+  return out;
+}
+
+Tab *App::find_tab_by_path(const std::string &path) const {
+  const auto holders = tabs_holding(std::filesystem::path(path));
+  return holders.empty() ? nullptr : holders.front();
+}
+
+Tab *App::find_tab_by_key(const std::string &key) const {
+  if (key.empty())
+    return nullptr;
+  for (const auto &candidate : tabs_)
+    if (candidate->session.has_path() &&
+        watch_key(std::filesystem::path(candidate->session.path())) == key)
+      return candidate.get();
+  return nullptr;
+}
+
+// A rename/move on disk of an open file: every tab holding it adopts the
+// new name and the watch registration moves. True when the ACTIVE tab was
+// among them (the title and status line follow).
+bool App::tabs_follow_rename(const std::vector<Tab *> &holders,
+                             const std::filesystem::path &old_path,
+                             const std::string &new_text) {
+  if (holders.empty())
+    return false;
+  const Tab *active = &tab();
+  bool active_followed = false;
+  for (Tab *holder : holders) {
+    // The registration was made under the tab's own spelling of the name
+    // (an alias may differ from the operation's).
+    unwatch_key(watch_key(std::filesystem::path(holder->session.path())));
+    holder->session.adopt(new_text);
+    active_followed |= holder == active;
+  }
+  rewatch_path(path_string(old_path).value_or(std::string{}), new_text);
+  return active_followed;
+}
+
+bool App::any_tab_busy() const {
+  for (const auto &t : tabs_)
+    if (t->editor.has_pending_edit_job())
+      return true;
+  return false;
+}
+
+bool App::save_in_flight_for(const Tab &t) const {
+  return save_ != nullptr && save_->owner == &t;
+}
+
+bool App::reload_blocked() const {
+  return tab_busy(active_tab_) || active_streaming_edit();
 }
 
 App::~App() {
@@ -664,51 +804,21 @@ int App::run() {
   // the typing run, and any change re-syncs the IME policy.
   states_.set_change_hook([this](std::string_view from, std::string_view to) {
     if (from != to) {
-      editor_.end_typing_run();
+      tab().editor.end_typing_run();
       clear_preedit(); // a mode switch cancels the IME composition
     }
     sync_text_input();
   });
 
-  doc_.set_change_listener([this](const document::Change &c) {
-    viewport_.on_change(c);
-    // The editor view owns the wrap cache over the same viewport; both see the
-    // edit before anything queries line text again.
-    editor_view_->on_document_change(c);
-    syntax_.consume(c, doc_);
-    lsp_.on_document_changed(doc_);
-    // The document changed under the search: mark the stored offsets stale
-    // and let the idle deadline re-scan (a burst of typing must not restart
-    // the whole-document scan once per keystroke). The visible window's
-    // highlights are repainted from the live bytes on the next frame (draw()
-    // honours search_highlights_dirty_ before it paints), so they never lag
-    // the edit — and the flag collapses a burst of sub-edits into one scan.
-    // NO jump here: a pending selection would close the editor's undo group
-    // mid-batch.
-    search_jump_pending_ = false;
-    search_jump_record_ = false;
-    if (search_query_) {
-      // Re-arm on every edit: the rescan must wait for the typing to STOP
-      // (arming once would rescan mid-burst, once per window). A clock read
-      // per sub-edit is noise beside the edit itself.
-      search_rescan_due_ = std::chrono::steady_clock::now() +
-                           std::chrono::milliseconds(search_rescan_delay_ms_);
-      search_highlights_dirty_ = true;
-    }
-    // // The mergeable edit hook (ruling 4): no arguments, once per frame.
-    if (script_)
-      script_->hooks().queue("on_text_change");
-  });
-
   // Seed only a fresh untitled buffer: an empty FILE opened by main() is a
   // real buffer, and saving it must not write the demo text into it.
-  if (doc_.byte_length() == 0 && !session_.has_path()) {
-    doc_.insert(0,
-                "Otter — an SDL3 code editor in the making.\n"
-                "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
-                "type to edit, arrows move, M-x runs commands, C-x C-c quits.\n"
-                "\n");
-    doc_.mark_clean(); // demo seed, not a user edit: start untitled-clean
+  if (tab().doc.byte_length() == 0 && !tab().session.has_path()) {
+    tab().doc.insert(
+        0, "Otter — an SDL3 code editor in the making.\n"
+           "\xe7\xbc\x96\xe8\xbe\x91\xe5\x99\xa8: "
+           "type to edit, arrows move, M-x runs commands, C-x C-c quits.\n"
+           "\n");
+    tab().doc.mark_clean(); // demo seed, not a user edit: start untitled-clean
   }
   update_title();
 
@@ -732,8 +842,8 @@ int App::run() {
     // register or replace a server. Reattach only when a registration
     // actually happened: this is what lets a filename-specific entry (say
     // xmake.lua) apply to `otter xmake.lua` on the command line.
-    if (session_.has_path() && lsp_.config_generation() != lsp_generation)
-      lsp_.restart(doc_, session_.path());
+    if (tab().session.has_path() && lsp_.config_generation() != lsp_generation)
+      lsp_.restart(tab().doc, tab().session.path());
   }
   // Re-apply the startup theme AFTER the load sequence: the config may
   // register on_theme_changed, and the re-application is idempotent —
@@ -758,12 +868,11 @@ int App::run() {
       // fuzzy popup wants the same cadence: a late index has to repopulate the
       // list within ~50 ms rather than a quarter second.
       const bool jobs_running =
-          save_ != nullptr || editor_.has_pending_edit_job() ||
-          editor_.paste_active() || replace_all_active() ||
-          notifications_.current() != nullptr ||
+          save_ != nullptr || any_tab_busy() || tab().editor.paste_active() ||
+          replace_all_active() || notifications_.current() != nullptr ||
           (search_query_ && search_engine_.running());
       unsigned wait_ms =
-          editor_.paste_active() || editor_.history_replay_active()
+          tab().editor.paste_active() || tab().editor.history_replay_active()
               ? 5u
               : (jobs_running
                      ? 33u
@@ -851,7 +960,7 @@ int App::run() {
         dirty = true;
       }
       if (!quit_requested_ && dirty) {
-        const bool bulk = editor_.paste_active();
+        const bool bulk = tab().editor.paste_active();
         const auto now = std::chrono::steady_clock::now();
         if (!bulk || now - last_bulk_draw_ >= std::chrono::milliseconds(100)) {
           last_bulk_draw_ = now;
@@ -877,8 +986,8 @@ int App::run() {
             "[run] exit quit_requested=%d save=%d pending=%d "
             "paste_active=%d queue=%zu\n",
             (int)quit_requested_, (int)(save_ != nullptr),
-            (int)editor_.has_pending_edit_job(), (int)editor_.paste_active(),
-            paste_queue_.size());
+            (int)tab().editor.has_pending_edit_job(),
+            (int)tab().editor.paste_active(), paste_queue_.size());
   return 0;
 }
 
@@ -887,29 +996,38 @@ bool App::idle_services() {
   // Idle shape maintenance: a big edit flags the rope; the probe
   // walks every node when flagged, so it is throttled and never runs
   // during bulk replays (their 1 MiB sub-edits re-arm the flag every tick).
-  if (!editor_.paste_active() && !editor_.history_replay_active()) {
-    const auto shape_now = std::chrono::steady_clock::now();
-    if (shape_now - last_shape_check_ >= std::chrono::seconds(5)) {
-      last_shape_check_ = shape_now;
-      doc_.maintain_shape();
+  // One tab per pass, round-robin: every tab's rope deserves the probe, but
+  // doing them all in one idle slice would multiply the hitch.
+  const auto shape_now = std::chrono::steady_clock::now();
+  if (shape_now - last_shape_check_ >= std::chrono::seconds(5)) {
+    last_shape_check_ = shape_now;
+    const std::size_t count = tabs_.size();
+    for (std::size_t i = 0; i < count; ++i) {
+      const std::size_t index = (shape_tab_ + i) % count;
+      Tab &t = *tabs_[index];
+      if (t.editor.paste_active() || t.editor.history_replay_active())
+        continue;
+      t.doc.maintain_shape();
+      shape_tab_ = index + 1; // the next pass starts after this one
+      break;
     }
   }
-  if (editor_.paste_active()) {
-    editor_.advance_paste();
+  if (tab().editor.paste_active()) {
+    tab().editor.advance_paste();
     dirty = true;
-    if (!editor_.paste_active())
+    if (!tab().editor.paste_active())
       trim_heap(); // the bulk phase just ended
-  } else if (editor_.history_replay_active()) {
-    editor_.advance_history_replay();
+  } else if (tab().editor.history_replay_active()) {
+    tab().editor.advance_history_replay();
     dirty = true; // real frames render between ticks
-    if (!editor_.history_replay_active()) {
+    if (!tab().editor.history_replay_active()) {
       debug_memory_dump("replay-end");
       trim_heap(); // the replay just ended
     }
-  } else if (!paste_queue_.empty() && !editor_.has_pending_edit_job() &&
+  } else if (!paste_queue_.empty() && !tab().editor.has_pending_edit_job() &&
              !replace_all_active()) {
     if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
-      const auto &reg = editor_.unnamed_register();
+      const auto &reg = tab().editor.unnamed_register();
       fprintf(stderr, "[replay] queue=%zu reg_parts=%zu linewise=%d\n",
               paste_queue_.size(), reg.parts.size(), (int)reg.linewise);
     }
@@ -941,29 +1059,35 @@ bool App::pump_idle(bool event_waiting) {
 }
 
 bool App::load_file(const std::string &path) {
-  if (editor_.has_pending_edit_job()) {
-    status_notice_ = "Cutting... open again when it finishes";
+  // The active tab's progressive paste (and its queued input, the replay
+  // of a big jump) is driven by the ACTIVE editor: switching away from it
+  // would replay the old buffer's queued keys into the new one. Refuse
+  // until it drains, like the single-document flow did. A cut job or a
+  // save is no obstacle: each keeps writing its own buffer.
+  if (active_streaming_edit()) {
+    status_notice_ = "Finishing the edit... open again when it drains";
     return false;
   }
-  if (save_) {
-    status_notice_ = "Saving... open again when it finishes";
-    return false;
-  }
-  // replacing the buffer would silently discard unsaved work
-  if (doc_dirty()) {
-    status_notice_ = "Unsaved changes — save or M-x quit_forget first";
-    return false;
-  }
-  file::recover_interrupted_save(path);
+  // A file already open switches to its tab; otherwise the file opens in a
+  // NEW tab. Opening never discards the active buffer, so the
+  // single-document unsaved-changes refusal is gone (that guard belongs to
+  // closing a tab). A refused switch reports as a failed open, so a pending
+  // jump never applies its position to the buffer still showing.
+  if (const auto index = index_of_tab(find_tab_by_path(path)))
+    return *index == active_tab_ || switch_tab(*index);
+  return open_tab(path);
+}
 
+bool App::read_for_open(const std::string &path, file::File_session &session,
+                        std::string &content,
+                        std::shared_ptr<const platform::Mapped_file> &mapped) {
+  file::recover_interrupted_save(path);
   std::error_code size_ec;
   const auto file_size = std::filesystem::file_size(path, size_ec);
   const bool stream_open = !size_ec && file_size >= stream_threshold_;
-
-  // Read (heap) or map (streaming) BEFORE touching the live buffer: a
-  // failure must leave the current session untouched.
-  std::optional<platform::Mapped_file> mapped;
-  std::string content;
+  // Map (streaming) or read (heap) BEFORE anything touches a live buffer: a
+  // failure must leave it untouched. The heap read makes `session` adopt
+  // the path; a streamed one adopts it in finish_buffer_swap.
   if (stream_open) {
     auto opened = platform::Mapped_file::open(path);
     if (!opened) {
@@ -972,54 +1096,80 @@ bool App::load_file(const std::string &path) {
       post_message(Severity::error, "Open failed — " + why);
       return false;
     }
-    mapped = std::move(*opened);
-  } else {
-    auto loaded = session_.load(path);
-    if (!loaded) {
-      const std::string why = file::message(loaded.error());
-      log_.warning("open failed: " + why);
-      post_message(Severity::error, "Open failed — " + why);
-      return false;
-    }
-    content = std::move(*loaded);
+    mapped = std::make_shared<const platform::Mapped_file>(std::move(*opened));
+    return true;
   }
+  auto loaded = session.load(path);
+  if (!loaded) {
+    const std::string why = file::message(loaded.error());
+    log_.warning("open failed: " + why);
+    post_message(Severity::error, "Open failed — " + why);
+    return false;
+  }
+  content = std::move(*loaded);
+  return true;
+}
 
-  pending_scroll_ = 0.0f;
-  viewport_.drop_all();
-  editor_.reset();
-  // The body's visual anchor and wrap cache belong to the old buffer too.
-  editor_view_->drop_all();
+bool App::open_tab(const std::string &path) {
+  std::string content;
+  std::shared_ptr<const platform::Mapped_file> mapped;
+  file::File_session session;
+  if (!read_for_open(path, session, content, mapped))
+    return false;
+
+  // An untitled, clean active tab is a placeholder — the startup seed, or
+  // the fresh one after closing the last tab: the file takes its place
+  // instead of leaving an empty "Untitled" behind it. Otherwise the
+  // outgoing tab keeps its place and the new tab becomes active BEFORE the
+  // open flow runs: every accessor and hook in it resolves to the new
+  // buffer. The scratch session carries the heap read's path adoption.
+  const bool placeholder = !tab().session.has_path() && !doc_dirty();
+  if (!placeholder) {
+    park_active_tab();
+    append_tab();
+  }
+  tab().session = std::move(session);
+  finish_buffer_swap(path, std::move(content), std::move(mapped));
+  return true;
+}
+
+// Adopt `content` (heap) or `mapped` (streaming) as the ACTIVE tab's buffer
+// and run the full open wiring.
+void App::finish_buffer_swap(
+    const std::string &path, std::string content,
+    std::shared_ptr<const platform::Mapped_file> mapped) {
+  Tab &t = tab();
+  // Captured before open_mapped consumes the pointer: the journal decision
+  // below depends on HOW the buffer opened, not on the (then empty) handle.
+  const bool streamed = mapped != nullptr;
+  drop_buffer_surfaces();
+  // The scroll position and the caches over the old bytes go with them.
+  t.viewport.drop_all();
+  t.scroll = {};
+  t.editor.reset();
   // the old grammar must not parse the new content while set_text streams
   // its change events; the extension-selected grammar opens afterwards
   syntax_.close();
-  lsp_.on_document_closed(doc_);
-  // The buffer identity swap runs the script engine's close flow too:
-  // mode teardown for the outgoing buffer and — the point of B1's
-  // lifecycle — every Lua-held doc object for the old buffer goes inert
-  // BEFORE the bytes are replaced.
+  // For a buffer being replaced this is the close side for the outgoing
+  // body: the LSP session goes away and — the point of the B1 lifecycle —
+  // every Lua-held doc object for the old buffer goes inert BEFORE the
+  // bytes are replaced. A brand-new tab's document was never opened, so
+  // both calls are no-ops there.
+  lsp_.on_document_closed(t.doc);
   if (script_)
-    script_->on_document_closed(doc_);
-  history_deferred_dir_.clear();
-  cancel_replace_all();
-  cancel_search_nav();
-  drop_search_results();
-  search_highlights_dirty_ = true;
+    script_->on_document_closed(t.doc);
+  t.history_deferred_dir.clear();
+  // The body rebinds to this tab BEFORE the bytes land (attach drops the
+  // old buffer's anchor and wrap cache), so the change listener's
+  // on_document_change sees the right buffer while set_text streams.
+  editor_view_->attach(t.doc, t.editor, t.viewport, t.scroll);
 
-  if (stream_open) {
-    session_.adopt(path);
-    doc_.open_mapped(
-        std::make_shared<const platform::Mapped_file>(std::move(*mapped)));
+  if (mapped) {
+    t.session.adopt(path);
+    t.doc.open_mapped(std::move(mapped));
   } else {
-    doc_.set_text(content);
+    t.doc.set_text(content);
   }
-  // Requests for the old buffer may still be in flight; their responses
-  // carry the old anchor and must not reach the new document. The panels
-  // belong to the old buffer too.
-  ++document_generation_;
-  completion_panel_.reset();
-  hover_panel_.reset();
-  completion_request_ = 0;
-  hover_request_ = 0;
   // The old document released its mapping with the buffer swap; a file an
   // earlier save renamed aside can now be removed (stale ones too).
   try_remove_aside();
@@ -1038,47 +1188,41 @@ bool App::load_file(const std::string &path) {
   if (!undo_dir.empty()) {
     const bool has_journal = std::filesystem::exists(
         std::filesystem::path(undo_dir) / "manifest.json");
-    if (stream_open && !has_journal) {
-      history_deferred_dir_ = undo_dir;
+    if (streamed && !has_journal) {
+      t.history_deferred_dir = undo_dir;
     } else {
       history::Anchor_witness witness;
       // A stat failure leaves an empty identity; the journal then relies
       // on its block hashes (or the strong hash for string anchors).
       if (auto meta = platform::file_metadata(path); meta)
         witness.meta = *meta;
-      witness.block_hash = [this](std::uint64_t index,
-                                  history::Block_digest &out) {
-        return history::hash_document_block(doc_, index, out);
+      // The witness outlives this frame: it names the tab's document by
+      // address, never through the active-tab accessor (the tab may be in
+      // the background by the time a verification runs).
+      document::Document *doc = &t.doc;
+      witness.block_hash = [doc](std::uint64_t index,
+                                 history::Block_digest &out) {
+        return history::hash_document_block(*doc, index, out);
       };
-      witness.strong_hash = [this] { return history::document_hash(doc_); };
-      if (auto opened = editor_.open_history(undo_dir, witness); !opened) {
+      witness.strong_hash = [doc] { return history::document_hash(*doc); };
+      if (auto opened = t.editor.open_history(undo_dir, witness); !opened) {
         history_error = opened.error();
       } else {
-        anchor_discarded = editor_.anchor_discarded();
-        weak_base = editor_.weak_base();
+        anchor_discarded = t.editor.anchor_discarded();
+        weak_base = t.editor.weak_base();
       }
     }
   }
-  // Streamed documents parse only a viewport window (the windowed syntax
-  // path); a whole-file parse of a 1GB buffer is not an option. Heap
-  // documents keep the full parse.
-  const auto lang = syntax::language_for_path(path);
-  if (!lang.empty()) {
-    // Streamed documents defer their first parse to the viewport window;
-    // heap documents parse fully here.
-    if (auto opened = syntax_.open(lang, doc_); !opened)
-      log_.warning("syntax highlighting unavailable: " +
-                   syntax::message(opened.error()));
-  }
+  open_syntax_for(t);
   // The manager matches the extension itself and declines quietly when no
   // server is configured for this file type.
-  lsp_.on_document_opened(doc_, path);
-  // The script engine re-opens the (same-object) buffer under its new
-  // identity: mode selection by extension, `for` triggers, and the
-  // focused-document pointer the otter.buffer sugar resolves through.
+  lsp_.on_document_opened(t.doc, path);
+  // The script engine opens the buffer under its identity: mode selection
+  // by extension, `for` triggers, and the focused-document pointer the
+  // otter.buffer sugar resolves through.
   if (script_) {
-    script_->on_document_opened(doc_, path);
-    script_->set_focused_doc(&doc_);
+    script_->on_document_opened(t.doc, path);
+    script_->set_focused_doc(&t.doc);
     // (B2) The open/load hooks (path argument), after the engine's own
     // open flow (mode selection, `for` triggers) — the task's order.
     static_cast<void>(emit_script_hook("on_open", path));
@@ -1095,13 +1239,205 @@ bool App::load_file(const std::string &path) {
       log_.warning(
           "undo history: weak base (identity differs, checked blocks match)");
   }
-  // The buffer now names this file: watch it (replacing the previous
-  // registration, if any). The session adopted the path above on both the
-  // heap and the streaming open path.
-  retarget_watch(path);
+  // The buffer now names this file: watch it (the session adopted the path
+  // on both the heap and the streaming open paths).
+  watch_path(path);
   note_recent_file(path);
   update_title();
+  layout_dirty_ = true;
+}
+
+// The ACTIVE buffer's transient surfaces. Dropped before a buffer swap and
+// before a switch alike: they answer for the bytes that are leaving.
+void App::drop_buffer_surfaces() {
+  cancel_replace_all();
+  cancel_search_nav();
+  drop_search_results();
+  search_highlights_dirty_ = true;
+  // Requests for the old buffer may still be in flight; their responses
+  // carry the old anchor and must not reach the new document. The panels
+  // belong to the old buffer too.
+  ++document_generation_;
+  completion_panel_.reset();
+  hover_panel_.reset();
+  completion_request_ = 0;
+  hover_request_ = 0;
+  pending_scroll_ = 0.0f;
+}
+
+void App::open_syntax_for(Tab &t) {
+  // One parse state: reopen for the buffer that is now visible (streamed
+  // documents parse only a viewport window, so this stays cheap; heap
+  // documents parse fully here).
+  syntax_.close();
+  if (!t.session.has_path())
+    return;
+  const auto lang = syntax::language_for_path(t.session.path());
+  if (lang.empty())
+    return;
+  if (auto opened = syntax_.open(lang, t.doc); !opened)
+    log_.warning("syntax highlighting unavailable: " +
+                 syntax::message(opened.error()));
+}
+
+Tab &App::append_tab() {
+  tabs_.push_back(std::make_unique<Tab>());
+  active_tab_ = tabs_.size() - 1;
+  wire_tab(tab());
+  return tab();
+}
+
+void App::park_active_tab() {
+  tab().scroll = editor_view_->scroll_anchor();
+  // Leaving a tab is an explicit action: it ends the typing run, exactly
+  // like a click or an undo.
+  tab().editor.end_typing_run();
+}
+
+// The surfaces that belong to the active buffer all move at once: the
+// editor body rebinds (its scroll anchor comes with it), the single syntax
+// parse reopens for the new buffer, the LSP/search/replace-all state of the
+// outgoing buffer drops, the script focus follows.
+void App::rebind_active_surfaces() {
+  drop_buffer_surfaces();
+
+  Tab &t = tab();
+  editor_view_->attach(t.doc, t.editor, t.viewport, t.scroll);
+  open_syntax_for(t);
+  if (script_)
+    script_->set_focused_doc(&t.doc);
+  status_notice_.clear();
+  update_title();
+  layout_dirty_ = true;
+}
+
+void App::activate_tab(std::size_t index) {
+  if (index >= tabs_.size())
+    return;
+  active_tab_ = index;
+  rebind_active_surfaces();
+  static_cast<void>(resolve_external_change());
+}
+
+// An edit the ACTIVE editor streams frame by frame: a progressive paste,
+// a history jump's replay, or the input queued behind a paste. All three
+// are driven through tab().editor, so leaving the tab mid-stream would
+// replay its queued keys into the next one.
+bool App::active_streaming_edit() const {
+  return tab().editor.paste_active() || tab().editor.history_replay_active() ||
+         !paste_queue_.empty();
+}
+
+bool App::switch_tab(std::size_t index) {
+  if (index >= tabs_.size() || index == active_tab_)
+    return false;
+  if (active_streaming_edit()) {
+    status_notice_ = "Finishing the edit... switch again when it drains";
+    return false;
+  }
+  park_active_tab();
+  activate_tab(index);
   return true;
+}
+
+// The live watcher policy, replayed for a tab that was in the background
+// when the watcher fired: a dirty buffer keeps its edits and only says so;
+// a clean one adopts the disk content silently and puts the caret back
+// where it was when the position still exists.
+bool App::resolve_external_change() {
+  Tab &t = tab();
+  if (t.external_change == Tab::External_change::none)
+    return false;
+  const Tab::External_change kind = t.external_change;
+  t.external_change = Tab::External_change::none;
+  if (announce_change(kind))
+    return true;
+  // The adopt re-reads the buffer in place; while an edit or the tab's own
+  // save is busy the latch stays and the service tick resolves it.
+  if (reload_blocked()) {
+    t.external_change = kind;
+    return false;
+  }
+  const std::string path = t.session.path();
+  // A failed read keeps the buffer and said so once; nothing retries it.
+  return !path.empty() && adopt_external_content(path);
+}
+
+bool App::close_tab(std::size_t index) {
+  if (index >= tabs_.size())
+    return false;
+  Tab &t = *tabs_[index];
+  if (unsaved(t)) {
+    status_notice_ = "Unsaved changes — save before closing the tab";
+    return false;
+  }
+  if (tab_busy(index) || (&t == &tab() && active_streaming_edit())) {
+    status_notice_ = "Busy — close again when it finishes";
+    return false;
+  }
+  if (t.session.has_path())
+    unwatch_key(watch_key(std::filesystem::path(t.session.path())));
+  // Buffer-identity teardown BEFORE the tab's objects die: the LSP session
+  // closes and every Lua-held doc object goes inert.
+  lsp_.on_document_closed(t.doc);
+  if (script_)
+    script_->on_document_closed(t.doc);
+  const bool was_active = index == active_tab_;
+  // A streamed buffer releases its mapping here, so a file an earlier save
+  // renamed aside may be removable now (stale ones too).
+  tabs_.erase(tabs_.begin() + index);
+  try_remove_aside();
+  if (tabs_.empty()) {
+    // The list never empties: a fresh untitled buffer takes over.
+    append_tab();
+    rebind_active_surfaces();
+  } else if (was_active) {
+    // The neighbor takes the keyboard (the closing index clamps to the
+    // last tab).
+    activate_tab(std::min(index, tabs_.size() - 1));
+  } else if (index < active_tab_) {
+    // A tab before the active one closed: the active tab keeps its
+    // surfaces, only its index moves down.
+    --active_tab_;
+  }
+  return true;
+}
+
+bool App::any_tab_dirty() const {
+  for (const auto &t : tabs_)
+    if (unsaved(*t))
+      return true;
+  return false;
+}
+
+bool App::any_history_broken() const {
+  for (const auto &t : tabs_)
+    if (t->editor.history_write_failed() || t->editor.history_degraded())
+      return true;
+  return false;
+}
+
+const document::Document &App::tab_document(std::size_t index) const {
+  return tabs_.at(index)->doc;
+}
+
+bool App::tab_dirty(std::size_t index) const {
+  return unsaved(*tabs_.at(index));
+}
+
+bool App::tab_busy(std::size_t index) const {
+  const Tab &t = *tabs_.at(index);
+  return t.editor.has_pending_edit_job() || save_in_flight_for(t);
+}
+
+// quit_forget quits NOW, so a dirty background tab must not be dropped
+// silently: its unsaved history is discarded explicitly, exactly like the
+// active tab's.
+void App::discard_all_unsaved() {
+  for (const auto &t : tabs_) {
+    if (auto discarded = t->editor.discard_unsaved_history(); !discarded)
+      log_.warning("quit_forget: " + history::message(discarded.error()));
+  }
 }
 
 bool App::open_path(const std::filesystem::path &path) {
@@ -1130,7 +1466,7 @@ bool App::open_path(const std::filesystem::path &path) {
 }
 
 void App::save_file() {
-  if (editor_.has_pending_edit_job()) {
+  if (tab().editor.has_pending_edit_job()) {
     status_notice_ = "Cutting... save when it finishes";
     return;
   }
@@ -1138,17 +1474,17 @@ void App::save_file() {
     status_notice_ = "Saving already in progress";
     return;
   }
-  if (!session_.has_path()) {
+  if (!tab().session.has_path()) {
     // nothing to save over yet: route through save-as
     dialog_intent_ = Dialog_intent::save_as;
     dialog_.show_save(*window_);
     return;
   }
-  start_save(session_.path(), /*save_as=*/false);
+  start_save(tab().session.path(), /*save_as=*/false);
 }
 
 void App::save_file_as(const std::string &path) {
-  if (editor_.has_pending_edit_job()) {
+  if (tab().editor.has_pending_edit_job()) {
     status_notice_ = "Cutting... save when it finishes";
     return;
   }
@@ -1161,7 +1497,7 @@ void App::save_file_as(const std::string &path) {
 
 // -- open-document watching -------------------------------------------------
 
-void App::retarget_watch(const std::string &path) {
+void App::watch_path(const std::string &path) {
   // Lazily create the backend on the first successful open. Null means the
   // platform has no watcher: the editor behaves exactly as before.
   if (!watcher_) {
@@ -1169,22 +1505,46 @@ void App::retarget_watch(const std::string &path) {
     if (!watcher_)
       return;
   }
-  if (!watched_path_.empty())
-    watcher_->unwatch(watched_path_);
-  // Queue entries name the old path; a retarget makes them meaningless.
-  pending_watch_.clear();
-  watched_path_ = watch_key(std::filesystem::path(path));
-  if (watched_path_.empty())
-    return;
-  if (!watcher_->watch_file(watched_path_))
-    watched_path_.clear(); // an unreadable parent is not an error worth a UI
+  // An unreadable parent is not an error worth a UI: the file simply goes
+  // unwatched. watch_file is idempotent for an already-registered path.
+  const std::string key = watch_key(std::filesystem::path(path));
+  if (!key.empty())
+    static_cast<void>(watcher_->watch_file(key));
 }
 
-void App::clear_watch() {
-  if (watcher_ && !watched_path_.empty())
-    watcher_->unwatch(watched_path_);
-  watched_path_.clear();
-  pending_watch_.clear();
+std::string App::watched_path() const {
+  const Tab &active = tab();
+  if (watcher_ == nullptr || !active.session.has_path())
+    return {};
+  const std::string key =
+      watch_key(std::filesystem::path(active.session.path()));
+  return key.empty() || !watcher_->watching(key) ? std::string{} : key;
+}
+
+void App::unwatch_key(const std::string &key) {
+  if (key.empty())
+    return;
+  if (watcher_)
+    watcher_->unwatch(key); // a no-op for an unregistered path
+  pending_watch_.erase(key);
+}
+
+void App::rewatch_path(const std::string &old_path,
+                       const std::string &new_path) {
+  // A save-as or a rename moves the registration: the old name's queued
+  // events would name a file the buffer no longer is.
+  if (!old_path.empty())
+    unwatch_key(watch_key(std::filesystem::path(old_path)));
+  watch_path(new_path);
+}
+
+void App::forget_path(Tab &t) {
+  // The buffer (and its undo history) stays; only the name and the
+  // registration go, so a later save asks for a name instead of
+  // recreating the deleted file.
+  if (t.session.has_path())
+    unwatch_key(watch_key(std::filesystem::path(t.session.path())));
+  t.session.adopt("");
 }
 
 void App::note_save_for_watch(const std::string &path, std::uint64_t now_ms) {
@@ -1195,9 +1555,9 @@ void App::note_save_for_watch(const std::string &path, std::uint64_t now_ms) {
 void App::handle_watch_event(const file::Watch_event &event,
                              std::uint64_t now_ms) {
   const std::string key = watch_key(event.path);
-  // Only the open document is watched in this detail; tree directories are
-  // the next one.
-  if (key.empty() || key != watched_path_)
+  // Every open tab's file is watched in this detail; an event for a path
+  // nothing registered is stale (a closed tab, a retarget).
+  if (key.empty() || watcher_ == nullptr || !watcher_->watching(key))
     return;
   // Our own save's temp+rename shows up as an event for the target. Ignore
   // events for the saved path inside the suppression window (a save that
@@ -1212,8 +1572,7 @@ void App::handle_watch_event(const file::Watch_event &event,
 }
 
 bool App::watch_events_due(std::uint64_t now_ms) {
-  // Apply in due order; only one path can be watched, but the map form
-  // keeps this future-proof for directory watching.
+  // Apply in due order across every watched path.
   std::vector<std::pair<std::uint64_t, std::string>> due;
   for (const auto &[key, pending] : pending_watch_)
     if (pending.due_ms <= now_ms)
@@ -1234,47 +1593,85 @@ bool App::watch_events_due(std::uint64_t now_ms) {
   return dirty;
 }
 
+// A clean buffer adopts the disk content silently and puts the caret back
+// where it was when the position still exists — the watcher's policy for the
+// ACTIVE tab, replayed when a background tab with a latched change is
+// switched to. False keeps the buffer (the reload already set the notice).
+bool App::adopt_external_content(const std::string &path) {
+  Tab &t = tab();
+  const editor::Cursor saved = t.editor.cursor();
+  std::string content;
+  std::shared_ptr<const platform::Mapped_file> mapped;
+  if (!read_for_open(path, t.session, content, mapped))
+    return false;
+  finish_buffer_swap(path, std::move(content), std::move(mapped));
+  const std::size_t lines = t.doc.line_count();
+  const std::size_t line = lines == 0 ? 0 : std::min(saved.line(), lines - 1);
+  const std::size_t byte = t.doc.char_to_byte_on_line(
+      t.doc.byte_offset_of_line(line), saved.char_col());
+  t.editor.select_range(byte, byte);
+  t.viewport.ensure_cursor_visible(line);
+  return true;
+}
+
 bool App::apply_watch_event(const file::Watch_event &event) {
   const std::string key = watch_key(event.path);
-  // A retarget or a deletion since queueing makes the event stale.
-  if (key.empty() || key != watched_path_)
+  // A closed tab or a retarget since queueing makes the event stale.
+  if (key.empty() || watcher_ == nullptr || !watcher_->watching(key))
+    return false;
+  Tab *const owner = find_tab_by_key(key);
+  if (owner == nullptr)
     return false;
   switch (event.kind) {
   case file::Watch_kind::created:
   case file::Watch_kind::renamed:
     return false; // open-document watching ignores these for now
   case file::Watch_kind::deleted:
-    // Keep the buffer (and its undo history) exactly as it is; only the
-    // session path and the watch go away, so a later save asks for a name
-    // instead of recreating the deleted file.
-    post_message(Severity::warn, "file deleted on disk");
-    clear_watch();
-    session_.adopt("");
-    update_title();
-    return true;
-  case file::Watch_kind::modified: {
-    if (save_)
-      return false; // a save is in flight; its own events are expected
-    if (doc_dirty()) {
-      // Local edits are newer than the disk copy: never discard them
-      // silently, just say the file changed.
-      post_message(Severity::warn, "file changed on disk");
-      return true;
+    forget_path(*owner);
+    if (owner != &tab()) {
+      // The notice waits for the switch-in; the path is already gone.
+      owner->external_change = Tab::External_change::deleted;
+      return false;
     }
-    // Clean buffer: adopt the disk content silently and put the caret back
-    // where it was when the position still exists.
-    const editor::Cursor saved = editor_.cursor();
-    const std::string path = path_string(event.path).value_or(session_.path());
-    if (!load_file(path))
-      return false; // load_file already set the notice; keep the buffer
-    const std::size_t lines = doc_.line_count();
-    const std::size_t line = lines == 0 ? 0 : std::min(saved.line(), lines - 1);
-    const std::size_t byte = doc_.char_to_byte_on_line(
-        doc_.byte_offset_of_line(line), saved.char_col());
-    editor_.select_range(byte, byte);
-    viewport_.ensure_cursor_visible(line);
+    update_title();
+    return announce_change(Tab::External_change::deleted);
+  case file::Watch_kind::modified:
+    break;
+  }
+  if (owner != &tab()) {
+    // A background tab only latches: prompts and the silent adopt are the
+    // active tab's, so the switch-in path resolves it then.
+    owner->external_change = Tab::External_change::modified;
+    return false;
+  }
+  // The tab's own save is writing: its events are expected (the self-write
+  // window covers the ones that follow). Another tab's save does not
+  // concern this file.
+  if (save_in_flight_for(*owner))
+    return false;
+  if (announce_change(Tab::External_change::modified))
+    return true;
+  // A clean buffer adopts the disk content silently; while an edit job or
+  // a streaming edit works on it the change latches for the service tick.
+  if (reload_blocked()) {
+    owner->external_change = Tab::External_change::modified;
+    return false;
+  }
+  const std::string path =
+      path_string(event.path).value_or(owner->session.path());
+  return adopt_external_content(path);
+}
+
+bool App::announce_change(Tab::External_change kind) {
+  if (kind == Tab::External_change::deleted) {
+    post_message(Severity::warn, "file deleted on disk");
     return true;
   }
+  if (unsaved(tab())) {
+    // Local edits are newer than the disk copy: never discard them
+    // silently, just say the file changed.
+    post_message(Severity::warn, "file changed on disk");
+    return true;
   }
   return false;
 }
@@ -2194,32 +2591,16 @@ std::optional<std::filesystem::path> App::file_selection() const {
       return std::nullopt;
     return absolute_path(file_tree_.selected());
   }
-  if (session_.has_path()) {
+  if (tab().session.has_path()) {
     try {
       // Absolute so file_base_dir and resolve_typed_path() join onto one base
       // even when the document was opened with a relative path.
-      return absolute_path(std::filesystem::path(session_.path()));
+      return absolute_path(std::filesystem::path(tab().session.path()));
     } catch (const std::exception &) {
       return std::nullopt;
     }
   }
   return std::nullopt;
-}
-
-bool App::open_document_is(const std::filesystem::path &path) const {
-  if (!session_.has_path())
-    return false;
-  std::error_code ec;
-  // equivalent() compares the underlying file, so a relative session path
-  // ("src/foo.txt") still matches the absolute panel path.
-  if (std::filesystem::equivalent(session_.path(), path, ec))
-    return true;
-  // The target may already be gone (a move's source runs this first, but be
-  // defensive): compare the absolute forms lexically.
-  if (ec)
-    return absolute_path(std::filesystem::path(session_.path())) ==
-           absolute_path(path);
-  return false;
 }
 
 std::optional<std::filesystem::path> App::file_base_dir() const {
@@ -2276,31 +2657,33 @@ bool App::apply_file_new(const std::filesystem::path &target, bool directory) {
   return true;
 }
 
-bool App::apply_file_rename(const std::filesystem::path &old_path,
-                            const std::filesystem::path &new_path) {
-  // Decide "is this the open document" BEFORE the rename: equivalent() needs
-  // both paths to still exist.
-  const bool open_before = open_document_is(old_path);
-  const auto old_text = path_string(old_path);
-  const auto new_text = path_string(new_path);
-  if (!old_text || !new_text) {
+bool App::rename_on_disk(const std::filesystem::path &from,
+                         const std::filesystem::path &to, const char *verb) {
+  const auto from_text = path_string(from);
+  const auto to_text = path_string(to);
+  if (!from_text || !to_text) {
     status_notice_ = "Cannot use this path";
     return false;
   }
-  if (auto renamed = file::rename(*old_text, *new_text); !renamed) {
+  // Which tabs hold the file is decided BEFORE the operation: the identity
+  // compare needs both paths to still exist.
+  const auto holders = tabs_holding(from);
+  if (auto renamed = file::rename(*from_text, *to_text); !renamed) {
     status_notice_ = file::message(renamed.error());
     return false;
   }
-  // Renaming the open document must move the session with it: otherwise a
-  // later save writes the OLD name and the buffer is orphaned from the tree.
-  if (open_before) {
-    session_.adopt(*new_text);
-    retarget_watch(*new_text);
+  // An open document must move its tab(s) with it: otherwise a later save
+  // writes the OLD name and the buffer is orphaned from the tree.
+  if (tabs_follow_rename(holders, from, *to_text))
     update_title();
-  }
-  refresh_tree_after_operation(new_path);
-  post_message(Severity::success, "Renamed to " + *new_text);
+  refresh_tree_after_operation(to);
+  post_message(Severity::success, std::string(verb) + " to " + *to_text);
   return true;
+}
+
+bool App::apply_file_rename(const std::filesystem::path &old_path,
+                            const std::filesystem::path &new_path) {
+  return rename_on_disk(old_path, new_path, "Renamed");
 }
 
 bool App::apply_file_delete(const std::filesystem::path &target) {
@@ -2309,9 +2692,9 @@ bool App::apply_file_delete(const std::filesystem::path &target) {
     status_notice_ = "Cannot use this path";
     return false;
   }
-  // Decide "is this the open document" BEFORE removing: equivalent() needs
-  // both paths to still exist.
-  const bool deletes_open_document = open_document_is(target);
+  // Which tabs hold the file is decided BEFORE removing it: the identity
+  // compare needs the file to exist.
+  const auto holders = tabs_holding(target);
   // symlink_status, not is_directory: is_directory follows the link and would
   // send a symlink-to-directory to remove_directory, which rejects it as
   // not_a_directory. A link is removed as the link (remove_file).
@@ -2327,13 +2710,24 @@ bool App::apply_file_delete(const std::filesystem::path &target) {
     status_notice_ = file::message(removed.error());
     return false;
   }
-  // Deleting the open document leaves a live buffer naming a missing path;
-  // drop the path so a later save prompts for a name instead of silently
-  // recreating the file just deleted.
-  if (deletes_open_document) {
-    session_.adopt("");
-    clear_watch();
-    update_title();
+  // Deleting an open document leaves a live buffer naming a missing path;
+  // drop the name (in every tab holding it) so a later save prompts for a
+  // name instead of silently recreating the file just deleted.
+  if (!holders.empty()) {
+    // The registration was made under the tab's own spelling of the name
+    // and under the operation's; both go. A background tab's notice waits
+    // for its switch-in.
+    const Tab *active = &tab();
+    bool active_affected = false;
+    for (Tab *holder : holders) {
+      forget_path(*holder);
+      if (holder != active)
+        holder->external_change = Tab::External_change::deleted;
+      active_affected |= holder == active;
+    }
+    unwatch_key(watch_key(target));
+    if (active_affected)
+      update_title();
   }
   refresh_tree_after_operation({});
   post_message(Severity::success, "Deleted " + *text);
@@ -2360,27 +2754,7 @@ bool App::apply_file_copy(const std::filesystem::path &source,
 
 bool App::apply_file_move(const std::filesystem::path &source,
                           const std::filesystem::path &destination) {
-  const bool open_before = open_document_is(source);
-  const auto source_text = path_string(source);
-  const auto destination_text = path_string(destination);
-  if (!source_text || !destination_text) {
-    status_notice_ = "Cannot use this path";
-    return false;
-  }
-  if (auto moved = file::rename(*source_text, *destination_text); !moved) {
-    status_notice_ = file::message(moved.error());
-    return false;
-  }
-  // A MOVE renames the open document on disk; keep the session in step so a
-  // later save writes the new name.
-  if (open_before) {
-    session_.adopt(*destination_text);
-    retarget_watch(*destination_text);
-    update_title();
-  }
-  refresh_tree_after_operation(destination);
-  post_message(Severity::success, "Moved to " + *destination_text);
-  return true;
+  return rename_on_disk(source, destination, "Moved");
 }
 
 void App::start_file_new(bool directory) {
@@ -2498,6 +2872,15 @@ void App::start_file_copy(bool move) {
 bool App::start_save(const std::string &path, bool save_as) {
   if (save_)
     return false;
+  // Two tabs must never name one file: the watch registration, the disk
+  // watcher's owner routing and the open-or-switch lookup all key by it.
+  if (save_as) {
+    if (Tab *other = find_tab_by_path(path);
+        other != nullptr && other != &tab()) {
+      status_notice_ = "That file is open in another tab";
+      return false;
+    }
+  }
   // (B2) The veto hook: any callback returning boolean false abandons
   // this save with a status notice — the write (and the typing-run seal
   // below it) never happens.
@@ -2507,7 +2890,7 @@ bool App::start_save(const std::string &path, bool save_as) {
   }
   // Seal the open typing burst first: the snapshot seq must name a journal
   // node, and the saved bytes include that burst.
-  editor_.end_typing_run();
+  tab().editor.end_typing_run();
   // (B3, ruling 8) format-before-save: the slot's replacement batch
   // applies as ONE undo group before the snapshot, so the saved bytes are
   // the formatted ones (and one undo step brings the user back). Any
@@ -2515,19 +2898,20 @@ bool App::start_save(const std::string &path, bool save_as) {
   // formatting and saves as-is. This runs after the veto hook, on both
   // the save and save-as paths (they share start_save).
   if (script_ != nullptr) {
-    if (auto edits = script_->format_before_save(doc_)) {
+    if (auto edits = script_->format_before_save(tab().doc)) {
       std::vector<editor::Text_replacement> rows;
       rows.reserve(edits->size());
       for (script::Format_edit &edit : *edits)
         rows.push_back(editor::Text_replacement{edit.start, edit.finish,
                                                 std::move(edit.text)});
-      editor_.apply_replacements(std::move(rows), "format-before-save");
+      tab().editor.apply_replacements(std::move(rows), "format-before-save");
     }
   }
-  const std::optional<std::uint64_t> token = editor_.save_point();
-  document::Document_snapshot snapshot = doc_.snapshot();
+  const std::optional<std::uint64_t> token = tab().editor.save_point();
+  document::Document_snapshot snapshot = tab().doc.snapshot();
 
   auto job = std::make_unique<Save_job>();
+  job->owner = &tab(); // the completion routes back to this tab
   job->total = snapshot.byte_length;
   job->path = path;
   job->save_as = save_as;
@@ -2614,53 +2998,56 @@ void App::debug_memory_dump(const char *when) const {
             "%s\n",
             when, rss_kb / 1024.0, alloc.in_use / 1048576.0,
             alloc.arena / 1048576.0, alloc.mmapped / 1048576.0,
-            editor_.debug_memory().c_str());
+            tab().editor.debug_memory().c_str());
   else
     fprintf(stderr, "[mem] %s rss=%.1fMiB allocator=n/a %s\n", when,
-            rss_kb / 1024.0, editor_.debug_memory().c_str());
+            rss_kb / 1024.0, tab().editor.debug_memory().c_str());
 }
 
 std::vector<std::string> App::sample_progress() const {
   Progress_readings readings;
   readings.saving = save_ != nullptr;
   readings.save_percent = save_percent();
-  readings.cutting = editor_.has_pending_edit_job();
-  readings.cut_percent = editor_.pending_edit_percent();
-  readings.replaying = editor_.history_replay_active();
-  readings.replay_redo = editor_.history_replay_redo();
-  readings.replay_percent = editor_.history_replay_percent();
-  readings.pasting = editor_.paste_active();
-  readings.paste_percent = editor_.paste_percent();
-  readings.paste_pending = editor_.paste_pending();
+  readings.cutting = tab().editor.has_pending_edit_job();
+  readings.cut_percent = tab().editor.pending_edit_percent();
+  readings.replaying = tab().editor.history_replay_active();
+  readings.replay_redo = tab().editor.history_replay_redo();
+  readings.replay_percent = tab().editor.history_replay_percent();
+  readings.pasting = tab().editor.paste_active();
+  readings.paste_percent = tab().editor.paste_percent();
+  readings.paste_pending = tab().editor.paste_pending();
   return otter::app::progress_badges(readings);
 }
 
 void App::sample_completions() {
-  if (const auto done = paste_tracker_.sample(editor_.paste_active(),
-                                              editor_.paste_total())) {
-    // The badge vanishing is the signal for a small paste; a large one gets
-    // the positive toast the docs promise (docs/notifications.md §3c).
-    if (done->bytes >= kProgressive_paste_min)
-      post_message(Severity::success, "Pasted " + format_size(done->bytes));
-  }
+  for (const auto &t : tabs_) {
+    const editor::Editor &editor = t->editor;
+    if (const auto done = t->paste_tracker.sample(editor.paste_active(),
+                                                  editor.paste_total())) {
+      // The badge vanishing is the signal for a small paste; a large one gets
+      // the positive toast the docs promise (docs/notifications.md §3c).
+      if (done->bytes >= kProgressive_paste_min)
+        post_message(Severity::success, "Pasted " + format_size(done->bytes));
+    }
 
-  const std::optional<editor::Editor::Pending_edit_info> cut =
-      editor_.pending_edit_info();
-  if (const auto done = cut_tracker_.sample(cut && cut->completes_as_cut,
-                                            cut ? cut->total : 0)) {
-    if (done->bytes >= kCut_toast_min)
-      post_message(Severity::success, "Cut " + format_size(done->bytes));
-  }
+    const std::optional<editor::Editor::Pending_edit_info> cut =
+        editor.pending_edit_info();
+    if (const auto done = t->cut_tracker.sample(cut && cut->completes_as_cut,
+                                                cut ? cut->total : 0)) {
+      if (done->bytes >= kCut_toast_min)
+        post_message(Severity::success, "Cut " + format_size(done->bytes));
+    }
 
-  if (const auto done = replay_tracker_.sample(
-          editor_.history_replay_active(), editor_.history_replay_bytes(),
-          editor_.history_replay_redo())) {
-    // A metadata-only chain would read "0 KiB": stay silent. A quick replay
-    // is already its own feedback through the content change.
-    const auto elapsed = std::chrono::steady_clock::now() - done->started;
-    if (elapsed >= kReplay_toast_min && done->bytes > 0)
-      post_message(Severity::success, (done->redo ? "Redid " : "Undid ") +
-                                          format_size(done->bytes));
+    if (const auto done = t->replay_tracker.sample(
+            editor.history_replay_active(), editor.history_replay_bytes(),
+            editor.history_replay_redo())) {
+      // A metadata-only chain would read "0 KiB": stay silent. A quick replay
+      // is already its own feedback through the content change.
+      const auto elapsed = std::chrono::steady_clock::now() - done->started;
+      if (elapsed >= kReplay_toast_min && done->bytes > 0)
+        post_message(Severity::success, (done->redo ? "Redid " : "Undid ") +
+                                            format_size(done->bytes));
+    }
   }
 }
 
@@ -2681,6 +3068,11 @@ bool App::service_save() {
   const bool save_as = save_->save_as;
   const std::optional<std::uint64_t> token = save_->token;
   const std::uint64_t revision = save_->revision;
+  // The tab the snapshot came from. It is still open: close_tab refuses a
+  // tab whose save is in flight. It may no longer be the active one (the
+  // user switched tabs mid-save), so every buffer write below goes to it
+  // by address, never through tab().
+  Tab *owner = save_->owner;
   save_.reset(); // the worker is joined
 
   if (!outcome->written) {
@@ -2694,8 +3086,24 @@ bool App::service_save() {
         post_message(Severity::error, "Save failed — " + why);
     open_action_popup("Save failed", why,
                       {Popup_action{"Retry save",
-                                    [this, path, save_as, message_id] {
-                                      // Only a retry that actually starts
+                                    [this, path, save_as, owner, message_id] {
+                                      // The retry saves the SAME buffer: its
+                                      // tab must still exist (it can have
+                                      // been closed after this job ended)
+                                      // and is made active first, since
+                                      // start_save snapshots the active
+                                      // tab — through switch_tab, so a
+                                      // streaming edit on the active tab
+                                      // still owns the keyboard.
+                                      const auto index = index_of_tab(owner);
+                                      if (!index) {
+                                        notifications_.dismiss(message_id);
+                                        return;
+                                      }
+                                      if (*index != active_tab_ &&
+                                          !switch_tab(*index))
+                                        return; // refused: the error stays up
+                                      // Only a retry that actually started
                                       // consumes the failure it answers; a
                                       // refused start (another save in
                                       // flight) leaves the sticky error up.
@@ -2708,11 +3116,12 @@ bool App::service_save() {
     if (!outcome->written->empty())
       deferred_unlink_ = *outcome->written; // Windows: old file moved aside
     if (save_as) {
-      session_.adopt(path);
+      const std::string old_path = owner->session.path();
+      owner->session.adopt(path);
       // The buffer changed identity: watch the new name, not the old one.
       // Do this before the suppression note so the fresh registration is
       // what the note applies to.
-      retarget_watch(path);
+      rewatch_path(old_path, path);
     }
     // Our own temp+rename save lands as events; suppress them for a short
     // window so a subsequent external change is not lost behind them.
@@ -2722,15 +3131,19 @@ bool App::service_save() {
     if (auto meta = platform::file_metadata(path); meta)
       anchor.meta = *meta;
     // Edits made while the worker wrote are not in the file: keep dirty.
-    if (doc_.revision() == revision)
-      doc_.mark_clean();
+    if (owner->doc.revision() == revision)
+      owner->doc.mark_clean();
+    // The notice lane belongs to the ACTIVE tab: a background owner's
+    // completion leaves whatever the user is looking at alone.
+    if (owner == &tab())
+      status_notice_.clear();
     if (save_as) {
       // the buffer changed identity: carry its history to the new path's
       // journal (an untitled or streamed RAM history migrates here)
       const std::string undo_dir = history::undo_dir_for(path);
-      status_notice_.clear();
       if (!undo_dir.empty()) {
-        if (auto moved = editor_.relocate_history(undo_dir, anchor, token);
+        if (auto moved =
+                owner->editor.relocate_history(undo_dir, anchor, token);
             !moved) {
           // the bytes are saved; the old path's history stays behind (a
           // live instance owns the target, or the target is not writable)
@@ -2738,17 +3151,17 @@ bool App::service_save() {
           post_message(Severity::warn,
                        "Saved — undo history did not move to the new path");
           history_warned = true;
-          history_deferred_dir_ = undo_dir; // retry on the next save
+          owner->history_deferred_dir = undo_dir; // retry on the next save
         } else {
-          history_deferred_dir_.clear();
+          owner->history_deferred_dir.clear();
         }
       } else {
-        editor_.mark_saved(anchor, token); // no usable data dir: RAM anchor
-        history_deferred_dir_.clear();
+        owner->editor.mark_saved(anchor,
+                                 token); // no usable data dir: RAM anchor
+        owner->history_deferred_dir.clear();
       }
     } else {
-      status_notice_.clear();
-      history_warned = finish_save_history(anchor, token);
+      history_warned = finish_save_history(*owner, anchor, token);
     }
     // Completion signal: a plain save's badge vanishing is otherwise the
     // only feedback, so success names the outcome. The undo-history warning
@@ -2758,15 +3171,19 @@ bool App::service_save() {
       post_message(Severity::success, "Saved");
     update_title();
     // (B2) The save hooks (path argument), once the write landed and the
-    // history anchor settled — save and save-as both pass here.
+    // history anchor settled — save and save-as both pass here. They fire
+    // for a background owner too (the file WAS saved): the hooks get the
+    // path, while otter.buffer still names the ACTIVE tab.
     static_cast<void>(emit_script_hook("on_save", path));
     static_cast<void>(emit_script_hook("on_after_save", path));
     debug_memory_dump("save");
     trim_heap();
   }
-  if (quit_after_save_ && !save_ && !editor_.has_pending_edit_job() &&
-      !editor_.paste_active() && !editor_.history_replay_active() &&
-      paste_queue_.empty()) {
+  // The revision and the discard below name the buffer the worker wrote
+  // (the owner's); the quit gates wait for every tab's cut job and the
+  // active tab's streaming edit.
+  if (quit_after_save_ && !save_ && !any_tab_busy() &&
+      !active_streaming_edit()) {
     quit_after_save_ = false;
     if (quit_forget_after_save_) {
       quit_forget_after_save_ = false;
@@ -2774,13 +3191,12 @@ bool App::service_save() {
       // that landed after it (or a failed write, which saved nothing).
       // Discarding now would lose those silently, so re-ask through the
       // normal unsaved guard.
-      if (!outcome->written || doc_.revision() != revision) {
+      if (!outcome->written || owner->doc.revision() != revision) {
         request_quit();
       } else {
         // The anchor (if the write succeeded) is the new base: discarding
         // now moves the journal to the saved bytes, not their predecessor.
-        if (auto discarded = editor_.discard_unsaved_history(); !discarded)
-          log_.warning("quit_forget: " + history::message(discarded.error()));
+        discard_all_unsaved();
         quit_requested_ = true;
       }
     } else {
@@ -2806,11 +3222,11 @@ int App::save_percent() const {
   return static_cast<int>(done * 100 / save_->total);
 }
 
-bool App::finish_save_history(const history::Save_anchor &anchor,
+bool App::finish_save_history(Tab &owner, const history::Save_anchor &anchor,
                               std::optional<std::uint64_t> token) {
-  if (!history_deferred_dir_.empty()) {
-    if (auto attached =
-            editor_.relocate_history(history_deferred_dir_, anchor, token);
+  if (!owner.history_deferred_dir.empty()) {
+    if (auto attached = owner.editor.relocate_history(
+            owner.history_deferred_dir, anchor, token);
         !attached) {
       log_.warning("history attach failed: " +
                    history::message(attached.error()));
@@ -2818,10 +3234,10 @@ bool App::finish_save_history(const history::Save_anchor &anchor,
                    "Saved — undo history did not attach to this path");
       return true; // retried on the next save
     }
-    history_deferred_dir_.clear();
+    owner.history_deferred_dir.clear();
     return false;
   }
-  editor_.mark_saved(anchor, token);
+  owner.editor.mark_saved(anchor, token);
   return false;
 }
 
@@ -2847,7 +3263,7 @@ void App::try_remove_aside() {
 void App::update_title() {
   if (!window_)
     return; // pre-run loads: run() titles the window once it exists
-  std::string title = "Otter — " + session_.display_name();
+  std::string title = "Otter — " + tab().session.display_name();
   if (doc_dirty())
     title += " •";
   window_->set_title(title);
@@ -2864,8 +3280,8 @@ void App::apply_theme() {
 
 void App::arm_swallow(const key::Key &k) {
   swallow_next_text_ = text_producing(k);
-  swallow_composed_ = swallow_next_text_ && sdl::composes_alt() &&
-                      (k.mods & key::mod_alt) != 0;
+  swallow_composed_ =
+      swallow_next_text_ && sdl::composes_alt() && (k.mods & key::mod_alt) != 0;
 }
 
 void App::sync_text_input() {
@@ -2962,10 +3378,10 @@ void App::draw() {
   // highlighted. (Back-to-back runs may re-window the parser once each;
   // only a file with multi-KiB lines pays that.)
   const std::size_t vis_last = first_line + visible;
-  const std::size_t first_byte = viewport_.line_offset(first_line);
-  const std::size_t visible_last_byte = doc_.line_exists(vis_last)
-                                            ? doc_.byte_offset_of_line(vis_last)
-                                            : doc_.byte_length();
+  const std::size_t first_byte = tab().viewport.line_offset(first_line);
+  const std::size_t visible_last_byte =
+      tab().doc.line_exists(vis_last) ? tab().doc.byte_offset_of_line(vis_last)
+                                      : tab().doc.byte_length();
 
   // Render properties: syntax now; LSP diagnostics (priority 100) will use
   // the same tree later. Rebuilt per frame by design.
@@ -2973,7 +3389,7 @@ void App::draw() {
   const auto add_syntax_spans = [&](std::size_t from, std::size_t to) {
     // Windowed parsing: only a streamed document needs this (heap documents
     // were parsed whole at open); it is a no-op inside the current window.
-    syntax_.ensure_window(from, to, doc_);
+    syntax_.ensure_window(from, to, tab().doc);
     for (const syntax::Span &span : syntax_.highlight_spans(from, to)) {
       document::PropertySpan prop;
       prop.start_byte = span.start_byte;
@@ -2996,8 +3412,8 @@ void App::draw() {
     bool run_open = true;
     for (std::size_t i = 0; i < visible; ++i) {
       const std::size_t line = first_line + i;
-      const std::size_t ls = viewport_.line_offset(line);
-      const std::size_t line_bytes = viewport_.line_text(line).size();
+      const std::size_t ls = tab().viewport.line_offset(line);
+      const std::size_t line_bytes = tab().viewport.line_text(line).size();
       if (line_bytes <= kLineDrawBytes) {
         if (!run_open) {
           run_from = ls;
@@ -3017,10 +3433,11 @@ void App::draw() {
   // 50 ms budgeted pass; failures log rate-limited and never break the
   // frame. Collected spans enter as lua-rule (priority 10) properties.
   if (script_ != nullptr)
-    script_->run_visible_rules(doc_, first_byte, visible_last_byte, properties);
+    script_->run_visible_rules(tab().doc, first_byte, visible_last_byte,
+                               properties);
   // LSP diagnostics (priority 100) paint over syntax colors. A zero-width
   // range (e.g. "expected ;") gets one byte so it stays visible.
-  const std::string lsp_uri = lsp_.uri_for(doc_);
+  const std::string lsp_uri = lsp_.uri_for(tab().doc);
   if (!lsp_uri.empty()) {
     for (const lsp::Diagnostic *diagnostic :
          lsp_.diagnostics().query(lsp_uri, first_byte, visible_last_byte)) {
@@ -3037,7 +3454,7 @@ void App::draw() {
   // Every selection paints its own range in the panel; the caret block may
   // be scrolled out of view while a selection is not. The signature edge
   // below only needs the integer fields.
-  const auto selections = editor_.selections();
+  const auto selections = tab().editor.selections();
   // Selection edge (ruling 4): an integer-only signature (no rope walks)
   // detects change between frames; a difference queues the mergeable
   // on_selection_change.
@@ -3123,7 +3540,7 @@ void App::draw() {
   backend_->draw_rect(0.0f, layout_.status_top,
                       static_cast<float>(window_->size().first), kStatusHeight,
                       kPanelBg);
-  const editor::Editor_state st = editor_.state();
+  const editor::Editor_state st = tab().editor.state();
   const float status_y = layout_.status_top + (kStatusHeight - line_h) / 2.0f;
   const float window_width = static_cast<float>(window_->size().first);
   // The slot's whole-line string (empty = the built-in segments below).
@@ -3137,7 +3554,8 @@ void App::draw() {
     material.line = st.cursor_line + 1;
     material.col = st.cursor_char_col + 1;
     material.line_count = st.line_count;
-    material.path = session_.has_path() ? session_.path() : std::string{};
+    material.path =
+        tab().session.has_path() ? tab().session.path() : std::string{};
     material.dirty = doc_dirty();
     statusline = script_->statusline_text(material);
   }
@@ -3318,10 +3736,10 @@ bool App::emit_script_hook(std::string_view name, const std::string &arg) {
 // -- floating panels ---------------------------------------------------------
 
 std::size_t App::completion_prefix_start() const {
-  const editor::Cursor &cur = editor_.cursor();
-  const std::size_t caret = cur.byte_offset(doc_);
-  const std::string text = doc_.line_at(cur.line());
-  const std::size_t line_start = doc_.byte_offset_of_line(cur.line());
+  const editor::Cursor &cur = tab().editor.cursor();
+  const std::size_t caret = cur.byte_offset(tab().doc);
+  const std::string text = tab().doc.line_at(cur.line());
+  const std::size_t line_start = tab().doc.byte_offset_of_line(cur.line());
   std::size_t col = caret > line_start ? caret - line_start : 0;
   col = std::min(col, text.size());
   while (col > 0) {
@@ -3334,18 +3752,18 @@ std::size_t App::completion_prefix_start() const {
 }
 
 void App::lsp_request_completion() {
-  lsp::LspClient *client = lsp_.client_for(doc_);
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
   if (client == nullptr ||
       client->state() != lsp::LspClient::State::initialized ||
       !client->capabilities().completion) {
     status_notice_ = "No completion available for this file";
     return;
   }
-  const std::string uri = lsp_.uri_for(doc_);
+  const std::string uri = lsp_.uri_for(tab().doc);
   if (uri.empty())
     return;
-  const std::size_t caret = editor_.cursor().byte_offset(doc_);
-  const lsp::Position pos = lsp::to_lsp_position(doc_, caret);
+  const std::size_t caret = tab().editor.cursor().byte_offset(tab().doc);
+  const lsp::Position pos = lsp::to_lsp_position(tab().doc, caret);
   const std::size_t start = completion_prefix_start();
   if (completion_request_ != 0)
     client->cancel(completion_request_);
@@ -3361,7 +3779,7 @@ void App::lsp_request_completion() {
         // A response for a replaced buffer, or one whose caret moved while
         // the request was in flight, would replace the wrong bytes.
         if (generation != document_generation_ ||
-            editor_.cursor().byte_offset(doc_) != caret)
+            tab().editor.cursor().byte_offset(tab().doc) != caret)
           return;
         completion_request_ = 0;
         auto items = lsp::parse_completion_items(result);
@@ -3389,23 +3807,24 @@ void App::lsp_confirm_completion() {
   const std::size_t anchor = completion_panel_->anchor;
   completion_panel_.reset();
   // Replace the typed prefix with the item's text as one undo step.
-  editor_.select_range(anchor, editor_.cursor().byte_offset(doc_));
-  editor_.paste(item.insert_text);
+  tab().editor.select_range(anchor,
+                            tab().editor.cursor().byte_offset(tab().doc));
+  tab().editor.paste(item.insert_text);
 }
 
 void App::lsp_goto_definition() {
-  lsp::LspClient *client = lsp_.client_for(doc_);
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
   if (client == nullptr ||
       client->state() != lsp::LspClient::State::initialized ||
       !client->capabilities().definition) {
     status_notice_ = "No definition support for this file";
     return;
   }
-  const std::string uri = lsp_.uri_for(doc_);
+  const std::string uri = lsp_.uri_for(tab().doc);
   if (uri.empty())
     return;
-  const lsp::Position pos =
-      lsp::to_lsp_position(doc_, editor_.cursor().byte_offset(doc_));
+  const lsp::Position pos = lsp::to_lsp_position(
+      tab().doc, tab().editor.cursor().byte_offset(tab().doc));
   const nlohmann::json params = {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
@@ -3430,15 +3849,15 @@ void App::lsp_goto_definition() {
         // vs long paths): compare canonical files, not strings, so a
         // same-file jump never reloads the buffer through load_file.
         bool same_file = target == uri;
-        if (!same_file && session_.has_path()) {
+        if (!same_file && tab().session.has_path()) {
           std::error_code ec;
           same_file = std::filesystem::equivalent(platform::uri_to_path(target),
-                                                  session_.path(), ec) &&
+                                                  tab().session.path(), ec) &&
                       !ec;
         }
         if (same_file) {
-          editor_.select_range(lsp::from_lsp_position(doc_, start),
-                               lsp::from_lsp_position(doc_, end));
+          tab().editor.select_range(lsp::from_lsp_position(tab().doc, start),
+                                    lsp::from_lsp_position(tab().doc, end));
           record_nav_point();
           lsp_ui_dirty_ = true;
           return;
@@ -3455,9 +3874,9 @@ void App::lsp_goto_definition() {
 
 void App::apply_nav_point(const history::NavEntry &point, bool via_nav) {
   const lsp::Position position{point.line, point.character};
-  if (session_.has_path() && point.path == session_.path()) {
-    const std::size_t byte = lsp::from_lsp_position(doc_, position);
-    editor_.select_range(byte, byte);
+  if (tab().session.has_path() && point.path == tab().session.path()) {
+    const std::size_t byte = lsp::from_lsp_position(tab().doc, position);
+    tab().editor.select_range(byte, byte);
     return;
   }
   pending_jump_ = Pending_jump{point.path, position, via_nav};
@@ -3489,14 +3908,14 @@ void App::notify_prompt_change() {
 }
 
 void App::record_nav_point() {
-  record_nav_point_at(editor_.cursor().byte_offset(doc_));
+  record_nav_point_at(tab().editor.cursor().byte_offset(tab().doc));
 }
 
 void App::record_nav_point_at(std::size_t byte) {
-  if (!session_.has_path())
+  if (!tab().session.has_path())
     return;
-  const lsp::Position from = lsp::to_lsp_position(doc_, byte);
-  nav_.push(history::NavEntry{session_.path(), from.line, from.character});
+  const lsp::Position from = lsp::to_lsp_position(tab().doc, byte);
+  nav_.push(history::NavEntry{tab().session.path(), from.line, from.character});
   linear_history_dirty_ = true;
 }
 
@@ -3539,9 +3958,10 @@ void App::restart_search_scan() {
   // exactly (the literal path's rule, now the only rule).
   job.case_sensitive = editor::has_upper_ascii(job.text);
   job.whole_word = search_whole_word_;
-  job.origin = std::min(editor_.cursor().byte_offset(doc_), doc_.byte_length());
+  job.origin = std::min(tab().editor.cursor().byte_offset(tab().doc),
+                        tab().doc.byte_length());
   search_origin_ = job.origin;
-  search_engine_.start(job, doc_.byte_length());
+  search_engine_.start(job, tab().doc.byte_length());
   // Publish the fresh (empty) snapshot at once so the previous query's
   // highlights disappear this frame, not one scan-tick later.
   editor::Search_engine::Snapshot fresh;
@@ -3579,8 +3999,9 @@ void App::service_search_debounce() {
     // an n/N sweep is reset when the next search starts.
     drop_search_results();
     refresh_search_highlights();
-    const std::size_t origin = std::min(search_origin_, doc_.byte_length());
-    editor_.select_range(origin, origin);
+    const std::size_t origin =
+        std::min(search_origin_, tab().doc.byte_length());
+    tab().editor.select_range(origin, origin);
     return;
   }
   search_query_ = prompt_->buffer;
@@ -3612,10 +4033,9 @@ void App::service_search() {
     const std::size_t total = search_engine_.total();
     const std::size_t chunks = search_engine_.chunk_count();
     const std::size_t origin_chunk =
-        total == 0
-            ? 0
-            : std::min(search_origin_, total - 1) /
-                  editor::Search_engine::kChunk_bytes;
+        total == 0 ? 0
+                   : std::min(search_origin_, total - 1) /
+                         editor::Search_engine::kChunk_bytes;
     // Tiny documents scan on this thread so results publish on the SAME
     // event as the keystroke; bigger jobs go through the pool.
     const bool inline_scan =
@@ -3633,7 +4053,7 @@ void App::service_search() {
       const std::size_t overlap = search_engine_.overlap();
       const std::size_t window_start = start > overlap ? start - overlap : 0;
       const std::size_t window_end = std::min(end + overlap, total);
-      std::string bytes = doc_.text_in_range(window_start, window_end);
+      std::string bytes = tab().doc.text_in_range(window_start, window_end);
       budget = bytes.size() >= budget ? 0 : budget - bytes.size();
       search_engine_.feed(std::move(bytes), start, end, window_start, chunk,
                           inline_scan);
@@ -3647,20 +4067,19 @@ void App::service_search() {
     // Surface scan progress; a pending jump selects the nearest partial.
     if (search_scan_.error.empty() && !search_scan_.timed_out) {
       if (search_scan_.running) {
-        const int percent =
-            search_scan_.total == 0
-                ? 100
-                : static_cast<int>(search_scan_.scanned * 100 /
-                                   search_scan_.total);
+        const int percent = search_scan_.total == 0
+                                ? 100
+                                : static_cast<int>(search_scan_.scanned * 100 /
+                                                   search_scan_.total);
         status_notice_ = "Searching... " + std::to_string(search_scan_.count) +
                          " hits (" + std::to_string(percent) + "%)";
       } else if (search_scan_.count != 0) {
         status_notice_ = std::to_string(search_scan_.count) + " hits";
         if (search_scan_.count > search_scan_.matches.size()) {
-          status_notice_ += " (" +
-                            std::to_string(search_scan_.count -
-                                           search_scan_.matches.size()) +
-                            " more not listed)";
+          status_notice_ +=
+              " (" +
+              std::to_string(search_scan_.count - search_scan_.matches.size()) +
+              " more not listed)";
         }
       }
     }
@@ -3682,13 +4101,13 @@ void App::service_search() {
   if (search_jump_pending_ &&
       (!search_scan_.matches.empty() || !search_scan_.running)) {
     search_jump_pending_ = false;
-    locate_and_select_match(std::min(search_origin_, doc_.byte_length()),
+    locate_and_select_match(std::min(search_origin_, tab().doc.byte_length()),
                             /*forward=*/true, search_jump_record_);
   }
 }
 
 void App::select_search_match(const editor::Search_match &match) {
-  editor_.select_range(match.start, match.end);
+  tab().editor.select_range(match.start, match.end);
 }
 
 void App::refresh_search_highlights() {
@@ -3696,7 +4115,7 @@ void App::refresh_search_highlights() {
   if (editor_view_ == nullptr)
     return;
   std::vector<ui::Editor_view::Search_range> ranges;
-  if (search_query_ && doc_.byte_length() != 0) {
+  if (search_query_ && tab().doc.byte_length() != 0) {
     // Only the visible window is painted — a few KiB of text per refresh.
     // The stored match list is irrelevant here, so highlights stay correct
     // in files whose match count runs past kMatch_cap, and scrolling
@@ -3704,15 +4123,16 @@ void App::refresh_search_highlights() {
     const std::size_t first_line = editor_view_->first_line();
     const std::size_t last_line = editor_view_->last_visible_line();
     search_highlight_first_line_ = first_line;
-    const std::size_t known = doc_.known_line_count();
-    const std::size_t length = doc_.byte_length();
-    const std::size_t first = viewport_.line_offset(first_line);
-    const std::size_t last =
-        last_line + 1 < known ? viewport_.line_offset(last_line + 1) : length;
+    const std::size_t known = tab().doc.known_line_count();
+    const std::size_t length = tab().doc.byte_length();
+    const std::size_t first = tab().viewport.line_offset(first_line);
+    const std::size_t last = last_line + 1 < known
+                                 ? tab().viewport.line_offset(last_line + 1)
+                                 : length;
     const std::size_t margin = std::max<std::size_t>(search_query_->size(), 1);
     const std::size_t lo = first > margin ? first - margin : 0;
     const std::size_t hi = std::min(length, last + margin);
-    const std::string slice = doc_.text_in_range(lo, hi);
+    const std::string slice = tab().doc.text_in_range(lo, hi);
     std::vector<editor::Search_match> found;
     if (!highlight_program_.valid() ||
         highlight_program_query_ != *search_query_ ||
@@ -3783,7 +4203,7 @@ void App::start_replace_all(std::string replacement) {
   replace_all_job_.batches = 0;
   // Small documents finish on this event (the inline-scan policy); bigger
   // ones replace one window per service tick.
-  if (doc_.byte_length() <= 2 * editor::Search_engine::kChunk_bytes) {
+  if (tab().doc.byte_length() <= 2 * editor::Search_engine::kChunk_bytes) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
     while (replace_all_job_.active &&
@@ -3811,11 +4231,10 @@ void App::service_replace_all() {
     cancel_replace_all();
     return;
   }
-  const std::size_t length = doc_.byte_length();
+  const std::size_t length = tab().doc.byte_length();
   const std::size_t margin =
-      replace_all_job_.regex
-          ? editor::Search_engine::kRegex_overlap
-          : std::max<std::size_t>(search_query_->size(), 1);
+      replace_all_job_.regex ? editor::Search_engine::kRegex_overlap
+                             : std::max<std::size_t>(search_query_->size(), 1);
   const std::size_t w0 = replace_all_job_.cursor;
   if (w0 >= length) {
     status_notice_ = "Replaced " + std::to_string(replace_all_job_.replaced) +
@@ -3827,7 +4246,7 @@ void App::service_replace_all() {
   const std::size_t w1 = std::min(w0 + kReplace_window, length);
   const std::size_t lo = w0 > margin ? w0 - margin : 0;
   const std::size_t hi = std::min(length, w1 + margin);
-  const std::string slice = doc_.text_in_range(lo, hi);
+  const std::string slice = tab().doc.text_in_range(lo, hi);
   std::vector<editor::Search_match> found;
   std::vector<editor::Regex_captures> capturers;
   editor::Regex_window_result window = editor::scan_regex_window(
@@ -3891,17 +4310,16 @@ void App::service_replace_all() {
   flush_run();
   if (rows.empty()) {
     replace_all_job_.cursor = w1;
-    status_notice_ =
-        "Replacing... " +
-        std::to_string(length == 0 ? 100 : w1 * 100 / length) + "%";
+    status_notice_ = "Replacing... " +
+                     std::to_string(length == 0 ? 100 : w1 * 100 / length) +
+                     "%";
     return;
   }
   const std::size_t replaced_now = replaced_matches;
-  if (!editor_.apply_replacements(std::move(rows), "replace-all")) {
+  if (!tab().editor.apply_replacements(std::move(rows), "replace-all")) {
     cancel_replace_all();
-    status_notice_ =
-        "Replace failed after " + std::to_string(replace_all_job_.replaced) +
-        " occurrences";
+    status_notice_ = "Replace failed after " +
+                     std::to_string(replace_all_job_.replaced) + " occurrences";
     return;
   }
   replace_all_job_.replaced += replaced_now;
@@ -3912,10 +4330,10 @@ void App::service_replace_all() {
   // the stack in a recursive descent (MSVC's default 1 MiB stack dies well
   // before Linux's 8 MiB one did). maintain_shape probes the depth (capped
   // at 64) and rebuilds from the leaves when it is too deep.
-  doc_.maintain_shape();
+  tab().doc.maintain_shape();
   replace_all_job_.cursor =
       static_cast<std::size_t>(static_cast<std::ptrdiff_t>(last_end) + delta);
-  const std::size_t now = doc_.byte_length();
+  const std::size_t now = tab().doc.byte_length();
   if (replace_all_job_.cursor >= now) {
     status_notice_ = "Replaced " + std::to_string(replace_all_job_.replaced) +
                      " occurrences (" +
@@ -4020,7 +4438,7 @@ void App::apply_search(std::string query) {
     refresh_search_highlights();
     return;
   }
-  cancel_replace_all(); // a new query needs the document to stand still
+  cancel_replace_all();         // a new query needs the document to stand still
   search_debounce_due_.reset(); // the submit replaces the pending tick
   search_query_ = query;
   search_history_.touch(query);
@@ -4061,7 +4479,8 @@ void App::open_search_prompt() {
     prompt.history.push_back(*entry);
   prompt.buffer = last_search_query_;
   prompt.caret = prompt.buffer.size();
-  search_origin_ = std::min(editor_.cursor().byte_offset(doc_), doc_.byte_length());
+  search_origin_ = std::min(tab().editor.cursor().byte_offset(tab().doc),
+                            tab().doc.byte_length());
   // Typing edits the draft and arms the debounce (default 150 ms): the
   // scan runs from the service tick when it expires, so a fast burst of
   // keystrokes starts at most one scan. Enter flushes immediately; Esc
@@ -4075,8 +4494,9 @@ void App::open_search_prompt() {
   };
   prompt.cancel = [this] {
     search_debounce_due_.reset();
-    const std::size_t origin = std::min(search_origin_, doc_.byte_length());
-    editor_.select_range(origin, origin);
+    const std::size_t origin =
+        std::min(search_origin_, tab().doc.byte_length());
+    tab().editor.select_range(origin, origin);
     // Persistent highlights (vim's hlsearch): cancelling discards the DRAFT,
     // not the last submitted pattern. The highlights stay until
     // search_clear.
@@ -4102,7 +4522,8 @@ void App::search_move(bool forward) {
     status_notice_ = "No active search";
     return;
   }
-  const auto [first, second] = editor_.selections().front().range(doc_);
+  const auto [first, second] =
+      tab().editor.selections().front().range(tab().doc);
   // The stored offsets are unusable — an edit invalidated them, or the match
   // count outgrew kMatch_cap — so find the next hit with the windowed sweep
   // from the caret. A full rescan would re-materialize the whole document
@@ -4118,7 +4539,9 @@ void App::search_move(bool forward) {
     nav_job_.from = forward ? second : first;
     nav_job_.swept = 0;
     nav_job_.whole_word = search_whole_word_;
-    nav_job_.cursor = forward ? nav_job_.from : std::min(nav_job_.from, doc_.byte_length());
+    nav_job_.cursor = forward
+                          ? nav_job_.from
+                          : std::min(nav_job_.from, tab().doc.byte_length());
     nav_job_.program = {};
     {
       std::string error;
@@ -4134,7 +4557,7 @@ void App::search_move(bool forward) {
     status_notice_ = kSearching_notice;
     // A small document finds it on this frame: one window is the whole
     // thing, same policy as the inline scan.
-    if (doc_.byte_length() <= 2 * editor::Search_engine::kChunk_bytes)
+    if (tab().doc.byte_length() <= 2 * editor::Search_engine::kChunk_bytes)
       service_search_nav();
     return;
   }
@@ -4158,7 +4581,7 @@ void App::service_search_nav() {
     return;
   }
   constexpr std::size_t kWindow = 4u << 20;
-  const std::size_t length = doc_.byte_length();
+  const std::size_t length = tab().doc.byte_length();
   if (length == 0) {
     cancel_search_nav();
     status_notice_ = "No matches: " + *search_query_;
@@ -4168,8 +4591,9 @@ void App::service_search_nav() {
   // once at its edge (a wrapped sweep looks for ANY match — the first/last
   // one in the document).
   const bool forward = nav_job_.forward;
-  std::size_t w0 = forward ? nav_job_.cursor
-                           : (nav_job_.cursor > kWindow ? nav_job_.cursor - kWindow : 0);
+  std::size_t w0 =
+      forward ? nav_job_.cursor
+              : (nav_job_.cursor > kWindow ? nav_job_.cursor - kWindow : 0);
   std::size_t w1 = forward ? std::min(w0 + kWindow, length) : nav_job_.cursor;
   if (w1 <= w0) { // past the end: wrap once and start over from the far edge
     if (nav_job_.wrapped) {
@@ -4185,7 +4609,7 @@ void App::service_search_nav() {
   const std::size_t margin = std::max<std::size_t>(search_query_->size(), 1);
   const std::size_t lo = w0 > margin ? w0 - margin : 0;
   const std::size_t hi = std::min(length, w1 + margin);
-  const std::string slice = doc_.text_in_range(lo, hi);
+  const std::string slice = tab().doc.text_in_range(lo, hi);
   // One engine for both modes: the compiled program covers literal queries
   // (PCRE2_LITERAL) as well as regexes.
   std::vector<editor::Search_match> found;
@@ -4228,8 +4652,8 @@ void App::service_search_nav() {
     status_notice_ = "No matches: " + *search_query_;
     return;
   }
-  const int percent =
-      static_cast<int>(std::min<std::size_t>(nav_job_.swept, length) * 100 / length);
+  const int percent = static_cast<int>(
+      std::min<std::size_t>(nav_job_.swept, length) * 100 / length);
   status_notice_ =
       std::string(kSearching_notice) + " " + std::to_string(percent) + "%";
 }
@@ -4253,7 +4677,7 @@ void App::search_select_all() {
   ranges.reserve(std::min(matches.size(), kMaxSelections));
   for (std::size_t i = 0; i < matches.size() && i < kMaxSelections; ++i)
     ranges.emplace_back(matches[i].start, matches[i].end);
-  const bool selected = editor_.select_ranges(ranges);
+  const bool selected = tab().editor.select_ranges(ranges);
   if (!selected) {
     // Every range was dropped (zero-length regex matches select nothing).
     status_notice_ = "Matches have zero length — nothing to select";
@@ -4320,8 +4744,8 @@ std::string App::expand_replacement(const editor::Regex_captures *captures,
     const bool have = captures != nullptr && slot < captures->span.size() &&
                       captures->span[slot].first != editor::k_no_group;
     if (have)
-      out += doc_.text_in_range(captures->span[slot].first,
-                                captures->span[slot].second);
+      out += tab().doc.text_in_range(captures->span[slot].first,
+                                     captures->span[slot].second);
     // A slot the pattern never filled stays empty (an unset group), and a
     // backreference with no captures at all keeps its literal text.
     i += 2;
@@ -4349,7 +4773,7 @@ void App::replace_current(bool all, std::string replacement) {
     // the moment either bound breaks, stream the windows instead (the
     // streamed job re-finds its own matches, so kMatch_cap cannot limit
     // its coverage).
-    if (doc_.byte_length() > 2 * editor::Search_engine::kChunk_bytes ||
+    if (tab().doc.byte_length() > 2 * editor::Search_engine::kChunk_bytes ||
         search_scan_.count > matches.size() ||
         matches.size() > kReplace_batch_max) {
       start_replace_all(std::move(replacement));
@@ -4363,7 +4787,7 @@ void App::replace_current(bool all, std::string replacement) {
                      : replacement;
       rows.push_back({matches[i].start, matches[i].end, text});
     }
-    if (!editor_.apply_replacements(std::move(rows), "replace-all")) {
+    if (!tab().editor.apply_replacements(std::move(rows), "replace-all")) {
       status_notice_ = "Replace failed";
       return;
     }
@@ -4378,7 +4802,8 @@ void App::replace_current(bool all, std::string replacement) {
     return;
   }
 
-  const auto [first, second] = editor_.selections().front().range(doc_);
+  const auto [first, second] =
+      tab().editor.selections().front().range(tab().doc);
   const std::optional<std::size_t> index =
       editor::current_match_index(matches, first, second);
   if (!index)
@@ -4387,8 +4812,8 @@ void App::replace_current(bool all, std::string replacement) {
   const std::string text =
       expandable ? expand_replacement(&captures[*index], replacement)
                  : replacement;
-  if (!editor_.apply_replacements({{match.start, match.end, text}},
-                                  "replace")) {
+  if (!tab().editor.apply_replacements({{match.start, match.end, text}},
+                                       "replace")) {
     status_notice_ = "Replace failed";
     return;
   }
@@ -4396,12 +4821,12 @@ void App::replace_current(bool all, std::string replacement) {
   // document change restarts the scan, and on a big file the fresh results
   // arrive ticks later (the old code showed "No matches" meanwhile). The
   // replaced match is gone; everything after it shifted by the edit delta.
-  const std::ptrdiff_t delta = static_cast<std::ptrdiff_t>(text.size()) -
-                               static_cast<std::ptrdiff_t>(match.end -
-                                                           match.start);
+  const std::ptrdiff_t delta =
+      static_cast<std::ptrdiff_t>(text.size()) -
+      static_cast<std::ptrdiff_t>(match.end - match.start);
   auto &known = search_scan_.matches;
-  if (*index < known.size() &&
-      known[*index].start == match.start && known[*index].end == match.end)
+  if (*index < known.size() && known[*index].start == match.start &&
+      known[*index].end == match.end)
     known.erase(known.begin() + static_cast<std::ptrdiff_t>(*index));
   for (std::size_t i = *index; i < known.size(); ++i) {
     known[i].start = static_cast<std::size_t>(
@@ -4417,10 +4842,10 @@ void App::replace_current(bool all, std::string replacement) {
     for (auto &[first, second] : captures_row.span) {
       if (first == editor::k_no_group)
         continue;
-      first = static_cast<std::size_t>(
-          static_cast<std::ptrdiff_t>(first) + delta);
-      second = static_cast<std::size_t>(
-          static_cast<std::ptrdiff_t>(second) + delta);
+      first =
+          static_cast<std::size_t>(static_cast<std::ptrdiff_t>(first) + delta);
+      second =
+          static_cast<std::size_t>(static_cast<std::ptrdiff_t>(second) + delta);
     }
   }
   if (*index < known.size()) {
@@ -4554,21 +4979,21 @@ bool App::open_recent(std::size_t index) {
 }
 
 void App::lsp_request_hover() {
-  request_hover_at(editor_.cursor().byte_offset(doc_), -1.0f, -1.0f);
+  request_hover_at(tab().editor.cursor().byte_offset(tab().doc), -1.0f, -1.0f);
 }
 
 void App::lsp_hover_or_diagnostic() {
-  const std::string uri = lsp_.uri_for(doc_);
+  const std::string uri = lsp_.uri_for(tab().doc);
   std::vector<const lsp::Diagnostic *> diagnostics;
   if (!uri.empty()) {
-    const std::size_t caret = editor_.cursor().byte_offset(doc_);
+    const std::size_t caret = tab().editor.cursor().byte_offset(tab().doc);
     diagnostics = lsp_.diagnostics().query(uri, caret, caret + 1);
     if (diagnostics.empty()) {
       // K anywhere on an error line explains it, not only on the exact
       // red range (clangd often points at one punctuation byte).
-      const std::size_t line = editor_.state().cursor_line;
-      const std::size_t start = doc_.byte_offset_of_line(line);
-      const std::size_t end = start + doc_.line_at(line).size() + 1;
+      const std::size_t line = tab().editor.state().cursor_line;
+      const std::size_t start = tab().doc.byte_offset_of_line(line);
+      const std::size_t end = start + tab().doc.line_at(line).size() + 1;
       diagnostics = lsp_.diagnostics().query(uri, start, end);
     }
   }
@@ -4604,13 +5029,13 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
   // dismissal flow as LSP hovers). nil / error / non-string falls through
   // to the LSP pipeline below, which behaves exactly as before.
   if (script_ != nullptr) {
-    if (auto content = script_->hover_content(doc_, byte)) {
+    if (auto content = script_->hover_content(tab().doc, byte)) {
       hover_panel_ = Hover_panel{std::move(*content), x, y};
       lsp_ui_dirty_ = true;
       return;
     }
   }
-  lsp::LspClient *client = lsp_.client_for(doc_);
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
   if (client == nullptr ||
       client->state() != lsp::LspClient::State::initialized ||
       !client->capabilities().hover) {
@@ -4618,10 +5043,10 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
       status_notice_ = "No hover support for this file";
     return;
   }
-  const std::string uri = lsp_.uri_for(doc_);
+  const std::string uri = lsp_.uri_for(tab().doc);
   if (uri.empty())
     return;
-  const lsp::Position pos = lsp::to_lsp_position(doc_, byte);
+  const lsp::Position pos = lsp::to_lsp_position(tab().doc, byte);
   const nlohmann::json params = {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
@@ -4704,8 +5129,8 @@ void App::service_pending_jump() {
   pending_jump_.reset();
   if (!load_file(jump.path))
     return; // load_file has set the status notice
-  const std::size_t byte = lsp::from_lsp_position(doc_, jump.position);
-  editor_.select_range(byte, byte);
+  const std::size_t byte = lsp::from_lsp_position(tab().doc, jump.position);
+  tab().editor.select_range(byte, byte);
   if (!jump.via_nav)
     record_nav_point(); // walking the timeline must not add new entries
 }
@@ -4830,10 +5255,9 @@ void App::draw_popup(float line_h) {
       popup_action_window(popup.actions, popup.action_selected);
   const float action_rows = static_cast<float>(window.rows.size());
   const float extra_rows = (popup.modal ? 2.0f : 1.0f) + action_rows;
-  const float max_h =
-      std::max(0.0f, layout_.status_top - kOverlayTop) - 14.0f;
-  const auto max_rows = static_cast<std::size_t>(
-      std::max(1.0f, max_h / line_h - extra_rows));
+  const float max_h = std::max(0.0f, layout_.status_top - kOverlayTop) - 14.0f;
+  const auto max_rows =
+      static_cast<std::size_t>(std::max(1.0f, max_h / line_h - extra_rows));
   if (body.size() > max_rows)
     body.resize(max_rows);
   const float panel_h =
@@ -4891,9 +5315,9 @@ void App::draw_popup(float line_h) {
     if (is_selected)
       backend_->draw_rect(panel_x + 1.0f, row_y, panel_w - 2.0f, line_h,
                           kCurrentLineBg);
-    backend_->draw_text(
-        text_x, row_y, fit_status_text(*backend_, window.rows[row++], text_w),
-        is_selected ? kLineNoCurFg : kStatusFg);
+    backend_->draw_text(text_x, row_y,
+                        fit_status_text(*backend_, window.rows[row++], text_w),
+                        is_selected ? kLineNoCurFg : kStatusFg);
     row_y += line_h;
   }
   if (window.more_below) {
@@ -4908,12 +5332,11 @@ void App::draw_popup(float line_h) {
   // on Esc or a click.
   if (popup.modal) {
     const std::string hint =
-        popup.actions.empty()
-            ? popup.hint
-            : popup_action_hint(popup.actions[selected].label,
-                                popup.actions.size());
-    backend_->draw_text(text_x, row_y,
-                        fit_status_text(*backend_, hint, text_w), kLineNoFg);
+        popup.actions.empty() ? popup.hint
+                              : popup_action_hint(popup.actions[selected].label,
+                                                  popup.actions.size());
+    backend_->draw_text(text_x, row_y, fit_status_text(*backend_, hint, text_w),
+                        kLineNoFg);
   }
 }
 
@@ -5058,8 +5481,7 @@ void App::handle_event(const sdl::Event &event) {
   case sdl::Event_type::text_input: {
     if (std::getenv("OTTER_DEBUG_INPUT") != nullptr)
       fprintf(stderr, "[tevent] '%s' pending=%d swallow=%d composed=%d\n",
-              event.text.c_str(),
-              static_cast<int>(pending_keymap() != nullptr),
+              event.text.c_str(), static_cast<int>(pending_keymap() != nullptr),
               static_cast<int>(swallow_next_text_),
               static_cast<int>(swallow_composed_));
     // a commit always ends the composition, even if its text is swallowed
@@ -5547,7 +5969,7 @@ void App::setup_keymap() {
   const auto motion = [&](const char *name, const char *desc,
                           editor::Key_action action, bool extend) {
     add_command(name, desc, "edit", [this, action, extend] {
-      editor_.on_key_action(action, extend);
+      tab().editor.on_key_action(action, extend);
     });
   };
   motion("move_char_left", "Move left one character", editor::Key_action::left,
@@ -5581,54 +6003,56 @@ void App::setup_keymap() {
   motion("insert_tab", "Insert a tab (spaces)", editor::Key_action::tab, false);
 
   add_command("move_word_forward", "Move to the next word start", "edit",
-              [this] { editor_.move_word_forward(); });
+              [this] { tab().editor.move_word_forward(); });
   add_command("move_word_backward", "Move to the previous word start", "edit",
-              [this] { editor_.move_word_backward(); });
+              [this] { tab().editor.move_word_backward(); });
   add_command("extend_word_forward", "Extend selection to the next word start",
-              "edit", [this] { editor_.move_word_forward(/*extend=*/true); });
+              "edit",
+              [this] { tab().editor.move_word_forward(/*extend=*/true); });
   add_command("extend_word_backward",
               "Extend selection to the previous word start", "edit",
-              [this] { editor_.move_word_backward(/*extend=*/true); });
+              [this] { tab().editor.move_word_backward(/*extend=*/true); });
   add_command("move_word_end", "Move to the end of the word", "edit",
-              [this] { editor_.move_word_end(); });
+              [this] { tab().editor.move_word_end(); });
   add_command("extend_word_end", "Extend selection to the word end", "edit",
-              [this] { editor_.move_word_end(/*extend=*/true); });
+              [this] { tab().editor.move_word_end(/*extend=*/true); });
   // Vim ce/cw: the selection includes the word's last character.
-  add_command(
-      "extend_word_end_inclusive",
-      "Extend selection through the word's last character", "edit",
-      [this] { editor_.move_word_end(/*extend=*/true, /*inclusive=*/true); });
+  add_command("extend_word_end_inclusive",
+              "Extend selection through the word's last character", "edit",
+              [this] {
+                tab().editor.move_word_end(/*extend=*/true, /*inclusive=*/true);
+              });
   add_command("move_line_smart_start", "Move to the line's first non-blank",
-              "edit", [this] { editor_.move_line_smart_start(); });
+              "edit", [this] { tab().editor.move_line_smart_start(); });
   add_command("extend_line_smart_start",
               "Extend selection to the line's first non-blank", "edit",
-              [this] { editor_.move_line_smart_start(/*extend=*/true); });
+              [this] { tab().editor.move_line_smart_start(/*extend=*/true); });
   add_command("paste_before", "Paste before the caret / a line above",
               "clipboard",
-              [this] { editor_.paste_before(sdl::clipboard_text()); });
+              [this] { tab().editor.paste_before(sdl::clipboard_text()); });
   add_command("join_lines", "Join the next line into this one", "edit",
-              [this] { editor_.join_lines(); });
+              [this] { tab().editor.join_lines(); });
   add_command("select_char_backward", "Mark the character before the caret",
-              "edit", [this] { editor_.select_char_backward(); });
+              "edit", [this] { tab().editor.select_char_backward(); });
   add_command("move_doc_start", "Move to the start of the document", "edit",
-              [this] { editor_.move_doc_start(); });
+              [this] { tab().editor.move_doc_start(); });
   add_command("move_doc_end", "Move to the end of the document", "edit",
-              [this] { editor_.move_doc_end(); });
+              [this] { tab().editor.move_doc_end(); });
   add_command("extend_doc_start", "Extend selection to the document start",
-              "edit", [this] { editor_.move_doc_start(/*extend=*/true); });
+              "edit", [this] { tab().editor.move_doc_start(/*extend=*/true); });
   add_command("extend_doc_end", "Extend selection to the document end", "edit",
-              [this] { editor_.move_doc_end(/*extend=*/true); });
+              [this] { tab().editor.move_doc_end(/*extend=*/true); });
   add_command("select_line", "Mark whole lines from the cursor line (V)",
-              "edit", [this] { editor_.select_line(); });
+              "edit", [this] { tab().editor.select_line(); });
   add_command("select_charwise", "Mark by characters (v)", "edit",
-              [this] { editor_.select_charwise(); });
+              [this] { tab().editor.select_charwise(); });
   add_command("select_char_forward", "Mark the character at the caret", "edit",
-              [this] { editor_.select_char_forward(); });
+              [this] { tab().editor.select_char_forward(); });
   add_command("select_word_next",
               "Select the word / add its next occurrence (Ctrl+Shift+D)",
-              "edit", [this] { editor_.select_word_next(); });
+              "edit", [this] { tab().editor.select_word_next(); });
   add_command("select_all", "Select the whole document", "edit",
-              [this] { editor_.select_all(); });
+              [this] { tab().editor.select_all(); });
   add_command("lsp_completion", "Language server completion (Ctrl-Space)",
               "lsp", [this] { lsp_request_completion(); });
   add_command("lsp_goto_definition", "Jump to the definition (F12)", "lsp",
@@ -5640,7 +6064,7 @@ void App::setup_keymap() {
               [this] { lsp_hover_or_diagnostic(); });
   add_command(
       "open_recent", "Switch to the most recent other file", "file", [this] {
-        const std::string current = canon_path_or_same(session_.path());
+        const std::string current = canon_path_or_same(tab().session.path());
         std::error_code exists_ec;
         bool attempted = false;
         for (std::size_t i = 0; i < recent_.size(); ++i) {
@@ -5689,28 +6113,28 @@ void App::setup_keymap() {
   add_command("lsp_nav_back", "Return to the previous jump position", "lsp",
               [this] { nav_back(); });
   add_command("add_cursor_above", "Add a cursor on the line above", "edit",
-              [this] { editor_.add_cursor_above(); });
+              [this] { tab().editor.add_cursor_above(); });
   add_command("add_cursor_below", "Add a cursor on the line below", "edit",
-              [this] { editor_.add_cursor_below(); });
+              [this] { tab().editor.add_cursor_below(); });
   add_command("remove_last_cursor", "Retract the most recently added cursor",
-              "edit", [this] { editor_.remove_last_cursor(); });
+              "edit", [this] { tab().editor.remove_last_cursor(); });
   add_command("clear_extra_cursors", "Drop every cursor but the primary",
-              "edit", [this] { editor_.clear_extra_cursors(); });
+              "edit", [this] { tab().editor.clear_extra_cursors(); });
   // -- mouse -----------------------------------------------------------------
   // The pointer gesture commands read mouse_byte_ (set by the event
   // handler just before the keymap dispatch), so binding a click is the
   // same mechanism as binding a chord.
   add_command("mouse_click", "Place the caret at the pointer", "mouse",
-              [this] { editor_.on_click(mouse_byte_); });
+              [this] { tab().editor.on_click(mouse_byte_); });
   add_command("mouse_extend_selection", "Extend the selection to the pointer",
               "mouse",
-              [this] { editor_.on_click(mouse_byte_, /*extend=*/true); });
+              [this] { tab().editor.on_click(mouse_byte_, /*extend=*/true); });
   add_command("mouse_add_cursor", "Add a cursor at the pointer", "mouse",
-              [this] { editor_.add_cursor_at(mouse_byte_); });
+              [this] { tab().editor.add_cursor_at(mouse_byte_); });
   add_command("mouse_select_word", "Select the word at the pointer", "mouse",
-              [this] { editor_.on_double_click(mouse_byte_); });
+              [this] { tab().editor.on_double_click(mouse_byte_); });
   add_command("mouse_select_line", "Select the line at the pointer", "mouse",
-              [this] { editor_.on_triple_click(mouse_byte_); });
+              [this] { tab().editor.on_triple_click(mouse_byte_); });
   add_command("switch_back", "Return to the previous mode", "app",
               [this] { switch_state_back(); });
   // -- panel focus ------------------------------------------------------------
@@ -5895,11 +6319,11 @@ void App::setup_keymap() {
   });
   add_command("delete_to_line_end",
               "Delete to end of line (join at end of line)", "edit",
-              [this] { editor_.delete_to_line_end(); });
+              [this] { tab().editor.delete_to_line_end(); });
   add_command("delete_line", "Delete the current line", "edit",
-              [this] { editor_.delete_line(); });
+              [this] { tab().editor.delete_line(); });
   add_command("delete_word_forward", "Delete to the next word start", "edit",
-              [this] { editor_.delete_word_forward(); });
+              [this] { tab().editor.delete_word_forward(); });
 
   // -- clipboard -------------------------------------------------------------
   // The editor's registers are the paste source; the system clipboard only
@@ -5919,7 +6343,7 @@ void App::setup_keymap() {
   };
   add_command("copy_selection", "Copy the selection to the clipboard",
               "clipboard", [this, sync_clipboard] {
-                if (const auto text = editor_.yank_selection())
+                if (const auto text = tab().editor.yank_selection())
                   sync_clipboard(*text);
               });
   add_command("cut_selection", "Cut the selection to the register", "clipboard",
@@ -5928,31 +6352,31 @@ void App::setup_keymap() {
                 // into the payload store; materializing is only needed
                 // for the clipboard mirror, and only when sync is on.
                 if (clipboard_sync_) {
-                  if (const auto text = editor_.copy_selection())
+                  if (const auto text = tab().editor.copy_selection())
                     sync_clipboard(*text);
                 }
-                editor_.delete_selection();
+                tab().editor.delete_selection();
               });
   add_command("paste", "Paste the unnamed register at the caret", "clipboard",
-              [this] { editor_.paste_unnamed(); });
-  add_command("yank_line", "Copy the current line to the clipboard",
-              "clipboard",
-              [this, sync_clipboard] { sync_clipboard(editor_.yank_line()); });
+              [this] { tab().editor.paste_unnamed(); });
+  add_command(
+      "yank_line", "Copy the current line to the clipboard", "clipboard",
+      [this, sync_clipboard] { sync_clipboard(tab().editor.yank_line()); });
   add_command("paste_after",
               "Paste the unnamed register at/after the caret (line-wise below)",
-              "clipboard", [this] { editor_.paste_unnamed_after(); });
+              "clipboard", [this] { tab().editor.paste_unnamed_after(); });
   add_command("delete_selection", "Delete the selection", "edit",
-              [this] { editor_.delete_selection(); });
+              [this] { tab().editor.delete_selection(); });
   add_command("clear_selection", "Drop the selection, keep the caret", "edit",
-              [this] { editor_.clear_selection(); });
+              [this] { tab().editor.clear_selection(); });
 
   // -- history ----------------------------------------------------------------
   add_command("undo", "Undo the last edit", "history", [this] {
-    editor_.undo();
+    tab().editor.undo();
     static_cast<void>(emit_script_hook("on_undo"));
   });
   add_command("redo", "Redo the undone edit", "history", [this] {
-    editor_.redo();
+    tab().editor.redo();
     static_cast<void>(emit_script_hook("on_redo"));
   });
 
@@ -5989,10 +6413,10 @@ void App::setup_keymap() {
               [this] { request_quit(); });
   add_command(
       "quit_forget", "Quit now, discarding unsaved changes", "app", [this] {
-        if (editor_.has_pending_edit_job() || editor_.paste_active() ||
-            editor_.history_replay_active() || !paste_queue_.empty()) {
-          // the streaming edits (and a queued paste) must finish first:
-          // discarding now would strand the worker mid-write
+        if (any_tab_busy() || active_streaming_edit()) {
+          // the streaming edits, a queued paste and every tab's cut job
+          // must finish first: discarding now would strand a worker
+          // mid-write
           quit_after_save_ = true;
           quit_forget_pending_ = true;
           status_notice_ = "Finishing the edit... will quit when it drains";
@@ -6006,8 +6430,7 @@ void App::setup_keymap() {
           status_notice_ = "Saving... will quit when it finishes";
           return;
         }
-        if (auto discarded = editor_.discard_unsaved_history(); !discarded)
-          log_.warning("quit_forget: " + history::message(discarded.error()));
+        discard_all_unsaved();
         quit_requested_ = true;
       });
   // Esc's base rung: dismiss inward-out — cursors, selection, notice, a
@@ -6018,9 +6441,9 @@ void App::setup_keymap() {
   // key when no card is up.
   add_command("cancel", "Esc: clear extra cursors, selection or notice", "app",
               [this] {
-                if (editor_.clear_extra_cursors())
+                if (tab().editor.clear_extra_cursors())
                   return;
-                if (editor_.clear_selection())
+                if (tab().editor.clear_selection())
                   return;
                 if (!status_notice_.empty())
                   status_notice_.clear();
@@ -6275,12 +6698,11 @@ void App::setup_keymap() {
               [this] { move_action_selection(-1); });
   // The history card is a read-only view: one non-modal popup, no key
   // binding of its own (M-x only), so it never competes for the keyboard.
-  add_command("messages", "Messages: show the recent message history", "app",
-              [this] {
-                Messages_card card = history_card(notifications_.history());
-                open_nonmodal_popup(std::move(card.title),
-                                    std::move(card.body));
-              });
+  add_command(
+      "messages", "Messages: show the recent message history", "app", [this] {
+        Messages_card card = history_card(notifications_.history());
+        open_nonmodal_popup(std::move(card.title), std::move(card.body));
+      });
 
   // -- state skeleton: only mx is engine-owned (the echo line mechanism).
   // normal/insert/visual are PLUGIN territory — see
@@ -6689,7 +7111,7 @@ void App::cancel_pending() {
   // them first-class dispatch layers): they reset along.
   if (script_ != nullptr) {
     if (auto *modes = script_->mode_manager(); modes != nullptr)
-      for (const auto &layer : modes->mutable_mode_keymaps(doc_))
+      for (const auto &layer : modes->mutable_mode_keymaps(tab().doc))
         layer.second->reset_pending();
   }
 }
@@ -6718,14 +7140,14 @@ void App::execute(command::CommandId id) {
       (gate_cmd->name == "paste" || gate_cmd->name == "paste_after");
   // A paste during a streaming cut would read the register's unresolved
   // sentinels (nothing pasted): queue it until the job drains.
-  if (editor_.has_pending_edit_job() && paste_class) {
+  if (tab().editor.has_pending_edit_job() && paste_class) {
     for (const key::Key &k : pending_seq_)
       paste_queue_.push_back(k);
     pending_seq_.clear();
     paste_queue_.push_back(last_key_);
     return;
   }
-  if ((editor_.paste_active() || editor_.history_replay_active() ||
+  if ((tab().editor.paste_active() || tab().editor.history_replay_active() ||
        replace_all_active()) &&
       gate_cmd != nullptr && !is_paste_live_command(gate_cmd->name)) {
     for (const key::Key &k : pending_seq_)
@@ -6847,7 +7269,7 @@ void App::handle_text_input(const std::string &text) {
       st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
   switch (policy) {
   case keymap::state::Text_input_policy::insert:
-    editor_.on_text_input(text);
+    tab().editor.on_text_input(text);
     editor_view_->ensure_caret_visible();
     return;
   case keymap::state::Text_input_policy::swallow:
@@ -6884,7 +7306,8 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
       const std::size_t steps = replace_all_job_.batches;
       cancel_replace_all();
       status_notice_ = "Replace cancelled after " + std::to_string(done) +
-                       " occurrences (" + std::to_string(steps) + " undo steps)";
+                       " occurrences (" + std::to_string(steps) +
+                       " undo steps)";
     } else {
       status_notice_ = replacing ? "Replace all cancelled" : "Search cancelled";
     }
@@ -6952,8 +7375,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // editor/mode below, so typing and j/k keep working. A half-typed chord
   // keeps the pending layer: C-g must not abandon it behind the card.
   if (!popups_.empty() && !popups_.front().modal &&
-      pending_keymap() == nullptr &&
-      feed_layer(k, message_card_keymap_))
+      pending_keymap() == nullptr && feed_layer(k, message_card_keymap_))
     return;
 
   // 1. a pending sequence only continues in the keymap it started in
@@ -7052,7 +7474,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // recorded by name so a re-registration invalidates the pointer.
   if (script_ != nullptr) {
     if (auto *modes = script_->mode_manager(); modes != nullptr) {
-      for (const auto &[mode, layer] : modes->mutable_mode_keymaps(doc_)) {
+      for (const auto &[mode, layer] : modes->mutable_mode_keymaps(tab().doc)) {
         if (feed_layer(k, *layer, mode))
           return;
         // not_found: the next layer (or base) sees the key
@@ -7099,10 +7521,10 @@ bool App::service_timers() {
   // popup or the command line owns the keyboard, or a bulk paste/replace/replay
   // owns the editor (including pending line-index work).
   {
-    const bool paused = prompt_.has_value() || popup_modal_active() ||
-                        editor_.paste_active() ||
-                        editor_.has_pending_edit_job() ||
-                        editor_.history_replay_active() || replace_all_active();
+    const bool paused =
+        prompt_.has_value() || popup_modal_active() ||
+        tab().editor.paste_active() || tab().editor.has_pending_edit_job() ||
+        tab().editor.history_replay_active() || replace_all_active();
     if (notifications_.tick(std::chrono::steady_clock::now(), paused))
       dirty = true;
   }
@@ -7144,21 +7566,29 @@ bool App::service_timers() {
     service_replace_all();
     dirty = true;
   }
-  if (editor_.has_pending_edit_job()) {
-    editor_.service_pending_edits();
-    dirty = true; // the Cutting… badge advances + completion re-assembles
-    if (!editor_.has_pending_edit_job())
+  // A cut streams into its OWN tab's document: service every tab's queue,
+  // so a background tab's finished worker assembles its journal record
+  // without waiting for the user to switch back.
+  for (const auto &t : tabs_) {
+    if (!t->editor.has_pending_edit_job())
+      continue;
+    t->editor.service_pending_edits();
+    const bool done = !t->editor.has_pending_edit_job();
+    // The badge and the re-assembled record are the ACTIVE tab's to draw; a
+    // background job only needs the redraw once it drains (its toast).
+    if (t.get() == &tab() || done)
+      dirty = true;
+    if (done)
       trim_heap(); // a cut frees gigabytes of rope nodes: return the arena
   }
-  // A quit (or quit_forget) asked to wait for a streaming edit/paste:
-  // retry once everything drained.
-  if (quit_after_save_ && !save_ && !editor_.has_pending_edit_job() &&
-      !editor_.paste_active() && paste_queue_.empty()) {
+  // A quit (or quit_forget) asked to wait for a streaming edit/paste or a
+  // cut job: retry once everything drained.
+  if (quit_after_save_ && !save_ && !any_tab_busy() &&
+      !active_streaming_edit()) {
     quit_after_save_ = false;
     if (quit_forget_pending_) {
       quit_forget_pending_ = false;
-      if (auto discarded = editor_.discard_unsaved_history(); !discarded)
-        log_.warning("quit_forget: " + history::message(discarded.error()));
+      discard_all_unsaved();
       quit_requested_ = true;
     } else {
       request_quit();
@@ -7180,19 +7610,26 @@ bool App::service_timers() {
     // the "changed on disk" notice instead (the modified policy decides).
     if (watcher_->degraded() && !watch_degraded_seen_) {
       watch_degraded_seen_ = true;
-      if (!watched_path_.empty())
-        handle_watch_event({file::Watch_kind::modified, watched_path_},
-                           watch_now);
+      if (const std::string active_key = watched_path(); !active_key.empty())
+        handle_watch_event({file::Watch_kind::modified, active_key}, watch_now);
     }
     if (watch_events_due(watch_now))
       dirty = true;
   }
-  // history::now_ms (steady clock), never the SDL tick clock below
-  editor_.flush_idle_history();
+  // A latched external change on the ACTIVE tab resolves as soon as nothing
+  // works on its editor (its own save, an edit job): the switch-in, or the
+  // live event, may have found it busy. resolve_external_change keeps the
+  // latch while that lasts.
+  if (tab().external_change != Tab::External_change::none &&
+      resolve_external_change())
+    dirty = true;
+  // history::now_ms (steady clock), never the SDL tick clock below. Every
+  // tab: a background tab's open typing group must reach its WAL too.
+  for (const auto &t : tabs_)
+    t->editor.flush_idle_history();
   // One honest notice per session: the journal keeps working in memory,
   // but the disk copy stopped at the failure point.
-  if (!history_error_noted_ &&
-      (editor_.history_write_failed() || editor_.history_degraded())) {
+  if (!history_error_noted_ && any_history_broken()) {
     history_error_noted_ = true;
     log_.error("undo history write failed; continuing in memory");
     status_notice_ = "Undo history could not be saved — check disk space";
@@ -7214,8 +7651,9 @@ bool App::service_timers() {
   // the old 500 ms-without-events gate meant the index never completed on
   // a busy session and every far jump paid a synchronous full scan.
   const bool idle = pending_keymap() == nullptr && now - last_event_ms_ >= 120;
-  if (doc_.poll_background_scan(idle))
-    dirty = true;
+  for (const auto &t : tabs_)
+    if (t->doc.poll_background_scan(idle))
+      dirty = true; // a background tab's index builds while the user is away
 
   const bool want_panel = which_key_enabled_ && pending_keymap() != nullptr &&
                           now - pending_since_ >= which_key_delay_ms_;
@@ -7281,17 +7719,15 @@ void App::request_quit() {
     status_notice_ = "Saving... will quit when it finishes";
     return;
   }
-  if (editor_.has_pending_edit_job() || editor_.paste_active() ||
-      editor_.history_replay_active() || !paste_queue_.empty() ||
-      replace_all_active()) {
+  if (any_tab_busy() || active_streaming_edit() || replace_all_active()) {
     quit_after_save_ = true; // reuses the same finish-then-retry hook
     status_notice_ = "Finishing the edit... will quit when it drains";
     return;
   }
-  // data safety first: unsaved work blocks closing until saved (or
-  // explicitly discarded via quit_forget; a real Save/Discard/Cancel
+  // data safety first: unsaved work in ANY tab blocks closing until saved
+  // (or explicitly discarded via quit_forget; a real Save/Discard/Cancel
   // dialog is a later phase)
-  if (doc_dirty()) {
+  if (any_tab_dirty()) {
     status_notice_ =
         "Unsaved changes — C-x C-s saves; M-x quit_forget discards";
     return;
@@ -7302,7 +7738,7 @@ void App::request_quit() {
 bool App::doc_dirty() {
   // the raw flag says "some edit happened"; the save point says whether
   // undos walked the content back to what is on disk
-  return doc_.modified() && !editor_.at_saved_position();
+  return unsaved(tab());
 }
 
 Popup_origin popup_origin_at(Popup_anchor anchor, float win_w,
@@ -7328,8 +7764,7 @@ Popup_origin popup_origin_at(Popup_anchor anchor, float win_w,
                         std::max(kMargin, win_w - panel_w - kMargin));
 
   origin.y = kOverlayTop; // the palette's historical top offset
-  if (anchor == Popup_anchor::center ||
-      anchor == Popup_anchor::center_left ||
+  if (anchor == Popup_anchor::center || anchor == Popup_anchor::center_left ||
       anchor == Popup_anchor::center_right)
     origin.y = (content_bottom - panel_h) / 2.0f;
   else if (on_bottom)

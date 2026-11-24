@@ -102,6 +102,15 @@ public:
   Editor_view(const document::Document &doc, const editor::Editor &editor,
               editor::Viewport &viewport);
 
+  // Rebind the body to another tab's buffer: the pointers move and every
+  // per-buffer cache (wrap, caret geometry, drag state) resets, the same
+  // state a fresh view over that buffer would have — except the scroll
+  // anchor, which comes back as `scroll` (the top row when this buffer was
+  // last shown; a replaced buffer passes a fresh one). Padding and wrap
+  // rules are view configuration and survive.
+  void attach(const document::Document &doc, const editor::Editor &editor,
+              editor::Viewport &viewport, editor::Visual_row scroll = {});
+
   Widget_kind kind() const override { return Widget_kind::editor; }
   void render(render::Backend &backend, const Rect &rect,
               const Chrome &chrome) override;
@@ -135,7 +144,8 @@ public:
   std::size_t byte_at(float x, float y);
 
   void on_document_change(const document::Change &change); // wrap cache only
-  void drop_all();                                         // buffer replaced
+  // The top row shown now: what a tab switch hands back to attach().
+  editor::Visual_row scroll_anchor() const { return display_.anchor(); }
 
   void set_frame(Frame frame) { frame_ = frame; }
   // Primary caret bar after the last render; nullopt when not drawn
@@ -220,15 +230,20 @@ private:
   // the scrollbar math reads it between frames, while the Panel keeps its own
   // copy for slot queries.
   Rect rect_;
-  const document::Document &doc_;
-  const editor::Editor &editor_;
-  editor::Viewport &viewport_;
+  // Pointers, not references: one body serves every tab; attach() rebinds
+  // them on a tab switch (the wrap/anchor caches belong to the old buffer
+  // and are dropped there).
+  const document::Document *doc_ = nullptr;
+  const editor::Editor *editor_ = nullptr;
+  editor::Viewport *viewport_ = nullptr;
   editor::Display_map display_;                  // owns the anchor + wrap cache
   std::vector<editor::Visual_row> rows_scratch_; // reused per frame
 
   std::size_t rows_ = 1;
   std::vector<Search_range> search_highlights_;
-  std::size_t gutter_capacity_ = 9; // 9 -> 99 -> 999 growth, never shrinks
+  // Gutter digit capacity: grows with the buffer, never shrinks (no width
+  // jitter while typing); attach() starts the next buffer back at 9.
+  std::size_t gutter_capacity_ = 9;
   float gutter_width_ = 0.0f;
   float content_top_ = 0.0f;
   float content_bottom_ = 0.0f;

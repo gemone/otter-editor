@@ -42,7 +42,31 @@ struct Highlight {
 Editor_view::Editor_view(const document::Document &doc,
                          const editor::Editor &editor,
                          editor::Viewport &viewport)
-    : doc_(doc), editor_(editor), viewport_(viewport), display_(viewport) {}
+    : doc_(&doc), editor_(&editor), viewport_(&viewport), display_(viewport) {}
+
+void Editor_view::attach(const document::Document &doc,
+                         const editor::Editor &editor,
+                         editor::Viewport &viewport,
+                         editor::Visual_row scroll) {
+  doc_ = &doc;
+  editor_ = &editor;
+  viewport_ = &viewport;
+  // The wrap cache and the per-buffer caches belong to the old buffer; the
+  // anchor is the incoming buffer's own top row (a fresh one for a replaced
+  // buffer).
+  display_.rebind(viewport, scroll);
+  caret_line_ = kNoCaret;
+  caret_byte_ = 0;
+  caret_left_column_ = 0;
+  caret_width_ = 0.0f;
+  caret_rect_.reset();
+  caret_moved_ = false;
+  scrollbar_content_columns_ = 0;
+  dragging_axis_ = Scroll_axis::none;
+  gutter_capacity_ = 9;
+  // The viewport's first_line mirror follows the anchor.
+  sync_viewport();
+}
 
 void Editor_view::update_metrics(render::Backend &backend, const Rect &rect) {
   rect_ = rect;
@@ -51,7 +75,7 @@ void Editor_view::update_metrics(render::Backend &backend, const Rect &rect) {
   // The gutter tracks the line count's digit count and only ever grows:
   // crossing 9->10 or 99->100 widens it once, never back. Known lines only:
   // a streamed document discovers lines on demand.
-  while (doc_.known_line_count() > gutter_capacity_)
+  while (doc_->known_line_count() > gutter_capacity_)
     gutter_capacity_ *= 10;
   std::size_t digits = 1;
   for (std::size_t cap = gutter_capacity_; cap >= 10; cap /= 10)
@@ -74,12 +98,12 @@ void Editor_view::update_metrics(render::Backend &backend, const Rect &rect) {
   // and re-anchor, so the rules are pushed only when they changed.
   editor::Wrap_rules rules;
   rules.enabled = wrap_enabled_;
-  rules.columns =
-      zero > 0.0f ? static_cast<std::uint32_t>(
-                        std::max(0.0f, rect_.x + rect_.w - padding_.right -
-                                           text_left_) /
-                        zero)
-                  : 0;
+  rules.columns = zero > 0.0f
+                      ? static_cast<std::uint32_t>(
+                            std::max(0.0f, rect_.x + rect_.w - padding_.right -
+                                               text_left_) /
+                            zero)
+                      : 0;
   rules.tab_width = static_cast<std::uint8_t>(std::clamp(tab_width_, 1u, 32u));
   rules.max_bytes = editor::kMaxWrapBytes;
   rules.max_segments = 1024;
@@ -101,7 +125,7 @@ void Editor_view::update_metrics(render::Backend &backend, const Rect &rect) {
       rows_scratch_.empty()
           ? 1
           : rows_scratch_.back().line - rows_scratch_.front().line + 1;
-  viewport_.set_geometry(doc_lines);
+  viewport_->set_geometry(doc_lines);
 }
 
 void Editor_view::render(render::Backend &backend, const Rect &rect,
@@ -119,10 +143,10 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
   // otherwise lag the rect the text is drawn against.
   rect_ = rect;
   const float line_h = line_h_;
-  const editor::Cursor &cur = editor_.cursor();
-  const auto selections = editor_.selections();
+  const editor::Cursor &cur = editor_->cursor();
+  const auto selections = editor_->selections();
   const std::size_t caret_line = cur.line();
-  const std::size_t caret_byte = cur.byte_offset(doc_);
+  const std::size_t caret_byte = cur.byte_offset(*doc_);
   const std::size_t caret_in_line = byte_in_line(caret_line, caret_byte);
   const std::uint32_t caret_segment =
       display_.segment_of(caret_line, caret_in_line).value_or(0);
@@ -167,7 +191,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
   std::vector<Highlight> highlights;
   highlights.reserve(selections.size());
   for (const editor::Selection &sel : selections) {
-    const auto [first, second] = sel.range(doc_);
+    const auto [first, second] = sel.range(*doc_);
     if (second > first)
       highlights.push_back({first, second, sel.linewise});
   }
@@ -179,13 +203,13 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
   for (std::size_t i = 0; i < rows_scratch_.size(); ++i) {
     const editor::Visual_row &row = rows_scratch_[i];
     const float y = content_top_ + static_cast<float>(i) * line_h;
-    const std::size_t ls = viewport_.line_offset(row.line);
+    const std::size_t ls = viewport_->line_offset(row.line);
     const Row_span span = row_span(row);
     const std::string_view text = span.text;
     const std::size_t begin = span.begin;
     const std::size_t row_ls = ls + begin;
     const std::size_t row_le = ls + span.end;
-    const bool line_end = span.end >= viewport_.line_text(row.line).size();
+    const bool line_end = span.end >= viewport_->line_text(row.line).size();
     // Tabs never reach the font stack: the display text expands them to their
     // tab stops (blank by default, markers when configured). `lookup` maps
     // every source byte boundary to the drawn text, so selections, the caret
@@ -320,7 +344,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
     for (const editor::Selection &sel : selections) {
       const editor::Cursor &caret = sel.caret;
       const std::size_t line = caret.line();
-      const std::size_t cb = caret.byte_offset(doc_);
+      const std::size_t cb = caret.byte_offset(*doc_);
       const bool is_primary = &sel == &selections.front();
       // The primary caret's segment was already computed for the preedit row
       // above; only secondary carets need their own byte_in_line/segment_of.
@@ -348,7 +372,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       // The caret is placed against the DRAWN text: a tab occupies its whole
       // stop (or its marker cell plus filler), not one glyph.
       const bool caret_line_end =
-          span.end >= viewport_.line_text(row.line).size();
+          span.end >= viewport_->line_text(row.line).size();
       const editor::Expanded_row expanded = editor::expand_whitespace(
           row_text, caret_line_end, span.column, tab_width_, markers);
       const auto drawn_slice = [&](std::size_t from, std::size_t to) {
@@ -463,7 +487,7 @@ void Editor_view::render_overlay(render::Backend &backend) {
 
 Editor_view::Row_span
 Editor_view::row_span(const editor::Visual_row &row) const {
-  const std::string_view line = viewport_.line_text(row.line);
+  const std::string_view line = viewport_->line_text(row.line);
   std::size_t begin = std::min<std::size_t>(row.byte_begin, line.size());
   const std::size_t end = std::min<std::size_t>(row.byte_end, line.size());
   // Horizontal scroll (wrap off only): skip the first left_column columns
@@ -494,9 +518,9 @@ void Editor_view::scroll_rows(int delta) {
 }
 
 void Editor_view::center_on_caret() {
-  const editor::Cursor &caret = editor_.cursor();
+  const editor::Cursor &caret = editor_->cursor();
   const std::size_t line = caret.line();
-  const std::size_t in_line = byte_in_line(line, caret.byte_offset(doc_));
+  const std::size_t in_line = byte_in_line(line, caret.byte_offset(*doc_));
   display_.set_anchor(line, display_.segment_of(line, in_line).value_or(0));
   display_.scroll_rows(-static_cast<int>(rows_ / 2));
   clamp_last_page();
@@ -504,9 +528,9 @@ void Editor_view::center_on_caret() {
 }
 
 void Editor_view::ensure_caret_visible() {
-  const editor::Cursor &caret = editor_.cursor();
+  const editor::Cursor &caret = editor_->cursor();
   const std::size_t line = caret.line();
-  const std::size_t in_line = byte_in_line(line, caret.byte_offset(doc_));
+  const std::size_t in_line = byte_in_line(line, caret.byte_offset(*doc_));
   display_.ensure_caret_visible(line, in_line);
   sync_viewport();
 }
@@ -522,7 +546,7 @@ std::size_t Editor_view::last_visible_line() {
 
 std::size_t Editor_view::byte_in_line(std::size_t line,
                                       std::size_t absolute_byte) {
-  const std::size_t line_start = viewport_.line_offset(line);
+  const std::size_t line_start = viewport_->line_offset(line);
   return absolute_byte >= line_start ? absolute_byte - line_start : 0;
 }
 
@@ -542,7 +566,7 @@ std::size_t Editor_view::byte_at(float x, float y) {
   const editor::Visual_row &vr = rows_scratch_[index];
   const Row_span span = row_span(vr);
   const std::string_view text = span.text;
-  const bool line_end = span.end >= viewport_.line_text(vr.line).size();
+  const bool line_end = span.end >= viewport_->line_text(vr.line).size();
   const editor::Whitespace_markers markers{whitespace_.tab, whitespace_.trail,
                                            whitespace_.eol, whitespace_.space};
   const editor::Expanded_row expanded = editor::expand_whitespace(
@@ -570,24 +594,11 @@ std::size_t Editor_view::byte_at(float x, float y) {
     px -= w;
     byte = next;
   }
-  return viewport_.line_offset(vr.line) + span.begin + byte;
+  return viewport_->line_offset(vr.line) + span.begin + byte;
 }
 
 void Editor_view::on_document_change(const document::Change &change) {
   display_.on_document_change(change);
-  sync_viewport();
-}
-
-void Editor_view::drop_all() {
-  display_.drop_all();
-  caret_line_ = kNoCaret;
-  caret_byte_ = 0;
-  caret_left_column_ = 0;
-  caret_width_ = 0.0f;
-  caret_rect_.reset();
-  caret_moved_ = false;
-  scrollbar_content_columns_ = 0;
-  dragging_axis_ = Scroll_axis::none;
   sync_viewport();
 }
 
@@ -612,7 +623,7 @@ void Editor_view::set_tab_width(std::uint32_t width) {
 void Editor_view::sync_viewport() {
   // Display_map owns the anchor; Viewport::first_line stays the observable
   // mirror the rest of the App (and its tests) read.
-  viewport_.set_first_line(display_.anchor().line);
+  viewport_->set_first_line(display_.anchor().line);
 }
 
 void Editor_view::clamp_last_page() {
@@ -633,9 +644,9 @@ Scrollbar_input Editor_view::scrollbar_input(bool refresh) {
   if (refresh)
     display_.fill(rows_, rows_scratch_);
 
-  const std::size_t total = doc_.byte_length();
+  const std::size_t total = doc_->byte_length();
   const std::size_t first_line = display_.anchor().line;
-  const std::size_t first_byte = viewport_.line_offset(first_line);
+  const std::size_t first_byte = viewport_->line_offset(first_line);
   std::size_t last_byte = first_byte;
   if (!rows_scratch_.empty()) {
     const editor::Visual_row &last_row = rows_scratch_.back();
@@ -644,13 +655,13 @@ Scrollbar_input Editor_view::scrollbar_input(bool refresh) {
     // is still below the fold, so counting the line's full length would
     // overstate the page (a long single line could look fully-visible and
     // hide the bar).
-    last_byte = viewport_.line_offset(last_row.line) + last_row.byte_end;
+    last_byte = viewport_->line_offset(last_row.line) + last_row.byte_end;
     // A next line exists only after a terminator; line_exists is the cheap
     // proof, and byte_offset_of_line(last + 1) would scan to EOF (or throw)
     // on a streamed document.
-    const std::size_t line_len = viewport_.line_text(last_row.line).size();
+    const std::size_t line_len = viewport_->line_text(last_row.line).size();
     if (last_row.byte_end >= line_len &&
-        viewport_.line_exists(last_row.line + 1))
+        viewport_->line_exists(last_row.line + 1))
       ++last_byte;
   }
   const std::size_t span = last_byte > first_byte ? last_byte - first_byte : 0;
@@ -688,7 +699,7 @@ std::uint32_t Editor_view::horizontal_content() {
   std::uint32_t content = 0;
   for (const editor::Visual_row &row : rows_scratch_)
     content = std::max(
-        content, editor::line_columns(viewport_.line_text(row.line), rules));
+        content, editor::line_columns(viewport_->line_text(row.line), rules));
   return content;
 }
 
@@ -735,14 +746,14 @@ void Editor_view::scrollbar_drag(float x, float y) {
     // Fraction -> byte over the FREE byte range (everything but the final
     // page), then byte -> line -> anchor. Segment 0: a bar drag is a
     // document-level jump, not a wrap-segment one.
-    const std::size_t total = doc_.byte_length();
+    const std::size_t total = doc_->byte_length();
     const float page = std::clamp(state.input.vertical.page, 0.0f, 1.0f);
     const double byte = static_cast<double>(frac) *
                         static_cast<double>(1.0f - page) *
                         static_cast<double>(total);
     const auto target =
         std::min<std::size_t>(static_cast<std::size_t>(byte), total);
-    const std::size_t line = doc_.offset_to_line_col(target).first;
+    const std::size_t line = doc_->offset_to_line_col(target).first;
     display_.set_anchor(line, 0);
   } else {
     // Content width was cached by bar_state()'s scrollbar_input sweep.

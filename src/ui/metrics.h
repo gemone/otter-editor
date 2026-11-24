@@ -53,4 +53,11 @@ inline constexpr render::Color kPanelFocusAccent{90, 140, 220, 255};
 inline constexpr render::Color kLineNoFg{120, 120, 120, 255};
 inline constexpr render::Color kLineNoCurFg{208, 208, 208, 255};
 
+// Tab strip (stage 14 F3): the bar sits at the editor panel's top and takes
+// layout space (unlike the overlay scrollbars), so the body's origin depends
+// on kTabBarHeight staying in one place — here, with the shared chrome
+// geometry App's layout maths read. The strip's own widths, pads and colors
+// live in tab_bar.h beside the module that uses them.
+inline constexpr float kTabBarHeight = 28.0f;
+
 } // namespace otter::ui

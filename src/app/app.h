@@ -52,6 +52,7 @@
 #include "ui/focus_manager.h"
 #include "ui/layout.h"
 #include "ui/scrollbar.h"
+#include "ui/tab_bar.h"
 
 namespace otter::log {
 class Logger;
@@ -237,6 +238,13 @@ public:
   bool tab_dirty(std::size_t index) const;
   // A cut streams into the tab's document, or its save is being written.
   bool tab_busy(std::size_t index) const;
+  // The tab bar (stage 14 F3). A tab's title is the basename of its session
+  // path, "Untitled" when there is none (no Untitled-N numbering: the strip
+  // order IS the identity). tab_status_text is the status bar's passive
+  // segment for the ACTIVE tab: "<name>[ •] <i+1>/<n>" (1-based; the bullet
+  // marks unsaved bytes), pure so tests read it without a frame.
+  std::string tab_display_name(std::size_t index) const;
+  std::string tab_status_text() const;
 
   // -- tab commands (stage 14 F2) ------------------------------------------
   // What the keys and M-x run: a thin layer over the machinery above, so
@@ -1686,6 +1694,17 @@ private:
   // fresh untitled one).
   std::vector<std::unique_ptr<Tab>> tabs_;
   std::size_t active_tab_ = 0;
+  // The tab strip's layout: computed on demand — draw() and the press
+  // handler each rebuild it from tabs_ right before they use it, so no
+  // member holds frame-to-event geometry that a resize or a close landing
+  // between draw and press could make stale (a stale positional index would
+  // name a different tab). tab_bar_items() is split out because draw() needs
+  // the titles to paint; the press handler only lays out.
+  std::vector<ui::Tab_bar_item> tab_bar_items() const;
+  ui::Tab_bar_geometry tab_bar_geometry() const;
+  // The editor panel rect minus the tab strip: the one rect the body draws
+  // and maps bytes in, so render and update_metrics cannot drift.
+  ui::Rect editor_body_rect() const;
   // Closed FILE tabs in the watch_key form (load_file accepts it directly).
   // RecencyLog keeps the oldest entry first, the newest at the back, and
   // its dedupe is GLOBAL: any re-close moves the path to the newest slot,

@@ -32,6 +32,7 @@
 #include "file/watcher.h"
 #include "sdl/sdl.h"
 #include "ui/editor_view.h"
+#include "ui/tab_bar.h"
 
 using otter::app::App;
 using otter::test::push_quit_cmd;
@@ -39,6 +40,8 @@ using otter::test::read_file;
 using otter::test::run_command;
 using otter::test::text_of;
 using otter::test::write_file;
+
+namespace ui = otter::ui;
 
 namespace {
 
@@ -778,3 +781,280 @@ TEST_CASE("the card's Save on a failing write keeps the tab and offers retry") {
   }
 }
 #endif
+
+// -- stage 14 F3: the tab bar -----------------------------------------------
+
+// The app-level cases click the strip at constants: the fixtures use short
+// basenames ("tb1") so every title measures under a min tab's content width
+// and every tab lays at kTabMinWidth — 80 px with the × zone inside —
+// pinning the zones: tab i starts at 12 + 80*i, its × zone is the right
+// 18 px of that span.
+
+TEST_CASE("the tab bar lays the strip at the container's top and clamps "
+          "tab widths") {
+  const ui::Rect container{50.0f, 100.0f, 400.0f, 600.0f};
+  const ui::Tab_bar_geometry empty = ui::compute_tab_bar(container, {});
+  CHECK(empty.strip.x == 50.0f);
+  CHECK(empty.strip.y == 100.0f);
+  CHECK(empty.strip.w == 400.0f);
+  CHECK(empty.strip.h == 28.0f);
+  CHECK(empty.entries.empty());
+  CHECK_FALSE(empty.truncated);
+
+  // min clamp: a zero-width title still lays at 80 px (the × zone lives
+  // inside the tab)
+  const ui::Tab_bar_item min_item{"tb", false, false, 0.0f};
+  const ui::Tab_bar_geometry geo_min =
+      ui::compute_tab_bar(container, {min_item});
+  REQUIRE(geo_min.entries.size() == 1);
+  CHECK(geo_min.entries[0].index == 0);
+  CHECK(geo_min.entries[0].tab.x == 62.0f);    // container.x + kTabPad
+  CHECK(geo_min.entries[0].tab.w == 80.0f);    // kTabMinWidth, × inside
+  CHECK(geo_min.entries[0].close.x == 124.0f); // tab.x + 80 - 18
+  CHECK(geo_min.entries[0].close.w == 18.0f);
+  CHECK_FALSE(geo_min.truncated);
+
+  // max clamp: a 1000 px title stops at 200 px, × zone inside
+  const ui::Tab_bar_item wide_item{"tb", false, false, 1000.0f};
+  const ui::Tab_bar_geometry geo_wide =
+      ui::compute_tab_bar(container, {wide_item});
+  REQUIRE(geo_wide.entries.size() == 1);
+  CHECK(geo_wide.entries[0].tab.w == 200.0f);
+  CHECK(geo_wide.entries[0].close.x == 62.0f + 200.0f - 18.0f);
+
+  // exact boundaries: 38 px of title fills the min tab, 158 px the max —
+  // one px beyond each flips the clamp
+  const ui::Tab_bar_item at_min{"tb", false, false, 38.0f};
+  CHECK(ui::compute_tab_bar(container, {at_min}).entries[0].tab.w == 80.0f);
+  const ui::Tab_bar_item over_min{"tb", false, false, 39.0f};
+  CHECK(ui::compute_tab_bar(container, {over_min}).entries[0].tab.w == 81.0f);
+  const ui::Tab_bar_item under_max{"tb", false, false, 157.0f};
+  CHECK(ui::compute_tab_bar(container, {under_max}).entries[0].tab.w == 199.0f);
+  const ui::Tab_bar_item at_max{"tb", false, false, 158.0f};
+  CHECK(ui::compute_tab_bar(container, {at_max}).entries[0].tab.w == 200.0f);
+}
+
+TEST_CASE("the close zone is the tab's right 18 px and resolves before the "
+          "switch zone; the rest of the strip is a no-op") {
+  const ui::Rect container{0.0f, 0.0f, 400.0f, 600.0f};
+  const ui::Tab_bar_item one{"tb", false, false, 100.0f};
+  const ui::Tab_bar_geometry geo = ui::compute_tab_bar(container, {one});
+  REQUIRE(geo.entries.size() == 1);
+  // tab = {12, 0, 142, 28} (100 + 24 clamps nothing, +18 close zone)
+  CHECK(geo.entries[0].tab.w == 142.0f);
+
+  // × zone: the right 18 px of the tab, at any row of the strip
+  const auto hit_close = ui::tab_bar_hit(geo, 145.0f, 14.0f);
+  REQUIRE(hit_close.has_value());
+  CHECK(hit_close->index == 0);
+  CHECK(hit_close->close);
+  const auto hit_close_top = ui::tab_bar_hit(geo, 153.0f, 0.5f);
+  REQUIRE(hit_close_top.has_value());
+  CHECK(hit_close_top->close);
+
+  // the body of the tab: switch
+  const auto hit_switch = ui::tab_bar_hit(geo, 20.0f, 14.0f);
+  REQUIRE(hit_switch.has_value());
+  CHECK_FALSE(hit_switch->close);
+
+  // strip remainder (before the first tab), outside the strip's band and
+  // the "…" zone: nothing
+  CHECK_FALSE(ui::tab_bar_hit(geo, 5.0f, 14.0f).has_value());
+  CHECK_FALSE(ui::tab_bar_hit(geo, 145.0f, 40.0f).has_value());
+  CHECK_FALSE(ui::tab_bar_hit(geo, 145.0f, -1.0f).has_value());
+
+  // truncation: five min-width tabs on a 300 px strip → three lay (80 px
+  // each, × zone included), the rest behind the "…"
+  const ui::Rect tight{0.0f, 0.0f, 300.0f, 600.0f};
+  std::vector<ui::Tab_bar_item> five(
+      5, ui::Tab_bar_item{"tb", false, false, 0.0f});
+  const ui::Tab_bar_geometry truncated = ui::compute_tab_bar(tight, five);
+  REQUIRE(truncated.entries.size() == 3);
+  CHECK(truncated.truncated);
+  // the third tab now occupies x = [172, 252): (250, 14) is its × zone
+  const auto hit_last = ui::tab_bar_hit(truncated, 250.0f, 14.0f);
+  REQUIRE(hit_last.has_value());
+  CHECK(hit_last->index == 2);
+  CHECK(hit_last->close);
+  // behind the last laid tab — the "…" zone: the hit test answers no tab
+  CHECK_FALSE(ui::tab_bar_hit(truncated, 270.0f, 14.0f).has_value());
+
+  // an empty item list: the whole strip is a no-op
+  const ui::Tab_bar_geometry none = ui::compute_tab_bar(container, {});
+  CHECK_FALSE(ui::tab_bar_hit(none, 145.0f, 14.0f).has_value());
+}
+
+TEST_CASE("the strip lays at most 10 tabs and width truncates before the "
+          "cap") {
+  std::vector<ui::Tab_bar_item> many;
+  for (int i = 0; i < 15; ++i)
+    many.push_back({"tb", false, false, 0.0f});
+  const ui::Rect wide{0.0f, 0.0f, 1280.0f, 696.0f};
+  const ui::Tab_bar_geometry capped = ui::compute_tab_bar(wide, many);
+  CHECK(capped.entries.size() == 10);
+  CHECK(capped.entries.back().index == 9);
+  CHECK(capped.entries.back().tab.x == 12.0f + 80.0f * 9.0f);
+  CHECK(capped.truncated);
+
+  // a 300 px strip fits three of the same tabs: fit beats the cap
+  const ui::Rect narrow{0.0f, 0.0f, 300.0f, 696.0f};
+  const ui::Tab_bar_geometry fitted = ui::compute_tab_bar(narrow, many);
+  CHECK(fitted.entries.size() == 3);
+  CHECK(fitted.truncated);
+}
+
+// A deterministic stand-in for the font (output_view_test precedent):
+// width == byte length, so the truncation points are exact.
+class Byte_width_backend final : public otter::render::Backend {
+public:
+  void clear(otter::render::Color) override {}
+  void draw_rect(float, float, float, float, otter::render::Color) override {}
+  void draw_text(float, float, std::string_view,
+                 otter::render::Color) override {}
+  void present() override {}
+  float line_height() const override { return 10.0f; }
+  float text_ascent() const override { return 0.0f; }
+  float measure_text(std::string_view text) const override {
+    return static_cast<float>(text.size());
+  }
+};
+
+TEST_CASE("fit_text answers the full title when it measures in") {
+  Byte_width_backend backend; // width == bytes
+  CHECK(ui::fit_text(backend, "tb1", 100.0f) == "tb1");
+  CHECK(ui::fit_text(backend, "abcd", 4.0f) == "abcd"); // exactly full
+  CHECK(ui::fit_text(backend, "", 4.0f) == "");         // empty: nothing to fit
+}
+
+TEST_CASE("fit_text ellipsizes on a code-point boundary within the room") {
+  Byte_width_backend backend; // width == bytes
+  CHECK(ui::fit_text(backend, "abcde", 4.0f) == "a…");
+  // "äöü" is 2 bytes per char: the prefix never splits a code point, so
+  // room for only one char plus the "…" answers one char
+  CHECK(ui::fit_text(backend, "\xc3\xa4\xc3\xb6\xc3\xbc", 5.0f) == "\xc3\xa4…");
+  // three chars exactly fill room 6; a byte more forces the "…"
+  CHECK(ui::fit_text(backend, "\xc3\xa4\xc3\xb6\xc3\xbc", 6.0f) ==
+        "\xc3\xa4\xc3\xb6\xc3\xbc");
+  CHECK(ui::fit_text(backend, "\xc3\xa4\xc3\xb6\xc3\xbcx", 6.0f) ==
+        "\xc3\xa4…");
+}
+
+TEST_CASE("clicking a tab switches it; clicking × closes a clean tab") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("tb1", "alpha\n");
+  const std::string b = write_file("tb2", "beta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b)); // active 1
+  CHECK(app.tab_count() == 2);
+
+  // the switch zone of tab 0 (left of its × zone)
+  otter::sdl::push_mouse_button(40.0f, 14.0f);
+  // the × zone of (the new) tab 0: [12+80-18, 12+80)
+  otter::sdl::push_mouse_button(80.0f, 14.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.active_tab_index() == 0);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path() == b); // tb1 closed, tb2 took over
+  CHECK(text_of(app.tab_document(0)) == "beta\n");
+}
+
+TEST_CASE("clicking × on a dirty tab opens the card; a busy tab refuses "
+          "the click") {
+  REQUIRE(g_env);
+  // -- dirty: the card opens and Esc declines through the popup layer.
+  // The untitled plain-refusal path sets the notice; the card path does
+  // not, so the empty notice + surviving dirty tab pin the card.
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("tb1", "alpha\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.editor().on_text_input("X"));
+  otter::sdl::push_mouse_button(80.0f, 14.0f);   // × → the card
+  otter::sdl::push_key(otter::sdl::Key::escape); // decline through the popup
+  // The tab is still dirty after the decline: the plain quit guard would
+  // card, so leave through quit_forget (the discard idiom).
+  otter::test::push_forget();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.status_notice().empty());
+  CHECK(app.tab_count() == 1);
+  CHECK(text_of(app.document()) == "Xalpha\n"); // the tab survived, edits kept
+
+  // -- busy: the save job is in flight until the loop polls it; the close
+  // refuses card-less (the run only ends because no card ever opened — the
+  // dirty-close card would have queued the quit behind itself). The busy
+  // notice is asserted by the command-seam test; here the save completion
+  // has already replaced it by the time run() returns.
+  App app2;
+  otter::test::hide_files_panel(app2);
+  REQUIRE(app2.load_file(a));
+  REQUIRE(app2.editor().on_text_input("X"));
+  run_command(app2, "save_file"); // the job exists until the loop polls it
+  CHECK(app2.tab_busy(0));
+  otter::sdl::push_mouse_button(80.0f, 14.0f); // × while busy
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(app2.popup_count() == 0);
+  CHECK(app2.tab_count() == 1);
+  CHECK_FALSE(app2.tab_dirty(0)); // the save landed on the way out
+  CHECK(read_file(a) == "Xalpha\n");
+}
+
+TEST_CASE("clicks outside the strip never switch; the strip's remainder "
+          "consumes its press") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("tb1", "alpha\n");
+  const std::string b = write_file("tb2", "one\ntwo\nthree\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b)); // active 1
+  // Park the caret on the last line, then press the strip's remainder far
+  // right of both tabs (they end at 12 + 2*80): the press is the strip's —
+  // the pre-F3 fall-through clamped it to line 0 through byte_at — so the
+  // caret must stay parked and the tab must not switch or close.
+  run_command(app, "move_line_down");
+  run_command(app, "move_line_down");
+  REQUIRE(app.editor().cursor().line() == 2);
+  otter::sdl::push_mouse_button(1270.0f, 14.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.active_tab_index() == 1);       // no switch
+  CHECK(app.tab_count() == 2);              // no close
+  CHECK(app.editor().cursor().line() == 2); // the press never reached byte_at
+
+  // editor hidden: the strip's slot is gone; the same click does nothing
+  App app2;
+  otter::test::hide_files_panel(app2);
+  REQUIRE(app2.load_file(a));
+  REQUIRE(app2.set_panel_visible("editor", false));
+  otter::sdl::push_mouse_button(40.0f, 14.0f); // would switch tab 0
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(app2.active_tab_index() == 0);
+  CHECK(app2.tab_count() == 1);
+}
+
+TEST_CASE("tab_display_name and tab_status_text name the active buffer") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  CHECK(app.tab_display_name(0) == "Untitled");
+  CHECK(app.tab_status_text() == "Untitled 1/1");
+
+  const std::string a = write_file("tb1", "alpha\n");
+  REQUIRE(app.load_file(a));
+  CHECK(app.tab_display_name(0) == "tb1"); // basename, not the temp path
+  CHECK(app.tab_status_text() == "tb1 1/1");
+
+  REQUIRE(app.editor().on_text_input("X"));
+  CHECK(app.tab_status_text() == "tb1 • 1/1"); // the dirty bullet
+
+  const std::string b = write_file("tb2", "beta\n");
+  REQUIRE(app.load_file(b));
+  CHECK(app.tab_display_name(0) == "tb1"); // a parked tab keeps its name
+  CHECK(app.tab_status_text() == "tb2 2/2");
+}

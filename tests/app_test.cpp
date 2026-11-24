@@ -486,7 +486,7 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_wheel(-10.5f); // 10.5 units * 3 lines = 31.5 -> 31 down
-  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_mouse_button(35.0f, 73.0f);
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(app.viewport().first_line() == 31);
@@ -498,7 +498,7 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
   otter::sdl::push_wheel(-10.5f);
-  otter::sdl::push_mouse_button(2000.0f, 45.0f);
+  otter::sdl::push_mouse_button(2000.0f, 73.0f);
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(app2.editor().cursor().line() == 31);
@@ -536,9 +536,9 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   const std::size_t before = app.document().byte_length();
-  otter::sdl::push_mouse_button(35.0f, 45.0f);
-  otter::sdl::push_mouse_motion(2000.0f, 45.0f);
-  otter::sdl::push_mouse_button(35.0f, 45.0f, 1, false);
+  otter::sdl::push_mouse_button(35.0f, 73.0f);
+  otter::sdl::push_mouse_motion(2000.0f, 73.0f);
+  otter::sdl::push_mouse_button(35.0f, 73.0f, 1, false);
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(app.editor().selection_range().first == 0);
@@ -549,7 +549,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   App app2;
   otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
-  otter::sdl::push_mouse_button(2000.0f, 45.0f, 3);
+  otter::sdl::push_mouse_button(2000.0f, 73.0f, 3);
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(app2.editor().selection_range().first == 0);
@@ -559,7 +559,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   App app3;
   otter::test::hide_files_panel(app3);
   REQUIRE(app3.load_file(path));
-  otter::sdl::push_mouse_button(2000.0f, 45.0f, 2);
+  otter::sdl::push_mouse_button(2000.0f, 73.0f, 2);
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
   CHECK(app3.editor().selection_range().first == 8); // "baz"
@@ -569,7 +569,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   App app4;
   otter::test::hide_files_panel(app4);
   REQUIRE(app4.load_file(path));
-  otter::sdl::push_mouse_button(35.0f, 45.0f); // caret (0,0)
+  otter::sdl::push_mouse_button(35.0f, 73.0f); // caret (0,0)
   otter::sdl::push_key(Key::down, /*shift=*/true);
   otter::sdl::push_quit();
   REQUIRE(app4.run() == 0);
@@ -3545,7 +3545,7 @@ TEST_CASE(
   otter::test::hide_files_panel(app);
   app.set_file_tree_root(tree.root);
   REQUIRE(app.load_file(path));
-  // Park the caret off the click target: (35, 45) maps to line 0.
+  // Park the caret off the click target: (35, 73) maps to line 0.
   const auto *move = app.commands().find_by_name("move_line_down");
   REQUIRE(move != nullptr);
   REQUIRE(app.commands().execute(move->id).has_value());
@@ -3559,7 +3559,7 @@ TEST_CASE(
   CHECK(focus.focus()->id() == "files");
 
   // The focused panel owns the pointer: the press must not move the body.
-  otter::sdl::push_mouse_button(35.0f, 45.0f);
+  otter::sdl::push_mouse_button(35.0f, 73.0f);
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
@@ -3877,14 +3877,14 @@ TEST_CASE(
   // First press focuses files (no caret move), second (560 >= 256) focuses
   // the editor and places the caret exactly as a body click always has.
   otter::sdl::push_mouse_button(100.0f, 50.0f);
-  otter::sdl::push_mouse_button(560.0f, 45.0f);
+  otter::sdl::push_mouse_button(560.0f, 73.0f);
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
   auto &focus = app.focus_manager();
   REQUIRE(focus.focus() != nullptr);
   CHECK(focus.focus()->id() == "editor");
-  CHECK(app.editor().cursor().line() == 0); // y=45 maps to the first line
+  CHECK(app.editor().cursor().line() == 0); // y=73 maps to the first line
   CHECK(text_of(app.document()) == original);
   std::filesystem::remove(path);
 }

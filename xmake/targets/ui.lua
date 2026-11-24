@@ -81,6 +81,7 @@ target("ui")
     add_files("$(projectdir)/src/ui/layout.cpp",
               "$(projectdir)/src/ui/panel.cpp",
               "$(projectdir)/src/ui/scrollbar.cpp",
+              "$(projectdir)/src/ui/tab_bar.cpp",
               "$(projectdir)/src/ui/focus_manager.cpp",
               "$(projectdir)/src/ui/icons.cpp",
               "$(projectdir)/src/ui/output_view.cpp")

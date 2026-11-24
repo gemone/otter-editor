@@ -304,7 +304,11 @@ constexpr render::Color kLineNoFg = ui::kLineNoFg;
 constexpr render::Color kLineNoCurFg = ui::kLineNoCurFg;
 constexpr render::Color kStatusFg{170, 170, 170, 255};
 constexpr render::Color kSeparator = ui::kSeparator;
-constexpr render::Color kNoticeFg{230, 192, 100, 255}; // warnings, amber
+// Warnings, amber: ONE definition (ui::kTabDirtyFg, tab_bar.h) for the
+// notice lane and the tab strip's dirty marker, so the two surfaces cannot
+// drift apart. The status bar's tab segment does NOT use this colour — it
+// draws kLineNoCurFg like the mode badge.
+constexpr render::Color kNoticeFg = ui::kTabDirtyFg;
 constexpr render::Color kMessage_success{120, 200, 120, 255};
 constexpr render::Color kMessage_error{235, 120, 110, 255};
 
@@ -1613,6 +1617,54 @@ bool App::tab_dirty(std::size_t index) const {
 bool App::tab_busy(std::size_t index) const {
   const Tab &t = *tabs_.at(index);
   return t.editor.has_pending_edit_job() || save_in_flight_for(t);
+}
+
+// -- tab bar (stage 14 F3): the strip's data and the status segment --------
+
+std::string App::tab_display_name(std::size_t index) const {
+  // The session owns the naming rules (both separators, Windows
+  // non-representable names, "Untitled"); this method is a thin test seam
+  // over it. A bad index throws, same contract as tab_document.
+  return tabs_.at(index)->session.display_name();
+}
+
+std::string App::tab_status_text() const {
+  // The status bar's passive segment: "<name>[ •] <i+1>/<n>", 1-based, the
+  // bullet marking unsaved bytes. Pure over (tabs_, active_tab_), so tests
+  // assert it directly.
+  return tab_display_name(active_tab_) +
+         (tab_dirty(active_tab_) ? " • " : " ") +
+         std::to_string(active_tab_ + 1) + "/" + std::to_string(tabs_.size());
+}
+
+std::vector<ui::Tab_bar_item> App::tab_bar_items() const {
+  std::vector<ui::Tab_bar_item> items;
+  items.reserve(tabs_.size());
+  for (std::size_t i = 0; i < tabs_.size(); ++i) {
+    const Tab &t = *tabs_[i];
+    ui::Tab_bar_item item;
+    item.name = tab_display_name(i);
+    item.modified = unsaved(t);
+    item.active = i == active_tab_;
+    item.width = backend_->measure_text(item.name);
+    items.push_back(std::move(item));
+  }
+  return items;
+}
+
+ui::Tab_bar_geometry App::tab_bar_geometry() const {
+  // No member cache: the geometry is rebuilt from the live tabs_ at every
+  // use, so a resize or a close landing between draw and a press can never
+  // redirect the press to a different tab through stale rects.
+  return ui::compute_tab_bar(editor_container_->rect(), tab_bar_items());
+}
+
+ui::Rect App::editor_body_rect() const {
+  // The strip takes layout space at the panel's top; min() keeps a panel
+  // shorter than the strip from yielding a negative body height.
+  const ui::Rect &panel = editor_container_->rect();
+  const float strip = std::min(panel.h, ui::kTabBarHeight);
+  return ui::Rect{panel.x, panel.y + strip, panel.w, panel.h - strip};
 }
 
 // quit_forget quits NOW, so a dirty background tab must not be dropped
@@ -3717,12 +3769,39 @@ void App::draw() {
     if (panel == nullptr)
       continue;
     // Paint from the panel's own rect (the single geometry source), not the
-    // ordered list's copy: the two are written together in update_geometry,
-    // and the editor's byte mapping and scrollbar math read that rect anyway.
-    if (panel == editor_container_)
-      editor_view_->render(*backend_, panel->rect(), chrome, &properties);
-    else
+    // ordered list's copy: the editor's byte mapping and scrollbar math read
+    // that rect anyway. The body starts BELOW the tab strip: render and
+    // update_metrics get the same shrunk rect (editor_body_rect), so the
+    // cached row origin and the byte mapping stay one frame in step.
+    if (panel == editor_container_) {
+      editor_view_->render(*backend_, editor_body_rect(), chrome, &properties);
+    } else {
       panel->render(*backend_, panel->rect(), chrome);
+    }
+  }
+  // The tab strip paints after the panels (it covers the body's first rows)
+  // and before the seams/overlays: rebuilt from the live tabs_ every frame,
+  // the same on-demand geometry the press handler hit-tests.
+  if (editor_container_->visible()) {
+    const std::vector<ui::Tab_bar_item> items = tab_bar_items();
+    // The strip's colors resolve through the shared chrome convention —
+    // editor_view resolves its keys the same way — so a theme can override
+    // the strip; none of the keys has a default entry, so an old theme
+    // keeps today's pixels.
+    const ui::Tab_bar_palette strip_palette{
+        ui::resolve_color(&applied_theme_.styles, "tab.strip.bg", ui::kPanelBg),
+        ui::resolve_color(&applied_theme_.styles, "tab.active.bg",
+                          ui::kCurrentLineBg),
+        ui::resolve_color(&applied_theme_.styles, "panel.focus",
+                          ui::kPanelFocusAccent),
+        ui::resolve_color(&applied_theme_.styles, "tab.title", ui::kLineNoFg),
+        ui::resolve_color(&applied_theme_.styles, "tab.title.active",
+                          ui::kLineNoCurFg),
+        ui::resolve_color(&applied_theme_.styles, "message.warn", kNoticeFg),
+    };
+    ui::draw_tab_bar(*backend_,
+                     ui::compute_tab_bar(editor_container_->rect(), items),
+                     items, strip_palette);
   }
   if (search_highlights_dirty_)
     refresh_search_highlights();
@@ -3788,6 +3867,12 @@ void App::draw() {
                             (st.line_count_complete ? " lines" : "+ lines");
   float left = kMargin;
   float total_w = 0.0f;
+  // Draw one left-aligned status segment and advance past it: the built-in
+  // segments and the job badges share this spacing.
+  const auto segment = [&](std::string_view text, render::Color colour) {
+    backend_->draw_text(left, status_y, text, colour);
+    left += backend_->measure_text(text) + 24.0f;
+  };
   constexpr float kNoticePadding = 16.0f;
   // Live job progress (save, cut, replay, paste): one sampler owns the
   // strings and their order; the lane and the slot's width reservation both
@@ -3814,24 +3899,25 @@ void App::draw() {
   if (!statusline.empty()) {
     // the whole line belongs to the slot: it replaces the built-in left
     // segment and the right-aligned line count (both are in the material)
-    const float width = backend_->measure_text(statusline);
-    backend_->draw_text(kMargin, status_y, statusline, kStatusFg);
-    left = kMargin + width + 24.0f;
+    segment(statusline, kStatusFg);
     drawn_statusline_ = statusline;
   } else {
     drawn_statusline_.clear();
     const std::string pos = "Ln " + std::to_string(st.cursor_line + 1) +
                             ", Col " + std::to_string(st.cursor_char_col + 1);
-    const float pos_w = backend_->measure_text(pos);
-    backend_->draw_text(kMargin, status_y, pos, kStatusFg);
-    left = kMargin + pos_w + 24.0f;
+    segment(pos, kStatusFg);
     // mode indicator: whatever state is active names itself here — plugin
     // modes get the badge for free (nothing shows in the pure-Emacs shape)
     if (const auto *active = states_.active();
         active != nullptr && !active->display_name.empty()) {
-      backend_->draw_text(left, status_y, active->display_name, kLineNoCurFg);
-      left += backend_->measure_text(active->display_name) + 24.0f;
+      segment(active->display_name, kLineNoCurFg);
     }
+    // tab segment (stage 14 F3): the active tab's name, its dirty bullet
+    // and the 1-based position. Passive: it advances `left` like the mode
+    // badge, and the notice lane's gap math below ellipsizes around it. The
+    // Lua statusline slot owns the whole line when live (ruling 9), so the
+    // built-in segment is drawn only in this branch.
+    segment(tab_status_text(), kLineNoCurFg);
     total_w = backend_->measure_text(total);
     backend_->draw_text(window_width - kMargin - total_w, status_y, total,
                         kStatusFg);
@@ -3839,10 +3925,8 @@ void App::draw() {
   // The job badges, in the sampler's order (save, cut, replay, paste): a
   // background save owns no dialog, a huge cut/delete streams through the
   // same slot, and a replay names its direction.
-  for (const std::string &badge : badges) {
-    backend_->draw_text(left, status_y, badge, progress_fg);
-    left += backend_->measure_text(badge) + 24.0f;
-  }
+  for (const std::string &badge : badges)
+    segment(badge, progress_fg);
   // The message lane: a toast (one-off event, with its severity marker and
   // dedup count) owns the free span while it is visible; otherwise the live
   // status text draws there. Both are ellipsized instead of colliding with
@@ -5850,6 +5934,31 @@ void App::handle_event(const sdl::Event &event) {
     // (scrollbar, byte mapping, pseudo-key dispatch).
     focus_manager_.set_focus(editor_container_->id());
 
+    // The tab strip owns the panel's top kTabBarHeight px; hit-test it
+    // before the scrollbars and the caret mapping so a click on chrome
+    // never reaches byte_at. The geometry is rebuilt HERE from the live
+    // tabs_, not read back from the last draw: a resize or a close landing
+    // between draw and press cannot redirect the click to another tab.
+    if (editor_container_->visible()) {
+      const ui::Tab_bar_geometry geo = tab_bar_geometry();
+      if (geo.strip.contains(event.mouse_x, event.mouse_y)) {
+        // A press inside the strip's band is the strip's — a tab hit acts,
+        // the remainder (the "…" zone included) is a deliberate no-op, and
+        // either way the press is consumed: it never falls through to the
+        // caret mapping.
+        if (const std::optional<ui::Tab_bar_hit> hit =
+                ui::tab_bar_hit(geo, event.mouse_x, event.mouse_y)) {
+          if (echo_active())
+            switch_state_back();
+          if (hit->close)
+            static_cast<void>(close_tab(hit->index));
+          else
+            static_cast<void>(switch_tab(hit->index));
+        }
+        return;
+      }
+    }
+
     // Overlay scrollbars are hit-tested FIRST: a bar click dispatches the
     // bar's pseudo key instead of <mouse-left>, so the pointer bindings
     // never see it. The keymap stays the single dispatch path.
@@ -6140,9 +6249,11 @@ void App::update_geometry() {
   // keeps only the text origin its floating overlays align to. A hidden
   // editor has an empty rect — measuring it would derive overlays and byte
   // mapping from a zero-sized body, so leave the last visible metrics in
-  // place and let the next visible pass refresh them.
+  // place and let the next visible pass refresh them. The rect is the same
+  // shrunk one draw() renders with, so the byte mapping and the painted
+  // origin cannot disagree about the strip offset.
   if (!editor_container_->rect().empty())
-    editor_view_->update_metrics(*backend_, editor_container_->rect());
+    editor_view_->update_metrics(*backend_, editor_body_rect());
   // The sidebar derives its row count from the same rect pass; a resize is
   // what re-reveals the selection (wheel scrolling must survive redraws).
   if (file_tree_view_ != nullptr && !file_tree_container_->rect().empty())

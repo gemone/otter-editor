@@ -45,8 +45,10 @@ otter.plugin = {}
 otter.properties = {}
 otter.rules = {}
 otter.search = {}
+otter.session = {}
 otter.slot = {}
 otter.state = {}
+otter.tab = {}
 otter.time = {}
 otter.ts = {}
 otter.workspace = {}
@@ -345,6 +347,116 @@ function otter.workspace.set_root(dir) end
 ---Open the workspace chooser (Enter browses, Ctrl-Enter commits).
 ---@return boolean
 function otter.workspace.switch() end
+
+-- otter.tab: the open-buffer tab list. Indices are 0-based everywhere
+-- (they are the App indices switch_to takes), while the caret fields in
+-- the info rows are 1-based like the status bar. Misuse keeps the
+-- workspace value contract: false / "" / an empty table plus one warning,
+-- never a Lua error.
+---@class otter.tab.info
+---@field index integer 0-based tab position
+---@field path string "" for an untitled tab
+---@field name string built-in title (the session's display name)
+---@field modified boolean unsaved bytes on the buffer
+---@field language string syntax id for the path ("" untitled/unknown)
+---@field cursor_line integer 1-based line
+---@field cursor_col integer 1-based character column
+---@field is_active boolean
+---@field is_untitled boolean
+
+---The number of open tabs (0 without an editor session).
+---@return integer
+function otter.tab.count() end
+
+---The active tab's 0-based index (0 without an editor session).
+---@return integer
+function otter.tab.active_index() end
+
+---The active tab's info row (an empty table without an editor session).
+---@return otter.tab.info
+function otter.tab.active() end
+
+---Every open tab's info row, in bar order (an empty table without an
+---editor session).
+---@return otter.tab.info[]
+function otter.tab.list() end
+
+---Switch to tab `index` (0-based); false for an out-of-range,
+---already-active index or a streaming edit on the active tab.
+---@param index number
+---@return boolean
+function otter.tab.switch_to(index) end
+
+---Cycle forward (wrapping); false on a single tab.
+---@return boolean
+function otter.tab.switch_next() end
+
+---Cycle backward (wrapping); false on a single tab.
+---@return boolean
+function otter.tab.switch_prev() end
+
+---Open-or-switch `path` (relative to the file-tree root, like
+---otter.filetree.open); false when the file cannot be opened.
+---@param path string
+---@return boolean
+function otter.tab.open(path) end
+
+---A fresh untitled tab (refused mid-streaming-edit with a notice).
+---@return boolean
+function otter.tab.new_untitled() end
+
+---Close tab `index` (nil = the active tab); a dirty tab opens the
+---Save/Don't save/Cancel card and the binding reports false.
+---@param index number|nil
+---@return boolean
+function otter.tab.close(index) end
+
+---Close every tab (bounded by the list at entry); false at the first
+---refusal — a dirty tab opens one card and ends the loop. The list never
+---empties: the last close swaps in a fresh untitled tab.
+---@return boolean
+function otter.tab.close_all() end
+
+---Reopen the most recently closed tab; false when nothing to reopen or
+---the open refused.
+---@return boolean
+function otter.tab.reopen() end
+
+-- The tab/session hooks (otter.event.on / otter.hook.add). on_tab_switched
+-- carries the 0-based (old_index, new_index) — a plugin re-switches with
+-- otter.tab.switch_to(new_index); indices, not paths. on_before_tab_close
+-- may veto by returning boolean false; the closed hook fires per the
+-- contract "after the confirmation, before the actual close" — the tab is
+-- still listed, its doc still answers, and closing it again inside the
+-- hook is refused.
+--   on_tab_opened(path)        path is "" for a fresh untitled tab
+--   on_tab_switched(old_index, new_index)
+--   on_before_tab_close(path)  return false to veto
+--   on_tab_closed(path)        "" for an untitled tab
+--   on_session_saved(path)     the session file's path
+--   on_session_restored(count) the tab list a handler will see
+
+-- otter.session: the per-workspace session file. save/restore drive the
+-- same bodies as the C++ seams; restore suppresses the per-tab opened
+-- hooks exactly like the startup restore.
+---Save the session file now; false on I/O failure or the OTTER_NO_SESSION
+---gate.
+---@return boolean
+function otter.session.save() end
+
+---Restore from the session file (the startup restore's body); false when
+---nothing was restored (the gate, a missing or corrupt file, or no row
+---produced a tab).
+---@return boolean
+function otter.session.restore() end
+
+---Remove this workspace's session file; true when it is gone.
+---@return boolean
+function otter.session.clear() end
+
+---The session file's path ("" when no usable config dir).
+---@return string
+function otter.session.path() end
 
 -- otter.filetree: the sidebar's root, selection, navigation and icons.
 -- Every path argument is relative to the tree root (set_root's own path is
@@ -872,7 +984,13 @@ function otter.rules.disable(name) end
 function otter.rules.list() end
 
 -- otter.slot: the editor ask-points (ruling 13): indent.compute,
--- format.before_save, statusline.render, hover.content.
+-- format.before_save, statusline.render, hover.content, tabbar.render.
+-- tabbar.render(info: otter.tab.info, index: integer) -> string?: called
+-- per visible tab per bar rebuild; a non-empty string answer replaces
+-- ONLY the built-in label text (the bar re-measures the width from the
+-- final text, so the x zone, the ellipsis and the click zones stay
+-- aligned), ""/nil/an error keeps it. The info table is the same row
+-- shape otter.tab.list() carries — one App producer (§5.2/§7).
 
 ---@param name string
 ---@param fn function

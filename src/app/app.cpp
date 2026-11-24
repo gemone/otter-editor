@@ -53,6 +53,21 @@ namespace {
 std::string action_row_text(std::string_view tag, std::string_view label) {
   return "[" + std::string(tag) + "] " + std::string(label);
 }
+
+// Fire one hook along the focused document's canonical mode stack through
+// the engine's emit_hook. One variadic template, not per-shape member
+// overloads: the tab/session stage alone emits four argument shapes
+// (none / one string / two indices / one count), and every shape wants
+// the SAME null-safe, false-stops semantics — a new shape never needs a
+// new overload.
+template <class... Args>
+bool emit_script_hook(App &app, std::string_view name, Args &&...args) {
+  if (app.script() == nullptr)
+    return false;
+  const std::vector<std::string> stack = app.script()->focused_mode_stack();
+  return app.script()->emit_hook(name, std::span<const std::string>(stack),
+                                 std::forward<Args>(args)...);
+}
 } // namespace
 
 std::string popup_action_row(std::size_t slot, std::string_view label) {
@@ -1175,6 +1190,14 @@ bool App::open_tab(const std::string &path) {
   }
   tab().session = std::move(session);
   finish_buffer_swap(path, std::move(content), std::move(mapped));
+  // The opened hook fires only when a NEW tab was appended — a
+  // placeholder-replacement (the startup seed) reuses the existing slot,
+  // so nothing "opened" — and never while the session restore replays its
+  // open pass (on_session_restored covers the batch; without the gate the
+  // every-tab hooks would fire during startup, before any handler could
+  // have registered).
+  if (!placeholder && !restoring_session_)
+    static_cast<void>(emit_script_hook(*this, "on_tab_opened", path));
   return true;
 }
 
@@ -1266,8 +1289,8 @@ void App::finish_buffer_swap(
     script_->set_focused_doc(&t.doc);
     // (B2) The open/load hooks (path argument), after the engine's own
     // open flow (mode selection, `for` triggers) — the task's order.
-    static_cast<void>(emit_script_hook("on_open", path));
-    static_cast<void>(emit_script_hook("on_load", path));
+    static_cast<void>(emit_script_hook(*this, "on_open", path));
+    static_cast<void>(emit_script_hook(*this, "on_load", path));
   }
   status_notice_.clear();
   history_error_noted_ = false; // a new buffer, a new journal
@@ -1324,6 +1347,9 @@ void App::open_syntax_for(Tab &t) {
 
 Tab &App::append_tab() {
   tabs_.push_back(std::make_unique<Tab>());
+  // The monotonic identity the veto ask's re-validation re-locates by
+  // (see Tab::id — pointer identity breaks on allocator reuse).
+  tabs_.back()->id = ++next_tab_id_;
   active_tab_ = tabs_.size() - 1;
   wire_tab(tab());
   return tab();
@@ -1390,7 +1416,16 @@ bool App::switch_tab(std::size_t index) {
     return false;
   }
   park_active_tab();
+  const std::size_t old_index = active_tab_;
   activate_tab(index);
+  // The switched hook fires at the END of switch_tab only — never from
+  // activate_tab, whose callers include the close path (a close that
+  // activates a neighbour is a closure, not a switch) and the session
+  // restore's activation remap. The args are the 0-based indices, per the
+  // documented contract: a plugin re-switches with
+  // otter.tab.switch_to(new_index), which speaks indices, not paths.
+  static_cast<void>(
+      emit_script_hook(*this, "on_tab_switched", old_index, index));
   return true;
 }
 
@@ -1428,7 +1463,6 @@ void App::open_fresh_tab() {
 bool App::close_tab(std::size_t index) {
   if (index >= tabs_.size())
     return false;
-  Tab &t = *tabs_[index];
   // Busy BEFORE dirty: the card must not offer Save on a tab whose cut job
   // or save has to finish anyway (the answer could land long after the
   // press — busy wins over the card), and a queued retry-save on the same
@@ -1437,6 +1471,55 @@ bool App::close_tab(std::size_t index) {
     status_notice_ = kBusy_close_notice;
     return false;
   }
+  // The target's identity for the post-ask re-validation: the monotonic
+  // tab id, captured BEFORE the ask. The ask runs Lua synchronously, so
+  // nothing about the frame is trustworthy when it returns — and pointer
+  // identity is unsound across an erase+append inside one ask (the fresh
+  // untitled replacement can land at the recycled address, where a
+  // pointer match would close the WRONG tab; the re-entrancy test caught
+  // exactly that).
+  const std::uint64_t target_id = tabs_[index]->id;
+  // The script veto sits AFTER busy so a veto can never mask a mechanical
+  // refusal, and BEFORE the unsaved check/card so the user never answers a
+  // close a script will refuse anyway. Card-confirmed closes do not pass
+  // here again (they reach teardown_tab directly), so a veto can never
+  // override a decision the user already made; teardown_tab must not fire
+  // the ask either (a double ask would put the veto after the user's
+  // answer).
+  if (!tab_close_ask_active_) {
+    tab_close_ask_active_ = true;
+    // emit_script_hook answers TRUE on a boolean-false stop (the veto).
+    const bool vetoed =
+        emit_script_hook(*this, "on_before_tab_close", tab_path(index));
+    tab_close_ask_active_ = false;
+    if (vetoed) {
+      status_notice_ = "A script blocked closing this tab";
+      return false;
+    }
+    // Re-validate frame safety (the ask flag suppresses nested ASKS only):
+    // the ask ran Lua, and a handler may have closed tabs through
+    // otter.tab.close — THIS one (the nested close completed the whole
+    // teardown while this frame still runs; continuing would operate on a
+    // dead tab and tear it down twice) or a lower-indexed one (index now
+    // names a different tab). Re-locate the target BY ID and run every
+    // remaining step on the fresh index; if the id is gone, the nested
+    // close already handled it — return false quietly (nothing refused;
+    // the close simply happened inside the hook).
+    std::optional<std::size_t> fresh;
+    for (std::size_t i = 0; i < tabs_.size(); ++i)
+      if (tabs_[i]->id == target_id)
+        fresh = i;
+    if (!fresh)
+      return false;
+    index = *fresh;
+  }
+  // The on_tab_closed re-entry latch (see tab_closing_): a handler closing
+  // the already-closing tab inside the closed hook would recurse
+  // teardown → hook → teardown forever. Refused quietly; a handler closing
+  // a DIFFERENT tab still nests cleanly.
+  if (tab_closing_ == tabs_[index].get())
+    return false;
+  Tab &t = *tabs_[index];
   if (unsaved(t)) {
     // An untitled dirty tab has no file to save onto (the card's Save would
     // have nothing to write; the save-as flow is a deliberate scope cut),
@@ -1469,6 +1552,13 @@ void App::close_document(document::Document &doc) {
 // still alive.
 bool App::teardown_tab(std::size_t index) {
   Tab &t = *tabs_[index];
+  // The dying tab's identity for the post-hook re-location (same shape as
+  // close_tab's post-ask re-validation): the hook runs Lua while this tab
+  // is still listed, so a handler can close a LOWER-indexed tab through
+  // otter.tab.close and shift the erase index onto a neighbour (or past
+  // the end). Id, not pointer — the erase+append in a nested teardown can
+  // recycle the address (see Tab::id).
+  const std::uint64_t dying_id = t.id;
   if (t.session.has_path()) {
     // The watch_key form doubles as the reopen entry: absolute +
     // lexically_normal is exactly what load_file accepts. RecencyLog's
@@ -1480,6 +1570,24 @@ bool App::teardown_tab(std::size_t index) {
       recently_closed_.touch(key);
     unwatch_key(key);
   }
+  // The closed hook fires here — per the hook contract ("after the
+  // confirmation, before the actual close") the tab is still listed and
+  // its doc still answers, so a handler sees the full tab. Handlers that
+  // close the dying tab again are refused by close_tab's tab_closing_
+  // latch (same-tab re-entry would recurse teardown → hook → teardown).
+  tab_closing_ = &t;
+  static_cast<void>(emit_script_hook(*this, "on_tab_closed", tab_path(index)));
+  tab_closing_ = nullptr;
+  // Re-locate after the hook ran Lua (see dying_id). The latch guarantees
+  // the dying tab itself survived, so the id is always found — the guard
+  // keeps a future path that can break that invariant from erasing blind.
+  std::optional<std::size_t> erase_at;
+  for (std::size_t i = 0; i < tabs_.size(); ++i)
+    if (tabs_[i]->id == dying_id)
+      erase_at = i;
+  if (!erase_at)
+    return false; // unreachable while the latch holds; refuse defensively
+  index = *erase_at;
   // Buffer-identity teardown BEFORE the tab's objects die (see
   // close_document).
   close_document(t.doc);
@@ -1504,6 +1612,10 @@ bool App::teardown_tab(std::size_t index) {
   // close and a crash, and the next launch would otherwise reopen the tab
   // the user just closed.
   save_session();
+  // One closed hook for every close path: the direct seam, the card's
+  // Don't save, and the card's Save (whose completion reaches here from
+  // service_save). The hook itself fired above, before the tab's
+  // resources died.
   return true;
 }
 
@@ -1599,11 +1711,15 @@ void App::tab_prev() {
       switch_tab((active_tab_ + tabs_.size() - 1) % tabs_.size()));
 }
 
-void App::tab_new() {
+bool App::tab_new() {
   if (refuse_if_streaming())
-    return;
+    return false;
   park_active_tab();
   open_fresh_tab();
+  // A fresh untitled tab "opened" too: the empty path is the untitled
+  // spelling the bindings and the label slot already use.
+  static_cast<void>(emit_script_hook(*this, "on_tab_opened", std::string{}));
+  return true;
 }
 
 void App::tab_close() { static_cast<void>(close_tab(active_tab_)); }
@@ -1649,6 +1765,18 @@ bool App::tab_busy(std::size_t index) const {
   return t.editor.has_pending_edit_job() || save_in_flight_for(t);
 }
 
+std::string App::tab_path(std::size_t index) const {
+  const Tab &t = *tabs_.at(index);
+  return t.session.has_path() ? t.session.path() : std::string{};
+}
+
+std::pair<std::size_t, std::size_t> App::tab_cursor(std::size_t index) const {
+  // 1-based for the Lua info rows (the doc methods count from 0, but the
+  // info surface spells caret positions 1-based like the status bar).
+  const editor::Cursor &caret = tabs_.at(index)->editor.cursor();
+  return {caret.line() + 1, caret.char_col() + 1};
+}
+
 // -- tab bar (stage 14 F3): the strip's data and the status segment --------
 
 std::string App::tab_display_name(std::size_t index) const {
@@ -1668,18 +1796,91 @@ std::string App::tab_status_text() const {
 }
 
 std::vector<ui::Tab_bar_item> App::tab_bar_items() const {
+  // Snapshot the iteration bound at loop start: the per-tab ask runs Lua
+  // (up to the frame budget each), and a handler may open/close tabs
+  // mid-loop — a re-read tabs_.size() could shrink under the loop (an
+  // index past the live size is UB), and a shifted list would silently
+  // retarget the item at a different tab. The live size is re-checked per
+  // iteration; the loop stops rather than read past the snapshot.
+  const std::size_t count = tabs_.size();
   std::vector<ui::Tab_bar_item> items;
-  items.reserve(tabs_.size());
-  for (std::size_t i = 0; i < tabs_.size(); ++i) {
+  items.reserve(count);
+  // No-slot fast path: one name-only registry scan per rebuild — the
+  // common case (nothing registered tabbar.render) costs zero Lua work
+  // per frame; before this, the loop entered Lua up to kTabMaxVisible
+  // times per frame just to receive empty answers back.
+  const bool ask_labels =
+      script_ != nullptr && script_->has_slot("tabbar.render");
+  // One focused-mode-stack copy per rebuild, not per tab (the ask walks
+  // it; copying inside label_for would be one vector copy per visible
+  // tab per frame).
+  const std::vector<std::string> mode_stack =
+      ask_labels ? script_->focused_mode_stack() : std::vector<std::string>{};
+  // One frame-wide memory-guard scope for the whole ask loop (see
+  // MemoryGuard::begin_frame): the worst case is ONE 20 ms stall per
+  // rebuild instead of kTabMaxVisible × 20 ms.
+  if (ask_labels)
+    script_->memory_guard().begin_frame(script::MemoryGuard::kTabBarTimeout);
+  for (std::size_t i = 0; i < count; ++i) {
+    // A mid-ask close shrank the live list under the snapshot: stop
+    // rather than index past it.
+    if (i >= tabs_.size())
+      break;
     const Tab &t = *tabs_[i];
     ui::Tab_bar_item item;
     item.name = tab_display_name(i);
     item.modified = unsaved(t);
     item.active = i == active_tab_;
+    // tabbar.render replaces the per-tab LABEL TEXT only; the bar's
+    // chrome (palette, the x zone, the bullet, click zones, truncation)
+    // stays built-in. The ask rides here — not draw — so the press path
+    // and the paint can never disagree about a label; a non-empty answer
+    // is re-measured from the FINAL text so the x zone and the ellipsis
+    // stay aligned. Capped at the kTabMaxVisible tabs the strip can lay:
+    // items behind the "…" never paint a title, so asking the slot for
+    // them would be per-frame cost for nothing. Once the frame budget is
+    // spent, the remaining tabs keep their built-in titles.
+    if (ask_labels && i < ui::kTabMaxVisible &&
+        !script_->memory_guard().frame_exhausted())
+      label_for(i, item, mode_stack);
     item.width = backend_->measure_text(item.name);
     items.push_back(std::move(item));
   }
+  if (ask_labels)
+    script_->memory_guard().end_frame();
   return items;
+}
+
+// The one tab-strip row (spec §5.2/§7): built fresh from tabs_ at every
+// use and feeding BOTH surfaces — the Lua info rows (the binder converts
+// it into the table) and the tabbar.render ask's tab_info — so the two
+// shapes cannot drift. The label ask's material is the list row itself.
+script::Tabbar_material App::tabbar_material(std::size_t index) const {
+  script::Tabbar_material row;
+  row.index = index;
+  row.path = tab_path(index);
+  row.name = tab_display_name(index);
+  row.modified = tab_dirty(index);
+  row.language = std::string(syntax::language_for_path(row.path));
+  const auto [line, col] = tab_cursor(index);
+  row.cursor_line = line;
+  row.cursor_col = col;
+  row.is_active = index == active_tab_;
+  row.is_untitled = row.path.empty();
+  return row;
+}
+
+// One tabbar.render ask, flattened out of tab_bar_items' loop: builds the
+// 9-field row via tabbar_material and replaces item.name ONLY on a
+// non-empty answer (the caller re-measures the width from the final
+// text). The caller owns the slot check, the frame budget scope and the
+// live-size re-check — label_for assumes all three.
+void App::label_for(std::size_t index, ui::Tab_bar_item &item,
+                    const std::vector<std::string> &mode_stack) const {
+  script::Tabbar_material material = tabbar_material(index);
+  if (std::string label = script_->tabbar_text(material, mode_stack);
+      !label.empty())
+    item.name = std::move(label);
 }
 
 ui::Tab_bar_geometry App::tab_bar_geometry() const {
@@ -3154,7 +3355,7 @@ bool App::start_save(const std::string &path, bool save_as) {
   // (B2) The veto hook: any callback returning boolean false abandons
   // this save with a status notice — the write (and the typing-run seal
   // below it) never happens.
-  if (emit_script_hook("on_before_save", path)) {
+  if (emit_script_hook(*this, "on_before_save", path)) {
     status_notice_ = "save canceled by hook";
     return false;
   }
@@ -3453,8 +3654,8 @@ bool App::service_save() {
     // history anchor settled — save and save-as both pass here. They fire
     // for a background owner too (the file WAS saved): the hooks get the
     // path, while otter.buffer still names the ACTIVE tab.
-    static_cast<void>(emit_script_hook("on_save", path));
-    static_cast<void>(emit_script_hook("on_after_save", path));
+    static_cast<void>(emit_script_hook(*this, "on_save", path));
+    static_cast<void>(emit_script_hook(*this, "on_after_save", path));
     debug_memory_dump("save");
     trim_heap();
   }
@@ -3588,7 +3789,7 @@ void App::apply_theme() {
   // (B2) The theme hook: after the style table rebuilt. Null-safe — the
   // constructor's first application has no engine yet, so Lua hears the
   // startup theme through run()'s post-load_all re-application.
-  static_cast<void>(emit_script_hook("on_theme_changed"));
+  static_cast<void>(emit_script_hook(*this, "on_theme_changed"));
 }
 
 void App::arm_swallow(const key::Key &k) {
@@ -4062,20 +4263,6 @@ void App::draw() {
 void App::queue_script_hook(std::string_view name) {
   if (script_ != nullptr)
     script_->hooks().queue(name);
-}
-
-bool App::emit_script_hook(std::string_view name) {
-  if (script_ == nullptr)
-    return false;
-  const std::vector<std::string> stack = script_->focused_mode_stack();
-  return script_->emit_hook(name, std::span<const std::string>(stack));
-}
-
-bool App::emit_script_hook(std::string_view name, const std::string &arg) {
-  if (script_ == nullptr)
-    return false;
-  const std::vector<std::string> stack = script_->focused_mode_stack();
-  return script_->emit_hook(name, std::span<const std::string>(stack), arg);
 }
 
 // -- floating panels ---------------------------------------------------------
@@ -5244,7 +5431,14 @@ void App::load_linear_history() {
 bool App::save_session() {
   if (!session_enabled_)
     return false;
-  return write_session_file(history::now_ms());
+  const bool written = write_session_file(history::now_ms());
+  // The saved hook rides the IMMEDIATE saves only: the service tick's
+  // throttled flush calls write_session_file silently, so a one-second
+  // save does not run scripts once per flush.
+  if (written)
+    static_cast<void>(
+        emit_script_hook(*this, "on_session_saved", session_file_path()));
+  return written;
 }
 
 // The one write body. `now_ms` is both the throttle's commit stamp and the
@@ -5306,20 +5500,22 @@ bool App::write_session_file(std::uint64_t now_ms) {
 // survives an earlier application — apply only after all opens have run.
 // Restore is called from main() right after construction (why not the
 // constructor: see the constructor comment); missing files are skipped
-// (with a log); per-tab values are clamped, never trusted.
-void App::restore_session() {
+// (with a log); per-tab values are clamped, never trusted. Returns the
+// restored tab count (0 on every early return and when no row produced a
+// tab — see app.h).
+std::size_t App::restore_session() {
   if (!session_enabled_)
-    return;
+    return 0;
   const std::string file = session_file_path();
   if (file.empty())
-    return;
+    return 0;
   auto text = file::read_all(file);
   if (!text)
-    return; // no session yet: a quiet fresh start
+    return 0; // no session yet: a quiet fresh start
   const auto data = parse_session(*text);
   if (!data) {
     log_.warning("session: corrupt or truncated; starting fresh");
-    return;
+    return 0;
   }
   // Pass 1. stored row index -> position in tabs_, recorded per PATH row;
   // an untitled row (hand-edited or older files may carry them) appends a
@@ -5347,7 +5543,7 @@ void App::restore_session() {
   }
   restoring_session_ = false;
   if (opened.empty() && untitled_rows.empty())
-    return; // nothing restored: the constructor's untitled placeholder stands
+    return 0; // nothing restored: the constructor's untitled placeholder stands
   // Pass 2. Byte authority: line/char_col are informational. The clamp IS
   // the guard for a file truncated since the save ...
   for (const auto [stored, position] : opened) {
@@ -5411,6 +5607,14 @@ void App::restore_session() {
   // open path; clear it so the first service tick does not rewrite what
   // was just read (a redundant write ~1 s after every startup).
   session_throttle_ = {};
+  // The restored hook lands once, after the final active tab is in place —
+  // the count it reports is the tab list a handler will see.
+  static_cast<void>(
+      emit_script_hook(*this, "on_session_restored", tabs_.size()));
+  // The restored count: every session row that produced a tab (path rows
+  // via open_tab, untitled rows via a fresh tab) — what otter.session.
+  // restore's `restored > 0` reports on.
+  return opened.size() + untitled_rows.size();
 }
 // A named seam rather than a bare flag write at every call site: the
 // per-tab state stage (F5) hooks the same dirty mark, so each site stays
@@ -5430,6 +5634,21 @@ std::string App::session_file_path() const {
   // workspace_start() falls back to the cwd when the constructor left the
   // workspace unset, so the key is never an accidental empty string.
   return session_file_for_root(path_string(workspace_start()).value_or(""));
+}
+
+bool App::clear_session() {
+  // Gated like every session entry point: with the feature off there is
+  // no file anywhere, so there is nothing to clear and nothing to report.
+  if (!session_enabled_)
+    return false;
+  const std::string file = session_file_path();
+  if (file.empty())
+    return false;
+  std::error_code ec;
+  std::filesystem::remove(file, ec);
+  // "Gone" includes "never existed": remove() of a missing file is not an
+  // error, and the caller only needs the post-condition.
+  return !ec;
 }
 
 std::string App::canon_path_or_same(const std::string &path) {
@@ -6174,6 +6393,10 @@ void App::handle_event(const sdl::Event &event) {
     // tabs_, not read back from the last draw: a resize or a close landing
     // between draw and press cannot redirect the click to another tab.
     if (editor_container_->visible()) {
+      // A tabbar.render handler running inside the geometry rebuild can
+      // open or close tabs mid-ask; a hit computed against that snapshot
+      // would target a shifted list, so a live-size change voids the click.
+      const std::size_t listed = tabs_.size();
       const ui::Tab_bar_geometry geo = tab_bar_geometry();
       if (geo.strip.contains(event.mouse_x, event.mouse_y)) {
         // A press inside the strip's band is the strip's — a tab hit acts,
@@ -6184,6 +6407,9 @@ void App::handle_event(const sdl::Event &event) {
                 ui::tab_bar_hit(geo, event.mouse_x, event.mouse_y)) {
           if (echo_active())
             switch_state_back();
+          if (tabs_.size() != listed) {
+            return; // the rebuild mutated the list; the hit is ambiguous
+          }
           if (hit->close)
             static_cast<void>(close_tab(hit->index));
           else
@@ -6946,11 +7172,11 @@ void App::setup_keymap() {
   // -- history ----------------------------------------------------------------
   add_command("undo", "Undo the last edit", "history", [this] {
     tab().editor.undo();
-    static_cast<void>(emit_script_hook("on_undo"));
+    static_cast<void>(emit_script_hook(*this, "on_undo"));
   });
   add_command("redo", "Redo the undone edit", "history", [this] {
     tab().editor.redo();
-    static_cast<void>(emit_script_hook("on_redo"));
+    static_cast<void>(emit_script_hook(*this, "on_redo"));
   });
 
   // -- files ------------------------------------------------------------------
@@ -7962,7 +8188,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
 
   // (B2) The on_key_press hook: any callback returning boolean false
   // swallows the key — it reaches no layer, no policy and no hook.
-  if (emit_script_hook("on_key_press"))
+  if (emit_script_hook(*this, "on_key_press"))
     return;
 
   // The live modal action card's declared keys run their row. This sits
@@ -8113,7 +8339,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // a printable under a swallow state — is unhandled; the hook fires (it
   // never stops the chain; nothing follows it anyway).
   if (!text_producing(k) || !text_would_insert())
-    static_cast<void>(emit_script_hook("on_key_unhandled"));
+    static_cast<void>(emit_script_hook(*this, "on_key_unhandled"));
 }
 
 bool App::service_timers() {

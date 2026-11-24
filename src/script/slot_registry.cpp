@@ -18,6 +18,13 @@ bool SlotRegistry::has_slot(const ModeKey &key) const {
   return slots_.contains(key);
 }
 
+bool SlotRegistry::has_named_slot(std::string_view name) const {
+  for (const auto &[key, fn] : slots_)
+    if (key.name == name)
+      return true;
+  return false;
+}
+
 std::vector<SlotRegistry::Row> SlotRegistry::snapshot() const {
   std::vector<Row> rows;
   rows.reserve(slots_.size());

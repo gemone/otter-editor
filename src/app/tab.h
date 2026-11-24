@@ -71,6 +71,14 @@ public:
   // clears when a fresh close card opens for this tab (a new decision
   // supersedes the old); dies with the tab automatically.
   bool close_after_save = false;
+
+  // Monotonic per-tab identity, stamped by App::append_tab. The veto ask's
+  // post-ask re-validation re-locates its target by this id: pointer
+  // identity is unsound across an erase+append inside one ask (the fresh
+  // untitled replacement can land at the recycled address, and an
+  // address match would close the wrong tab — the re-entrancy test caught
+  // exactly that).
+  std::uint64_t id = 0;
 };
 
 } // namespace otter::app

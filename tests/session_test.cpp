@@ -20,7 +20,10 @@
 #include "app_helper.h"
 #include "env_helper.h"
 #include "file/file.h"
+#include "script/script.h"
 #include "ui/editor_view.h"
+
+#include <sol/sol.hpp>
 
 using otter::app::App;
 using otter::app::session_file_for_root;
@@ -432,4 +435,168 @@ TEST_CASE("OTTER_WORKSPACE names the startup workspace ahead of OTTER_ROOT") {
     CHECK(app.session_file_path() != session_file_for_root(other));
   }
   otter::test::unset_env_var("OTTER_WORKSPACE");
+}
+
+// -- F5: the session hooks ---------------------------------------------------
+
+TEST_CASE("session hooks: saved on the explicit save, restored once with "
+          "the count") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_hooks_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  const std::string b = write_in(root, "b.txt", "beta\n");
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.script() != nullptr);
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script(R"lua(
+      SAVED = 0
+      SAVED_PATH = ""
+      otter.event.on("on_session_saved", function(p)
+        SAVED = SAVED + 1
+        SAVED_PATH = p
+      end)
+    )lua");
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.load_file(b));
+    REQUIRE(app.save_session());
+    CHECK(view["SAVED"].get<int>() == 1);
+    CHECK(view["SAVED_PATH"].get<std::string>() == app.session_file_path());
+  }
+  {
+    // The restore fires the restored hook ONCE, after the final active
+    // tab is in place, with the tab count a handler will see — and the
+    // per-tab opened hook stays silent through the restore's open pass.
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.script() != nullptr);
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script(R"lua(
+      RESTORED = 0
+      RESTORED_COUNT = -1
+      OPENED = ""
+      otter.event.on("on_session_restored", function(n)
+        RESTORED = RESTORED + 1
+        RESTORED_COUNT = n
+      end)
+      otter.event.on("on_tab_opened", function(p)
+        OPENED = OPENED .. "|" .. (p or "?")
+      end)
+    )lua");
+    // The restored count now comes back from the seam itself (two rows
+    // produced tabs).
+    CHECK(app.restore_session() == 2);
+    CHECK(view["RESTORED"].get<int>() == 1);
+    CHECK(view["RESTORED_COUNT"].get<int>() == 2);
+    CHECK(view["OPENED"].get<std::string>().empty()); // restore suppresses
+    CHECK(app.tab_count() == 2);
+    CHECK(app.active_tab_index() == 1); // last_active_tab remap
+    CHECK(app.session_path() == b);
+  }
+}
+
+TEST_CASE("a corrupt session file restores nothing and fires no hook") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_hooks_corrupt_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  const std::string session_file = [&] {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.save_session());
+    return app.session_file_path();
+  }();
+  {
+    // Corrupt the file directly at its exact path.
+    std::ofstream out(session_file, std::ios::binary | std::ios::trunc);
+    REQUIRE(out);
+    out << "{ not json";
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.script() != nullptr);
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script(R"lua(
+      RESTORED = 0
+      otter.event.on("on_session_restored", function() RESTORED = RESTORED + 1 end)
+    )lua");
+    CHECK(app.restore_session() == 0);
+    CHECK(view["RESTORED"].get<int>() == 0);
+    CHECK(app.tab_count() == 1);
+    CHECK(app.session_path().empty());
+  }
+}
+
+TEST_CASE("a close fires closed first, then saved") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_hooks_order_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    ORDER = ""
+    otter.event.on("on_session_saved", function() ORDER = ORDER .. "saved;" end)
+    otter.event.on("on_tab_closed", function() ORDER = ORDER .. "closed;" end)
+  )lua");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.close_tab(0));
+  // teardown_tab: the closed hook fires BEFORE the tab's resources die
+  // (the handler still sees the tab listed), while save_session (and its
+  // saved hook) lands after the tab is gone — the observed order is
+  // closed -> saved, per the hook contract.
+  CHECK(view["ORDER"].get<std::string>() == "closed;saved;");
+}
+
+// -- F5: otter.session from Lua (item 21's success-path round trip) --------
+
+TEST_CASE("otter.session round-trips from Lua") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_lua_roundtrip");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+
+  // Save from Lua and prove the file landed under the expected path.
+  // One pair of evaluators above both scopes — the lambdas would otherwise
+  // repeat byte-identically per sol::state_view.
+  const auto lua_bool = [](sol::state_view &view, const std::string &code) {
+    const sol::protected_function_result r =
+        view.safe_script(code, sol::script_pass_on_error);
+    REQUIRE_MESSAGE(r.valid(), code);
+    return r.get<bool>();
+  };
+  const auto lua_string = [](sol::state_view &view, const std::string &code) {
+    const sol::protected_function_result r =
+        view.safe_script(code, sol::script_pass_on_error);
+    REQUIRE_MESSAGE(r.valid(), code);
+    return r.get<std::string>();
+  };
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.script() != nullptr);
+    sol::state_view view(app.script()->lua_state()->raw());
+    REQUIRE(app.load_file(a));
+    CHECK(lua_bool(view, "return otter.session.save()"));
+    const std::string file = app.session_file_path();
+    CHECK(!file.empty());
+    CHECK(std::filesystem::exists(file));
+    CHECK(lua_string(view, "return otter.session.path()") == file);
+  }
+  // A fresh app restores from Lua (true — one row produced a tab), then
+  // clears the file and finds nothing left to restore (false).
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.script() != nullptr);
+    sol::state_view view(app.script()->lua_state()->raw());
+    CHECK(lua_bool(view, "return otter.session.restore()"));
+    CHECK(app.tab_count() == 1);
+    CHECK(app.session_path() == a);
+    CHECK(lua_bool(view, "return otter.session.clear()"));
+    CHECK_FALSE(std::filesystem::exists(app.session_file_path()));
+    CHECK_FALSE(lua_bool(view, "return otter.session.restore()"));
+  }
 }

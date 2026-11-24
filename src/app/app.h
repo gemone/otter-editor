@@ -64,7 +64,12 @@ class Backend;
 
 namespace otter::script {
 class ScriptEngine;
-}
+// The tab-strip row the App produces for both the Lua info rows and the
+// tabbar.render ask (defined in script/script.h; App returns it by
+// value, so the definition is only needed where App's methods are
+// defined).
+struct Tabbar_material;
+} // namespace otter::script
 
 namespace otter::ui {
 class Editor_view;
@@ -260,6 +265,25 @@ public:
   bool tab_dirty(std::size_t index) const;
   // A cut streams into the tab's document, or its save is being written.
   bool tab_busy(std::size_t index) const;
+  // The tab's path ("" for an untitled tab), and its caret as a 1-based
+  // (line, char_col) pair. The Lua tab-info rows and the tests read these
+  // for BACKGROUND tabs; the active tab's own accessors (session_path(),
+  // the editor's cursor) answer for it too. A bad index throws, the same
+  // contract as tab_document.
+  std::string tab_path(std::size_t index) const;
+  std::pair<std::size_t, std::size_t> tab_cursor(std::size_t index) const;
+  // The one tab-strip row (spec §5.2/§7): built fresh from tabs_ at every
+  // use and feeding BOTH surfaces — the Lua info rows (the binder
+  // converts it into the Lua table) and the tabbar.render ask's tab_info
+  // — so the two shapes cannot drift. Public like the other per-tab
+  // accessors; the binder and the label ask read it.
+  script::Tabbar_material tabbar_material(std::size_t index) const;
+  // The tab strip's data, one item per open tab: rebuilt from tabs_ on
+  // every use (draw and the press handler share it) and public because
+  // the tabbar.render ask lives here — the label slot's answer and the
+  // bar's click geometry can never disagree about a label, and tests read
+  // the final labels straight off it.
+  std::vector<ui::Tab_bar_item> tab_bar_items() const;
   // The tab bar (stage 14 F3). A tab's title is the basename of its session
   // path, "Untitled" when there is none (no Untitled-N numbering: the strip
   // order IS the identity). tab_status_text is the status bar's passive
@@ -277,8 +301,9 @@ public:
   void tab_prev();
   // A fresh untitled tab becomes active; the outgoing one keeps its state
   // parked behind it. Refused mid-streaming-edit (the queued keys must
-  // never reach another buffer).
-  void tab_new();
+  // never reach another buffer) — false there, true on the append; the
+  // otter.tab.new_untitled binding reports the refusal as its false.
+  bool tab_new();
   // close_tab on the ACTIVE tab: busy refuses, dirty opens the
   // Save/Don't save/Cancel card, clean closes.
   void tab_close();
@@ -362,12 +387,20 @@ public:
   bool save_session();
   // Read + open + clamp. Env-gated (OTTER_NO_SESSION). Called from main()
   // after construction and before its argv open — the placement rationale
-  // (why not the constructor) is the constructor's comment.
-  void restore_session();
+  // (why not the constructor) is the constructor's comment. Returns the
+  // restored tab count (0 = the gate, a missing/corrupt file, or no row
+  // produced a tab): otter.session.restore reports `restored > 0`, and
+  // "true when it ran" would be false on every early return.
+  std::size_t restore_session();
   // Throttled dirty mark: open/switch/rename/workspace call this; the 1 s
   // flush rides the service tick (cursor-only motion does NOT mark — quit's
   // immediate flush captures the final state anyway).
   void note_session_change();
+  // Remove this workspace's session file. Gated on the session feature
+  // like every entry point; false = the gate, an unrepresentable path, or
+  // the remove failing. True when the file is gone (a file that never
+  // existed is gone too). otter.session.clear's body.
+  bool clear_session();
   // Time-injected flush seam (the service tick passes history::now_ms()).
   // True when a write happened.
   bool service_session_save(std::uint64_t now_ms);
@@ -951,10 +984,9 @@ private:
   // (ruling 5) through the engine's emit_hook (the loader's `on`
   // triggers evaluate first). Null-safe: a session without Lua emits
   // nothing. Returns the dispatcher's boolean-false stop signal. The
-  // two overloads are every shape B2 emits: argument-less and one
-  // string argument (the path hooks).
-  bool emit_script_hook(std::string_view name);
-  bool emit_script_hook(std::string_view name, const std::string &arg);
+  // argument shapes vary per hook (none, strings, counts); the one
+  // file-local variadic template in app.cpp covers them all, so a new
+  // shape never needs a new member overload.
   void draw();
   // The live job badges, in draw order (save, cut, replay, paste). One
   // sampler feeds the status lane and its Lua-slot width reservation, so the
@@ -1746,9 +1778,7 @@ private:
   // handler each rebuild it from tabs_ right before they use it, so no
   // member holds frame-to-event geometry that a resize or a close landing
   // between draw and press could make stale (a stale positional index would
-  // name a different tab). tab_bar_items() is split out because draw() needs
-  // the titles to paint; the press handler only lays out.
-  std::vector<ui::Tab_bar_item> tab_bar_items() const;
+  // name a different tab). The items half is public (see its own comment).
   ui::Tab_bar_geometry tab_bar_geometry() const;
   // The editor panel rect minus the tab strip: the one rect the body draws
   // and maps bytes in, so render and update_metrics cannot drift.
@@ -1854,8 +1884,34 @@ private:
   bool session_enabled_ = true;
   // True inside restore_session's open pass: the restore's opens are not
   // user activity, so note_recent_file must not flood recent.json with
-  // them.
+  // them. The per-tab opened hook stays quiet with it (on_session_restored
+  // covers the batch).
   bool restoring_session_ = false;
+  // True while close_tab's on_before_tab_close ask is on the stack: a
+  // handler calling otter.tab.close would otherwise re-enter the ask for
+  // every target (a veto answering a veto). The honest semantics: the
+  // flag suppresses nested ASKS only — frame safety against a handler
+  // that closed tabs mid-ask comes from close_tab's post-ask
+  // re-validation (id-based re-location, see Tab::id), never from this
+  // flag.
+  bool tab_close_ask_active_ = false;
+  // Monotonic tab ids, stamped in append_tab (Tab::id).
+  std::uint64_t next_tab_id_ = 0;
+  // The tab currently inside its on_tab_closed emission (see
+  // teardown_tab: the hook fires while the tab is still listed, per
+  // "after the confirmation, before the actual close"). A handler
+  // closing THAT SAME tab through the hook would recurse
+  // teardown → hook → teardown forever; close_tab refuses it quietly.
+  // One pointer, not a set: only the closing tab's own re-entry is
+  // refused, a handler closing a different tab still nests cleanly.
+  const Tab *tab_closing_ = nullptr;
+  // One tabbar.render ask, flattened out of tab_bar_items' loop: builds
+  // the 9-field row via tabbar_material and replaces item.name ONLY on a
+  // non-empty answer (the caller re-measures the width from the final
+  // text). Assumes the slot exists and the frame budget scope is live
+  // (both are the loop's job).
+  void label_for(std::size_t index, ui::Tab_bar_item &item,
+                 const std::vector<std::string> &mode_stack) const;
   void flush_linear_history();
   // The one session-write body; `now_ms` is the stamp the throttle commits
   // (the service seam passes the injected clock, the immediate paths pass

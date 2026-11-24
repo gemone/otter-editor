@@ -52,11 +52,45 @@ void MemoryGuard::attach(lua_State *L) {
 }
 
 void MemoryGuard::begin(long long limit_ms) {
+  // Inside a live frame scope the shared deadline wins: re-arming a fresh
+  // per-call budget here would multiply the batch's worst case (N asks ×
+  // limit). begin() re-pins to the frame deadline — after a trip (the
+  // hook consumes the budget on the way to its error), a re-pin still
+  // trips immediately because start stays the frame's start, so no ask
+  // can outrun the one stall.
+  if (frame_limit_ms_ > 0) {
+    budget_.start = frame_start_;
+    budget_.limit_ms = frame_limit_ms_;
+    return;
+  }
   budget_.start = std::chrono::steady_clock::now();
   budget_.limit_ms = limit_ms;
 }
 
 void MemoryGuard::end() { budget_.limit_ms = 0; }
+
+void MemoryGuard::begin_frame(long long limit_ms) {
+  frame_start_ = std::chrono::steady_clock::now();
+  frame_limit_ms_ = limit_ms;
+  // The count hook reads the shared budget through the Lua extraspace, so
+  // the frame deadline must live there too for the tripping ask to die.
+  budget_.start = frame_start_;
+  budget_.limit_ms = limit_ms;
+}
+
+bool MemoryGuard::frame_exhausted() const {
+  if (frame_limit_ms_ <= 0)
+    return false; // no live frame scope: nothing is spent
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - frame_start_)
+                              .count();
+  return elapsed_ms >= frame_limit_ms_;
+}
+
+void MemoryGuard::end_frame() {
+  budget_.limit_ms = 0;
+  frame_limit_ms_ = 0;
+}
 
 MemoryGuard::Verdict MemoryGuard::tick() {
   if (disabled_ || !provider_)

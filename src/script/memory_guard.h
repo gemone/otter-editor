@@ -24,6 +24,7 @@ public:
   static constexpr long long kRuleTimeout = 50;           // ms
   static constexpr long long kFormatTimeout = 5000;       // ms
   static constexpr long long kStatuslineTimeout = 20;     // ms
+  static constexpr long long kTabBarTimeout = 20;         // ms
   static constexpr long long kCountHookInterval = 10000;  // instructions
 
   // With a state: installs the count hook and the default (lua_gc) bytes
@@ -46,6 +47,22 @@ public:
   // hook enforces on the next Lua call.
   void begin(long long limit_ms);
   void end();
+
+  // Frame-wide budget for a BATCH of small asks (tab_bar_items'
+  // tabbar.render loop): one wall-clock budget covers the whole batch, so
+  // the worst case is one 20 ms stall per rebuild instead of one per
+  // visible tab. begin()/end() cannot express this — the count hook
+  // CONSUMES the budget before raising ("so a pcall inside the same call
+  // would otherwise re-trip"), so a batch that kept one armed budget
+  // across its asks would leave every ask after a trip running unbounded.
+  // The frame scope therefore owns its own deadline: each ask re-arms
+  // against it (begin() clamps when a scope is live), and once the
+  // deadline is spent the caller refuses the batch's remaining asks.
+  void begin_frame(long long limit_ms);
+  // True when the frame budget is spent. Checked before each ask; the
+  // batch's remaining asks are skipped when true.
+  bool frame_exhausted() const;
+  void end_frame();
 
   // One evaluation: memory bytes vs the limits, latched (ruling 10: warn
   // once per session; hard once per reload epoch; the latch stays set —
@@ -78,6 +95,13 @@ private:
   bool warned_ = false;   // warn verdict delivered this session
   bool hit_hard_ = false; // hard verdict delivered this reload epoch
   bool disabled_ = false; // Lua disabled for the rest of the session
+  // The live frame scope (begin_frame..end_frame). A separate deadline
+  // from budget_: an inner begin()/end() pair (a hook fired from a
+  // tabbar.render handler) must not move or disarm the frame's deadline,
+  // while budget_ itself is consumed (zeroed) by the count hook on a
+  // trip.
+  std::chrono::steady_clock::time_point frame_start_{};
+  long long frame_limit_ms_ = 0;
   // True while provider_ is the default lua_gc reader: attach() then
   // rebinds it to whatever state it attaches to (reload rebuilds the
   // state; an injected test provider never changes).

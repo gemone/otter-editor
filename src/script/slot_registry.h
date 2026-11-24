@@ -41,6 +41,11 @@ public:
   void register_slot(ModeKey key, sol::protected_function fn);
   void unregister_slot(const ModeKey &key);
   bool has_slot(const ModeKey &key) const;
+  // Whether ANY registration point answers `name` (any mode layer) — the
+  // no-slot fast path's one name-only scan per rebuild: the tab bar's
+  // per-tab ask is skipped entirely (zero Lua work per frame) when
+  // nothing registered tabbar.render.
+  bool has_named_slot(std::string_view name) const;
   // Remove everything (the reload path).
   void clear() { slots_.clear(); }
 

@@ -88,6 +88,30 @@ struct Statusline_material {
   bool dirty = false;
 };
 
+// The tab-strip row the App produces ONCE per tab and hands to both
+// surfaces the spec names (§5.2/§7): the otter.tab.list() info rows and
+// the tabbar.render ask's tab_info — one struct, so the two shapes cannot
+// drift. Like the statusline ruling, sol types stay out of the App: the
+// engine (or the binder) turns this into the Lua table. `name` is the
+// built-in title (tab_display_name), `path` is "" for an untitled tab,
+// `index` is the tab's 0-based position, cursor_line/cursor_col are
+// 1-based like the status bar, and language is the syntax id for the
+// path ("" untitled/unknown). A non-empty string answer replaces ONLY
+// the label text (the App re-measures the width from the final text, so
+// the x zone, the ellipsis and the click zones stay aligned); ""/nil/
+// error/non-string keeps the built-in name.
+struct Tabbar_material {
+  std::size_t index = 0;
+  std::string path;
+  std::string name;
+  bool modified = false;
+  std::string language;
+  std::size_t cursor_line = 1;
+  std::size_t cursor_col = 1;
+  bool is_active = false;
+  bool is_untitled = true;
+};
+
 // The engine owns the Lua state and every registry. Construction never
 // touches the App (the pointer is stored only); initialize() builds the
 // state and binds the API. A failed initialize means Lua is absent —
@@ -165,6 +189,20 @@ public:
   // statusline.render(ed) -> string. Empty = the App draws its built-in
   // status bar this frame (no slot, nil, an error, a non-string return).
   std::string statusline_text(const Statusline_material &material);
+
+  // tabbar.render(tab_info, index) -> string. Empty = the tab keeps its
+  // built-in title this frame (no slot, nil, an error, a non-string
+  // return). The ask rides tab_bar_items(), never draw; the caller hands
+  // the focused mode stack in (one copy per rebuild, not per tab) and owns
+  // the frame-wide budget scope around the ask loop (see MemoryGuard::
+  // begin_frame) — one 20 ms stall per rebuild, not one per tab.
+  std::string tabbar_text(const Tabbar_material &material,
+                          std::span<const std::string> mode_stack);
+
+  // Whether ANY slot registration answers `name` (any mode layer). The
+  // tab bar's no-slot fast path: one name-only registry scan per rebuild
+  // instead of one Lua entry per visible tab.
+  bool has_slot(std::string_view name) const;
 
   // hover.content(doc, byte) -> string. nullopt = the LSP hover pipeline
   // continues unchanged (no slot, nil, an error, a non-string return).
@@ -283,6 +321,28 @@ public:
   void reload();
 
 private:
+  // The string ask-points' shared tail (statusline_text and the tab bar's
+  // ask were byte-identical clones here): a string value maps to the
+  // string; nil, an error or any other type maps to "" — the built-in
+  // surface draws this frame.
+  static std::string string_answer_or_empty(const Slot_result &hit);
+
+  // The string slots' shared skeleton (arm the budget, walk the registry
+  // along the stack, parse). tabbar_text rides it too: inside
+  // tab_bar_items' frame scope, MemoryGuard::begin clamps to the frame's
+  // deadline (see begin_frame), so the per-ask arm is the shared budget,
+  // not a fresh one.
+  template <class... Args>
+  std::string invoke_string_scoped(std::string_view name, long long timeout_ms,
+                                   std::span<const std::string> mode_stack,
+                                   Args &&...args) {
+    memory_.begin(timeout_ms);
+    Slot_result hit =
+        slots_.invoke(name, mode_stack, std::forward<Args>(args)...);
+    memory_.end();
+    return string_answer_or_empty(hit);
+  }
+
   // Build a fresh Lua state, attach the memory guard, bind the API.
   // Shared by initialize() and reload().
   [[nodiscard]] bool build_state();

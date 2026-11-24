@@ -16,6 +16,7 @@
 #include "script/script.h"
 #include "script/slot_registry.h"
 #include "ui/editor_view.h"
+#include "ui/tab_bar.h"
 
 #include <sol/sol.hpp>
 
@@ -822,10 +823,14 @@ TEST_CASE("script engine forwards mode events to its mode manager") {
 namespace {
 
 // Runs one chunk expecting success and returns its first return value.
+// The code parameter is a std::string so call sites can concatenate
+// arguments (the tab tests' path literals); script_pass_on_error keeps
+// the failure in the result, where REQUIRE_MESSAGE names the code —
+// same strictness the tab tests already asked for.
 template <class T>
-T script_value(otter::script::ScriptEngine &engine, const char *code) {
+T script_value(otter::script::ScriptEngine &engine, std::string code) {
   const sol::protected_function_result r =
-      engine.lua_state()->sol().safe_script(code);
+      engine.lua_state()->sol().safe_script(code, sol::script_pass_on_error);
   REQUIRE_MESSAGE(r.valid(), code);
   return r.get<T>();
 }
@@ -3032,4 +3037,549 @@ TEST_CASE("otter.message.post accepts the full nine actions") {
   app.popup_dismiss(false);
   CHECK(app.popup_count() == 0);
   CHECK(app.states().active_name().empty());
+}
+
+// -- F5: otter.tab / otter.session -------------------------------------------
+// The expressions run through the shared script_value helper (extended
+// with the std::string code overload) against the app's engine.
+
+TEST_CASE("otter.tab getters read the tab list") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  // The startup seed: one clean untitled tab, empty-list fallbacks below.
+  CHECK(script_value<int>(*app.script(), "return otter.tab.count()") == 1);
+  CHECK(script_value<int>(*app.script(), "return otter.tab.active_index()") ==
+        0);
+  CHECK(script_value<int>(*app.script(), "return #otter.tab.list()") == 1);
+
+  const std::string dir = otter::test::fresh_temp_dir("otter_tab_getters");
+  const std::string a = dir + "/a.cpp";
+  const std::string b = dir + "/b.lua";
+  write_file(a, "one\ntwo\nthree\n");
+  write_file(b, "x = 1\ny = 2\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));
+
+  CHECK(script_value<int>(*app.script(), "return otter.tab.count()") == 2);
+  CHECK(script_value<int>(*app.script(), "return otter.tab.active_index()") ==
+        1);
+
+  // The active row's full shape. b.lua's caret sits at byte 0.
+  CHECK(script_value<std::string>(*app.script(),
+                                  "return otter.tab.active().path") == b);
+  CHECK(script_value<std::string>(*app.script(),
+                                  "return otter.tab.active().name") == "b.lua");
+  CHECK(script_value<std::string>(
+            *app.script(), "return otter.tab.active().language") == "lua");
+  CHECK(
+      script_value<bool>(*app.script(), "return otter.tab.active().is_active"));
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.tab.active().is_untitled"));
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.tab.active().modified"));
+  CHECK(script_value<int>(*app.script(), "return otter.tab.active().index") ==
+        1);
+  CHECK(script_value<int>(*app.script(),
+                          "return otter.tab.active().cursor_line") == 1);
+  CHECK(script_value<int>(*app.script(),
+                          "return otter.tab.active().cursor_col") == 1);
+
+  // The background row keeps its own state: move a.cpp's caret, switch to
+  // it, park the caret on the third line, switch back.
+  REQUIRE(app.switch_tab(0));
+  REQUIRE(app.editor().select_range(10, 10)); // line 2, char 2 (0-based)
+  REQUIRE(app.switch_tab(1));
+  CHECK(script_value<int>(*app.script(),
+                          "return otter.tab.list()[1].cursor_line") == 3);
+  CHECK(script_value<int>(*app.script(),
+                          "return otter.tab.list()[1].cursor_col") == 3);
+  CHECK(script_value<std::string>(*app.script(),
+                                  "return otter.tab.list()[1].path") == a);
+  CHECK(script_value<std::string>(
+            *app.script(), "return otter.tab.list()[1].language") == "cpp");
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.tab.list()[1].is_active"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.tab.list()[2].is_active"));
+
+  // An untitled row: close both file tabs; the last close swaps in a fresh
+  // untitled one ("Untitled", empty path, no language).
+  REQUIRE(app.close_tab(1));
+  REQUIRE(app.close_tab(0));
+  CHECK(script_value<int>(*app.script(), "return otter.tab.count()") == 1);
+  CHECK(script_value<std::string>(*app.script(),
+                                  "return otter.tab.active().path") == "");
+  CHECK(script_value<std::string>(
+            *app.script(), "return otter.tab.active().name") == "Untitled");
+  CHECK(script_value<std::string>(*app.script(),
+                                  "return otter.tab.active().language") == "");
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.tab.active().is_untitled"));
+}
+
+TEST_CASE("otter.tab and otter.session degrade quietly without a session") {
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  // The getters answer the fallback silently; the acts warn once + false.
+  CHECK(script_value<int>(engine, "return otter.tab.count()") == 0);
+  CHECK(script_value<int>(engine, "return otter.tab.active_index()") == 0);
+  CHECK(script_value<int>(engine, "return #otter.tab.list()") == 0);
+  CHECK(script_value<int>(engine, "return #otter.tab.active()") == 0);
+  CHECK(script_value<std::string>(engine, "return otter.session.path()") == "");
+  CHECK_FALSE(script_value<bool>(engine, "return otter.tab.switch_to(0)"));
+  CHECK_FALSE(script_value<bool>(engine, "return otter.tab.close()"));
+  CHECK_FALSE(script_value<bool>(engine, "return otter.tab.close_all()"));
+  CHECK_FALSE(script_value<bool>(engine, "return otter.session.save()"));
+  CHECK_FALSE(script_value<bool>(engine, "return otter.session.restore()"));
+  CHECK_FALSE(script_value<bool>(engine, "return otter.session.clear()"));
+}
+
+TEST_CASE("otter.tab acts drive the tab list") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  const std::string dir = otter::test::fresh_temp_dir("otter_tab_acts");
+  const std::string a = dir + "/a.cpp";
+  const std::string b = dir + "/b.lua";
+  const std::string c = dir + "/c.org";
+  const std::string d = dir + "/d.txt";
+  write_file(a, "one\n");
+  write_file(b, "x = 1\n");
+  write_file(c, "alpha\n");
+  write_file(d, "text\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));
+  REQUIRE(app.load_file(c));
+
+  // Paths go through a quote pass before entering Lua string literals: a
+  // raw Windows path's backslashes would act as Lua escapes ("C:\temp"
+  // embeds a tab; "\x" is not even a valid Lua escape).
+  const auto lua_quote = [](const std::string &s) {
+    std::string out = "'";
+    for (const char ch : s)
+      out += ch == '\\' ? "\\\\" : std::string(1, ch);
+    return out + "'";
+  };
+
+  // switch_to: valid, out-of-range, already-active.
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.switch_to(0)"));
+  CHECK(app.active_tab_index() == 0);
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.tab.switch_to(3)"));
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.tab.switch_to(0)"));
+  CHECK(app.active_tab_index() == 0);
+
+  // next/prev cycle and wrap; a single tab is false (switch_tab(0) on one
+  // tab refuses as already-active).
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.switch_next()"));
+  CHECK(app.active_tab_index() == 1);
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.switch_prev()"));
+  CHECK(app.active_tab_index() == 0);
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.switch_prev()"));
+  CHECK(app.active_tab_index() == 2); // wrapped backward
+
+  // open: a new file opens a new tab; an already-open one switches.
+  CHECK(script_value<bool>(
+      *app.script(), "return otter.tab.open(" + lua_quote(d) + ")"));
+  CHECK(app.tab_count() == 4);
+  CHECK(app.active_tab_index() == 3);
+  CHECK(script_value<bool>(
+      *app.script(), "return otter.tab.open(" + lua_quote(a) + ")"));
+  CHECK(app.tab_count() == 4); // switched, not duplicated
+  CHECK(app.active_tab_index() == 0);
+
+  // new_untitled appends a fresh untitled active tab.
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.new_untitled()"));
+  CHECK(app.tab_count() == 5);
+  CHECK(app.session_path().empty());
+
+  // close() targets the active tab (the untitled); out-of-range stays
+  // false; close(index) names the tab by position.
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.close()"));
+  CHECK(app.tab_count() == 4);
+  CHECK_FALSE(script_value<bool>(*app.script(), "return otter.tab.close(99)"));
+  CHECK(app.tab_count() == 4);
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.close(0)"));
+  CHECK(app.tab_count() == 3);
+
+  // reopen walks the recently-closed list back to a.cpp. Identity by
+  // file, not string: Windows canonicalization may differ from the raw
+  // temp path in case or 8.3 short-name form.
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.reopen()"));
+  CHECK(app.tab_count() == 4);
+  CHECK(std::filesystem::equivalent(app.session_path(), a));
+
+  // close_all stops at the first refusal: dirty the ACTIVE tab (a), the
+  // card opens once and the binding reports false.
+  REQUIRE(app.editor().on_text_input("X"));
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.tab.close_all()"));
+  CHECK(app.popup_count() == 1);
+  CHECK(app.tab_count() == 4);
+  app.popup_run_action(2); // Cancel
+  CHECK(app.popup_count() == 0);
+  REQUIRE(app.editor().undo());
+  CHECK_FALSE(app.tab_dirty(0));
+
+  // Clean again: close_all runs to the fresh-untitled end state.
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.close_all()"));
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path().empty());
+}
+
+TEST_CASE("tab hooks fire across open, switch and close") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPENED, SWITCHED, CLOSED = "", "", ""
+    otter.event.on("on_tab_opened", function(p)
+      OPENED = OPENED .. "|" .. p
+    end)
+    otter.event.on("on_tab_switched", function(o, n)
+      SWITCHED = SWITCHED .. "|" .. o .. ">" .. n
+    end)
+    otter.event.on("on_tab_closed", function(p)
+      CLOSED = CLOSED .. "|" .. p
+    end)
+  )lua");
+
+  const std::string dir = otter::test::fresh_temp_dir("otter_tab_hooks");
+  const std::string a = dir + "/a.txt";
+  const std::string b = dir + "/b.txt";
+  write_file(a, "alpha\n");
+  write_file(b, "beta\n");
+
+  // The startup untitled is a clean placeholder: opening a takes its
+  // place, so nothing "opened".
+  REQUIRE(app.load_file(a));
+  CHECK(view["OPENED"].get<std::string>().empty());
+  // A second file appends a NEW tab — that one opens.
+  REQUIRE(app.load_file(b));
+  CHECK(view["OPENED"].get<std::string>() == "|" + b);
+  // The switch fires with the 0-based (old_index, new_index) — the
+  // documented contract: a plugin re-switches with switch_to(new_index).
+  REQUIRE(app.switch_tab(0));
+  CHECK(view["SWITCHED"].get<std::string>() == "|1>0");
+  // A background close is a closure, not a switch.
+  REQUIRE(app.close_tab(1));
+  CHECK(view["CLOSED"].get<std::string>() == "|" + b);
+  CHECK(view["SWITCHED"].get<std::string>() == "|1>0"); // unchanged
+
+  // A fresh untitled tab "opened" with the empty path.
+  app.tab_new();
+  CHECK(view["OPENED"].get<std::string>() == "|" + b + "|");
+  // Closing the ACTIVE tab fires closed but never switched.
+  REQUIRE(app.close_tab(0));
+  CHECK(view["CLOSED"].get<std::string>() == "|" + b + "|" + a);
+  CHECK(view["SWITCHED"].get<std::string>() == "|1>0"); // unchanged
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path().empty());
+}
+
+TEST_CASE("on_before_tab_close vetoes, skips busy and preempts the card") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  const std::string dir = otter::test::fresh_temp_dir("otter_tab_veto");
+  const std::string a = dir + "/a.txt";
+  write_file(a, "alpha\n");
+  REQUIRE(app.load_file(a));
+
+  view.safe_script(R"lua(
+    ASKS, ALLOW = 0, false
+    otter.event.on("on_before_tab_close", function(p)
+      ASKS = ASKS + 1
+      if ALLOW then return true end
+      return false
+    end)
+  )lua");
+
+  // A veto blocks the close: the tab survives and the notice lane says so.
+  CHECK_FALSE(app.close_tab(0));
+  CHECK(view["ASKS"].get<int>() == 1);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.status_notice() == "A script blocked closing this tab");
+
+  // A busy tab refuses BEFORE the ask: the hook is not fired for a
+  // mechanical refusal, and no card is involved either.
+  REQUIRE(app.editor().on_text_input("X"));
+  const auto *save = app.commands().find_by_name("save_file");
+  REQUIRE(save != nullptr);
+  REQUIRE(app.commands().execute(save->id).has_value());
+  CHECK(app.tab_busy(0));
+  CHECK_FALSE(app.close_tab(0));
+  CHECK(view["ASKS"].get<int>() == 1); // unchanged
+  CHECK(app.popup_count() == 0);
+
+  // Drain the save through the loop so the tab is clean again.
+  otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_ctrl_key('c');
+  REQUIRE(app.run() == 0);
+  CHECK_FALSE(app.tab_busy(0));
+  CHECK_FALSE(app.tab_dirty(0));
+
+  // Dirty + veto: the ask precedes the card, so the veto preempts it —
+  // the card never opens and the tab keeps its bytes.
+  REQUIRE(app.editor().on_text_input("Y"));
+  CHECK_FALSE(app.close_tab(0));
+  CHECK(view["ASKS"].get<int>() == 2);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.tab_dirty(0));
+
+  // Allowed: the card opens. Answering it does not re-fire the ask.
+  view["ALLOW"] = true;
+  CHECK_FALSE(app.close_tab(0)); // false: the card is up, the user answers
+  CHECK(view["ASKS"].get<int>() == 3);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(1); // Don't save
+  CHECK(app.popup_count() == 0);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path().empty());
+  CHECK(view["ASKS"].get<int>() == 3); // the card answer never re-asks
+}
+
+TEST_CASE("tabbar.render replaces the label text only") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const std::string dir = otter::test::fresh_temp_dir("otter_tabbar_slot");
+  // A .lua file so the row's language field is a real syntax id (txt has
+  // no grammar in the built-in table and would read as "").
+  const std::string a = dir + "/alpha_tab.lua";
+  write_file(a, "x = 1\n");
+  REQUIRE(app.load_file(a));
+
+  view.safe_script(R"lua(
+    SEEN, SEEN_IDX = "", -1
+    otter.slot.register("tabbar.render", function(info, idx)
+      SEEN = SEEN .. info.index .. ":" .. info.path .. ":" .. info.name .. ":" ..
+             info.language .. ":" .. tostring(info.modified) .. ":" ..
+             tostring(info.is_active) .. ":" .. tostring(info.is_untitled) ..
+             ":" .. info.cursor_line .. ":" .. info.cursor_col .. ";"
+      SEEN_IDX = idx
+      return "L:" .. info.name
+    end)
+  )lua");
+
+  // The ask rides tab_bar_items(), which the frame's draw and the press
+  // path share; the backend (and thus the width re-measure) only exists
+  // after run() built it.
+  otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_ctrl_key('c');
+  REQUIRE(app.run() == 0);
+  const std::string seen = view["SEEN"].get<std::string>();
+  // The full 9-field row shape otter.tab.list() carries (§5.2/§7), and
+  // the tab's index as the slot's second argument.
+  CHECK(seen.find("0:" + a + ":alpha_tab.lua:lua:false:true:false:1:1;") !=
+        std::string::npos);
+  CHECK(view["SEEN_IDX"].get<int>() == 0);
+
+  // A non-empty string answer replaces the built-in label; the width is
+  // re-measured from the final text (a positive width keeps the bar's
+  // x zone and ellipsis aligned).
+  const std::vector<otter::ui::Tab_bar_item> items = app.tab_bar_items();
+  REQUIRE(items.size() == 1);
+  CHECK(items[0].name == "L:alpha_tab.lua");
+  CHECK(items[0].width > 0.0f);
+  CHECK(items[0].active);
+
+  // nil / "" / a raising slot fall back to the built-in name (the
+  // slot registry rate-limits the error line).
+  view.safe_script(R"lua(otter.slot.register("tabbar.render", function()
+    return nil
+  end))lua");
+  CHECK(app.tab_bar_items()[0].name == "alpha_tab.lua");
+  view.safe_script(R"lua(otter.slot.register("tabbar.render", function()
+    return ""
+  end))lua");
+  CHECK(app.tab_bar_items()[0].name == "alpha_tab.lua");
+  view.safe_script(R"lua(otter.slot.register("tabbar.render", function()
+    error("boom")
+  end))lua");
+  CHECK(app.tab_bar_items()[0].name == "alpha_tab.lua");
+  CHECK(app.tab_bar_items()[0].width > 0.0f);
+}
+
+TEST_CASE("api manifest carries the tab/session surface") {
+  Engine_fixture fx;
+  const auto has = [&](const std::string &name) {
+    for (const otter::script::ApiEntry &entry :
+         fx.engine.bindings()->manifest())
+      if (entry.name == name)
+        return true;
+    return false;
+  };
+  for (const char *name :
+       {"tab.count", "tab.active_index", "tab.active", "tab.list",
+        "tab.switch_to", "tab.switch_next", "tab.switch_prev", "tab.open",
+        "tab.new_untitled", "tab.close", "tab.close_all", "tab.reopen",
+        "session.save", "session.restore", "session.clear", "session.path"}) {
+    CAPTURE(name);
+    CHECK(has(name));
+  }
+}
+
+TEST_CASE("otter.tab misuse keeps the value contract") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const std::string dir = otter::test::fresh_temp_dir("otter_tab_misuse");
+  const std::string a = dir + "/a.txt";
+  write_file(a, "alpha\n");
+  REQUIRE(app.load_file(a));
+
+  // Numeric safety (the workspace fuzzy.search precedent): NaN, an
+  // infinity and a fractional value would cast out-of-range (UB) — each
+  // is one warning + false, never a Lua error or a wild close.
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.tab.switch_to(0/0)"));
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.tab.switch_to(math.huge)"));
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.tab.switch_to(1.5)"));
+  CHECK(app.tab_count() == 1);
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.tab.switch_to(-1)"));
+  CHECK(app.tab_count() == 1);
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.tab.close('nope')"));
+  CHECK(app.tab_count() == 1);
+  CHECK_FALSE(script_value<bool>(*app.script(), "return otter.tab.open(42)"));
+  CHECK(app.tab_count() == 1);
+  CHECK(script_value<std::string>(*app.script(),
+                                  "return otter.session.path()") != "");
+  CHECK(script_value<bool>(*app.script(), "return otter.tab.close(nil)"));
+  CHECK(app.tab_count() == 1); // closed into a fresh untitled
+}
+
+TEST_CASE("a close inside on_before_tab_close leaves exactly one teardown") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  const std::string dir = otter::test::fresh_temp_dir("otter_tab_reentry");
+  const std::string a = dir + "/a.txt";
+  const std::string b = dir + "/b.txt";
+  write_file(a, "alpha\n");
+  write_file(b, "beta\n");
+
+  view.safe_script(R"lua(
+    ASKS, TEARDOWNS, TARGET = 0, 0, -1
+    otter.event.on("on_before_tab_close", function()
+      ASKS = ASKS + 1
+      otter.tab.close(TARGET)
+      return true
+    end)
+    otter.event.on("on_tab_closed", function()
+      TEARDOWNS = TEARDOWNS + 1
+    end)
+  )lua");
+
+  // Phase 1 — the handler closes the SAME tab inside the ask: the nested
+  // close completes the whole teardown while the outer frame still sits
+  // inside the ask. The ask flag suppresses the nested ASK, and the
+  // outer's post-ask re-validation finds the target gone and returns
+  // false quietly — no dangling read, no second teardown.
+  REQUIRE(app.load_file(a));
+  view["TARGET"] = 0;
+  CHECK_FALSE(app.close_tab(0));
+  CHECK(view["ASKS"].get<int>() == 1);
+  CHECK(view["TEARDOWNS"].get<int>() == 1);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path().empty());  // the fresh untitled stands
+  CHECK(app.status_notice().empty()); // refused quietly, no veto notice
+
+  // Phase 2 — a LOWER-index close inside the ask shifts positions: the
+  // re-validation re-locates the target by tab id and the
+  // outer close proceeds on the fresh index (both tabs go, each teardown
+  // counted, the nested ask still suppressed).
+  REQUIRE(app.load_file(b)); // replaces the clean untitled placeholder
+  app.tab_new();
+  REQUIRE(app.tab_count() == 2);
+  view["TARGET"] = 0;
+  CHECK(app.close_tab(1)); // the untitled; b's close shifted it 1 -> 0
+  CHECK(view["ASKS"].get<int>() == 2);
+  CHECK(view["TEARDOWNS"].get<int>() == 3);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path().empty());
+}
+
+TEST_CASE("closing the dying tab inside on_tab_closed refuses quietly") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const std::string dir =
+      otter::test::fresh_temp_dir("otter_tab_closed_reentry");
+  const std::string a = dir + "/a.txt";
+  write_file(a, "alpha\n");
+  REQUIRE(app.load_file(a));
+
+  view.safe_script(R"lua(
+    TEARDOWNS, REJECTS = 0, 0
+    otter.event.on("on_tab_closed", function()
+      TEARDOWNS = TEARDOWNS + 1
+      if not otter.tab.close(otter.tab.active_index()) then
+        REJECTS = REJECTS + 1
+      end
+    end)
+  )lua");
+
+  // The closed hook fires while the tab is still listed ("after the
+  // confirmation, before the actual close"), so a handler CAN address the
+  // dying tab — the tab_closing_ latch refuses that re-entrant close (it
+  // would otherwise recurse teardown -> hook -> teardown forever), and
+  // the close completes with exactly one teardown.
+  CHECK(app.close_tab(0));
+  CHECK(view["TEARDOWNS"].get<int>() == 1);
+  CHECK(view["REJECTS"].get<int>() == 1);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path().empty());
+}
+
+TEST_CASE("a lower-index close inside on_tab_closed keeps the erase honest") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  const std::string dir = otter::test::fresh_temp_dir("otter_tab_closed_shift");
+  const std::string a = dir + "/a.txt";
+  const std::string b = dir + "/b.txt";
+  write_file(a, "alpha\n");
+  write_file(b, "beta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));
+
+  view.safe_script(R"lua(
+    TEARDOWNS = 0
+    otter.event.on("on_tab_closed", function(p)
+      TEARDOWNS = TEARDOWNS + 1
+      -- While b (the higher-indexed tab) is dying, close a lower-indexed
+      -- one: the outer teardown's erase index would shift onto a
+      -- neighbour (or past the end) without the post-hook re-location.
+      if p:find("b%.txt") then
+        otter.tab.close(0)
+      end
+    end)
+  )lua");
+
+  CHECK(app.close_tab(1));
+  CHECK(view["TEARDOWNS"].get<int>() == 2);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path().empty());
 }

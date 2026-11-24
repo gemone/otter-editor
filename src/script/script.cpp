@@ -39,6 +39,16 @@ void ScriptEngine::warn_limited(std::string_view message) {
   log_.warning(message);
 }
 
+// The string ask-points' shared tail: the three-state slot result maps
+// onto the string contract — a string value becomes the string, nil, an
+// error or any other type becomes "" (the built-in surface draws).
+std::string ScriptEngine::string_answer_or_empty(const Slot_result &hit) {
+  if (hit.status != Slot_result::Status::value ||
+      hit.value.get_type(0) != sol::type::string)
+    return {};
+  return hit.value.get<std::string>(0);
+}
+
 bool ScriptEngine::build_state() {
   auto state = std::make_unique<LuaState>();
   // The guard registers with the state before any script can run.
@@ -291,7 +301,6 @@ std::string ScriptEngine::statusline_text(const Statusline_material &material) {
   if (lua_ == nullptr || memory_.disabled())
     return {};
   const std::vector<std::string> stack = focused_mode_stack();
-  memory_.begin(MemoryGuard::kStatuslineTimeout);
   sol::state_view view(lua_->sol());
   sol::table ed = view.create_table();
   ed["mode_badge"] = material.mode_badge;
@@ -300,12 +309,41 @@ std::string ScriptEngine::statusline_text(const Statusline_material &material) {
   ed["line_count"] = material.line_count;
   ed["path"] = material.path;
   ed["dirty"] = material.dirty;
-  Slot_result hit = slots_.invoke("statusline.render", stack, ed);
-  memory_.end();
-  if (hit.status != Slot_result::Status::value ||
-      hit.value.get_type(0) != sol::type::string)
-    return {}; // the App falls back to its built-in status bar
-  return hit.value.get<std::string>(0);
+  return invoke_string_scoped("statusline.render",
+                              MemoryGuard::kStatuslineTimeout, stack, ed);
+}
+
+std::string ScriptEngine::tabbar_text(const Tabbar_material &material,
+                                      std::span<const std::string> mode_stack) {
+  // statusline_text's contract, one bar up: the ask lives in
+  // tab_bar_items() (never draw), the caller hands the stack in (one
+  // copy per rebuild) and owns the frame-wide budget scope around the
+  // loop (see MemoryGuard::begin_frame — one 20 ms stall per rebuild,
+  // not one per tab; the per-ask arm inside invoke_string_scoped clamps
+  // to that deadline). Every non-string answer lands on the built-in
+  // title.
+  if (lua_ == nullptr || memory_.disabled())
+    return {};
+  sol::state_view view(lua_->sol());
+  sol::table tab_info = view.create_table();
+  tab_info["index"] = material.index;
+  tab_info["path"] = material.path;
+  tab_info["name"] = material.name;
+  tab_info["modified"] = material.modified;
+  tab_info["language"] = material.language;
+  tab_info["cursor_line"] = material.cursor_line;
+  tab_info["cursor_col"] = material.cursor_col;
+  tab_info["is_active"] = material.is_active;
+  tab_info["is_untitled"] = material.is_untitled;
+  // §7 keeps the tab's index as the slot's second argument — a handler
+  // can target the tab without parsing the table.
+  return invoke_string_scoped("tabbar.render", MemoryGuard::kTabBarTimeout,
+                              mode_stack, tab_info,
+                              static_cast<long long>(material.index));
+}
+
+bool ScriptEngine::has_slot(std::string_view name) const {
+  return slots_.has_named_slot(name);
 }
 
 std::optional<std::string> ScriptEngine::hover_content(document::Document &doc,

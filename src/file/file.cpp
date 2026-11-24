@@ -39,6 +39,8 @@
 #include <unistd.h>
 #endif
 
+#include "platform/config.h"
+
 namespace otter::file {
 
 namespace {
@@ -343,6 +345,19 @@ Result<void> write_atomic(const std::string &path, std::string_view content) {
     std::filesystem::remove(*written, ec);
   }
   return {};
+}
+
+Result<void> write_state_file(const std::string &path,
+                              std::string_view content) {
+  if (path.empty())
+    return std::unexpected(
+        make_error(Error_code::invalid_path, path, 0, "empty path"));
+  const std::filesystem::path parent =
+      std::filesystem::path(path).parent_path();
+  if (!parent.empty() && !platform::ensure_dir(parent))
+    return std::unexpected(make_error(Error_code::create_failed, path, 0,
+                                      "cannot create the parent directory"));
+  return write_atomic(path, content);
 }
 
 Result<std::string> read_all(const std::string &path) {

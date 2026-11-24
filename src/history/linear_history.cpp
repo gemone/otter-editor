@@ -1,16 +1,12 @@
 #include "history/linear_history.h"
 
-#include <algorithm>
-#include <climits>
-#include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <optional>
-#include <sstream>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "core/json_reader.h"
 #include "file/file.h"
 #include "platform/config.h"
 
@@ -18,36 +14,9 @@ namespace otter::history {
 
 namespace {
 
-bool write_file(const std::string &path, std::string_view content) {
-  if (path.empty())
-    return false;
-  const std::filesystem::path parent =
-      std::filesystem::path(path).parent_path();
-  if (!parent.empty() && !platform::ensure_dir(parent))
-    return false;
-  return static_cast<bool>(file::write_atomic(path, content));
-}
-
 std::string data_path(const char *name) {
   const std::filesystem::path dir = platform::data_dir();
   return dir.empty() ? std::string{} : (dir / name).string();
-}
-
-// A malformed value is skipped, not trusted: the file may be hand-edited
-// or written by an older version.
-std::optional<std::uint32_t> read_u32(const nlohmann::json &value) {
-  if (!value.is_number_integer())
-    return std::nullopt;
-  const long long number = value.get<long long>();
-  if (number < 0)
-    return std::nullopt;
-  return static_cast<std::uint32_t>(std::min<long long>(number, UINT32_MAX));
-}
-
-std::optional<std::int64_t> read_i64(const nlohmann::json &value) {
-  if (!value.is_number_integer())
-    return std::nullopt;
-  return value.get<std::int64_t>();
 }
 
 } // namespace
@@ -79,15 +48,11 @@ bool load_navigation(NavigableTimeline<NavEntry> &timeline,
     if (!row.is_object())
       continue;
     const auto path_it = row.find("path");
-    const auto line_it = row.find("line");
-    const auto char_it = row.find("character");
     if (path_it == row.end() || !path_it->is_string() ||
         path_it->get<std::string>().empty())
       continue;
-    const std::optional<std::uint32_t> line =
-        line_it == row.end() ? std::nullopt : read_u32(*line_it);
-    const std::optional<std::uint32_t> character =
-        char_it == row.end() ? std::nullopt : read_u32(*char_it);
+    const auto line = core::read_u32(row, "line");
+    const auto character = core::read_u32(row, "character");
     if (!line || !character)
       continue;
     items.push_back(NavEntry{path_it->get<std::string>(), *line, *character});
@@ -117,7 +82,7 @@ bool save_navigation(const NavigableTimeline<NavEntry> &timeline,
                                {"line", entry.line},
                                {"character", entry.character}});
   }
-  return write_file(path, root.dump(2));
+  return static_cast<bool>(file::write_state_file(path, root.dump(2)));
 }
 
 bool load_recent(RecencyLog<RecentFile> &log, const std::string &path) {
@@ -144,10 +109,7 @@ bool load_recent(RecencyLog<RecentFile> &log, const std::string &path) {
         path_it->get<std::string>().empty())
       continue;
     std::int64_t stamp = 0;
-    if (const auto found = row.find("last_opened_unix"); found != row.end()) {
-      if (const std::optional<std::int64_t> value = read_i64(*found))
-        stamp = *value;
-    }
+    core::read_into(row, "last_opened_unix", stamp);
     items.push_back(RecentFile{path_it->get<std::string>(), stamp});
   }
   log.restore(std::move(items));
@@ -164,7 +126,7 @@ bool save_recent(const RecencyLog<RecentFile> &log, const std::string &path) {
     root["files"].push_back(
         {{"path", file.path}, {"last_opened_unix", file.last_opened_unix}});
   }
-  return write_file(path, root.dump(2));
+  return static_cast<bool>(file::write_state_file(path, root.dump(2)));
 }
 
 bool load_commands(RecencyLog<std::string> &log, const std::string &path) {
@@ -194,7 +156,7 @@ bool save_commands(const RecencyLog<std::string> &log,
     text += name;
     text += '\n';
   }
-  return write_file(path, text);
+  return static_cast<bool>(file::write_state_file(path, text));
 }
 
 bool load_recency(RecencyLog<RecentFile> &log, const std::string &path) {
@@ -318,7 +280,7 @@ bool save_replace(const RecencyLog<ReplacePair> &log, const std::string &path) {
     text += escape_field(pair.replace);
     text += '\n';
   }
-  return write_file(path, text);
+  return static_cast<bool>(file::write_state_file(path, text));
 }
 
 } // namespace otter::history

@@ -1,5 +1,6 @@
 #include "app/app.h"
 #include "app/progress.h"
+#include "app/session.h"
 #include "document/property.h"
 #include "editor/wrap.h"
 #include "file/operations.h"
@@ -447,12 +448,25 @@ render::Color App::message_color(Severity severity) const {
 }
 
 App::App() {
-  // The workspace (and, through it, the file tree root): OTTER_ROOT when set
-  // (tests and launchers pin it), else the process cwd. An unreadable or
-  // non-directory path leaves the workspace unset rather than failing
-  // construction.
-  if (auto root = platform::env_var("OTTER_ROOT"); root && !root->empty()) {
-    static_cast<void>(set_workspace(*root));
+  // The session gate reads ONCE here (the process environment is stable
+  // during a session; every later save/restore path stays branch-cheap) —
+  // the SDL dummy-driver static cache uses the same one-read pattern.
+  // "" counts as unset per the platform env contract, so a POSIX-only
+  // OTTER_NO_SESSION="" stays enabled.
+  const auto no_session = platform::env_var("OTTER_NO_SESSION");
+  session_enabled_ = !no_session || no_session->empty();
+
+  // The startup workspace: OTTER_WORKSPACE (the workspace-root env the
+  // launcher contract reserves) first, then OTTER_ROOT (tests and
+  // launchers pin it), then the cwd. Either env only seeds the INITIAL
+  // value — set_workspace (C-x C-p) still overrides at runtime, so the
+  // explicit workspace model stands.
+  std::optional<std::string> startup_root =
+      platform::env_var("OTTER_WORKSPACE");
+  if (!startup_root || startup_root->empty())
+    startup_root = platform::env_var("OTTER_ROOT");
+  if (startup_root && !startup_root->empty()) {
+    static_cast<void>(set_workspace(*startup_root));
   } else {
     std::error_code ec;
     if (const auto cwd = std::filesystem::current_path(ec); !ec)
@@ -617,6 +631,14 @@ App::App() {
     script_->set_notice_channel(
         [this](const std::string &text) { show_status_notice(text); });
   }
+
+  // The saved session does NOT restore here: restore fires on_open /
+  // didOpen and run()'s config-specific server reattach covers only tab(),
+  // so a constructor-end restore would run before plugins/init.lua exist
+  // and strand every restored background tab without its config-specific
+  // server. main() restores right after this constructor and before its
+  // argv open; an explicit open of an already-restored path dedupes through
+  // load_file's find-by-identity.
 }
 
 void App::wire_tab(Tab &t) {
@@ -735,6 +757,7 @@ bool App::tabs_follow_rename(const std::vector<Tab *> &holders,
     active_followed |= holder == active;
   }
   rewatch_path(path_string(old_path).value_or(std::string{}), new_text);
+  note_session_change();
   return active_followed;
 }
 
@@ -1004,6 +1027,7 @@ int App::run() {
 
   debug_memory_dump("exit");
   flush_linear_history(); // the debounce must not drop the tail on quit
+  save_session(); // ditto the session: quit's flush captures final state
   if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
     fprintf(stderr,
             "[run] exit quit_requested=%d save=%d pending=%d "
@@ -1262,6 +1286,7 @@ void App::finish_buffer_swap(
   note_recent_file(path);
   update_title();
   layout_dirty_ = true;
+  note_session_change();
 }
 
 // The ACTIVE buffer's transient surfaces. Dropped before a buffer swap and
@@ -1334,6 +1359,7 @@ void App::activate_tab(std::size_t index) {
   active_tab_ = index;
   rebind_active_surfaces();
   static_cast<void>(resolve_external_change());
+  note_session_change();
 }
 
 // An edit the ACTIVE editor streams frame by frame: a progressive paste,
@@ -1474,6 +1500,10 @@ bool App::teardown_tab(std::size_t index) {
     // surfaces, only its index moves down.
     --active_tab_;
   }
+  // A close writes the session immediately: no service tick runs between a
+  // close and a crash, and the next launch would otherwise reopen the tab
+  // the user just closed.
+  save_session();
   return true;
 }
 
@@ -1782,6 +1812,9 @@ void App::forget_path(Tab &t) {
   if (t.session.has_path())
     unwatch_key(watch_key(std::filesystem::path(t.session.path())));
   t.session.adopt("");
+  // The tab's session row lost its path: the throttled session write must
+  // know (the row will now serialize as untitled).
+  note_session_change();
 }
 
 void App::note_save_for_watch(const std::string &path, std::uint64_t now_ms) {
@@ -3365,6 +3398,9 @@ bool App::service_save() {
       // Do this before the suppression note so the fresh registration is
       // what the note applies to.
       rewatch_path(old_path, path);
+      // The row's path changed identity: the throttled session write must
+      // know.
+      note_session_change();
     }
     // Our own temp+rename save lands as events; suppress them for a short
     // window so a subsequent external change is not lost behind them.
@@ -4198,7 +4234,7 @@ void App::nav_back() {
     return;
   }
   apply_nav_point(*point, /*via_nav=*/true);
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::nav_forward() {
@@ -4208,7 +4244,7 @@ void App::nav_forward() {
     return;
   }
   apply_nav_point(*point, /*via_nav=*/true);
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::notify_prompt_change() {
@@ -4225,7 +4261,7 @@ void App::record_nav_point_at(std::size_t byte) {
     return;
   const lsp::Position from = lsp::to_lsp_position(tab().doc, byte);
   nav_.push(history::NavEntry{tab().session.path(), from.line, from.character});
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 // The shared tail of every search command: surface any engine problem, then
@@ -4751,7 +4787,7 @@ void App::apply_search(std::string query) {
   search_debounce_due_.reset(); // the submit replaces the pending tick
   search_query_ = query;
   search_history_.touch(query);
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
   // The jump pair goes into the nav timeline around the selection.
   search_jump_pending_ = true;
   search_jump_record_ = true;
@@ -5014,7 +5050,7 @@ void App::open_replace_prompt(bool all) {
     last_replace_text_ = text;
     if (search_query_) {
       replace_history_.touch(history::ReplacePair{*search_query_, text});
-      linear_history_dirty_ = true;
+      linear_history_throttle_.mark();
     }
     // Replace-all on a scan that is still streaming would silently cover
     // only the matches known so far. Queue it instead: "all" means all.
@@ -5166,8 +5202,7 @@ void App::replace_current(bool all, std::string replacement) {
 }
 
 void App::flush_linear_history() {
-  linear_history_dirty_ = false;
-  linear_history_last_write_ms_ = history::now_ms();
+  linear_history_throttle_.commit(history::now_ms());
   history::save_navigation(nav_, history::navigation_path());
   history::save_recency(recent_, history::recent_path());
   history::save_recency(command_history_, history::command_path());
@@ -5202,6 +5237,201 @@ void App::load_linear_history() {
   history::load_navigation(nav_, history::navigation_path());
 }
 
+// The session file is small (one row per open tab), so the close/quit-time
+// write is sync on the UI thread (a close must not lose its row if the
+// process dies before the next 1 s tick); the throttle keeps the churn
+// paths (open/switch) off the hot path.
+bool App::save_session() {
+  if (!session_enabled_)
+    return false;
+  return write_session_file(history::now_ms());
+}
+
+// The one write body. `now_ms` is both the throttle's commit stamp and the
+// only clock this write sees: re-reading the wall clock inside the service
+// seam would let a preempted tick record a LATER stamp than the gate was
+// evaluated against, and the next due() would wait an extra window for
+// nothing.
+bool App::write_session_file(std::uint64_t now_ms) {
+  Session_data data;
+  data.workspace_root = workspace_root_string();
+  // The EMITTED index of the active tab: untitled tabs are skipped below,
+  // so the raw active_tab_ would point past the emitted row when untitled
+  // tabs sit left of the active one (restore maps last_active_tab through
+  // the emitted list).
+  std::size_t emitted = 0;
+  for (const auto &t : tabs_) {
+    // Untitled tabs carry no re-openable identity: nothing to restore, so
+    // nothing is emitted.
+    if (!t->session.has_path())
+      continue;
+    if (t.get() == &tab())
+      data.last_active_tab = emitted;
+    ++emitted;
+    Session_tab &entry = data.tabs.emplace_back();
+    entry.path = t->session.path();
+    const editor::Cursor &caret = t->editor.cursor();
+    entry.cursor.byte_offset = caret.byte_offset(t->doc);
+    entry.cursor.line = static_cast<std::uint32_t>(caret.line());
+    entry.cursor.char_col = static_cast<std::uint32_t>(caret.char_col());
+    entry.has_selection = t->editor.has_selection();
+    if (entry.has_selection) {
+      const auto [first, second] = t->editor.selection_range();
+      entry.sel_start = first;
+      entry.sel_end = second;
+    }
+    // The parked anchor of a background tab. The ACTIVE tab's live scroll
+    // lives in the view (Tab::scroll is written only when a tab parks), so
+    // read the same source park_active_tab uses for it.
+    entry.scroll_line = (t.get() == &tab()) ? editor_view_->scroll_anchor().line
+                                            : t->scroll.line;
+  }
+  const std::string file = session_file_path();
+  if (file.empty()) {
+    log_.warning("session: nowhere to write (no config dir)");
+    return false;
+  }
+  if (auto written = file::write_state_file(file, serialize_session(data));
+      !written) {
+    log_.warning("session: cannot save: " + file::message(written.error()));
+    return false;
+  }
+  session_throttle_.commit(now_ms);
+  return true;
+}
+
+// Pass 1 opens only; pass 2 applies cursor/selection/scroll. The split is
+// the park hazard: every open parks the previously active tab and the park
+// writes the view's fresh anchor into its Tab::scroll, so no per-tab value
+// survives an earlier application — apply only after all opens have run.
+// Restore is called from main() right after construction (why not the
+// constructor: see the constructor comment); missing files are skipped
+// (with a log); per-tab values are clamped, never trusted.
+void App::restore_session() {
+  if (!session_enabled_)
+    return;
+  const std::string file = session_file_path();
+  if (file.empty())
+    return;
+  auto text = file::read_all(file);
+  if (!text)
+    return; // no session yet: a quiet fresh start
+  const auto data = parse_session(*text);
+  if (!data) {
+    log_.warning("session: corrupt or truncated; starting fresh");
+    return;
+  }
+  // Pass 1. stored row index -> position in tabs_, recorded per PATH row;
+  // an untitled row (hand-edited or older files may carry them) appends a
+  // fresh untitled tab and maps through the surviving pathless tabs below.
+  // Missing files are skipped entirely.
+  std::vector<std::pair<std::size_t, std::size_t>> opened;
+  std::vector<std::size_t> untitled_rows;
+  restoring_session_ = true;
+  for (std::size_t i = 0; i < data->tabs.size(); ++i) {
+    const Session_tab &entry = data->tabs[i];
+    if (entry.path.empty()) {
+      // A hand-edited file's untitled row: a fresh tab, in place.
+      open_fresh_tab();
+      untitled_rows.push_back(i);
+    } else {
+      std::error_code ec;
+      if (!std::filesystem::exists(std::filesystem::path(entry.path), ec)) {
+        log_.info("session: missing, skipped: " + entry.path);
+        continue;
+      }
+      if (!open_tab(entry.path))
+        continue; // the open already announced its failure
+      opened.push_back({i, tabs_.size() - 1});
+    }
+  }
+  restoring_session_ = false;
+  if (opened.empty() && untitled_rows.empty())
+    return; // nothing restored: the constructor's untitled placeholder stands
+  // Pass 2. Byte authority: line/char_col are informational. The clamp IS
+  // the guard for a file truncated since the save ...
+  for (const auto [stored, position] : opened) {
+    const Session_tab &entry = data->tabs[stored];
+    Tab &t = *tabs_[position];
+    const std::size_t length = t.doc.byte_length();
+    const std::size_t byte = static_cast<std::size_t>(
+        std::min(entry.cursor.byte_offset, static_cast<std::uint64_t>(length)));
+    static_cast<void>(t.editor.select_range(byte, byte));
+    if (entry.has_selection) {
+      const std::size_t start = static_cast<std::size_t>(
+          std::min(entry.sel_start, static_cast<std::uint64_t>(length)));
+      const std::size_t end = static_cast<std::size_t>(
+          std::min(entry.sel_end, static_cast<std::uint64_t>(length)));
+      if (start <= end)
+        static_cast<void>(t.editor.select_range(start, end));
+    }
+    // Clamp through the sparse index: line_count() scans a streamed
+    // document to EOF (seconds on a multi-GiB file), while
+    // known_line_count() reads only the index already built — at least 1,
+    // so the -1 is safe.
+    t.scroll.line = static_cast<std::size_t>(
+        std::min(entry.scroll_line,
+                 static_cast<std::uint64_t>(t.doc.known_line_count() - 1)));
+  }
+  // Untitled rows map to the surviving pathless tabs in tab order: an
+  // appended one can have been replaced by a later path row's open (the
+  // clean-untitled placeholder rule), and the fresh-start tab itself can
+  // play the session's untitled slot — what must survive is the COUNT and
+  // the tab order, not which object plays the role.
+  std::vector<std::size_t> untitled_positions;
+  for (std::size_t p = 0; p < tabs_.size(); ++p)
+    if (!tabs_[p]->session.has_path())
+      untitled_positions.push_back(p);
+  // Exact remap over every row that produced a tab (path rows and untitled
+  // rows alike); a stored index that named a skipped row keeps the last
+  // opened tab active (it already is after pass 1).
+  const std::size_t want =
+      std::min(data->last_active_tab, data->tabs.size() - 1);
+  bool matched = false;
+  for (const auto [stored, position] : opened) {
+    if (stored == want) {
+      activate_tab(position);
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
+    // `want` names an untitled row: the k-th untitled row takes the k-th
+    // surviving pathless tab. A hand-edited file can name more untitled
+    // rows than survived (open_tab replaces clean placeholders), so an
+    // unserved row keeps the last opened tab active — same as a skipped row.
+    for (std::size_t r = 0; r < untitled_rows.size(); ++r) {
+      if (untitled_rows[r] == want && r < untitled_positions.size()) {
+        activate_tab(untitled_positions[r]);
+        break;
+      }
+    }
+  }
+  // The restore's own opens marked the session dirty through the normal
+  // open path; clear it so the first service tick does not rewrite what
+  // was just read (a redundant write ~1 s after every startup).
+  session_throttle_ = {};
+}
+// A named seam rather than a bare flag write at every call site: the
+// per-tab state stage (F5) hooks the same dirty mark, so each site stays
+// one call instead of one inline flag assignment.
+void App::note_session_change() { session_throttle_.mark(); }
+
+// The clock comes in as a parameter so tests drive the throttle without
+// sleeps; the stamp the flush commits is the same injected value (see
+// write_session_file).
+bool App::service_session_save(std::uint64_t now_ms) {
+  if (!session_throttle_.due(now_ms, 1000))
+    return false;
+  return write_session_file(now_ms);
+}
+
+std::string App::session_file_path() const {
+  // workspace_start() falls back to the cwd when the constructor left the
+  // workspace unset, so the key is never an accidental empty string.
+  return session_file_for_root(path_string(workspace_start()).value_or(""));
+}
+
 std::string App::canon_path_or_same(const std::string &path) {
   try {
     return platform::canon_or_same(std::filesystem::path(path)).string();
@@ -5211,40 +5441,44 @@ std::string App::canon_path_or_same(const std::string &path) {
 }
 
 void App::note_recent_file(const std::string &path) {
+  // The restore's opens are not user activity: without this, every launch
+  // floods recent.json (and its recency order) with the restored files.
+  if (restoring_session_)
+    return;
   std::string stored = canon_path_or_same(path);
   const std::int64_t now = static_cast<std::int64_t>(history::now_ms() / 1000);
   recent_.touch(history::RecentFile{std::move(stored), now});
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::clear_navigation_history() {
   nav_.clear();
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::clear_recent_files() {
   recent_.clear();
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::clear_command_history() {
   command_history_.clear();
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::set_navigation_max_size(std::size_t size) {
   nav_.set_max_size(size);
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::set_recent_max_size(std::size_t size) {
   recent_.set_max_size(size);
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::set_command_max_size(std::size_t size) {
   command_history_.set_max_size(size);
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::set_search_timeout_ms(std::uint32_t milliseconds) {
@@ -5264,22 +5498,22 @@ void App::set_regex_search(bool enabled) {
 
 void App::clear_search_history() {
   search_history_.clear();
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::clear_replace_history() {
   replace_history_.clear();
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::set_search_max_size(std::size_t size) {
   search_history_.set_max_size(size);
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 void App::set_replace_max_size(std::size_t size) {
   replace_history_.set_max_size(size);
-  linear_history_dirty_ = true;
+  linear_history_throttle_.mark();
 }
 
 bool App::open_recent(std::size_t index) {
@@ -6087,6 +6321,9 @@ bool App::set_workspace(const std::filesystem::path &dir) {
   // DIFFERENT tree root uses otter.filetree.set_root without moving the
   // workspace's notion of "current directory".
   file_tree_.set_root(workspace_root_);
+  // A workspace change moves the session file's identity (the hash key),
+  // so the change is a session change too.
+  note_session_change();
   return true;
 }
 
@@ -6719,6 +6956,8 @@ void App::setup_keymap() {
   // -- files ------------------------------------------------------------------
   add_command("save_file", "Save the current file", "file",
               [this] { save_file(); });
+  add_command("save_session", "Save the session file now", "file",
+              [this] { save_session(); });
   add_command("save_file_as", "Save to a chosen path", "file", [this] {
     dialog_intent_ = Dialog_intent::save_as;
     dialog_.show_save(*window_);
@@ -6920,7 +7159,7 @@ void App::setup_keymap() {
     const command::CommandId id = mx_.filtered[mx_.selected].id;
     if (const command::Command *selected = commands_.get(id)) {
       command_history_.touch(selected->name);
-      linear_history_dirty_ = true;
+      linear_history_throttle_.mark();
     }
     // exit BEFORE executing: the command may switch modes itself
     switch_state_back();
@@ -7894,13 +8133,15 @@ bool App::service_timers() {
     popup_promote_pending_ = false;
     promote_queued_popup();
   }
-  if (linear_history_dirty_) {
-    const std::uint64_t now = history::now_ms();
-    if (now - linear_history_last_write_ms_ >= 1000) {
-      flush_linear_history();
-      dirty = true;
-    }
+  // Both persisted-state throttles share the same shape (Throttle, app.h):
+  // a 1 s debounce so a service tick is idle time and input events never
+  // pay for the fsync+rename.
+  if (linear_history_throttle_.due(history::now_ms(), 1000)) {
+    flush_linear_history();
+    dirty = true;
   }
+  if (service_session_save(history::now_ms()))
+    dirty = true;
   // A background save reports progress and completion here; the document
   // stays editable throughout. Pending edit jobs (huge cuts streaming to
   // the payload store) ride the same polling cadence.

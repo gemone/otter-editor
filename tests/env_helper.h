@@ -1,6 +1,8 @@
 // Process-environment helper shared by the app/config tests: setenv on
 // POSIX, _putenv_s on Windows (an empty value removes the variable in
-// the UCRT).
+// the UCRT). OTTER_NO_SESSION=1 rides along in the headless env: the App
+// side treats "" and unset alike (the platform env contract), so only an
+// explicit OTTER_NO_SESSION=1 turns the session file off.
 
 #pragma once
 
@@ -74,6 +76,10 @@ inline bool headless_app_env(const char *data_dir_name) {
   set_env_var("SDL_AUDIODRIVER", "dummy");
   set_env_var("OTTER_NO_CONFIG", "1");
   set_env_var("OTTER_NO_PLUGIN", "1");
+  // The session file's restore and save are off in tests: no suite touches
+  // the developer's real config dir, and a pre-existing session file must
+  // not reshape a suite's expected tab list. session_test opts out.
+  set_env_var("OTTER_NO_SESSION", "1");
   const std::string data_dir = fresh_temp_dir(data_dir_name);
   set_env_var("OTTER_DATA_DIR", data_dir.c_str());
   return true;

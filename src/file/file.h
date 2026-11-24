@@ -71,6 +71,12 @@ inline constexpr std::string_view kTemp_infix = ".otter-tmp-";
 [[nodiscard]] Result<void> write_atomic(const std::string &path,
                                         std::string_view content);
 
+// ensure_dir(parent) + write_atomic in one call: the persist-small-state
+// sequence (linear histories, session file) named once so callers cannot
+// drift on creating the parent first. An empty path is invalid_path.
+[[nodiscard]] Result<void> write_state_file(const std::string &path,
+                                            std::string_view content);
+
 // The streaming form: `produce` feeds chunks to the sink; the temp file is
 // flushed/synced/renamed exactly like write_atomic. Returns the path the
 // old target was renamed to when it is open/mapped and cannot be replaced

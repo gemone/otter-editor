@@ -211,6 +211,7 @@ target("test_script")
 -- watcher's background latch) on the same loop.
 headless_app_test("app")
 headless_app_test("tabs")
+headless_app_test("session")
 
 -- tree-sitter grammars + queries ship next to this binary so the dlopen
 -- fallback and highlight loading find them.

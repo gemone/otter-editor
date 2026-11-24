@@ -178,6 +178,28 @@ Popup_origin popup_origin_at(Popup_anchor anchor, float win_w,
                              float content_bottom, float panel_w,
                              float panel_h);
 
+// The write-behind throttle for the persisted UI state (one instance per
+// subsystem: the linear histories, the session file): mark on every
+// mutation, due() gates the 1 s service-tick flush, commit after the write.
+// Small and in-App on purpose: the persisted files are App-level concerns
+// (they span tabs, recent files, commands...), and the semantics (1 s
+// debounce from the LAST write) match what both subsystems already
+// implement — mark() never moves last_ms, so the first flush happens one
+// full window after the change, and commit() stamps the clock the caller
+// passes so test seams can inject time.
+struct Throttle {
+  bool dirty = false;
+  std::uint64_t last_ms = 0;
+  void mark() { dirty = true; }
+  bool due(std::uint64_t now, std::uint64_t min_ms) const {
+    return dirty && now - last_ms >= min_ms;
+  }
+  void commit(std::uint64_t now) {
+    dirty = false;
+    last_ms = now;
+  }
+};
+
 class App {
   static const otter::log::Logger log_;
 
@@ -325,6 +347,32 @@ public:
   // Open the chooser; browsing is Enter, committing is Ctrl-Enter. Also the
   // body behind otter.workspace.switch and the C-x C-p binding.
   void workspace_switch();
+
+  // -- session persistence (v2 JSON) ---------------------------------------
+  // The open tabs with their cursor/selection/scroll, at
+  // config_dir()/workspaces/<sha256 of the canonical workspace root>.json
+  // (session.h). One file per workspace, so two windows on different roots
+  // never overwrite each other.
+  // Immediate atomic write; false = I/O failure (logged) or the feature
+  // gate. The gate (OTTER_NO_SESSION) is the headless tests' escape hatch:
+  // every suite that constructs App through headless_app_env gets
+  // OTTER_NO_SESSION=1 plus pinned data dirs, so no suite but session_test
+  // (which pins its own OTTER_CONFIG_DIR and opts out) can reach the
+  // developer's real config dir.
+  bool save_session();
+  // Read + open + clamp. Env-gated (OTTER_NO_SESSION). Called from main()
+  // after construction and before its argv open — the placement rationale
+  // (why not the constructor) is the constructor's comment.
+  void restore_session();
+  // Throttled dirty mark: open/switch/rename/workspace call this; the 1 s
+  // flush rides the service tick (cursor-only motion does NOT mark — quit's
+  // immediate flush captures the final state anyway).
+  void note_session_change();
+  // Time-injected flush seam (the service tick passes history::now_ms()).
+  // True when a write happened.
+  bool service_session_save(std::uint64_t now_ms);
+  // The path this workspace's session file lives at (test seam).
+  std::string session_file_path() const;
 
   // -- search / replace ----------------------------------------------------
   // The query is the only persistent state; matches are recomputed from the
@@ -1796,9 +1844,23 @@ private:
   bool linear_history_loaded_ = false;
   // Linear-history saves are debounced (1 s, input events must not pay for
   // fsync+rename); the run loop flushes, and run() flushes before exit.
-  bool linear_history_dirty_ = false;
-  std::uint64_t linear_history_last_write_ms_ = 0;
+  Throttle linear_history_throttle_;
+  // The session file rides the same 1 s debounce: a dirty mark per
+  // open/switch/rename/workspace change, a flush per service tick.
+  Throttle session_throttle_;
+  // Evaluated once at construction: the process environment is stable
+  // during a session, and "" counts as unset per the platform env
+  // contract (so a POSIX-only OTTER_NO_SESSION="" stays enabled).
+  bool session_enabled_ = true;
+  // True inside restore_session's open pass: the restore's opens are not
+  // user activity, so note_recent_file must not flood recent.json with
+  // them.
+  bool restoring_session_ = false;
   void flush_linear_history();
+  // The one session-write body; `now_ms` is the stamp the throttle commits
+  // (the service seam passes the injected clock, the immediate paths pass
+  // history::now_ms() — one clock per write, never mixed).
+  bool write_session_file(std::uint64_t now_ms);
   void load_linear_history();
   void note_recent_file(const std::string &path);
   void apply_nav_point(const history::NavEntry &point, bool via_nav);

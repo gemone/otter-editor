@@ -144,6 +144,17 @@ constexpr std::string_view kAction_unavailable_reloaded =
 constexpr std::string_view kAction_unavailable_removed =
     "Action unavailable — script removed it";
 
+// The shared refusals, one wording per state so the same condition cannot
+// read two ways across the command surface (bytes pinned by tests).
+constexpr std::string_view kStreaming_open_notice =
+    "Finishing the edit... open again when it drains";
+constexpr std::string_view kSaving_in_progress_notice =
+    "Saving already in progress";
+constexpr std::string_view kBusy_close_notice =
+    "Busy — close again when it finishes";
+constexpr std::string_view kUnsaved_close_notice =
+    "Unsaved changes — close again to confirm";
+
 // The confirm card's answer hint: the visible default plus the universal exit.
 std::string popup_confirm_hint(bool default_yes) {
   return std::string(default_yes ? "[Y/n]" : "[y/N]") + "  Esc cancels";
@@ -738,6 +749,14 @@ bool App::reload_blocked() const {
   return tab_busy(active_tab_) || active_streaming_edit();
 }
 
+// A close cannot touch this tab yet: the ACTIVE tab adds its streaming edit
+// (a paste or replay drives the shared surfaces) to a background tab's cut
+// job or save. Byte-for-byte the guard close_tab and the discard answer
+// applied inline before this helper existed.
+bool App::close_blocked(std::size_t index) const {
+  return index == active_tab_ ? reload_blocked() : tab_busy(index);
+}
+
 App::~App() {
   stop_save();
   // Deterministic teardown: the finder's worker must be joined before the
@@ -1064,10 +1083,8 @@ bool App::load_file(const std::string &path) {
   // would replay the old buffer's queued keys into the new one. Refuse
   // until it drains, like the single-document flow did. A cut job or a
   // save is no obstacle: each keeps writing its own buffer.
-  if (active_streaming_edit()) {
-    status_notice_ = "Finishing the edit... open again when it drains";
+  if (refuse_if_streaming())
     return false;
-  }
   // A file already open switches to its tab; otherwise the file opens in a
   // NEW tab. Opening never discards the active buffer, so the
   // single-document unsaved-changes refusal is gone (that guard belongs to
@@ -1151,13 +1168,9 @@ void App::finish_buffer_swap(
   // its change events; the extension-selected grammar opens afterwards
   syntax_.close();
   // For a buffer being replaced this is the close side for the outgoing
-  // body: the LSP session goes away and — the point of the B1 lifecycle —
-  // every Lua-held doc object for the old buffer goes inert BEFORE the
-  // bytes are replaced. A brand-new tab's document was never opened, so
-  // both calls are no-ops there.
-  lsp_.on_document_closed(t.doc);
-  if (script_)
-    script_->on_document_closed(t.doc);
+  // body — the B1 lifecycle, before the bytes are replaced. A brand-new
+  // tab's document was never opened, so the pair is a no-op there.
+  close_document(t.doc);
   t.history_deferred_dir.clear();
   // The body rebinds to this tab BEFORE the bytes land (attach drops the
   // old buffer's anchor and wrap cache), so the change listener's
@@ -1328,6 +1341,17 @@ bool App::active_streaming_edit() const {
          !paste_queue_.empty();
 }
 
+// The streaming-edit refusal of the open family (load_file, tab_new,
+// tab_reopen), one wording for the one state. Each caller places the guard
+// where its own flow needs it: tab_reopen before it consumes the reopen
+// entry, tab_new never routes through load_file.
+bool App::refuse_if_streaming() {
+  if (!active_streaming_edit())
+    return false;
+  status_notice_ = kStreaming_open_notice;
+  return true;
+}
+
 bool App::switch_tab(std::size_t index) {
   if (index >= tabs_.size() || index == active_tab_)
     return false;
@@ -1363,25 +1387,72 @@ bool App::resolve_external_change() {
   return !path.empty() && adopt_external_content(path);
 }
 
+// The last tab's teardown and tab_new share one shape: a fresh untitled
+// tab takes over and every surface rebinds to it (append_tab alone leaves
+// editor_view_ attached to the outgoing buffer).
+void App::open_fresh_tab() {
+  append_tab();
+  rebind_active_surfaces();
+}
+
 bool App::close_tab(std::size_t index) {
   if (index >= tabs_.size())
     return false;
   Tab &t = *tabs_[index];
+  // Busy BEFORE dirty: the card must not offer Save on a tab whose cut job
+  // or save has to finish anyway (the answer could land long after the
+  // press — busy wins over the card), and a queued retry-save on the same
+  // tab would otherwise turn a refused close into a confirmed one.
+  if (close_blocked(index)) {
+    status_notice_ = kBusy_close_notice;
+    return false;
+  }
   if (unsaved(t)) {
-    status_notice_ = "Unsaved changes — save before closing the tab";
+    // An untitled dirty tab has no file to save onto (the card's Save would
+    // have nothing to write; the save-as flow is a deliberate scope cut),
+    // so it keeps the plain refusal.
+    if (!t.session.has_path()) {
+      status_notice_ = "Unsaved changes — save before closing the tab";
+      return false;
+    }
+    open_close_confirm(t);
     return false;
   }
-  if (tab_busy(index) || (&t == &tab() && active_streaming_edit())) {
-    status_notice_ = "Busy — close again when it finishes";
-    return false;
-  }
-  if (t.session.has_path())
-    unwatch_key(watch_key(std::filesystem::path(t.session.path())));
-  // Buffer-identity teardown BEFORE the tab's objects die: the LSP session
-  // closes and every Lua-held doc object goes inert.
-  lsp_.on_document_closed(t.doc);
+  return teardown_tab(index);
+}
+
+// The buffer-identity close side shared by finish_buffer_swap (a replaced
+// buffer) and teardown_tab (a closed tab): the LSP session closes and every
+// Lua-held doc object goes inert before the bytes are replaced or the tab's
+// objects die.
+void App::close_document(document::Document &doc) {
+  lsp_.on_document_closed(doc);
   if (script_)
-    script_->on_document_closed(t.doc);
+    script_->on_document_closed(doc);
+}
+
+// The teardown half of close_tab. The guards stay up in close_tab: the
+// confirmed close (Save/Don't save) already validated busy/dirty when the
+// card was built and re-checks at run time, and duplicating them here would
+// silently re-route a confirmed Don't save back into the card. The
+// recently-closed entry lands BEFORE the erase, while session.path() is
+// still alive.
+bool App::teardown_tab(std::size_t index) {
+  Tab &t = *tabs_[index];
+  if (t.session.has_path()) {
+    // The watch_key form doubles as the reopen entry: absolute +
+    // lexically_normal is exactly what load_file accepts. RecencyLog's
+    // dedupe is global — a re-close moves the path to the newest slot —
+    // and it caps the list by itself; an empty key (unrepresentable path)
+    // is not recorded, it never was openable text.
+    const std::string key = watch_key(std::filesystem::path(t.session.path()));
+    if (!key.empty())
+      recently_closed_.touch(key);
+    unwatch_key(key);
+  }
+  // Buffer-identity teardown BEFORE the tab's objects die (see
+  // close_document).
+  close_document(t.doc);
   const bool was_active = index == active_tab_;
   // A streamed buffer releases its mapping here, so a file an earlier save
   // renamed aside may be removable now (stale ones too).
@@ -1389,8 +1460,7 @@ bool App::close_tab(std::size_t index) {
   try_remove_aside();
   if (tabs_.empty()) {
     // The list never empties: a fresh untitled buffer takes over.
-    append_tab();
-    rebind_active_surfaces();
+    open_fresh_tab();
   } else if (was_active) {
     // The neighbor takes the keyboard (the closing index clamps to the
     // last tab).
@@ -1401,6 +1471,121 @@ bool App::close_tab(std::size_t index) {
     --active_tab_;
   }
   return true;
+}
+
+// The dirty close's decision card. Modal (open_action_popup forces it): Esc
+// and C-g decline through the popup layer's `no` (unset here = cancel), the
+// declared keys s/d/c answer their rows, digits 1..3 pick slots. The
+// address forms split by lifetime: open_close_confirm takes the reference
+// because it runs inside close_tab's stack frame, while the card actions
+// take the pointer — they outlive that frame, running when the user
+// answers. The address itself is stable (tabs_ is a vector of unique_ptr,
+// so erasing other tabs never moves a pointee), and every action
+// re-validates index_of_tab at run time, the pattern the retry-save action
+// already proves. A fresh card also resets the tab's pending
+// close-after-save intent: the user is making a new decision, which
+// supersedes whatever a previous failed close-save still had pending.
+void App::open_close_confirm(Tab &t) {
+  t.close_after_save = false;
+  Tab *owner = &t;
+  Popup_action save_row("Save", [this, owner] { close_confirm_save(owner); });
+  save_row.key = "s";
+  Popup_action discard_row("Don't save",
+                           [this, owner] { close_confirm_discard(owner); });
+  discard_row.key = "d";
+  Popup_action cancel_row("Cancel", [] {});
+  cancel_row.key = "c";
+  open_action_popup(
+      "Close tab", t.session.path() + " has unsaved changes",
+      {std::move(save_row), std::move(discard_row), std::move(cancel_row)},
+      Severity::warn);
+}
+
+// The shared activate-before-save validation of the two actions that start
+// a save outside save_file (the retry card and the close card's Save
+// answer). Guards ordered so a refusal never changes the active tab: busy
+// and the save slot first, only then the switch. The streaming check is
+// the predicate close_tab applied before the card — the modal card makes
+// it unreachable today, kept as the cheap invariant since callbacks bypass
+// close_tab's guards.
+bool App::activate_for_save(Tab *t, std::size_t index) {
+  if (tab_busy(index) || save_) {
+    status_notice_ = kSaving_in_progress_notice;
+    return false;
+  }
+  if (&*t == &tab() && active_streaming_edit()) {
+    status_notice_ = "Finishing the edit... save again when it drains";
+    return false;
+  }
+  if (index != active_tab_ && !switch_tab(index))
+    return false; // refused: switch_tab already said why
+  return true;
+}
+
+// Save first, close when it lands: the confirmed intent rides ON the tab
+// (close_after_save) and service_save consumes it once the outcome is
+// known. Don't save closes now (the sibling below).
+void App::close_confirm_save(Tab *owner) {
+  const auto index = index_of_tab(owner);
+  if (!index)
+    return; // gone: the card answer is inert
+  if (!activate_for_save(owner, *index))
+    return;
+  owner->close_after_save = true;
+  if (!start_save(owner->session.path(), /*save_as=*/false)) {
+    // The on_before_save veto posted its own notice; the tab stays and the
+    // pending close intent goes with the refused save.
+    owner->close_after_save = false;
+  }
+}
+
+// Don't save: close now, without touching the journal (the tab's editor and
+// its undo history die with it). The busy re-check is the one reachable
+// race — a queued-ahead retry-save card answered while ours waited promotes
+// this card onto a tab that just gained an in-flight save.
+void App::close_confirm_discard(Tab *owner) {
+  const auto index = index_of_tab(owner);
+  if (!index)
+    return;
+  if (close_blocked(*index)) {
+    status_notice_ = kBusy_close_notice;
+    return;
+  }
+  static_cast<void>(teardown_tab(*index));
+}
+
+// -- tab commands (stage 14 F2): the layer the keys and M-x run ------------
+
+void App::tab_next() {
+  static_cast<void>(switch_tab((active_tab_ + 1) % tabs_.size()));
+}
+
+void App::tab_prev() {
+  static_cast<void>(
+      switch_tab((active_tab_ + tabs_.size() - 1) % tabs_.size()));
+}
+
+void App::tab_new() {
+  if (refuse_if_streaming())
+    return;
+  park_active_tab();
+  open_fresh_tab();
+}
+
+void App::tab_close() { static_cast<void>(close_tab(active_tab_)); }
+
+bool App::tab_reopen() {
+  // Refuse BEFORE popping: a refused open keeps its entry so the next
+  // reopen can try again once the streaming edit drained.
+  if (refuse_if_streaming())
+    return false;
+  // Entry always consumed — a missing file posts "Open failed — why", an
+  // already-open one switches (load_file), and repeated reopen walks back
+  // through the list.
+  const std::optional<std::string> key = recently_closed_.pop_newest();
+  if (!key)
+    return false; // nothing to reopen: silent, like an empty history
+  return load_file(*key);
 }
 
 bool App::any_tab_dirty() const {
@@ -1471,7 +1656,7 @@ void App::save_file() {
     return;
   }
   if (save_) {
-    status_notice_ = "Saving already in progress";
+    status_notice_ = kSaving_in_progress_notice;
     return;
   }
   if (!tab().session.has_path()) {
@@ -1489,7 +1674,7 @@ void App::save_file_as(const std::string &path) {
     return;
   }
   if (save_) {
-    status_notice_ = "Saving already in progress";
+    status_notice_ = kSaving_in_progress_notice;
     return;
   }
   start_save(path, /*save_as=*/true);
@@ -3074,6 +3259,14 @@ bool App::service_save() {
   // by address, never through tab().
   Tab *owner = save_->owner;
   save_.reset(); // the worker is joined
+  // One read, before anything below can close `owner`: every drift check
+  // compares against the revision the worker snapshotted, and the quit gate
+  // must not touch `owner` after a latch close tore it down.
+  const bool at_saved_revision = owner->doc.revision() == revision;
+  // The close intent, read before the save hooks run: a hook that executes
+  // a command (e.g. tab_close) can tear `owner` down mid-completion, so the
+  // latch below must not read the flag through `owner` afterwards.
+  const bool wants_close = owner->close_after_save;
 
   if (!outcome->written) {
     const std::string why = file::message(outcome->written.error());
@@ -3089,19 +3282,17 @@ bool App::service_save() {
                                     [this, path, save_as, owner, message_id] {
                                       // The retry saves the SAME buffer: its
                                       // tab must still exist (it can have
-                                      // been closed after this job ended)
-                                      // and is made active first, since
-                                      // start_save snapshots the active
-                                      // tab — through switch_tab, so a
-                                      // streaming edit on the active tab
-                                      // still owns the keyboard.
+                                      // been closed after this job ended).
+                                      // The dead-tab case keeps its own
+                                      // dismissal here; everything else is
+                                      // the shared activate-before-save
+                                      // validation.
                                       const auto index = index_of_tab(owner);
                                       if (!index) {
                                         notifications_.dismiss(message_id);
                                         return;
                                       }
-                                      if (*index != active_tab_ &&
-                                          !switch_tab(*index))
+                                      if (!activate_for_save(owner, *index))
                                         return; // refused: the error stays up
                                       // Only a retry that actually started
                                       // consumes the failure it answers; a
@@ -3131,7 +3322,7 @@ bool App::service_save() {
     if (auto meta = platform::file_metadata(path); meta)
       anchor.meta = *meta;
     // Edits made while the worker wrote are not in the file: keep dirty.
-    if (owner->doc.revision() == revision)
+    if (at_saved_revision)
       owner->doc.mark_clean();
     // The notice lane belongs to the ACTIVE tab: a background owner's
     // completion leaves whatever the user is looking at alone.
@@ -3179,6 +3370,40 @@ bool App::service_save() {
     debug_memory_dump("save");
     trim_heap();
   }
+  // A close the user confirmed with Save. The intent lives ON the owner tab
+  // (Tab::close_after_save), so this completion can only ever act on the
+  // tab it wrote: a different tab's save cannot close a tab it does not
+  // own, and a failed write leaves the intent for that tab's next save.
+  // Consume it after the outcome branch (mark_clean, the notice lane and
+  // the history anchor settled) and BEFORE the quit gate: a confirmed close
+  // of the last tab appends a fresh untitled whose clean state is what lets
+  // the quit gate run. The intent was hoisted before the hooks ran, and a
+  // hook may have closed this very tab since (a command tears `owner`
+  // down): re-validate liveness before the first dereference. A gone tab
+  // has nothing left to close, so only a live one reaches the branches
+  // below; the quit gate reads only hoisted values either way.
+  if (wants_close && outcome->written) {
+    if (const auto index = index_of_tab(owner)) {
+      if (!at_saved_revision) {
+        owner->close_after_save = false;
+        post_message(Severity::warn,
+                     "Buffer changed while saving — close again to confirm");
+      } else if (unsaved(*owner)) {
+        // Defensive: mark_clean ran above on the same condition, so only a
+        // hook that edited the buffer mid-completion reaches this. Name the
+        // state instead of silently dropping the confirmed close.
+        owner->close_after_save = false;
+        post_message(Severity::warn, std::string(kUnsaved_close_notice));
+      } else if (tab_busy(*index)) {
+        // A cut job still writes the owner after the save: keep the tab
+        // until it drains.
+        owner->close_after_save = false;
+        post_message(Severity::warn, std::string(kBusy_close_notice));
+      } else {
+        static_cast<void>(teardown_tab(*index));
+      }
+    }
+  }
   // The revision and the discard below name the buffer the worker wrote
   // (the owner's); the quit gates wait for every tab's cut job and the
   // active tab's streaming edit.
@@ -3191,7 +3416,7 @@ bool App::service_save() {
       // that landed after it (or a failed write, which saved nothing).
       // Discarding now would lose those silently, so re-ask through the
       // normal unsaved guard.
-      if (!outcome->written || owner->doc.revision() != revision) {
+      if (!outcome->written || !at_saved_revision) {
         request_quit();
       } else {
         // The anchor (if the write succeeded) is the new base: discarding
@@ -6406,6 +6631,32 @@ void App::setup_keymap() {
                 dialog_intent_ = Dialog_intent::open;
                 dialog_.show_open(*window_);
               });
+
+  // -- tabs -------------------------------------------------------------------
+  // The commands are the layer the keys and M-x speak; the direct seams
+  // (switch_tab/close_tab) stay the authority the tests drive. close_tab's
+  // card is built in open_close_confirm; tab_close just carries the ACTIVE
+  // index there.
+  add_command("tab_next", "Switch to the next tab (wraps)", "tabs",
+              [this] { tab_next(); });
+  add_command("tab_prev", "Switch to the previous tab (wraps)", "tabs",
+              [this] { tab_prev(); });
+  add_command("tab_new", "Open a fresh untitled tab", "tabs",
+              [this] { tab_new(); });
+  add_command("tab_close", "Close the active tab", "tabs",
+              [this] { tab_close(); });
+  add_command("tab_reopen", "Reopen the most recently closed tab", "tabs",
+              [this] { static_cast<void>(tab_reopen()); });
+  // ctrl-1..8 pick the exact slot; ctrl-9 is tab_last — beyond the eight
+  // slots a keyboard can name, the wrap-around target keeps working at any
+  // count.
+  for (std::size_t slot = 0; slot < 8; ++slot) {
+    add_command("tab_switch:" + std::to_string(slot),
+                "Switch to tab " + std::to_string(slot + 1), "tabs",
+                [this, slot] { static_cast<void>(switch_tab(slot)); });
+  }
+  add_command("tab_last", "Switch to the last tab", "tabs",
+              [this] { static_cast<void>(switch_tab(tabs_.size() - 1)); });
 
   // -- app / modes
   // --------------------------------------------------------------

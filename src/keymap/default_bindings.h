@@ -111,6 +111,25 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "<esc>", "cancel"},
     {"base", "alt-x", "open_mx"},
 
+    // ---- base: tabs (stage 14 F2) ------------------------------------------
+    // ctrl-w is TAKEN (cut_selection, both here and in the plugin layers),
+    // so the close takes Emacs' C-x k (kill-buffer), joining the existing
+    // C-x family. ctrl-1..8 pick the exact slot, ctrl-9 the last tab.
+    {"base", "ctrl-<tab>", "tab_next"},
+    {"base", "ctrl-shift-<tab>", "tab_prev"},
+    {"base", "ctrl-1", "tab_switch:0"},
+    {"base", "ctrl-2", "tab_switch:1"},
+    {"base", "ctrl-3", "tab_switch:2"},
+    {"base", "ctrl-4", "tab_switch:3"},
+    {"base", "ctrl-5", "tab_switch:4"},
+    {"base", "ctrl-6", "tab_switch:5"},
+    {"base", "ctrl-7", "tab_switch:6"},
+    {"base", "ctrl-8", "tab_switch:7"},
+    {"base", "ctrl-9", "tab_last"},
+    {"base", "ctrl-t", "tab_new"},
+    {"base", "ctrl-shift-t", "tab_reopen"},
+    {"base", "ctrl-x k", "tab_close"},
+
     // ---- base: panel focus -------------------------------------------------
     // F6 cycles focus through the visible panels; Shift+F6 walks back. With
     // only the editor visible both are no-ops (hidden panels are skipped).

@@ -15,6 +15,7 @@
 #include "app/progress.h"
 #include "app_helper.h"
 #include "document/document.h"
+#include "document_helpers.h"
 #include "env_helper.h"
 #include "file/file.h"
 #include "history/paths.h"
@@ -49,6 +50,9 @@
 
 using otter::app::App;
 using otter::sdl::Key;
+using otter::test::push_alt;
+using otter::test::push_alt_x;
+using otter::test::push_forget;
 using otter::test::push_quit_cmd;
 using otter::test::text_of;
 
@@ -64,24 +68,11 @@ namespace {
 // production default.
 const bool g_dummy_env = otter::test::headless_app_env("otter_app_test_data");
 
-// Emacs-chord seams: each helper pushes the events of one binding.
+// Emacs-chord seams: each helper pushes the events of one binding. The
+// Option-chord composition quirk (and quit_forget) live in app_helper.h.
 void push_save() {
   otter::sdl::push_ctrl_key('x');
   otter::sdl::push_ctrl_key('s');
-}
-// macOS composes Option chords into text (Option+x emits "≈"): the app
-// swallows that text at the chord, so tests must mirror the platform or
-// the swallow flag eats the next pushed text instead.
-void push_alt(char c, const char *composed) {
-  otter::sdl::push_raw_key(c, false, false, /*alt=*/true);
-  if (otter::sdl::composes_alt())
-    otter::sdl::push_text_input(composed);
-}
-void push_alt_x() { push_alt('x', "≈"); }
-void push_forget() {
-  push_alt_x();
-  otter::sdl::push_text_input("quit_forget");
-  otter::sdl::push_key(Key::enter);
 }
 void push_undo() { otter::sdl::push_ctrl_key('/'); }
 void push_redo() { otter::sdl::push_raw_key('/', true, true); }
@@ -789,7 +780,9 @@ TEST_CASE("load_file opens a new tab beside a dirty buffer") {
   CHECK(text_of(app.document()) == "beta\n"); // ...and becomes active
   REQUIRE(app.switch_tab(0)); // the dirty buffer is untouched behind it
   CHECK(text_of(app.document()) == "Xalpha\n");
-  CHECK_FALSE(app.close_tab(0)); // unsaved edits refuse the close
+  CHECK_FALSE(app.close_tab(0)); // dirty: the close card replaces the refusal
+  CHECK(app.popup_count() == 1);
+  app.popup_run_action(2); // Cancel: the tab keeps its edits
   CHECK(app.tab_count() == 2);
 
   push_forget(); // leave, discarding the edit
@@ -803,23 +796,12 @@ TEST_CASE("a failed save keeps the document dirty and the file intact") {
   if (::geteuid() == 0)
     return; // root ignores the directory mode: the write cannot fail
 
-  const std::string dir = otter::test::temp_path("otter_save_fail_dir");
-  std::filesystem::create_directories(dir);
-  ::chmod(dir.c_str(), 0700); // reset a mode a previous run may have left
-  const std::string path = dir + "/file.txt";
-  {
-    std::ofstream out(path, std::ios::binary);
-    out << "original\n";
-  }
+  otter::test::Scoped_unwritable_dir guard("otter_save_fail_dir");
 
   App app;
   otter::test::hide_files_panel(app);
-  REQUIRE(app.load_file(path));
-  REQUIRE(::chmod(dir.c_str(), 0500) == 0); // the tmp file cannot be created
-  struct Restore {
-    std::string dir;
-    ~Restore() { ::chmod(dir.c_str(), 0700); }
-  } guard{dir};
+  REQUIRE(app.load_file(guard.file()));
+  guard.block_writes();
 
   otter::sdl::push_text_input("X"); // dirty
   push_save();                      // C-x C-s: the write fails
@@ -827,26 +809,21 @@ TEST_CASE("a failed save keeps the document dirty and the file intact") {
   // Once the save has failed the guard re-asks; a quit_forget with no save
   // in flight then discards the edit and exits.
   std::atomic<bool> done{false};
-  std::thread reissue([&] {
-    while (!done.load(std::memory_order_relaxed)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(25));
-      if (!done.load(std::memory_order_relaxed))
-        push_forget();
-    }
-  });
-  REQUIRE(app.run() == 0);
+  std::thread reissue = otter::test::keep_offering_forget(done);
+  const int rc = app.run();
   done = true;
   reissue.join();
+  REQUIRE(rc == 0);
 
   CHECK(app.document().modified());
   std::string on_disk;
   {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(guard.file(), std::ios::binary);
     std::getline(in, on_disk);
   }
   CHECK(on_disk == "original");
   bool temp_left = false;
-  for (const auto &entry : std::filesystem::directory_iterator(dir))
+  for (const auto &entry : std::filesystem::directory_iterator(guard.dir()))
     if (entry.path().filename().string().find(otter::file::kTemp_infix) !=
         std::string::npos)
       temp_left = true;
@@ -859,23 +836,12 @@ TEST_CASE("a failed save offers a retry action that dismisses the error and "
   if (::geteuid() == 0)
     return; // root ignores the directory mode: the write cannot fail
 
-  const std::string dir = otter::test::temp_path("otter_save_retry_dir");
-  std::filesystem::create_directories(dir);
-  ::chmod(dir.c_str(), 0700); // reset a mode a previous run may have left
-  const std::string path = dir + "/file.txt";
-  {
-    std::ofstream out(path, std::ios::binary);
-    out << "original\n";
-  }
+  otter::test::Scoped_unwritable_dir guard("otter_save_retry_dir");
 
   App app;
   otter::test::hide_files_panel(app);
-  REQUIRE(app.load_file(path));
-  REQUIRE(::chmod(dir.c_str(), 0500) == 0); // the tmp file cannot be created
-  struct Restore {
-    std::string dir;
-    ~Restore() { ::chmod(dir.c_str(), 0700); }
-  } guard{dir};
+  REQUIRE(app.load_file(guard.file()));
+  guard.block_writes();
 
   otter::sdl::push_text_input("X"); // dirty
   push_save();                      // C-x C-s: the write fails
@@ -885,16 +851,17 @@ TEST_CASE("a failed save offers a retry action that dismisses the error and "
   std::atomic<bool> done{false};
   std::thread retry([&] {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    ::chmod(dir.c_str(), 0700);
+    guard.make_writable();
     if (!done.load(std::memory_order_relaxed))
       otter::sdl::push_raw_key('1');
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     if (!done.load(std::memory_order_relaxed))
       push_quit_cmd();
   });
-  REQUIRE(app.run() == 0);
+  const int rc = app.run();
   done = true;
   retry.join();
+  REQUIRE(rc == 0);
 
   // The retry dismissed the sticky failure it answered; the completed write
   // then posted its own success toast.
@@ -908,7 +875,7 @@ TEST_CASE("a failed save offers a retry action that dismisses the error and "
   CHECK_FALSE(app.document().modified());
   std::string on_disk;
   {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(guard.file(), std::ios::binary);
     std::getline(in, on_disk);
   }
   CHECK(on_disk == "Xoriginal");
@@ -933,16 +900,11 @@ TEST_CASE("a save snapshots the buffer; later edits stay unsaved") {
   // Once the save lands the guard re-asks, so keep issuing quit_forget
   // until one arrives with no save in flight (the loop is busy until then).
   std::atomic<bool> done{false};
-  std::thread reissue([&] {
-    while (!done.load(std::memory_order_relaxed)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(25));
-      if (!done.load(std::memory_order_relaxed))
-        push_forget();
-    }
-  });
-  REQUIRE(app.run() == 0);
+  std::thread reissue = otter::test::keep_offering_forget(done);
+  const int rc = app.run();
   done = true;
   reissue.join();
+  REQUIRE(rc == 0);
 
   // the buffer kept the later edit; the file holds only the snapshot
   CHECK(text_of(app.document()) == "XYoriginal\n");
@@ -1376,16 +1338,11 @@ TEST_CASE("M-x quit_forget discards unsaved changes and exits at once") {
     // Once the save lands the guard re-asks, so keep issuing quit_forget
     // until one arrives with no save in flight (the loop is busy until then).
     std::atomic<bool> done{false};
-    std::thread reissue([&] {
-      while (!done.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        if (!done.load(std::memory_order_relaxed))
-          push_forget();
-      }
-    });
-    REQUIRE(app.run() == 0);
+    std::thread reissue = otter::test::keep_offering_forget(done);
+    const int rc = app.run();
     done = true;
     reissue.join();
+    REQUIRE(rc == 0);
   }
 
   std::string on_disk;

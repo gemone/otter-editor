@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,18 @@ public:
   // 0 = newest; nullptr when there are fewer than n+1 entries.
   const T *from_end(std::size_t n) const {
     return n < items_.size() ? &items_[items_.size() - 1 - n] : nullptr;
+  }
+
+  // Reopen-style consumption: hand out the newest entry AND drop it. The
+  // moved-out copy is the point: from_end hands back a pointer INTO this
+  // log, invalidated by the pop, and there is no other erase path (items()
+  // is const, touch() would move the entry instead of dropping it).
+  std::optional<T> pop_newest() {
+    if (items_.empty())
+      return std::nullopt;
+    T newest = std::move(items_.back());
+    items_.pop_back();
+    return newest;
   }
 
   // n newest entries, newest first, as pointers into this log.

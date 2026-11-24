@@ -59,6 +59,18 @@ public:
   // open would defeat the streaming startup). Per tab: the attach belongs
   // to the buffer's own journal, whichever tab is active by then.
   std::string history_deferred_dir;
+
+  // A close the user confirmed with Save on this tab's dirty-close card,
+  // set when Save is answered so the save it started can close the tab in
+  // its completion (service_save reads it off the outcome's own owner tab —
+  // no App-held pointer, so a different tab's completion can never close
+  // this one). Lifecycle: it SURVIVES a failed write — this tab's next
+  // successful save closes it (spec-sanctioned even when that save is a
+  // later manual one); clears on a revision drift, on unsaved bytes after
+  // the write, and on busy state after the write (each with a notice);
+  // clears when a fresh close card opens for this tab (a new decision
+  // supersedes the old); dies with the tab automatically.
+  bool close_after_save = false;
 };
 
 } // namespace otter::app

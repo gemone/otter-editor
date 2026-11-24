@@ -238,6 +238,30 @@ public:
   // A cut streams into the tab's document, or its save is being written.
   bool tab_busy(std::size_t index) const;
 
+  // -- tab commands (stage 14 F2) ------------------------------------------
+  // What the keys and M-x run: a thin layer over the machinery above, so
+  // the command surface and the direct seams cannot drift.
+  // Cycle the tab list (wraps). One tab: a silent no-op (switch_tab's
+  // streaming-edit refusal still reports through its own notice).
+  void tab_next();
+  void tab_prev();
+  // A fresh untitled tab becomes active; the outgoing one keeps its state
+  // parked behind it. Refused mid-streaming-edit (the queued keys must
+  // never reach another buffer).
+  void tab_new();
+  // close_tab on the ACTIVE tab: busy refuses, dirty opens the
+  // Save/Don't save/Cancel card, clean closes.
+  void tab_close();
+  // load_file the most recently closed tab's path (the entry is consumed
+  // even when the file has vanished — repeated reopen walks back to older
+  // entries). False = nothing to reopen or the open refused.
+  bool tab_reopen();
+  // The reopen list. Test seam (the commands never read it): RecencyLog
+  // stores oldest-first, so items().back() is the newest close.
+  const history::RecencyLog<std::string> &recently_closed() const {
+    return recently_closed_;
+  }
+
   // -- open-document watching (test seams) --------------------------------
   // The watcher services events from the main loop, but the policy is a
   // pure function of (event, monotonic time) so tests can drive it without
@@ -1149,6 +1173,48 @@ private:
   // Any tab's journal stopped writing to disk (one notice per session).
   bool any_history_broken() const;
   std::optional<std::size_t> index_of_tab(const Tab *t) const;
+  // The buffer-identity close side shared by finish_buffer_swap (a replaced
+  // buffer) and teardown_tab (a closed tab): the LSP session closes and
+  // every Lua-held doc object goes inert before the bytes are replaced or
+  // the tab's objects die.
+  void close_document(document::Document &doc);
+  // The teardown half of close_tab: unwatch + recently-closed recording,
+  // the lsp/script close side, the erase and the neighbour activation.
+  // Guards stay in close_tab, so both the direct seam and the confirmed
+  // close (which re-validated its own guards at card time) share one body.
+  bool teardown_tab(std::size_t index);
+  // A close cannot touch this tab yet: the ACTIVE tab adds its streaming
+  // edit (a paste or replay drives the shared surfaces) to a background
+  // tab's cut job or save. The refusal notice is the caller's (all the
+  // close paths say the same thing, other guards say different things).
+  bool close_blocked(std::size_t index) const;
+  // The active editor streams an edit (a progressive paste, a history
+  // replay, or the input queued behind one): leaving the buffer would
+  // replay its queued keys into the next one, so the open family refuses.
+  // Each caller places the guard where its own flow needs it — tab_reopen
+  // before it consumes the reopen entry, tab_new never routes through
+  // load_file. True = the caller must not proceed.
+  bool refuse_if_streaming();
+  // The Save/Don't save/Cancel card in front of a dirty close.
+  void open_close_confirm(Tab &t);
+  // The shared activate-before-save validation of the two actions that
+  // start a save outside save_file (the retry card and the close card's
+  // Save answer): the tab must not be busy — and no other save may own the
+  // slot, refused BEFORE the switch so a refusal never changes the active
+  // tab — and, because start_save snapshots the ACTIVE tab, the owner is
+  // switched to first. The caller resolves the dead-tab case first (the
+  // retry dismisses its error, the card answer is inert) and hands the
+  // index in — one index_of_tab walk per action, no second lookup on the
+  // retry path. False = do not start_save; refusals post their own notice.
+  bool activate_for_save(Tab *t, std::size_t index);
+  // The last tab's teardown and tab_new share one shape: a fresh untitled
+  // tab takes over and every surface rebinds to it.
+  void open_fresh_tab();
+  // Save lands first, then the close: the confirmed intent lives on the
+  // tab (Tab::close_after_save) and service_save consumes it once the
+  // write's outcome is known. Don't save closes now.
+  void close_confirm_save(Tab *owner);
+  void close_confirm_discard(Tab *owner);
   // Background save: the document is snapshotted on this thread, a worker
   // writes + hashes it. The buffer stays editable; open/save/quit wait.
   struct Save_outcome {
@@ -1620,6 +1686,12 @@ private:
   // fresh untitled one).
   std::vector<std::unique_ptr<Tab>> tabs_;
   std::size_t active_tab_ = 0;
+  // Closed FILE tabs in the watch_key form (load_file accepts it directly).
+  // RecencyLog keeps the oldest entry first, the newest at the back, and
+  // its dedupe is GLOBAL: any re-close moves the path to the newest slot,
+  // so reopen never sees a duplicate path. Capped at 10; session-scoped
+  // (no persistence); untitled never recorded.
+  history::RecencyLog<std::string> recently_closed_{10};
   // The active tab. The list never empties once the constructor has run,
   // so this is only unsafe before the first tab exists.
   Tab &tab() { return *tabs_[active_tab_]; }

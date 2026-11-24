@@ -29,6 +29,7 @@
 #include <thread>
 
 using otter::app::App;
+using otter::test::push_alt_x;
 
 namespace {
 
@@ -56,14 +57,6 @@ std::string bound_command(App &app, const char *seq) {
     return "";
   const auto *cmd = app.commands().get(*id);
   return cmd ? cmd->name : "?";
-}
-
-// macOS composes Option chords into text (Option+x emits "≈"): mirror the
-// platform so the app's swallow flag eats the right event.
-void push_alt_x() {
-  otter::sdl::push_raw_key('x', false, false, /*alt=*/true);
-  if (otter::sdl::composes_alt())
-    otter::sdl::push_text_input("≈");
 }
 
 // The face name (a script rule style name) at one byte of a rule tree.

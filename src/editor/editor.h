@@ -535,7 +535,7 @@ public:
   // bounded byte budget per idle tick (each tick leaves a consistent
   // document, so normal frames render between ticks), input queues while
   // it runs, and the head commits once the last step lands.
-  bool history_replay_active() const { return !history_replays_.empty(); }
+  bool history_replay_active() const { return history_replay_active_; }
 
   // Debug (OTTER_DEBUG_MEM): one line of live-memory shaping — the rope
   // tree, the journal, the register and any in-flight paste.
@@ -604,12 +604,12 @@ public:
   // Blocks until every pending job drained (tests, quit-forget paths).
   void wait_pending_edits();
   std::unique_ptr<history::UndoJournal> journal_;
-  // Progressive undo/redo: one resumable replay per typing-run step.
-  std::deque<history::UndoJournal::Replay> history_replays_;
-  // The replay reuses the paste queue's adaptive meter: the same
-  // grow-while-under-cap rate, so a 2 GiB undo drains at the safe frame
-  // limit instead of a hard-coded 1 MiB per tick.
-  Rate_limiter replay_rate_{1u << 20, 256u << 10, 16u << 20};
+  // The one bulk pipeline: paste insert sources OR history replay steps
+  // (mutually exclusive — one job owns it at a time). Its adaptive meter is
+  // shared by both, so a 2 GiB undo drains at the safe frame limit instead
+  // of a hard-coded 1 MiB per tick.
+  Chunk_queue bulk_;
+  bool history_replay_active_ = false;
   bool history_replay_redo_ = false;
   std::size_t history_cursor_before_ = 0;
   std::size_t history_cursor_after_ = 0;
@@ -620,12 +620,11 @@ public:
   // unique_ptr: the struct holds atomics (non-movable) and the pointer
   // keeps element addresses stable while a job runs.
   std::deque<std::unique_ptr<Pending_edit_job>> pending_jobs_;
-  // Progressive paste state: the core Chunk_queue meters the bytes;
-  // this wrapper owns the placement (fixed insert point, the replaced
+  // Progressive paste state: the shared Chunk_queue (bulk_) meters the
+  // bytes; this wrapper owns the placement (fixed insert point, the replaced
   // selection's del side, the optional line opener) and the record
   // assembly at completion.
   struct Paste_state {
-    Chunk_queue queue;
     std::vector<history::Text_slot> record_parts; // for the completion txn
     std::uint64_t cursor_before = 0;
     // One LANE per DISTINCT insert point (cursors on the same line/offset

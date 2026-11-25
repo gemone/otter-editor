@@ -1549,6 +1549,10 @@ bool Editor::begin_paste(bool linewise) {
   const Register &reg = registers_[0];
   if (reg.parts.empty())
     return false;
+  // The bulk pipeline hosts ONE job at a time: a running paste or replay
+  // owns it, so a second producer must refuse instead of interleaving.
+  if (!bulk_.empty())
+    return false;
   std::uint64_t total = 0;
   for (const history::Text_slot &slot : reg.parts)
     total += history::slot_length(slot);
@@ -1732,9 +1736,10 @@ bool Editor::begin_paste(bool linewise) {
     lane.end_line = probe.line();
     lane.end_col = probe.char_col();
   }
+  bulk_.reset(); // a fresh job: reseed the adaptive meter
   for (const history::Text_slot &slot : reg.parts) {
     paste_->record_parts.push_back(slot);
-    paste_->queue.enqueue(slot);
+    bulk_.enqueue(slot);
   }
   advance_paste(); // the first slice lands this frame (≤100 ms first paint)
   return true;
@@ -1744,7 +1749,7 @@ void Editor::advance_paste() {
   if (paste_ == nullptr)
     return;
   const auto apply = [this](const Chunk_queue::Slice &piece) {
-    const std::uint64_t before = paste_->queue.inserted();
+    const std::uint64_t before = bulk_.inserted();
     // Slice shape (newlines / chars / tail) and its bytes. A payload slice
     // is MAPPED (zero copy); inline slices view their source.
     const auto shape_of = [](std::string_view text) {
@@ -1876,7 +1881,7 @@ void Editor::advance_paste() {
           newlines == 0 ? pre_col[k] + total_chars : tail_chars;
     }
   };
-  const bool more = paste_->queue.drain(apply);
+  const bool more = bulk_.drain(apply);
   if (!more)
     finish_paste();
 }
@@ -1884,7 +1889,7 @@ void Editor::advance_paste() {
 void Editor::finish_paste() {
   if (paste_ == nullptr)
     return;
-  bool any_change = paste_->queue.inserted() != 0;
+  bool any_change = bulk_.inserted() != 0;
   for (const Paste_state::Lane &lane : paste_->lanes)
     any_change = any_change || lane.del_len != 0 || lane.opener;
   // One undo step assembled ONCE, citing the register's payload entries:
@@ -1989,15 +1994,15 @@ bool Editor::paste_parts(bool linewise) {
 }
 
 int Editor::paste_percent() const {
-  return paste_ == nullptr ? -1 : paste_->queue.percent();
+  return paste_ == nullptr ? -1 : bulk_.percent();
 }
 
 std::uint64_t Editor::paste_pending() const {
-  return paste_ == nullptr ? 0 : paste_->queue.pending();
+  return paste_ == nullptr ? 0 : bulk_.pending();
 }
 
 std::uint64_t Editor::paste_total() const {
-  return paste_ == nullptr ? 0 : paste_->queue.total();
+  return paste_ == nullptr ? 0 : bulk_.total();
 }
 
 std::optional<Editor::Pending_edit_info> Editor::pending_edit_info() const {
@@ -2010,10 +2015,9 @@ std::optional<Editor::Pending_edit_info> Editor::pending_edit_info() const {
 }
 
 std::uint64_t Editor::history_replay_bytes() const {
-  std::uint64_t total = 0;
-  for (const history::UndoJournal::Replay &replay : history_replays_)
-    total += replay.total;
-  return total;
+  // 0 when no replay owns the pipeline (the completion tracker samples the
+  // byte total only while a job is active).
+  return history_replay_active_ ? bulk_.total() : 0;
 }
 
 std::optional<std::string> Editor::yank_selection() {
@@ -2300,8 +2304,40 @@ void Editor::close_group(bool boundary) {
   group_ = Group{};
 }
 
+namespace {
+
+// One history-replay step as a bulk source: the journal's resumable apply
+// meters the bytes, and the head commit is deferred to finish() so a
+// mid-replay tick leaves the journal's head untouched (the crash window).
+// Owns its Replay BY VALUE and holds journal/doc references — never an
+// Editor pointer — so a popped step can never dangle.
+class Replay_step final : public Chunk_queue::Step {
+public:
+  Replay_step(history::UndoJournal &journal, document::Document &doc,
+              history::UndoJournal::Replay replay)
+      : journal_(journal), doc_(doc), replay_(std::move(replay)) {}
+
+  std::uint64_t advance(std::uint64_t budget, bool &complete) override {
+    const std::uint64_t before = replay_.done;
+    complete = journal_.apply_step(replay_, doc_, budget);
+    return replay_.done - before;
+  }
+
+  void finish() override {
+    journal_.commit(replay_); // HEAD_MOVE lands only after the last byte
+    journal_.flush_buffers();
+  }
+
+private:
+  history::UndoJournal &journal_;
+  document::Document &doc_;
+  history::UndoJournal::Replay replay_;
+};
+
+} // namespace
+
 bool Editor::undo() {
-  if (history_replay_active() || has_pending_edit_job()) {
+  if (!bulk_.empty() || has_pending_edit_job()) {
     queued_undo_ = true;
     return false;
   }
@@ -2348,16 +2384,22 @@ bool Editor::undo() {
     collapse(primary());
     return true;
   }
-  history_replays_ = std::move(replays);
-  replay_rate_ = Rate_limiter(1u << 20, 256u << 10, 16u << 20);
+  bulk_.reset();
+  for (history::UndoJournal::Replay &replay : replays) {
+    const std::uint64_t bytes = replay.total;
+    bulk_.enqueue(
+        std::make_unique<Replay_step>(*journal_, doc_, std::move(replay)),
+        bytes);
+  }
   history_replay_redo_ = false;
   history_cursor_before_ = cursor_before;
+  history_replay_active_ = true;
   advance_history_replay();
   return true;
 }
 
 bool Editor::redo() {
-  if (history_replay_active() || has_pending_edit_job()) {
+  if (!bulk_.empty() || has_pending_edit_job()) {
     queued_redo_ = true;
     return false;
   }
@@ -2383,10 +2425,16 @@ bool Editor::redo() {
     collapse(primary());
     return true;
   }
-  history_replays_ = std::move(replays);
-  replay_rate_ = Rate_limiter(1u << 20, 256u << 10, 16u << 20);
+  bulk_.reset();
+  for (history::UndoJournal::Replay &replay : replays) {
+    const std::uint64_t bytes = replay.total;
+    bulk_.enqueue(
+        std::make_unique<Replay_step>(*journal_, doc_, std::move(replay)),
+        bytes);
+  }
   history_cursor_after_ = cursor_after;
   history_replay_redo_ = true;
+  history_replay_active_ = true;
   advance_history_replay();
   return true;
 }
@@ -2421,7 +2469,7 @@ std::string Editor::debug_memory() const {
       replaced += text.size();
     std::snprintf(buf, sizeof buf,
                   " paste(pending=%.1fMiB sel_text=%.1fMiB parts=%zu lanes=%zu)",
-                  paste_->queue.pending() / 1048576.0,
+                  bulk_.pending() / 1048576.0,
                   replaced / 1048576.0, paste_->record_parts.size(),
                   paste_->lanes.size());
     out += buf;
@@ -2430,45 +2478,21 @@ std::string Editor::debug_memory() const {
 }
 
 int Editor::history_replay_percent() const {
-  if (history_replays_.empty())
+  if (!history_replay_active_)
     return -1;
-  std::uint64_t total = 0;
-  std::uint64_t done = 0;
-  for (const auto &replay : history_replays_) {
-    total += replay.total;
-    done += replay.done;
-  }
-  return total == 0 ? 100 : static_cast<int>(done * 100 / total);
+  return bulk_.percent();
 }
 
 void Editor::advance_history_replay() {
-  if (history_replays_.empty())
+  if (!history_replay_active_)
     return;
-  // The paste queue's meter: a ~12 ms work slot keeps the viewport live
-  // while the budget scales toward the safe limit (a fixed 1 MiB tick made
-  // a 2 GiB undo take tens of seconds at 30-60 ticks/s).
-  const auto started = std::chrono::steady_clock::now();
-  constexpr auto kFrameCap = std::chrono::milliseconds(12);
-  const std::uint64_t budget = replay_rate_.budget();
-  std::uint64_t spent = 0;
-  while (!history_replays_.empty() && spent < budget) {
-    auto &replay = history_replays_.front();
-    const std::uint64_t before = replay.done;
-    const bool complete = journal_->apply_step(replay, doc_, budget - spent);
-    spent += replay.done - before;
-    if (complete) {
-      journal_->commit(replay);
-      journal_->flush_buffers();
-      history_replays_.pop_front();
-      continue;
-    }
-    if (std::chrono::steady_clock::now() - started > kFrameCap * 2)
-      break; // way over: yield the frame even mid-budget
-  }
-  const auto elapsed = std::chrono::steady_clock::now() - started;
-  replay_rate_.record(elapsed, kFrameCap, spent >= budget);
-  if (!history_replays_.empty())
+  // One frame through the shared bulk meter: the same ~12 ms work slot and
+  // adaptive budget the paste uses. Insert sources never appear here, so
+  // the sink stays empty; each Replay_step's finish() commits its head.
+  const bool more = bulk_.drain([](const Chunk_queue::Slice &) {});
+  if (more)
     return;
+  history_replay_active_ = false;
   // completion: the same post-steps a synchronous undo runs
   drop_extras();
   if (history_replay_redo_)

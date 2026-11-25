@@ -932,7 +932,10 @@ int App::run() {
       const bool jobs_running =
           save_ != nullptr || any_tab_busy() || tab().editor.paste_active() ||
           replace_all_active() || notifications_.current() != nullptr ||
-          (search_query_ && search_engine_.running());
+          (search_query_ && search_engine_.running()) ||
+          // Queued input is work: without this the loop can sleep the idle
+          // 250 ms after a bulk job drains before replaying what was typed.
+          !paste_queue_.empty();
       unsigned wait_ms =
           tab().editor.paste_active() || tab().editor.history_replay_active()
               ? 5u
@@ -8154,9 +8157,13 @@ void App::handle_text_input(const std::string &text) {
                 ? static_cast<int>(dbg_state->text_input_policy)
                 : -1);
   }
-  // A streaming replace-all rewrites byte ranges window by window: typed
-  // text queues (and replays) exactly like during a paste.
-  if (replace_all_active()) {
+  // A streaming bulk edit (a progressive paste, a history replay) owns the
+  // document: typed text queues and replays exactly once after it drains,
+  // alongside the key-backed commands execute() already queues. A streaming
+  // replace-all rewrites byte ranges window by window: it queues the same
+  // way.
+  if (replace_all_active() || tab().editor.paste_active() ||
+      tab().editor.history_replay_active()) {
     paste_queue_.push_back(text);
     return;
   }

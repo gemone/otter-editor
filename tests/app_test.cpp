@@ -7086,6 +7086,63 @@ TEST_CASE("a large paste posts one Pasted N MiB toast") {
   CHECK(toast->severity == otter::app::Severity::success);
 }
 
+TEST_CASE("keys typed during replay apply once after drain") {
+  REQUIRE(g_dummy_env);
+  const std::string path =
+      otter::test::write_file("otter_replay_keys.txt", "head\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  // Seed a >1 MiB undoable paste and drain it outside the loop.
+  std::vector<otter::history::Text_slot> parts;
+  parts.push_back(otter::history::Text_slot{std::string(4u << 20, 'k')});
+  app.editor().write_yank_register_parts(std::move(parts), /*linewise=*/false);
+  REQUIRE(app.editor().paste_unnamed());
+  for (int i = 0; i < 512 && app.editor().paste_active(); ++i)
+    app.pump_idle();
+  REQUIRE_FALSE(app.editor().paste_active());
+  // One event batch: undo starts a streaming replay; the "Z" and the M-x
+  // save are queued behind it (they must not touch the document mid-drain),
+  // and the quit waits for the drain.
+  push_undo();
+  otter::sdl::push_text_input("Z");
+  push_alt_x();
+  otter::sdl::push_text_input("save_file");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  // The undo finished first, then "Z" applied exactly once at the post-replay
+  // caret (the paste's pre-edit point): the saved bytes prove both.
+  CHECK(otter::test::read_file(path) == "Zhead\n");
+}
+
+TEST_CASE("save during replay waits and anchors post-replay head") {
+  REQUIRE(g_dummy_env);
+  const std::string path =
+      otter::test::write_file("otter_replay_save.txt", "head\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  std::vector<otter::history::Text_slot> parts;
+  parts.push_back(otter::history::Text_slot{std::string(4u << 20, 's')});
+  app.editor().write_yank_register_parts(std::move(parts), /*linewise=*/false);
+  REQUIRE(app.editor().paste_unnamed());
+  for (int i = 0; i < 512 && app.editor().paste_active(); ++i)
+    app.pump_idle();
+  REQUIRE_FALSE(app.editor().paste_active());
+  // The M-x save is queued behind the replay, so it snapshots the head AFTER
+  // the whole undo landed, not a half-applied buffer.
+  push_undo();
+  push_alt_x();
+  otter::sdl::push_text_input("save_file");
+  otter::sdl::push_key(Key::enter);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(otter::test::read_file(path) == "head\n"); // wrote the undone bytes
+  CHECK_FALSE(app.tab_dirty(0));
+  CHECK(app.editor().at_saved_position());
+}
+
 TEST_CASE("Esc dismisses a sticky message") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_message_esc.txt");

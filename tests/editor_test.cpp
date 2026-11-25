@@ -16,6 +16,7 @@
 #include "string_shadow.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
@@ -24,6 +25,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using otter::document::Document;
@@ -2349,6 +2351,125 @@ TEST_CASE("progressive paste: a huge register inserts across frames") {
   CHECK(editor.redo());
   drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
+}
+
+TEST_CASE("bulk producers are mutually exclusive") {
+  // A replay owns the shared pipeline: a paste must refuse, never interleave.
+  {
+    const std::string dir = otter::test::fresh_temp_dir("otter_bulk_replay");
+    Document doc;
+    doc.insert(0, "head\n");
+    Editor editor(doc);
+    REQUIRE(editor.open_history(dir, otter::history::sha256_hex("head\n")));
+    const std::string big(2u << 20, 'r');
+    doc.insert(5, big);
+    editor.on_click(5, false);
+    REQUIRE(editor.select_range(5, doc.byte_length()));
+    REQUIRE(editor.delete_selection()); // streamed cut: a >1 MiB undo record
+    editor.wait_pending_edits();
+    REQUIRE_FALSE(editor.unnamed_register().parts.empty());
+    REQUIRE(editor.undo());
+    REQUIRE(editor.history_replay_active());
+    CHECK_FALSE(editor.paste_unnamed()); // the replay owns the pipeline
+    drain_history(editor);
+    CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
+  }
+  // A paste owns it: undo queues instead of running mid-insert.
+  {
+    Document doc;
+    doc.insert(0, "head\n");
+    Editor editor(doc); // memory journal + temp payload store
+    std::vector<otter::history::Text_slot> parts;
+    parts.push_back(otter::history::Text_slot{std::string(2u << 20, 'p')});
+    editor.write_yank_register_parts(std::move(parts), /*linewise=*/false);
+    REQUIRE(editor.paste_unnamed()); // > 1 MiB: the progressive path
+    REQUIRE(editor.paste_active());
+    CHECK_FALSE(editor.undo()); // queued, not executed mid-paste
+    while (editor.paste_active())
+      editor.advance_paste();
+    editor.service_pending_edits(); // the queued undo starts now...
+    drain_history(editor);          // ...and its >1 MiB replay drains
+    CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n");
+  }
+}
+
+TEST_CASE("replay chain commits steps in order") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_replay_chain");
+  Document doc;
+  Editor editor(doc);
+  REQUIRE(editor.open_history(dir, otter::history::sha256_hex("")));
+  const std::string a(1100u << 10, 'a'); // > 1 MiB each: neither fits a tick
+  const std::string b(1100u << 10, 'b');
+  CHECK(editor.on_text_input(a));                             // "typing"
+  editor.flush_idle_history(otter::history::now_ms() + 1000); // seal
+  CHECK(editor.on_text_input(b));                             // "typing+"
+  editor.end_typing_run(); // one undo step spanning both records
+  REQUIRE(editor.save_point().has_value());
+  CHECK(*editor.save_point() == 2);
+  REQUIRE(editor.undo()); // walks the coalesced run (two replay steps)
+  REQUIRE(editor.history_replay_active());
+  // The first 1 MiB tick cannot finish a 1.1 MiB step: no commit yet.
+  REQUIRE(editor.save_point().has_value());
+  CHECK(*editor.save_point() == 2);
+  // As the chain drains, the head tracks the step boundary exactly: it can
+  // only reach 1 once the extra record is gone, and 0 only at the end.
+  while (editor.history_replay_active()) {
+    editor.advance_history_replay();
+    const std::uint64_t head = *editor.save_point();
+    const std::size_t len = doc.byte_length();
+    if (head == 2)
+      CHECK(len > a.size()); // step 1 still in flight
+    else if (head == 1) {
+      CHECK(len <= a.size()); // step 1 fully applied...
+      CHECK(len > 0);         // ...step 2 not finished
+    } else
+      CHECK(len == 0);
+  }
+  CHECK(*editor.save_point() == 0);
+  CHECK(doc.byte_length() == 0);
+}
+
+TEST_CASE("mid-replay head stays uncommitted") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_replay_head");
+  Document doc;
+  doc.insert(0, "head\n");
+  Editor editor(doc);
+  REQUIRE(editor.open_history(dir, otter::history::sha256_hex("head\n")));
+  const std::string big(2u << 20, 'h');
+  doc.insert(5, big);
+  editor.on_click(5, false);
+  REQUIRE(editor.select_range(5, doc.byte_length()));
+  REQUIRE(editor.delete_selection()); // the >1 MiB undo record
+  editor.wait_pending_edits();
+  const auto saved = editor.save_point();
+  REQUIRE(saved.has_value());
+  CHECK(*saved == 1);
+  REQUIRE(editor.undo());
+  REQUIRE(editor.history_replay_active());
+  // A partial replay must leave the journal head where the cut left it: no
+  // HEAD_MOVE until the step's finish().
+  CHECK(editor.save_point() == saved);
+  drain_history(editor);
+  REQUIRE(editor.save_point().has_value());
+  CHECK(*editor.save_point() == 0);
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "head\n" + big);
+}
+
+TEST_CASE("chunk queue reset reseeds the frame budget") {
+  otter::editor::Chunk_queue queue;
+  CHECK(queue.frame_budget() == (1u << 20));
+  queue.enqueue(otter::history::Text_slot{std::string(2u << 20, 'x')});
+  // Overshooting the wall-clock cap halves the adaptive meter, so the next
+  // job must reseed it rather than inherit the shrunk budget.
+  (void)queue.drain([](const otter::editor::Chunk_queue::Slice &) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  });
+  CHECK(queue.frame_budget() == (512u << 10));
+  queue.reset();
+  CHECK(queue.frame_budget() == (1u << 20));
+  CHECK(queue.empty());
+  CHECK(queue.total() == 0);
+  CHECK(queue.inserted() == 0);
 }
 
 TEST_CASE("streamed cut on a memory journal (deferred session)") {

@@ -81,6 +81,37 @@ TEST_CASE("a second file opens a new tab and becomes active") {
   CHECK(text_of(app.tab_document(0)) == "alpha\n");
 }
 
+TEST_CASE("switch refused while replay active") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_replay_a.txt", "alpha\n");
+  const std::string b = write_file("otter_tabs_replay_b.txt", "beta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b)); // b is the active tab
+  // A >1 MiB paste in the active tab, drained to its undo record.
+  std::vector<otter::history::Text_slot> parts;
+  parts.push_back(otter::history::Text_slot{std::string(4u << 20, 'z')});
+  app.editor().write_yank_register_parts(std::move(parts), /*linewise=*/false);
+  REQUIRE(app.editor().paste_unnamed());
+  for (int i = 0; i < 512 && app.editor().paste_active(); ++i)
+    app.pump_idle();
+  REQUIRE_FALSE(app.editor().paste_active());
+  // Undoing the >1 MiB paste is a streaming replay: the switch refuses so
+  // the replay's queued input cannot leak into the other tab's buffer.
+  REQUIRE(app.editor().undo());
+  REQUIRE(app.editor().history_replay_active());
+  CHECK_FALSE(app.switch_tab(0)); // refused: the replay owns this tab
+  // Each Editor owns its own pipeline: the other tab never entered the
+  // replay, and the switch works once this tab's replay drains.
+  for (int i = 0; i < 512 && app.editor().history_replay_active(); ++i)
+    app.pump_idle();
+  REQUIRE_FALSE(app.editor().history_replay_active());
+  REQUIRE(app.switch_tab(0));
+  CHECK_FALSE(app.editor().history_replay_active());
+  CHECK(text_of(app.document()) == "alpha\n");
+}
+
 TEST_CASE("an already-open file switches instead of duplicating") {
   REQUIRE(g_env);
   App app;

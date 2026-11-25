@@ -151,4 +151,8 @@ private:
   void insert_cache(const Payload_ref &ref, std::string bytes) const;
 };
 
+// Best-effort sweep of the system temp directory: removes `otter-payloads-`
+// temp files stamped by a dead pid; never reports failure.
+void sweep_orphan_payloads();
+
 } // namespace otter::history

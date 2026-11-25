@@ -18,6 +18,7 @@
 #include "history/undo_journal.h"
 #include "history_helpers.h"
 #include "platform/config.h"
+#include "platform/process.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -27,6 +28,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace otter::history;
 using namespace otter::test;
@@ -46,6 +53,25 @@ std::vector<std::string> list_files(const std::string &dir) {
 std::uint64_t file_size(const std::string &path) {
   std::error_code ec;
   return std::filesystem::file_size(path, ec);
+}
+
+// The pid this test process runs under — the value the sweep's own-pid
+// skip compares against. getpid on POSIX, GetCurrentProcessId on Windows.
+#ifdef _WIN32
+std::uint64_t test_pid() { return ::GetCurrentProcessId(); }
+#else
+std::uint64_t test_pid() { return static_cast<std::uint64_t>(::getpid()); }
+#endif
+
+// Drop a file into the system temp directory (the sweep's scan root) and
+// return its path. Fresh-start idiom: a stale leftover with the same name
+// from an earlier crashed run is removed first, so a passing assertion is
+// never vacuous.
+std::string craft_temp_file(const std::string &name, const std::string &bytes) {
+  const std::string path = fresh_temp_dir(name);
+  std::ofstream out(path, std::ios::binary);
+  out << bytes;
+  return path;
 }
 
 } // namespace
@@ -1411,6 +1437,90 @@ TEST_CASE("payload refs: segment citing lost store bytes starts fresh") {
   REQUIRE(opened);
   CHECK((*opened)->head_seq() == 0);
   CHECK((*opened)->entry_count() == 0);
+}
+
+TEST_CASE("payload sweep: a live temp store survives the sweep") {
+  // Round-trip guard: a REAL store opened in temp mode must survive a
+  // sweep run in the same process — the own-pid skip is what protects it
+  // (the file's name carries this test's pid). A read-back alone would
+  // pass even with the file deleted (POSIX keeps a deleted file readable
+  // through the open stream), so existence is checked by scanning the
+  // temp dir for own-pid payload names.
+  auto store = Payload_store::open("");
+  REQUIRE(store.has_value());
+  REQUIRE(store->temp_mode());
+  auto ref = store->append("alive while swept");
+  REQUIRE(ref.has_value());
+  store->flush_buffers();
+
+  sweep_orphan_payloads();
+
+  std::error_code ec;
+  const std::string prefix =
+      "otter-payloads-" + std::to_string(test_pid()) + "-";
+  bool found = false;
+  for (const auto &entry : std::filesystem::directory_iterator(
+           std::filesystem::temp_directory_path(), ec)) {
+    if (entry.path().filename().string().starts_with(prefix))
+      found = true;
+  }
+  CHECK(found);
+}
+
+TEST_CASE("payload sweep: a live pid's payload file survives") {
+  // A pid that answers alive keeps its file. The own pid is the only
+  // portably knowable live pid; it is also doubly protected (the
+  // own-pid skip answers first).
+  const std::string path =
+      craft_temp_file("otter-payloads-" + std::to_string(test_pid()) + "-7-3",
+                      "live pid filler");
+  sweep_orphan_payloads();
+  CHECK(std::filesystem::exists(path));
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("payload sweep: a dead pid's payload file is removed") {
+  // INT_MAX sits past every platform's pid range (ESRCH on POSIX,
+  // ERROR_INVALID_PARAMETER on Windows), so the sweep can prove the file
+  // an orphan and remove it.
+  REQUIRE_FALSE(otter::platform::process_alive(2147483647));
+  const std::string path =
+      craft_temp_file("otter-payloads-2147483647-1-0", "orphan filler");
+  sweep_orphan_payloads();
+  CHECK_FALSE(std::filesystem::exists(path));
+}
+
+TEST_CASE("payload sweep: malformed names survive") {
+  const std::string garbage =
+      craft_temp_file("otter-payloads-garbage", "malformed filler");
+  sweep_orphan_payloads();
+  CHECK(std::filesystem::exists(garbage));
+  std::error_code ec;
+  std::filesystem::remove(garbage, ec);
+}
+
+TEST_CASE("payload sweep: trailing junk after a stamped name survives") {
+  // `otter-payloads-1-2-3x` carries the prefix and the three digit fields
+  // but a trailing `x`: the exact-match rule calls that "not a name we
+  // stamped", so the sweep leaves it alone without ever consulting the
+  // pid — the boundary between the fully-malformed case above and the
+  // files the sweep may remove.
+  const std::string path =
+      craft_temp_file("otter-payloads-1-2-3x", "junk filler");
+  sweep_orphan_payloads();
+  CHECK(std::filesystem::exists(path));
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("payload sweep: unrelated files survive") {
+  const std::string unrelated =
+      craft_temp_file("unrelated.txt", "unrelated filler");
+  sweep_orphan_payloads();
+  CHECK(std::filesystem::exists(unrelated));
+  std::error_code ec;
+  std::filesystem::remove(unrelated, ec);
 }
 
 TEST_CASE("records from a newer version are rejected") {

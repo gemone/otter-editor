@@ -7,6 +7,7 @@
 #include "history/blake3.h"
 #include "history/linear_history.h"
 #include "history/paths.h"
+#include "history/payload_store.h"
 #include "history/transaction.h"
 #include "keymap/default_bindings.h"
 #include "log/log.h"
@@ -1141,6 +1142,19 @@ bool App::load_file(const std::string &path) {
 bool App::read_for_open(const std::string &path, file::File_session &session,
                         std::string &content,
                         std::shared_ptr<const platform::Mapped_file> &mapped) {
+  // Sweep once per process, on the first open: the sweep is a startup
+  // cleanup, so re-scanning the whole temp dir on every open is pure
+  // waste (a 100k-entry temp dir would tax every file open). A plain
+  // static bool, no atomics: App is single-threaded, so read_for_open
+  // never runs concurrently. The namespaces are disjoint, so the sweep's
+  // position is not correctness-bearing — the unconditional own-pid skip
+  // makes any call site safe. The latch lives here, not inside the sweep
+  // itself, so the sweep stays re-runnable (the tests drive it directly).
+  static bool swept = false;
+  if (!swept) {
+    swept = true;
+    history::sweep_orphan_payloads();
+  }
   file::recover_interrupted_save(path);
   std::error_code size_ec;
   const auto file_size = std::filesystem::file_size(path, size_ec);

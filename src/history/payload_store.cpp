@@ -1,13 +1,16 @@
 #include "history/payload_store.h"
 
 #include "platform/mmap.h"
+#include "platform/process.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
-#include <filesystem>
 #include <cstring>
+#include <filesystem>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -50,6 +53,49 @@ bool stream_seek(std::FILE *f, std::uint64_t at) {
 #endif
 Error io_error(std::string path, std::string detail) {
   return Error{Error_code::io, std::move(path), std::move(detail)};
+}
+
+// This process's id, as it would be stamped into a temp payload name.
+// One definition serves both the stamping (open) and the sweep's
+// own-pid skip, so the two can never disagree about what "ours" means.
+std::uint64_t own_pid() {
+#ifdef _WIN32
+  return ::GetCurrentProcessId();
+#else
+  return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+// True and the stamped pid when `name` is exactly one of open()'s temp
+// names — `otter-payloads-<pid>-<tid>-<counter>`, digits only in every
+// field. Anything else (a journal payloads.bin copied to temp, a
+// truncated or decorated name) is not ours to judge: leave it alone.
+bool temp_payload_pid(std::string_view name, std::uint64_t &pid) {
+  constexpr std::string_view kPrefix = "otter-payloads-";
+  if (!name.starts_with(kPrefix))
+    return false;
+  std::size_t pos = kPrefix.size();
+  std::uint64_t fields[3] = {};
+  for (int field = 0; field < 3; ++field) {
+    if (field > 0) {
+      if (pos >= name.size() || name[pos] != '-')
+        return false;
+      ++pos;
+    }
+    const std::size_t start = pos;
+    while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9')
+      ++pos;
+    if (pos == start)
+      return false; // an empty field is not a name we stamped
+    const auto [ptr, ec] =
+        std::from_chars(name.data() + start, name.data() + pos, fields[field]);
+    if (ec != std::errc{} || ptr != name.data() + pos)
+      return false; // digit run beyond 64 bits: not a name we stamped
+  }
+  // trailing junk after the counter breaks the exact match; the first
+  // field is the pid
+  pid = fields[0];
+  return pos == name.size();
 }
 } // namespace
 
@@ -115,14 +161,9 @@ Result<Payload_store> Payload_store::open(const std::string &dir,
     // process + thread identity keeps concurrent stores apart (the same
     // rule file.cpp's temp names follow)
     static std::atomic<unsigned> counter{0};
-#ifdef _WIN32
-    const unsigned long pid = ::GetCurrentProcessId();
-#else
-    const unsigned long pid = static_cast<unsigned long>(::getpid());
-#endif
     const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
     store.path_ =
-        (base / ("otter-payloads-" + std::to_string(pid) + "-" +
+        (base / ("otter-payloads-" + std::to_string(own_pid()) + "-" +
                  std::to_string(tid) + "-" + std::to_string(counter++)))
             .string();
     store.temp_ = true;
@@ -403,6 +444,41 @@ void Payload_store::insert_cache(const Payload_ref &ref,
         oldest = it;
     cache_used_ -= oldest->length;
     cache_.erase(oldest);
+  }
+}
+
+void sweep_orphan_payloads() {
+  // Best-effort by contract: any error (no temp dir, an unreadable
+  // entry, a racing delete) is a silent return or an ignored remove.
+  std::error_code ec;
+  const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+  if (ec)
+    return;
+  const std::uint64_t self = own_pid();
+  for (const auto &entry : std::filesystem::directory_iterator(base, ec)) {
+    // WHY try/catch: filename().string() throws on Windows when a temp
+    // name cannot be converted to the ACP — a name that cannot even be
+    // read as bytes is certainly not one we stamped, so a throw is just
+    // another "not ours" and must not break the never-fail contract.
+    // (The parse input is the file name as bytes; ours are pure ASCII.)
+    std::uint64_t pid = 0;
+    try {
+      if (!temp_payload_pid(entry.path().filename().string(), pid))
+        continue;
+    } catch (...) {
+      continue;
+    }
+    // The pid was stamped while its writer was alive and liveness only
+    // decreases, and a temp payload's references live only in its owner's
+    // memory (move_into renames a store out of temp when a journal adopts
+    // it) — so a dead pid proves the file is an orphan. A pid-reuse
+    // misread reports alive and leaves a bounded leak: the fail-safe
+    // direction. The own-pid skip is unconditional, so any call site is
+    // safe by construction.
+    if (pid == self || platform::process_alive(pid))
+      continue;
+    std::error_code remove_ec;
+    std::filesystem::remove(entry.path(), remove_ec);
   }
 }
 

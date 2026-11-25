@@ -1,5 +1,7 @@
 #include "history/blake3.h"
 
+#include <blake3.h>
+
 #include <algorithm>
 
 namespace otter::history {
@@ -19,22 +21,32 @@ std::string to_hex(std::span<const std::byte> bytes) {
 
 } // namespace
 
-Blake3::Blake3() { blake3_hasher_init(&hasher_); }
+struct Blake3::Impl {
+  blake3_hasher hasher;
+};
 
-void Blake3::reset() { blake3_hasher_init(&hasher_); }
+Blake3::Blake3() : impl_(std::make_unique<Impl>()) {
+  blake3_hasher_init(&impl_->hasher);
+}
+
+Blake3::~Blake3() = default;
+Blake3::Blake3(Blake3 &&) noexcept = default;
+Blake3 &Blake3::operator=(Blake3 &&) noexcept = default;
+
+void Blake3::reset() { blake3_hasher_init(&impl_->hasher); }
 
 void Blake3::update(std::string_view data) {
-  blake3_hasher_update(&hasher_, data.data(), data.size());
+  blake3_hasher_update(&impl_->hasher, data.data(), data.size());
 }
 
 void Blake3::update(std::span<const std::byte> data) {
-  blake3_hasher_update(&hasher_, data.data(), data.size());
+  blake3_hasher_update(&impl_->hasher, data.data(), data.size());
 }
 
 std::array<std::byte, 32> Blake3::digest() const {
   std::array<std::byte, 32> out{};
-  blake3_hasher_finalize(&hasher_, reinterpret_cast<std::uint8_t *>(out.data()),
-                         out.size());
+  blake3_hasher_finalize(
+      &impl_->hasher, reinterpret_cast<std::uint8_t *>(out.data()), out.size());
   return out;
 }
 

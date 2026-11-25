@@ -1,15 +1,20 @@
 // BLAKE3 for the document anchor: the whole-document digest (when one is
 // needed) and the fixed 4 MiB block digests the journal persists. The
 // upstream C API stays behind this wrapper so business code never includes
-// <blake3.h>.
+// <blake3.h> — and now the wrapper itself hides it: a private Impl behind
+// unique_ptr keeps the `blake3_hasher` struct an implementation detail, so
+// the C header lands in exactly one TU (blake3.cpp). The dtor and moves
+// are defined out of line — defaulted moves need the complete Impl.
+//
+// (pimpl makes Blake3 move-only. Nothing copies Blake3 or the block
+// builder today, so no user is affected; the compile itself enforces it.)
 
 #pragma once
-
-#include <blake3.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -26,6 +31,11 @@ inline constexpr std::uint64_t hash_block_size = 4ull * 1024 * 1024;
 class Blake3 {
 public:
   Blake3();
+  ~Blake3();
+  Blake3(Blake3 &&) noexcept;
+  Blake3 &operator=(Blake3 &&) noexcept;
+  Blake3(const Blake3 &) = delete;
+  Blake3 &operator=(const Blake3 &) = delete;
 
   void update(std::string_view data);
   void update(std::span<const std::byte> data);
@@ -37,7 +47,8 @@ public:
   void reset();
 
 private:
-  blake3_hasher hasher_{};
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 std::array<std::byte, 32> blake3(std::span<const std::byte> data);

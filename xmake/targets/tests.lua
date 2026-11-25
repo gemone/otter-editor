@@ -206,6 +206,29 @@ target("test_script")
     ship_assets(target("test_script"), true, true)
     sol2_include_root()
 
+-- The otter.lua type-surface generator: compiles its own copy of src/script
+-- (like test_script) so it can initialize a null-App ScriptEngine and read
+-- bindings()->manifest(). It prints the rewritten otter.lua to stdout; the
+-- `gen-lua-types` task below redirects that to the source file.
+target("gen_lua_types")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    add_deps("app", "document", "editor", "keymap", "command", "key", "log",
+             "lsp", "platform", "syntax", "ui")
+    add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono",
+                 "ttf-unifont", "ttf-unifont-upper",
+                 "lua", "sol2", "doctest", "tree-sitter")
+    for _, g in ipairs(grammar_manifest()) do
+        add_packages("tree-sitter-" .. g.name)
+    end
+    if has_config("static-grammars") then
+        add_options("static-grammars")
+    end
+    add_files("$(projectdir)/src/script/*.cpp")
+    add_files("$(projectdir)/tools/gen_lua_types.cpp")
+    sol2_include_root()
+
 -- test_app: the headless app loop itself. test_tabs (stage 14): the tab
 -- list (open/switch/close, per-tab state, the save job's owner routing, the
 -- watcher's background latch) on the same loop.

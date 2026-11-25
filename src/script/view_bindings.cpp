@@ -307,7 +307,7 @@ void View_bindings::bind_all(sol::state &lua) {
           return out;
         });
       });
-  record_api_entry(manifest, "panel.list", "", "table");
+  record_api_entry(manifest, "panel.list", "", "string[]");
 
   panel.set_function("create", [app](sol::object id_obj, sol::object kind_obj) {
     return guarded("otter.panel.create", false, [&]() {
@@ -521,7 +521,9 @@ void View_bindings::bind_all(sol::state &lua) {
           return out;
         });
       });
-  record_api_entry(manifest, "layout.panels", "", "table");
+  record_api_entry(
+      manifest, "layout.panels", "",
+      "{id: string, x: number, y: number, w: number, h: number}[]");
 
   // -- otter.editor wrap knobs -----------------------------------------
   // otter.editor already exists (Editor_bindings): add the soft-wrap pair.
@@ -613,7 +615,7 @@ void View_bindings::bind_all(sol::state &lua) {
       return true;
     });
   });
-  record_api_entry(manifest, "editor.set_tab_width", "columns:number",
+  record_api_entry(manifest, "editor.set_tab_width", "columns:integer",
                    "boolean");
 
   editor.set_function("tab_width", [app]() -> int {
@@ -623,7 +625,7 @@ void View_bindings::bind_all(sol::state &lua) {
       return static_cast<int>(app->editor_panel().tab_width());
     });
   });
-  record_api_entry(manifest, "editor.tab_width", "", "number");
+  record_api_entry(manifest, "editor.tab_width", "", "integer");
 
   // A marker must be one complete UTF-8 code point of width 1: the renderer
   // reserves exactly one cell for it (a tab's run is marker + spaces to the
@@ -693,8 +695,10 @@ void View_bindings::bind_all(sol::state &lua) {
       return true;
     });
   });
-  record_api_entry(manifest, "editor.set_whitespace", "spec:boolean|table",
-                   "boolean");
+  record_api_entry(
+      manifest, "editor.set_whitespace",
+      "spec:boolean|{tab:string?,trail:string?,eol:string?,space:string?}",
+      "boolean");
 
   editor.set_function("whitespace", [app, &lua]() -> sol::object {
     return guarded("otter.editor.whitespace", sol::make_object(lua, false),
@@ -716,7 +720,9 @@ void View_bindings::bind_all(sol::state &lua) {
                      return table;
                    });
   });
-  record_api_entry(manifest, "editor.whitespace", "", "boolean|table");
+  record_api_entry(
+      manifest, "editor.whitespace", "",
+      "false|{tab:string?,trail:string?,eol:string?,space:string?}");
 }
 
 } // namespace otter::script

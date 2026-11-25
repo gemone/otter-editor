@@ -708,9 +708,9 @@ void App::wire_tab(Tab &t) {
   });
 }
 
-std::optional<std::size_t> App::index_of_tab(const Tab *t) const {
+std::optional<std::size_t> App::index_of_tab(std::uint64_t id) const {
   for (std::size_t i = 0; i < tabs_.size(); ++i)
-    if (tabs_[i].get() == t)
+    if (tabs_[i]->id == id)
       return i;
   return std::nullopt;
 }
@@ -1134,8 +1134,9 @@ bool App::load_file(const std::string &path) {
   // single-document unsaved-changes refusal is gone (that guard belongs to
   // closing a tab). A refused switch reports as a failed open, so a pending
   // jump never applies its position to the buffer still showing.
-  if (const auto index = index_of_tab(find_tab_by_path(path)))
-    return *index == active_tab_ || switch_tab(*index);
+  if (const Tab *found = find_tab_by_path(path))
+    if (const auto index = index_of_tab(found->id))
+      return *index == active_tab_ || switch_tab(*index);
   return open_tab(path);
 }
 
@@ -1209,9 +1210,9 @@ bool App::open_tab(const std::string &path) {
   // so nothing "opened" — and never while the session restore replays its
   // open pass (on_session_restored covers the batch; without the gate the
   // every-tab hooks would fire during startup, before any handler could
-  // have registered).
-  if (!placeholder && !restoring_session_)
-    static_cast<void>(emit_script_hook(*this, "on_tab_opened", path));
+  // have registered). One policy body: note_tab_opened.
+  if (!placeholder)
+    note_tab_opened(Tab_origin::user_open, path);
   return true;
 }
 
@@ -1468,10 +1469,26 @@ bool App::resolve_external_change() {
 
 // The last tab's teardown and tab_new share one shape: a fresh untitled
 // tab takes over and every surface rebinds to it (append_tab alone leaves
-// editor_view_ attached to the outgoing buffer).
-void App::open_fresh_tab() {
+// editor_view_ attached to the outgoing buffer). The user_new opened hook
+// fires only AFTER the rebind: a handler must see THIS tab's focused
+// doc/mode stack, not the outgoing tab's (docs/phase14-tabs.md). The
+// policy body keeps the restore/refill suppression.
+void App::open_fresh_tab(Tab_origin origin) {
   append_tab();
   rebind_active_surfaces();
+  note_tab_opened(origin, std::string_view{});
+}
+
+// The one opened-hook policy (see open_fresh_tab/open_tab): the restore's
+// replay is silent because on_session_restored covers the batch, and the
+// startup seed / a last-close refill are not user activity. Only the user's
+// explicit open/new reaches the hook.
+void App::note_tab_opened(Tab_origin origin, std::string_view path) {
+  if (restoring_session_ ||
+      (origin != Tab_origin::user_open && origin != Tab_origin::user_new))
+    return;
+  static_cast<void>(
+      emit_script_hook(*this, "on_tab_opened", std::string(path)));
 }
 
 bool App::close_tab(std::size_t index) {
@@ -1611,8 +1628,9 @@ bool App::teardown_tab(std::size_t index) {
   tabs_.erase(tabs_.begin() + index);
   try_remove_aside();
   if (tabs_.empty()) {
-    // The list never empties: a fresh untitled buffer takes over.
-    open_fresh_tab();
+    // The list never empties: a fresh untitled buffer takes over. This is
+    // a refill, not a user open — the opened hook stays quiet.
+    open_fresh_tab(Tab_origin::refill);
   } else if (was_active) {
     // The neighbor takes the keyboard (the closing index clamps to the
     // last tab).
@@ -1635,23 +1653,21 @@ bool App::teardown_tab(std::size_t index) {
 
 // The dirty close's decision card. Modal (open_action_popup forces it): Esc
 // and C-g decline through the popup layer's `no` (unset here = cancel), the
-// declared keys s/d/c answer their rows, digits 1..3 pick slots. The
-// address forms split by lifetime: open_close_confirm takes the reference
-// because it runs inside close_tab's stack frame, while the card actions
-// take the pointer — they outlive that frame, running when the user
-// answers. The address itself is stable (tabs_ is a vector of unique_ptr,
-// so erasing other tabs never moves a pointee), and every action
-// re-validates index_of_tab at run time, the pattern the retry-save action
-// already proves. A fresh card also resets the tab's pending
+// declared keys s/d/c answer their rows, digits 1..3 pick slots. The card's
+// actions outlive close_tab's stack frame, and pointer identity is unsound
+// across an erase+append (a recycled address can land on a later tab), so
+// the actions capture the tab's monotonic id BEFORE the popup opens and
+// relocate by it at answer time. A fresh card also resets the tab's pending
 // close-after-save intent: the user is making a new decision, which
 // supersedes whatever a previous failed close-save still had pending.
 void App::open_close_confirm(Tab &t) {
   t.close_after_save = false;
-  Tab *owner = &t;
-  Popup_action save_row("Save", [this, owner] { close_confirm_save(owner); });
+  const std::uint64_t owner_id = t.id;
+  Popup_action save_row("Save",
+                        [this, owner_id] { close_confirm_save(owner_id); });
   save_row.key = "s";
-  Popup_action discard_row("Don't save",
-                           [this, owner] { close_confirm_discard(owner); });
+  Popup_action discard_row(
+      "Don't save", [this, owner_id] { close_confirm_discard(owner_id); });
   discard_row.key = "d";
   Popup_action cancel_row("Cancel", [] {});
   cancel_row.key = "c";
@@ -1668,12 +1684,12 @@ void App::open_close_confirm(Tab &t) {
 // the predicate close_tab applied before the card — the modal card makes
 // it unreachable today, kept as the cheap invariant since callbacks bypass
 // close_tab's guards.
-bool App::activate_for_save(Tab *t, std::size_t index) {
+bool App::activate_for_save(std::size_t index) {
   if (tab_busy(index) || save_) {
     status_notice_ = kSaving_in_progress_notice;
     return false;
   }
-  if (&*t == &tab() && active_streaming_edit()) {
+  if (index == active_tab_ && active_streaming_edit()) {
     status_notice_ = "Finishing the edit... save again when it drains";
     return false;
   }
@@ -1684,18 +1700,30 @@ bool App::activate_for_save(Tab *t, std::size_t index) {
 
 // Save first, close when it lands: the confirmed intent rides ON the tab
 // (close_after_save) and service_save consumes it once the outcome is
-// known. Don't save closes now (the sibling below).
-void App::close_confirm_save(Tab *owner) {
-  const auto index = index_of_tab(owner);
+// known. Don't save closes now (the sibling below). Both relocate the owner
+// by its captured id — the card outlived the stack frame that opened it.
+void App::close_confirm_save(std::uint64_t owner_id) {
+  const auto index = index_of_tab(owner_id);
   if (!index)
     return; // gone: the card answer is inert
-  if (!activate_for_save(owner, *index))
+  if (!activate_for_save(*index))
     return;
-  owner->close_after_save = true;
-  if (!start_save(owner->session.path(), /*save_as=*/false)) {
+  // activate_for_save may switch tabs, and switch_tab runs on_tab_switched
+  // (user Lua), which can close the owner: re-locate it by its monotonic id
+  // before touching it again.
+  const auto current = index_of_tab(owner_id);
+  if (!current)
+    return;
+  // Copy the path: start_save's on_before_save veto is user Lua too and can
+  // tear the owner down, so the string must not alias the tab.
+  const std::string path = tabs_[*current]->session.path();
+  tabs_[*current]->close_after_save = true;
+  if (!start_save(path, /*save_as=*/false)) {
     // The on_before_save veto posted its own notice; the tab stays and the
-    // pending close intent goes with the refused save.
-    owner->close_after_save = false;
+    // pending close intent goes with the refused save (re-located for the
+    // same hook reason).
+    if (const auto still = index_of_tab(owner_id))
+      tabs_[*still]->close_after_save = false;
   }
 }
 
@@ -1703,8 +1731,8 @@ void App::close_confirm_save(Tab *owner) {
 // its undo history die with it). The busy re-check is the one reachable
 // race — a queued-ahead retry-save card answered while ours waited promotes
 // this card onto a tab that just gained an in-flight save.
-void App::close_confirm_discard(Tab *owner) {
-  const auto index = index_of_tab(owner);
+void App::close_confirm_discard(std::uint64_t owner_id) {
+  const auto index = index_of_tab(owner_id);
   if (!index)
     return;
   if (close_blocked(*index)) {
@@ -1729,10 +1757,10 @@ bool App::tab_new() {
   if (refuse_if_streaming())
     return false;
   park_active_tab();
-  open_fresh_tab();
-  // A fresh untitled tab "opened" too: the empty path is the untitled
-  // spelling the bindings and the label slot already use.
-  static_cast<void>(emit_script_hook(*this, "on_tab_opened", std::string{}));
+  // A fresh untitled tab "opened" too (open_fresh_tab fires the hook for
+  // user_new, after the surfaces rebind, with the empty path the bindings
+  // and the label slot already use as the untitled spelling).
+  open_fresh_tab(Tab_origin::user_new);
   return true;
 }
 
@@ -3565,8 +3593,13 @@ bool App::service_save() {
   const bool at_saved_revision = owner->doc.revision() == revision;
   // The close intent, read before the save hooks run: a hook that executes
   // a command (e.g. tab_close) can tear `owner` down mid-completion, so the
-  // latch below must not read the flag through `owner` afterwards.
+  // latch below must not read the flag through `owner` afterwards. The id is
+  // hoisted with it (and while `owner` is provably live) for the same
+  // reason: the retry card and the close branch outlive this frame's
+  // liveness proof and must re-locate the tab by identity, never by a
+  // possibly-freed pointer.
   const bool wants_close = owner->close_after_save;
+  const std::uint64_t owner_id = owner->id;
 
   if (!outcome->written) {
     const std::string why = file::message(outcome->written.error());
@@ -3577,31 +3610,34 @@ bool App::service_save() {
     // re-runs the same save; Esc leaves the message alone.
     const std::uint64_t message_id =
         post_message(Severity::error, "Save failed — " + why);
-    open_action_popup("Save failed", why,
-                      {Popup_action{"Retry save",
-                                    [this, path, save_as, owner, message_id] {
-                                      // The retry saves the SAME buffer: its
-                                      // tab must still exist (it can have
-                                      // been closed after this job ended).
-                                      // The dead-tab case keeps its own
-                                      // dismissal here; everything else is
-                                      // the shared activate-before-save
-                                      // validation.
-                                      const auto index = index_of_tab(owner);
-                                      if (!index) {
-                                        notifications_.dismiss(message_id);
-                                        return;
-                                      }
-                                      if (!activate_for_save(owner, *index))
-                                        return; // refused: the error stays up
-                                      // Only a retry that actually started
-                                      // consumes the failure it answers; a
-                                      // refused start (another save in
-                                      // flight) leaves the sticky error up.
-                                      if (start_save(path, save_as))
-                                        notifications_.dismiss(message_id);
-                                    }}},
-                      Severity::error);
+    open_action_popup(
+        "Save failed", why,
+        {Popup_action{"Retry save",
+                      [this, path, save_as, owner_id, message_id] {
+                        // The retry saves the SAME buffer: its
+                        // tab must still exist (it can have
+                        // been closed after this job ended).
+                        // Re-locate by the hoisted monotonic id
+                        // — the captured pointer may be dead.
+                        // The dead-tab case keeps its own
+                        // dismissal here; everything else is
+                        // the shared activate-before-save
+                        // validation.
+                        const auto index = index_of_tab(owner_id);
+                        if (!index) {
+                          notifications_.dismiss(message_id);
+                          return;
+                        }
+                        if (!activate_for_save(*index))
+                          return; // refused: the error stays up
+                        // Only a retry that actually started
+                        // consumes the failure it answers; a
+                        // refused start (another save in
+                        // flight) leaves the sticky error up.
+                        if (start_save(path, save_as))
+                          notifications_.dismiss(message_id);
+                      }}},
+        Severity::error);
   } else {
     bool history_warned = false;
     if (!outcome->written->empty())
@@ -3680,27 +3716,29 @@ bool App::service_save() {
   // Consume it after the outcome branch (mark_clean, the notice lane and
   // the history anchor settled) and BEFORE the quit gate: a confirmed close
   // of the last tab appends a fresh untitled whose clean state is what lets
-  // the quit gate run. The intent was hoisted before the hooks ran, and a
-  // hook may have closed this very tab since (a command tears `owner`
-  // down): re-validate liveness before the first dereference. A gone tab
-  // has nothing left to close, so only a live one reaches the branches
-  // below; the quit gate reads only hoisted values either way.
+  // the quit gate run. The intent and the id were hoisted before the hooks
+  // ran, and a hook may have closed this very tab since (a command tears
+  // `owner` down): re-locate by id before the first dereference — the
+  // captured pointer itself may be dead. A gone tab has nothing left to
+  // close, so only a live one reaches the branches below; the quit gate
+  // reads only hoisted values either way.
   if (wants_close && outcome->written) {
-    if (const auto index = index_of_tab(owner)) {
+    if (const auto index = index_of_tab(owner_id)) {
+      Tab &owner_tab = *tabs_[*index];
       if (!at_saved_revision) {
-        owner->close_after_save = false;
+        owner_tab.close_after_save = false;
         post_message(Severity::warn,
                      "Buffer changed while saving — close again to confirm");
-      } else if (unsaved(*owner)) {
+      } else if (unsaved(owner_tab)) {
         // Defensive: mark_clean ran above on the same condition, so only a
         // hook that edited the buffer mid-completion reaches this. Name the
         // state instead of silently dropping the confirmed close.
-        owner->close_after_save = false;
+        owner_tab.close_after_save = false;
         post_message(Severity::warn, std::string(kUnsaved_close_notice));
       } else if (tab_busy(*index)) {
         // A cut job still writes the owner after the save: keep the tab
         // until it drains.
-        owner->close_after_save = false;
+        owner_tab.close_after_save = false;
         post_message(Severity::warn, std::string(kBusy_close_notice));
       } else {
         static_cast<void>(teardown_tab(*index));
@@ -5541,8 +5579,10 @@ std::size_t App::restore_session() {
   for (std::size_t i = 0; i < data->tabs.size(); ++i) {
     const Session_tab &entry = data->tabs[i];
     if (entry.path.empty()) {
-      // A hand-edited file's untitled row: a fresh tab, in place.
-      open_fresh_tab();
+      // A hand-edited file's untitled row: a fresh tab, in place. The
+      // restore origin keeps the per-tab opened hook quiet (the batch hook
+      // covers it).
+      open_fresh_tab(Tab_origin::restore);
       untitled_rows.push_back(i);
     } else {
       std::error_code ec;
@@ -7271,6 +7311,10 @@ void App::setup_keymap() {
           status_notice_ = "Saving... will quit when it finishes";
           return;
         }
+        // quit_forget is the explicit discard-and-quit escape hatch: it
+        // deliberately BYPASSES on_before_quit (a veto must never trap the
+        // user), so the quit lands regardless of what a script would answer.
+        // The deferred branches above end in the same bypass once they drain.
         discard_all_unsaved();
         quit_requested_ = true;
       });
@@ -8565,6 +8609,17 @@ void App::request_quit() {
   if (any_tab_busy() || active_streaming_edit() || replace_all_active()) {
     quit_after_save_ = true; // reuses the same finish-then-retry hook
     status_notice_ = "Finishing the edit... will quit when it drains";
+    return;
+  }
+  // A script may veto quitting. The hook runs only after the mechanical
+  // deferrals above (a half-written buffer is not a policy question) and
+  // before the unsaved guard, so a veto is reported even when work is dirty.
+  // post_message, not status_notice_: request_quit re-enters from
+  // completion paths (service_save/service_timers) where the active tab's
+  // status lane may not be the one the user is watching. It intentionally
+  // re-fires on those retries — a handler that vetoes again keeps blocking.
+  if (emit_script_hook(*this, "on_before_quit")) {
+    post_message(Severity::warn, "A script blocked quitting");
     return;
   }
   // data safety first: unsaved work in ANY tab blocks closing until saved

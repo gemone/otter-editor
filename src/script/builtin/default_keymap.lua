@@ -1,10 +1,11 @@
 -- The built-in fallback keymap (ruling 1: a broken init.lua rolls back
 -- and lands on the built-in defaults): the Lua twin of the C++ base
--- layer in src/keymap/default_bindings.h -- every entry, same sequence,
--- same command name. The loader loads this file right after a failed
--- init.lua (under the OTTER_NO_PLUGIN escape, like every built-in asset),
--- so the shipped base layer answers even if the rollback ever misses a
--- registry.
+-- layer in src/keymap/default_bindings.h -- every base row, same sequence,
+-- same command name. The non-base layers (mx/prompt/popup/fuzzy/browser
+-- and the panel vocabularies) live in default_keys.lua instead. The loader
+-- loads this file right after a failed init.lua (under the OTTER_NO_PLUGIN
+-- escape, like every built-in asset), so the shipped base layer answers
+-- even if the rollback ever misses a registry.
 
 -- Plain keys.
 otter.keymap.bind("<bspc>", "delete_char_back")
@@ -44,6 +45,13 @@ otter.keymap.bind("alt-<mouse-left>", "mouse_add_cursor")
 otter.keymap.bind("<mouse-double>", "mouse_select_word")
 otter.keymap.bind("<mouse-triple>", "mouse_select_line")
 otter.keymap.bind("<mouse-drag>", "mouse_extend_selection")
+-- Overlay scrollbar gestures: the App dispatches these instead of the
+-- pointer keys when a press/drag lands on a bar (rebindable like any
+-- gesture; the horizontal keyboard scrolling is intentionally unbound).
+otter.keymap.bind("<mouse-release>", "scrollbar_release")
+otter.keymap.bind("<scrollbar-vertical>", "scrollbar_press_vertical")
+otter.keymap.bind("<scrollbar-horizontal>", "scrollbar_press_horizontal")
+otter.keymap.bind("<scrollbar-drag>", "scrollbar_drag")
 otter.keymap.bind("<wheel-up>", "scroll_line_up")
 otter.keymap.bind("<wheel-down>", "scroll_line_down")
 
@@ -84,3 +92,26 @@ otter.keymap.bind("ctrl-x ctrl-c", "quit")
 
 otter.keymap.bind("<esc>", "cancel")
 otter.keymap.bind("alt-x", "open_mx")
+
+-- Tabs: ctrl-w is TAKEN (cut_selection, both here and in the plugin
+-- layers), so the close takes Emacs' C-x k (kill-buffer), joining the
+-- existing C-x family. ctrl-1..8 pick the exact slot, ctrl-9 the last tab.
+otter.keymap.bind("ctrl-<tab>", "tab_next")
+otter.keymap.bind("ctrl-shift-<tab>", "tab_prev")
+otter.keymap.bind("ctrl-1", "tab_switch:0")
+otter.keymap.bind("ctrl-2", "tab_switch:1")
+otter.keymap.bind("ctrl-3", "tab_switch:2")
+otter.keymap.bind("ctrl-4", "tab_switch:3")
+otter.keymap.bind("ctrl-5", "tab_switch:4")
+otter.keymap.bind("ctrl-6", "tab_switch:5")
+otter.keymap.bind("ctrl-7", "tab_switch:6")
+otter.keymap.bind("ctrl-8", "tab_switch:7")
+otter.keymap.bind("ctrl-9", "tab_last")
+otter.keymap.bind("ctrl-t", "tab_new")
+otter.keymap.bind("ctrl-shift-t", "tab_reopen")
+otter.keymap.bind("ctrl-x k", "tab_close")
+
+-- F6 cycles focus through the visible panels; Shift+F6 walks back. With
+-- only the editor visible both are no-ops (hidden panels are skipped).
+otter.keymap.bind("<f6>", "focus_next_panel")
+otter.keymap.bind("shift-<f6>", "focus_prev_panel")

@@ -27,7 +27,7 @@ void Search_bindings::bind_all(sol::state &lua) {
     app->set_search_timeout_ms(static_cast<std::uint32_t>(milliseconds));
     return true;
   });
-  record_api_entry(manifest, "search.set_timeout", "milliseconds:number",
+  record_api_entry(manifest, "search.set_timeout", "milliseconds:integer",
                    "boolean");
 
   search.set_function("set_debounce", [app](int milliseconds) {
@@ -39,7 +39,7 @@ void Search_bindings::bind_all(sol::state &lua) {
     app->set_search_debounce_ms(static_cast<std::uint32_t>(milliseconds));
     return true;
   });
-  record_api_entry(manifest, "search.set_debounce", "milliseconds:number",
+  record_api_entry(manifest, "search.set_debounce", "milliseconds:integer",
                    "boolean");
 
   search.set_function("debounce", [app]() -> int {
@@ -47,12 +47,12 @@ void Search_bindings::bind_all(sol::state &lua) {
       return 0;
     return static_cast<int>(app->search_debounce_ms());
   });
-  record_api_entry(manifest, "search.debounce", "", "number");
+  record_api_entry(manifest, "search.debounce", "", "integer");
 
   search.set_function("timeout", [app]() -> int {
     return app == nullptr ? 0 : static_cast<int>(app->search_timeout_ms());
   });
-  record_api_entry(manifest, "search.timeout", "", "number");
+  record_api_entry(manifest, "search.timeout", "", "integer");
 
   search.set_function("set_regex", [app](bool enabled) {
     if (app == nullptr)

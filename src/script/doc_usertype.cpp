@@ -105,32 +105,32 @@ std::string doc_language(const Doc_handle &self) { return major_mode_of(self); }
 void register_doc_usertype(sol::state &lua, std::vector<ApiEntry> *manifest) {
   sol::usertype<Doc_handle> doc_type = lua.new_usertype<Doc_handle>("doc");
   doc_type.set("line", &doc_line);
-  record_api_entry(manifest, "doc:line", "line:number", "string");
+  record_api_entry(manifest, "doc:line", "line:integer", "string");
   doc_type.set("line_count", &doc_line_count);
-  record_api_entry(manifest, "doc:line_count", "", "number");
+  record_api_entry(manifest, "doc:line_count", "", "integer");
   doc_type.set("path", &doc_path);
   record_api_entry(manifest, "doc:path", "", "string");
   doc_type.set("byte_length", &doc_byte_length);
-  record_api_entry(manifest, "doc:byte_length", "", "number");
+  record_api_entry(manifest, "doc:byte_length", "", "integer");
   doc_type.set("line_start_byte", &doc_line_start_byte);
-  record_api_entry(manifest, "doc:line_start_byte", "line:number", "number");
+  record_api_entry(manifest, "doc:line_start_byte", "line:integer", "integer");
   doc_type.set("line_end_byte", &doc_line_end_byte);
-  record_api_entry(manifest, "doc:line_end_byte", "line:number", "number");
+  record_api_entry(manifest, "doc:line_end_byte", "line:integer", "integer");
   doc_type.set("text_in_range", &doc_text_in_range);
-  record_api_entry(manifest, "doc:text_in_range", "start:number, finish:number",
-                   "string");
+  record_api_entry(manifest, "doc:text_in_range",
+                   "start:integer, finish:integer", "string");
   doc_type.set("insert", &doc_insert);
-  record_api_entry(manifest, "doc:insert", "offset:number, text:string", "");
+  record_api_entry(manifest, "doc:insert", "offset:integer, text:string", "");
   doc_type.set("erase", &doc_erase);
-  record_api_entry(manifest, "doc:erase", "offset:number, length:number", "");
+  record_api_entry(manifest, "doc:erase", "offset:integer, length:integer", "");
   doc_type.set("line_of_offset", &doc_line_of_offset);
-  record_api_entry(manifest, "doc:line_of_offset", "offset:number", "number");
+  record_api_entry(manifest, "doc:line_of_offset", "offset:integer", "integer");
   doc_type.set("offset_of_line", &doc_offset_of_line);
-  record_api_entry(manifest, "doc:offset_of_line", "line:number", "number");
+  record_api_entry(manifest, "doc:offset_of_line", "line:integer", "integer");
   doc_type.set("is_dirty", &doc_is_dirty);
   record_api_entry(manifest, "doc:is_dirty", "", "boolean");
   doc_type.set("revision", &doc_revision);
-  record_api_entry(manifest, "doc:revision", "", "number");
+  record_api_entry(manifest, "doc:revision", "", "integer");
   doc_type.set("grammar", &doc_grammar);
   record_api_entry(manifest, "doc:grammar", "", "string");
   doc_type.set("language", &doc_language);

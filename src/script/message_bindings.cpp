@@ -167,14 +167,14 @@ void Message_bindings::bind_all(sol::state &lua) {
         return sol::make_object(view, static_cast<double>(id));
       });
   record_api_entry(manifest, "message.post",
-                   "severity:string, text:string, options?:table", "number");
+                   "severity:string, text:string, options?:table", "integer");
 
   messages.set_function("dismiss", [app](double id) {
     if (app == nullptr)
       return warn_false("otter.message.dismiss", "no editor session");
     return app->dismiss_lua_message(static_cast<std::uint64_t>(id));
   });
-  record_api_entry(manifest, "message.dismiss", "id:number", "boolean");
+  record_api_entry(manifest, "message.dismiss", "id:integer", "boolean");
 
   messages.set_function("current", [app, &lua]() -> sol::object {
     sol::state_view view(lua);
@@ -185,7 +185,7 @@ void Message_bindings::bind_all(sol::state &lua) {
       return sol::nil;
     return sol::make_object(view, message_table(lua, *message));
   });
-  record_api_entry(manifest, "message.current", "", "table");
+  record_api_entry(manifest, "message.current", "", "table|nil");
 
   messages.set_function("history", [app, &lua](sol::optional<int> limit) {
     sol::state_view view(lua);
@@ -202,7 +202,7 @@ void Message_bindings::bind_all(sol::state &lua) {
     }
     return out;
   });
-  record_api_entry(manifest, "message.history", "limit?:number", "table");
+  record_api_entry(manifest, "message.history", "limit?:integer", "table[]");
 
   messages.set_function(
       "configure",

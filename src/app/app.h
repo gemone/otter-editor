@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -205,6 +206,11 @@ struct Throttle {
   }
 };
 
+// Where a tab came from. The per-tab opened hook fires only for the user's
+// explicit open/new: the startup seed, a last-close refill and the session
+// restore's replay are not user activity (one policy body, note_tab_opened).
+enum class Tab_origin { startup, user_open, user_new, refill, restore };
+
 class App {
   static const otter::log::Logger log_;
 
@@ -218,6 +224,11 @@ public:
   App &operator=(App &&) = delete;
 
   int run();
+
+  // The event loop's exit latch: true once a quit got through the
+  // save/busy/streaming deferrals and the on_before_quit veto (the run loop
+  // stops on it; tests read it).
+  bool quit_requested() const { return quit_requested_; }
 
   // One idle iteration of the event loop: when no event is waiting and no
   // quit was requested, it runs one paste/replay slice or the queued-input
@@ -1203,7 +1214,11 @@ private:
   bool open_tab(const std::string &path);
   // Add a tab and make it active. The constructor's first tab, a new
   // file's tab and the fresh tab after closing the last one all come
-  // through here.
+  // through here. The opened hook does NOT fire here — open_tab emits after
+  // its buffer swap and open_fresh_tab after its rebind, so a handler
+  // always sees the new tab's focused doc; the same policy body
+  // (note_tab_opened) suppresses the startup seed, a refill and the
+  // restore's replay.
   Tab &append_tab();
   // Adopt `content` (heap) or `mapped` (streaming) as the ACTIVE tab's
   // buffer — exactly one carries data — and run the open wiring: journal,
@@ -1260,7 +1275,14 @@ private:
   bool any_tab_busy() const;
   // Any tab's journal stopped writing to disk (one notice per session).
   bool any_history_broken() const;
-  std::optional<std::size_t> index_of_tab(const Tab *t) const;
+  // Locate a tab by its monotonic id. Never by address: a pointer captured
+  // across a hook (or a card answer) may be dead, and a recycled allocation
+  // must not mis-target the replacer.
+  std::optional<std::size_t> index_of_tab(std::uint64_t id) const;
+  // The one opened-hook policy: the restore replays its opens silently (the
+  // batch hook covers them) and non-user origins are not "opened" at all;
+  // only a user's explicit open/new fires the per-tab hook.
+  void note_tab_opened(Tab_origin origin, std::string_view path);
   // The buffer-identity close side shared by finish_buffer_swap (a replaced
   // buffer) and teardown_tab (a closed tab): the LSP session closes and
   // every Lua-held doc object goes inert before the bytes are replaced or
@@ -1294,15 +1316,17 @@ private:
   // retry dismisses its error, the card answer is inert) and hands the
   // index in — one index_of_tab walk per action, no second lookup on the
   // retry path. False = do not start_save; refusals post their own notice.
-  bool activate_for_save(Tab *t, std::size_t index);
+  bool activate_for_save(std::size_t index);
   // The last tab's teardown and tab_new share one shape: a fresh untitled
   // tab takes over and every surface rebinds to it.
-  void open_fresh_tab();
+  void open_fresh_tab(Tab_origin origin);
   // Save lands first, then the close: the confirmed intent lives on the
   // tab (Tab::close_after_save) and service_save consumes it once the
-  // write's outcome is known. Don't save closes now.
-  void close_confirm_save(Tab *owner);
-  void close_confirm_discard(Tab *owner);
+  // write's outcome is known. Don't save closes now. The card actions take
+  // the tab's monotonic id (captured before the popup opens): a recycled
+  // address must never mis-target a later tab.
+  void close_confirm_save(std::uint64_t owner_id);
+  void close_confirm_discard(std::uint64_t owner_id);
   // Background save: the document is snapshotted on this thread, a worker
   // writes + hashes it. The buffer stays editable; open/save/quit wait.
   struct Save_outcome {

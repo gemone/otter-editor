@@ -41,7 +41,7 @@ void Ts_bindings::bind_all(sol::state &lua) {
     }
     return out;
   });
-  record_api_entry(manifest, "ts.spans", "start:number, finish:number",
+  record_api_entry(manifest, "ts.spans", "start:integer, finish:integer",
                    "table");
 }
 

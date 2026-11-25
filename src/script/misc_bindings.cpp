@@ -47,7 +47,7 @@ void Misc_bindings::bind_all(sol::state &lua) {
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
   });
-  record_api_entry(manifest, "time.now_ms", "", "number");
+  record_api_entry(manifest, "time.now_ms", "", "integer");
 
   // otter.config: forwarders onto the engine's ConfigStore.
   sol::table config = otter["config"].get_or_create<sol::table>();
@@ -60,7 +60,7 @@ void Misc_bindings::bind_all(sol::state &lua) {
                       [&engine](const std::string &key, sol::object fallback) {
                         return engine.config().get(key, fallback);
                       });
-  record_api_entry(manifest, "config.get", "key:string, default?", "");
+  record_api_entry(manifest, "config.get", "key:string, default?", "any");
   config.set_function("has", [&engine](const std::string &key) {
     return engine.config().has(key);
   });

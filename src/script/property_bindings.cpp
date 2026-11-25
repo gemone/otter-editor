@@ -44,7 +44,7 @@ void Property_bindings::bind_all(sol::state &lua) {
         Property_span{from, to, face.as<std::string>(), std::move(rule)});
   });
   record_api_entry(manifest, "properties.add",
-                   "start:number, finish:number, face:string, rule_name?:"
+                   "start:integer, finish:integer, face:string, rule_name?:"
                    "string",
                    "");
 }

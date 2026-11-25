@@ -1787,18 +1787,17 @@ TEST_CASE("built-in modes load through the built-in phase; OTTER_NO_PLUGIN "
 }
 
 #include "platform/config.h"
+#include "script/lua_types_gen.h"
 
-#include <regex>
+#include <map>
 #include <set>
 
-// The CI consistency check (batch C3, spec §3): the shipped otter.lua
-// meta file must declare exactly the API the engine actually binds. The
-// declaration names are extracted from the file text (both shapes: the
-// `function otter.x.y(...)` header form and the `otter.x.y = function`
-// assignment form) and compared against the runtime api manifest, with
-// doc-object methods skipped (they live on the class, not the dotted
-// surface).
-TEST_CASE("the shipped otter.lua matches the api manifest") {
+// The CI consistency check (batch C3, item C-1): the shipped otter.lua meta
+// file must declare exactly the API the engine binds — now with SIGNATURES,
+// not just names. The canonical form comes from the runtime manifest through
+// lua_types_gen, the same code the gen_lua_types tool writes with, so the
+// file and the engine cannot drift.
+TEST_CASE("the shipped otter.lua signatures match the api manifest") {
   const auto exe_dir = otter::platform::executable_dir();
   REQUIRE_FALSE(exe_dir.empty());
   const auto meta_path = exe_dir / "types" / "otter.lua";
@@ -1811,49 +1810,88 @@ TEST_CASE("the shipped otter.lua matches the api manifest") {
   buffer << in.rdbuf();
   const std::string text = buffer.str();
 
-  std::set<std::string> declared;
-  const std::regex function_form("function\\s+otter\\.([A-Za-z_][A-Za-z0-9_."
-                                 "]*)\\s*\\(");
-  for (std::sregex_iterator it =
-           std::sregex_iterator(text.begin(), text.end(), function_form);
-       it != std::sregex_iterator(); ++it)
-    declared.insert((*it)[1].str());
-  const std::regex assignment_form("otter\\.([A-Za-z_][A-Za-z0-9_.]*)\\s*="
-                                   "\\s*function");
-  for (std::sregex_iterator it =
-           std::sregex_iterator(text.begin(), text.end(), assignment_form);
-       it != std::sregex_iterator(); ++it)
-    declared.insert((*it)[1].str());
+  const auto declarations = otter::script::parse_lua_declarations(text);
+  std::map<std::string, const otter::script::Lua_declaration *> declared;
+  for (const auto &decl : declarations)
+    declared.emplace(decl.name, &decl);
   REQUIRE_FALSE(declared.empty());
 
   otter::script::ScriptEngine engine{nullptr};
   REQUIRE(engine.initialize());
-  std::set<std::string> bound;
-  for (const otter::script::ApiEntry &entry : engine.bindings()->manifest())
-    if (entry.name.rfind("doc:", 0) != 0) // doc methods live on the class
-      bound.insert(entry.name);
+  const auto &manifest = engine.bindings()->manifest();
 
-  std::vector<std::string> missing, extra;
-  for (const std::string &name : bound)
-    if (!declared.contains(name))
-      missing.push_back(name);
-  for (const std::string &name : declared)
-    if (!bound.contains(name))
-      extra.push_back(name);
+  const auto join = [](const std::vector<std::string> &items) {
+    std::string out;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      if (i != 0)
+        out += ", ";
+      out += items[i];
+    }
+    return out;
+  };
 
   std::string diff;
-  for (const std::string &name : missing) {
-    diff += "\n  manifest-only: " + name;
+  std::set<std::string> bound;
+  for (const otter::script::ApiEntry &entry : manifest) {
+    // doc: methods live on the ---@class block (---@field rows), not on the
+    // dotted function surface: the old name-only check skipped them and so
+    // does the signature check.
+    if (entry.name.rfind("doc:", 0) == 0)
+      continue;
+    bound.insert(entry.name);
+    const auto found = declared.find(entry.name);
+    if (found == declared.end()) {
+      diff += "\n  missing declaration: " + entry.name;
+      continue;
+    }
+    const otter::script::Lua_declaration &decl = *found->second;
+    const auto params = otter::script::canonical_params(entry);
+    std::vector<std::string> names;
+    for (const auto &param : params)
+      names.push_back(param.name);
+    if (decl.params != names)
+      diff += "\n  " + entry.name + " params: expected (" + join(names) +
+              "), got (" + join(decl.params) + ")";
+    if (decl.param_types.size() != params.size()) {
+      diff += "\n  " + entry.name + " param count: expected " +
+              std::to_string(params.size()) + ", got " +
+              std::to_string(decl.param_types.size());
+    } else {
+      for (std::size_t i = 0; i < params.size(); ++i)
+        if (otter::script::normalize_lua_type(decl.param_types[i]) !=
+            otter::script::normalize_lua_type(params[i].type))
+          diff += "\n  " + entry.name + " param " + params[i].name +
+                  ": expected " + params[i].type + ", got " +
+                  decl.param_types[i];
+    }
+    const std::string want_return = otter::script::canonical_returns(entry);
+    if (want_return.empty()) {
+      if (!decl.return_types.empty())
+        diff += "\n  " + entry.name + " return: expected none, got " +
+                decl.return_types.front();
+    } else if (decl.return_types.empty()) {
+      diff += "\n  " + entry.name + " return: expected " + want_return +
+              ", got none";
+    } else if (otter::script::normalize_lua_type(decl.return_types.front()) !=
+               otter::script::normalize_lua_type(want_return)) {
+      diff += "\n  " + entry.name + " return: expected " + want_return +
+              ", got " + decl.return_types.front();
+    }
   }
-  for (const std::string &name : extra) {
-    diff += "\n  otter.lua-only: " + name;
-  }
-  const std::string missing_text =
-      std::string("otter.lua lacks declarations for:") + diff;
-  const std::string extra_text =
-      std::string("otter.lua declares APIs the engine does not bind:") + diff;
-  CHECK_MESSAGE(missing.empty(), missing_text);
-  CHECK_MESSAGE(extra.empty(), extra_text);
+  for (const auto &[name, decl] : declared)
+    if (!bound.contains(name))
+      diff += "\n  otter.lua-only: " + name;
+  const std::string diff_text =
+      "otter.lua drifted from the api manifest:" + diff;
+  CHECK_MESSAGE(diff.empty(), diff_text);
+
+  // The generator is idempotent on the checked-in file: rewriting it in
+  // memory must change nothing (the tool wrote it, the test pins it).
+  const std::string rewritten =
+      otter::script::rewrite_lua_types(text, manifest);
+  CHECK_MESSAGE(
+      rewritten == text,
+      "otter.lua is not in canonical form; run `xmake gen-lua-types`");
 }
 
 TEST_CASE(

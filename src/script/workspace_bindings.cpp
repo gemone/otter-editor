@@ -153,7 +153,7 @@ void Workspace_bindings::bind_all(sol::state &lua) {
       return true;
     });
   });
-  record_api_entry(manifest, "workspace.set_root", "path:string", "boolean");
+  record_api_entry(manifest, "workspace.set_root", "dir:string", "boolean");
 
   workspace.set_function("switch", [app]() {
     return guarded("otter.workspace.switch", false, [&]() {
@@ -288,7 +288,9 @@ void Workspace_bindings::bind_all(sol::state &lua) {
       return true;
     });
   });
-  record_api_entry(manifest, "filetree.set_icons", "icons:table", "boolean");
+  record_api_entry(
+      manifest, "filetree.set_icons",
+      "icons:table<string, string|{glyph: string, style: string?}>", "boolean");
 
   // -- otter.file -------------------------------------------------------
   sol::table file = otter["file"].get_or_create<sol::table>();
@@ -468,7 +470,8 @@ void Workspace_bindings::bind_all(sol::state &lua) {
     });
   });
   record_api_entry(manifest, "fuzzy.search",
-                   "query:string, max_results:number?", "table");
+                   "query:string, max_results:integer?",
+                   "{path: string, score: integer}[]");
 
   fuzzy.set_function("ready", [app]() {
     return guarded("otter.fuzzy.ready", false, [&]() {

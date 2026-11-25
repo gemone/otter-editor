@@ -3,17 +3,26 @@
 -- API (batch C3). Ships next to the executable under types/ and reaches
 -- lua-language-server through a generated config.lua whose
 -- workspace.library points at that directory; the one file is the whole
--- type surface, kept in lockstep with the C++ bindings by the CI
--- consistency test in test_script (declaration names extracted from this
--- text vs the runtime api manifest).
+-- type surface.
+--
+-- The declaration lines are GENERATED from the runtime api manifest
+-- (199 rows at this revision: 184 dotted declarations + 15 doc: rows) by
+-- tools/gen_lua_types.cpp, which canonicalizes through
+-- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
+-- place. Everything else — this header, the namespace tables, the
+-- otter.doc class, aliases and prose — is hand-written and preserved
+-- byte-for-byte. The test_script parity check compares the shipped
+-- signatures against the same manifest and pins the generator's
+-- idempotence, so a hand edit to a declaration is caught in CI; run the
+-- task instead of editing those lines.
 --
 -- Notes for maintainers:
 --   * every API function keeps the two-line shape: ---@param comment
 --     block, then a one-line declaration (dotted name + parameter list
---     + empty body). The CI check extracts exactly that shape.
+--     + empty body). The generator rewrites exactly that shape.
 --   * doc objects are userdata: their methods live on the class below
 --     and stay OFF the dotted surface (the manifest records them as
---     doc:method rows, which the CI check skips).
+--     doc:method rows, which the generator and the parity check skip).
 
 -- The runtime globals. Declaring the table (and every namespace the
 -- bindings fill) is what tells LuaLS that `otter` exists at all; without
@@ -187,7 +196,7 @@ function otter.editor.view_rows() end
 ---narrows the wrap column. Defaults: top 40, bottom 10, left 40, right 0.
 ---options: {padding:{top?:number, bottom?:number, left?:number,
 ---right?:number}} — an invalid field returns false and changes nothing.
----@param options table|nil
+---@param options table?
 ---@return boolean
 function otter.editor.configure(options) end
 
@@ -383,7 +392,7 @@ function otter.tab.list() end
 
 ---Switch to tab `index` (0-based); false for an out-of-range,
 ---already-active index or a streaming edit on the active tab.
----@param index number
+---@param index integer
 ---@return boolean
 function otter.tab.switch_to(index) end
 
@@ -407,7 +416,7 @@ function otter.tab.new_untitled() end
 
 ---Close tab `index` (nil = the active tab); a dirty tab opens the
 ---Save/Don't save/Cancel card and the binding reports false.
----@param index number|nil
+---@param index integer?
 ---@return boolean
 function otter.tab.close(index) end
 
@@ -435,6 +444,9 @@ function otter.tab.reopen() end
 --   on_tab_closed(path)        "" for an untitled tab
 --   on_session_saved(path)     the session file's path
 --   on_session_restored(count) the tab list a handler will see
+--   on_before_quit()           return false to veto quitting; quit_forget
+--                              deliberately bypasses the veto, and a save
+--                              completion's retry re-fires it
 
 -- otter.session: the per-workspace session file. save/restore drive the
 -- same bodies as the C++ seams; restore suppresses the per-tab opened
@@ -585,13 +597,13 @@ function otter.search.regex() end
 ---1..9, y/n, uppercase letters and duplicate keys are rejected.
 ---@param severity string
 ---@param text string
----@param options table|nil
----@return number id (0 when a toast is burst-limited; an action message
+---@param options table?
+---@return integer id (0 when a toast is burst-limited; an action message
 ---always returns its history id)
 function otter.message.post(severity, text, options) end
 
 ---Dismiss one message by id.
----@param id number
+---@param id integer
 ---@return boolean
 function otter.message.dismiss(id) end
 
@@ -600,7 +612,7 @@ function otter.message.dismiss(id) end
 function otter.message.current() end
 
 ---Recent messages, newest first: {id, severity, text, detail, source, count}.
----@param limit integer|nil
+---@param limit integer?
 ---@return table[]
 function otter.message.history(limit) end
 
@@ -610,7 +622,7 @@ function otter.message.history(limit) end
 ---"top-left" | "top-center" | "top-right" | "center-left" |
 ---"center" | "center-right" | "bottom-left" | "bottom-center" |
 ---"bottom-right". An unknown name keeps the previous anchor and returns false.
----@param options table|nil
+---@param options table?
 ---@return boolean
 function otter.message.configure(options) end
 
@@ -865,7 +877,7 @@ function otter.key.format_seq(seq) end
 -- otter.keymap: the base keymap.
 
 ---@param seq string|table -- "ctrl-x ctrl-s" or a nested binding table
----@param command (string|function)?
+---@param command (string|function|{fn:function,description?:string,visible_in_mx?:boolean})?
 function otter.keymap.bind(seq, command) end
 
 ---@param seq string

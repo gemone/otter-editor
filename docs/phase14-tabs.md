@@ -172,6 +172,7 @@ info 行（`otter.tab.list`/`active` 与 `tabbar.render` 的 `tab_info` 同源�
 | `on_tab_closed(path)` | 关闭确认之后、tab 资源死亡之前（tab 仍在列表、doc 仍可查询）；**所有关闭路径各发一次**（直接接缝、卡的 Don't save、卡的 Save） |
 | `on_session_saved(path)` | 仅显式保存（节流冲刷静默，一秒一次的冲刷不跑脚本） |
 | `on_session_restored(count)` | 恢复完成、最终活跃 tab 就位后；`count` 是 handler 所见 tab 数 |
+| `on_before_quit()` | `quit` 在 save/busy/streaming 延迟之后、脏检查之前触发；返回 `false` 否决并给一条警告；`quit_forget` 故意绕过（用户显式放弃，否决不能把人困住）；保存完成后的重试会再次触发 |
 
 **handler 可以关 tab**：钩子同步运行 Lua，handler 可经 `otter.tab.close` 关任何 tab。
 ask 返回后 `close_tab`/`teardown_tab` 按**单调 `Tab::id`** 重新定位目标（一次 erase+append

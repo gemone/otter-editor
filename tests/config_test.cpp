@@ -649,6 +649,15 @@ error("intentional failure")
   CHECK(bound_command(app, "ctrl-y") == "paste");
   // The Lua mirror carries the same output toggle chord as the C++ base.
   CHECK(bound_command(app, "ctrl-shift-o") == "toggle_output_panel");
+  // ... and the same tab, panel-focus and scrollbar-gesture rows (the
+  // mirror drifted from the C++ base once these were added there only).
+  CHECK(bound_command(app, "ctrl-<tab>") == "tab_next");
+  CHECK(bound_command(app, "ctrl-9") == "tab_last");
+  CHECK(bound_command(app, "ctrl-t") == "tab_new");
+  CHECK(bound_command(app, "ctrl-shift-t") == "tab_reopen");
+  CHECK(bound_command(app, "ctrl-x k") == "tab_close");
+  CHECK(bound_command(app, "<f6>") == "focus_next_panel");
+  CHECK(bound_command(app, "<scrollbar-drag>") == "scrollbar_drag");
 
   // Restore the suite's baseline escapes.
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");

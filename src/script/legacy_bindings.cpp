@@ -486,7 +486,10 @@ void Legacy_bindings::bind_all(sol::state &lua) {
     key::KeySequence prefix;
     flatten(*app, engine, t, prefix, app->base_keymap());
   });
-  record_api_entry(manifest, "keymap.bind", "seq:string|table, command?", "");
+  record_api_entry(manifest, "keymap.bind",
+                   "seq:string|table, command:(string|function|{fn:function,"
+                   "description?:string,visible_in_mx?:boolean})?",
+                   "");
   km.set_function("unbind", [app, &engine](const std::string &s) {
     if (app == nullptr)
       return; // nothing to unbind without a session
@@ -539,7 +542,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
         enabled, delay.is<std::uint32_t>() ? delay.as<std::uint32_t>() : 300);
   });
   record_api_entry(manifest, "keymap.set_which_key",
-                   "enabled:boolean, delay?:number", "");
+                   "enabled:boolean, delay?:integer", "");
 
   // otter.state
   sol::table st = otter["state"].get_or_create<sol::table>();
@@ -663,7 +666,8 @@ void Legacy_bindings::bind_all(sol::state &lua) {
         st->keymap.remove_command(id);
     app->commands().unregister_command(id);
   });
-  record_api_entry(manifest, "command.unregister", "name:string|id", "");
+  record_api_entry(manifest, "command.unregister", "name_or_id:string|integer",
+                   "");
   c.set_function("find_by_name",
                  [view = sol::state_view(lua.lua_state()),
                   app](const std::string &name) -> sol::object {
@@ -703,7 +707,8 @@ void Legacy_bindings::bind_all(sol::state &lua) {
         .execute(id)
         .has_value(); // Lua's contract stays boolean
   });
-  record_api_entry(manifest, "command.execute", "name:string|id", "boolean");
+  record_api_entry(manifest, "command.execute", "name_or_id:string|integer",
+                   "boolean");
 
   c.set_function("list",
                  [view = sol::state_view(lua.lua_state()), app]() mutable {
@@ -780,7 +785,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
       return;
     app->set_mx_max_visible(n);
   });
-  record_api_entry(manifest, "mx.set_max_visible", "count:number", "");
+  record_api_entry(manifest, "mx.set_max_visible", "count:integer", "");
 
   // otter.lsp: server registration and diagnostics for scripts.
   sol::table lsp_api = otter["lsp"].get_or_create<sol::table>();
@@ -844,7 +849,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
                          return app->lsp().diagnostics().error_count(
                              platform::path_to_uri(path));
                        });
-  record_api_entry(manifest, "lsp.error_count", "path:string", "number");
+  record_api_entry(manifest, "lsp.error_count", "path:string", "integer");
   lsp_api.set_function("warning_count",
                        [app](const std::string &path) -> std::size_t {
                          if (app == nullptr)
@@ -852,7 +857,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
                          return app->lsp().diagnostics().warning_count(
                              platform::path_to_uri(path));
                        });
-  record_api_entry(manifest, "lsp.warning_count", "path:string", "number");
+  record_api_entry(manifest, "lsp.warning_count", "path:string", "integer");
 
   // otter.event — soft-forwarded to the hooks registry (ruling 4):
   // on(name, fn) = hooks.add({name, ""}, fn); off(name) = clear(name).

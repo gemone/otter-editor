@@ -413,11 +413,21 @@ TEST_CASE("an empty-path row restores as a fresh untitled tab") {
   }
   App app;
   otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPENED = ""
+    otter.event.on("on_tab_opened", function(p)
+      OPENED = OPENED .. "|" .. (p or "?")
+    end)
+  )lua");
   app.restore_session();
   // The fresh-start tab plays the untitled slot; a.txt lands after it.
   CHECK(app.tab_count() == 2);
   CHECK(app.active_tab_index() == 0);
   CHECK(app.session_path().empty());
+  // The restore's untitled row is a replay, not a user open.
+  CHECK(view["OPENED"].get<std::string>().empty());
 }
 
 TEST_CASE("OTTER_WORKSPACE names the startup workspace ahead of OTTER_ROOT") {

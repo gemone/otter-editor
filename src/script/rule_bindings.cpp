@@ -252,7 +252,7 @@ void Rule_bindings::bind_all(sol::state &lua) {
     log_.error("rule driver install failed: " +
                std::string(static_cast<const sol::error &>(chunk).what()));
   record_api_entry(manifest, "_internal.run_all_rules",
-                   "first_byte:number, last_byte:number", "");
+                   "first_byte:integer, last_byte:integer", "");
 }
 
 } // namespace otter::script

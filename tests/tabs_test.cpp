@@ -30,9 +30,13 @@
 #include "document_helpers.h"
 #include "env_helper.h"
 #include "file/watcher.h"
+#include "script/lua_state.h"
+#include "script/script.h"
 #include "sdl/sdl.h"
 #include "ui/editor_view.h"
 #include "ui/tab_bar.h"
+
+#include <sol/sol.hpp>
 
 using otter::app::App;
 using otter::test::push_quit_cmd;
@@ -1057,4 +1061,136 @@ TEST_CASE("tab_display_name and tab_status_text name the active buffer") {
   REQUIRE(app.load_file(b));
   CHECK(app.tab_display_name(0) == "tb1"); // a parked tab keeps its name
   CHECK(app.tab_status_text() == "tb2 2/2");
+}
+
+// -- item C-1: the opened-hook origin policy and the quit veto ---------------
+
+TEST_CASE("the last-close refill fires no opened hook") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPENED = ""
+    otter.event.on("on_tab_opened", function(p)
+      OPENED = OPENED .. "|" .. (p or "?")
+    end)
+  )lua");
+  const std::string a = write_file("otter_tabs_refill_a.txt", "alpha\n");
+  const std::string b = write_file("otter_tabs_refill_b.txt", "beta\n");
+  REQUIRE(app.load_file(a)); // replaces the startup placeholder: no hook
+  REQUIRE(app.load_file(b)); // a real user open: the hook fires
+  CHECK(view["OPENED"].get<std::string>() == "|" + b);
+  view["OPENED"] = "";
+  REQUIRE(app.close_tab(0)); // closes a; b remains, no refill
+  REQUIRE(app.close_tab(0)); // last close -> fresh untitled refill
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path().empty());
+  // The refill is not user activity: the opened hook stays quiet.
+  CHECK(view["OPENED"].get<std::string>().empty());
+}
+
+TEST_CASE("a user's new untitled tab still fires the opened hook") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  // Make the outgoing buffer distinguishable so the handler can prove it
+  // saw the NEW tab's focused doc: pre-rebind it would still read this one.
+  REQUIRE(app.editor().on_text_input("outgoing"));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    COUNT = 0
+    LAST = "unset"
+    SEEN_INDEX = -1
+    SEEN_LINE = "?"
+    otter.event.on("on_tab_opened", function(p)
+      COUNT = COUNT + 1
+      LAST = p or "?"
+      SEEN_INDEX = otter.tab.active_index()
+      SEEN_LINE = otter.buffer.line(0)
+    end)
+  )lua");
+  run_command(app, "tab_new");
+  CHECK(view["COUNT"].get<int>() == 1);
+  CHECK(view["LAST"].get<std::string>().empty()); // untitled spelling
+  // The hook fires AFTER the surfaces rebind (docs/phase14-tabs.md): the
+  // active index is the appended tab and the focused doc is its empty
+  // buffer, not the outgoing "outgoing" one.
+  CHECK(view["SEEN_INDEX"].get<int>() == 1);
+  CHECK(view["SEEN_LINE"].get<std::string>().empty());
+}
+
+TEST_CASE("on_before_quit vetoes a clean quit") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    VETO_COUNT = 0
+    otter.event.on("on_before_quit", function()
+      VETO_COUNT = VETO_COUNT + 1
+      return false
+    end)
+  )lua");
+  run_command(app, "quit");
+  CHECK(view["VETO_COUNT"].get<int>() == 1);
+  CHECK_FALSE(app.quit_requested());
+  CHECK(app.status_notice() == "A script blocked quitting");
+}
+
+TEST_CASE("the quit veto runs before the unsaved guard") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    VETO = true
+    VETO_COUNT = 0
+    otter.event.on("on_before_quit", function()
+      VETO_COUNT = VETO_COUNT + 1
+      if VETO then return false end
+    end)
+  )lua");
+  const std::string a = write_file("otter_tabs_quit_veto_dirty.txt", "alpha\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.editor().on_text_input("X")); // dirty
+  run_command(app, "quit");
+  CHECK(view["VETO_COUNT"].get<int>() == 1);
+  CHECK_FALSE(app.quit_requested());
+  CHECK(app.status_notice() == "A script blocked quitting");
+  // Drop the veto message so the status lane's own text is observable.
+  const auto *current = app.notifications().current();
+  REQUIRE(current != nullptr);
+  CHECK(app.dismiss_lua_message(current->id));
+  view["VETO"] = false; // allow the next attempt
+  run_command(app, "quit");
+  CHECK(view["VETO_COUNT"].get<int>() == 2); // the veto still ran (and allowed)
+  CHECK_FALSE(app.quit_requested());         // the unsaved guard blocked it
+  CHECK(app.status_notice().starts_with("Unsaved changes"));
+}
+
+TEST_CASE("quit_forget bypasses the quit veto") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    VETO_COUNT = 0
+    otter.event.on("on_before_quit", function()
+      VETO_COUNT = VETO_COUNT + 1
+      return false
+    end)
+  )lua");
+  const std::string a =
+      write_file("otter_tabs_quit_forget_veto.txt", "alpha\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.editor().on_text_input("X")); // dirty
+  run_command(app, "quit_forget");
+  CHECK(app.quit_requested());               // the explicit escape hatch wins
+  CHECK(view["VETO_COUNT"].get<int>() == 0); // the veto never ran
 }

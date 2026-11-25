@@ -45,7 +45,7 @@ void Editor_bindings::bind_all(sol::state &lua) {
     Doc_handle self = focused_handle(engine);
     return doc_line_count(self);
   });
-  record_api_entry(manifest, "editor.line_count", "", "number");
+  record_api_entry(manifest, "editor.line_count", "", "integer");
 
   // The caret and selection reach the Editor through the App (the
   // engine itself never owns one). Registry-only fixtures have no App:
@@ -58,7 +58,7 @@ void Editor_bindings::bind_all(sol::state &lua) {
       throw std::invalid_argument("otter.editor.caret needs an editor session");
     return static_cast<long long>(app->editor().cursor().byte_offset(*doc));
   });
-  record_api_entry(manifest, "editor.caret", "", "number");
+  record_api_entry(manifest, "editor.caret", "", "integer");
 
   // { start = ..., finish = ... } for the first live selection, nil when
   // nothing is selected (the same shape slot consumers expect).
@@ -82,7 +82,8 @@ void Editor_bindings::bind_all(sol::state &lua) {
                         out["finish"] = static_cast<long long>(std::max(a, b));
                         return out;
                       });
-  record_api_entry(manifest, "editor.selection", "", "table|nil");
+  record_api_entry(manifest, "editor.selection", "",
+                   "{start: integer, finish: integer}?");
 
   // Read-only view metrics for scripted page motions (vim <C-d>/<C-u> need
   // to know how far the window moved and where the caret sat in it).
@@ -93,7 +94,7 @@ void Editor_bindings::bind_all(sol::state &lua) {
           "otter.editor.view_rows needs an editor session");
     return static_cast<long long>(app->editor_panel().visible_rows());
   });
-  record_api_entry(manifest, "editor.view_rows", "", "number");
+  record_api_entry(manifest, "editor.view_rows", "", "integer");
 
   // The active editing state's name (normal/insert/...); nil when no
   // state is active. Lets key handlers and status lines read the mode.
@@ -163,7 +164,7 @@ void Editor_bindings::bind_all(sol::state &lua) {
           app->set_clipboard_sync(*enable);
         return app->clipboard_sync();
       });
-  record_api_entry(manifest, "option.clipboard_sync", "[bool]", "bool");
+  record_api_entry(manifest, "option.clipboard_sync", "enable?:bool", "bool");
   option.set_function(
       "clipboard_max_bytes",
       [&engine](std::optional<std::size_t> bytes) -> long long {
@@ -174,7 +175,8 @@ void Editor_bindings::bind_all(sol::state &lua) {
           app->set_clipboard_max_bytes(*bytes);
         return static_cast<long long>(app->clipboard_max_bytes());
       });
-  record_api_entry(manifest, "option.clipboard_max_bytes", "[bytes]", "number");
+  record_api_entry(manifest, "option.clipboard_max_bytes", "bytes?:integer",
+                   "integer");
   option.set_function(
       "history_cache_bytes",
       [&engine](std::optional<std::size_t> bytes) -> long long {
@@ -185,7 +187,8 @@ void Editor_bindings::bind_all(sol::state &lua) {
           app->set_history_cache_bytes(*bytes);
         return static_cast<long long>(app->history_cache_bytes());
       });
-  record_api_entry(manifest, "option.history_cache_bytes", "[bytes]", "number");
+  record_api_entry(manifest, "option.history_cache_bytes", "bytes?:integer",
+                   "integer");
 }
 
 } // namespace otter::script

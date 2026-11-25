@@ -97,14 +97,14 @@ void Tab_bindings::bind_all(sol::state &lua) {
     return guarded("otter.tab.count", std::size_t{0},
                    [&] { return app == nullptr ? 0 : app->tab_count(); });
   });
-  record_api_entry(manifest, "tab.count", "", "number");
+  record_api_entry(manifest, "tab.count", "", "integer");
 
   tab.set_function("active_index", [app]() -> std::size_t {
     return guarded("otter.tab.active_index", std::size_t{0}, [&] {
       return app == nullptr ? 0 : app->active_tab_index();
     });
   });
-  record_api_entry(manifest, "tab.active_index", "", "number");
+  record_api_entry(manifest, "tab.active_index", "", "integer");
 
   tab.set_function("active", [app, view]() mutable -> sol::object {
     return guarded("otter.tab.active", sol::object(view.create_table()),
@@ -115,7 +115,7 @@ void Tab_bindings::bind_all(sol::state &lua) {
                          tab_info_row(view, *app, app->active_tab_index()));
                    });
   });
-  record_api_entry(manifest, "tab.active", "", "table");
+  record_api_entry(manifest, "tab.active", "", "otter.tab.info");
 
   tab.set_function("list", [app, view]() mutable -> sol::object {
     return guarded("otter.tab.list", sol::object(view.create_table()),
@@ -128,7 +128,7 @@ void Tab_bindings::bind_all(sol::state &lua) {
                      return sol::object(out);
                    });
   });
-  record_api_entry(manifest, "tab.list", "", "table");
+  record_api_entry(manifest, "tab.list", "", "otter.tab.info[]");
 
   // -- the act surface: the C++ command layer's seams, one bool each ------
   // switch_next/switch_prev compute the wrap themselves so the binding can
@@ -143,7 +143,7 @@ void Tab_bindings::bind_all(sol::state &lua) {
       return app->switch_tab(*index);
     });
   });
-  record_api_entry(manifest, "tab.switch_to", "index:number", "boolean");
+  record_api_entry(manifest, "tab.switch_to", "index:integer", "boolean");
 
   tab.set_function("switch_next", [app]() {
     return session_guarded("otter.tab.switch_next", app, false, [&]() {
@@ -195,7 +195,7 @@ void Tab_bindings::bind_all(sol::state &lua) {
       return app->close_tab(*index);
     });
   });
-  record_api_entry(manifest, "tab.close", "index:number?", "boolean");
+  record_api_entry(manifest, "tab.close", "index:integer?", "boolean");
 
   tab.set_function("close_all", [app]() {
     return session_guarded("otter.tab.close_all", app, false, [&]() {

@@ -44,7 +44,8 @@ void History_bindings::bind_all(sol::state &lua) {
     return out;
   });
   record_api_entry(manifest, "history.nav.list", "",
-                   "{cursor:number, items:{path,line,character}[]}");
+                   "{cursor: integer, items: {path: string, line: integer, "
+                   "character: integer}[]}");
 
   // Optional-limit parse shared by the four recent() binders: absent/nil
   // keeps `default_limit`, a non-number logs one warning, negatives clamp
@@ -81,7 +82,7 @@ void History_bindings::bind_all(sol::state &lua) {
       out[index++] = *name;
     return out;
   });
-  record_api_entry(manifest, "history.command.recent", "limit?:number",
+  record_api_entry(manifest, "history.command.recent", "limit?:integer",
                    "string[]");
 
   // -- otter.history.search / replace -------------------------------------
@@ -99,7 +100,7 @@ void History_bindings::bind_all(sol::state &lua) {
       out[index++] = *query;
     return out;
   });
-  record_api_entry(manifest, "history.search.recent", "limit?:number",
+  record_api_entry(manifest, "history.search.recent", "limit?:integer",
                    "string[]");
 
   sol::table replace = history["replace"].get_or_create<sol::table>();
@@ -121,8 +122,8 @@ void History_bindings::bind_all(sol::state &lua) {
     }
     return out;
   });
-  record_api_entry(manifest, "history.replace.recent", "limit?:number",
-                   "{find,replace}[]");
+  record_api_entry(manifest, "history.replace.recent", "limit?:integer",
+                   "{find: string, replace: string}[]");
 
   // -- otter.history.recent ----------------------------------------------
   sol::table recent = history["recent"].get_or_create<sol::table>();
@@ -143,8 +144,8 @@ void History_bindings::bind_all(sol::state &lua) {
     }
     return out;
   });
-  record_api_entry(manifest, "history.recent.files", "limit?:number",
-                   "{path,last_opened_unix}[]");
+  record_api_entry(manifest, "history.recent.files", "limit?:integer",
+                   "{path: string, last_opened_unix: integer}[]");
 
   recent.set_function("open", [app](sol::object index_obj) {
     if (app == nullptr) {
@@ -157,7 +158,7 @@ void History_bindings::bind_all(sol::state &lua) {
     return app->open_recent(
         static_cast<std::size_t>(index_obj.as<long long>()));
   });
-  record_api_entry(manifest, "history.recent.open", "index:number", "boolean");
+  record_api_entry(manifest, "history.recent.open", "index:integer", "boolean");
 
   // -- clearing and bounds ------------------------------------------------
   history.set_function("clear_nav", [app]() {
@@ -244,14 +245,14 @@ void History_bindings::bind_all(sol::state &lua) {
         app->set_replace_max_size(value);
         return true;
       });
-  record_api_entry(manifest, "history.set_nav_max_size", "size:number", "nil");
-  record_api_entry(manifest, "history.set_command_max_size", "size:number",
+  record_api_entry(manifest, "history.set_nav_max_size", "size:integer", "nil");
+  record_api_entry(manifest, "history.set_command_max_size", "size:integer",
                    "nil");
-  record_api_entry(manifest, "history.set_recent_max_size", "size:number",
+  record_api_entry(manifest, "history.set_recent_max_size", "size:integer",
                    "nil");
-  record_api_entry(manifest, "history.set_search_max_size", "size:number",
+  record_api_entry(manifest, "history.set_search_max_size", "size:integer",
                    "nil");
-  record_api_entry(manifest, "history.set_replace_max_size", "size:number",
+  record_api_entry(manifest, "history.set_replace_max_size", "size:integer",
                    "nil");
 }
 

@@ -51,6 +51,7 @@ void Viewport::on_change(const document::Change &change) {
       entries_[i].valid = false;
       entries_[i].text.clear();
       entries_[i].byte_start = 0;
+      entries_[i].next_start = Entry::npos;
     }
   }
   // a shrinking edit may pull the last valid line under the view
@@ -62,6 +63,7 @@ void Viewport::invalidate_all() {
     e.valid = false;
     e.text.clear();
     e.byte_start = 0;
+    e.next_start = Entry::npos;
   }
   base_ = 0;
 }
@@ -116,14 +118,26 @@ void Viewport::ensure_cursor_visible(std::size_t line) {
 Viewport::Entry &Viewport::fetch(std::size_t line) {
   if (line < base_ || line >= base_ + entries_.size())
     reset_window(line);
-  Entry &e = entries_[line - base_];
+  const std::size_t index = line - base_;
+  Entry &e = entries_[index];
   if (!e.valid) {
-    e.byte_start = doc_.byte_offset_of_line(line);
+    // The previous entry already recorded where this line begins, so only a
+    // window edge or an invalidated neighbour needs the rope walk.
+    const Entry &prev = entries_[index > 0 ? index - 1 : index];
+    e.byte_start = index > 0 && prev.valid && prev.next_start != Entry::npos
+                       ? prev.next_start
+                       : doc_.byte_offset_of_line(line);
+    // The next line's existence is known for free inside the line index;
+    // only the incomplete frontier needs the (bounded) scan of line_exists.
+    const bool has_next =
+        line + 1 < doc_.known_line_count() ||
+        (!doc_.line_index_complete() && doc_.line_exists(line + 1));
+    const std::size_t next_start =
+        has_next ? doc_.byte_offset_of_line(line + 1) : doc_.byte_length();
+    e.next_start = has_next ? next_start : Entry::npos;
     // Slice a bounded prefix instead of materializing the whole line: the
     // end is the line's own end (the newline or EOF), never the next line.
-    const bool has_next = doc_.line_exists(line + 1);
-    std::size_t line_end =
-        has_next ? doc_.byte_offset_of_line(line + 1) : doc_.byte_length();
+    std::size_t line_end = next_start;
     if (has_next && line_end > e.byte_start)
       --line_end; // drop the '\n' (same end as Document::line_at)
     e.text = doc_.text_in_range(

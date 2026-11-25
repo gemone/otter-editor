@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+using otter::document::Change;
 using otter::document::Document;
 using otter::editor::column_width;
 using otter::editor::Display_map;
@@ -236,6 +237,39 @@ TEST_CASE("a documented edit invalidates the wrap cache from its line") {
   map.on_document_change(change);
   CHECK(map.wrap_starts(0).size() == 1);
   CHECK(map.anchor().line == 0);
+}
+
+TEST_CASE(
+    "viewport caches next-line starts and recovers after a boundary edit") {
+  Document doc;
+  doc.set_text("alpha\nbeta\ngamma\n");
+  otter::editor::Viewport viewport(doc);
+  // Sequential fetches: line 0 records line 1's start, which line 1 then
+  // reuses instead of walking the rope again.
+  CHECK(viewport.line_offset(0) == 0);
+  CHECK(viewport.line_text(0) == "alpha");
+  CHECK(viewport.line_offset(1) == 6);
+  CHECK(viewport.line_text(1) == "beta");
+  CHECK(viewport.line_offset(2) == 11);
+  CHECK(viewport.line_text(2) == "gamma");
+
+  Change change{};
+  doc.set_change_listener([&](const Change &c) { change = c; });
+  doc.insert(6, "XX\n"); // start of line 1: alpha | XX | beta | gamma
+  REQUIRE(change.first_line == 1);
+  viewport.on_change(change);
+
+  // The edit sits at line 1's start, so line 0's cached next_start (also
+  // line 1's start, byte 6) stays valid; the invalidated tail refetches its
+  // text and offsets through the recorded next-line starts.
+  CHECK(viewport.line_offset(0) == 0);
+  CHECK(viewport.line_text(0) == "alpha");
+  CHECK(viewport.line_offset(1) == 6);
+  CHECK(viewport.line_text(1) == "XX");
+  CHECK(viewport.line_offset(2) == 9);
+  CHECK(viewport.line_text(2) == "beta");
+  CHECK(viewport.line_offset(3) == 14);
+  CHECK(viewport.line_text(3) == "gamma");
 }
 
 TEST_CASE("expand_whitespace: tabs become blanks up to their stop") {

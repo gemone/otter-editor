@@ -8,13 +8,22 @@
 
 #include <stdlib.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <string>
+
+#ifdef __linux__
+#include <fstream>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
 
+#include <psapi.h>
+
 #include <vector>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
 #endif
 
 namespace otter::test {
@@ -47,6 +56,32 @@ inline std::string fresh_temp_dir(const std::string &name) {
   const std::string path = temp_path(name);
   std::filesystem::remove_all(path);
   return path;
+}
+
+// Current resident set size in KiB (0 when the platform query is
+// unavailable). Linux reads VmRSS directly; /proc/self/statm would report
+// pages and assume a 4 KiB page size. macOS uses phys_footprint (Activity
+// Monitor's number), Windows the process working set.
+inline std::size_t rss_kb() {
+#ifdef __linux__
+  std::ifstream in("/proc/self/status");
+  std::string line;
+  while (std::getline(in, line))
+    if (line.rfind("VmRSS:", 0) == 0)
+      return static_cast<std::size_t>(
+          std::strtoull(line.c_str() + 6, nullptr, 10));
+#elif defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS info{};
+  if (::GetProcessMemoryInfo(::GetCurrentProcess(), &info, sizeof info))
+    return static_cast<std::size_t>(info.WorkingSetSize / 1024);
+#elif defined(__APPLE__)
+  task_vm_info_data_t info{};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (::task_info(mach_task_self(), TASK_VM_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS)
+    return static_cast<std::size_t>(info.phys_footprint / 1024);
+#endif
+  return 0;
 }
 
 inline void set_env_var(const char *name, const char *value) {

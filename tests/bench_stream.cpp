@@ -1,10 +1,11 @@
 // Manual large-file benchmark for the streaming Rope. Not a test:
 //   xmake run bench_stream -- <file> [edit-offset]
 // Opens the file through the mmap skeleton, measures open / first line
-// queries / a middle edit / save, and prints the numbers. RSS is measured
-// externally (ps, Task Manager) because the OS accounting differs.
+// queries / a middle edit / save, and prints the numbers plus RSS read via
+// the shared env_helper, so all benches report the same accounting.
 
 #include "document/document.h"
+#include "env_helper.h"
 #include "file/file.h"
 #include "history/blake3.h"
 #include "history/sha256.h"
@@ -13,18 +14,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
 
-#ifdef _WIN32
-#include <windows.h>
-
-#include <psapi.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#endif
+using otter::test::rss_kb;
 
 namespace {
 
@@ -33,32 +27,6 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point start) {
   return std::chrono::duration<double, std::milli>(Clock::now() - start)
       .count();
-}
-
-// Current RSS in KiB (0 when the platform query is unavailable).
-std::size_t rss_kb() {
-#ifdef __linux__
-  std::ifstream in("/proc/self/status");
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.rfind("VmRSS:", 0) == 0)
-      return static_cast<std::size_t>(
-          std::strtoull(line.c_str() + 6, nullptr, 10));
-  }
-#elif defined(_WIN32)
-  PROCESS_MEMORY_COUNTERS info{};
-  if (::GetProcessMemoryInfo(::GetCurrentProcess(), &info, sizeof info))
-    return static_cast<std::size_t>(info.WorkingSetSize / 1024);
-#elif defined(__APPLE__)
-  // phys_footprint (Activity Monitor's number) drops after
-  // MADV_FREE_REUSABLE; resident_size keeps counting the marked pages.
-  task_vm_info_data_t info{};
-  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-  if (::task_info(mach_task_self(), TASK_VM_INFO,
-                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS)
-    return static_cast<std::size_t>(info.phys_footprint / 1024);
-#endif
-  return 0;
 }
 
 } // namespace

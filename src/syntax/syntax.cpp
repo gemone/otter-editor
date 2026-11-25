@@ -21,6 +21,9 @@ const otter::log::Logger Language_registry::log_;
 
 namespace {
 
+// tree-sitter addresses bytes with uint32_t; this is its coordinate ceiling.
+constexpr std::size_t kTsOffsetLimit = 0xFFFFFFFFull;
+
 #ifndef _WIN32
 void *lib_open(const std::filesystem::path &path) {
   return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -280,10 +283,30 @@ void Syntax_engine::consume(const document::Change &c,
     old_end = tree_point(c.old_end_line, c.old_end_col);
   }
 
+  // tree-sitter addresses bytes with uint32_t. A windowed tree's start and
+  // old end are provably inside its window (checked above), but an insert
+  // can push the new end past the ceiling — a mapped insert larger than the
+  // window, or any edit in a whole-document tree (base 0) once the document
+  // exceeds 4 GiB. A wrapped coordinate silently corrupts the tree, so fail
+  // closed: a windowed engine reparses on the next ensure_window, while a
+  // whole-document one stays inactive until reopen. The document cannot be
+  // split across trees because every node lives in one coordinate space.
+  const std::size_t rel_start = c.byte_offset - base;
+  const std::size_t rel_old_end = c.byte_offset + c.old_len - base;
+  const std::size_t rel_new_end = c.byte_offset + c.new_len - base;
+  if (rel_start > kTsOffsetLimit || rel_old_end > kTsOffsetLimit ||
+      rel_new_end > kTsOffsetLimit) {
+    ts_tree_delete(tree_);
+    tree_ = nullptr;
+    window_valid_ = false;
+    ++generation_;
+    return;
+  }
+
   const TSInputEdit edit{
-      static_cast<uint32_t>(c.byte_offset - base),
-      static_cast<uint32_t>(c.byte_offset + c.old_len - base),
-      static_cast<uint32_t>(c.byte_offset + c.new_len - base),
+      static_cast<uint32_t>(rel_start),
+      static_cast<uint32_t>(rel_old_end),
+      static_cast<uint32_t>(rel_new_end),
       start_point,
       old_end,
       new_end,
@@ -297,6 +320,13 @@ void Syntax_engine::consume(const document::Change &c,
 }
 
 TSTree *Syntax_engine::parse(const document::Document &doc, TSTree *old) {
+  // tree-sitter's byte coordinates are uint32_t, so a whole-document tree
+  // over a heap document larger than that would be parsed with wrapped
+  // offsets. Fail closed: load() then reports parser_failed and edits delete
+  // the tree through consume's coordinate guard. Windowed trees are bounded
+  // by ensure_window and are not affected.
+  if (!windowed_ && doc.byte_length() > kTsOffsetLimit)
+    return nullptr;
   // Read callback: a stable view into the mapped/heap leaf — no copy. The
   // pointer only has to live until the next callback (synchronous parse).
   // Windowed trees are parsed in window-relative coordinates (see

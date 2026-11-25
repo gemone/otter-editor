@@ -832,3 +832,33 @@ TEST_CASE("mapped and heap inserts produce the same geometry") {
           heapdoc.offset_to_line_col(byte));
   CHECK(mappeddoc.line_index_consistent());
 }
+
+TEST_CASE("repeated inserts at a child boundary stay shallow") {
+  // Seed a multi-leaf tree: 16 KiB splits into sixteen 1 KiB leaves, so the
+  // root has real child boundaries at, e.g., 4096 and the split path is live.
+  Document doc;
+  const std::string base(16 * 1024, 'a');
+  doc.set_text(base);
+  REQUIRE(doc.measured_depth(128) > 1); // more than one leaf
+
+  // Insert at a child's end: byte_offset == child_end descends into that
+  // child and lands at its end, before the next sibling's content. A thousand
+  // such inserts must keep splitting into a bounded-depth tree, not a chain.
+  const std::size_t offset = 4096;
+  for (int i = 0; i < 1000; ++i)
+    doc.insert(offset, "x");
+
+  CHECK(doc.text_in_range(0, doc.byte_length()) ==
+        base.substr(0, offset) + std::string(1000, 'x') + base.substr(offset));
+  // Leaves are ~1 KiB, so ~17 leaves fit within two levels of 16 children;
+  // allow a few split/cascade levels but still catch a linear degeneration.
+  CHECK(doc.measured_depth(128) <= 8);
+}
+
+TEST_CASE("repeated paste at offset zero prepends") {
+  Document doc;
+  doc.insert(0, "Z");
+  doc.insert(0, "A");
+  doc.insert(0, "B");
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "BAZ");
+}

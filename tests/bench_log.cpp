@@ -10,10 +10,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
+
+// rss_kb reports VmRSS directly (env_helper), replacing the old
+// /proc/self/statm read whose ×4 assumed a 4 KiB page size.
+using otter::test::rss_kb;
 
 namespace {
 
@@ -34,21 +37,6 @@ Sample counters() {
 void reset_counters() {
   g_allocs.store(0, std::memory_order_relaxed);
   g_bytes.store(0, std::memory_order_relaxed);
-}
-
-long rss_kb() {
-#if defined(__linux__)
-  std::FILE *f = std::fopen("/proc/self/statm", "re");
-  if (f == nullptr)
-    return 0;
-  long pages = 0;
-  long resident = 0;
-  const int got = std::fscanf(f, "%ld %ld", &pages, &resident);
-  std::fclose(f);
-  return got == 2 ? resident * 4 : 0; // pages are 4 KiB on the bench hosts
-#else
-  return 0;
-#endif
 }
 
 void report(const char *mode, int calls, double ms, const Sample &delta,
@@ -94,7 +82,7 @@ int main(int argc, char **argv) {
   }
 
   if (mode == "init") {
-    const long rss0 = rss_kb();
+    const long rss0 = static_cast<long>(rss_kb());
     reset_counters();
     const auto t0 = std::chrono::steady_clock::now();
     log_.info("init probe {}", 1);
@@ -104,13 +92,14 @@ int main(int argc, char **argv) {
         std::chrono::duration<double, std::milli>(t1 - t0).count();
     std::printf("mode=init first_call_us=%.1f allocs=%llu "
                 "bytes=%llu rss_delta_kb=%ld\n",
-                ms * 1000.0, delta.allocs, delta.bytes, rss_kb() - rss0);
+                ms * 1000.0, delta.allocs, delta.bytes,
+                static_cast<long>(rss_kb()) - rss0);
     return 0;
   }
 
   log_.info("warmup {}", 0);
   reset_counters();
-  const long rss0 = rss_kb();
+  const long rss0 = static_cast<long>(rss_kb());
   const auto t0 = std::chrono::steady_clock::now();
 
   if (mode == "threads") {
@@ -140,6 +129,7 @@ int main(int argc, char **argv) {
 
   const auto t1 = std::chrono::steady_clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  report(mode.c_str(), calls, ms, counters(), rss_kb() - rss0);
+  report(mode.c_str(), calls, ms, counters(),
+         static_cast<long>(rss_kb()) - rss0);
   return 0;
 }

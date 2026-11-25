@@ -291,6 +291,9 @@ target("bench_log")
     set_languages("c++23")
     add_deps("log")
     add_files("$(projectdir)/tests/bench_log.cpp")
+    if is_plat("windows") then
+        add_syslinks("psapi")
+    end
 
 -- Manual full-edit benchmark (not a test): generate a fixture, run structured
 -- head/middle/tail edits, erase, undo/redo, save and reopen verification, and

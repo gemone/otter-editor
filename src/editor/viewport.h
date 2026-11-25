@@ -71,9 +71,14 @@ public:
 
 private:
   struct Entry {
+    static constexpr std::size_t npos = static_cast<std::size_t>(-1);
     bool valid = false;
     std::string text;
     std::size_t byte_start = 0;
+    // Start byte of the following line, recorded when this entry was
+    // fetched; a sequential fetch reuses it instead of walking the rope
+    // again. npos = this is the last line.
+    std::size_t next_start = npos;
   };
 
   Entry &fetch(std::size_t line);

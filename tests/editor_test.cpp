@@ -2130,20 +2130,6 @@ TEST_CASE("large file: middle and end edits undo and redo exactly") {
 }
 
 #if defined(__linux__)
-namespace {
-
-std::size_t current_rss_kb() {
-  std::ifstream in("/proc/self/status");
-  std::string line;
-  while (std::getline(in, line)) {
-    if (line.rfind("VmRSS:", 0) == 0)
-      return static_cast<std::size_t>(std::stoul(line.substr(6)));
-  }
-  return 0;
-}
-
-} // namespace
-
 // Opt-in soak: OTTER_BIGFILE=... OTTER_EDIT_SOAK=<cycles> test_editor
 TEST_CASE("soak: many multi-byte edits keep memory stable and undo restores") {
   const char *path = std::getenv("OTTER_BIGFILE");
@@ -2163,16 +2149,17 @@ TEST_CASE("soak: many multi-byte edits keep memory stable and undo restores") {
   const std::size_t mid = text.size() / 2;
   editor.on_click(mid);
 
-  const std::size_t before = current_rss_kb();
+  const std::size_t before = otter::test::rss_kb();
   std::printf("soak: cycles=%zu start_rss=%zu kB\n", cycles, before);
   for (std::size_t i = 0; i < cycles; ++i) {
     CHECK(editor.on_text_input("你😀")); // 2 code points, 7 bytes
     CHECK(editor.on_key_action(Key_action::backspace)); // 😀
     CHECK(editor.on_key_action(Key_action::backspace)); // 你
     if ((i + 1) % (cycles / 10 == 0 ? 1 : cycles / 10) == 0)
-      std::printf("soak: %zu cycles rss=%zu kB\n", i + 1, current_rss_kb());
+      std::printf("soak: %zu cycles rss=%zu kB\n", i + 1,
+                  otter::test::rss_kb());
   }
-  const std::size_t edited = current_rss_kb();
+  const std::size_t edited = otter::test::rss_kb();
   CHECK(doc.text_in_range(0, doc.byte_length()) == text); // net zero
 
   std::size_t undone = 0;
@@ -2180,7 +2167,7 @@ TEST_CASE("soak: many multi-byte edits keep memory stable and undo restores") {
     ++undone;
   CHECK(undone == cycles * 3);
   CHECK(doc.text_in_range(0, doc.byte_length()) == text);
-  const std::size_t after = current_rss_kb();
+  const std::size_t after = otter::test::rss_kb();
   std::printf("soak: edited_rss=%zu kB undo_rss=%zu kB "
               "delta_edit=%+zd kB delta_undo=%+zd kB\n",
               edited, after, static_cast<std::ptrdiff_t>(edited - before),

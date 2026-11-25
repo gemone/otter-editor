@@ -24,7 +24,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -34,14 +33,15 @@
 #define NOMINMAX // std::min below must not expand to the windows.h macro
 #endif
 #include <windows.h>
-
-#include <psapi.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <sys/resource.h>
 #else
 #include <sys/resource.h>
 #endif
+
+// env_helper must follow windows.h: it includes it too, and NOMINMAX has to
+// already be set when the first include wins.
+#include "env_helper.h"
+
+using otter::test::rss_kb;
 
 namespace {
 
@@ -86,28 +86,6 @@ Cpu cpu_now() {
   }
 #endif
   return out;
-}
-
-std::size_t rss_kb() {
-#ifdef __linux__
-  std::ifstream in("/proc/self/status");
-  std::string line;
-  while (std::getline(in, line))
-    if (line.rfind("VmRSS:", 0) == 0)
-      return static_cast<std::size_t>(
-          std::strtoull(line.c_str() + 6, nullptr, 10));
-#elif defined(_WIN32)
-  PROCESS_MEMORY_COUNTERS info{};
-  if (::GetProcessMemoryInfo(::GetCurrentProcess(), &info, sizeof info))
-    return static_cast<std::size_t>(info.WorkingSetSize / 1024);
-#elif defined(__APPLE__)
-  task_vm_info_data_t info{};
-  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-  if (::task_info(mach_task_self(), TASK_VM_INFO,
-                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS)
-    return static_cast<std::size_t>(info.phys_footprint / 1024);
-#endif
-  return 0;
 }
 
 std::string hash_document(const Document &doc) {

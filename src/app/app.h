@@ -1490,6 +1490,10 @@ private:
   // entries (<mouse-left>, ctrl-<mouse-left>, <mouse-drag>, ...) whose
   // commands read this instead of taking an argument.
   std::size_t mouse_byte_ = 0;
+  // True when the press that began the current pointer gesture held Shift.
+  // Motion events carry no modifier bits, so the drag path reads this to
+  // decide whether a fresh drag extends or starts over with one caret.
+  bool press_extend_ = false;
   // Scrollbar drag state: the pointer the bar commands read (a press stores
   // it, motion refreshes it). App owns and routes the axis below; the panel
   // mirrors it for drawing.

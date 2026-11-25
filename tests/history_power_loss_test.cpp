@@ -15,6 +15,7 @@
 #include <doctest/doctest.h>
 
 #include "document/document.h"
+#include "editor/editor.h"
 #include "env_helper.h"
 #include "file/file.h"
 #include "history/sha256.h"
@@ -37,6 +38,7 @@
 using namespace otter::history;
 using namespace otter::test;
 using otter::document::Document;
+using otter::editor::Editor;
 
 namespace {
 
@@ -348,6 +350,67 @@ TEST_CASE("power loss: a broken checkpoint image never replays wrong bytes") {
     journal.reset();
   }
 
+  std::filesystem::remove_all(dir);
+  std::filesystem::remove_all(snaps);
+}
+
+TEST_CASE("power loss: a suspended edit job never reaches the WAL") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_pl_suspended");
+  const std::string snaps =
+      otter::test::fresh_temp_dir("otter_pl_suspended_snaps");
+  std::filesystem::create_directories(snaps);
+  const std::string image =
+      (std::filesystem::path(snaps) / "suspended").string();
+
+  const std::string base = make_base(8192, 20261124);
+  const std::string pre_cut = "Z" + base; // typed before the big cut
+  Document doc;
+  doc.insert(0, base);
+
+  {
+    Editor editor(doc);
+    REQUIRE(editor.open_history(dir, sha256_hex(base)));
+    // Type the pre-cut edit and seal it with a click: one durable record.
+    REQUIRE(editor.on_text_input("Z"));
+    editor.on_click(doc.byte_length());
+    CHECK(text_of(doc) == pre_cut);
+
+    // Whole-buffer delete: > 4 KiB streams into the payload store behind a
+    // worker; the record waits in the deferred transaction (nothing is
+    // recorded until service_pending_edits assembles it).
+    editor.on_click(0);
+    editor.select_range(0, pre_cut.size());
+    REQUIRE(editor.delete_selection());
+    REQUIRE(editor.has_pending_edit_job());
+
+    // Deterministic process-exit model: join the worker and drop the
+    // deferred transaction. The cut never reached the WAL, so the copied
+    // image is exactly what a power loss at this point leaves behind.
+    editor.stop_pending_edits();
+    CHECK_FALSE(editor.has_pending_edit_job());
+    copy_journal(dir, image);
+  }
+
+  auto recovered = otter::test::open_journal(image, sha256_hex(base));
+  REQUIRE(recovered);
+  CHECK(recovered->head_seq() == 1);
+  CHECK(recovered->entry_count() == 1);
+
+  Document restored;
+  restored.insert(0, base);
+  REQUIRE(recovered->restore_to_head(restored));
+  CHECK(text_of(restored) == pre_cut); // the unrecorded cut never replays
+
+  // The durable record still walks both ways; the orphaned payload blocks
+  // are unreferenced but valid (the deferred txn was never recorded).
+  REQUIRE(recovered->undo(restored));
+  CHECK(text_of(restored) == base);
+  REQUIRE(recovered->redo(restored));
+  CHECK(text_of(restored) == pre_cut);
+
+  // Windows cannot delete files a journal still holds open; close before
+  // the fixture cleanup (the neighbouring cases follow the same rule).
+  recovered.reset();
   std::filesystem::remove_all(dir);
   std::filesystem::remove_all(snaps);
 }

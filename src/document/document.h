@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -126,9 +127,30 @@ public:
   // Visit contiguous spans covering [start, end) in order. Each callback
   // receives its absolute offset and at most 1 MiB (mapped views are sliced,
   // never copied); returning false stops the walk. No whole-document copy.
-  void for_each_span(
-      std::size_t start, std::size_t end,
-      const std::function<bool(std::size_t, std::string_view)> &fn) const;
+  // Templated so the caller's callable is not type-erased behind a
+  // std::function (the walk runs on every save / tree-sitter pass); the
+  // header thunk forwards through a void* trampoline to the erased core.
+  template <class Fn>
+  void for_each_span(std::size_t start, std::size_t end, Fn &&fn) const {
+    using Raw = std::remove_reference_t<Fn>;
+    static_assert(
+        std::is_invocable_r_v<bool, Raw &, std::size_t, std::string_view>,
+        "for_each_span callback must be callable as "
+        "bool(std::size_t, std::string_view)");
+    // Borrow the callable inside a local object: a bare function name is a
+    // function reference with no object address, so &fn cannot become the
+    // trampoline's void*. Reference-capturing it here gives functions,
+    // functors and stored std::function one shared path.
+    auto call = [&fn](std::size_t offset, std::string_view chunk) -> bool {
+      return static_cast<bool>(fn(offset, chunk));
+    };
+    for_each_span_erased(
+        start, end,
+        [](void *ctx, std::size_t offset, std::string_view chunk) {
+          return (*static_cast<decltype(call) *>(ctx))(offset, chunk);
+        },
+        const_cast<void *>(static_cast<const void *>(&call)));
+  }
 
   // A stable view starting at `offset` (at most 64 KiB); empty at/after the
   // document end. Valid until the next edit. This is the tree-sitter input
@@ -156,6 +178,12 @@ public:
   Stats stats() const;
 
 private:
+  // Erased core of for_each_span: the public template forwards its lambda
+  // as `fn(ctx, offset, chunk)` so the recursive walk below never pays for
+  // type erasure.
+  void for_each_span_erased(std::size_t start, std::size_t end,
+                            bool (*fn)(void *, std::size_t, std::string_view),
+                            void *ctx) const;
   // Fill lazily-unknown mapped-leaf line/char counts (const cache).
   void ensure_counts(const RopeNode &node) const;
   static void recompute(RopeNode &node);
@@ -313,9 +341,11 @@ public:
   bool line_index_consistent() const;
 
   // Zero-copy span walk / stable view (tree-sitter input, streaming save).
-  void for_each_span(
-      std::size_t start, std::size_t end,
-      const std::function<bool(std::size_t, std::string_view)> &fn) const;
+  // A direct forward: Rope's template owns the type-erasure seam below.
+  template <class Fn>
+  void for_each_span(std::size_t start, std::size_t end, Fn &&fn) const {
+    rope_.for_each_span(start, end, std::forward<Fn>(fn));
+  }
   std::string_view view_at(std::size_t offset) const;
   void drop_cache(std::size_t offset, std::size_t length) const;
   // Diagnostics (bench/tests): read-only leaves backed by the mapping.

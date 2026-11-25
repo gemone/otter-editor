@@ -1,5 +1,6 @@
-// FileSession: verbatim load, atomic save / save_as, display names.
-// No Document, no SDL — plain disk round trips under /tmp.
+// FileSession: verbatim load and display names; atomic writes + streaming
+// through the free functions. No Document, no SDL — plain disk round trips
+// under /tmp.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
@@ -55,35 +56,15 @@ TEST_CASE("load reads bytes verbatim and tracks the path") {
   CHECK(s.path() == path);
 }
 
-TEST_CASE("save and save_as write atomically and leave no temp behind") {
-  const std::string path = otter::test::temp_path("otter_fs_save.txt");
-  std::remove(path.c_str());
-
-  File_session s;
-  REQUIRE(s.save_as(path, "one\n"));
-  CHECK(read_back(path) == "one\n");
-  CHECK(s.path() == path);
-
-  REQUIRE(s.save("two\n")); // overwrite through tmp + rename
-  CHECK(read_back(path) == "two\n");
-  CHECK_FALSE(exists(otter::file::temp_path_for(path)));
-
-  File_session fresh;
-  const auto no_path = fresh.save("x"); // no path yet: save_as required
-  REQUIRE_FALSE(no_path);
-  CHECK(no_path.error().code == otter::file::Error_code::no_path);
-}
-
 #ifndef _WIN32
-TEST_CASE("save preserves the target file's permissions") {
+TEST_CASE("write_atomic preserves the target file's permissions") {
   const std::string path = otter::test::temp_path("otter_fs_mode.txt");
   std::remove(path.c_str());
 
-  File_session s;
-  REQUIRE(s.save_as(path, "one\n"));
+  REQUIRE(otter::file::write_atomic(path, "one\n"));
   REQUIRE(::chmod(path.c_str(), 0600) == 0);
 
-  REQUIRE(s.save("two\n")); // tmp + rename must keep the original mode
+  REQUIRE(otter::file::write_atomic(path, "two\n")); // tmp + rename keeps mode
   struct stat st{};
   REQUIRE(::stat(path.c_str(), &st) == 0);
   CHECK((st.st_mode & 0777) == 0600);
@@ -96,10 +77,9 @@ TEST_CASE("display_name: untitled and both separators") {
   CHECK(s.display_name() == "Untitled");
 
   // '/' is a separator on every platform
-  std::filesystem::create_directories(otter::test::temp_path("otter_fs_slash"));
   const std::string slashy =
       otter::test::temp_path("otter_fs_slash") + "/name.txt";
-  REQUIRE(s.save_as(slashy, "x"));
+  s.adopt(slashy);
   CHECK(s.display_name() == "name.txt");
 
 #ifndef _WIN32
@@ -108,13 +88,10 @@ TEST_CASE("display_name: untitled and both separators") {
   const std::string odd = otter::test::temp_path("otter_fs_bw\\name.txt");
 #else
   // on windows '\' is the native separator: use a real subdirectory
-  std::filesystem::create_directories(otter::test::temp_path("otter_fs_bw"));
   const std::string odd = otter::test::temp_path("otter_fs_bw") + "\\name.txt";
 #endif
-  std::remove(odd.c_str());
-  REQUIRE(s.save_as(odd, "x"));
+  s.adopt(odd);
   CHECK(s.display_name() == "name.txt");
-  std::remove(odd.c_str());
 }
 
 TEST_CASE("write_atomic_stream writes chunks atomically") {
@@ -147,33 +124,6 @@ TEST_CASE("write_atomic_stream writes chunks atomically") {
   CHECK(failed.error().detail == "boom");
   CHECK(read_back(path) == "alpha\n第二行\nomega");
   CHECK_FALSE(exists(otter::file::temp_path_for(path)));
-  std::remove(path.c_str());
-}
-
-TEST_CASE("streaming session saves adopt the path") {
-  const std::string path =
-      otter::test::temp_path("otter_fs_stream_session.txt");
-  std::remove(path.c_str());
-  File_session s;
-  const auto produce = [](std::string_view text) {
-    return [text](const otter::file::Sink &sink) -> otter::file::Result<void> {
-      return sink(text);
-    };
-  };
-
-  auto written = s.save_as_streaming(path, produce("one\n"));
-  REQUIRE(written);
-  CHECK(s.path() == path);
-  CHECK(read_back(path) == "one\n");
-
-  auto again = s.save_streaming(produce("two\n"));
-  REQUIRE(again);
-  CHECK(read_back(path) == "two\n");
-
-  File_session fresh;
-  auto no_path = fresh.save_streaming(produce("x"));
-  REQUIRE_FALSE(no_path);
-  CHECK(no_path.error().code == otter::file::Error_code::no_path);
   std::remove(path.c_str());
 }
 

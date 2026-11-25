@@ -244,7 +244,11 @@ bool Editor::on_text_input(std::string_view text) {
 
 bool Editor::on_click(std::size_t byte_offset, bool extend) {
   close_group(); // pointer placements end the typing burst
-  drop_extras(); // a plain click starts over with one caret
+  // Shift+click extends the primary selection but keeps the other cursors:
+  // skipping drop_extras leaves them in place, and the anchor logic below
+  // only ever touches the primary.
+  if (!extend)
+    drop_extras(); // a plain click starts over with one caret
   Selection &sel = primary();
   const auto before = sel.range(doc_);
   const std::size_t before_caret = sel.caret.byte_offset(doc_);

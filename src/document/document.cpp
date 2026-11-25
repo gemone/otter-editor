@@ -1000,40 +1000,52 @@ void Rope::reset_mapped(std::shared_ptr<const platform::Mapped_file> file,
   root_ = std::move(level.front());
 }
 
-void Rope::for_each_span(
-    std::size_t start, std::size_t end,
-    const std::function<bool(std::size_t, std::string_view)> &fn) const {
+// Erased core: RopeNode is opaque outside this TU, so the walker cannot be
+// header-templated here.
+void Rope::for_each_span_erased(std::size_t start, std::size_t end,
+                                bool (*fn)(void *, std::size_t,
+                                           std::string_view),
+                                void *ctx) const {
   const std::size_t length = byte_length();
   if (start >= end || start >= length)
     return;
   end = std::min(end, length);
-  constexpr std::size_t kChunk = 1024 * 1024; // bounded callback slices
 
-  std::function<bool(const RopeNode &, std::size_t)> walk =
-      [&](const RopeNode &node, std::size_t node_start) -> bool {
-    const std::size_t node_end = node_start + node.sum.byte_count;
-    if (node_end <= start || node_start >= end)
-      return true;
-    if (node.is_leaf) {
-      const std::size_t from = std::max(start, node_start) - node_start;
-      const std::size_t to = std::min(end, node_end) - node_start;
-      const std::string_view view = leaf_view(node);
-      for (std::size_t off = from; off < to; off += kChunk) {
-        const std::size_t n = std::min(kChunk, to - off);
-        if (!fn(node_start + off, view.substr(off, n)))
+  // A local struct, not a std::function: this walk runs on every save and
+  // tree-sitter pass, and recursion through type-erasure storage allocates.
+  struct Walker {
+    bool (*fn)(void *, std::size_t, std::string_view);
+    void *ctx;
+    std::size_t start;
+    std::size_t end;
+    std::size_t chunk;
+    bool walk(const RopeNode &node, std::size_t node_start) const {
+      const std::size_t node_end = node_start + node.sum.byte_count;
+      if (node_end <= start || node_start >= end)
+        return true;
+      if (node.is_leaf) {
+        const std::size_t from = std::max(start, node_start) - node_start;
+        const std::size_t to = std::min(end, node_end) - node_start;
+        const std::string_view view = leaf_view(node);
+        for (std::size_t off = from; off < to; off += chunk) {
+          const std::size_t n = std::min(chunk, to - off);
+          if (!fn(ctx, node_start + off, view.substr(off, n)))
+            return false;
+        }
+        return true;
+      }
+      std::size_t acc = node_start;
+      for (const auto &child : node.children) {
+        if (!walk(*child, acc))
           return false;
+        acc += child->sum.byte_count;
       }
       return true;
     }
-    std::size_t acc = node_start;
-    for (const auto &child : node.children) {
-      if (!walk(*child, acc))
-        return false;
-      acc += child->sum.byte_count;
-    }
-    return true;
   };
-  (void)walk(*root_, 0);
+  constexpr std::size_t kChunk = 1024 * 1024; // bounded callback slices
+  const Walker walker{fn, ctx, start, end, kChunk};
+  (void)walker.walk(*root_, 0);
 }
 
 Rope::Stats Rope::stats() const {
@@ -1087,30 +1099,57 @@ std::size_t Rope::mapped_leaf_count() const {
 }
 
 void Rope::snapshot_into(std::vector<Snapshot_span> &out) const {
-  std::function<void(const RopeNode &)> walk = [&](const RopeNode &node) {
-    if (node.is_leaf) {
-      if (node.mapping) {
-        if (node.map_length != 0) {
+  if (!root_)
+    return;
+  // The heap copies are the cost of a snapshot, so count them first and
+  // reserve once. Reserving by byte_length would massively over-reserve a
+  // mapped document (a 1 GiB mapping is tens of thousands of real spans,
+  // not millions of bytes). Sharing leaf text copy-on-write is a follow-up:
+  // it changes split/merge and persistence semantics, so this batch keeps
+  // the copy and only sizes the vector for it.
+  std::size_t heap_spans = 0;
+  struct Counter {
+    std::size_t &count;
+    void walk(const RopeNode &node) const {
+      if (node.is_leaf) {
+        if (!node.mapping && !node.text.empty())
+          ++count;
+        return;
+      }
+      for (const auto &child : node.children)
+        walk(*child);
+    }
+  };
+  Counter{heap_spans}.walk(*root_);
+  out.reserve(out.size() + heap_spans);
+
+  // Local struct: no std::function storage on the emit walk.
+  struct Emitter {
+    std::vector<Snapshot_span> &out;
+    void walk(const RopeNode &node) const {
+      if (node.is_leaf) {
+        if (node.mapping) {
+          if (node.map_length != 0) {
+            Snapshot_span span;
+            span.mapping = node.mapping;
+            span.file_offset = node.map_offset;
+            span.length = node.map_length;
+            out.push_back(std::move(span));
+          }
+          return;
+        }
+        if (!node.text.empty()) {
           Snapshot_span span;
-          span.mapping = node.mapping;
-          span.file_offset = node.map_offset;
-          span.length = node.map_length;
+          span.text = node.text;
           out.push_back(std::move(span));
         }
         return;
       }
-      if (!node.text.empty()) {
-        Snapshot_span span;
-        span.text = node.text;
-        out.push_back(std::move(span));
-      }
-      return;
+      for (const auto &child : node.children)
+        walk(*child);
     }
-    for (const auto &child : node.children)
-      walk(*child);
   };
-  if (root_)
-    walk(*root_);
+  Emitter{out}.walk(*root_);
 }
 
 std::string_view Rope::view_at(std::size_t offset) const {
@@ -2149,12 +2188,6 @@ std::size_t Document::char_to_byte(std::size_t char_offset) const {
   if (char_offset > char_length())
     throw std::out_of_range("Document::char_to_byte");
   return rope_.char_to_byte(char_offset);
-}
-
-void Document::for_each_span(
-    std::size_t start, std::size_t end,
-    const std::function<bool(std::size_t, std::string_view)> &fn) const {
-  rope_.for_each_span(start, end, fn);
 }
 
 std::string_view Document::view_at(std::size_t offset) const {

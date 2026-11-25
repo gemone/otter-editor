@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -508,4 +509,41 @@ TEST_CASE("mapped rope edits at chunk boundaries") {
   r4.reset_mapped(blob.file, 16);
   r4.erase(16, 16);
   compare(r4, text.substr(0, 16) + text.substr(32));
+}
+
+namespace {
+// A bare function name deduces as a function reference in for_each_span;
+// it has no object address, so the header thunk must still route it.
+bool span_accepts(std::size_t, std::string_view) { return true; }
+} // namespace
+
+// Compile-touch: for_each_span must take ANY invocable, not only a capturing
+// lambda. A function pointer, a free function (function reference) and a
+// stored std::function all share the one void* trampoline.
+TEST_CASE(
+    "for_each_span accepts function pointers, free functions and functors") {
+  using otter::document::Document;
+  Document doc;
+  doc.insert(0, "hello\nworld");
+  const std::size_t end = doc.byte_length();
+
+  doc.for_each_span(
+      0, end, +[](std::size_t, std::string_view) {
+        return true;
+      }); // function pointer (unary + decays the lambda)
+  doc.for_each_span(0, end, span_accepts); // bare function -> reference
+  std::function<bool(std::size_t, std::string_view)> stored = span_accepts;
+  doc.for_each_span(0, end, stored); // stored std::function
+  struct Functor {
+    bool operator()(std::size_t, std::string_view) const { return true; }
+  };
+  doc.for_each_span(0, end, Functor{}); // functor
+
+  // The callback path still delivers ordered, contiguous spans.
+  std::string rebuilt;
+  doc.for_each_span(0, end, [&](std::size_t, std::string_view chunk) {
+    rebuilt.append(chunk);
+    return true;
+  });
+  CHECK(rebuilt == "hello\nworld");
 }

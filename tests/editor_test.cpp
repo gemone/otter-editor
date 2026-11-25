@@ -1678,6 +1678,35 @@ TEST_CASE("extra cursors are one per character and can be cleared") {
   CHECK(editor.cursor().byte_offset(doc) == 0);
 }
 
+TEST_CASE("shift+click keeps extra cursors and extends the primary") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "abcdefghij");
+  editor.on_click(1);
+  CHECK(editor.add_cursor_at(5));
+  CHECK(editor.add_cursor_at(8));
+  REQUIRE(editor.cursor_count() == 3);
+
+  // extend moves only the primary: the anchor arms at the old caret
+  // (nothing was selected) and the extras keep their carets.
+  CHECK(editor.on_click(3, /*extend=*/true));
+  CHECK(editor.cursor_count() == 3);
+  CHECK(editor.selections()[0].caret.byte_offset(doc) == 3);
+  CHECK(editor.selections()[0].anchor.byte_offset(doc) == 1);
+  CHECK(editor.selections()[1].caret.byte_offset(doc) == 5);
+  CHECK(editor.selections()[2].caret.byte_offset(doc) == 8);
+
+  // a second shift+click extends from that same anchor
+  CHECK(editor.on_click(6, /*extend=*/true));
+  CHECK(editor.selection_range().first == 1);
+  CHECK(editor.selection_range().second == 6);
+
+  // a plain click still resets to one caret
+  editor.on_click(0);
+  CHECK(editor.cursor_count() == 1);
+  CHECK(editor.cursor().byte_offset(doc) == 0);
+}
+
 TEST_CASE("add cursor above and below clone the column") {
   Document doc;
   Editor editor(doc);

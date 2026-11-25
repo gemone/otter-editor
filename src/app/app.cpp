@@ -6364,6 +6364,10 @@ void App::handle_event(const sdl::Event &event) {
       dispatch_key(key::Key{key::kMouseRelease, key::mod_none});
       return;
     }
+    // Record the press's shift intent up front: some presses are consumed
+    // before on_click (popup, toast, status bar, a non-editor panel), yet a
+    // drag that follows still has to know whether it extends or starts over.
+    press_extend_ = event.key_shift;
     clear_preedit();           // clicking cancels an IME composition
     completion_panel_.reset(); // a click leaves any LSP panel
     hover_panel_.reset();
@@ -6536,6 +6540,13 @@ void App::handle_event(const sdl::Event &event) {
       // Only a text drag needs the byte under the pointer (byte_at fills the
       // row cache and measures glyphs), so it runs after the bar branch.
       mouse_byte_ = byte_at(event.mouse_x, event.mouse_y);
+      // Motion carries no modifier bits, so a drag cannot tell a shift
+      // continuation from a fresh gesture; the press recorded that intent.
+      // A drag begun by a non-extend press starts over with one caret, the
+      // drop a press consumed early (popup, status bar — never reaching
+      // on_click) would otherwise have made.
+      if (!press_extend_)
+        tab().editor.clear_extra_cursors();
       dispatch_key(key::Key{key::kMouseDrag, event.key_mods});
       return;
     }

@@ -164,7 +164,7 @@ std::string temp_path_for(const std::string &path) {
 
 std::string message(const Error &error) {
   if (error.code == Error_code::no_path)
-    return "no file path; use save_as";
+    return "no file path";
   std::string out = describe(error.code);
   if (!error.path.empty())
     out += " '" + error.path + "'";
@@ -401,38 +401,6 @@ Result<std::string> File_session::load(const std::string &path) {
     return std::unexpected(content.error());
   path_ = path;
   return std::move(*content);
-}
-
-Result<void> File_session::save(std::string_view content) {
-  if (path_.empty())
-    return std::unexpected(make_error(Error_code::no_path, {}));
-  return write_atomic(path_, content);
-}
-
-Result<void> File_session::save_as(const std::string &path,
-                                   std::string_view content) {
-  auto written = write_atomic(path, content);
-  if (!written)
-    return written;
-  path_ = path; // adopted only after a successful write
-  return {};
-}
-
-Result<std::string> File_session::save_streaming(
-    const std::function<Result<void>(const Sink &)> &produce) {
-  if (path_.empty())
-    return std::unexpected(make_error(Error_code::no_path, {}));
-  return write_atomic_stream(path_, produce);
-}
-
-Result<std::string> File_session::save_as_streaming(
-    const std::string &path,
-    const std::function<Result<void>(const Sink &)> &produce) {
-  auto written = write_atomic_stream(path, produce);
-  if (!written)
-    return written;
-  path_ = path; // adopted only after a successful write
-  return written;
 }
 
 std::string File_session::display_name() const {

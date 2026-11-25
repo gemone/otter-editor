@@ -124,7 +124,9 @@ otter_test("history", "history")
 -- Linear histories: navigation timeline, recency logs and their files.
 otter_test("history_linear", "history")
 otter_test("history_integration", "editor")
-otter_test("history_power_loss", "history")
+-- Power-loss crash images; the suspended-edit-job case drives the Editor's
+-- streaming delete, so the editor library is linked too.
+otter_test("history_power_loss", {"history", "editor"})
 
 -- Million-action soak (manual, not part of `xmake test`): it writes >1M
 -- WAL records and checks every timeline state. Run with

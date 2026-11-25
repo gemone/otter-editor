@@ -141,7 +141,8 @@ public:
   bool on_key_action(Key_action key, bool extend = false);
 
   // Place the caret at a byte offset (mouse click). extend = shift+click:
-  // the caret moves, the anchor stays. A plain click drops extra cursors.
+  // the caret moves and the existing anchor is kept (or is armed at the old
+  // caret when nothing was selected). A plain click drops extra cursors.
   // The offset derives from pixel geometry the app computed; the caller
   // guarantees it is a valid position (<= byte_length()).
   bool on_click(std::size_t byte_offset, bool extend = false);

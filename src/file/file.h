@@ -106,22 +106,6 @@ public:
   // stays CRLF). On failure the previous session state is untouched.
   [[nodiscard]] Result<std::string> load(const std::string &path);
 
-  // Write `content` to the session's path atomically. `no_path` when no
-  // path has been set yet (save_as adopts one).
-  [[nodiscard]] Result<void> save(std::string_view content);
-
-  // Write to `path` and adopt it as the session's path on success.
-  [[nodiscard]] Result<void> save_as(const std::string &path,
-                                     std::string_view content);
-
-  // Streaming variants (same atomicity and path adoption). The result is
-  // the Windows aside path described on write_atomic_stream.
-  [[nodiscard]] Result<std::string>
-  save_streaming(const std::function<Result<void>(const Sink &)> &produce);
-  [[nodiscard]] Result<std::string>
-  save_as_streaming(const std::string &path,
-                    const std::function<Result<void>(const Sink &)> &produce);
-
   // Adopt a path without reading it (the caller mapped the file itself).
   void adopt(const std::string &path) { path_ = path; }
 

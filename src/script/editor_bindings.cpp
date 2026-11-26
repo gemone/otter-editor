@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace otter::script {
 
@@ -84,6 +86,93 @@ void Editor_bindings::bind_all(sol::state &lua) {
                       });
   record_api_entry(manifest, "editor.selection", "",
                    "{start: integer, finish: integer}?");
+
+  // otter.editor.selections(): every live selection with text, primary
+  // first. Ascending by start byte when the set was built by select_ranges
+  // (its primary is the leftmost row); other creation paths (multi-cursor
+  // clicks, clones) keep their creation order. Rows carry {start, finish}
+  // byte offsets plus the start's 0-based line and byte column inside that
+  // line. Zero-width carets are skipped — cursor_count() is the caret
+  // census, this is the selected text census; the table is empty when
+  // nothing is selected.
+  editor.set_function(
+      "selections", [&engine](sol::this_state ts) -> sol::table {
+        app::App *app = engine.app();
+        document::Document *doc = engine.focused_doc();
+        if (app == nullptr || doc == nullptr)
+          throw std::invalid_argument(
+              "otter.editor.selections needs an editor session");
+        sol::table out = sol::state_view(ts).create_table();
+        int index = 0;
+        for (const editor::Selection &sel : app->editor().selections()) {
+          const auto [first, second] = sel.range(*doc);
+          if (second <= first)
+            continue;
+          const auto [line, byte_col] = doc->offset_to_line_col(first);
+          sol::table row = sol::state_view(ts).create_table();
+          row["start"] = static_cast<long long>(first);
+          row["finish"] = static_cast<long long>(second);
+          row["line"] = static_cast<long long>(line);
+          row["col"] = static_cast<long long>(byte_col);
+          out[++index] = row;
+        }
+        return out;
+      });
+  record_api_entry(
+      manifest, "editor.selections", "",
+      "{{start: integer, finish: integer, line: integer, col: integer}}");
+
+  // The caret census (a bare caret counts, an empty selection does not
+  // change it): mirrors Editor_state.cursor_count.
+  editor.set_function("cursor_count", [&engine]() -> long long {
+    app::App *app = engine.app();
+    document::Document *doc = engine.focused_doc();
+    if (app == nullptr || doc == nullptr)
+      throw std::invalid_argument(
+          "otter.editor.cursor_count needs an editor session");
+    return static_cast<long long>(app->editor().cursor_count());
+  });
+  record_api_entry(manifest, "editor.cursor_count", "", "integer");
+
+  // otter.editor.select_ranges({{start=..., finish=...}, ...}): replace the
+  // live selection set with 0-based byte ranges. The Editor method's rules
+  // apply untouched: out-of-range rows are skipped, ends snap to UTF-8
+  // boundaries, overlapping rows are refused (the leftmost wins), and the
+  // result is false when no row survived. Byte-based programmatic block
+  // creation — the same geometry alt+shift+drag builds.
+  editor.set_function("select_ranges", [&engine](sol::object rows) -> bool {
+    app::App *app = engine.app();
+    document::Document *doc = engine.focused_doc();
+    if (app == nullptr || doc == nullptr)
+      throw std::invalid_argument(
+          "otter.editor.select_ranges needs an editor session");
+    if (rows.get_type() != sol::type::table)
+      return warn_false("otter.editor.select_ranges", "ranges must be a table");
+    std::vector<std::pair<std::size_t, std::size_t>> ranges;
+    const sol::table rows_table = rows.as<sol::table>();
+    // Index walk (not pairs()): a sequence's order is deterministic this
+    // way, and non-array garbage in the table is simply ignored.
+    for (std::size_t i = 1;; ++i) {
+      const sol::object value = rows_table[i];
+      if (!value.valid() || value.get_type() != sol::type::table)
+        break;
+      const sol::object first = value.as<sol::table>()["start"];
+      const sol::object second = value.as<sol::table>()["finish"];
+      if (first.get_type() != sol::type::number ||
+          second.get_type() != sol::type::number)
+        return warn_false("otter.editor.select_ranges",
+                          "each range must be {start=, finish=} integers");
+      const long long start = first.as<long long>();
+      const long long finish = second.as<long long>();
+      if (start < 0 || finish < 0)
+        return warn_false("otter.editor.select_ranges",
+                          "offsets are 0-based, negatives refused");
+      ranges.emplace_back(static_cast<std::size_t>(start),
+                          static_cast<std::size_t>(finish));
+    }
+    return app->editor().select_ranges(ranges);
+  });
+  record_api_entry(manifest, "editor.select_ranges", "ranges:table", "boolean");
 
   // Read-only view metrics for scripted page motions (vim <C-d>/<C-u> need
   // to know how far the window moved and where the caret sat in it).

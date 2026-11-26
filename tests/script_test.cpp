@@ -1027,6 +1027,12 @@ TEST_CASE("buffer sugar and editor bindings require a focused document") {
             .find("no focused document") != std::string::npos);
   CHECK(script_error(engine, "return otter.editor.line_count()")
             .find("no focused document") != std::string::npos);
+  CHECK(script_error(engine, "return otter.editor.selections()")
+            .find("needs an editor session") != std::string::npos);
+  CHECK(script_error(engine, "return otter.editor.cursor_count()")
+            .find("needs an editor session") != std::string::npos);
+  CHECK(script_error(engine, "return otter.editor.select_ranges({})")
+            .find("needs an editor session") != std::string::npos);
 
   // The focused_doc getters are queries: they answer nil, not an error.
   CHECK(script_value<bool>(engine, "return otter.editor.focused_doc() == nil"));
@@ -1037,6 +1043,51 @@ TEST_CASE("buffer sugar and editor bindings require a focused document") {
   engine.set_focused_doc(&doc);
   CHECK(script_value<std::string>(engine, "return otter.buffer.line(0)") ==
         "x");
+}
+
+TEST_CASE("otter.editor.selections and select_ranges round-trip a session") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  app.document().insert(0, "alpha\nsecond line\nthird\nfourth\n");
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  const auto run = [&](const std::string &expression) -> sol::object {
+    const sol::protected_function_result r =
+        view.safe_script("return " + expression, sol::script_pass_on_error);
+    REQUIRE_MESSAGE(r.valid(), error_text(r));
+    return r.get<sol::object>(0);
+  };
+
+  // A fresh buffer: one caret, no selected text (zero-width rows skipped).
+  CHECK(run("otter.editor.cursor_count()").as<int>() == 1);
+  CHECK(run("#otter.editor.selections()").as<int>() == 0);
+
+  // Programmatic block creation (0-based bytes), read back primary-first:
+  // "second line" takes columns [4,6), "third"/"fourth" reach their ends.
+  CHECK(run("otter.editor.select_ranges("
+            "{{start=10, finish=12}, {start=22, finish=23}, "
+            "{start=28, finish=30}})")
+            .as<bool>());
+  CHECK(run("otter.editor.cursor_count()").as<int>() == 3);
+  CHECK(3 == run("#otter.editor.selections()").as<int>());
+  CHECK(run("otter.editor.selections()[1].start").as<int>() == 10);
+  CHECK(run("otter.editor.selections()[1].finish").as<int>() == 12);
+  CHECK(run("otter.editor.selections()[1].line").as<int>() == 1);
+  CHECK(run("otter.editor.selections()[1].col").as<int>() == 4);
+  CHECK(run("otter.editor.selections()[2].start").as<int>() == 22);
+  CHECK(run("otter.editor.selections()[3].line").as<int>() == 3);
+
+  // An empty request replaces nothing (false); overlaps refuse (leftmost
+  // wins, exactly the Editor method's rules); negatives are refused.
+  CHECK_FALSE(run("otter.editor.select_ranges({})").as<bool>());
+  CHECK(run("otter.editor.select_ranges("
+            "{{start=0, finish=6}, {start=3, finish=9}})")
+            .as<bool>());
+  CHECK(run("otter.editor.cursor_count()").as<int>() == 1);
+  CHECK_FALSE(run("otter.editor.select_ranges("
+                  "{{start=-1, finish=3}})")
+                  .as<bool>());
 }
 
 TEST_CASE("editor bindings expose the focused document and its mode") {

@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "editor/display_map.h"
@@ -142,6 +143,17 @@ public:
 
   // Pixel -> absolute byte. Uses the same fill as the last render.
   std::size_t byte_at(float x, float y);
+
+  // Rectangular (block) selection corners: (anchor_line, anchor_col) is the
+  // pressed corner as line + absolute display column, (x, y) the moving
+  // pointer corner mapped through byte_at (so the rect stays clamped to the
+  // visible rows, exactly like a click). Returns per-line byte ranges
+  // [start, finish), ascending, excluding '\n'; empty when the rect
+  // materializes nothing (zero-width, or every line ends at/before the
+  // rect's left column).
+  std::vector<std::pair<std::size_t, std::size_t>>
+  block_ranges(std::size_t anchor_line, std::uint32_t anchor_col, float x,
+               float y);
 
   void on_document_change(const document::Change &change); // wrap cache only
   // The top row shown now: what a tab switch hands back to attach().

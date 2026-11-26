@@ -597,6 +597,53 @@ std::size_t Editor_view::byte_at(float x, float y) {
   return viewport_->line_offset(vr.line) + span.begin + byte;
 }
 
+std::vector<std::pair<std::size_t, std::size_t>>
+Editor_view::block_ranges(std::size_t anchor_line, std::uint32_t anchor_col,
+                          float x, float y) {
+  // The moving corner rides byte_at, so it is clamped to the visible rows
+  // exactly like a click (block v1 is window-clamped; no autoscroll).
+  const std::size_t moving = byte_at(x, y);
+  const auto [moving_line, moving_in_line] = doc_->offset_to_line_col(moving);
+  const std::uint8_t tab =
+      static_cast<std::uint8_t>(std::clamp(tab_width_, 1u, 32u));
+  const std::string_view moving_text = viewport_->line_text(moving_line);
+  // The corner byte's display column, from absolute column 0 (a wrapped
+  // row's segment offset needs no left-column adjustment here).
+  const std::uint32_t moving_col = editor::column_at_byte(
+      moving_text, std::min(moving_in_line, moving_text.size()), tab);
+
+  const std::size_t lo = std::min(anchor_line, moving_line);
+  const std::size_t hi = std::max(anchor_line, moving_line);
+  const std::uint32_t left = std::min(anchor_col, moving_col);
+  const std::uint32_t right = std::max(anchor_col, moving_col);
+
+  std::vector<std::pair<std::size_t, std::size_t>> ranges;
+  for (std::size_t line = lo; line <= hi; ++line) {
+    // Streamed documents discover lines on demand: the rect never runs
+    // past EOF, so an absent line ends the walk (the range below, lo..hi,
+    // can only exceed it near the streamed frontier).
+    if (!viewport_->line_exists(line))
+      break;
+    const std::string_view text = viewport_->line_text(line);
+    const std::uint32_t eol_col =
+        editor::column_at_byte(text, text.size(), tab);
+    // A line ending at/before the rect's left edge contributes nothing.
+    if (eol_col <= left)
+      continue;
+    const std::size_t line_start = viewport_->line_offset(line);
+    const std::size_t s = editor::byte_at_column(text, left, tab).value_or(0);
+    // The right edge at/past the line's end (a short line, or the wrap
+    // point inside the rect) selects to the line's end; the '\n' stays
+    // out — line_text excludes it.
+    const std::size_t e =
+        editor::byte_at_column(text, right, tab).value_or(text.size());
+    if (e <= s)
+      continue; // zero-width row (right == left): nothing to materialize
+    ranges.emplace_back(line_start + s, line_start + e);
+  }
+  return ranges;
+}
+
 void Editor_view::on_document_change(const document::Change &change) {
   display_.on_document_change(change);
   sync_viewport();

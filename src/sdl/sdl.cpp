@@ -332,8 +332,11 @@ bool translate(const SDL_Event &in, Event &out) {
     out.mouse_x = in.button.x;
     out.mouse_y = in.button.y;
     // button events carry no modifiers: read the global state so
-    // shift+click works
-    out.key_mods = mod_mask(SDL_GetModState());
+    // shift+click works. The test seam stashes explicit bits in the
+    // event's unused padding byte (see push_mouse_button) because the
+    // global state cannot vary per queued event; a nonzero stash wins.
+    out.key_mods = in.button.padding != 0 ? in.button.padding
+                                          : mod_mask(SDL_GetModState());
     out.key_shift = (out.key_mods & key::mod_shift) != 0;
     out.key_alt = (out.key_mods & key::mod_alt) != 0;
     return true;
@@ -463,7 +466,8 @@ void push_wheel(float y, bool flipped) {
   SDL_PushEvent(&event);
 }
 
-void push_mouse_button(float x, float y, int clicks, bool down) {
+void push_mouse_button(float x, float y, int clicks, bool down,
+                       std::uint8_t mods) {
   SDL_Event event;
   SDL_zero(event);
   event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
@@ -472,6 +476,12 @@ void push_mouse_button(float x, float y, int clicks, bool down) {
   event.button.down = down;
   event.button.x = x;
   event.button.y = y;
+  // Button events carry no modifier bits, and the global modifier state
+  // cannot express per-event values here (a test pushes every event before
+  // the app polls, so a state change would apply to the whole batch).
+  // Stash the otter key::mod bits in the event's unused padding byte;
+  // translate() prefers the stash over the global read.
+  event.button.padding = mods;
   SDL_PushEvent(&event);
 }
 

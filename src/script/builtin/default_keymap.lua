@@ -42,6 +42,9 @@ otter.keymap.bind("<mouse-left>", "mouse_click")
 otter.keymap.bind("shift-<mouse-left>", "mouse_extend_selection")
 otter.keymap.bind("ctrl-<mouse-left>", "mouse_add_cursor")
 otter.keymap.bind("alt-<mouse-left>", "mouse_add_cursor")
+-- Alt+Shift begins a block (rect) selection drag; the press only arms it,
+-- motion re-materializes the rect as per-line selections.
+otter.keymap.bind("alt-shift-<mouse-left>", "mouse_block_select")
 otter.keymap.bind("<mouse-double>", "mouse_select_word")
 otter.keymap.bind("<mouse-triple>", "mouse_select_line")
 otter.keymap.bind("<mouse-drag>", "mouse_extend_selection")

@@ -182,6 +182,26 @@ function otter.editor.caret() end
 ---@return {start: integer, finish: integer}?
 function otter.editor.selection() end
 
+---Every live selection with text, primary first: ascending by start byte
+---when the set was built by select_ranges, creation order for other
+---creation paths (multi-cursor clicks, clones). One row of {start, finish}
+---byte offsets plus the start's 0-based line and byte column; zero-width
+---carets are skipped. Empty when nothing is selected.
+---@return {{start: integer, finish: integer, line: integer, col: integer}}
+function otter.editor.selections() end
+
+---The caret census: every selection counts, selected or not.
+---@return integer
+function otter.editor.cursor_count() end
+
+---Replace the live selection set with 0-based byte ranges. The Editor's
+---rules apply: out-of-range rows are skipped, ends snap to UTF-8
+---boundaries, overlapping rows are refused (the leftmost wins), and the
+---result is false when no row survived.
+---@param ranges table
+---@return boolean
+function otter.editor.select_ranges(ranges) end
+
 ---The active editing state name (normal/insert/...); nil when none.
 ---@return string?
 function otter.editor.mode() end

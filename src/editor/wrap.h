@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -57,5 +58,26 @@ std::vector<std::uint32_t> wrap_line(std::string_view text,
 // Columns the whole string occupies under the same rules (a tab depends on
 // its position, so this is not a sum of column_width).
 std::uint32_t line_columns(std::string_view text, const Wrap_rules &rules);
+
+// -- block selection ---------------------------------------------------------
+// The byte <-> display-column pair behind rectangular (block) selections.
+// Columns are 0-based display columns under the same model line_columns
+// measures (tabs expand to their stop, CJK counts 2); both walks stop at
+// the target, so a gigabyte line costs the walk to the target column, not
+// the whole line.
+
+// Byte of the character boundary at or before `column`; nullopt when the
+// column lies past the line's end. A column landing inside a wide glyph or
+// a tab's run snaps left to that glyph's/tab's start byte (the same
+// half-glyph rule byte_at applies to clicks).
+std::optional<std::size_t> byte_at_column(std::string_view text,
+                                          std::uint32_t column,
+                                          std::uint8_t tab_width);
+
+// Display column where `byte` starts, measured from absolute column 0 of
+// the line (a wrapped row needs no left-column special case). A byte inside
+// a multi-byte code point measures that code point's start column.
+std::uint32_t column_at_byte(std::string_view text, std::size_t byte,
+                             std::uint8_t tab_width);
 
 } // namespace otter::editor

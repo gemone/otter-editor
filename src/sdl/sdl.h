@@ -153,8 +153,12 @@ void push_text_editing(std::string_view text, int start = -1, int length = -1);
 // reversed natural scrolling (the value is normalized like the real path).
 void push_wheel(float y, bool flipped = false);
 // Test seam: synthetic left-button press at window coordinates (x, y);
-// clicks simulates double/triple presses, down=false a release.
-void push_mouse_button(float x, float y, int clicks = 1, bool down = true);
+// clicks simulates double/triple presses, down=false a release. `mods`
+// carries otter key::mod bits (the same layout Event::key_mods uses): the
+// real path reads the global modifier state, which a queued test event
+// cannot carry, so the seams stash them on the event (see sdl.cpp).
+void push_mouse_button(float x, float y, int clicks = 1, bool down = true,
+                       std::uint8_t mods = 0);
 // Test seam: synthetic pointer motion while the left button is held (the
 // drag path; bare motion is dropped by translation).
 void push_mouse_motion(float x, float y);

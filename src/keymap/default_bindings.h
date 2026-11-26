@@ -58,6 +58,9 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "shift-<mouse-left>", "mouse_extend_selection"},
     {"base", "ctrl-<mouse-left>", "mouse_add_cursor"},
     {"base", "alt-<mouse-left>", "mouse_add_cursor"},
+    // Alt+Shift begins a block (rect) selection drag: the press only arms
+    // it, every motion tick re-materializes the rect as per-line selections.
+    {"base", "alt-shift-<mouse-left>", "mouse_block_select"},
     {"base", "<mouse-double>", "mouse_select_word"},
     {"base", "<mouse-triple>", "mouse_select_line"},
     {"base", "<mouse-drag>", "mouse_extend_selection"},

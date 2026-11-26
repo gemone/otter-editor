@@ -6525,6 +6525,11 @@ void App::handle_event(const sdl::Event &event) {
     pointer_x_ = event.mouse_x;
     pointer_y_ = event.mouse_y;
     if (!event.mouse_down) {
+      // The release is the block drag's commit point; it ends the drag
+      // whatever surface the pointer is over (a panel taking the keyboard
+      // below must not strand an armed drag). The keymap's <mouse-release>
+      // still runs below.
+      end_block_drag(true);
       if (seam_dragging_) {
         end_seam_drag();
         return;
@@ -6591,7 +6596,10 @@ void App::handle_event(const sdl::Event &event) {
     if (ui::Layout_node::Seam_hit seam;
         panel_layout_.seam_at(layout_bounds_, visible_panels(), event.mouse_x,
                               event.mouse_y, 3.0f, seam)) {
+      // A stale armed drag (the release was consumed elsewhere) must not
+      // survive into the seam's own drag; the preview drops uncommitted.
       end_scrollbar_drag();
+      end_block_drag(false);
       seam_drag_ = seam;
       seam_dragging_ = true;
       return;
@@ -6609,6 +6617,9 @@ void App::handle_event(const sdl::Event &event) {
         switch_state_back();
       focus_manager_.set_focus(hit->id());
       end_scrollbar_drag();
+      // Same staleness guard as the seam press above: the preview drops
+      // uncommitted when another surface takes the press.
+      end_block_drag(false);
       // The focused panel now owns the press: hand it RECT-LOCAL coordinates
       // so it can hit-test its own rows without knowing where it sits. The
       // file tree selects the row first and activates it (single click).
@@ -6666,6 +6677,11 @@ void App::handle_event(const sdl::Event &event) {
       const std::uint32_t code = axis == ui::Scroll_axis::vertical
                                      ? key::kScrollbarVertical
                                      : key::kScrollbarHorizontal;
+      // Same staleness guard as the seam/panel presses above: a stale armed
+      // block drag (its release was consumed elsewhere) must not survive
+      // into the bar's own drag; the preview drops uncommitted. The axis
+      // itself needs no equivalent disarm — the bar command overwrites it.
+      end_block_drag(false);
       // Bar presses are unconditional: key mods must not turn a plain
       // click into an unbound ctrl-<scrollbar-vertical> chord. The bound
       // command (scrollbar_press_*) owns the axis and the pointer jump.
@@ -6673,7 +6689,10 @@ void App::handle_event(const sdl::Event &event) {
       return;
     }
     // A press off the bars ends any stale drag before it becomes a click.
+    // The block drag drops uncommitted here: the dispatch below arms a new
+    // gesture (plain/extend/cursor/block) that owns the set from now on.
     end_scrollbar_drag();
+    end_block_drag(false);
 
     // a click in the document is focus moving back to the body: any
     // echo-line state (M-x) yields before the caret lands
@@ -6715,6 +6734,14 @@ void App::handle_event(const sdl::Event &event) {
         dispatch_key(key::Key{key::kScrollbarDrag, key::mod_none});
         return;
       }
+      // Block selection: the press armed a rect drag. Motion carries no
+      // modifiers, so the armed state is App-owned (the scrollbar axis
+      // precedent); each tick re-materializes the rectangle as plain
+      // per-line selections (no undo group — select_ranges is not an edit).
+      if (block_drag_) {
+        block_drag_to(event.mouse_x, event.mouse_y);
+        return;
+      }
       // Only a text drag needs the byte under the pointer (byte_at fills the
       // row cache and measures glyphs), so it runs after the bar branch.
       mouse_byte_ = byte_at(event.mouse_x, event.mouse_y);
@@ -6748,8 +6775,10 @@ void App::handle_event(const sdl::Event &event) {
     hover_panel_.reset();
     end_seam_drag();
     // A release outside the window never arrives; drop the drag so the
-    // next press starts clean.
+    // next press starts clean. The block drag commits: whatever the rect
+    // materialized stays, like a release that did arrive.
     end_scrollbar_drag();
+    end_block_drag(true);
     return;
   case sdl::Event_type::window:
   case sdl::Event_type::other:
@@ -6938,6 +6967,39 @@ ui::Panel *App::panel_at(float x, float y) const {
 void App::end_scrollbar_drag() {
   dragging_axis_ = ui::Scroll_axis::none;
   editor_view_->scrollbar_release();
+}
+
+void App::block_drag_to(float x, float y) {
+  // The rect is re-materialized from scratch every tick: select_ranges
+  // replaces the whole set (search select mode's contract), so shrinking
+  // the drag shrinks the preview with it.
+  const auto ranges =
+      editor_view_->block_ranges(block_anchor_line_, block_anchor_col_, x, y);
+  if (ranges.empty()) {
+    // Nothing to show: drop any preview (and any selection the user had
+    // before the block press) rather than paint a stale rect.
+    block_drag_hit_ = false;
+    tab().editor.clear_selection();
+    return;
+  }
+  block_drag_hit_ = tab().editor.select_ranges(ranges);
+}
+
+void App::end_block_drag(bool commit) {
+  if (!block_drag_)
+    return; // not armed: plain clicks and releases pass through
+  block_drag_ = false;
+  const bool hit = block_drag_hit_;
+  block_drag_hit_ = false;
+  if (!commit) {
+    // Esc or a take-over press: the preview drops, carets stay.
+    tab().editor.clear_selection();
+    return;
+  }
+  // A zero-size block (a click without a drag) is the alt+click cursor
+  // contract: add a caret at the pressed byte.
+  if (!hit)
+    static_cast<void>(tab().editor.add_cursor_at(block_anchor_byte_));
 }
 
 void App::update_geometry() {
@@ -7177,6 +7239,25 @@ void App::setup_keymap() {
               [this] { tab().editor.on_double_click(mouse_byte_); });
   add_command("mouse_select_line", "Select the line at the pointer", "mouse",
               [this] { tab().editor.on_triple_click(mouse_byte_); });
+  add_command("mouse_block_select",
+              "Begin a block (rect) selection at the pointer", "mouse", [this] {
+                // The press only arms the gesture and records the anchor;
+                // the rect materializes on the motion ticks. No editor call
+                // at press, so the shift+click extend contract stays
+                // untouched and the prior selection survives until the
+                // first tick replaces it.
+                block_drag_ = true;
+                block_drag_hit_ = false;
+                block_anchor_byte_ = mouse_byte_;
+                const auto [line, col_byte] =
+                    document().offset_to_line_col(mouse_byte_);
+                block_anchor_line_ = line;
+                const std::string_view text = viewport().line_text(line);
+                const std::uint8_t tab = static_cast<std::uint8_t>(
+                    std::clamp(editor_panel().tab_width(), 1u, 32u));
+                block_anchor_col_ = editor::column_at_byte(
+                    text, std::min(col_byte, text.size()), tab);
+              });
   add_command("switch_back", "Return to the previous mode", "app",
               [this] { switch_state_back(); });
   // -- panel focus ------------------------------------------------------------
@@ -7515,6 +7596,13 @@ void App::setup_keymap() {
   // key when no card is up.
   add_command("cancel", "Esc: clear extra cursors, selection or notice", "app",
               [this] {
+                if (block_drag_) {
+                  // A block drag in flight owns Esc: disarm and drop the
+                  // preview marks before the cursor/selection rungs (the
+                  // next motion tick would re-materialize them otherwise).
+                  end_block_drag(false);
+                  return;
+                }
                 if (tab().editor.clear_extra_cursors())
                   return;
                 if (tab().editor.clear_selection())
@@ -8422,6 +8510,11 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
   // a pending exists iff pending_keymap() is non-null.
   if (k.code == key::kEsc && k.mods == key::mod_none &&
       pending_keymap() != nullptr) {
+    // This return skips the keymap dispatch that would run "cancel", so the
+    // block-drag rung there never fires: a drag armed before the chord (the
+    // chord started mid-drag) would survive Esc and keep re-materializing on
+    // the next motion tick. Disarm first, exactly like that rung.
+    end_block_drag(false);
     cancel_pending();
     return;
   }

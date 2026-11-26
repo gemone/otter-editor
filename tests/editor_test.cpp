@@ -2255,6 +2255,26 @@ TEST_CASE("select_ranges installs one selection per range and sorts them") {
   CHECK_FALSE(editor.select_ranges({}));
 }
 
+TEST_CASE("select_ranges materializes a block: per-line, primary leftmost") {
+  Document doc;
+  doc.insert(0, "first\nsecond line\nthird\nfourth\n");
+  Editor editor(doc);
+  // Block rows 1..3 (0-based), column window [4, 9): "second line" takes
+  // [6,11) in columns, "third" (5 cols) and "fourth" (6 cols) clamp to
+  // their line ends — the shape a block drag hands select_ranges.
+  REQUIRE(editor.select_ranges(
+      {{10, 15}, {22, 23}, {28, 30}, {8, 8}})); // {8,8} empty: skipped
+  REQUIRE(editor.cursor_count() == 3);
+  CHECK(editor.selections()[0].range(doc) ==
+        std::pair{std::size_t{10}, std::size_t{15}});
+  CHECK(editor.selections()[1].range(doc) ==
+        std::pair{std::size_t{22}, std::size_t{23}});
+  CHECK(editor.selections()[2].range(doc) ==
+        std::pair{std::size_t{28}, std::size_t{30}});
+  // Block completion is not an edit: nothing recorded to undo.
+  CHECK_FALSE(editor.undo());
+}
+
 TEST_CASE("registers: yank fills unnamed and the yank register") {
   Document doc;
   doc.insert(0, "alpha beta\ngamma\n");

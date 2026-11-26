@@ -589,6 +589,176 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   CHECK(text_of(app5.document()) == "Zsecond line\n");
 }
 
+TEST_CASE("block selection: alt-shift drag materializes per-line selections") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_block_sel.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\nsecond line\nthird\nfourth\n";
+  }
+  // Column-precision drag endpoints without hard-coding font metrics:
+  // place the caret at a byte before run(); the pre-loop draw paints the
+  // caret bar and caret_rect() reports its pixel, which byte_at maps back
+  // to the same boundary (the half-glyph rule). Every probe finishes
+  // BEFORE a gesture App opens the same file: a second App opening the
+  // path while one holds its undo-history lock corrupts that session's
+  // quit path (the lock is per-process), so probes come first.
+  const auto caret_pixel = [](const std::string &file, std::size_t byte) {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(file));
+    REQUIRE(app.editor().on_click(byte));
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    const std::optional<otter::ui::Rect> &bar = app.editor_panel().caret_rect();
+    REQUIRE(bar.has_value());
+    return std::pair{bar->x, bar->y};
+  };
+
+  // Plain rect over rows 1..3: anchor at line 1 column 4, far-right drag
+  // ends at "fourth"'s EOL column (6). Lines clip to the rect columns; the
+  // short "third" reaches its line end.
+  const auto [ax, ay] = caret_pixel(path, 10); // line 1, column 4
+  const auto [mx, my] = caret_pixel(path, 28); // line 3, column 4: row y
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  otter::sdl::push_mouse_button(ax, ay, 1, true,
+                                otter::key::mod_alt | otter::key::mod_shift);
+  otter::sdl::push_mouse_motion(2000.0f, my);
+  otter::sdl::push_mouse_button(ax, ay, 1, false);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.editor().cursor_count() == 3);
+  CHECK(app.editor().selections()[0].range(app.document()) ==
+        std::pair{std::size_t{10}, std::size_t{12}});
+  CHECK(app.editor().selections()[1].range(app.document()) ==
+        std::pair{std::size_t{22}, std::size_t{23}});
+  CHECK(app.editor().selections()[2].range(app.document()) ==
+        std::pair{std::size_t{28}, std::size_t{30}});
+  // The block copy joins the per-line parts with '\n' (charwise).
+  CHECK(app.editor().copy_selection() ==
+        std::optional<std::string>("nd\nd\nth"));
+
+  // Release without a drag: the zero-size block collapses to the alt+click
+  // cursor contract: an extra caret at the pressed byte.
+  App app2;
+  otter::test::hide_files_panel(app2);
+  REQUIRE(app2.load_file(path));
+  otter::sdl::push_mouse_button(ax, ay, 1, true,
+                                otter::key::mod_alt | otter::key::mod_shift);
+  otter::sdl::push_mouse_button(ax, ay, 1, false);
+  otter::sdl::push_quit();
+  REQUIRE(app2.run() == 0);
+  CHECK(app2.editor().cursor_count() == 2);
+  CHECK(app2.editor().selections()[1].caret.byte_offset(app2.document()) == 10);
+
+  // Esc mid-drag: the preview drops and nothing was recorded (the block
+  // gesture is not an edit, so no undo step exists to replay).
+  App app3;
+  otter::test::hide_files_panel(app3);
+  REQUIRE(app3.load_file(path));
+  otter::sdl::push_mouse_button(ax, ay, 1, true,
+                                otter::key::mod_alt | otter::key::mod_shift);
+  otter::sdl::push_mouse_motion(2000.0f, my);
+  otter::sdl::push_raw_key(otter::key::kEsc);
+  otter::sdl::push_quit();
+  REQUIRE(app3.run() == 0);
+  CHECK_FALSE(app3.editor().has_selection());
+  CHECK_FALSE(app3.editor().undo());
+  CHECK(text_of(app3.document()) == "alpha\nsecond line\nthird\nfourth\n");
+
+  // Block cut: the delete lands in the small register charwise (each part
+  // stays inside its line) and the unnamed register mirrors it.
+  App app4;
+  otter::test::hide_files_panel(app4);
+  REQUIRE(app4.load_file(path));
+  otter::sdl::push_mouse_button(ax, ay, 1, true,
+                                otter::key::mod_alt | otter::key::mod_shift);
+  otter::sdl::push_mouse_motion(2000.0f, my);
+  push_cut();
+  push_save(); // chord C-x C-s: the close guard then lets quit through
+  otter::sdl::push_quit();
+  REQUIRE(app4.run() == 0);
+  // The register keeps the per-line PARTS raw (the newlines belong to the
+  // document, not the fragments), so the join reads back without '\n'.
+  CHECK(app4.editor().register_text(11) == "nddth");
+  CHECK_FALSE(app4.editor().unnamed_register().linewise);
+  CHECK(text_of(app4.document()) == "alpha\nseco line\nthir\nfour\n");
+
+  // app4 saved its cut, so the fixture is re-seeded for this session; the
+  // extras go through the event stream (M-x), so the paste lands at the
+  // primary lane only and reads back the register's parts verbatim.
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "alpha\nsecond line\nthird\nfourth\n";
+  }
+  App app5;
+  otter::test::hide_files_panel(app5);
+  REQUIRE(app5.load_file(path));
+  otter::sdl::push_mouse_button(ax, ay, 1, true,
+                                otter::key::mod_alt | otter::key::mod_shift);
+  otter::sdl::push_mouse_motion(2000.0f, my);
+  push_cut();
+  push_alt_x();
+  otter::sdl::push_text_input("clear_extra_cursors");
+  otter::sdl::push_key(Key::enter);
+  push_paste();
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app5.run() == 0);
+  CHECK(text_of(app5.document()) == "alpha\nseconddth line\nthir\nfour\n");
+
+  // A line ending at/before the rect's left column contributes nothing.
+  const std::string path2 = otter::test::temp_path("otter_block_skip.txt");
+  {
+    std::ofstream out(path2, std::ios::binary);
+    out << "longest line\nmid\nthird\n";
+  }
+  const auto [ax6, ay6] = caret_pixel(path2, 4);  // line 0, column 4
+  const auto [mx6, my6] = caret_pixel(path2, 21); // line 2, column 4: row y
+  App app6;
+  otter::test::hide_files_panel(app6);
+  REQUIRE(app6.load_file(path2));
+  otter::sdl::push_mouse_button(ax6, ay6, 1, true,
+                                otter::key::mod_alt | otter::key::mod_shift);
+  otter::sdl::push_mouse_motion(2000.0f, my6);
+  otter::sdl::push_mouse_button(ax6, ay6, 1, false);
+  otter::sdl::push_quit();
+  REQUIRE(app6.run() == 0);
+  REQUIRE(app6.editor().cursor_count() == 2); // "mid" is skipped
+  CHECK(app6.editor().selections()[0].range(app6.document()) ==
+        std::pair{std::size_t{4}, std::size_t{5}});
+  CHECK(app6.editor().selections()[1].range(app6.document()) ==
+        std::pair{std::size_t{21}, std::size_t{22}});
+
+  // A rect over tab-indented lines starts at the tab byte (stop-aligned)
+  // and keeps each line's column window in the expanded model.
+  const std::string path3 = otter::test::temp_path("otter_block_tab.txt");
+  {
+    std::ofstream out(path3, std::ios::binary);
+    out << "ab\tcd\nef\tgh\n";
+  }
+  const auto [ax7, ay7] = caret_pixel(path3, 2);  // line 0: the tab byte
+  const auto [mx7, my7] = caret_pixel(path3, 10); // line 1: column 5
+  App app7;
+  otter::test::hide_files_panel(app7);
+  REQUIRE(app7.load_file(path3));
+  otter::sdl::push_mouse_button(ax7, ay7, 1, true,
+                                otter::key::mod_alt | otter::key::mod_shift);
+  otter::sdl::push_mouse_motion(mx7, my7);
+  otter::sdl::push_mouse_button(ax7, ay7, 1, false);
+  otter::sdl::push_quit();
+  REQUIRE(app7.run() == 0);
+  REQUIRE(app7.editor().cursor_count() == 2);
+  CHECK(app7.editor().selections()[0].range(app7.document()) ==
+        std::pair{std::size_t{2}, std::size_t{4}});
+  CHECK(app7.editor().selections()[1].range(app7.document()) ==
+        std::pair{std::size_t{8}, std::size_t{10}});
+  CHECK(app7.editor().copy_selection() ==
+        std::optional<std::string>("\tc\n\tg"));
+}
+
 TEST_CASE("clipboard: copy, cut and paste through the event loop") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_clip_test.txt");

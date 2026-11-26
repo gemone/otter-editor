@@ -1107,6 +1107,14 @@ private:
   // Drops any in-progress scrollbar drag (off-bar press, pointer leave, and
   // the scrollbar_release command).
   void end_scrollbar_drag();
+  // Advance the block selection drag to the pointer: the rect re-materializes
+  // as plain per-line selections through Editor::select_ranges (not an edit,
+  // no undo group).
+  void block_drag_to(float x, float y);
+  // End the block selection drag: commit keeps the materialized block (or
+  // adds a cursor at the anchor when nothing materialized), cancel drops the
+  // preview marks. No-op when no drag is armed.
+  void end_block_drag(bool commit);
   // Pixel position -> byte offset of the caret position under it (the
   // shared math behind clicks, double/triple picks and drag motion).
   std::size_t byte_at(float x, float y);
@@ -1551,6 +1559,18 @@ private:
   // Motion events carry no modifier bits, so the drag path reads this to
   // decide whether a fresh drag extends or starts over with one caret.
   bool press_extend_ = false;
+  // Block (rectangular) selection gesture, alt+shift+click+drag. Motion
+  // events carry no modifier bits, so the armed state is App-owned (the
+  // scrollbar axis precedent). The anchor is the pressed line + absolute
+  // display column — pixels would drift if the view scrolled mid-drag —
+  // and block_anchor_byte_ serves the release's zero-size collapse.
+  bool block_drag_ = false;
+  std::size_t block_anchor_byte_ = 0;
+  std::size_t block_anchor_line_ = 0;
+  std::uint32_t block_anchor_col_ = 0;
+  // True once a motion tick materialized at least one row; a drag that ends
+  // with nothing materialized collapses to a plain cursor add at the anchor.
+  bool block_drag_hit_ = false;
   // Scrollbar drag state: the pointer the bar commands read (a press stores
   // it, motion refreshes it). App owns and routes the axis below; the panel
   // mirrors it for drawing.

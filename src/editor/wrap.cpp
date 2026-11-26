@@ -58,9 +58,17 @@ bool is_break_char(char32_t cp) {
   }
 }
 
+// Columns one code point consumes when drawn at `col`: a tab rides to its
+// stop, anything else its draw width. `width` is the raw tab-width knob —
+// 0 arrives here and folds to 1, so the modulo never divides by zero.
+std::uint32_t advance(std::uint32_t col, char32_t cp, std::uint32_t width) {
+  const std::uint32_t w = width == 0 ? 1 : width;
+  return cp == U'\t' ? w - (col % w) : column_width(cp);
+}
+
+// The stop `col`'s tab rides to under the panel's rules.
 std::uint32_t tab_stop(std::uint32_t col, const Wrap_rules &rules) {
-  const std::uint32_t width = rules.tab_width == 0 ? 1 : rules.tab_width;
-  return width - (col % width);
+  return advance(col, U'\t', rules.tab_width);
 }
 
 } // namespace
@@ -131,10 +139,39 @@ std::uint32_t line_columns(std::string_view text, const Wrap_rules &rules) {
   std::size_t pos = 0;
   while (pos < text.size()) {
     const char32_t cp = next_code_point(text, pos);
-    if (cp == U'\t')
-      col += tab_stop(col, rules);
-    else
-      col += column_width(cp);
+    col += advance(col, cp, rules.tab_width);
+  }
+  return col;
+}
+
+std::optional<std::size_t> byte_at_column(std::string_view text,
+                                          std::uint32_t column,
+                                          std::uint8_t tab_width) {
+  std::uint32_t col = 0;
+  std::size_t pos = 0;
+  for (;;) {
+    if (col >= column)
+      return pos; // at the target column (or column 0): this boundary
+    if (pos >= text.size())
+      return std::nullopt; // the column lies past the line's end
+    const std::size_t start = pos;
+    const char32_t cp = next_code_point(text, pos);
+    const std::uint32_t w = advance(col, cp, tab_width);
+    if (col + w > column)
+      return start; // the column lands inside this glyph: snap left
+    col += w;
+  }
+}
+
+std::uint32_t column_at_byte(std::string_view text, std::size_t byte,
+                             std::uint8_t tab_width) {
+  std::uint32_t col = 0;
+  std::size_t pos = 0;
+  while (pos < text.size() && pos < byte) {
+    const char32_t cp = next_code_point(text, pos);
+    if (byte < pos)
+      return col; // `byte` sits inside the code point: its start column
+    col += advance(col, cp, tab_width);
   }
   return col;
 }

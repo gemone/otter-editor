@@ -16,6 +16,8 @@
 
 using otter::document::Change;
 using otter::document::Document;
+using otter::editor::byte_at_column;
+using otter::editor::column_at_byte;
 using otter::editor::column_width;
 using otter::editor::Display_map;
 using otter::editor::line_columns;
@@ -56,6 +58,52 @@ TEST_CASE("line_columns expands tabs from their starting column") {
   CHECK(line_columns("\tab", rules(80, 4)) == 6);  // 4 + 1 + 1
   CHECK(line_columns("ab\tc", rules(80, 4)) == 5); // 2 -> tabstop 4, + 1
   CHECK(line_columns("ab\tc", rules(80, 8)) == 9); // 2 -> tabstop 8, + 1
+}
+
+TEST_CASE("byte_at_column and column_at_byte walk the display-column model") {
+  // Plain ASCII: one boundary per column; past-EOL is nullopt.
+  CHECK(byte_at_column("abc", 0, 4) == 0);
+  CHECK(byte_at_column("abc", 2, 4) == 2);
+  CHECK(byte_at_column("abc", 3, 4) == 3); // the EOL boundary
+  CHECK_FALSE(byte_at_column("abc", 4, 4).has_value());
+  CHECK(column_at_byte("abc", 0, 4) == 0);
+  CHECK(column_at_byte("abc", 3, 4) == 3);
+
+  // Tabs expand from their starting column; a column inside a tab's run
+  // snaps left to the tab's start byte.
+  CHECK(column_at_byte("\tab", 0, 4) == 0);
+  CHECK(column_at_byte("\tab", 1, 4) == 4);
+  CHECK(byte_at_column("\tab", 2, 4) == 0); // inside the run: the tab byte
+  CHECK(byte_at_column("\tab", 4, 4) == 1); // the boundary after the tab
+  CHECK(byte_at_column("\tab", 5, 4) == 2); // 'b'
+  CHECK(byte_at_column("\tab", 6, 4) == 3); // the EOL boundary
+  CHECK_FALSE(byte_at_column("\tab", 7, 4).has_value());
+
+  // Wide (CJK) glyph counts two columns; a column or byte inside a glyph
+  // snaps/measures the glyph's start.
+  const std::string cjk = "日本";        // 3 bytes + 2 columns each
+  CHECK(column_at_byte(cjk, 1, 4) == 0); // inside 日: its start column
+  CHECK(column_at_byte(cjk, 3, 4) == 2); // 本's start column
+  CHECK(byte_at_column(cjk, 2, 4) == 3); // the boundary between the glyphs
+  CHECK(byte_at_column(cjk, 3, 4) == 3); // inside 本: snap left onto it
+  CHECK_FALSE(byte_at_column(cjk, 5, 4).has_value());
+
+  // Round trip over every byte: byte_at_column(t, column_at_byte(b)) is
+  // the leftmost code-point boundary carrying that column (the snap-left
+  // rule). The combining mark sits mid-line so the EOL boundary keeps a
+  // unique column: a zero-width code point shares its column with its
+  // neighbours, and a line ending on one would collapse onto it.
+  const std::string mixed = "a\t日b\u0301x"; // tab, CJK, combining mark
+  for (std::size_t b = 0; b <= mixed.size(); ++b) {
+    CAPTURE(b);
+    const std::uint32_t col = column_at_byte(mixed, b, 4);
+    const auto back = byte_at_column(mixed, col, 4);
+    REQUIRE(back.has_value());
+    // Snap-left: the boundary returned carries the SAME column as `b` —
+    // the leftmost boundary of that column. Zero-width code points share
+    // their column with the neighbours, so byte identity would over-claim.
+    CHECK(column_at_byte(mixed, *back, 4) == col);
+  }
 }
 
 TEST_CASE("wrap line degenerates to one segment") {

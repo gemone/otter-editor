@@ -207,6 +207,20 @@ Result<Payload_ref> Payload_store::append(std::string_view bytes) {
   return Payload_ref{offset, static_cast<std::uint32_t>(bytes.size())};
 }
 
+void Payload_store::set_cache_bytes(std::size_t bytes) {
+  // The bound feeds the eviction loop that the background streaming
+  // threads run inside insert_cache, so the assignment shares that mutex
+  // (an unlocked write would race a concurrent insert's eviction loop).
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
+  cache_bytes_ = bytes;
+  trim_cache(); // a shrink applies immediately, not on the next insert
+}
+
+std::size_t Payload_store::cache_used() const {
+  const std::lock_guard<std::recursive_mutex> guard(mutex_);
+  return cache_used_;
+}
+
 Result<bool>
 Payload_store::read(const Payload_ref &ref,
                     const std::function<bool(std::string_view)> &sink) const {
@@ -436,6 +450,10 @@ void Payload_store::insert_cache(const Payload_ref &ref,
   cache_.push_back(
       Cache_entry{ref.offset, ref.length, ++use_clock_, std::move(bytes)});
   cache_used_ += ref.length;
+  trim_cache();
+}
+
+void Payload_store::trim_cache() const {
   while (cache_used_ > cache_bytes_ && cache_.size() > 1) {
     // evict least-recently-used (the only entry stays: it is the hot one)
     auto oldest = cache_.begin();

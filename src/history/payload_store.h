@@ -47,10 +47,21 @@ public:
   Payload_store &operator=(const Payload_store &) = delete;
 
   // Open (create if absent) `dir`/payloads.bin; `cache_bytes` bounds the
-  // read LRU (0 disables caching). Empty bytes never take the ref path,
-  // so a zero-length append is refused.
+  // read LRU (0 keeps only the most-recently-read entry). Empty bytes never
+  // take the ref path, so a zero-length append is refused.
   static Result<Payload_store> open(const std::string &dir,
                                     std::size_t cache_bytes = 32u << 20);
+
+  // Re-bound a live store mid-session (the Lua history-cache option lands
+  // here through the journal). The new bound applies immediately: a shrink
+  // evicts LRU entries right here, a grow only lifts the cap (cached bytes
+  // are never preloaded to fill it). WHY the lock lives in the definition:
+  // the assignment must share the mutex the read path already holds —
+  // never read or write cache_bytes_ outside it.
+  void set_cache_bytes(std::size_t bytes);
+  // Bytes currently held by the read LRU (diagnostics/tests: the live
+  // bound's observable effect).
+  std::size_t cache_used() const;
 
   // Buffered append; OS-visible after flush_buffers() (which the journal
   // calls before its WAL flush). Empty appends are refused (the record
@@ -145,10 +156,13 @@ private:
   mutable std::shared_ptr<const platform::Mapped_file> map_;
   mutable std::uint64_t map_size_ = 0;
 
-  // LRU helpers (const reads still mutate cache bookkeeping).
+  // LRU helpers (const reads still mutate cache bookkeeping). trim_cache
+  // is the bound's only enforcer: both the insert path and set_cache_bytes
+  // land in it.
   Cache_entry *find_cache(const Payload_ref &ref) const;
   void touch(Cache_entry *entry) const;
   void insert_cache(const Payload_ref &ref, std::string bytes) const;
+  void trim_cache() const;
 };
 
 // Best-effort sweep of the system temp directory: removes `otter-payloads-`

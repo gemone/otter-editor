@@ -3621,3 +3621,52 @@ TEST_CASE("a lower-index close inside on_tab_closed keeps the erase honest") {
   CHECK(app.tab_count() == 1);
   CHECK(app.session_path().empty());
 }
+
+TEST_CASE("otter.option.history_cache_bytes re-bounds running journals") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+
+  // A file tab holds a persistent journal whose store opened with the
+  // 32 MiB default; both payloads sit in its LRU.
+  const std::string dir = otter::test::fresh_temp_dir("otter_option_cache");
+  const std::string path = dir + "/a.txt";
+  write_file(path, "keep\n");
+  REQUIRE(app.load_file(path));
+  auto &journal = *app.editor().journal_;
+  const std::string a(64 * 1024, 'a');
+  const std::string b(64 * 1024, 'b');
+  auto ref1 = journal.append_payload(a);
+  REQUIRE(ref1.has_value());
+  auto ref2 = journal.append_payload(b);
+  REQUIRE(ref2.has_value());
+  auto read1 =
+      journal.read_payload(*ref1, [](std::string_view) { return true; });
+  REQUIRE(read1.has_value());
+  auto read2 =
+      journal.read_payload(*ref2, [](std::string_view) { return true; });
+  REQUIRE(read2.has_value());
+  CHECK(journal.payload_cache_used() == 2 * 64 * 1024);
+
+  // The Lua option re-bounds the running journal mid-session; the getter
+  // round-trips.
+  CHECK(script_value<long long>(
+            *app.script(), "return otter.option.history_cache_bytes(65536)") ==
+        65536);
+  CHECK(journal.payload_cache_used() == 64 * 1024);
+  CHECK(script_value<long long>(*app.script(),
+                                "return otter.option.history_cache_bytes()") ==
+        65536);
+
+  // Growing back lifts the cap; the evicted ref returns without eviction.
+  CHECK(script_value<long long>(
+            *app.script(), "return otter.option.history_cache_bytes(262144)") ==
+        262144);
+  auto back1 =
+      journal.read_payload(*ref1, [](std::string_view) { return true; });
+  REQUIRE(back1.has_value());
+  auto back2 =
+      journal.read_payload(*ref2, [](std::string_view) { return true; });
+  REQUIRE(back2.has_value());
+  CHECK(journal.payload_cache_used() == 2 * 64 * 1024);
+}

@@ -525,9 +525,14 @@ private:
 
 public:
   // The bytes-bounded read LRU the undo journal uses for spilled change
-  // texts (set before load_file; journals opened later pick it up).
+  // texts. Beyond the member (journals opened later inherit it through
+  // open_history/load_file), an already-running journal re-bounds in
+  // place: otter.option.history_cache_bytes is callable mid-session, and
+  // a bound frozen at open would make that option advisory-only.
   void set_journal_payload_cache_bytes(std::size_t bytes) {
     journal_payload_cache_bytes_ = bytes;
+    if (journal_)
+      journal_->set_payload_cache_bytes(bytes);
   }
 
   // -- progressive undo/redo (the paste's idle-slot flow, reused) --------

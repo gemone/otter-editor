@@ -202,6 +202,18 @@ public:
   // each window write takes the store lock briefly.
   Result<Payload_ref> reserve_payload(std::uint64_t length);
   Result<void> write_payload_window(std::uint64_t at, std::string_view bytes);
+  // Re-bound the running payload cache mid-session: the member (what a
+  // rotation's Payload_store::open reuses) and the already-open store in
+  // one call. WHY both: the Lua history-cache option is callable at any
+  // time, and a bound frozen at open would make it advisory-only for
+  // every journal the session has running.
+  void set_payload_cache_bytes(std::size_t bytes) {
+    payload_cache_bytes_ = bytes;
+    store_.set_cache_bytes(bytes);
+  }
+  // Bytes the running store's read LRU holds (diagnostics/tests: the
+  // re-bind's observable effect).
+  std::size_t payload_cache_used() const { return store_.cache_used(); }
   // True when payload references are usable (the store is open — a
   // persistent journal's payloads.bin or a RAM journal's temp file).
   bool payload_spill_available() const { return store_.opened(); }

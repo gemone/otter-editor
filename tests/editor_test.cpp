@@ -2328,6 +2328,45 @@ TEST_CASE("registers: large texts spill into payloads.bin") {
   drain_history(editor); // the pasted insert unwinds
 }
 
+TEST_CASE("journal payload cache: the setter re-bounds the running journal") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_editor_cache");
+  Document doc;
+  doc.insert(0, "keep\n");
+  Editor editor(doc);
+  REQUIRE(editor.open_history(dir, otter::history::sha256_hex("keep\n")));
+  // The running journal opened with the 32 MiB default, so both 64 KiB
+  // payloads sit in its LRU.
+  auto &journal = *editor.journal_;
+  const std::string a(64 * 1024, 'a');
+  const std::string b(64 * 1024, 'b');
+  auto ref1 = journal.append_payload(a);
+  REQUIRE(ref1.has_value());
+  auto ref2 = journal.append_payload(b);
+  REQUIRE(ref2.has_value());
+  auto read1 =
+      journal.read_payload(*ref1, [](std::string_view) { return true; });
+  REQUIRE(read1.has_value());
+  auto read2 =
+      journal.read_payload(*ref2, [](std::string_view) { return true; });
+  REQUIRE(read2.has_value());
+  CHECK(journal.payload_cache_used() == 2 * 64 * 1024);
+
+  // The editor setter reaches the RUNNING journal (not only journals
+  // opened later): the shrink evicts down to the new bound.
+  editor.set_journal_payload_cache_bytes(64 * 1024);
+  CHECK(journal.payload_cache_used() == 64 * 1024);
+
+  // Growing lifts the cap; the evicted ref returns without eviction.
+  editor.set_journal_payload_cache_bytes(3 * 64 * 1024);
+  auto back1 =
+      journal.read_payload(*ref1, [](std::string_view) { return true; });
+  REQUIRE(back1.has_value());
+  auto back2 =
+      journal.read_payload(*ref2, [](std::string_view) { return true; });
+  REQUIRE(back2.has_value());
+  CHECK(journal.payload_cache_used() == 2 * 64 * 1024);
+}
+
 TEST_CASE("progressive paste: a huge register inserts across frames") {
   const std::string dir =
       otter::test::fresh_temp_dir("otter_progressive_paste");

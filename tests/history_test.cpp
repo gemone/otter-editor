@@ -1340,6 +1340,122 @@ TEST_CASE("payload store: torn tail truncates the valid length") {
   CHECK(again->offset == complete);
 }
 
+TEST_CASE("payload cache: a shrink evicts down to the new bound") {
+  const std::string dir = fresh_temp_dir("otter_cache_shrink");
+  auto store = Payload_store::open(dir);
+  REQUIRE(store.has_value());
+
+  // three 64 KiB payloads, read once each: all land in the LRU (the
+  // default 32 MiB bound holds all three)
+  const std::string bytes(64 * 1024, 'x');
+  std::vector<Payload_ref> refs;
+  for (int i = 0; i < 3; ++i) {
+    auto ref = store->append(bytes);
+    REQUIRE(ref.has_value());
+    store->flush_buffers();
+    auto read = store->read(*ref, [](std::string_view) { return true; });
+    REQUIRE(read.has_value());
+    refs.push_back(*ref);
+  }
+  CHECK(store->cache_used() == 3 * 64 * 1024);
+
+  // Shrink to two entries' worth: the LRU head leaves, the two hot
+  // entries stay.
+  store->set_cache_bytes(2 * 64 * 1024);
+  CHECK(store->cache_used() == 2 * 64 * 1024);
+
+  // A zero bound keeps the single hot entry (the eviction guard stops at
+  // one entry), and reads keep working off the file.
+  store->set_cache_bytes(0);
+  CHECK(store->cache_used() == 64 * 1024);
+  std::string got;
+  auto read = store->read(refs.front(), [&](std::string_view chunk) {
+    got += chunk;
+    return true;
+  });
+  REQUIRE(read.has_value());
+  CHECK(got == bytes);
+  // The re-read's insert re-evicted down to the guard's one entry, and it
+  // is the freshly read one.
+  CHECK(store->cache_used() == 64 * 1024);
+}
+
+TEST_CASE("payload cache: a grow stops a workload that used to evict") {
+  const std::string dir = fresh_temp_dir("otter_cache_grow");
+  auto store = Payload_store::open(dir, 64 * 1024);
+  REQUIRE(store.has_value());
+
+  const std::string first(64 * 1024, 'a');
+  const std::string second(64 * 1024, 'b');
+  auto r1 = store->append(first);
+  REQUIRE(r1.has_value());
+  store->flush_buffers();
+  auto r2 = store->append(second);
+  REQUIRE(r2.has_value());
+  store->flush_buffers();
+
+  // Under the 64 KiB open-time bound each read evicts the other: the
+  // cache never holds both.
+  auto read1 = store->read(*r1, [](std::string_view) { return true; });
+  REQUIRE(read1.has_value());
+  CHECK(store->cache_used() == 64 * 1024);
+  auto read2 = store->read(*r2, [](std::string_view) { return true; });
+  REQUIRE(read2.has_value());
+  // the insert evicted the first payload: one entry left
+  CHECK(store->cache_used() == 64 * 1024);
+
+  // Lift the cap on the live store: the same workload now holds both,
+  // and repeated reads stay hits.
+  store->set_cache_bytes(2 * 64 * 1024);
+  auto read1_again = store->read(*r1, [](std::string_view) { return true; });
+  REQUIRE(read1_again.has_value());
+  auto read2_again = store->read(*r2, [](std::string_view) { return true; });
+  REQUIRE(read2_again.has_value());
+  CHECK(store->cache_used() == 2 * 64 * 1024);
+  for (int i = 0; i < 4; ++i) {
+    CHECK(store->read(*r1, [](std::string_view) { return true; }).has_value());
+    CHECK(store->read(*r2, [](std::string_view) { return true; }).has_value());
+  }
+  CHECK(store->cache_used() == 2 * 64 * 1024);
+}
+
+TEST_CASE("journal payload cache: set_payload_cache_bytes re-bounds a "
+          "running journal") {
+  const std::string dir = fresh_temp_dir("otter_cache_journal");
+  // Open-time bound: 64 KiB, one payload's worth.
+  auto opened = UndoJournal::open(dir, "cache-bound", 64 * 1024);
+  REQUIRE(opened);
+  UndoJournal &journal = **opened;
+
+  // Two 64 KiB spilled texts against the 64 KiB bound: each read evicts
+  // the other.
+  auto ref1 = journal.append_payload(std::string(64 * 1024, 'a'));
+  REQUIRE(ref1.has_value());
+  auto ref2 = journal.append_payload(std::string(64 * 1024, 'b'));
+  REQUIRE(ref2.has_value());
+  auto read1 =
+      journal.read_payload(*ref1, [](std::string_view) { return true; });
+  REQUIRE(read1.has_value());
+  CHECK(journal.payload_cache_used() == 64 * 1024);
+  auto read2 =
+      journal.read_payload(*ref2, [](std::string_view) { return true; });
+  REQUIRE(read2.has_value());
+  CHECK(journal.payload_cache_used() == 64 * 1024);
+
+  // The setter re-bounds the already-open store: the same workload holds
+  // both, and a live shrink squeezes it back down.
+  journal.set_payload_cache_bytes(2 * 64 * 1024);
+  auto read1_again =
+      journal.read_payload(*ref1, [](std::string_view) { return true; });
+  REQUIRE(read1_again.has_value());
+  auto read2_again =
+      journal.read_payload(*ref2, [](std::string_view) { return true; });
+  REQUIRE(read2_again.has_value());
+  CHECK(journal.payload_cache_used() == 2 * 64 * 1024);
+  journal.set_payload_cache_bytes(64 * 1024);
+  CHECK(journal.payload_cache_used() == 64 * 1024);
+}
+
 TEST_CASE("payload refs: large deletes spill to payloads.bin and survive") {
   const std::string dir = fresh_temp_dir("otter_payload_journal");
   const std::string text(64 * 1024, 'z'); // way past the 4 KiB inline cap

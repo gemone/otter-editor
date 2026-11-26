@@ -1204,6 +1204,10 @@ bool App::open_tab(const std::string &path) {
   const bool placeholder = !tab().session.has_path() && !doc_dirty();
   if (!placeholder) {
     park_active_tab();
+    // The outgoing tab's parse survives the swap: switching back to this
+    // tab resumes it instead of reparsing (finish_buffer_swap's close()
+    // would otherwise discard it).
+    syntax_.park(tab().id, tab().doc);
     append_tab();
   }
   tab().session = std::move(session);
@@ -1234,8 +1238,12 @@ void App::finish_buffer_swap(
   t.scroll = {};
   t.editor.reset();
   // the old grammar must not parse the new content while set_text streams
-  // its change events; the extension-selected grammar opens afterwards
+  // its change events; the extension-selected grammar opens afterwards.
+  // The swap is a dying buffer: its parse must not linger in the park cache
+  // either (the same tab id will resume a stale tree of bytes that are no
+  // longer on screen), so the entry goes with it.
   syntax_.close();
+  syntax_.evict(t.id);
   // For a buffer being replaced this is the close side for the outgoing
   // body — the B1 lifecycle, before the bytes are replaced. A brand-new
   // tab's document was never opened, so the pair is a no-op there.
@@ -1351,12 +1359,22 @@ void App::drop_buffer_surfaces() {
 void App::open_syntax_for(Tab &t) {
   // One parse state: reopen for the buffer that is now visible (streamed
   // documents parse only a viewport window, so this stays cheap; heap
-  // documents parse fully here).
+  // documents parse fully here). The close() disposes the OUTGOING buffer's
+  // live parse on paths that never park it (buffer swap, the fresh-tab
+  // rebind); a switch parked it in activate_tab already, so this is a no-op
+  // there.
   syntax_.close();
   if (!t.session.has_path())
     return;
   const auto lang = syntax::language_for_path(t.session.path());
   if (lang.empty())
+    return;
+  // The tab's own park survives switches: resume it when the revision and
+  // the language still match (tree, query, generation and span memoization
+  // ride with the entry). A miss — a background edit bumped the revision,
+  // the extension now selects another grammar, or nothing was parked —
+  // falls through to the cold open below.
+  if (syntax_.resume(t.id, t.doc, lang))
     return;
   if (auto opened = syntax_.open(lang, t.doc); !opened)
     log_.warning("syntax highlighting unavailable: " +
@@ -1400,6 +1418,16 @@ void App::rebind_active_surfaces() {
 void App::activate_tab(std::size_t index) {
   if (index >= tabs_.size())
     return;
+  // Park the OUTGOING tab's parse before the id flips: the cache keys by
+  // tab id, so the move must read the tab that is still active — by its own
+  // slot, NOT through tab(): teardown's neighbour activation arrives while
+  // active_tab_ may already sit past the erase (or on the incoming index),
+  // where tabs_[active_tab_] is a dead or wrong slot. Every closing path
+  // keeps dying buffers out of the cache (teardown evicts and closes the
+  // dying parse first), so a park here only ever captures a live parse of a
+  // surviving tab.
+  if (active_tab_ < tabs_.size() && active_tab_ != index)
+    syntax_.park(tabs_[active_tab_]->id, tabs_[active_tab_]->doc);
   active_tab_ = index;
   rebind_active_surfaces();
   static_cast<void>(resolve_external_change());
@@ -1626,6 +1654,14 @@ bool App::teardown_tab(std::size_t index) {
   // close_document).
   close_document(t.doc);
   const bool was_active = index == active_tab_;
+  // The dying tab's cached parse dies with it. When the active tab is the
+  // one going away, the live parse closes here too: otherwise the engine
+  // would still hold the erased tab's tree when activate_tab parks the
+  // neighbor, and the move would file the DEAD tab's parse under the
+  // neighbor's id.
+  syntax_.evict(t.id);
+  if (index == active_tab_)
+    syntax_.close();
   // A streamed buffer releases its mapping here, so a file an earlier save
   // renamed aside may be removable now (stale ones too).
   tabs_.erase(tabs_.begin() + index);
@@ -1798,6 +1834,10 @@ bool App::any_history_broken() const {
 }
 
 const document::Document &App::tab_document(std::size_t index) const {
+  return tabs_.at(index)->doc;
+}
+
+document::Document &App::tab_document_mutable(std::size_t index) {
   return tabs_.at(index)->doc;
 }
 

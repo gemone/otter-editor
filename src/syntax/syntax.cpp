@@ -24,6 +24,15 @@ namespace {
 // tree-sitter addresses bytes with uint32_t; this is its coordinate ceiling.
 constexpr std::size_t kTsOffsetLimit = 0xFFFFFFFFull;
 
+// Park-cache bounds. A parked entry holds a full tree (in practice a few
+// times the source bytes for C-like grammars), so the cap is on DOCUMENT
+// bytes: 8 MiB per entry, four entries, 16 MiB aggregate — the worst case
+// stays bounded (~160 MiB of tree with adversarial content) while typical
+// code tabs (sub-MiB) cost at most a few tens of MiB.
+constexpr std::size_t kPark_max_doc_bytes = 8 * 1024 * 1024;
+constexpr std::size_t kPark_max_entries = 4;
+constexpr std::size_t kPark_max_total_doc_bytes = 16 * 1024 * 1024;
+
 #ifndef _WIN32
 void *lib_open(const std::filesystem::path &path) {
   return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -184,6 +193,9 @@ Syntax_engine::~Syntax_engine() {
 Result<void> Syntax_engine::open(std::string_view lang,
                                  const document::Document &doc) {
   close();
+  // park() stamps the entry's language from this: resume checks it against
+  // the freshly computed language of the path being opened.
+  open_lang_ = std::string(lang);
   // close() drops the tree and query but keeps the parser for reuse; a new
   // language needs its own parser, so the old one must go first
   if (parser_) {
@@ -234,6 +246,116 @@ void Syntax_engine::close() {
   window_start_byte_ = 0;
   window_end_byte_ = 0;
   ++generation_; // cached spans belonged to the old tree/query
+}
+
+// -- per-Tab park/resume cache ----------------------------------------------
+
+void Syntax_engine::park(std::uint64_t key, const document::Document &doc) {
+  // Only a healthy live parse can park: an engine that cannot highlight
+  // cannot promise anything on resume either.
+  if (!active())
+    return;
+  // A streaming document's window is tied to the viewport that built it; its
+  // resume would serve a window of the wrong bytes. Per-document bound: the
+  // tree of a huge buffer is not worth caching.
+  if (doc.streaming() || doc.byte_length() > kPark_max_doc_bytes)
+    return;
+  // A fallback grammar's dlopen handle is engine-owned and closed by the
+  // next open of a DIFFERENT language; a parked parser would then run freed
+  // code on resume. Built-ins and registry languages live for the process.
+  if (grammar_.from_shared_library())
+    return;
+
+  // Re-parking one key replaces the old entry: a parked tab cannot edit (the
+  // change listener folds only the ACTIVE tab), so the old entry is a peer
+  // snapshot of a live parse, not a stale one.
+  for (auto it = entries_.begin(); it != entries_.end(); ++it)
+    if (it->tab_id == key) {
+      parked_bytes_ -= it->doc_bytes;
+      entries_.erase(it);
+      break;
+    }
+  // Capacity: depth first, then the aggregate document bytes, both evicting
+  // the oldest entry until the newcomer fits.
+  while (!entries_.empty() &&
+         (entries_.size() >= kPark_max_entries ||
+          parked_bytes_ + doc.byte_length() > kPark_max_total_doc_bytes)) {
+    parked_bytes_ -= entries_.front().doc_bytes;
+    entries_.erase(entries_.begin());
+  }
+
+  Parked entry;
+  entry.tab_id = key;
+  entry.revision = doc.revision();
+  entry.lang = open_lang_;
+  // Pointer moves, zero copy: the parse survives the switch wholesale.
+  entry.tree = std::exchange(tree_, nullptr);
+  entry.parser = std::exchange(parser_, nullptr);
+  entry.query = std::exchange(query_, nullptr);
+  entry.query_source = std::move(query_source_);
+  entry.capture_names = std::move(capture_names_);
+  entry.windowed = windowed_;
+  entry.window_valid = window_valid_;
+  entry.window_start_byte = window_start_byte_;
+  entry.window_end_byte = window_end_byte_;
+  entry.generation = generation_;
+  entry.span_gen = span_gen_;
+  entry.span_from = span_from_;
+  entry.span_to = span_to_;
+  entry.doc_bytes = doc.byte_length();
+  entry.span_cache = std::move(span_cache_);
+  parked_bytes_ += entry.doc_bytes;
+  entries_.push_back(std::move(entry));
+}
+
+bool Syntax_engine::resume(std::uint64_t key, const document::Document &doc,
+                           std::string_view lang) {
+  const auto found =
+      std::find_if(entries_.begin(), entries_.end(),
+                   [&key](const Parked &e) { return e.tab_id == key; });
+  if (found == entries_.end())
+    return false;
+  if (found->revision != doc.revision() || found->lang != lang) {
+    // The parked tree would lie about the buffer (an edit landed while the
+    // tab was parked) or speak the wrong grammar (the extension changed) —
+    // the entry is dropped and the caller cold-opens.
+    entries_.erase(found);
+    return false;
+  }
+  // Swap the parse back in: pointer moves, zero copy. The entry leaves the
+  // cache — the live engine owns the state again, and a later park moves it
+  // right back. generation_ rides with the entry, so the span memoization
+  // (generation_ == span_gen_ over the cached range) survives the detour
+  // and a switch-back does not re-run the query.
+  tree_ = std::exchange(found->tree, nullptr);
+  parser_ = std::exchange(found->parser, nullptr);
+  query_ = std::exchange(found->query, nullptr);
+  query_source_ = std::move(found->query_source);
+  capture_names_ = std::move(found->capture_names);
+  windowed_ = found->windowed;
+  window_valid_ = found->window_valid;
+  window_start_byte_ = found->window_start_byte;
+  window_end_byte_ = found->window_end_byte;
+  generation_ = found->generation;
+  span_gen_ = found->span_gen;
+  span_from_ = found->span_from;
+  span_to_ = found->span_to;
+  span_cache_ = std::move(found->span_cache);
+  open_lang_ = found->lang;
+  parked_bytes_ -= found->doc_bytes;
+  entries_.erase(found);
+  return true;
+}
+
+bool Syntax_engine::evict(std::uint64_t key) {
+  const auto found =
+      std::find_if(entries_.begin(), entries_.end(),
+                   [&key](const Parked &e) { return e.tab_id == key; });
+  if (found == entries_.end())
+    return false;
+  parked_bytes_ -= found->doc_bytes;
+  entries_.erase(found);
+  return true;
 }
 
 void Syntax_engine::consume(const document::Change &c,
@@ -320,6 +442,9 @@ void Syntax_engine::consume(const document::Change &c,
 }
 
 TSTree *Syntax_engine::parse(const document::Document &doc, TSTree *old) {
+  // Counts every parse request (open/consume/ensure_window funnel here),
+  // including the fail-closed early return below.
+  ++parse_count_;
   // tree-sitter's byte coordinates are uint32_t, so a whole-document tree
   // over a heap document larger than that would be parsed with wrapped
   // offsets. Fail closed: load() then reports parser_failed and edits delete

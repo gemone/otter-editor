@@ -273,9 +273,23 @@ public:
   // these; the active tab's own accessors above answer for it). A bad
   // index throws: silently answering for tab 0 would hide the caller's bug.
   const document::Document &tab_document(std::size_t index) const;
+  // Mutable form for the park/resume tests: a background tab's edit must
+  // land between park and resume, and no production path does that (cut
+  // mutations land in the cut frame; the watcher adopt resolves after the
+  // switch-in resume), so the test drives the revision bump itself. Same
+  // bad-index contract as the const form.
+  document::Document &tab_document_mutable(std::size_t index);
   bool tab_dirty(std::size_t index) const;
   // A cut streams into the tab's document, or its save is being written.
   bool tab_busy(std::size_t index) const;
+  // Test seams over the single syntax engine: the parse counter proves a
+  // switch-back neither reopens nor folds (parse_count unchanged), and
+  // syntax_spans forwards the live highlight_spans (non-const: the engine's
+  // span memoization mutates).
+  std::uint64_t syntax_parse_count() const { return syntax_.parse_count(); }
+  std::vector<syntax::Span> syntax_spans(std::size_t from, std::size_t to) {
+    return syntax_.highlight_spans(from, to);
+  }
   // The tab's path ("" for an untitled tab), and its caret as a 1-based
   // (line, char_col) pair. The Lua tab-info rows and the tests read these
   // for BACKGROUND tabs; the active tab's own accessors (session_path(),

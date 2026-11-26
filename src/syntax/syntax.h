@@ -70,6 +70,13 @@ public:
 
   const TSLanguage *language() const { return language_; }
 
+  // True when the language was dlopen'd through the engine-owned fallback
+  // handle: opening another language closes that handle, and a parser still
+  // pointing into the closed library would run freed code. Built-ins and
+  // registry languages live for the process, so only this shape blocks
+  // Syntax_engine::park.
+  bool from_shared_library() const { return handle_ != nullptr; }
+
 private:
   void *handle_ = nullptr;
   const TSLanguage *language_ = nullptr;
@@ -105,6 +112,38 @@ public:
     return parser_ != nullptr && (tree_ != nullptr || windowed_);
   }
 
+  // -- per-Tab park/resume cache -------------------------------------------
+  // Move the active parse into the LRU cache keyed by `key` (the App's
+  // Tab::id). No-op when the engine is inactive or `doc` streams — a
+  // streaming document's window state is tied to the viewport that built it,
+  // and a dlopen-fallback grammar must not outlive its library handle. Heap
+  // documents over 8 MiB are refused, and the cache holds at most four
+  // entries within an aggregate 16 MiB of document bytes (oldest evicted
+  // first), so the cache is memory-bounded.
+  void park(std::uint64_t key, const document::Document &doc);
+
+  // Restore the entry parked for `key` when the document's revision and the
+  // language still match: tree, parser, query, query source, capture names,
+  // generation and span memoization swap back in as pointer moves (zero
+  // copy), so a switch-back neither reparses nor re-runs the query. False —
+  // and the entry dropped — when the key is unknown, the revision moved (a
+  // background edit landed while the tab was parked: the parked tree would
+  // lie about the buffer) or the language changed (the parked tree speaks a
+  // different grammar than the extension now selects).
+  [[nodiscard]] bool resume(std::uint64_t key, const document::Document &doc,
+                            std::string_view lang);
+
+  // Drop the entry parked for `key`; false when there was none (the dying
+  // buffer's tree must not survive its tab).
+  bool evict(std::uint64_t key);
+
+  // Full parse invocations since construction (open, consume and
+  // ensure_window funnel through parse(); the test seam reads the counter).
+  [[nodiscard]] std::uint64_t parse_count() const { return parse_count_; }
+
+  // Entries currently parked.
+  [[nodiscard]] std::size_t cached() const { return entries_.size(); }
+
   // Fold one document change into the tree: ts_tree_edit + reparse.
   void consume(const document::Change &change, const document::Document &doc);
 
@@ -129,6 +168,94 @@ private:
   TSTree *parse(const document::Document &doc, TSTree *old);
   void rebuild_span_cache(std::size_t from, std::size_t to);
 
+  // One parked parse: the live engine's state moved out wholesale when its
+  // tab switched away. No cursor — the engine's single cursor_ is reused
+  // across trees (rebuild_span_cache rebinds it per exec), and the language
+  // rides in the parser, so the grammar need not move.
+  struct Parked {
+    std::uint64_t tab_id = 0;
+    std::uint64_t revision = 0;
+    std::string lang;
+    TSTree *tree = nullptr;
+    TSParser *parser = nullptr;
+    TSQuery *query = nullptr;
+    // must outlive `query` (the pattern source the query indexes into)
+    std::string query_source;
+    // capture names are query-owned and live as long as `query`
+    std::vector<std::string_view> capture_names;
+    bool windowed = false;
+    bool window_valid = false;
+    std::size_t window_start_byte = 0;
+    std::size_t window_end_byte = 0;
+    std::size_t generation = 0;
+    std::size_t span_gen = 0;
+    std::size_t span_from = 0;
+    std::size_t span_to = 0;
+    std::size_t doc_bytes = 0; // for the aggregate-bytes eviction cap
+    std::vector<Span> span_cache;
+
+    Parked() = default;
+    // The tree/parser/query are owned: free them on the way out (eviction,
+    // a failed resume, the engine's dtor), and hand them over pointer-null
+    // on the way in/out so the live engine and the entry never share one.
+    void free_state() {
+      if (tree)
+        ts_tree_delete(tree);
+      if (parser)
+        ts_parser_delete(parser);
+      if (query)
+        ts_query_delete(query);
+    }
+    ~Parked() { free_state(); }
+    Parked(const Parked &) = delete;
+    Parked &operator=(const Parked &) = delete;
+    Parked(Parked &&other) noexcept
+        : tab_id(other.tab_id), revision(other.revision),
+          lang(std::move(other.lang)), tree(std::exchange(other.tree, nullptr)),
+          parser(std::exchange(other.parser, nullptr)),
+          query(std::exchange(other.query, nullptr)),
+          query_source(std::move(other.query_source)),
+          capture_names(std::move(other.capture_names)),
+          windowed(other.windowed), window_valid(other.window_valid),
+          window_start_byte(other.window_start_byte),
+          window_end_byte(other.window_end_byte), generation(other.generation),
+          span_gen(other.span_gen), span_from(other.span_from),
+          span_to(other.span_to), doc_bytes(other.doc_bytes),
+          span_cache(std::move(other.span_cache)) {}
+    Parked &operator=(Parked &&other) noexcept {
+      if (this != &other) {
+        // the target may own a still-live entry: free it before the
+        // overwrite (vector::erase moves through the tail this way)
+        free_state();
+        tab_id = other.tab_id;
+        revision = other.revision;
+        lang = std::move(other.lang);
+        tree = std::exchange(other.tree, nullptr);
+        parser = std::exchange(other.parser, nullptr);
+        query = std::exchange(other.query, nullptr);
+        query_source = std::move(other.query_source);
+        capture_names = std::move(other.capture_names);
+        windowed = other.windowed;
+        window_valid = other.window_valid;
+        window_start_byte = other.window_start_byte;
+        window_end_byte = other.window_end_byte;
+        generation = other.generation;
+        span_gen = other.span_gen;
+        span_from = other.span_from;
+        span_to = other.span_to;
+        doc_bytes = other.doc_bytes;
+        span_cache = std::move(other.span_cache);
+      }
+      return *this;
+    }
+  };
+
+  // LRU: back = newest (park appends, the depth cap pops the front).
+  std::vector<Parked> entries_;
+  std::size_t parked_bytes_ = 0; // sum of entries_ doc_bytes
+  // The language of the active parse (park stamps it into the entry).
+  std::string open_lang_;
+  std::uint64_t parse_count_ = 0;
   Grammar grammar_;
   TSParser *parser_ = nullptr;
   TSTree *tree_ = nullptr;

@@ -8188,3 +8188,145 @@ TEST_CASE("app: G on the user's file after gg (scan warmth)") {
           (int)app.document().line_index_complete());
   CHECK(app.editor().cursor().line() > 0);
 }
+
+// -- per-Tab syntax park/resume ----------------------------------------------
+
+namespace {
+
+// The headless app suites ship no runtime/queries tree (only test_syntax
+// does), so these cases plant a one-capture query and point the engine's
+// OTTER_RUNTIME_DIR search root at it: highlight_spans then answers through
+// the real query-loading path end to end.
+void plant_c_query() {
+  const std::string root = otter::test::fresh_temp_dir("otter_park_runtime");
+  std::filesystem::create_directories(root + "/runtime/queries/c");
+  {
+    std::ofstream out(root + "/runtime/queries/c/highlights.scm");
+    out << "(identifier) @keyword\n";
+  }
+  otter::test::set_env_var("OTTER_RUNTIME_DIR", root.c_str());
+}
+
+// Element-wise compare of OWNED span snapshots (Span.scope is a view into
+// query-owned memory that a later cold open frees, so comparisons snapshot
+// the scopes as strings before any switch churns the engine).
+struct Owned_span {
+  std::size_t start_byte = 0;
+  std::size_t end_byte = 0;
+  std::string scope;
+};
+
+std::vector<Owned_span>
+snapshot_spans(const std::vector<otter::syntax::Span> &spans) {
+  std::vector<Owned_span> out;
+  out.reserve(spans.size());
+  for (const auto &sp : spans)
+    out.push_back(
+        Owned_span{sp.start_byte, sp.end_byte, std::string(sp.scope)});
+  return out;
+}
+
+bool spans_equal(const std::vector<Owned_span> &a,
+                 const std::vector<Owned_span> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (a[i].start_byte != b[i].start_byte || a[i].end_byte != b[i].end_byte ||
+        a[i].scope != b[i].scope)
+      return false;
+  return true;
+}
+
+} // namespace
+
+TEST_CASE("tab switches park and resume the syntax parse") {
+  REQUIRE(g_dummy_env);
+  plant_c_query();
+  const std::string path_a = otter::test::write_file(
+      "otter_park_a.c", "int first(int argc) {\n"
+                        "  const char *msg = \"hello\";\n"
+                        "  return argc;\n"
+                        "}\n");
+  const std::string path_b =
+      otter::test::write_file("otter_park_b.c", "int second(int argv) {\n"
+                                                "  int local = argv;\n"
+                                                "  return local;\n"
+                                                "}\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path_a));
+  // Snapshots at capture time: Span.scope points into the query of THAT
+  // open, which a later switch/cold-open frees.
+  const auto spans_a =
+      snapshot_spans(app.syntax_spans(0, app.document().byte_length()));
+  REQUIRE(!spans_a.empty());
+  const std::uint64_t parses_a = app.syntax_parse_count();
+  REQUIRE(parses_a == 1); // the fresh app parsed exactly once (A's open)
+
+  REQUIRE(app.load_file(path_b)); // a new tab; B cold-opens, A parks beside it
+  CHECK(app.tab_count() == 2);
+  CHECK(app.syntax_parse_count() == parses_a + 1);
+
+  const auto spans_b =
+      snapshot_spans(app.syntax_spans(0, app.document().byte_length()));
+  REQUIRE(!spans_b.empty());
+
+  // First switch back: opening B parked A, so this leg RESUMES A's parse —
+  // zero parses, identical spans (the park-on-open flow).
+  REQUIRE(app.switch_tab(0));
+  CHECK(app.syntax_parse_count() == parses_a + 1);
+  const auto spans_a2 =
+      snapshot_spans(app.syntax_spans(0, app.document().byte_length()));
+  CHECK(spans_equal(spans_a2, spans_a));
+
+  // Steady state: every switch parks the outgoing parse and resumes the
+  // incoming one — no parse ever again; only A's and B's opens exist.
+  REQUIRE(app.switch_tab(1));
+  CHECK(app.syntax_parse_count() == parses_a + 1);
+  const auto spans_b2 =
+      snapshot_spans(app.syntax_spans(0, app.document().byte_length()));
+  CHECK(spans_equal(spans_b2, spans_b));
+  REQUIRE(app.switch_tab(0));
+  CHECK(app.syntax_parse_count() == parses_a + 1);
+  const auto spans_a3 =
+      snapshot_spans(app.syntax_spans(0, app.document().byte_length()));
+  CHECK(spans_equal(spans_a3, spans_a));
+}
+
+TEST_CASE("an edit landing on a parked tab cold-reparses exactly once") {
+  REQUIRE(g_dummy_env);
+  plant_c_query();
+  // Deviation from the plan's driver: a cut's mutation lands in the cut
+  // frame and the watcher adopt resolves after the switch-in resume, so no
+  // production path edits a parked buffer between park and resume. The test
+  // drives the same change-listener path a background completion uses via
+  // the mutable tab seam.
+  const std::string path_a = otter::test::write_file(
+      "otter_park_edit_a.c", "int first(int argc) {\n"
+                             "  const char *msg = \"hello\";\n"
+                             "  return argc;\n"
+                             "}\n");
+  const std::string path_b =
+      otter::test::write_file("otter_park_edit_b.c", "int second(int argv) {\n"
+                                                     "  int local = argv;\n"
+                                                     "  return local;\n"
+                                                     "}\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path_a));
+  REQUIRE(app.load_file(path_b)); // B active
+  REQUIRE(app.switch_tab(0));     // A active (cold: A was closed unparked)
+  REQUIRE(app.switch_tab(1));     // B active again; A's parse is parked now
+  const std::uint64_t parses_parked = app.syntax_parse_count();
+
+  // A background edit lands on the PARKED tab: the revision bumps while the
+  // entry holds the pre-edit tree, so resume must drop it.
+  app.tab_document_mutable(0).insert(0, "/* parked edit */\n");
+
+  REQUIRE(app.switch_tab(0)); // resume misses -> exactly one cold re-parse
+  CHECK(app.syntax_parse_count() == parses_parked + 1);
+  const auto spans = app.syntax_spans(0, app.document().byte_length());
+  CHECK(!spans.empty());
+}

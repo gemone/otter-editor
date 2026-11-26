@@ -543,3 +543,174 @@ TEST_CASE("big json file highlights the viewport window") {
   CHECK(saw_number);
   CHECK(engine.highlight_spans(end + 100000, end + 200000).empty());
 }
+
+// -- per-Tab park/resume cache ----------------------------------------------
+
+namespace {
+
+// Element-wise Span compare (Span has no operator==; the scope is a
+// query-owned view, so compare the bytes — not the pointer).
+bool spans_equal(const std::vector<otter::syntax::Span> &a,
+                 const std::vector<otter::syntax::Span> &b) {
+  if (a.size() != b.size())
+    return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (a[i].start_byte != b[i].start_byte || a[i].end_byte != b[i].end_byte ||
+        a[i].scope != b[i].scope)
+      return false;
+  return true;
+}
+
+// A document body of exactly `mib` MiB (code lines plus a space tail) for
+// the park cache's size-bound cases.
+std::string exact_mib(std::size_t mib) {
+  const std::size_t total = mib * 1024 * 1024;
+  std::string text;
+  while (text.size() + 64 < total)
+    text += "int v = 0;\n";
+  text.append(total - text.size(), ' ');
+  return text;
+}
+
+} // namespace
+
+TEST_CASE("park/resume round-trip preserves spans without reparsing") {
+  Document doc;
+  doc.insert(0, kCSource);
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+  const auto before = engine.highlight_spans(0, doc.byte_length());
+  REQUIRE(!before.empty());
+  const auto parses = engine.parse_count();
+
+  engine.park(1, doc);
+  CHECK_FALSE(engine.active());
+  CHECK(engine.cached() == 1);
+  CHECK(engine.resume(1, doc, "c"));
+  CHECK(engine.active());
+  const auto after = engine.highlight_spans(0, doc.byte_length());
+  CHECK(spans_equal(after, before));
+  CHECK(engine.parse_count() == parses);
+  // The restored entry's memoized range is re-servable: a second identical
+  // request must serve from the restored cache (same generation, same
+  // cached range), not rebuild.
+  CHECK(spans_equal(engine.highlight_spans(0, doc.byte_length()), before));
+}
+
+TEST_CASE("resume drops the entry on a language mismatch") {
+  Document doc;
+  doc.insert(0, kCSource);
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+  engine.park(7, doc);
+  CHECK_FALSE(engine.resume(7, doc, "json"));
+  CHECK(engine.cached() == 0);
+}
+
+TEST_CASE("resume drops the entry when the document changed while parked") {
+  Document doc;
+  doc.insert(0, kCSource);
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+  engine.park(3, doc);
+  doc.insert(0, "int bumped = 0;\n"); // the parked tree no longer matches
+  CHECK_FALSE(engine.resume(3, doc, "c"));
+  CHECK(engine.cached() == 0);
+}
+
+TEST_CASE("park skips streaming documents") {
+  std::string text;
+  for (int i = 0; i < 20000; ++i) {
+    text += "int value_";
+    text += std::to_string(i);
+    text += " = ";
+    text += std::to_string(i);
+    text += ";\n";
+  }
+  auto blob = otter::test::make_blob("otter_syntax_park_stream.c", text);
+  Document doc;
+  doc.open_mapped(blob.file, 4096);
+  REQUIRE(doc.streaming());
+
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+  engine.ensure_window(0, 2000, doc);
+  REQUIRE(engine.active());
+
+  engine.park(9, doc);
+  CHECK(engine.cached() == 0);
+  CHECK_FALSE(engine.resume(9, doc, "c"));
+  CHECK(engine.active()); // the refused park left the live state alone
+}
+
+TEST_CASE("the park cache evicts by LRU depth and by aggregate doc bytes") {
+  // Five sub-MiB tabs: depth 4 evicts the oldest (key 1) at the fifth park;
+  // keys 2..5 survive, key 2 as the oldest survivor.
+  std::vector<Document> docs(5);
+  for (auto &d : docs)
+    d.insert(0, kCSource);
+  Syntax_engine engine;
+  for (std::size_t i = 0; i < docs.size(); ++i) {
+    REQUIRE(engine.open("c", docs[i]));
+    engine.park(i + 1, docs[i]);
+  }
+  CHECK(engine.cached() == 4);
+  CHECK_FALSE(engine.resume(1, docs[0], "c"));
+  CHECK(engine.resume(2, docs[1], "c"));
+  engine.park(2, docs[1]); // back into the cache to keep the LRU shape
+
+  // Aggregate cap: two 8 MiB entries + a third = 24 MiB > 16 MiB, so the
+  // first of the big entries is evicted while the later ones survive.
+  std::vector<Document> big(3);
+  for (auto &d : big)
+    d.insert(0, exact_mib(8));
+  for (std::size_t i = 0; i < big.size(); ++i) {
+    REQUIRE(engine.open("c", big[i]));
+    engine.park(10 + i, big[i]);
+  }
+  CHECK(engine.cached() == 2); // 16 MiB aggregate exactly
+  CHECK_FALSE(engine.resume(10, big[0], "c"));
+  CHECK(engine.resume(12, big[2], "c"));
+
+  // Per-document bound: a 9 MiB heap doc never parks (the two 9 MiB parks of
+  // the spec example are refused at park, not evicted by the aggregate cap).
+  Document huge;
+  huge.insert(0, exact_mib(9));
+  REQUIRE(engine.open("c", huge));
+  engine.park(42, huge);
+  CHECK(engine.cached() == 1);
+}
+
+TEST_CASE("evict drops a parked entry and park needs an active engine") {
+  Document doc;
+  doc.insert(0, kCSource);
+  Syntax_engine engine;
+  CHECK(engine.parse_count() == 0);
+  REQUIRE(engine.open("c", doc));
+  engine.park(5, doc);
+  CHECK(engine.cached() == 1);
+  CHECK(engine.evict(5));
+  CHECK(engine.cached() == 0);
+  CHECK_FALSE(engine.evict(5)); // nothing left to drop
+  engine.park(6, doc);          // inactive engine: refused
+  CHECK(engine.cached() == 0);
+  CHECK_FALSE(engine.resume(6, doc, "c"));
+}
+
+TEST_CASE("resumed state folds later edits normally") {
+  Document doc;
+  doc.insert(0, kCSource);
+  Syntax_engine engine;
+  REQUIRE(engine.open("c", doc));
+  doc.set_change_listener([&engine, &doc](const otter::document::Change &c) {
+    engine.consume(c, doc);
+  });
+  engine.park(4, doc);
+  CHECK(engine.resume(4, doc, "c"));
+  doc.insert(0, "static int counter = 7;\n");
+  CHECK(engine.active());
+  const auto [start, end] = engine.root_range();
+  CHECK(start == 0);
+  CHECK(end == doc.byte_length());
+  CHECK(!engine.highlight_spans(0, doc.byte_length()).empty());
+}

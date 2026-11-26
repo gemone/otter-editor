@@ -87,6 +87,12 @@ std::optional<std::string> env_var(const char *name);
 // cannot report it (the caller then falls back to the cwd).
 std::filesystem::path executable_dir();
 
+// The install-time resource root (asset-ownership B): OTTER_RESOURCE_DIR
+// when set, else the EMPTY path — the caller falls back to the
+// executable directory itself (mirrors resolve_dir without any home
+// fallback; parse-only, never throws).
+std::filesystem::path resource_dir();
+
 // Identity of a file for the undo journal's cheap anchor check: size,
 // modification time in Unix nanoseconds, and an opaque id (device+inode on
 // POSIX, volume+file index on Windows). Values are only ever compared with

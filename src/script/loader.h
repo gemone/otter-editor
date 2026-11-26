@@ -46,6 +46,19 @@ struct Plugin_triggers {
   std::vector<std::string> keys;
 };
 
+// A plugin directory's optional manifest.json (asset-ownership B). Every
+// field is optional except the name; the manifest file itself is optional
+// — a bare <name>/init.lua keeps working.
+struct Plugin_manifest {
+  // Required, [A-Za-z0-9_-]+, and MUST equal the containing directory's
+  // name (the directory is the identity; the manifest cannot rename it).
+  std::string name;
+  std::string version;
+  std::string description;
+  // Relative to the plugin directory; must stay inside it.
+  std::string entry = "init.lua";
+};
+
 // One discovered plugin awaiting its trigger.
 struct Pending_plugin {
   std::string name;
@@ -81,8 +94,9 @@ public:
   // shipped default keymap — then the plugins/ scan (eager entries drain
   // in priority order; lazy entries wait). `builtin_dir` is the
   // executable directory whose builtin/ subtree holds the shipped assets
-  // ("" resolves them relative to the working directory and stays quiet
-  // about missing ones); it is remembered for reload(). Reads
+  // ("" resolves them relative to the working directory; missing-asset
+  // quietness there is governed by warn_missing_asset — silent only when
+  // BOTH roots are empty); it is remembered for reload(). Reads
   // OTTER_NO_PLUGIN / OTTER_NO_CONFIG (the test escapes) and
   // OTTER_CONFIG (an explicit init.lua path) itself.
   void load_all(const std::string &builtin_dir);
@@ -165,20 +179,37 @@ private:
   // The init.lua fallback (ruling 1): the shipped Lua twin of the C++
   // default keymap, loaded once right after a FAILED init.lua. Gated by
   // OTTER_NO_PLUGIN like every built-in asset; a missing file is quiet
-  // only when builtin_dir_ is empty (the rollback already restored the
-  // C++ defaults there).
+  // only when BOTH roots are empty (the rollback already restored the
+  // C++ defaults there — see warn_missing_asset).
   void load_default_keymap();
   // <builtin_dir>/builtin/<relative>, or builtin/<relative> relative to
-  // the working directory when builtin_dir_ is empty.
+  // the working directory when builtin_dir_ is empty. OTTER_RESOURCE_DIR
+  // (asset-ownership B) replaces both when set: the installed
+  // share/otter/builtin tree is the read location — the env-rooted path
+  // comes back on hit AND miss (the missing-asset warning names the
+  // install location); only without the env root does the exe-dir copy
+  // serve.
   [[nodiscard]] std::filesystem::path
   builtin_asset(std::string_view relative) const;
-  // One warning for an asset expected under an explicit root; silent for
-  // the empty root (a barebones binary, where the C++ defaults are the
-  // intended behavior).
+  // One warning for an asset expected under an explicit root; silent only
+  // when BOTH roots are empty (a barebones binary, where the C++ defaults
+  // are the intended behavior) — the env resource root counts as explicit.
   void warn_missing_asset(const std::filesystem::path &asset) const;
-  // Scan plugins_dir(): *.lua files and */init.lua directories, name =
-  // file stem / directory name. Appends pending entries.
+  // Scan the plugin roots (asset-ownership B): the built-in root
+  // (<resource_root>/plugins) probes first, the user's <config_dir>/plugins
+  // second — same name twice, the user's probe replaces the built-in's
+  // pending entry. The gates are per root: OTTER_NO_PLUGIN closes the
+  // built-in pass alone, OTTER_NO_CONFIG the user pass alone; identical
+  // roots (config_dir == the executable dir) scan once, under both
+  // gates. Appends pending entries; eager ones also queue.
   void scan_plugins();
+
+  // The install-time resource root (asset-ownership B): OTTER_RESOURCE_DIR
+  // when set, else the executable directory (builtin_dir_). The built-in
+  // plugins and the shipped queries live at the root's level.
+  [[nodiscard]] std::filesystem::path resource_root() const;
+  // <resource_root>/plugins: the shipped (built-in) plugins' scan root.
+  [[nodiscard]] std::filesystem::path builtin_plugins_dir() const;
 
   // -- loading -----------------------------------------------------------
   // Probe one plugin file in its fresh environment: records define

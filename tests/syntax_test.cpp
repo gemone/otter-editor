@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include "document/document.h"
+#include "env_helper.h"
 #include "mapped_blob.h"
 #include "syntax/syntax.h"
 
@@ -284,6 +285,56 @@ TEST_CASE("language_for_path maps extensions") {
   CHECK(language_for_path("a.go") == "go");
   CHECK(language_for_path("a.txt") == "");
   CHECK(language_for_path("noext") == "");
+}
+
+// Asset-ownership B: the install-time query root. OTTER_RESOURCE_DIR
+// points at the installed share/otter layout (queries/<lang>/, no
+// runtime/ segment); it beats the executable's runtime/queries tree but
+// not the OTTER_RUNTIME_DIR dev escape.
+TEST_CASE("OTTER_RESOURCE_DIR queries beat the executable's "
+          "runtime/queries") {
+  // The resource root's query is minimal on purpose: with only
+  // identifiers captured as keywords, ANY non-keyword scope in the
+  // spans proves the shipped runtime/queries tree answered instead.
+  const std::string res = otter::test::fresh_temp_dir("otter_resource_queries");
+  const std::string dir = res + "/queries/c";
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream out(dir + "/highlights.scm", std::ios::binary);
+    out << "(identifier) @keyword\n";
+  }
+  otter::test::set_env_var("OTTER_RESOURCE_DIR", res.c_str());
+  {
+    Document doc;
+    doc.insert(0, kCSource);
+    Syntax_engine engine;
+    REQUIRE(engine.open("c", doc));
+    const auto spans = engine.highlight_spans(0, doc.byte_length());
+    REQUIRE(!spans.empty());
+    bool saw_comment_or_string = false;
+    for (const auto &sp : spans)
+      if (sp.scope.find("comment") != std::string_view::npos ||
+          sp.scope.find("string") != std::string_view::npos)
+        saw_comment_or_string = true;
+    CHECK_FALSE(saw_comment_or_string);
+  }
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+
+  // Unset keeps the current lookup: the executable's runtime/queries
+  // tree answers again (its C query colors comments).
+  {
+    Document doc;
+    doc.insert(0, kCSource);
+    Syntax_engine engine;
+    REQUIRE(engine.open("c", doc));
+    const auto spans = engine.highlight_spans(0, doc.byte_length());
+    REQUIRE(!spans.empty());
+    bool saw_comment = false;
+    for (const auto &sp : spans)
+      if (sp.scope.find("comment") != std::string_view::npos)
+        saw_comment = true;
+    CHECK(saw_comment);
+  }
 }
 
 TEST_CASE("streamed documents parse only the viewport window") {

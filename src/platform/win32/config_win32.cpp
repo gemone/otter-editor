@@ -114,4 +114,15 @@ std::filesystem::path cache_dir() {
   return resolve_dir("OTTER_CACHE_DIR", "LOCALAPPDATA", "otter/cache");
 }
 
+// OTTER_RESOURCE_DIR as UTF-8 converted to a path; unset and empty both
+// give the empty path (the caller falls back to the executable
+// directory). Canonicalized like every other env dir (resolve_dir
+// without the well-known-base fallback).
+std::filesystem::path resource_dir() {
+  const std::string custom = env_utf8("OTTER_RESOURCE_DIR");
+  if (custom.empty())
+    return {};
+  return canon_or_same(custom);
+}
+
 } // namespace otter::platform

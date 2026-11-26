@@ -19,11 +19,31 @@ target("otter")
         add_defines("SDL_MAIN_HANDLED")
     end
 
+    -- The install layout names the consumer (docs/assets.md): four
+    -- INDEPENDENT groups — merging them would hide that queries,
+    -- types, builtin and plugins each have their own loader. `rootdir`
+    -- anchors the relative path so subdirs survive (queries/<lang>/,
+    -- builtin/modes/); without it xmake installs the matched files flat.
+    add_installfiles("$(projectdir)/src/syntax/queries/**",
+                     {rootdir = "$(projectdir)/src/syntax/queries",
+                      prefixdir = "share/otter/queries"})
+    add_installfiles("$(projectdir)/src/script/lua-types/*.lua",
+                     {prefixdir = "share/otter/types"})
+    add_installfiles("$(projectdir)/src/script/builtin/**",
+                     {rootdir = "$(projectdir)/src/script/builtin",
+                      prefixdir = "share/otter/builtin"})
+    add_installfiles("$(projectdir)/src/script/plugins/**",
+                     {rootdir = "$(projectdir)/src/script/plugins",
+                      prefixdir = "share/otter/plugins"})
+
     -- Ship assets next to the executable so the binary stays relocatable.
     after_build(function (target)
         local modules = {rootdir = path.join(os.projectdir(), "xmake", "modules")}
         import("fonts", modules).ship_font(target)
         import("grammars", modules).ship_grammars(target)
+        -- The built-in plugins (asset-ownership B): copied next to the
+        -- binary the same way builtin/ is.
+        import("script_assets", modules).ship_plugins(target)
 
         -- Windows loads SDL3.dll next to the executable. System-provided
         -- packages have no install dir, so skip the copy when it isn't there.

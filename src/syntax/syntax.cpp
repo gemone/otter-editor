@@ -47,12 +47,9 @@ void *lib_sym(void *, const char *) { return nullptr; }
 void lib_close(void *) {}
 #endif
 
-// Search roots shared by the query and grammar-library lookups: an env-var
-// override, the executable's directory, then the working directory.
-std::vector<std::filesystem::path> candidate_roots(const char *env_name) {
-  std::vector<std::filesystem::path> roots;
-  if (auto env = platform::env_var(env_name))
-    roots.emplace_back(*env);
+// The tail every runtime lookup shares: the executable's directory, then
+// the working directory (a deleted cwd keeps the exe root serving).
+void push_runtime_tails(std::vector<std::filesystem::path> &roots) {
   if (auto exe_dir = platform::executable_dir(); !exe_dir.empty())
     roots.push_back(std::move(exe_dir));
   // a deleted cwd makes current_path throw; the other roots still serve
@@ -60,11 +57,44 @@ std::vector<std::filesystem::path> candidate_roots(const char *env_name) {
   const auto cwd = std::filesystem::current_path(cwd_ec);
   if (!cwd_ec)
     roots.push_back(cwd);
+}
+
+// Search roots for the grammar-library lookup: an env-var override, then
+// the shared tail. (The query lookup spells its own head — the resource
+// root sits between the env escape and this tail.)
+std::vector<std::filesystem::path> candidate_roots(const char *env_name) {
+  std::vector<std::filesystem::path> roots;
+  if (auto env = platform::env_var(env_name))
+    roots.emplace_back(*env);
+  push_runtime_tails(roots);
   return roots;
 }
 
 std::optional<std::filesystem::path> find_runtime_query(std::string_view lang) {
-  for (const auto &root : candidate_roots("OTTER_RUNTIME_DIR")) {
+  // 1. The OTTER_RUNTIME_DIR dev escape redirects the whole lookup
+  //    (dev tooling points it at a repo runtime checkout; it wins when
+  //    the file exists — a miss falls through to the roots below).
+  if (auto env = platform::env_var("OTTER_RUNTIME_DIR")) {
+    const auto f = std::filesystem::path(*env) / "runtime" / "queries" / lang /
+                   "highlights.scm";
+    if (std::filesystem::exists(f))
+      return f;
+  }
+  // 2. The install-time resource root (asset-ownership B): an installed
+  //    layout keeps queries/ at the resource root, NOT under runtime/.
+  //    Consulted only when OTTER_RESOURCE_DIR set — a dev tree falls
+  //    through to the runtime/queries search below.
+  if (const auto root = platform::resource_dir(); !root.empty()) {
+    const auto f = root / "queries" / lang / "highlights.scm";
+    if (std::filesystem::exists(f))
+      return f;
+  }
+  // 3. The executable's directory, then the working directory — the
+  //    same tail candidate_roots appends (the env head is the escape
+  //    handled in step 1, so it is not repeated here).
+  std::vector<std::filesystem::path> roots;
+  push_runtime_tails(roots);
+  for (const auto &root : roots) {
     const auto f = root / "runtime" / "queries" / lang / "highlights.scm";
     if (std::filesystem::exists(f))
       return f;

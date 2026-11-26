@@ -597,9 +597,17 @@ App::App() {
   // executable: the same "cannot start" warning as the other built-ins.
   // Missing otter.lua: register plain and say so once — the server still
   // works, just without the otter.* completions.
-  if (!builtin_base_.empty()) {
-    const std::filesystem::path types_dir =
-        std::filesystem::path(builtin_base_) / "types";
+  // The types dir resolves like the loader's builtin_asset: the install
+  // root (<OTTER_RESOURCE_DIR>/types) is the read location even when the
+  // SDL base path failed (builtin_base_ empty) — the exe-dir types/
+  // serves only without the env root, and a miss keeps the env-rooted
+  // path so the warning names the install location.
+  std::filesystem::path types_dir;
+  if (const auto root = platform::resource_dir(); !root.empty())
+    types_dir = root / "types";
+  else if (!builtin_base_.empty())
+    types_dir = std::filesystem::path(builtin_base_) / "types";
+  if (!types_dir.empty()) {
     std::error_code ec;
     if (std::filesystem::exists(types_dir / "otter.lua", ec)) {
       const std::string types = types_dir.generic_string();

@@ -35,3 +35,25 @@ function ship_types(target)
         "    workspace = { library = { './' } },\n" ..
         "}\n")
 end
+
+-- The shipped plugins (asset-ownership B): src/script/plugins/* ->
+-- <targetdir>/plugins/. The directory is optional in a fresh checkout
+-- (.gitkeep keeps it in git), so a missing src dir never fails the
+-- build. The os.filedirs() gate is kept as cheap defense in depth, but
+-- today it never trips: os.filedirs matches the tracked .gitkeep too,
+-- so the copy runs and harmlessly ships it (os.cp on an empty glob does
+-- NOT raise; os.files would match only plain files while a plugins/
+-- entry is a DIRECTORY).
+function ship_plugins(target)
+    local src = path.join(os.projectdir(), "src", "script", "plugins")
+    if not os.isdir(src) then
+        return
+    end
+    local entries = os.filedirs(path.join(src, "*"))
+    if entries == nil or #entries == 0 then
+        return
+    end
+    local dest = path.join(target:targetdir(), "plugins")
+    os.mkdir(dest)
+    os.cp(path.join(src, "*"), dest)
+end

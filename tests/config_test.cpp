@@ -1032,6 +1032,183 @@ TEST_CASE("load_all tolerates a root without built-in assets") {
   CHECK(bound_command(app, "ctrl-/") == "undo");
 }
 
+// -- asset-ownership B: the plugin manifest and the two-root scan ----------
+// The manifest is optional (a bare <name>/init.lua keeps working); an
+// invalid one skips only its plugin, pre-probe, with one warning. The
+// built-in root (<resource_root>/plugins) probes before the user's;
+// OTTER_RESOURCE_DIR moves the built-in root. Cases that exercise the
+// built-in root flip OTTER_NO_PLUGIN off and restore the fixture
+// default afterward; OTTER_RESOURCE_DIR is set/unset symmetrically.
+
+TEST_CASE("a bare plugin directory (no manifest) loads its init.lua") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string dir =
+      (std::filesystem::path(fx.dir) / "plugins" / "dropin").string();
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream out(dir + "/init.lua", std::ios::binary);
+    out << "otter.config.set('dropin_v1', true)\n";
+  }
+
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->loader()->is_loaded("dropin"));
+  CHECK(app.script()->config().has("dropin_v1"));
+}
+
+TEST_CASE("a manifest entry override loads <dir>/<entry>") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string dir =
+      (std::filesystem::path(fx.dir) / "plugins" / "entry_demo").string();
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream out(dir + "/manifest.json", std::ios::binary);
+    out << R"json({"name": "entry_demo", "version": "1.0",
+                    "description": "entry override demo", "entry": "main.lua"})json";
+  }
+  {
+    std::ofstream out(dir + "/main.lua", std::ios::binary);
+    out << "otter.config.set('entry_v1', true)\n";
+  }
+
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->loader()->is_loaded("entry_demo"));
+  CHECK(app.script()->config().has("entry_v1"));
+}
+
+TEST_CASE("invalid manifests skip only their plugin; a sibling still loads") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+
+  // Five plugin directories: four invalid manifests + one valid sibling.
+  // Each invalid one also ships an init.lua (its marker key proves the
+  // file never ran — the skip happened before any probe).
+  const auto make_plugin = [&](const char *name, const char *manifest) {
+    const std::string dir = plugins + "/" + name;
+    std::filesystem::create_directories(dir);
+    {
+      std::ofstream out(dir + "/manifest.json", std::ios::binary);
+      out << manifest;
+    }
+    {
+      std::ofstream out(dir + "/init.lua", std::ios::binary);
+      out << "otter.config.set('" + std::string(name) + "_ran', true)\n";
+    }
+  };
+
+  make_plugin("bad_json", "{oops");
+  make_plugin("wrong_type", "{\"name\": 42}");
+  make_plugin("name_mismatch", R"json({"name": "elsewhere"})json");
+  make_plugin("escape",
+              R"json({"name": "escape", "entry": "../../payload.lua"})json");
+  make_plugin("good", R"json({"name": "good", "version": "2.1"})json");
+  // An invalid manifest with NO loadable entry (init.lua removed): inert
+  // either way, but the scan must still warn and skip it cleanly.
+  make_plugin("inert_bad", "{\"name\": 42}");
+  std::filesystem::remove(plugins + "/inert_bad/init.lua");
+  // The escape target really exists: only the entry validation stops it.
+  {
+    std::ofstream out((std::filesystem::path(fx.dir) / "payload.lua").string(),
+                      std::ios::binary);
+    out << "otter.config.set('payload_ran', true)\n";
+  }
+
+  app.script()->loader()->load_all("");
+  // The sibling (valid manifest, default entry) loads normally.
+  CHECK(app.script()->loader()->is_loaded("good"));
+  CHECK(app.script()->config().has("good_ran"));
+  // The four invalid ones never load and their init.lua never ran.
+  CHECK_FALSE(app.script()->loader()->is_loaded("bad_json"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("wrong_type"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("name_mismatch"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("escape"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("inert_bad"));
+  CHECK_FALSE(app.script()->config().has("bad_json_ran"));
+  CHECK_FALSE(app.script()->config().has("wrong_type_ran"));
+  CHECK_FALSE(app.script()->config().has("name_mismatch_ran"));
+  CHECK_FALSE(app.script()->config().has("escape_ran"));
+  // The escape target never executed.
+  CHECK_FALSE(app.script()->config().has("payload_ran"));
+}
+
+TEST_CASE("OTTER_RESOURCE_DIR moves the built-in plugins root") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+
+  // Set: a fresh resource root's plugins/ is the built-in scan root.
+  const std::string res = otter::test::fresh_temp_dir("otter_resource_root");
+  const std::string from_res = res + "/plugins/from_res";
+  std::filesystem::create_directories(from_res);
+  {
+    std::ofstream out(from_res + "/init.lua", std::ios::binary);
+    out << "otter.config.set('resource_ran', true)\n";
+  }
+  otter::test::set_env_var("OTTER_RESOURCE_DIR", res.c_str());
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->loader()->is_loaded("from_res"));
+  CHECK(app.script()->config().has("resource_ran"));
+
+  // Unset: the fallback is builtin_dir_ — load_all's argument.
+  const std::string fallback =
+      (std::filesystem::path(fx.dir) / "fallback_root").string();
+  const std::string from_fallback = fallback + "/plugins/from_res";
+  std::filesystem::create_directories(from_fallback);
+  {
+    std::ofstream out(from_fallback + "/init.lua", std::ios::binary);
+    out << "otter.config.set('fallback_ran', true)\n";
+  }
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+  app.script()->loader()->load_all(fallback);
+  CHECK(app.script()->loader()->is_loaded("from_res"));
+  CHECK(app.script()->config().has("fallback_ran"));
+
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+}
+
+TEST_CASE("a broken built-in plugin skips alone; its sibling loads") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+
+  // Two built-in plugins under the resource root: the first one's
+  // init.lua errors (the probe logs the failure and rolls it back), the
+  // sibling still loads — the same isolation the user root has.
+  const std::string res =
+      (std::filesystem::path(fx.dir) / "builtin_root").string();
+  const std::string broken = res + "/plugins/aaa_broken";
+  std::filesystem::create_directories(broken);
+  {
+    std::ofstream out(broken + "/init.lua", std::ios::binary);
+    out << "error('intentional failure')\n";
+  }
+  const std::string fine = res + "/plugins/zzz_fine";
+  std::filesystem::create_directories(fine);
+  {
+    std::ofstream out(fine + "/init.lua", std::ios::binary);
+    out << "otter.config.set('zzz_ran', true)\n";
+  }
+
+  app.script()->loader()->load_all(res);
+  CHECK(app.script()->loader()->is_loaded("zzz_fine"));
+  CHECK(app.script()->config().has("zzz_ran"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("aaa_broken"));
+
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+}
+
 // -- view-control bindings (panel/layout/editor wrap) -------------------------
 
 namespace {

@@ -69,6 +69,18 @@ std::filesystem::path executable_dir() {
 #endif
 }
 
+// OTTER_RESOURCE_DIR as a path; unset and empty both give the empty
+// path (the caller falls back to the executable directory). The explicit
+// empty guard matches the win32 sibling instead of relying on
+// weakly_canonical("") behavior. Canonicalized so relative env values
+// resolve against the cwd like every other dir.
+std::filesystem::path resource_dir() {
+  const std::string custom = env_value("OTTER_RESOURCE_DIR");
+  if (custom.empty())
+    return {};
+  return canon_or_same(custom);
+}
+
 Result<File_metadata> file_metadata(const std::string &path) {
   struct stat st{};
   if (::stat(path.c_str(), &st) != 0)

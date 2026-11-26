@@ -1803,6 +1803,217 @@ TEST_CASE("OTTER_NO_PLUGIN / OTTER_NO_CONFIG escapes hold") {
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
 }
 
+TEST_CASE("built-in plugins load after init.lua; lazy triggers work for "
+          "them") {
+  Loader_fixture fx;
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+  const std::string res = (std::filesystem::path(fx.dir) / "res").string();
+
+  // Two built-in plugins: the eager one (no define) appends to the
+  // order ledger at the drain — which runs AFTER init.lua wrote 'init'.
+  write_file(res + "/plugins/eager_builtin/init.lua",
+             "otter.config.set('order', "
+             "otter.config.get('order', '') .. ',builtin')\n");
+  // The lazy one waits in the pending table for its on trigger.
+  write_file(res + "/plugins/lazy_builtin/init.lua", R"lua(
+otter.plugin.define{ on = {"on_res"} }
+otter.config.set('lazy_builtin_ran', true)
+)lua");
+  // The user's init.lua runs before any plugin scan.
+  write_file(fx.dir + "/init.lua", "otter.config.set('order', 'init')\n");
+
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  loader->load_all(res);
+  CHECK(script_value<std::string>(engine, "return otter.config.get('order')") ==
+        "init,builtin");
+  REQUIRE(loader->pending_count() == 1); // the lazy one waits
+  CHECK_FALSE(script_value<bool>(
+      engine, "return otter.config.get('lazy_builtin_ran', false)"));
+
+  // The lazy built-in plugin answers its trigger like any user plugin.
+  (void)engine.emit_hook("on_res", std::span<const std::string>{});
+  engine.tick();
+  CHECK(script_value<bool>(
+      engine, "return otter.config.get('lazy_builtin_ran', false)"));
+  CHECK(loader->pending_count() == 0);
+
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+}
+
+TEST_CASE("the user plugin wins over a same-named built-in") {
+  Loader_fixture fx;
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+  const std::string res = (std::filesystem::path(fx.dir) / "res").string();
+  write_file(res + "/plugins/dupe/init.lua",
+             "otter.config.set('from_builtin', true)\n");
+  write_file(fx.dir + "/plugins/dupe/init.lua",
+             "otter.config.set('from_user', true)\n");
+
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  engine.loader()->load_all(res);
+  CHECK(engine.loader()->is_loaded("dupe"));
+  CHECK(script_value<bool>(engine,
+                           "return otter.config.get('from_user', false)"));
+  CHECK_FALSE(script_value<bool>(
+      engine, "return otter.config.get('from_builtin', false)"));
+
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+}
+
+TEST_CASE("OTTER_NO_CONFIG silences only the user root; built-in plugins "
+          "still load") {
+  Loader_fixture fx;
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+  const std::string res = (std::filesystem::path(fx.dir) / "res").string();
+
+  // One plugin per root. Distinct roots (res/plugins vs config plugins/)
+  // so the per-root gates apply independently.
+  write_file(res + "/plugins/bi_plug/init.lua",
+             "otter.config.set('bi_ran', true)\n");
+  write_file(fx.dir + "/plugins/usr_plug.lua",
+             "otter.config.set('usr_ran', true)\n");
+
+  // NO_CONFIG closes the user pass alone: the built-in root still scans
+  // (and drains — there is no init.lua here to race the queue).
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  {
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    otter::script::ScriptLoader *loader = engine.loader();
+    loader->load_all(res);
+    CHECK(loader->is_loaded("bi_plug"));
+    CHECK_FALSE(loader->is_loaded("usr_plug"));
+    CHECK(script_value<bool>(engine, "return otter.config.get('bi_ran')"));
+    CHECK_FALSE(script_value<bool>(
+        engine, "return otter.config.get('usr_ran', false)"));
+  }
+
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::unset_env_var("OTTER_NO_CONFIG");
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+}
+
+TEST_CASE("OTTER_RESOURCE_DIR is the read location for built-in assets") {
+  Loader_fixture fx;
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  const std::string res = (std::filesystem::path(fx.dir) / "res").string();
+  const std::string exe = (std::filesystem::path(fx.dir) / "exe").string();
+
+  // Hit: the env-rooted copy wins over the exe-dir copy of the same asset.
+  write_file(res + "/builtin/modal_vim.lua",
+             "otter.config.set('from_env', true)\n");
+  write_file(exe + "/builtin/modal_vim.lua",
+             "otter.config.set('from_exe', true)\n");
+  otter::test::set_env_var("OTTER_RESOURCE_DIR", res.c_str());
+  {
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    engine.loader()->load_all(exe);
+    CHECK(script_value<bool>(engine, "return otter.config.get('from_env')"));
+    CHECK_FALSE(script_value<bool>(
+        engine, "return otter.config.get('from_exe', false)"));
+  }
+
+  // Miss: env root set, the asset exists ONLY next to the exe — the
+  // exe-dir copy is dead weight (the missing-asset warning names the
+  // env-rooted path), defaults retained.
+  const std::string res2 = (std::filesystem::path(fx.dir) / "res2").string();
+  const std::string exe2 = (std::filesystem::path(fx.dir) / "exe2").string();
+  write_file(exe2 + "/builtin/modal_vim.lua",
+             "otter.config.set('from_exe2', true)\n");
+  otter::test::set_env_var("OTTER_RESOURCE_DIR", res2.c_str());
+  {
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    engine.loader()->load_all(exe2);
+    CHECK_FALSE(script_value<bool>(
+        engine, "return otter.config.get('from_exe2', false)"));
+  }
+
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+}
+
+TEST_CASE("a lazy user override drops the eager built-in's queued request") {
+  Loader_fixture fx;
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+  const std::string res = (std::filesystem::path(fx.dir) / "res").string();
+
+  // The built-in copy has no define: its probe queues an eager request.
+  write_file(res + "/plugins/dupe/init.lua",
+             "otter.config.set('bi_ran', true)\n");
+  // The user override is lazy: without the queue cleanup the drain would
+  // eager-load the lazy body.
+  write_file(fx.dir + "/plugins/dupe/init.lua", R"lua(
+otter.plugin.define{ on = {"on_dupe"} }
+otter.config.set('usr_ran', true)
+)lua");
+
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  otter::script::ScriptLoader *loader = engine.loader();
+  loader->load_all(res);
+
+  // The override replaced the pending entry; the built-in probe's queued
+  // request died with it — nothing loaded at the drain.
+  CHECK_FALSE(loader->is_loaded("dupe"));
+  CHECK(loader->pending_count() == 1);
+  CHECK_FALSE(
+      script_value<bool>(engine, "return otter.config.get('usr_ran', false)"));
+  CHECK_FALSE(
+      script_value<bool>(engine, "return otter.config.get('bi_ran', false)"));
+  // The lazy body answers only its trigger.
+  (void)engine.emit_hook("on_dupe", std::span<const std::string>{});
+  engine.tick();
+  CHECK(
+      script_value<bool>(engine, "return otter.config.get('usr_ran', false)"));
+  CHECK(loader->is_loaded("dupe"));
+  CHECK(loader->pending_count() == 0);
+
+  // Restore the fixture default so later cases stay quiet.
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+}
+
+TEST_CASE("OTTER_NO_PLUGIN silences only the built-in root; user plugins "
+          "still load") {
+  Loader_fixture fx;
+  otter::test::unset_env_var("OTTER_RESOURCE_DIR");
+  const std::string res = (std::filesystem::path(fx.dir) / "res").string();
+
+  // One plugin per root. Distinct roots (res/plugins vs config plugins/)
+  // so the per-root gates apply independently. NO_PLUGIN stays on (the
+  // fixture default): the built-in root is closed, the user root scans.
+  write_file(res + "/plugins/bi_plug/init.lua",
+             "otter.config.set('bi_ran', true)\n");
+  write_file(fx.dir + "/plugins/usr_plug.lua",
+             "otter.config.set('usr_ran', true)\n");
+  {
+    otter::script::ScriptEngine engine{nullptr};
+    REQUIRE(engine.initialize());
+    otter::script::ScriptLoader *loader = engine.loader();
+    loader->load_all(res);
+    CHECK_FALSE(loader->is_loaded("bi_plug"));
+    CHECK(loader->is_loaded("usr_plug"));
+    CHECK_FALSE(
+        script_value<bool>(engine, "return otter.config.get('bi_ran', false)"));
+    CHECK(script_value<bool>(engine, "return otter.config.get('usr_ran')"));
+  }
+
+  // The fixture default (OTTER_NO_PLUGIN=1) is already in force.
+}
+
 TEST_CASE("built-in modes load through the built-in phase; OTTER_NO_PLUGIN "
           "skips them") {
   Loader_fixture fx;

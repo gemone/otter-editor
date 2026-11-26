@@ -5,9 +5,14 @@
 #include "script/rollback.h"
 #include "script/script.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -18,11 +23,131 @@ const otter::log::Logger ScriptLoader::log_ = {};
 namespace {
 
 // The plugins/ entries sort by name so discovery (and the probe order)
-// is stable regardless of directory order.
+// is stable regardless of directory order. `manifest_error` carries a
+// failed manifest read (asset-ownership B): such an entry is never
+// probed — the scan warns and skips it, leaving siblings untouched.
 struct Discovered {
   std::string name;
   std::string path;
+  std::string manifest_error;
 };
+
+// The plugin manifest (asset-ownership B): parse <dir>/manifest.json
+// into a Plugin_manifest. No manifest FILE is a bare plugin: nullopt
+// with `*err` untouched. A present-but-invalid manifest: nullopt with
+// `*err` filled (the caller warns once and skips the plugin BEFORE any
+// probe). Schema (manifest v1):
+//   name        string  required, [A-Za-z0-9_-]+, the containing
+//                       directory's name
+//   version     string? optional; a non-string is an error
+//   description string? optional; a non-string is an error
+//   entry       string? optional, default "init.lua"; must be relative
+//                       and resolve inside the plugin directory
+// Unknown keys are ignored; nothing throws (the parse runs non-throwing).
+std::optional<Plugin_manifest> read_manifest(const std::filesystem::path &dir,
+                                             std::string *err) {
+  err->clear();
+  const std::filesystem::path file = dir / "manifest.json";
+  std::error_code ec;
+  if (!std::filesystem::exists(file, ec)) {
+    // Absent = bare plugin (drop-in UX); an unreadable parent is an
+    // error worth reporting.
+    if (ec)
+      *err = "manifest.json unreadable: " + ec.message();
+    return std::nullopt;
+  }
+  std::ifstream in(file, std::ios::binary);
+  if (!in) {
+    *err = "manifest.json cannot be opened";
+    return std::nullopt;
+  }
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  const nlohmann::json root = nlohmann::json::parse(buffer.str(), nullptr,
+                                                    /*allow_exceptions=*/false);
+  if (root.is_discarded()) {
+    *err = "manifest.json is not valid JSON";
+    return std::nullopt;
+  }
+  if (!root.is_object()) {
+    *err = "manifest.json must be a JSON object";
+    return std::nullopt;
+  }
+
+  // -- name: required, restricted charset, directory identity ----------
+  const auto name_it = root.find("name");
+  if (name_it == root.end() || !name_it->is_string()) {
+    *err = "manifest.json: \"name\" must be a string";
+    return std::nullopt;
+  }
+  const std::string name = name_it->get<std::string>();
+  const auto name_ok = [](const std::string &candidate) {
+    if (candidate.empty())
+      return false;
+    // Explicit ASCII ranges: std::isalnum is locale-sensitive after
+    // main's setlocale(LC_ALL, "") — a non-C locale would widen the
+    // charset (and the wrong-char warning) past the manifest contract.
+    for (const char c : candidate)
+      if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c == '-' || c == '_'))
+        return false;
+    return true;
+  };
+  if (!name_ok(name)) {
+    *err = "manifest.json: \"name\" must match [A-Za-z0-9_-]+";
+    return std::nullopt;
+  }
+  if (name != dir.filename().string()) {
+    *err = "manifest.json: \"name\" '" + name +
+           "' does not match the directory name '" + dir.filename().string() +
+           "'";
+    return std::nullopt;
+  }
+
+  // -- optional string fields -------------------------------------------
+  Plugin_manifest out;
+  const auto read_string_field = [&](const char *key,
+                                     std::string &field) -> bool {
+    const auto it = root.find(key);
+    if (it == root.end())
+      return true; // absent: the field stays at its default
+    if (!it->is_string()) {
+      *err = std::string("manifest.json: \"") + key + "\" must be a string";
+      return false;
+    }
+    field = it->get<std::string>();
+    return true;
+  };
+  if (!read_string_field("version", out.version))
+    return std::nullopt;
+  if (!read_string_field("description", out.description))
+    return std::nullopt;
+  if (!read_string_field("entry", out.entry))
+    return std::nullopt;
+
+  // -- entry: relative, stays inside the plugin directory ---------------
+  const std::filesystem::path entry_path(out.entry);
+  // The normalized form's root bits are the portable "absolute-ish"
+  // test: is_absolute() misses the drive-relative Windows form
+  // ("C:init.lua" — a root_name without a root directory), and a rooted
+  // path ("\x" on Windows) resolves against the current drive's root.
+  // Both count as leaving the plugin directory.
+  const std::filesystem::path normalized = entry_path.lexically_normal();
+  if (entry_path.empty() || normalized.has_root_name() ||
+      normalized.has_root_directory()) {
+    *err = "manifest.json: \"entry\" must be a relative path";
+    return std::nullopt;
+  }
+  // Any ".." surviving normalization escapes the directory ("a/../.."
+  // normalizes to "..", so a single component scan covers nested escapes).
+  for (const auto &part : normalized) {
+    if (part == "..") {
+      *err = "manifest.json: \"entry\" must stay inside the plugin directory";
+      return std::nullopt;
+    }
+  }
+  return out;
+}
 
 std::vector<Discovered> discover(const std::filesystem::path &dir) {
   std::vector<Discovered> found;
@@ -33,9 +158,28 @@ std::vector<Discovered> discover(const std::filesystem::path &dir) {
        std::filesystem::directory_iterator(dir, ec)) {
     const std::filesystem::path p = entry.path();
     if (entry.is_directory()) {
-      const std::string init = (p / "init.lua").string();
-      if (std::filesystem::exists(init))
-        found.push_back({p.filename().string(), init});
+      // The manifest is optional (drop-in UX): a bare <name>/init.lua
+      // keeps working exactly as before. A present manifest defines the
+      // entry file; its name field must equal the directory name, so the
+      // directory stays the identity either way.
+      std::string err;
+      const std::optional<Plugin_manifest> manifest = read_manifest(p, &err);
+      const std::string entry_file = manifest ? manifest->entry : "init.lua";
+      const std::filesystem::path entry_file_path = p / entry_file;
+      if (!std::filesystem::exists(entry_file_path, ec)) {
+        // A manifest that names a missing file broke its contract (warn);
+        // an invalid manifest with no loadable entry is still the dir's
+        // own story worth one warning (the inert dir would otherwise
+        // vanish silently); a bare directory without init.lua is simply
+        // not a plugin (quiet, the pre-B behavior).
+        if (manifest)
+          found.push_back({p.filename().string(), entry_file_path.string(),
+                           "manifest entry '" + entry_file + "' is missing"});
+        else if (!err.empty())
+          found.push_back({p.filename().string(), {}, err});
+        continue;
+      }
+      found.push_back({p.filename().string(), entry_file_path.string(), err});
       continue;
     }
     if (p.extension() == ".lua")
@@ -57,7 +201,13 @@ bool file_exists(const std::filesystem::path &path) {
 ScriptLoader::ScriptLoader(ScriptEngine &engine) : engine_(engine) {}
 
 void ScriptLoader::load_all(const std::string &builtin_dir) {
-  builtin_dir_ = builtin_dir;
+  // Canonicalized like the other roots (canon_or_same): the shared-root
+  // compare in scan_plugins is lexical, and an aliased exe path would
+  // otherwise double-probe the shared plugins (and log a false
+  // "overrides the built-in" line). The barebones "" stays "".
+  builtin_dir_ = builtin_dir.empty()
+                     ? std::string{}
+                     : platform::canon_or_same(builtin_dir).string();
   // A load_all is the whole sequence (also after a reload): tables
   // rebuild from scratch.
   pending_.clear();
@@ -124,12 +274,16 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
         load_default_keymap();
       }
     }
-    // 3. the plugins/ scan: probe each discovered file; lazy entries
-    // wait in the pending table, eager ones load right away (in
-    // priority order, through the same queue as the triggers).
-    scan_plugins();
-    drain();
   }
+
+  // 3. the plugins/ scan (asset-ownership B): the built-in root rides
+  //    OTTER_NO_PLUGIN alone and the user root OTTER_NO_CONFIG alone —
+  //    each escape suppresses only its own pass, so scan_plugins reads
+  //    the gates itself. One drain afterwards: eager entries load in
+  //    priority order through the same queue as the triggers, always
+  //    after init.lua.
+  scan_plugins();
+  drain();
 }
 
 // The built-in mode assets: <base>/builtin/modes/*.lua, name-sorted so the
@@ -169,19 +323,31 @@ void ScriptLoader::load_default_keymap() {
                  script::message(loaded.error()));
 }
 
+// The built-in asset lookup (asset-ownership B): <resource>/builtin/<rel>
+// when OTTER_RESOURCE_DIR is set — with an installed share/otter layout
+// the exe-dir copy of builtin/ is dead weight, so the env root is the
+// read location: a hit serves from it, and a MISS keeps returning the
+// env-rooted path so warn_missing_asset names the install location. Only
+// without an env root does the exe-dir copy serve (the dev tree stays
+// relocatable; the barebones contract: builtin_dir_ empty and no env root
+// means builtin/... relative to the working directory).
 std::filesystem::path
 ScriptLoader::builtin_asset(std::string_view relative) const {
   const std::filesystem::path rel =
       std::filesystem::path("builtin") / std::filesystem::path(relative);
+  if (const std::filesystem::path from_env = platform::resource_dir();
+      !from_env.empty())
+    return from_env / rel;
   return builtin_dir_.empty() ? rel : std::filesystem::path(builtin_dir_) / rel;
 }
 
 void ScriptLoader::warn_missing_asset(
     const std::filesystem::path &asset) const {
-  // Empty root = a barebones binary: the C++ defaults ARE the intended
-  // behavior, so nobody needs a warning. An explicit root missing an
-  // asset expected under builtin/ is a packaging error.
-  if (builtin_dir_.empty())
+  // Empty roots everywhere = a barebones binary: the C++ defaults ARE the
+  // intended behavior, so nobody needs a warning. An explicit root (the
+  // env resource root or the exe dir) missing an asset expected under
+  // builtin/ is a packaging error.
+  if (builtin_dir_.empty() && platform::resource_dir().empty())
     return;
   log_.warning("builtin asset missing: {}", asset.string());
 }
@@ -469,11 +635,69 @@ bool ScriptLoader::load_pending(const std::string &name) {
 }
 
 void ScriptLoader::scan_plugins() {
-  for (const Discovered &found : discover(plugins_dir())) {
-    if (loaded_.contains(found.name))
-      continue;
-    (void)probe(found.name, found.path);
+  // Two-root scan (asset-ownership B): the shipped plugins probe FIRST,
+  // the user's SECOND — a name found in both roots means the user's
+  // probe replaces the built-in's pending entry (insert_or_assign), the
+  // user copy is the one that loads. The gates are per root: the
+  // built-in root rides OTTER_NO_PLUGIN alone, the user root
+  // OTTER_NO_CONFIG alone — either escape suppresses only its own pass,
+  // so NO_CONFIG still loads the built-in plugins (the built-in assets
+  // kept loading under NO_CONFIG all along).
+  const std::filesystem::path builtin_root = builtin_plugins_dir();
+  const std::filesystem::path user_root = plugins_dir();
+  const bool builtin_on = !platform::env_var("OTTER_NO_PLUGIN");
+  const bool user_on = !platform::env_var("OTTER_NO_CONFIG");
+  struct Root {
+    std::filesystem::path dir;
+    bool builtin;
+  };
+  // Distinct roots: each pass by its own gate. A shared root (the
+  // dev/test shape config_dir == the executable dir) is ONE body of
+  // content — scanned once, as the user pass, and only under BOTH gates
+  // (it is built-in content too, so either escape suppresses it).
+  const bool shared = builtin_root == user_root;
+  const Root roots[] = {
+      {!shared && builtin_on ? builtin_root : std::filesystem::path{}, true},
+      {(!shared || builtin_on) && user_on ? user_root : std::filesystem::path{},
+       false},
+  };
+  for (const Root &root : roots) {
+    for (const Discovered &found : discover(root.dir)) {
+      // An invalid manifest skips ONLY that plugin, before any probe —
+      // the scan's warning is the plan's "one warning, sibling isolation".
+      if (!found.manifest_error.empty()) {
+        log_.warning("plugin '" + found.name +
+                     "' skipped: " + found.manifest_error);
+        continue;
+      }
+      if (loaded_.contains(found.name))
+        continue;
+      if (!root.builtin && pending_.contains(found.name)) {
+        // The user copy replaces the built-in's pending entry through
+        // probe's insert_or_assign; the info line explains the swap. The
+        // built-in probe's queued eager request dies with the entry it
+        // described — a user copy that is itself lazy must not be
+        // eager-loaded at the drain.
+        std::erase_if(queue_, [&](const Load_request &request) {
+          return request.name == found.name;
+        });
+        log_.info("user plugin '" + found.name + "' overrides the built-in");
+      }
+      (void)probe(found.name, found.path);
+    }
   }
+}
+
+std::filesystem::path ScriptLoader::resource_root() const {
+  // The env root wins; the empty fallback is builtin_dir_ (the
+  // executable directory), which itself may be empty (the barebones
+  // contract: "" resolves relative to the working directory).
+  const std::filesystem::path from_env = platform::resource_dir();
+  return from_env.empty() ? std::filesystem::path(builtin_dir_) : from_env;
+}
+
+std::filesystem::path ScriptLoader::builtin_plugins_dir() const {
+  return resource_root() / "plugins";
 }
 
 } // namespace otter::script

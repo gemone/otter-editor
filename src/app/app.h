@@ -255,6 +255,11 @@ public:
   // The tab holding `path`, or null. Compared by file identity, so a
   // relative path, a symlink or an 8.3 alias still finds the tab.
   Tab *find_tab_by_path(const std::string &path) const;
+  // By monotonic identity (the style of find_tab_by_path): the id lookup
+  // is the only sound way to re-find a background tab from an async LSP
+  // response callback, where a captured Tab* could dangle (a close ran
+  // between request and response) or name a recycled address.
+  Tab *find_tab_by_id(std::uint64_t id) const;
   // False for an out-of-range or already-active index, or while a streaming
   // edit (a progressive paste, a replay, the input queued behind a paste)
   // runs on the ACTIVE editor: its queued keys must never reach another
@@ -804,6 +809,31 @@ public:
   std::string hover_popup_text() const {
     return hover_panel_ ? hover_panel_->text : std::string{};
   }
+  // Per-tab LSP landing: the feature requests (hover, completion,
+  // definition) capture the requesting tab's identity and document revision
+  // when they leave, and the response lands only on that tab with those
+  // exact bytes — directly when it is still the active tab, otherwise as a
+  // Tab::Lsp_latch that switch-in promotes (activate_tab). This replaces
+  // the old App-level document_generation_ counter, which dropped every
+  // response the moment the user switched tabs while a request was in
+  // flight.
+  struct Lsp_stamp {
+    std::uint64_t tab_id = 0;
+    std::uint64_t revision = 0;
+  };
+  // The judge inputs of the active tab: its identity plus the exact bytes
+  // (Document::revision()) the request was made on.
+  Lsp_stamp lsp_stamp() const;
+  // The tab a stamp names, when it is alive AND still holds the exact bytes
+  // (same Document::revision()) the request was made on; null otherwise. A
+  // null here drops the response.
+  Tab *lsp_stamp_tab(const Lsp_stamp &s) const;
+  // Route a parsed feature response to its requesting tab: the active tab
+  // lands it through the shared body (run_lsp_landing), a background tab
+  // latches it for switch-in promotion. The latch's revision field is
+  // stamped here from the response's own judge inputs. Public so the
+  // landing judge/latch unit tests can inject responses without a server.
+  void land_lsp_response(Tab::Lsp_latch latch, const Lsp_stamp &stamp);
   // Fuzzy finder popup state (tests assert the redirect + ranking pipeline
   // without a window). The finder itself is exposed so tests can seed an
   // index and poll index_ready().
@@ -1253,10 +1283,23 @@ private:
   // typing run (a switch is an explicit action, like a click or an undo).
   void park_active_tab();
   // Make tab `index` active: the active-tab surfaces drop and rebind to
-  // tab(), then a latched external change resolves. Out-of-range is a
-  // no-op; the caller parks the outgoing tab first (it may already be gone
-  // when close_tab calls this).
+  // tab(), then a latched external change resolves, then a latched LSP
+  // response promotes (judged post-resolve, so a watcher reload wins over
+  // a latched response). Out-of-range is a no-op; the caller parks the
+  // outgoing tab first (it may already be gone when close_tab calls this).
   void activate_tab(std::size_t index);
+  // A background tab's latched LSP response, promoting at switch-in.
+  // Contract: t is tab() (activate_tab runs it after the surfaces rebind —
+  // the landing bodies write App's active-buffer panels). Always exactly
+  // once: the latch clears before the landing runs, so a landing that
+  // replaces the buffer cannot re-enter. Judged by the CURRENT revision
+  // against the latch's request-time revision; stale drops silently.
+  void promote_lsp_landing(Tab &t);
+  // The three landing bodies (hover/completion/definition), moved verbatim
+  // from the old generation-gated response callbacks. Runs for the ACTIVE
+  // tab only — tab() is the landing target on both routes (land checked it;
+  // promote runs after activate_tab rebound the surfaces).
+  void run_lsp_landing(const Tab::Lsp_latch &latch);
   // The shared half of every activation (switch, close, fresh tab): the
   // editor body, the syntax parse, the script focus, the watch mirror and
   // the title all move to tab().
@@ -1881,10 +1924,6 @@ private:
   std::optional<Hover_panel> hover_panel_;
   std::uint64_t completion_request_ = 0;
   std::uint64_t hover_request_ = 0;
-  // Bumped whenever the buffer is replaced. Async LSP responses carry the
-  // generation they were requested for; a stale one is dropped instead of
-  // landing in the new document with an anchor from the old one.
-  std::uint64_t document_generation_ = 0;
   // An async LSP response changed UI state: the next service_timers asks
   // for a redraw.
   bool lsp_ui_dirty_ = false;

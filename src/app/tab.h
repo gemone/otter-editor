@@ -8,7 +8,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "app/progress.h"
 #include "document/document.h"
@@ -16,6 +18,8 @@
 #include "editor/editor.h"
 #include "editor/viewport.h"
 #include "file/file.h"
+#include "lsp/completion.h"
+#include "lsp/position.h"
 
 namespace otter::app {
 
@@ -79,6 +83,47 @@ public:
   // address match would close the wrong tab — the re-entrancy test caught
   // exactly that).
   std::uint64_t id = 0;
+
+  // An LSP feature response (hover, completion, definition) that completed
+  // while this tab was in the background: the request sites judge the
+  // response against the requesting tab's identity and revision, and a
+  // background tab parks the parsed payload here instead of writing App's
+  // active-buffer surfaces with another buffer's data. Promotion is
+  // switch-in only (App::promote_lsp_landing from activate_tab) and always
+  // exactly once; the latch dies with the tab, so no close-path cleanup
+  // exists. Parsed fields per kind — the payload the landing body needs,
+  // kept free of the raw response json (no nlohmann here).
+  struct Lsp_latch {
+    enum class Kind : std::uint8_t { hover, completion, definition };
+    // Defaulted so a default-constructed latch is never indeterminate (the
+    // landing switch reads kind unconditionally).
+    Kind kind = Kind::hover;
+    // Document::revision() captured when the response landed in the latch;
+    // switch-in promotion re-judges it against the CURRENT revision, so a
+    // watcher reload (resolve_external_change) or any edit between latch
+    // and switch drops the stale payload.
+    std::uint64_t revision = 0;
+    // Hover: the parsed hover text and the screen anchor it was requested
+    // at (< 0: the caret-adjacent keyboard shape).
+    std::string text;
+    float x = -1.0f;
+    float y = -1.0f;
+    // Completion: the parsed items, the prefix start the chosen text
+    // replaces from, and the request-time caret (promotion re-checks it:
+    // only caret motion survives to that point, no edit can). anchor/caret
+    // default to 0 — a valid offset — but only completion, the lone
+    // caret-sensitive kind, ever judges against them.
+    std::vector<lsp::CompletionItem> items;
+    std::size_t anchor = 0;
+    std::size_t caret = 0;
+    // Definition: the resolved location — the requesting document's own URI
+    // (same-file string compare) and the parsed target with its range.
+    std::string request_uri;
+    std::string target_uri;
+    lsp::Position target_start;
+    lsp::Position target_end;
+  };
+  std::optional<Lsp_latch> lsp_latch;
 };
 
 } // namespace otter::app

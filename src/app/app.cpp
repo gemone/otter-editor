@@ -755,6 +755,16 @@ Tab *App::find_tab_by_key(const std::string &key) const {
   return nullptr;
 }
 
+// Async LSP responses re-find their requesting tab by this: the monotonic
+// id outlives switches, and a closed tab's id never resolves again (the
+// latch dies with the Tab object, so a close needs no cleanup pass).
+Tab *App::find_tab_by_id(const std::uint64_t id) const {
+  for (const auto &candidate : tabs_)
+    if (candidate->id == id)
+      return candidate.get();
+  return nullptr;
+}
+
 // A rename/move on disk of an open file: every tab holding it adopts the
 // new name and the watch registration moves. True when the ACTIVE tab was
 // among them (the title and status line follow).
@@ -1233,6 +1243,11 @@ void App::finish_buffer_swap(
   // below depends on HOW the buffer opened, not on the (then empty) handle.
   const bool streamed = mapped != nullptr;
   drop_buffer_surfaces();
+  // The bytes are about to be replaced wholesale, so even a latched
+  // response that somehow survived the swaps in between can never answer
+  // for the new body — the belt-and-braces reset (the latch normally only
+  // ever exists on a background tab, and this runs for the active one).
+  t.lsp_latch.reset();
   // The scroll position and the caches over the old bytes go with them.
   t.viewport.drop_all();
   t.scroll = {};
@@ -1345,10 +1360,10 @@ void App::drop_buffer_surfaces() {
   cancel_search_nav();
   drop_search_results();
   search_highlights_dirty_ = true;
-  // Requests for the old buffer may still be in flight; their responses
-  // carry the old anchor and must not reach the new document. The panels
-  // belong to the old buffer too.
-  ++document_generation_;
+  // Requests for the old buffer may still be in flight; their responses are
+  // judged per-tab by identity + revision (land_lsp_response) and cannot
+  // reach the new document, so only the panels — which belong to the old
+  // buffer too — reset here.
   completion_panel_.reset();
   hover_panel_.reset();
   completion_request_ = 0;
@@ -1431,6 +1446,11 @@ void App::activate_tab(std::size_t index) {
   active_tab_ = index;
   rebind_active_surfaces();
   static_cast<void>(resolve_external_change());
+  // Strictly after resolve_external_change: a watcher reload already
+  // bumped the revision by now, so the promotion judges the POST-resolve
+  // state and a latched response predating the reload drops instead of
+  // landing on the reloaded bytes.
+  promote_lsp_landing(tab());
   note_session_change();
 }
 
@@ -4378,6 +4398,145 @@ std::size_t App::completion_prefix_start() const {
   return line_start + col;
 }
 
+// -- per-tab LSP landing -----------------------------------------------------
+//
+// The feature requests (hover, completion, definition) capture the
+// requesting tab's identity + revision when they leave, and each response
+// lands only on that tab with those exact bytes: directly through the
+// landing bodies when it is still the active tab, otherwise as a
+// Tab::Lsp_latch that switch-in promotes. This replaces the old
+// App-level document_generation_ counter, which silently dropped every
+// response that completed after the user switched tabs mid-request.
+
+App::Lsp_stamp App::lsp_stamp() const {
+  return {tab().id, tab().doc.revision()};
+}
+
+// The stamp names a live tab that still holds the exact bytes the request
+// was made on; a closed tab (id lookup fails) or any edit/reload since
+// (revision moved) makes the response unlandable.
+Tab *App::lsp_stamp_tab(const Lsp_stamp &s) const {
+  Tab *t = find_tab_by_id(s.tab_id);
+  if (t == nullptr || t->doc.revision() != s.revision)
+    return nullptr;
+  return t;
+}
+
+// Route a parsed response to its requesting tab. Invariant: a latch and an
+// in-flight duplicate for the same tab/kind cannot coexist — latches are
+// written only for BACKGROUND tabs and requests only leave the ACTIVE tab,
+// so a tab holds at most one latch and only while it is in the background.
+void App::land_lsp_response(Tab::Lsp_latch latch, const Lsp_stamp &stamp) {
+  Tab *const t = lsp_stamp_tab(stamp);
+  if (t == nullptr)
+    return;
+  // Completion re-checks its request-time caret at every landing moment:
+  // arrows move the caret without bumping the revision, and the switch-in
+  // promotion (promote_lsp_landing) runs the same rule. A mismatch drops
+  // the response — the prefix it would replace no longer matches.
+  if (latch.kind == Tab::Lsp_latch::Kind::completion &&
+      t->editor.cursor().byte_offset(t->doc) != latch.caret)
+    return;
+  if (t != &tab()) {
+    // The active path ignores the latch's revision field (the stamp judge
+    // just verified it); the background path stamps it for the switch-in
+    // judge in promote_lsp_landing.
+    latch.revision = stamp.revision;
+    t->lsp_latch = std::move(latch);
+    return;
+  }
+  run_lsp_landing(latch);
+}
+
+// A background tab's latched response, promoting at switch-in. Contract:
+// t is tab() (activate_tab runs it after the surfaces rebind — the landing
+// bodies write App's active-buffer panels). Exactly once: the latch clears
+// before anything runs, so a landing that itself swaps the buffer cannot
+// re-enter.
+void App::promote_lsp_landing(Tab &t) {
+  if (!t.lsp_latch)
+    return;
+  Tab::Lsp_latch latch = std::move(*t.lsp_latch);
+  t.lsp_latch.reset();
+  // Judged post-resolve: resolve_external_change ran before this point in
+  // activate_tab, so a watcher reload already bumped the revision and the
+  // stale latch drops instead of landing on the reloaded bytes.
+  if (t.doc.revision() != latch.revision)
+    return;
+  // Completion also re-checks the caret (land_lsp_response's rule): a
+  // caret that moved while the tab sat in the background drops the latch.
+  if (latch.kind == Tab::Lsp_latch::Kind::completion &&
+      t.editor.cursor().byte_offset(t.doc) != latch.caret)
+    return;
+  run_lsp_landing(latch);
+}
+
+// The three landing bodies, moved verbatim from the old generation-gated
+// callbacks. Active-tab only: tab() is the landing target on both routes
+// (land checked it; promote runs after activate_tab rebound the surfaces).
+void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
+  switch (latch.kind) {
+  case Tab::Lsp_latch::Kind::hover: {
+    const std::string text = latch.text;
+    const float x = latch.x;
+    const float y = latch.y;
+    if (text.empty()) {
+      if (x < 0.0f)
+        status_notice_ = "No hover information";
+      return;
+    }
+    hover_panel_ = Hover_panel{text, x, y};
+    lsp_ui_dirty_ = true;
+    return;
+  }
+  case Tab::Lsp_latch::Kind::completion: {
+    if (latch.items.empty()) {
+      status_notice_ = "No completions";
+      lsp_ui_dirty_ = true;
+      return;
+    }
+    completion_panel_ = Lsp_completion_panel{latch.items, 0, latch.anchor};
+    lsp_ui_dirty_ = true;
+    return;
+  }
+  case Tab::Lsp_latch::Kind::definition: {
+    if (latch.target_uri.empty()) {
+      status_notice_ = "No definition found";
+      return;
+    }
+    // Remember where the jump started so ctrl-o / alt-left can come
+    // back and ctrl-i can go forward.
+    record_nav_point();
+    // Servers may spell the same file's URI differently (Windows 8.3
+    // vs long paths): compare canonical files, not strings, so a
+    // same-file jump never reloads the buffer through load_file.
+    bool same_file = latch.target_uri == latch.request_uri;
+    if (!same_file && tab().session.has_path()) {
+      std::error_code ec;
+      same_file =
+          std::filesystem::equivalent(platform::uri_to_path(latch.target_uri),
+                                      tab().session.path(), ec) &&
+          !ec;
+    }
+    if (same_file) {
+      tab().editor.select_range(
+          lsp::from_lsp_position(tab().doc, latch.target_start),
+          lsp::from_lsp_position(tab().doc, latch.target_end));
+      record_nav_point();
+      lsp_ui_dirty_ = true;
+      return;
+    }
+    const std::filesystem::path path = platform::uri_to_path(latch.target_uri);
+    if (path.empty()) {
+      status_notice_ = "Definition has no local file";
+      return;
+    }
+    pending_jump_ = Pending_jump{path.string(), latch.target_start};
+    return;
+  }
+  }
+}
+
 void App::lsp_request_completion() {
   lsp::LspClient *client = lsp_.client_for(tab().doc);
   if (client == nullptr ||
@@ -4399,24 +4558,22 @@ void App::lsp_request_completion() {
       {"position", {{"line", pos.line}, {"character", pos.character}}},
       {"context", {{"triggerKind", 1}}},
   };
-  const std::uint64_t generation = document_generation_;
+  const Lsp_stamp stamp = lsp_stamp();
   completion_request_ = client->request(
       "textDocument/completion", params,
-      [this, start, caret, generation](const nlohmann::json &result) {
-        // A response for a replaced buffer, or one whose caret moved while
-        // the request was in flight, would replace the wrong bytes.
-        if (generation != document_generation_ ||
-            tab().editor.cursor().byte_offset(tab().doc) != caret)
-          return;
-        completion_request_ = 0;
-        auto items = lsp::parse_completion_items(result);
-        if (items.empty()) {
-          status_notice_ = "No completions";
-          lsp_ui_dirty_ = true;
-          return;
-        }
-        completion_panel_ = Lsp_completion_panel{std::move(items), 0, start};
-        lsp_ui_dirty_ = true;
+      [this, start, caret, stamp](const nlohmann::json &result) {
+        // The landing judge owns staleness (identity, revision, and for
+        // completion the caret). The id names the active tab's in-flight
+        // request: a background landing must not cancel it, so only a
+        // response naming the active tab clears completion_request_.
+        if (stamp.tab_id == tab().id)
+          completion_request_ = 0;
+        Tab::Lsp_latch latch;
+        latch.kind = Tab::Lsp_latch::Kind::completion;
+        latch.items = lsp::parse_completion_items(result);
+        latch.anchor = start;
+        latch.caret = caret;
+        land_lsp_response(std::move(latch), stamp);
       },
       std::chrono::seconds(5));
 }
@@ -4456,45 +4613,23 @@ void App::lsp_goto_definition() {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
   };
-  const std::uint64_t generation = document_generation_;
+  const Lsp_stamp stamp = lsp_stamp();
   client->request(
       "textDocument/definition", params,
-      [this, uri, generation](const nlohmann::json &result) {
-        if (generation != document_generation_)
-          return; // the buffer was replaced while the request ran
-        std::string target;
+      [this, uri, stamp](const nlohmann::json &result) {
+        Tab::Lsp_latch latch;
+        latch.kind = Tab::Lsp_latch::Kind::definition;
+        latch.request_uri = uri;
+        // Parsed here, judged at the landing site: the latch never carries
+        // the raw response json. A failed parse clears the target so the
+        // landing body runs its "No definition found" notice.
         lsp::Position start;
         lsp::Position end;
-        if (!lsp::first_location(result, target, start, end)) {
-          status_notice_ = "No definition found";
-          return;
-        }
-        // Remember where the jump started so ctrl-o / alt-left can come
-        // back and ctrl-i can go forward.
-        record_nav_point();
-        // Servers may spell the same file's URI differently (Windows 8.3
-        // vs long paths): compare canonical files, not strings, so a
-        // same-file jump never reloads the buffer through load_file.
-        bool same_file = target == uri;
-        if (!same_file && tab().session.has_path()) {
-          std::error_code ec;
-          same_file = std::filesystem::equivalent(platform::uri_to_path(target),
-                                                  tab().session.path(), ec) &&
-                      !ec;
-        }
-        if (same_file) {
-          tab().editor.select_range(lsp::from_lsp_position(tab().doc, start),
-                                    lsp::from_lsp_position(tab().doc, end));
-          record_nav_point();
-          lsp_ui_dirty_ = true;
-          return;
-        }
-        const std::filesystem::path path = platform::uri_to_path(target);
-        if (path.empty()) {
-          status_notice_ = "Definition has no local file";
-          return;
-        }
-        pending_jump_ = Pending_jump{path.string(), start};
+        if (!lsp::first_location(result, latch.target_uri, start, end))
+          latch.target_uri.clear();
+        latch.target_start = start;
+        latch.target_end = end;
+        land_lsp_response(std::move(latch), stamp);
       },
       std::chrono::seconds(5));
 }
@@ -5912,24 +6047,24 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
   };
   if (hover_request_ != 0)
     client->cancel(hover_request_);
-  const std::uint64_t generation = document_generation_;
+  const Lsp_stamp stamp = lsp_stamp();
   hover_request_ = client->request(
       "textDocument/hover", params,
-      [this, x, y, generation](const nlohmann::json &result) {
-        if (generation != document_generation_)
-          return; // the buffer was replaced while the request ran
-        hover_request_ = 0;
+      [this, x, y, stamp](const nlohmann::json &result) {
+        // The landing judge owns staleness (identity, revision). The id
+        // names the active tab's in-flight request: a background landing
+        // must not cancel it, so only a response naming the active tab
+        // clears hover_request_.
+        if (stamp.tab_id == tab().id)
+          hover_request_ = 0;
+        Tab::Lsp_latch latch;
+        latch.kind = Tab::Lsp_latch::Kind::hover;
         const auto contents = result.find("contents");
-        const std::string text = contents == result.end()
-                                     ? std::string{}
-                                     : lsp::hover_text(*contents);
-        if (text.empty()) {
-          if (x < 0.0f)
-            status_notice_ = "No hover information";
-          return;
-        }
-        hover_panel_ = Hover_panel{text, x, y};
-        lsp_ui_dirty_ = true;
+        latch.text = contents == result.end() ? std::string{}
+                                              : lsp::hover_text(*contents);
+        latch.x = x;
+        latch.y = y;
+        land_lsp_response(std::move(latch), stamp);
       },
       std::chrono::seconds(5));
 }

@@ -233,10 +233,13 @@ target("gen_lua_types")
 
 -- test_app: the headless app loop itself. test_tabs (stage 14): the tab
 -- list (open/switch/close, per-tab state, the save job's owner routing, the
--- watcher's background latch) on the same loop.
+-- watcher's background latch) on the same loop. test_lsp_landing: the
+-- per-tab LSP landing judge/latch/promote unit (injected responses, no
+-- server, no window beyond the headless loop).
 headless_app_test("app")
 headless_app_test("tabs")
 headless_app_test("session")
+headless_app_test("lsp_landing")
 
 -- tree-sitter grammars + queries ship next to this binary so the dlopen
 -- fallback and highlight loading find them.

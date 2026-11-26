@@ -766,3 +766,81 @@ TEST_CASE("restart drops stale clients and reopens the document") {
   CHECK(stops == 1);
   CHECK(manager.client_count() == 1);
 }
+
+TEST_CASE("diagnostics for a background session's URI land in the store; "
+          "close and restart clear them") {
+  // Diagnostics never route through the tab landing at all: they arrive in
+  // the URI-keyed DiagnosticStore whenever an open session exists and are
+  // rendered on activation, so an in-flight batch for a session whose tab
+  // went to the background lands exactly like the active one's. This is a
+  // test-only pin of that property.
+  FakeTransport *fake = nullptr;
+  otter::lsp::LspManager manager([&fake] {
+    auto transport = std::make_unique<FakeTransport>();
+    fake = transport.get();
+    return std::unique_ptr<otter::lsp::Transport>(std::move(transport));
+  });
+  manager.register_server("fake", "cpp", {".cpp"}, "fake-server");
+
+  // Two sessions under one client: `active` stands for the tab on screen,
+  // `background` for the one the user just switched away from.
+  Document active;
+  active.insert(0, "int main() {}\n");
+  Document background;
+  background.insert(0, "int other() {}\n");
+  const std::string active_path = "/tmp/otter_lsp_land_active.cpp";
+  const std::string background_path = "/tmp/otter_lsp_land_background.cpp";
+  REQUIRE(manager.on_document_opened(active, active_path));
+  REQUIRE(manager.on_document_opened(background, background_path));
+  fake->push(R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}})");
+  manager.tick();
+
+  // Diagnostics naming the background session's URI ingest normally.
+  const std::string background_uri =
+      otter::platform::path_to_uri(background_path);
+  fake->push(
+      "{\"jsonrpc\":\"2.0\","
+      "\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +
+      background_uri +
+      "\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+      "\"end\":{\"line\":0,\"character\":3}},\"severity\":2,"
+      "\"message\":\"warn\"}]}}");
+  CHECK(manager.tick());
+  CHECK(manager.diagnostics().warning_count(background_uri) == 1);
+
+  // A batch for the active session's URI lands the same way.
+  const std::string active_uri = otter::platform::path_to_uri(active_path);
+  fake->push(
+      "{\"jsonrpc\":\"2.0\","
+      "\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +
+      active_uri +
+      "\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+      "\"end\":{\"line\":0,\"character\":4}},\"severity\":1,"
+      "\"message\":\"err\"}]}}");
+  CHECK(manager.tick());
+  CHECK(manager.diagnostics().error_count(active_uri) == 1);
+
+  // Closing the background session clears its URI's diagnostics; the
+  // active session's entry is untouched.
+  manager.on_document_closed(background);
+  CHECK(manager.diagnostics().query(background_uri, 0, 100).empty());
+  CHECK(manager.diagnostics().error_count(active_uri) == 1);
+
+  // A restart drops every client and wipes the whole store, then re-opens
+  // the surviving session.
+  manager.on_document_opened(active, active_path);
+  fake->push(R"({"jsonrpc":"2.0","id":2,"result":{"capabilities":{}}})");
+  manager.tick();
+  fake->push(
+      "{\"jsonrpc\":\"2.0\","
+      "\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +
+      active_uri +
+      "\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+      "\"end\":{\"line\":0,\"character\":4}},\"severity\":1,"
+      "\"message\":\"err again\"}]}}");
+  CHECK(manager.tick());
+  CHECK(manager.diagnostics().error_count(active_uri) == 1);
+
+  manager.restart(active, active_path);
+  CHECK(manager.diagnostics().query(active_uri, 0, 100).empty());
+}

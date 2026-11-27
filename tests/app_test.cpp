@@ -27,12 +27,14 @@
 #include "render/render.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
+#include "script/rollback.h"
 #include "sdl/sdl.h"
 #include "string_shadow.h"
 #include "ui/editor_view.h"
 #include "ui/file_tree_view.h"
 #include "ui/output_view.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -8630,6 +8632,285 @@ TEST_CASE("panel lifecycle: create, place, focus, destroy") {
   auto root = app.panel_layout();
   CHECK(root.is_leaf());
   CHECK(root.panel_id() == "editor");
+}
+
+TEST_CASE("a failing config rolls the panel layout, visibility, focus and "
+          "panels back") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+
+  const std::string cfg = otter::test::temp_path("otter_layout_rollback.lua");
+  {
+    std::ofstream out(cfg, std::ios::binary);
+    out << R"lua(
+assert(otter.panel.create("notes", "placeholder"))
+assert(otter.layout.set{
+  split = "row",
+  children = {
+    { panel = "files", kind = "filetree" },
+    { panel = "editor", kind = "editor" },
+    { panel = "notes", kind = "placeholder" },
+  },
+})
+assert(otter.panel.show("files"))
+assert(otter.panel.focus("notes"))
+error("boom")
+)lua";
+  }
+  const auto failed = app.load_config(cfg);
+  REQUIRE_FALSE(failed.has_value()); // the fixture died at its LAST line
+  CHECK(failed.error().detail.find("boom") != std::string::npos);
+
+  // The default tree is back: row{ files, column{ editor, output } }.
+  const otter::ui::Layout_node &root = app.panel_layout();
+  CHECK_FALSE(root.is_leaf());
+  REQUIRE(root.children().size() == 2);
+  CHECK(root.children()[0].panel_id() == "files");
+  REQUIRE(root.children()[1].children().size() == 2);
+  CHECK(root.children()[1].children()[0].panel_id() == "editor");
+  CHECK(root.children()[1].children()[1].panel_id() == "output");
+  // The script panel is gone, the files panel is hidden again (the script
+  // showed it) and the pre-config focus (the script focused notes) stands.
+  CHECK(app.focus_manager().find("notes") == nullptr);
+  REQUIRE(app.focus_manager().find("files") != nullptr);
+  CHECK_FALSE(app.focus_manager().find("files")->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+}
+
+TEST_CASE("a successful config keeps its layout, visibility and created "
+          "panel") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+
+  const std::string ok = otter::test::temp_path("otter_layout_ok.lua");
+  {
+    std::ofstream out(ok, std::ios::binary);
+    out << R"lua(
+assert(otter.panel.create("notes", "placeholder"))
+assert(otter.layout.set{
+  split = "row",
+  children = {
+    { panel = "files", kind = "filetree" },
+    { panel = "editor", kind = "editor" },
+    { panel = "notes", kind = "placeholder" },
+  },
+})
+assert(otter.panel.show("files"))
+)lua";
+  }
+  REQUIRE(app.load_config(ok));
+
+  auto *notes = app.focus_manager().find("notes");
+  REQUIRE(notes != nullptr);
+  CHECK(notes->kind() == otter::ui::Widget_kind::placeholder);
+  // the layout stuck: notes is a placed leaf and files is visible again
+  CHECK_FALSE(notes->rect().empty());
+  CHECK(app.focus_manager().find("files")->visible());
+}
+
+TEST_CASE("a failing config rolls layout and keymap binds together") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+
+  const std::string cfg = otter::test::temp_path("otter_layout_keymap.lua");
+  {
+    std::ofstream out(cfg, std::ios::binary);
+    out << R"lua(
+assert(otter.layout.set{
+  split = "row",
+  children = {
+    { panel = "editor", kind = "editor" },
+  },
+})
+otter.keymap.bind("Z Z", "move_doc_end")
+error("boom")
+)lua";
+  }
+  const auto failed = app.load_config(cfg);
+  REQUIRE_FALSE(failed.has_value()); // the fixture died at its LAST line
+  CHECK(failed.error().detail.find("boom") != std::string::npos);
+
+  // The default tree is back (the script tree had a single editor leaf).
+  CHECK_FALSE(app.panel_layout().is_leaf());
+  REQUIRE(app.panel_layout().children().size() == 2);
+  CHECK(app.panel_layout().children()[0].panel_id() == "files");
+
+  // The bind is gone from the base keymap (a script-side row: rollback
+  // rebuilds the base layer from the snapshot rows).
+  bool bound = false;
+  for (const auto &[seq, id] : app.base_keymap().list_bindings())
+    if (otter::key::format_seq(seq) == "Z Z")
+      bound = true;
+  CHECK_FALSE(bound);
+}
+
+TEST_CASE("rollback seam: script panels diff-recreate across a restore") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+
+  // Round 1: the panel exists at snapshot time and dies after it — restore
+  // recreates it from the created-list diff, with the right kind, and it
+  // stays destroyable (back in the created list).
+  REQUIRE(app.create_panel("notes", "placeholder"));
+  otter::script::Snapshot before = otter::script::take_snapshot(*app.script());
+  REQUIRE(app.destroy_panel("notes"));
+  CHECK(app.focus_manager().find("notes") == nullptr);
+  const std::string rollback =
+      otter::script::restore_snapshot(*app.script(), before);
+  CHECK(rollback.empty());
+  auto *notes = app.focus_manager().find("notes");
+  REQUIRE(notes != nullptr);
+  CHECK(notes->kind() == otter::ui::Widget_kind::placeholder);
+  CHECK(std::find(app.created_panels().begin(), app.created_panels().end(),
+                  std::string("notes")) != app.created_panels().end());
+  // and the claim is exercised: notes is destroyable again
+  REQUIRE(app.destroy_panel("notes"));
+  CHECK(app.focus_manager().find("notes") == nullptr);
+
+  // Round 2: the panel is created AFTER the snapshot — restore destroys it
+  // (absent from the snapshot) and puts the tree back.
+  before = otter::script::take_snapshot(*app.script());
+  REQUIRE(app.create_panel("scratch", "placeholder"));
+  CHECK(app.focus_manager().find("scratch") != nullptr);
+  CHECK(otter::script::restore_snapshot(*app.script(), before).empty());
+  CHECK(app.focus_manager().find("scratch") == nullptr);
+  CHECK(std::find(app.created_panels().begin(), app.created_panels().end(),
+                  std::string("scratch")) == app.created_panels().end());
+}
+
+TEST_CASE("rollback restores the snapshot's kind when a script re-creates "
+          "an id as another kind") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+
+  // The snapshot holds notes as a PLACEHOLDER, PLACED in the tree: the
+  // kind diff keys on (id, kind) so the snapshot's kind wins, and the
+  // re-assert matters — the kind-diff destroy drops the leaf from the
+  // just-installed tree, and only the re-assert lays it out again. An
+  // id-only diff would skip the recreate and keep the script's new kind.
+  REQUIRE(app.create_panel("notes", "placeholder"));
+  app.set_panel_layout(otter::ui::Layout_node::split(
+      otter::ui::Split_direction::row,
+      {otter::ui::Layout_node::leaf("files"),
+       otter::ui::Layout_node::leaf("editor"),
+       otter::ui::Layout_node::leaf("notes")}));
+  otter::script::Snapshot before = otter::script::take_snapshot(*app.script());
+  REQUIRE(app.destroy_panel("notes"));
+  REQUIRE(app.create_panel("notes", "filetree"));
+  auto *notes = app.focus_manager().find("notes");
+  REQUIRE(notes != nullptr);
+  CHECK(notes->kind() == otter::ui::Widget_kind::filetree);
+
+  CHECK(otter::script::restore_snapshot(*app.script(), before).empty());
+  notes = app.focus_manager().find("notes");
+  REQUIRE(notes != nullptr);
+  CHECK(notes->kind() == otter::ui::Widget_kind::placeholder);
+  // The re-assert laid the snapshot tree back out: notes is placed again.
+  CHECK_FALSE(notes->rect().empty());
+}
+
+TEST_CASE("reload sweeps the layout back to the baseline, then config "
+          "files re-apply") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+
+  // Phase A: a config loaded OUTSIDE the loader's scan (load_config on a
+  // temp file) survives only until the next reload. The baseline restore
+  // resets the tree, the script panels, visibility and focus to the C++
+  // defaults, and nothing re-applies the temp file.
+  const std::string cfg = otter::test::temp_path("otter_reload_sweep.lua");
+  {
+    std::ofstream out(cfg, std::ios::binary);
+    out << R"lua(
+assert(otter.panel.create("notes", "placeholder"))
+assert(otter.layout.set{
+  split = "row",
+  children = {
+    { panel = "files", kind = "filetree" },
+    { panel = "editor", kind = "editor" },
+    { panel = "notes", kind = "placeholder" },
+  },
+})
+assert(otter.panel.hide("files"))
+assert(otter.panel.focus("notes"))
+)lua";
+  }
+  REQUIRE(app.load_config(cfg));
+  REQUIRE(app.focus_manager().find("notes") != nullptr);
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "notes");
+
+  app.script()->reload();
+
+  CHECK(app.focus_manager().find("notes") == nullptr);
+  CHECK(app.created_panels().empty());
+  // The default tree is back: row{ files, column{ editor, output } }.
+  const otter::ui::Layout_node &root = app.panel_layout();
+  CHECK_FALSE(root.is_leaf());
+  REQUIRE(root.children().size() == 2);
+  CHECK(root.children()[0].panel_id() == "files");
+  REQUIRE(root.children()[1].children().size() == 2);
+  CHECK(root.children()[1].children()[0].panel_id() == "editor");
+  CHECK(root.children()[1].children()[1].panel_id() == "output");
+  // The baseline's visibility and focus stand (the config's hide/focus do
+  // not survive a reload, and the test's pre-config hide_files_panel call
+  // does not either — the baseline predates it).
+  REQUIRE(app.focus_manager().find("files") != nullptr);
+  CHECK(app.focus_manager().find("files")->visible());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+
+  // Phase B: a config the loader discovers (a pinned OTTER_CONFIG_DIR with
+  // an init.lua) re-applies on the reload's load_all: the panel returns
+  // with its layout and visibility. The env is restored before the
+  // asserts so a failure cannot leak the overrides into the suite.
+  const std::string dir = otter::test::fresh_temp_dir("otter_reload_cfg_dir");
+  // fresh_temp_dir only CLEARS the path; the ofstream below cannot create
+  // the directory, and a missing init.lua is a quiet skip (load_file's
+  // contract), so the config dir is created here.
+  std::filesystem::create_directory(dir);
+  {
+    std::ofstream out(std::filesystem::path(dir) / "init.lua",
+                      std::ios::binary);
+    out << R"lua(
+assert(otter.panel.create("notes", "placeholder"))
+assert(otter.layout.set{
+  split = "row",
+  children = {
+    { panel = "files", kind = "filetree" },
+    { panel = "editor", kind = "editor" },
+    { panel = "notes", kind = "placeholder" },
+  },
+})
+assert(otter.panel.hide("files"))
+)lua";
+  }
+  otter::test::unset_env_var("OTTER_NO_CONFIG");
+  otter::test::set_env_var("OTTER_CONFIG_DIR", dir.c_str());
+  app.script()->reload();
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  otter::test::unset_env_var("OTTER_CONFIG_DIR");
+
+  auto *reapplied = app.focus_manager().find("notes");
+  REQUIRE(reapplied != nullptr);
+  CHECK(reapplied->kind() == otter::ui::Widget_kind::placeholder);
+  CHECK_FALSE(reapplied->rect().empty()); // the layout.set re-applied too
+  CHECK(app.created_panels().size() == 1);
+  REQUIRE(app.focus_manager().find("files") != nullptr);
+  CHECK_FALSE(app.focus_manager().find("files")->visible());
 }
 
 TEST_CASE("search highlights cover every match") {

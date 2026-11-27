@@ -10,13 +10,13 @@
 // otter.layout.set leaves the previous state untouched.
 //
 // KNOWN LIMITATION (rollback scope): script/rollback.h's Snapshot covers
-// keymaps, states, modes, rules, slots, config, commands and aliases — it
-// does NOT cover panel visibility, a panel key layer installed here, or the
-// layout tree. A failed init.lua therefore does not restore those changes.
+// keymaps, states, modes, rules, slots, config, commands, aliases, and the
+// panel layout sweep (layout tree, per-panel visibility, focus, and
+// script-created panels). It does NOT cover a panel key layer installed
+// here (otter.panel.bind rows) — a failed init.lua does not restore those.
 // (ScriptEngine::reload() separately drops the panel-layer rows whose
 // commands died with the generation, but that is a reload concern, not the
-// per-file rollback.) Extending the snapshot to them is a later detail
-// (deliberately out of scope here).
+// per-file rollback.)
 
 #pragma once
 

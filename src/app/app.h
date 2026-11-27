@@ -415,6 +415,12 @@ public:
   // editor state). "editor"/"output" are singletons.
   bool create_panel(const std::string &id, const std::string &kind);
   bool destroy_panel(const std::string &id);
+  // The ids otter.panel.create minted (destroy_panel's allow-list). The
+  // rollback sweep reads it to diff the live script-created set against a
+  // snapshot's.
+  const std::vector<std::string> &created_panels() const {
+    return created_panels_;
+  }
   // Tree-driven activation: opens the file but keeps the tree focused.
   bool open_from_file_tree(const std::filesystem::path &path);
   // Best-effort canonicalization: the raw spelling on any failure (recent
@@ -794,8 +800,12 @@ public:
   const ui::Layout_node &panel_layout() const { return panel_layout_; }
 
   // Replace the tree (the caller validated every leaf), re-derive the rects
-  // immediately when the geometry is known, and keep focus untouched.
+  // immediately when the geometry is known, and keep focus untouched. Any
+  // live seam drag ends first: its hit points into the tree being replaced,
+  // so no layout swap — otter.layout.set included — can move the tree under
+  // a drag.
   void set_panel_layout(ui::Layout_node layout) {
+    end_seam_drag();
     panel_layout_ = std::move(layout);
     layout_dirty_ = true;
     recompute_layout_rects();

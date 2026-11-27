@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 #include "ui/layout.h"
 
@@ -26,6 +27,23 @@ namespace otter::ui {
 // Content kinds the C++ side provides. A Lua layout names a kind per panel
 // instance; the instance id is Lua's to choose.
 enum class Widget_kind : std::uint8_t { editor, filetree, output, placeholder };
+
+// The Lua-visible name of a widget kind ("" is never returned for a
+// registered panel; the enum is exhaustive). Shared with the script
+// bindings and the rollback snapshot so the spelling cannot drift.
+inline std::string_view kind_name(Widget_kind kind) {
+  switch (kind) {
+  case Widget_kind::editor:
+    return "editor";
+  case Widget_kind::filetree:
+    return "filetree";
+  case Widget_kind::output:
+    return "output";
+  case Widget_kind::placeholder:
+    return "placeholder";
+  }
+  return "";
+}
 
 // Per-render style inputs App owns. Lives in widget.h (not panel.h) because a
 // Panel owns a Widget: putting it with the container would force a cycle.

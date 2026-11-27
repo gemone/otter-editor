@@ -10,6 +10,7 @@
 #include "ui/editor_view.h"
 #include "ui/focus_manager.h"
 #include "ui/layout.h"
+#include "ui/widget.h"
 
 #include <sol/sol.hpp>
 
@@ -25,22 +26,6 @@
 namespace otter::script {
 
 namespace {
-
-// The Lua-visible name of a widget kind ("" is never returned for a
-// registered panel; the enum is exhaustive).
-std::string_view kind_name(ui::Widget_kind kind) {
-  switch (kind) {
-  case ui::Widget_kind::editor:
-    return "editor";
-  case ui::Widget_kind::filetree:
-    return "filetree";
-  case ui::Widget_kind::output:
-    return "output";
-  case ui::Widget_kind::placeholder:
-    return "placeholder";
-  }
-  return "";
-}
 
 // The optional `weight` of a layout node (leaf or nested split). Absent =
 // 1.0; anything present must be a positive number.
@@ -150,9 +135,10 @@ bool parse_layout_node(sol::table node, const ui::Focus_manager &focus,
       return false;
     }
     const std::string kind = kind_obj.as<std::string>();
-    if (kind != kind_name(panel->kind())) {
+    if (kind != ui::kind_name(panel->kind())) {
       error = "panel '" + id + "' is kind '" +
-              std::string(kind_name(panel->kind())) + "', not '" + kind + "'";
+              std::string(ui::kind_name(panel->kind())) + "', not '" + kind +
+              "'";
       return false;
     }
     out = ui::Layout_node::leaf(id, 1.0f);
@@ -370,7 +356,7 @@ void View_bindings::bind_all(sol::state &lua) {
   panel.set_function("kind", [app](sol::object id_obj) -> std::string {
     return guarded("otter.panel.kind", std::string{}, [&]() -> std::string {
       const ui::Panel *target = panel_for(app, "otter.panel.kind", id_obj);
-      return target != nullptr ? std::string(kind_name(target->kind()))
+      return target != nullptr ? std::string(ui::kind_name(target->kind()))
                                : std::string{};
     });
   });

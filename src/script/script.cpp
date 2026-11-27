@@ -557,7 +557,9 @@ void ScriptEngine::reload() {
   // active state while its on_exit closure still runs on the living
   // state. It also wholesale-replaces the five registries and the mode
   // set with the C++ baseline rows (cleared above, while the dying state
-  // could still free them).
+  // could still free them), and the layout sweep resets the tree,
+  // visibility, focus and the script-created panels to the C++ default —
+  // load_all re-applies the config files afterwards.
   restore_snapshot(*this, *baseline_);
   // Panel key layers are App-side artifacts too, but the baseline snapshot
   // does not own them: otter.panel.bind installs script-command rows into

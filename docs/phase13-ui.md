@@ -357,7 +357,7 @@ LuaLS 按该配置启动；补全/悬停来自 stub，真实诊断来自 LuaLS�
 | `otter.panel.destroy(id)` | 仅可销毁脚本创建的面板；内置三面板（editor/files/output）受保护。销毁时从布局树移除该叶并折叠单子节点，焦点按 hide 规则迁移 |
 | 布局引用 | 新面板创建后处于**未放置**状态（rect 为空 = 不可见），在 `otter.layout.set` 的 spec 里引用其 id 即可放置 |
 
-已知限制：脚本创建的面板**不参与**配置回滚（`script/rollback.h` 快照不含面板/布局）——S2 计划补全。
+已知限制：面板键层（`otter.panel.bind` 行）不参与配置回滚（布局/可见性/焦点/脚本面板已入快照）；`ScriptEngine::reload()` 会清理命令已随代际消亡的层行。
 
 ### otter.history（线性历史）
 

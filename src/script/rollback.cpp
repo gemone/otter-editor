@@ -3,6 +3,7 @@
 #include "app/app.h"
 #include "log/log.h"
 #include "script/script.h"
+#include "ui/widget.h"
 
 #include <algorithm>
 #include <utility>
@@ -34,6 +35,18 @@ Snapshot take_snapshot(ScriptEngine &engine) {
         s.states.emplace_back(n, st->keymap.list_bindings());
     for (const command::Command *cmd : app->commands().all())
       s.commands.push_back(*cmd);
+    // The layout sweep: the tree as a deep value, every panel's visibility,
+    // the focus and the script-created set (kind names so restore can
+    // recreate what a failing file destroyed).
+    s.layout = app->panel_layout();
+    for (const ui::Panel *panel : app->focus_manager().all_panels())
+      s.visibility.emplace_back(std::string(panel->id()), panel->visible());
+    if (const ui::Panel *focused = app->focus_manager().focus())
+      s.focus_id = std::string(focused->id());
+    for (const std::string &id : app->created_panels())
+      if (const ui::Panel *panel = app->focus_manager().find(id))
+        s.created_panels.emplace_back(
+            id, std::string(ui::kind_name(panel->kind())));
   }
   s.aliases = engine.aliases().list();
   s.leader = key::leader_key();
@@ -113,6 +126,49 @@ std::string restore_snapshot(ScriptEngine &engine, const Snapshot &s,
       if (const auto anchor = app::parse_popup_anchor(s.popup_position))
         app->set_popup_anchor(*anchor);
     }
+
+    // The layout sweep. The order is load-bearing: the tree swap runs
+    // first so the swap ends any live seam drag (inside set_panel_layout)
+    // before ANY tree mutation — the drag's hit points into the tree
+    // being replaced; the created-panel diff then runs destroy-before-
+    // recreate (a same-id recreate fails benignly when the id got taken
+    // in between); and the recreated panels exist before visibility
+    // and focus re-apply (both walk panel ids). Every step's failure is a
+    // benign state (the panel already went, the id got taken in between):
+    // debug-log and keep going, restore never aborts.
+    // (Reload's baseline restore sweeps the same way — script panels are
+    // briefly torn down and load_all recreates them.)
+    bool re_laid_out = false;
+    app->set_panel_layout(s.layout);
+    {
+      // A copy: destroy_panel erases from the live list mid-iteration.
+      const std::vector<std::string> live = app->created_panels();
+      for (const std::string &id : live)
+        if (std::none_of(s.created_panels.begin(), s.created_panels.end(),
+                         [&](const auto &entry) { return entry.first == id; }))
+          if (!app->destroy_panel(id))
+            log_.debug("rollback: panel '{}' already gone", id);
+    }
+    for (const auto &[id, kind] : s.created_panels) {
+      const ui::Panel *panel = app->focus_manager().find(id);
+      if (panel == nullptr) {
+        if (!app->create_panel(id, kind))
+          log_.debug("rollback: panel '{}' not recreated", id);
+      } else if (std::string(ui::kind_name(panel->kind())) != kind) {
+        // Same id, other kind (the script destroyed and re-created the
+        // id): the snapshot's kind wins — destroy + recreate.
+        if (!app->destroy_panel(id) || !app->create_panel(id, kind))
+          log_.debug("rollback: panel '{}' not re-created as '{}'", id, kind);
+        re_laid_out = true; // the destroy dropped the snapshot tree's leaf
+      }
+    }
+    if (re_laid_out)
+      app->set_panel_layout(s.layout); // the snapshot tree, leaf restored
+    for (const auto &[id, visible] : s.visibility)
+      if (!app->set_panel_visible(id, visible))
+        log_.debug("rollback: panel '{}' not re-shown/hidden", id);
+    if (!s.focus_id.empty() && !app->focus_manager().set_focus(s.focus_id))
+      log_.debug("rollback: focus '{}' not restorable", s.focus_id);
   }
 
   // aliases + leader are engine-level (rollback restores them without

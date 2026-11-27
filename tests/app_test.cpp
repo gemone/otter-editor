@@ -1415,7 +1415,7 @@ TEST_CASE("mx: backspace edits the query, never the document") {
   REQUIRE(app.run() == 0);
 
   CHECK(text_of(app.document()) == "hello\n"); // body untouched by bspc
-  CHECK(app.states().active() == nullptr);       // esc returned to base
+  CHECK(app.states().active() == nullptr);     // esc returned to base
 }
 
 TEST_CASE("mx: base chords do not fire under the echo line") {
@@ -1760,7 +1760,7 @@ TEST_CASE("real events: a bound bare key runs without typing its letter") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == 3);                // move_doc_end ran
+  CHECK(app.editor().cursor().line() == 3);              // move_doc_end ran
   CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // no 'q' typed
 }
 
@@ -2098,7 +2098,7 @@ TEST_CASE("modal plugin: visual d cuts charwise and p restores it") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().register_text(0) == "on");     // the cut carried
+  CHECK(app.editor().register_text(0) == "on");   // the cut carried
   CHECK(text_of(app.document()) == "one\ntwo\n"); // p restored the cut
   CHECK(app.states().active_name() == "normal");
 }
@@ -5468,8 +5468,8 @@ TEST_CASE("a toast click raises no card while the command line is open") {
   App app;
   app.post_message(otter::app::Severity::warn, "boom",
                    otter::app::Message_options{.detail = "stack trace"});
-  pump_frames(1); // a frame arms the toast's drawn rect
-  otter::sdl::push_raw_key('/');      // opens the search prompt
+  pump_frames(1);                // a frame arms the toast's drawn rect
+  otter::sdl::push_raw_key('/'); // opens the search prompt
   otter::sdl::push_mouse_button(600.0f, 705.0f); // the toast lane, hidden
   otter::sdl::push_key(Key::escape);             // closes the prompt
   push_quit_cmd();
@@ -5483,7 +5483,7 @@ TEST_CASE("a toast click raises no card while the palette is open") {
   app.post_message(otter::app::Severity::warn, "boom",
                    otter::app::Message_options{.detail = "stack trace"});
   pump_frames(1); // a frame arms the toast's drawn rect
-  push_alt_x();                       // opens M-x
+  push_alt_x();   // opens M-x
   otter::sdl::push_mouse_button(600.0f, 705.0f); // the toast lane
   otter::sdl::push_key(Key::escape);             // mx_cancel
   push_quit_cmd();
@@ -5895,7 +5895,7 @@ TEST_CASE("popup_action_window bytes are pinned") {
   CHECK(otter::app::popup_action_window(four, 0).scroll == 0);
   CHECK(
       otter::app::popup_action_window(four, 0).rows ==
-        std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
+      std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
   CHECK(otter::app::popup_action_window(four, 1).scroll == 0); // middle
   CHECK(otter::app::popup_action_window(four, 3).scroll == 1); // last
   CHECK(
@@ -5910,7 +5910,7 @@ TEST_CASE("popup_action_window bytes are pinned") {
   CHECK(otter::app::popup_action_window(nine, 0).more_below);
   CHECK(
       otter::app::popup_action_window(nine, 0).rows ==
-        std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
+      std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
   CHECK(otter::app::popup_action_window(nine, 4).scroll == 2); // middle
   CHECK(otter::app::popup_action_window(nine, 4).more_above);
   CHECK(otter::app::popup_action_window(nine, 4).more_below);
@@ -6011,7 +6011,7 @@ error("boom")
 }
 
 TEST_CASE("action navigation: arrows move the highlight and scroll the 3-row "
-    "window") {
+          "window") {
   REQUIRE(g_dummy_env);
   App app;
   std::vector<otter::app::Popup_action> five;
@@ -6022,7 +6022,7 @@ TEST_CASE("action navigation: arrows move the highlight and scroll the 3-row "
   CHECK(app.popup_selected_action() == 0);
   CHECK(
       otter::app::popup_action_window(five, 0).rows ==
-        std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
+      std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
   CHECK(otter::app::popup_action_window(five, 4).scroll == 2);
   CHECK(
       otter::app::popup_action_window(five, 4).rows ==
@@ -6090,9 +6090,9 @@ TEST_CASE("dynamic action keys run their row and beat digits") {
   app.open_action_popup("Pick", "body",
                         {action_row(
                              "Dismiss", [&] { ++first; }, "d"),
-       action_row("Retry", [&] { ++second; }, "r")});
+                         action_row("Retry", [&] { ++second; }, "r")});
   CHECK(app.popup_action_count() == 2);
-  otter::sdl::push_raw_key('r');  // row 2's declared key
+  otter::sdl::push_raw_key('r');    // row 2's declared key
   otter::sdl::push_text_input("r"); // its text must not land in the document
   push_quit_cmd();
   REQUIRE(app.run() == 0);
@@ -7362,11 +7362,11 @@ TEST_CASE("search past the match cap keeps n/N and highlights exact") {
 
   otter::sdl::push_raw_key('/');
   otter::sdl::push_text_input("a");
-  otter::sdl::push_key(Key::enter);       // 200k hits, list capped at 100k
-  otter::sdl::push_raw_key('g', true);   // G: last line (byte 400000)
-  otter::sdl::push_raw_key('n', true);   // N: the last match, past the cap
+  otter::sdl::push_key(Key::enter);    // 200k hits, list capped at 100k
+  otter::sdl::push_raw_key('g', true); // G: last line (byte 400000)
+  otter::sdl::push_raw_key('n', true); // N: the last match, past the cap
   for (int i = 0; i < 8; ++i)
-    otter::sdl::push_raw_key(0x0FFFFF);  // service ticks for the sweep + paint
+    otter::sdl::push_raw_key(0x0FFFFF); // service ticks for the sweep + paint
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
@@ -9015,9 +9015,9 @@ TEST_CASE("rollback restores the snapshot's kind when a script re-creates "
   REQUIRE(app.create_panel("notes", "placeholder"));
   app.set_panel_layout(
       otter::ui::Layout_node::split(otter::ui::Split_direction::row,
-      {otter::ui::Layout_node::leaf("files"),
-       otter::ui::Layout_node::leaf("editor"),
-       otter::ui::Layout_node::leaf("notes")}));
+                                    {otter::ui::Layout_node::leaf("files"),
+                                     otter::ui::Layout_node::leaf("editor"),
+                                     otter::ui::Layout_node::leaf("notes")}));
   otter::script::Snapshot before = otter::script::take_snapshot(*app.script());
   REQUIRE(app.destroy_panel("notes"));
   REQUIRE(app.create_panel("notes", "filetree"));
@@ -9568,8 +9568,8 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g', /*shift=*/true); // G after the paste
-  push_undo(); // undo the paste (progressive)
-  push_undo(); // undo the cut (progressive)
+  push_undo();                                   // undo the paste (progressive)
+  push_undo();                                   // undo the cut (progressive)
   // motions DURING the replays (the reported freeze: G mid-undo)
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('g');

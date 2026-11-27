@@ -29,6 +29,10 @@ namespace otter::app {
 class App;
 }
 
+namespace otter::ui {
+struct Filetree_row;
+} // namespace otter::ui
+
 namespace otter::log {
 class Logger;
 }
@@ -199,9 +203,23 @@ public:
   std::string tabbar_text(const Tabbar_material &material,
                           std::span<const std::string> mode_stack);
 
+  // filetree.render(row, index) -> string. Empty = the row keeps its
+  // built-in name this frame (no slot, nil, an error, a non-string
+  // return). tabbar_text's contract one list over: the ask rides the
+  // file tree's render row loop (the press path resolves by ROW INDEX,
+  // so draw-time asking cannot desync press/paint), the caller hands the
+  // focused mode stack in and owns the frame-wide budget scope around the
+  // loop (see MemoryGuard::begin_frame) — one 20 ms stall per pass, not
+  // one per row. The row arrives as the view's own ui::Filetree_row (the
+  // engine reads the fields; no per-row material copy — unlike
+  // Tabbar_material there is exactly one consumer chain).
+  std::string filetree_text(const ui::Filetree_row &row,
+                            std::span<const std::string> mode_stack);
+
   // Whether ANY slot registration answers `name` (any mode layer). The
-  // tab bar's no-slot fast path: one name-only registry scan per rebuild
-  // instead of one Lua entry per visible tab.
+  // render ask-points' no-slot fast path (the tab bar's per rebuild, the
+  // file tree's per pass): one name-only registry scan instead of one Lua
+  // entry per visible tab / row.
   bool has_slot(std::string_view name) const;
 
   // hover.content(doc, byte) -> string. nullopt = the LSP hover pipeline

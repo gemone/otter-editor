@@ -3712,6 +3712,248 @@ TEST_CASE("tabbar.render replaces the label text only") {
   CHECK(app.tab_bar_items()[0].width > 0.0f);
 }
 
+#include <filesystem>
+
+#include "render/render.h"
+#include "ui/file_tree_view.h"
+
+// A deterministic stand-in for the font (output_view_test precedent):
+// width == byte length, and what draw_text paints is recorded so the
+// filetree.render answer can be read straight off the drawn rows.
+namespace {
+
+class Tree_text_backend final : public otter::render::Backend {
+public:
+  void clear(otter::render::Color) override {}
+  void draw_rect(float, float, float, float, otter::render::Color) override {}
+  void draw_text(float x, float y, std::string_view text,
+                 otter::render::Color) override {
+    texts.push_back({x, y, std::string(text)});
+  }
+  void present() override {}
+  float line_height() const override { return 10.0f; }
+  float text_ascent() const override { return 0.0f; }
+  float measure_text(std::string_view text) const override {
+    return static_cast<float>(text.size());
+  }
+
+  struct Text_run {
+    float x;
+    float y;
+    std::string text;
+  };
+  std::vector<Text_run> texts;
+};
+
+// The drawn name run at a row's baseline (`y`): it paints at name_left,
+// the rightmost x on the line (the icon glyph draws at the smaller
+// indent), so the run is picked by max x — a longest-run tiebreak would
+// break on a multi-byte glyph wider than the name.
+const std::string &
+tree_name_run(const std::vector<Tree_text_backend::Text_run> &texts, float y) {
+  const Tree_text_backend::Text_run *best = nullptr;
+  for (const Tree_text_backend::Text_run &run : texts)
+    if (run.y == y && (best == nullptr || run.x > best->x))
+      best = &run;
+  static const std::string empty;
+  return best == nullptr ? empty : best->text;
+}
+
+} // namespace
+
+TEST_CASE("filetree.render replaces the row name text only") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const std::string dir = otter::test::fresh_temp_dir("otter_filetree_slot");
+  write_file(dir + "/alpha.txt", "a\n");
+  write_file(dir + "/beta.txt", "b\n");
+  REQUIRE(std::filesystem::create_directories(dir + "/sub"));
+  write_file(dir + "/sub/inner.txt", "i\n");
+  app.set_file_tree_root(dir);
+  REQUIRE(app.file_tree().select_path(dir + "/alpha.txt"));
+
+  auto *files = app.file_tree_panel();
+  REQUIRE(files != nullptr);
+  const otter::ui::Rect rect{0.0f, 0.0f, 300.0f, 100.0f};
+  const otter::ui::Chrome chrome;
+  Tree_text_backend backend;
+  auto render_pass = [&] {
+    backend.texts.clear();
+    // The live frame order: update_metrics runs before every render, so
+    // the press window here sees exactly what the running app sees — an
+    // aborted pass's shrink must survive it (update_metrics only ever
+    // shrinks drawn_rows_).
+    files->update_metrics(backend, rect);
+    files->render(backend, rect, chrome);
+  };
+  // The name run at a row's baseline: shared picker, see tree_name_run.
+  const auto text_at = [&](float y) { return tree_name_run(backend.texts, y); };
+
+  // Phases (a)-(e) ride the pre-reload state inside their own scope: the
+  // reload() sweep below tears the lua_State down, and a sol handle over
+  // a closed state unrefs into freed memory at scope end.
+  {
+    sol::state_view view(app.script()->lua_state()->raw());
+
+    // (a) No slot: the ask chain never runs (the fast path draws the
+    // built-in names straight from the tree).
+    view.safe_script("SEEN, SEEN_IDX = '', -1");
+    render_pass();
+    CHECK(view["SEEN"].get<std::string>() == "");
+    CHECK(text_at(0.0f) == "sub");
+    CHECK(text_at(10.0f) == "alpha.txt");
+    CHECK(text_at(20.0f) == "beta.txt");
+
+    // (b)+(c) The full 8-field row shape + the visible index as the slot's
+    // second argument (the tabbar.render precedent: a handler can target a
+    // row without parsing the table); the non-empty answers draw instead of
+    // the built-in names.
+    view.safe_script(R"lua(
+    SEEN, SEEN_IDX = "", -1
+    otter.slot.register("filetree.render", function(info, idx)
+      SEEN = SEEN .. info.index .. ":" .. info.path .. ":" .. info.name .. ":" ..
+             tostring(info.is_dir) .. ":" .. tostring(info.is_symlink) .. ":" ..
+             tostring(info.expanded) .. ":" .. tostring(info.selected) .. ":" ..
+             info.depth .. ";"
+      SEEN_IDX = idx
+      return "L:" .. info.name
+    end)
+  )lua");
+    render_pass();
+    const std::string sub = (std::filesystem::path(dir) / "sub").string();
+    const std::string alpha =
+        (std::filesystem::path(dir) / "alpha.txt").string();
+    const std::string beta = (std::filesystem::path(dir) / "beta.txt").string();
+    const std::string seen = view["SEEN"].get<std::string>();
+    CHECK(seen == "0:" + sub +
+                      ":sub:true:false:false:false:0;"
+                      "1:" +
+                      alpha +
+                      ":alpha.txt:false:false:false:true:0;"
+                      "2:" +
+                      beta + ":beta.txt:false:false:false:false:0;");
+    CHECK(view["SEEN_IDX"].get<int>() == 2);
+    CHECK(text_at(0.0f) == "L:sub");
+    CHECK(text_at(10.0f) == "L:alpha.txt");
+    CHECK(text_at(20.0f) == "L:beta.txt");
+
+    // (d) nil / "" / a non-string / a raising slot fall back to the built-in
+    // name (the slot registry rate-limits the error line, one per 60 s —
+    // already exercised over at the tabbar.render case).
+    view.safe_script(R"lua(otter.slot.register("filetree.render", function()
+  return nil
+end))lua");
+    render_pass();
+    CHECK(text_at(10.0f) == "alpha.txt");
+    view.safe_script(R"lua(otter.slot.register("filetree.render", function()
+  return ""
+end))lua");
+    render_pass();
+    CHECK(text_at(10.0f) == "alpha.txt");
+    view.safe_script(R"lua(otter.slot.register("filetree.render", function()
+  return 42
+end))lua");
+    render_pass();
+    CHECK(text_at(10.0f) == "alpha.txt");
+    view.safe_script(R"lua(otter.slot.register("filetree.render", function()
+  error("boom")
+end))lua");
+    render_pass();
+    CHECK(text_at(10.0f) == "alpha.txt");
+
+    // (e) A long answer is re-fit from the FINAL text: the row is depth 0,
+    // so available = 300 px - icon(2 cells = 2) - gap(1) = 297 px on the
+    // byte-width backend, and exactly the first 297 bytes draw.
+    view.safe_script(R"lua(otter.slot.register("filetree.render", function()
+  return string.rep("x", 400)
+end))lua");
+    render_pass();
+    const std::string drawn = text_at(10.0f);
+    CHECK(drawn.size() == 297);
+    CHECK(drawn.find_first_not_of('x') == std::string::npos);
+  }
+
+  // (f) reload() sweeps the slot registry: defaults return wholesale (and
+  // the dead sol closure is never invoked again), and a fresh generation's
+  // registration answers again.
+  app.script()->reload();
+  render_pass();
+  CHECK(text_at(10.0f) == "alpha.txt");
+  sol::state_view fresh(app.script()->lua_state()->raw());
+  fresh.safe_script(R"lua(otter.slot.register("filetree.render", function(info)
+  return "R:" .. info.name
+end))lua");
+  render_pass();
+  CHECK(text_at(10.0f) == "R:alpha.txt");
+  CHECK(text_at(20.0f) == "R:beta.txt");
+}
+
+TEST_CASE("filetree.render: a mid-pass refresh aborts the pass safely") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const std::string dir = otter::test::fresh_temp_dir("otter_filetree_abort");
+  write_file(dir + "/alpha.txt", "a\n");
+  write_file(dir + "/beta.txt", "b\n");
+  REQUIRE(std::filesystem::create_directories(dir + "/sub"));
+  write_file(dir + "/sub/inner.txt", "i\n");
+  app.set_file_tree_root(dir);
+
+  auto *files = app.file_tree_panel();
+  REQUIRE(files != nullptr);
+  const otter::ui::Rect rect{0.0f, 0.0f, 300.0f, 100.0f};
+  const otter::ui::Chrome chrome;
+  Tree_text_backend backend;
+  auto render_pass = [&] {
+    backend.texts.clear();
+    files->render(backend, rect, chrome);
+  };
+  const auto text_at = [&](float y) { return tree_name_run(backend.texts, y); };
+
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  // The handler refreshes the tree (a rebuild: generation up, every node
+  // pointer replaced) from inside its own row's ask. The pass must stop
+  // reading the invalidated cache, paint only the rows it drew, shrink
+  // the press window with the paint (drawn_rows_) and end the budget
+  // scope balanced.
+  view.safe_script(R"lua(
+    ASKED = ""
+    otter.slot.register("filetree.render", function(info)
+      ASKED = ASKED .. info.index .. ":" .. info.name .. ";"
+      if info.index == 1 then
+        otter.filetree.refresh()
+      end
+      return nil -- every row keeps its built-in name
+    end)
+  )lua");
+  render_pass();
+  CHECK(view["ASKED"].get<std::string>() == "0:sub;1:alpha.txt;");
+  // Rows after the mutation point stay unasked and unpainted; the asked
+  // row keeps its name (the fallback reads the copy the row carries, the
+  // freed node is never dereferenced again).
+  CHECK(text_at(0.0f) == "sub");
+  CHECK(text_at(10.0f) == "alpha.txt");
+  CHECK(text_at(20.0f) == "");
+  // The press window shrank with the paint: the undrawn row resolves to
+  // no row (and does not activate the file behind it).
+  CHECK_FALSE(files->on_mouse_press(5.0f, 20.0f));
+
+  // The abort is per-frame: the next pass with a non-mutating handler
+  // asks every row again and paints all three.
+  view.safe_script(R"lua(ASKED = "")lua");
+  view.safe_script(R"lua(otter.slot.register("filetree.render", function(info)
+  ASKED = ASKED .. info.index .. ":" .. info.name .. ";"
+  return nil
+end))lua");
+  render_pass();
+  CHECK(view["ASKED"].get<std::string>() == "0:sub;1:alpha.txt;2:beta.txt;");
+  CHECK(text_at(0.0f) == "sub");
+  CHECK(text_at(10.0f) == "alpha.txt");
+  CHECK(text_at(20.0f) == "beta.txt");
+}
+
 TEST_CASE("api manifest carries the tab/session surface") {
   Engine_fixture fx;
   const auto has = [&](const std::string &name) {

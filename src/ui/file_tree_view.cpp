@@ -1,6 +1,7 @@
 #include "ui/file_tree_view.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <iterator>
 #include <optional>
 #include <utility>
@@ -128,13 +129,30 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
   // the per-row depth computation.
   const std::size_t base = static_cast<std::size_t>(
       std::distance(tree_.root().begin(), tree_.root().end()));
+  // The filetree.render asks: arm once per pass — false (no slot, nothing
+  // injected) draws byte-identical to the built-in path. A handler may
+  // mutate the tree mid-pass (otter.filetree.*), which invalidates both
+  // the visible cache (rebuilt in place) and — after a refresh — the node
+  // pointers this loop dereferences, so the pass stops rather than keep
+  // reading them (tab_bar_items' contract, one list over). Without asks
+  // nothing can mutate mid-pass, so the fast path skips the check too.
+  const bool asks = ask_begin_ ? ask_begin_() : false;
+  const std::uint64_t generation = tree_.generation();
   for (std::size_t i = first_row_; i < last; ++i) {
+    if (asks && tree_.generation() != generation) {
+      // The pass stops here, so this row never painted: shrink the press
+      // window to the rows actually drawn (the drawn_rows_ contract) — a
+      // press through the stale full-height window would otherwise resolve
+      // to a row the pass never painted.
+      drawn_rows_ = i - first_row_;
+      break;
+    }
     const file::TreeNode &node = *rows[i];
     const float y = rect.y + static_cast<float>(i - first_row_) * line_height_;
     if (selected && *selected == i)
       backend.draw_rect(rect.x, y, rect.w, line_height_, selection);
-    const float indent =
-        rect.x + static_cast<float>(depth_of(node.path, base)) * kIndent;
+    const std::size_t depth = depth_of(node.path, base);
+    const float indent = rect.x + static_cast<float>(depth) * kIndent;
     // The backend has no clip rect: a row indented past the right edge must
     // not paint over the neighbouring panel. The selection band above is the
     // only visible part of such a row, which is correct.
@@ -156,11 +174,36 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
                         icon_color(chrome.styles, icon.style));
     const float name_left = indent + icon_width + gap;
     const float available = right - name_left;
-    if (available > 0.0f)
+    if (available > 0.0f) {
+      std::string_view label = node.name;
+      // `label` and the ask's locals share this scope on purpose: the
+      // drawn view (label, answer, row) must outlive draw_text, and the
+      // built-in fallback reads the COPY the row carries (the ask may
+      // have freed the node mid-pass).
+      Filetree_row row;
+      std::optional<std::string> answer;
+      if (asks && decorate_) {
+        row.index = i;
+        row.path = node.path.string();
+        row.name = node.name;
+        row.is_dir = node.is_dir;
+        row.is_symlink = node.is_symlink;
+        row.expanded = node.expanded;
+        row.selected = selected && *selected == i;
+        row.depth = depth;
+        answer = decorate_(row);
+        if (answer && !answer->empty())
+          label = *answer;
+        else
+          label = row.name; // the ask may have freed the node; use the copy
+      }
       backend.draw_text(
           name_left, y,
-          text_fit::fit_prefix(node.name, available, 0.0f, measure_text), name);
+          text_fit::fit_prefix(label, available, 0.0f, measure_text), name);
+    }
   }
+  if (asks)
+    ask_end_();
 }
 
 File_tree_view::Measure File_tree_view::measure(const Rect &area,
@@ -182,7 +225,10 @@ void File_tree_view::update_metrics(render::Backend &backend,
   const std::size_t previous_viewport = viewport_rows_;
   const Measure metrics = measure(rect, line_height_);
   viewport_rows_ = metrics.viewport_rows;
-  drawn_rows_ = metrics.drawn_rows;
+  // Only shrink between passes: render() re-establishes drawn_rows_ for
+  // every pass it runs, and raising it back here would make rows an
+  // aborted pass never painted clickable until the next render.
+  drawn_rows_ = std::min(drawn_rows_, metrics.drawn_rows);
   // Only a geometry change re-reveals the selection unconditionally: doing it
   // every frame would snap the view back after a wheel scroll away from the
   // selection. A selection moved from outside still reveals in render().

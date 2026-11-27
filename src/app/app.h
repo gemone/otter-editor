@@ -77,6 +77,7 @@ namespace otter::ui {
 class Editor_view;
 class File_tree_view;
 class Output_view;
+struct Filetree_row;
 } // namespace otter::ui
 
 namespace otter::platform {
@@ -2078,6 +2079,29 @@ private:
   // (both are the loop's job).
   void label_for(std::size_t index, ui::Tab_bar_item &item,
                  const std::vector<std::string> &mode_stack) const;
+
+  // -- filetree.render asks -------------------------------------------------
+  // The three closures the file tree's render loop arms per pass (the
+  // File_tree_view stays script-agnostic, mirroring set_activate):
+  // begin probes the slot registry (one name-only scan — zero Lua work
+  // and zero allocations when nothing registered filetree.render), opens
+  // ONE frame-wide budget scope for the whole pass and hoists one
+  // focused-mode-stack copy; end closes the scope; decorate asks one row
+  // (nullopt = keep the built-in name — no slot answer, or the frame
+  // budget spent, so the remaining rows keep their built-in names).
+  // Installed at both File_tree_view construction sites (the sidebar and
+  // otter.panel.create's instance).
+  bool filetree_asks_begin();
+  void filetree_asks_end();
+  std::optional<std::string> filetree_decorate(const ui::Filetree_row &row);
+  // One installer for the two File_tree_view construction sites (the
+  // sidebar and otter.panel.create's instance): the both-sites rule is
+  // structural, a third construction site cannot forget the asks.
+  void install_filetree_asks(ui::File_tree_view &view);
+  // The per-pass scratch the closures share (tab_bar_items' mode_stack
+  // local cannot span closures, so it lives on the App).
+  bool filetree_asks_live_ = false;
+  std::vector<std::string> filetree_mode_stack_;
   void flush_linear_history();
   // The one session-write body; `now_ms` is the stamp the throttle commits
   // (the service seam passes the injected clock, the immediate paths pass

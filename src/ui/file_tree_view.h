@@ -31,12 +31,42 @@ class Backend;
 
 namespace otter::ui {
 
+// One drawn row the injected decorator asks about (v1 asks about the
+// name text ONLY — indent, icon and the selection band stay built-in;
+// otter.filetree.set_icons already owns icons). The view stays
+// script-agnostic: no sol types, and the fields mirror what the row
+// loop already holds. `index` is the row's position in the visible
+// list — the same index the press path resolves — so draw and press
+// can never disagree about a row. Namespace level like Tab_bar_item,
+// so the App-side ask chain can name it.
+struct Filetree_row {
+  std::size_t index = 0;
+  std::string path;
+  std::string name;
+  bool is_dir = false;
+  bool is_symlink = false;
+  bool expanded = false;
+  bool selected = false;
+  std::size_t depth = 0;
+};
+
 class File_tree_view final : public Widget {
 public:
   // Called for a FILE row activation (directories toggle inside the widget).
   // The callback opens the file and reports success; the widget keeps no
   // knowledge of documents or sessions.
   using Activate = std::function<bool(const std::filesystem::path &)>;
+
+  // The per-pass ask chain, injected like Activate: begin arms the pass —
+  // false means "no asks this pass, draw the built-in names" (the
+  // no-slot fast path); end disarms; decorate asks one row. Nullopt or an
+  // empty string keeps the built-in name; a non-empty answer replaces it
+  // (truncation is re-fit from the final text). The App owns the slot
+  // walk and the frame-wide budget scope behind these.
+  using Filetree_ask_begin = std::function<bool()>;
+  using Filetree_ask_end = std::function<void()>;
+  using Filetree_decorate =
+      std::function<std::optional<std::string>(const Filetree_row &)>;
 
   explicit File_tree_view(file::Tree &tree);
 
@@ -71,6 +101,16 @@ public:
   bool on_mouse_press(float local_x, float local_y) override;
 
   void set_activate(Activate activate) { activate_ = std::move(activate); }
+
+  // The filetree.render ask chain (set_activate style: inline setters, the
+  // view stores std::function members and never learns about Lua).
+  void set_ask_begin(Filetree_ask_begin begin) {
+    ask_begin_ = std::move(begin);
+  }
+  void set_ask_end(Filetree_ask_end end) { ask_end_ = std::move(end); }
+  void set_decorate(Filetree_decorate decorate) {
+    decorate_ = std::move(decorate);
+  }
 
   // Observable state (tests; the Lua binding).
   std::size_t first_row() const { return first_row_; }
@@ -136,6 +176,9 @@ private:
   Icon_map icons_;
   keymap::Keymap keymap_;
   Activate activate_;
+  Filetree_ask_begin ask_begin_;
+  Filetree_ask_end ask_end_;
+  Filetree_decorate decorate_;
   std::size_t first_row_ = 0;
   // Full rows the last geometry/render pass actually drew. A click in the
   // partial strip below them must not resolve to an undrawn row.

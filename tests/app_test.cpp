@@ -24,6 +24,7 @@
 #include "key_helpers.h"
 #include "platform/file_lock.h"
 #include "platform/uri.h"
+#include "render/render.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "sdl/sdl.h"
@@ -4483,6 +4484,92 @@ TEST_CASE("file tree: list_expand/list_collapse change the visible rows") {
   CHECK(app.file_tree().visible().size() == collapsed + 3);
   REQUIRE(app.commands().execute(activate->id).has_value());
   CHECK(app.file_tree().visible().size() == collapsed);
+}
+
+// The drawn-output check (output_view_test precedent): width == byte
+// length, and the backend captures what draw_text paints so the slot
+// answer can be read straight off the rendered frame.
+namespace {
+
+class Slot_draw_backend final : public otter::render::Backend {
+public:
+  void clear(otter::render::Color) override {}
+  void draw_rect(float, float, float, float, otter::render::Color) override {}
+  void draw_text(float, float, std::string_view text,
+                 otter::render::Color) override {
+    texts.push_back(std::string(text));
+  }
+  void present() override {}
+  float line_height() const override { return 10.0f; }
+  float text_ascent() const override { return 0.0f; }
+  float measure_text(std::string_view text) const override {
+    return static_cast<float>(text.size());
+  }
+  std::vector<std::string> texts;
+};
+
+} // namespace
+
+TEST_CASE(
+    "filetree.render drives the App chain and the created-panel instance") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_slot_draw");
+  tree.file("one.txt", "one\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  auto *files = file_tree_panel(app);
+  REQUIRE(files != nullptr);
+  const otter::ui::Rect rect{0.0f, 0.0f, 300.0f, 100.0f};
+  const otter::ui::Chrome chrome;
+  Slot_draw_backend backend;
+  const auto has_text = [&](const std::string &needle) {
+    for (const std::string &run : backend.texts)
+      if (run == needle)
+        return true;
+    return false;
+  };
+  const auto has_prefix = [&](const std::string &prefix) {
+    for (const std::string &run : backend.texts)
+      if (run.rfind(prefix, 0) == 0)
+        return true;
+    return false;
+  };
+
+  // Registered: the answer replaces the drawn name through the App's
+  // closure chain — the end-to-end drawn-output proof (script_test owns
+  // the row shape, the fallbacks and the abort path).
+  view.safe_script(R"lua(
+    otter.slot.register("filetree.render", function(info)
+      return "SLOT:" .. info.name
+    end)
+  )lua");
+  backend.texts.clear();
+  files->render(backend, rect, chrome);
+  CHECK(has_text("SLOT:one.txt"));
+  CHECK_FALSE(has_text("one.txt"));
+
+  // The otter.panel.create-built File_tree_view asks through the SAME
+  // chain: the installer arms both construction sites.
+  REQUIRE(app.create_panel("ft2", "filetree"));
+  auto *created = app.focus_manager().find("ft2");
+  REQUIRE(created != nullptr);
+  backend.texts.clear();
+  created->render(backend, rect, chrome);
+  CHECK(has_text("SLOT:one.txt"));
+
+  // Unregister: the built-in name returns wholesale on both instances.
+  view.safe_script(R"lua(otter.slot.unregister("filetree.render"))lua");
+  backend.texts.clear();
+  files->render(backend, rect, chrome);
+  CHECK(has_text("one.txt"));
+  CHECK_FALSE(has_prefix("SLOT:"));
+  backend.texts.clear();
+  created->render(backend, rect, chrome);
+  CHECK(has_text("one.txt"));
+  CHECK_FALSE(has_prefix("SLOT:"));
 }
 
 TEST_CASE("file tree: list_activate opens a file and keeps the tree focused") {

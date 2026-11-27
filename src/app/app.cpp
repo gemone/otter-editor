@@ -516,6 +516,10 @@ App::App() {
     tree_click_open_ = false;
     return opened;
   });
+  // The filetree.render ask chain (mirrors set_activate): the view stays
+  // script-agnostic; App owns the slot walk, the frame budget scope and
+  // the mode-stack copy.
+  install_filetree_asks(*file_tree_view_);
   // The editor body is a view over the active tab's state (doc, editor,
   // viewport); the first tab already exists, and attach() rebinds the body
   // on every later switch.
@@ -1995,6 +1999,59 @@ void App::label_for(std::size_t index, ui::Tab_bar_item &item,
   if (std::string label = script_->tabbar_text(material, mode_stack);
       !label.empty())
     item.name = std::move(label);
+}
+
+// -- filetree.render asks (the file tree's draw-time name slot) -------------
+
+// The three closures File_tree_view arms per render pass, mirroring
+// tab_bar_items' shape one bar over. begin is the no-slot fast path: one
+// name-only registry scan per pass — zero Lua work and zero allocations
+// when nothing registered filetree.render — then ONE frame-wide budget
+// scope for the whole pass (one 20 ms stall per pass, not one per row)
+// and one focused-mode-stack copy hoisted for the closures (tab_bar_items'
+// stack is a local; the closures cannot share locals). end closes the
+// scope. decorate asks one row; a non-empty answer replaces the row's
+// name text and the view re-fits the truncation from the final text.
+// Mid-pass tree mutations are the view's own generation check (the view
+// owns the snapshot; the pass stops reading the invalidated cache).
+bool App::filetree_asks_begin() {
+  filetree_asks_live_ =
+      script_ != nullptr && script_->has_slot("filetree.render");
+  if (!filetree_asks_live_)
+    return false;
+  filetree_mode_stack_ = script_->focused_mode_stack();
+  script_->memory_guard().begin_frame(script::MemoryGuard::kFileTreeTimeout);
+  return true;
+}
+
+void App::filetree_asks_end() {
+  if (!filetree_asks_live_)
+    return;
+  filetree_asks_live_ = false;
+  script_->memory_guard().end_frame();
+}
+
+std::optional<std::string> App::filetree_decorate(const ui::Filetree_row &row) {
+  // The frame budget spent: the remaining rows keep their built-in names.
+  if (!filetree_asks_live_ || script_ == nullptr ||
+      script_->memory_guard().frame_exhausted())
+    return std::nullopt;
+  // The view's row arrives as-is: field-identical to what the engine
+  // turns into the Lua table, so no per-row material copy.
+  std::string answer = script_->filetree_text(row, filetree_mode_stack_);
+  if (answer.empty())
+    return std::nullopt;
+  return answer;
+}
+
+// One installer for the two File_tree_view construction sites (the
+// sidebar in the constructor and otter.panel.create's instance): the
+// both-sites rule is structural, a third site cannot forget the asks.
+void App::install_filetree_asks(ui::File_tree_view &view) {
+  view.set_ask_begin([this] { return filetree_asks_begin(); });
+  view.set_ask_end([this] { filetree_asks_end(); });
+  view.set_decorate(
+      [this](const ui::Filetree_row &row) { return filetree_decorate(row); });
 }
 
 ui::Tab_bar_geometry App::tab_bar_geometry() const {
@@ -7155,6 +7212,7 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     view->set_activate([this](const std::filesystem::path &path) {
       return open_from_file_tree(path);
     });
+    install_filetree_asks(*view);
     view->bind_default_keys(commands_);
     content = std::move(view);
   } else if (kind == "placeholder") {

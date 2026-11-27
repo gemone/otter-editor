@@ -72,8 +72,8 @@ void Misc_bindings::bind_all(sol::state &lua) {
   // REPLACES the (name, mode) point; {mode="org"} targets one mode's
   // layer, no opts = the global registration. The slot names Otter asks
   // today: indent.compute, format.before_save, statusline.render,
-  // hover.content, tabbar.render (search.highlight / fold.compute arrive
-  // with those features).
+  // hover.content, tabbar.render, filetree.render (search.highlight /
+  // fold.compute arrive with those features).
   const auto opts_mode = [](sol::variadic_args va) {
     std::string mode;
     for (const sol::object item : va) {

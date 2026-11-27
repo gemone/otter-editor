@@ -25,6 +25,7 @@ public:
   static constexpr long long kFormatTimeout = 5000;       // ms
   static constexpr long long kStatuslineTimeout = 20;     // ms
   static constexpr long long kTabBarTimeout = 20;         // ms
+  static constexpr long long kFileTreeTimeout = 20;       // ms
   static constexpr long long kCountHookInterval = 10000;  // instructions
 
   // With a state: installs the count hook and the default (lua_gc) bytes

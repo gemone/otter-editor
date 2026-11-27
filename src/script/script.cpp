@@ -8,6 +8,7 @@
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/rollback.h"
+#include "ui/file_tree_view.h"
 
 #include "log/log.h"
 
@@ -344,6 +345,34 @@ std::string ScriptEngine::tabbar_text(const Tabbar_material &material,
 
 bool ScriptEngine::has_slot(std::string_view name) const {
   return slots_.has_named_slot(name);
+}
+
+std::string
+ScriptEngine::filetree_text(const ui::Filetree_row &material,
+                            std::span<const std::string> mode_stack) {
+  // tabbar_text's contract, one list over: the caller owns the frame
+  // budget scope around the row loop (one 20 ms stall per pass, not one
+  // per row) and hands the focused mode stack in. Every non-string
+  // answer lands on the built-in row name. The row arrives as the view's
+  // own Filetree_row: the engine reads its fields straight into the Lua
+  // table (field-identical, so no per-row material copy).
+  if (lua_ == nullptr || memory_.disabled())
+    return {};
+  sol::state_view view(lua_->sol());
+  sol::table row = view.create_table();
+  row["index"] = material.index;
+  row["path"] = material.path;
+  row["name"] = material.name;
+  row["is_dir"] = material.is_dir;
+  row["is_symlink"] = material.is_symlink;
+  row["expanded"] = material.expanded;
+  row["selected"] = material.selected;
+  row["depth"] = material.depth;
+  // The row's visible index as the slot's second argument, like §7's
+  // tabbar.render — a handler can target a row without parsing the table.
+  return invoke_string_scoped("filetree.render", MemoryGuard::kFileTreeTimeout,
+                              mode_stack, row,
+                              static_cast<long long>(material.index));
 }
 
 std::optional<std::string> ScriptEngine::hover_content(document::Document &doc,

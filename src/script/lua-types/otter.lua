@@ -1016,13 +1016,30 @@ function otter.rules.disable(name) end
 function otter.rules.list() end
 
 -- otter.slot: the editor ask-points (ruling 13): indent.compute,
--- format.before_save, statusline.render, hover.content, tabbar.render.
+-- format.before_save, statusline.render, hover.content, tabbar.render,
+-- filetree.render.
 -- tabbar.render(info: otter.tab.info, index: integer) -> string?: called
 -- per visible tab per bar rebuild; a non-empty string answer replaces
 -- ONLY the built-in label text (the bar re-measures the width from the
 -- final text, so the x zone, the ellipsis and the click zones stay
 -- aligned), ""/nil/an error keeps it. The info table is the same row
 -- shape otter.tab.list() carries — one App producer (§5.2/§7).
+-- filetree.render(row: otter.filetree.row, index: integer) -> string?:
+-- called per drawn row during the file tree's render pass (≤ viewport
+-- rows, never the whole tree); a non-empty string answer replaces ONLY
+-- the row's name text (truncation is re-fit from the final text),
+-- ""/nil/an error keeps it. The row is one flat table, field-identical
+-- to what the click resolves — index is the row's position in the
+-- visible list, the same index the click path uses.
+---@class otter.filetree.row
+---@field index integer 0-based position in the visible list (the same index the click resolves)
+---@field path string absolute node path
+---@field name string the built-in row label
+---@field is_dir boolean
+---@field is_symlink boolean
+---@field expanded boolean
+---@field selected boolean
+---@field depth integer components below the tree root (0 = top level)
 
 ---@param name string
 ---@param fn function

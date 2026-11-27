@@ -209,3 +209,76 @@ TEST_CASE("focus changes fire the hook with the old and new ids") {
   CHECK(transitions[0].second == "files");
   CHECK(focus.focus()->id() == "files");
 }
+
+TEST_CASE("unregister_panel returns the same object with ownership moved out") {
+  Focus_manager focus;
+  Panel *editor = add(focus, "editor", Widget_kind::editor);
+  add(focus, "files", Widget_kind::filetree);
+
+  const std::unique_ptr<Panel> parked = focus.unregister_panel("editor");
+  REQUIRE(parked.get() == editor);
+  CHECK(focus.find("editor") == nullptr);
+}
+
+TEST_CASE("unregister_panel with an unknown id returns nullptr and leaves "
+          "the registry and focus alone") {
+  Focus_manager focus;
+  add(focus, "editor", Widget_kind::editor);
+  add(focus, "files", Widget_kind::filetree);
+
+  CHECK(focus.unregister_panel("missing") == nullptr);
+  CHECK(focus.all_panels().size() == 2);
+  CHECK(focus.focus()->id() == "editor");
+}
+
+TEST_CASE("the returned panel outlives unregister: a fresh same-id panel "
+          "registers without collision") {
+  Focus_manager focus;
+  add(focus, "files", Widget_kind::filetree);
+  Panel *editor = add(focus, "editor", Widget_kind::editor);
+  add(focus, "output", Widget_kind::output);
+
+  const std::unique_ptr<Panel> parked = focus.unregister_panel("editor");
+  REQUIRE(parked.get() == editor);
+
+  auto fresh = std::make_unique<Panel>(
+      "editor", std::make_unique<Fake_widget>(Widget_kind::editor));
+  Panel *fresh_raw = fresh.get();
+  REQUIRE(focus.register_panel(std::move(fresh)) == fresh_raw);
+  CHECK(focus.find("editor") == fresh_raw);
+
+  // The parked panel remains a usable object while the registry already
+  // carries the fresh same-id replacement.
+  CHECK(parked->id() == "editor");
+  CHECK(parked->kind() == Widget_kind::editor);
+  parked->set_visible(false);
+  CHECK_FALSE(parked->visible());
+}
+
+TEST_CASE("destroying the parked panel disturbs neither the registry nor "
+          "the change hook") {
+  Focus_manager focus;
+  add(focus, "files", Widget_kind::filetree);
+  Panel *editor = add(focus, "editor", Widget_kind::editor);
+  add(focus, "output", Widget_kind::output);
+  REQUIRE(focus.set_focus("editor"));
+
+  std::vector<std::pair<std::string, std::string>> transitions;
+  focus.set_change_hook([&](std::string_view from, std::string_view to) {
+    transitions.emplace_back(std::string(from), std::string(to));
+  });
+
+  std::unique_ptr<Panel> parked = focus.unregister_panel("editor");
+  REQUIRE(parked.get() == editor);
+  // Unregistering the focused panel fired the editor->output transition.
+  REQUIRE(transitions.size() == 1);
+
+  parked.reset();
+
+  // Destruction lands after the migration; the registry carries only the
+  // survivors, focus sits on output, and the hook stays silent.
+  CHECK(focus.all_panels().size() == 2);
+  CHECK(focus.find("editor") == nullptr);
+  CHECK(focus.focus()->id() == "output");
+  CHECK(transitions.size() == 1);
+}

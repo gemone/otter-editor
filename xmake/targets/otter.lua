@@ -3,6 +3,7 @@
 target("otter")
     set_kind("binary")
     set_languages("c++23")
+    otter_asan_policy()
     add_deps("app", "syntax")
     add_files("$(projectdir)/src/main.cpp")
     -- tree-sitter headers ride in through app/syntax, which export the

@@ -8,6 +8,7 @@
 target("platform")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_files("$(projectdir)/src/platform/*.cpp")
     if is_plat("windows") then
         add_files("$(projectdir)/src/platform/win32/*.cpp")
@@ -29,6 +30,7 @@ target("platform")
 target("process")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_deps("platform")
     if is_plat("windows") then
         add_files("$(projectdir)/src/process/win32/*.cpp")

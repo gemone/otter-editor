@@ -52,3 +52,55 @@ jobs:
           xmake -y
       - name: Test
         run: xmake test -y
+
+  # First-class ASan lane (docs/asan-lane.md): per-target instrumentation via
+  # the project's "asan" option, isolated in build-asan so ASan objects never
+  # mix into the default lane's object tree. Packages stay uninstrumented.
+  # Advisory (continue-on-error) until the first CI runs on both runners
+  # confirm the local classification below; flip the field off afterwards.
+  asan:
+    name: asan (${{ matrix.os }})
+    strategy:
+      # Report every platform, not just the first failure.
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            shell: bash
+          - os: macos-26
+            shell: bash
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      # xmake's default downloader (aria2 1.37) rejects xmake's flag set;
+      # curl works everywhere (see the 2026-11-02 note in project memory).
+      XMAKE_DOWNLOADER: curl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: 3.1.2
+      - name: Cache xmake packages
+        uses: actions/cache@v4
+        with:
+          # Distinct key: the lane may later pin its own package set without
+          # invalidating the default lane's cache.
+          key: xmake-pkg-${{ runner.os }}-v1-asan
+          path: ~/.xmake/packages
+      # The tree-sitter grammar packages regenerate their parser from
+      # grammar.json when built from source, which needs the CLI.
+      - name: Install tree-sitter CLI
+        run: npm install -g tree-sitter-cli
+      - name: Configure
+        run: xmake f -o build-asan --asan=y -y
+      - name: Build
+        run: xmake -y
+      - name: Test
+        run: xmake test -y
+        env:
+          # test_script's exit-time tree-sitter retention noise (docs/asan-lane.md,
+          # tests/lsan.supp): frame-specific suppressions, never detect_leaks=0.
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/lsan.supp

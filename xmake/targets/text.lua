@@ -9,6 +9,7 @@
 target("core")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_files("$(projectdir)/src/core/*.cpp")
     on_config(function (target)
         -- -mavx2/-mbmi2 are GCC/Clang flags for x86_64 only. Other
@@ -38,6 +39,7 @@ target("core")
 target("document")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_deps("core", "platform")
     add_files("$(projectdir)/src/document/*.cpp")
 
@@ -45,6 +47,7 @@ target("document")
 target("editor")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_deps("document", "history", "log")
     -- public: regex search lives in this library, consumers link PCRE2 too.
     if is_plat("windows") then
@@ -58,6 +61,7 @@ target("editor")
 target("history")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_deps("document", "file", "platform")
     -- public: binaries that link the journal also need the BLAKE3 objects.
     add_packages("blake3", {public = true})
@@ -69,6 +73,7 @@ target("history")
 target("file")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_files("$(projectdir)/src/file/*.cpp")
 
 -- Commands: the single entity behind bindings, M-x and which-key.
@@ -76,18 +81,21 @@ target("file")
 target("command")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_files("$(projectdir)/src/command/*.cpp")
 
 -- Key vocabulary: parsing/formatting, modifiers, leader, aliases.
 target("key")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_files("$(projectdir)/src/key/*.cpp")
 
 -- The prefix-tree keymap and modal states on top of key + command.
 target("keymap")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_deps("key", "command")
     add_files("$(projectdir)/src/keymap/*.cpp")
 
@@ -108,6 +116,7 @@ option_end()
 target("syntax")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_deps("document", "platform", "log")
     add_options("static-grammars")
     -- runtime lib header + the grammar libs (link info propagates to the

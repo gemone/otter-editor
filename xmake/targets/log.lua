@@ -5,4 +5,5 @@
 target("log")
     set_kind("static")
     set_languages("c++23")
+    otter_asan_policy()
     add_files("$(projectdir)/src/log/*.cpp")

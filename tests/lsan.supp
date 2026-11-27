@@ -1,0 +1,18 @@
+# LeakSanitizer suppressions for the ASan lane (docs/asan-lane.md).
+# Exit-time retention noise behind otter's syntax wiring, not live-run
+# leaks: test_script's 92 cases all pass; the reported objects are
+# tree-sitter query/parser state opened through the frames below.
+# Keep entries frame-specific; a new entry must cite its evidence.
+#
+# Evidence (2026-11-28, Linux/clang, test_script): 11608 byte(s) leaked
+# in 49 allocation(s), all indirect, before suppression.
+
+# tree-sitter query/parser state opened by App::open_syntax_for
+# (src/app/app.cpp:1463): retained behind the syntax registry until
+# process exit, never freed. 15 obj / 5440 B (+ its unnamed indirect
+# children) in test_script.
+leak:otter::app::App::open_syntax_for
+
+# The tab-change lambda (src/app/app.cpp:702) reached from the same
+# retained tree-sitter clusters. 1 obj / 128 B in test_script.
+leak:otter::app::App::wire_tab

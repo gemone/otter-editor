@@ -3191,6 +3191,9 @@ TEST_CASE("indent slot drives Tab and Enter; one undo step per action") {
   App app;
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
+  // Count-budget mode (script_test's Engine_fixture rationale): the ask
+  // budgets here must spend instructions, not wall-clock.
+  app.script()->memory_guard().set_count_budget_mode(true);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     otter.slots.register("indent.compute", function(line, prev_line, doc)
@@ -3223,6 +3226,8 @@ TEST_CASE("a nil indent slot falls to the built-in default") {
   App app;
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
+  // Count-budget mode (script_test's Engine_fixture rationale).
+  app.script()->memory_guard().set_count_budget_mode(true);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     otter.slots.register("indent.compute", function()
@@ -3249,6 +3254,8 @@ TEST_CASE("format.before_save applies as one undo step and writes formatted") {
   App app;
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
+  // Count-budget mode (script_test's Engine_fixture rationale).
+  app.script()->memory_guard().set_count_budget_mode(true);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     otter.slots.register("format.before_save", function(doc)
@@ -3287,6 +3294,8 @@ TEST_CASE("a failing or nil format slot still saves the file unchanged") {
     App app; // the slot raises: the save must proceed unformatted
     otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
+    // Count-budget mode (script_test's Engine_fixture rationale).
+    app.script()->memory_guard().set_count_budget_mode(true);
     sol::state_view view(app.script()->lua_state()->raw());
     view.safe_script(R"lua(
       otter.slots.register("format.before_save", function(doc)
@@ -3302,6 +3311,8 @@ TEST_CASE("a failing or nil format slot still saves the file unchanged") {
     App app2; // a nil answer skips the same way
     otter::test::hide_files_panel(app2);
     REQUIRE(app2.load_file(path));
+    // Count-budget mode (script_test's Engine_fixture rationale).
+    app2.script()->memory_guard().set_count_budget_mode(true);
     sol::state_view view2(app2.script()->lua_state()->raw());
     view2.safe_script(R"lua(
       otter.slots.register("format.before_save", function(doc)
@@ -3330,6 +3341,8 @@ TEST_CASE("statusline slot feeds every draw and errors fall back") {
     App app;
     otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
+    // Count-budget mode (script_test's Engine_fixture rationale).
+    app.script()->memory_guard().set_count_budget_mode(true);
     sol::state_view view(app.script()->lua_state()->raw());
     view.safe_script(R"lua(
     SEEN_BADGE, SEEN_DIRTY, CALLS = "", nil, 0
@@ -3365,6 +3378,8 @@ TEST_CASE("statusline slot feeds every draw and errors fall back") {
     App app2;
     otter::test::hide_files_panel(app2);
     REQUIRE(app2.load_file(path));
+    // Count-budget mode (script_test's Engine_fixture rationale).
+    app2.script()->memory_guard().set_count_budget_mode(true);
     sol::state_view view2(app2.script()->lua_state()->raw());
     view2.safe_script(R"lua(
       CALLS = 0
@@ -3397,6 +3412,8 @@ TEST_CASE("hover.content answers before the LSP pipeline") {
     App app; // the slot's string takes the existing hover panel
     otter::test::hide_files_panel(app);
     REQUIRE(app.load_file(path));
+    // Count-budget mode (script_test's Engine_fixture rationale).
+    app.script()->memory_guard().set_count_budget_mode(true);
     sol::state_view view(app.script()->lua_state()->raw());
     view.safe_script(R"lua(
       otter.slots.register("hover.content", function(doc, byte)
@@ -3413,6 +3430,8 @@ TEST_CASE("hover.content answers before the LSP pipeline") {
     App app2; // nil falls through to LSP: no server for .txt, no panel
     otter::test::hide_files_panel(app2);
     REQUIRE(app2.load_file(path));
+    // Count-budget mode (script_test's Engine_fixture rationale).
+    app2.script()->memory_guard().set_count_budget_mode(true);
     sol::state_view view2(app2.script()->lua_state()->raw());
     view2.safe_script(R"lua(
       otter.slots.register("hover.content", function(doc, byte)
@@ -4934,6 +4953,8 @@ TEST_CASE(
   otter::test::hide_files_panel(app);
   app.set_file_tree_root(tree.root);
   REQUIRE(app.script() != nullptr);
+  // Count-budget mode (script_test's Engine_fixture rationale).
+  app.script()->memory_guard().set_count_budget_mode(true);
   sol::state_view view(app.script()->lua_state()->raw());
   auto *files = file_tree_panel(app);
   REQUIRE(files != nullptr);
@@ -8687,6 +8708,8 @@ TEST_CASE("a filetree.render handler can destroy its own panel mid-ask") {
   otter::ui::Panel *mine = app.focus_manager().find("mytree");
   REQUIRE(mine != nullptr);
 
+  // Count-budget mode (script_test's Engine_fixture rationale).
+  app.script()->memory_guard().set_count_budget_mode(true);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     otter.slot.register("filetree.render", function()
@@ -8745,6 +8768,8 @@ TEST_CASE(
            {otter::ui::Layout_node::leaf("mytree", 1.0f),
             otter::ui::Layout_node::leaf("sibling-after-the-destroy-tail",
                                          1.0f)})}));
+  // Count-budget mode (script_test's Engine_fixture rationale).
+  app.script()->memory_guard().set_count_budget_mode(true);
   sol::state_view view(app.script()->lua_state()->raw());
   view.safe_script(R"lua(
     otter.slot.register("filetree.render", function()

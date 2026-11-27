@@ -3,9 +3,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "app/app.h"
 #include "document/document.h"
 #include "env_helper.h"
-#include "app/app.h"
 #include "platform/config.h"
 #include "script/action_registry.h"
 #include "script/config_store.h"
@@ -450,6 +450,11 @@ TEST_CASE("memory guard latches warn and hard once each") {
 }
 
 TEST_CASE("count hook kills an endless loop past the time budget") {
+  // Deliberately count-budget-mode-OFF (its own bare sol::state + direct
+  // guard.begin): this case IS the production wall-clock contract — a
+  // real-time budget still kills a runaway loop. The ask-point cases run
+  // count-budget mode instead (see Engine_fixture) so suite load can
+  // never abort asks they expect to succeed.
   sol::state lua;
   lua.open_libraries(sol::lib::base);
   otter::script::MemoryGuard guard(lua.lua_state());
@@ -860,6 +865,17 @@ struct Engine_fixture {
 
   Engine_fixture() {
     REQUIRE(engine.initialize());
+    // The ask-point cases arm the memory guard's per-call budgets; on a
+    // loaded machine a wall-clock 20 ms budget trips on a descheduled
+    // thread even when the bounded Lua did nothing wrong. Tests run the
+    // guard in count-budget mode instead: each limit_ms maps to a
+    // deterministic instruction budget (see
+    // MemoryGuard::set_count_budget_mode), so a suite-load stall can
+    // never abort an ask the test expects to succeed — and the guard's
+    // runaway bounding still holds (the fat-handler case near the
+    // tabbar.render tests). Production keeps wall-clock (the frame-stall
+    // contract).
+    engine.memory_guard().set_count_budget_mode(true);
     doc.insert(0, "héllo\nwörld\nthird");
     engine.set_focused_doc(&doc);
   }
@@ -3140,8 +3156,7 @@ TEST_CASE("otter.message.post opts.actions validation matrix") {
   };
 
   // A plain post keeps the toast path: no card and no registry row.
-  const sol::object plain =
-      run(R"(otter.message.post("info", "plain"))");
+  const sol::object plain = run(R"(otter.message.post("info", "plain"))");
   CHECK(plain.get_type() == sol::type::number);
   CHECK(rows() == 0);
   CHECK(app.popup_count() == 0);
@@ -3297,17 +3312,17 @@ TEST_CASE("otter.editor.configure sets the text padding") {
   CHECK(set.right == 8.0f);
 
   // Omitted fields keep their value; a bad field changes nothing.
-  CHECK(run(R"(otter.editor.configure({ padding = { top = 20 } }))").as<bool>());
+  CHECK(
+      run(R"(otter.editor.configure({ padding = { top = 20 } }))").as<bool>());
   CHECK(app.editor_panel().padding().top == 20.0f);
   CHECK(app.editor_panel().padding().left == 16.0f);
-  CHECK_FALSE(
-      run(R"(otter.editor.configure({ padding = { left = 1000 } }))").as<bool>());
+  CHECK_FALSE(run(R"(otter.editor.configure({ padding = { left = 1000 } }))")
+                  .as<bool>());
   CHECK(app.editor_panel().padding().left == 16.0f);
   CHECK_FALSE(
       run(R"(otter.editor.configure({ padding = { top = "x" } }))").as<bool>());
   CHECK(app.editor_panel().padding().top == 20.0f);
-  CHECK_FALSE(
-      run(R"(otter.editor.configure({ padding = 3 }))").as<bool>());
+  CHECK_FALSE(run(R"(otter.editor.configure({ padding = 3 }))").as<bool>());
   CHECK(run(R"(otter.editor.configure())").as<bool>());
 }
 
@@ -3486,12 +3501,12 @@ TEST_CASE("otter.tab acts drive the tab list") {
   CHECK(app.active_tab_index() == 2); // wrapped backward
 
   // open: a new file opens a new tab; an already-open one switches.
-  CHECK(script_value<bool>(
-      *app.script(), "return otter.tab.open(" + lua_quote(d) + ")"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.tab.open(" + lua_quote(d) + ")"));
   CHECK(app.tab_count() == 4);
   CHECK(app.active_tab_index() == 3);
-  CHECK(script_value<bool>(
-      *app.script(), "return otter.tab.open(" + lua_quote(a) + ")"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.tab.open(" + lua_quote(a) + ")"));
   CHECK(app.tab_count() == 4); // switched, not duplicated
   CHECK(app.active_tab_index() == 0);
 
@@ -3654,6 +3669,9 @@ TEST_CASE("tabbar.render replaces the label text only") {
   Quiet_app_env quiet_env;
   otter::app::App app;
   REQUIRE(app.script() != nullptr);
+  // Count-budget mode (see Engine_fixture): the ask budgets here must
+  // spend instructions, not wall-clock, or suite load aborts asks.
+  app.script()->memory_guard().set_count_budget_mode(true);
   sol::state_view view(app.script()->lua_state()->raw());
   const std::string dir = otter::test::fresh_temp_dir("otter_tabbar_slot");
   // A .lua file so the row's language field is a real syntax id (txt has
@@ -3713,6 +3731,53 @@ TEST_CASE("tabbar.render replaces the label text only") {
   CHECK(app.tab_bar_items()[0].width > 0.0f);
 }
 
+TEST_CASE("count-budget mode still bounds a fat tabbar.render handler") {
+  // The deterministic runaway pin: in count-budget mode (this App's guard
+  // is flipped below) the frame's 20 ms budget is 2000 count-hook fires =
+  // 20M instructions, so the fat loop — ~300M instructions if unbounded —
+  // always trips mid-loop (a wall-clock budget would only USUALLY catch
+  // it, and under suite load the question flips: the ask budget would
+  // abort asks that did nothing wrong). Trip proves the guard still
+  // bounds runaway work; the two built-in names prove the frame gate:
+  // tab 1 is never asked once the frame budget is spent.
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  app.script()->memory_guard().set_count_budget_mode(true);
+  const std::string dir = otter::test::fresh_temp_dir("otter_tabbar_fat_slot");
+  const std::string a = dir + "/fat_tab_a.lua";
+  const std::string b = dir + "/fat_tab_b.lua";
+  write_file(a, "x = 1\n");
+  write_file(b, "x = 2\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));
+
+  // The backend only exists after run() built it (tab_bar_items measures
+  // widths); the slot registers after the quit-drained run so the frames
+  // inside run() never ask it.
+  otter::sdl::push_ctrl_key('x');
+  otter::sdl::push_ctrl_key('c');
+  REQUIRE(app.run() == 0);
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    CALLS = 0
+    otter.slot.register("tabbar.render", function()
+      CALLS = CALLS + 1
+      for i = 1, 100000000 do end
+    end)
+  )lua");
+
+  const std::vector<otter::ui::Tab_bar_item> items = app.tab_bar_items();
+  REQUIRE(items.size() == 2);
+  // Trip: the handler ran out of its instruction budget mid-loop and the
+  // slot registry logged the error (rate-limited), so both tabs keep the
+  // built-in titles.
+  CHECK(view["CALLS"].get<int>() == 1);
+  CHECK(items[0].name == "fat_tab_a.lua");
+  CHECK(items[1].name == "fat_tab_b.lua");
+}
+
 #include <filesystem>
 
 #include "render/render.h"
@@ -3766,6 +3831,9 @@ TEST_CASE("filetree.render replaces the row name text only") {
   Quiet_app_env quiet_env;
   otter::app::App app;
   REQUIRE(app.script() != nullptr);
+  // Count-budget mode (see Engine_fixture): the ask budgets here must
+  // spend instructions, not wall-clock, or suite load aborts asks.
+  app.script()->memory_guard().set_count_budget_mode(true);
   const std::string dir = otter::test::fresh_temp_dir("otter_filetree_slot");
   write_file(dir + "/alpha.txt", "a\n");
   write_file(dir + "/beta.txt", "b\n");
@@ -3894,6 +3962,9 @@ TEST_CASE("filetree.render: a mid-pass refresh aborts the pass safely") {
   Quiet_app_env quiet_env;
   otter::app::App app;
   REQUIRE(app.script() != nullptr);
+  // Count-budget mode (see Engine_fixture): the ask budgets here must
+  // spend instructions, not wall-clock, or suite load aborts asks.
+  app.script()->memory_guard().set_count_budget_mode(true);
   const std::string dir = otter::test::fresh_temp_dir("otter_filetree_abort");
   write_file(dir + "/alpha.txt", "a\n");
   write_file(dir + "/beta.txt", "b\n");
@@ -4192,10 +4263,17 @@ TEST_CASE("reload clears the menu registry; a per-file rollback restores it") {
   otter::script::MenuRegistry &menus = engine.menus();
   REQUIRE(menus.size() == 0);
 
-  sol::state_view view(engine.lua_state()->raw());
-  view.safe_script(R"lua(
+  // The pre-reload handle lives in its own scope: reload() below tears
+  // the lua_State down, and a sol handle over a closed state unrefs into
+  // freed memory — at scope end AND at reassignment (a sol assignment
+  // derefs the old refs through their own state first). The filetree
+  // sweep test below applies the same discipline.
+  {
+    sol::state_view view(engine.lua_state()->raw());
+    view.safe_script(R"lua(
     otter.filetree.action("Keep", function() end)
   )lua");
+  }
   CHECK(menus.size() == 1);
 
   // A file that registers a row then fails: the per-file rollback restores
@@ -4215,7 +4293,10 @@ TEST_CASE("reload clears the menu registry; a per-file rollback restores it") {
   // works.
   engine.reload();
   CHECK(menus.size() == 0);
-  view = sol::state_view(engine.lua_state()->raw());
+  // A fresh handle over the REBUILT state (see the scope above): the old
+  // handle's refs died with their state, so there is nothing left to
+  // deref against it.
+  sol::state_view view(engine.lua_state()->raw());
   view.safe_script(R"lua(
     otter.filetree.action("Fresh", function() end)
   )lua");

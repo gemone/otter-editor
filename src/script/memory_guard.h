@@ -28,6 +28,29 @@ public:
   static constexpr long long kFileTreeTimeout = 20;       // ms
   static constexpr long long kCountHookInterval = 10000;  // instructions
 
+  // Count-budget mode's conversion rate: limit_ms → limit_ms × 100 count-hook
+  // fires, each fire = kCountHookInterval (10k) instructions, so 20 ms maps
+  // to 2000 fires = 20M instructions — the deterministic stand-in for
+  // "20 ms of Lua work" in tests. Generous for real handlers (a test
+  // handler does hundreds of instructions), far under any fat handler a
+  // runaway test would write.
+  static constexpr long long kTestFiresPerMs = 100;
+
+  // Count-budget mode (TESTS ONLY): deterministic instruction budgets
+  // replacing the wall-clock ones. A wall-clock budget is inherently
+  // nondeterministic on a loaded machine — a 20 ms budget times out on a
+  // descheduled test thread even when the bounded Lua did nothing wrong,
+  // so ask-point tests that expect a slot to answer fail sporadically
+  // under suite load. In count mode begin()/begin_frame() convert
+  // limit_ms to an instruction budget (see kTestFiresPerMs) and the hook
+  // DECREMENTS instead of reading the clock. Everything else — the trip
+  // text ("Lua execution timeout"), the consume-then-raise contract, the
+  // frame scope's shared-budget shape and its frame_exhausted() gate —
+  // is unchanged. Production never sets the flag and keeps the wall-clock
+  // contract (that IS the frame-stall contract: a stalled frame costs
+  // time, not instructions).
+  void set_count_budget_mode(bool on) { count_budget_mode_ = on; }
+
   // With a state: installs the count hook and the default (lua_gc) bytes
   // provider. L may be null (tests inject a fake provider); attach() is
   // the engine path when the state arrives later. `provider` overrides
@@ -107,6 +130,11 @@ private:
   // rebinds it to whatever state it attaches to (reload rebuilds the
   // state; an injected test provider never changes).
   bool default_provider_ = false;
+  // Count-budget mode (tests): begin/begin_frame/hook/frame_exhausted
+  // branch on it. A plain member of the guard, so reload() preserves it
+  // (the guard object itself persists; attach() only rebinds the new
+  // state's extraspace and hook).
+  bool count_budget_mode_ = false;
 };
 
 } // namespace otter::script

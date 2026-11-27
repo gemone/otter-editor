@@ -11,13 +11,24 @@
 
 namespace otter::script {
 
-// The per-call time budget the instruction-count hook reads. The Lua
+// The per-call budget the instruction-count hook reads. The Lua
 // extraspace can only hold a raw pointer (LUA_EXTRASPACE is sizeof(void*)),
 // so this struct lives engine-side (inside MemoryGuard) and its ADDRESS
 // rides in the extraspace; null means "no budget is armed".
 struct Execution_budget {
   std::chrono::steady_clock::time_point start{};
   long long limit_ms = 0; // 0 = disarmed
+
+  // Count-budget mode (tests only, see MemoryGuard::set_count_budget_mode).
+  // fires_left > 0 = armed: the hook DECREMENTS it instead of reading the
+  // clock, so the budget spends INSTRUCTIONS (limit_ms × kTestFiresPerMs
+  // fires × kCountHookInterval instructions each), never time. limit_ms
+  // stays 0 in count mode, keeping the wall-clock path inert.
+  long long fires_left = 0;
+  // Count mode: latched by the hook when the frame budget is spent; the
+  // frame_exhausted() gate reads it (the clock answer is meaningless when
+  // the budget spends instructions). Cleared by begin_frame.
+  bool count_tripped = false;
 };
 
 class LuaState {

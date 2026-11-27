@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -85,6 +86,12 @@ public:
   // node; expand/collapse/select only mutate flags and keep them valid.
   const std::vector<const TreeNode *> &visible() const;
 
+  // Monotonic mutation counter: every root/config change, rebuild
+  // (refresh/refresh_node) and expansion-flag flip increments it. The
+  // tree-watch reconcile diffs its registrations only when this moved, so
+  // watching tracks the visible tree without a per-frame rescan.
+  std::uint64_t generation() const { return generation_; }
+
   // Selection is stored by path (empty when nothing is selected).
   const std::filesystem::path &selected() const { return selected_; }
   // Set the selection without expanding anything.
@@ -132,6 +139,7 @@ private:
   TreeNode root_;
   bool has_root_ = false;
   std::filesystem::path selected_;
+  std::uint64_t generation_ = 0;
   mutable std::vector<const TreeNode *> visible_cache_;
   mutable bool visible_dirty_ = true;
 };

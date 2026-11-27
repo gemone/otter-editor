@@ -92,6 +92,7 @@ TreeNode *find_in(TreeNode &node, const std::filesystem::path &path) {
 } // namespace
 
 void Tree::set_root(const std::filesystem::path &path) {
+  ++generation_;
   std::error_code ec;
   // is_directory follows symlinks: choosing a symlinked root explicitly is
   // allowed; only traversal of links found INSIDE the tree is refused.
@@ -118,6 +119,7 @@ void Tree::reset_root(const std::filesystem::path &path) {
 }
 
 void Tree::set_config(Tree_config config) {
+  ++generation_;
   config_ = std::move(config);
   // Rebuild so a filter or ordering change is reflected at once.
   if (has_root_)
@@ -258,6 +260,7 @@ bool Tree::expand(const std::filesystem::path &path) {
   if (!node->loaded)
     load_children(*node);
   node->expanded = true;
+  ++generation_;
   visible_dirty_ = true;
   return true;
 }
@@ -267,6 +270,7 @@ bool Tree::collapse(const std::filesystem::path &path) {
   if (node == nullptr)
     return false;
   node->expanded = false;
+  ++generation_;
   visible_dirty_ = true;
   return true;
 }
@@ -324,6 +328,7 @@ void Tree::apply_expansions(const std::vector<std::filesystem::path> &paths) {
 void Tree::refresh() {
   if (!has_root_)
     return;
+  ++generation_;
 
   const std::filesystem::path root_path = root_.path;
   const std::filesystem::path old_selected = selected_;
@@ -372,6 +377,7 @@ void Tree::refresh() {
 }
 
 void Tree::refresh_node(const std::filesystem::path &path) {
+  ++generation_;
   TreeNode *node = find_node(path);
   if (node == nullptr || !node->is_dir)
     return;
@@ -419,6 +425,7 @@ const std::vector<const TreeNode *> &Tree::visible() const {
 }
 
 bool Tree::select_path(const std::filesystem::path &path) {
+  ++generation_;
   // resolve_loading compares lexically (never std::filesystem::relative,
   // which canonicalizes and would resolve a symlink child back to its
   // target). The chain is root first, the selected node last.

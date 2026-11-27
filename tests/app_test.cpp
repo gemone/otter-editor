@@ -81,9 +81,8 @@ void push_cut() { otter::sdl::push_ctrl_key('w'); }
 void push_paste() { otter::sdl::push_ctrl_key('y'); }
 
 // Build one action row (the struct has constructors, so no designated init).
-otter::app::Popup_action action_row(std::string label,
-                                    std::function<void()> run,
-                                    std::string key = {}) {
+otter::app::Popup_action
+action_row(std::string label, std::function<void()> run, std::string key = {}) {
   otter::app::Popup_action row;
   row.label = std::move(label);
   row.key = std::move(key);
@@ -1825,7 +1824,8 @@ TEST_CASE("modal plugin: normal is the default state with the full vim face") {
   CHECK(app.states().active_name() == "normal");
 }
 
-TEST_CASE("modal plugin: a non-modal message card owns Esc, keys fall through") {
+TEST_CASE(
+    "modal plugin: a non-modal message card owns Esc, keys fall through") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_modal_card_focus.txt");
   {
@@ -4890,8 +4890,7 @@ TEST_CASE("a modal queued behind a non-modal takes the keyboard after Esc") {
   int yes = 0;
   int no = 0;
   app.open_nonmodal_popup("detail", "long text");
-  app.open_modal_popup("Confirm", "body", true, [&] { ++yes; },
-                       [&] { ++no; });
+  app.open_modal_popup("Confirm", "body", true, [&] { ++yes; }, [&] { ++no; });
   CHECK(app.popup_count() == 2);
   // The non-modal front keeps the slot, so the modal does not grab the
   // keyboard yet.
@@ -4942,8 +4941,7 @@ TEST_CASE("promoting a queued modal waits for a live command line") {
   REQUIRE(app.commands().execute(search->id).has_value());
   REQUIRE(app.states().active_name() == "prompt");
   app.open_nonmodal_popup("detail", "long text");
-  app.open_modal_popup("Confirm", "body", true, [&] { ++yes; },
-                       [&] { ++no; });
+  app.open_modal_popup("Confirm", "body", true, [&] { ++yes; }, [&] { ++no; });
   // Dropping the front card must not steal the prompt: switching to the card
   // would run the prompt's on_exit and record it as the return target, so
   // closing the card would land in an empty command line.
@@ -5047,8 +5045,9 @@ TEST_CASE(
   const auto open = [&] {
     std::vector<otter::app::Popup_action> actions;
     for (std::size_t i = 0; i < runs.size(); ++i)
-      actions.push_back(otter::app::Popup_action{
-          std::string(1, static_cast<char>('A' + i)), [&runs, i] { ++runs[i]; }});
+      actions.push_back(
+          otter::app::Popup_action{std::string(1, static_cast<char>('A' + i)),
+                                   [&runs, i] { ++runs[i]; }});
     app.open_action_popup("Pick", "body", std::move(actions));
     REQUIRE(app.popup_action_count() == otter::app::kPopupActionSlots);
   };
@@ -5368,8 +5367,8 @@ TEST_CASE("popup_action_window bytes are pinned") {
   const auto make_actions = [](std::size_t count) {
     std::vector<otter::app::Popup_action> rows;
     for (std::size_t i = 0; i < count; ++i)
-      rows.push_back(action_row(std::string(1, static_cast<char>('A' + i)),
-                                [] {}));
+      rows.push_back(
+          action_row(std::string(1, static_cast<char>('A' + i)), [] {}));
     return rows;
   };
   const std::vector<otter::app::Popup_action> none;
@@ -5392,13 +5391,14 @@ TEST_CASE("popup_action_window bytes are pinned") {
   // Four actions: a bottom indicator at the top, a top one at the end.
   const auto four = make_actions(4);
   CHECK(otter::app::popup_action_window(four, 0).scroll == 0);
-  CHECK(otter::app::popup_action_window(four, 0).rows ==
+  CHECK(
+      otter::app::popup_action_window(four, 0).rows ==
         std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
   CHECK(otter::app::popup_action_window(four, 1).scroll == 0); // middle
   CHECK(otter::app::popup_action_window(four, 3).scroll == 1); // last
-  CHECK(otter::app::popup_action_window(four, 3).rows ==
-        std::vector<std::string>{"\xE2\x86\x91 more", "[2] B", "[3] C",
-                                 "[4] D"});
+  CHECK(
+      otter::app::popup_action_window(four, 3).rows ==
+      std::vector<std::string>{"\xE2\x86\x91 more", "[2] B", "[3] C", "[4] D"});
 
   // Nine actions keep the absolute slot numbers while scrolling.
   const auto nine = make_actions(9);
@@ -5406,20 +5406,21 @@ TEST_CASE("popup_action_window bytes are pinned") {
   CHECK(otter::app::popup_action_window(nine, 0).visible == 3);
   CHECK_FALSE(otter::app::popup_action_window(nine, 0).more_above);
   CHECK(otter::app::popup_action_window(nine, 0).more_below);
-  CHECK(otter::app::popup_action_window(nine, 0).rows ==
+  CHECK(
+      otter::app::popup_action_window(nine, 0).rows ==
         std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
   CHECK(otter::app::popup_action_window(nine, 4).scroll == 2); // middle
   CHECK(otter::app::popup_action_window(nine, 4).more_above);
   CHECK(otter::app::popup_action_window(nine, 4).more_below);
   CHECK(otter::app::popup_action_window(nine, 4).rows ==
-        std::vector<std::string>{"\xE2\x86\x91 more", "[3] C", "[4] D",
-                                 "[5] E", "\xE2\x86\x93 more"});
+        std::vector<std::string>{"\xE2\x86\x91 more", "[3] C", "[4] D", "[5] E",
+                                 "\xE2\x86\x93 more"});
   CHECK(otter::app::popup_action_window(nine, 8).scroll == 6); // last
   CHECK(otter::app::popup_action_window(nine, 8).more_above);
   CHECK_FALSE(otter::app::popup_action_window(nine, 8).more_below);
-  CHECK(otter::app::popup_action_window(nine, 8).rows ==
-        std::vector<std::string>{"\xE2\x86\x91 more", "[7] G", "[8] H",
-                                 "[9] I"});
+  CHECK(
+      otter::app::popup_action_window(nine, 8).rows ==
+      std::vector<std::string>{"\xE2\x86\x91 more", "[7] G", "[8] H", "[9] I"});
 }
 
 TEST_CASE("popup anchors round-trip their names and pin the geometry") {
@@ -5442,8 +5443,7 @@ TEST_CASE("popup anchors round-trip their names and pin the geometry") {
 
   // A 1000-wide window with the status bar at 576 and a 560x200 card.
   const auto at = [](Popup_anchor anchor) {
-    return otter::app::popup_origin_at(anchor, 1000.0f, 576.0f, 560.0f,
-                                       200.0f);
+    return otter::app::popup_origin_at(anchor, 1000.0f, 576.0f, 560.0f, 200.0f);
   };
   CHECK(at(Popup_anchor::top_center).x == 220.0f);
   CHECK(at(Popup_anchor::top_center).y == 12.0f);
@@ -5464,9 +5464,8 @@ TEST_CASE("popup anchors round-trip their names and pin the geometry") {
 
   // A card wider than the window clamps to the left edge instead of
   // overflowing it.
-  const auto narrow =
-      otter::app::popup_origin_at(Popup_anchor::top_right, 200.0f, 100.0f,
-                                  560.0f, 50.0f);
+  const auto narrow = otter::app::popup_origin_at(
+      Popup_anchor::top_right, 200.0f, 100.0f, 560.0f, 50.0f);
   CHECK(narrow.x == 40.0f);
 }
 
@@ -5509,23 +5508,23 @@ error("boom")
   CHECK(app.popup_anchor() == otter::app::Popup_anchor::top_right);
 }
 
-TEST_CASE(
-    "action navigation: arrows move the highlight and scroll the 3-row "
+TEST_CASE("action navigation: arrows move the highlight and scroll the 3-row "
     "window") {
   REQUIRE(g_dummy_env);
   App app;
   std::vector<otter::app::Popup_action> five;
   for (std::size_t i = 0; i < 5; ++i)
-    five.push_back(action_row(std::string(1, static_cast<char>('A' + i)),
-                              [] {}));
+    five.push_back(
+        action_row(std::string(1, static_cast<char>('A' + i)), [] {}));
   app.open_action_popup("Pick", "body", five);
   CHECK(app.popup_selected_action() == 0);
-  CHECK(otter::app::popup_action_window(five, 0).rows ==
+  CHECK(
+      otter::app::popup_action_window(five, 0).rows ==
         std::vector<std::string>{"[1] A", "[2] B", "[3] C", "\xE2\x86\x93 more"});
   CHECK(otter::app::popup_action_window(five, 4).scroll == 2);
-  CHECK(otter::app::popup_action_window(five, 4).rows ==
-        std::vector<std::string>{"\xE2\x86\x91 more", "[3] C", "[4] D",
-                                 "[5] E"});
+  CHECK(
+      otter::app::popup_action_window(five, 4).rows ==
+      std::vector<std::string>{"\xE2\x86\x91 more", "[3] C", "[4] D", "[5] E"});
 
   const auto id_of = [&](const char *name) {
     const auto *cmd = app.commands().find_by_name(name);
@@ -5586,9 +5585,9 @@ TEST_CASE("dynamic action keys run their row and beat digits") {
               .has_value());
 
   const std::size_t before = app.document().byte_length();
-  app.open_action_popup(
-      "Pick", "body",
-      {action_row("Dismiss", [&] { ++first; }, "d"),
+  app.open_action_popup("Pick", "body",
+                        {action_row(
+                             "Dismiss", [&] { ++first; }, "d"),
        action_row("Retry", [&] { ++second; }, "r")});
   CHECK(app.popup_action_count() == 2);
   otter::sdl::push_raw_key('r');  // row 2's declared key
@@ -6234,6 +6233,243 @@ TEST_CASE("watch: events inside the debounce collapse to the last one") {
   CHECK(app.status_notice() == "file deleted on disk");
 }
 
+// -- tree watching -----------------------------------------------------------
+
+// True when some visible node names `path`.
+bool tree_visible(App &app, const std::filesystem::path &path) {
+  for (const otter::file::TreeNode *node : app.file_tree().visible())
+    if (node->path == path)
+      return true;
+  return false;
+}
+
+TEST_CASE("tree watch: a child created under an expanded dir appears") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_tree_watch_basic");
+  tree.dir("sub");
+  tree.file("sub/a.txt", "disk\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file((tree / "sub" / "a.txt").string()));
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.file_tree().expand(tree / "sub"));
+  app.sync_tree_watches();
+  REQUIRE(app.file_tree().select_path(tree / "sub" / "a.txt"));
+
+  // An external writer adds a child and rewrites the open tab's file.
+  tree.file("sub/new.txt", "fresh\n");
+  {
+    std::ofstream out(tree / "sub" / "a.txt",
+                      std::ios::binary | std::ios::trunc);
+    out << "rewritten\n";
+  }
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::created,
+                                     (tree / "sub" / "new.txt").string()),
+                         1000);
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::modified,
+                                     (tree / "sub" / "a.txt").string()),
+                         1000);
+  CHECK_FALSE(app.watch_events_due(1149)); // still inside the debounce
+  CHECK(app.watch_events_due(1150)); // tree refresh and tab reload both land
+  CHECK(tree_visible(app, tree / "sub" / "new.txt"));
+  CHECK(tree_visible(app, tree / "sub" / "a.txt")); // sub still expanded
+  REQUIRE(app.file_tree().selected_index().has_value());
+  CHECK(app.file_tree().selected() == tree / "sub" / "a.txt");
+  CHECK(text_of(app.document()) == "rewritten\n"); // the tab path co-applied
+}
+
+TEST_CASE("tree watch: works without any open document") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_tree_watch_browse_only");
+  tree.dir("sub");
+  tree.file("sub/a.txt", "disk\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  // No load_file anywhere: the backend must come from the tree sync.
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.file_tree().expand(tree / "sub"));
+  app.sync_tree_watches();
+  REQUIRE(app.watcher()); // sync_tree_watches created it
+
+  tree.file("sub/new.txt", "fresh\n");
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::created,
+                                     (tree / "sub" / "new.txt").string()),
+                         1000);
+  CHECK(app.watch_events_due(1150));
+  CHECK(tree_visible(app, tree / "sub" / "new.txt"));
+}
+
+TEST_CASE("tree watch: a collapse between event and apply drops the refresh") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_tree_watch_collapse");
+  tree.dir("sub");
+  tree.file("sub/a.txt", "disk\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file((tree / "sub" / "a.txt").string()));
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.file_tree().expand(tree / "sub"));
+  app.sync_tree_watches();
+
+  tree.file("sub/new.txt", "fresh\n"); // exists on disk, unknown to the tree
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::created,
+                                     (tree / "sub" / "new.txt").string()),
+                         1000);
+  // The user collapses before the debounce expires: the refresh loses.
+  REQUIRE(app.file_tree().collapse(tree / "sub"));
+  CHECK_FALSE(app.watch_events_due(1150));
+  // Proof: re-expanding reuses the last listing, so new.txt is missing.
+  REQUIRE(app.file_tree().expand(tree / "sub"));
+  CHECK_FALSE(tree_visible(app, tree / "sub" / "new.txt"));
+}
+
+TEST_CASE("tree watch: the watched dir itself deleted refreshes the parent") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_tree_watch_selfdel");
+  tree.dir("sub");
+  tree.file("sub/a.txt", "disk\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file((tree / "sub" / "a.txt").string()));
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.file_tree().expand(tree / "sub"));
+  app.sync_tree_watches();
+
+  // The watched dir vanishes and a new root-level entry appears in the
+  // same window: only a parent re-list can show either fact.
+  std::error_code ec;
+  std::filesystem::remove_all(tree / "sub", ec);
+  REQUIRE_FALSE(ec);
+  tree.file("late.txt", "new root entry\n");
+  app.handle_watch_event(
+      watch_event(otter::file::Watch_kind::deleted, (tree / "sub").string()),
+      1000);
+  CHECK_FALSE(app.watch_events_due(1149));
+  CHECK(app.watch_events_due(1150)); // self-delete: unwatch + queue parent
+  CHECK(app.watch_events_due(1300)); // the queued parent refresh lands
+  CHECK_FALSE(tree_visible(app, tree / "sub"));
+  CHECK(tree_visible(app, tree / "late.txt"));
+}
+
+TEST_CASE("tree watch: deleting the root itself falls back to refresh()") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_tree_watch_rootdel");
+  tree.dir("sub");
+  tree.file("sub/a.txt", "disk\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file((tree / "sub" / "a.txt").string()));
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.file_tree().expand(tree / "sub"));
+  app.sync_tree_watches();
+
+  // The root stays on disk (only the event is injected) so refresh() has a
+  // listing to re-read; a new root-level file proves the refresh ran.
+  tree.file("late.txt", "new root entry\n");
+  app.handle_watch_event(
+      watch_event(otter::file::Watch_kind::deleted, tree.root.string()), 1000);
+  CHECK(app.watch_events_due(1150)); // no parent watch above the root
+  CHECK(tree_visible(app, tree / "late.txt"));
+}
+
+TEST_CASE("tree watch: watches survive a full refresh") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_tree_watch_refresh");
+  tree.dir("sub");
+  tree.file("sub/a.txt", "disk\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file((tree / "sub" / "a.txt").string()));
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.file_tree().expand(tree / "sub"));
+  app.sync_tree_watches();
+
+  tree.file("sub/new.txt", "fresh\n");
+  app.file_tree().refresh(); // rebuild replaces every node...
+  // ...but the watched set is App state: refresh() never touches it, so
+  // the event must still route with NO reconcile in between. (The
+  // post-refresh sync is a keep-for-all no-op — nothing needs re-adding.)
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::created,
+                                     (tree / "sub" / "new.txt").string()),
+                         1000);
+  CHECK(app.watch_events_due(1150));
+  CHECK(tree_visible(app, tree / "sub" / "new.txt"));
+}
+
+TEST_CASE("tree watch: a root swap clears the watches") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_tree_watch_swap");
+  tree.dir("sub");
+  tree.file("sub/a.txt", "disk\n");
+  Temp_tree other("otter_tree_watch_swap_other");
+  other.dir("sub2");
+  other.file("sub2/b.txt", "b\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file((tree / "sub" / "a.txt").string()));
+  app.set_file_tree_root(tree.root);
+  REQUIRE(app.file_tree().expand(tree / "sub"));
+  app.sync_tree_watches();
+
+  app.set_file_tree_root(other.root); // teardown + no re-add until sync
+  // The teardown unwatchs the BACKEND registrations, not just the App
+  // map: the old root and its expanded dir are unregistered at the
+  // watcher itself.
+  REQUIRE(app.watcher());
+  CHECK_FALSE(app.watcher()->watching((tree / "sub").string()));
+  CHECK_FALSE(app.watcher()->watching(tree.root.string()));
+  // Old dirs no longer route: their events fall through and drop.
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::created,
+                                     (tree / "sub" / "x.txt").string()),
+                         1000);
+  CHECK_FALSE(app.watch_events_due(1150));
+  // The new root watches after the first reconcile.
+  REQUIRE(app.file_tree().expand(other.root / "sub2"));
+  app.sync_tree_watches();
+  other.file("sub2/y.txt", "fresh\n");
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::created,
+                                     (other.root / "sub2" / "y.txt").string()),
+                         2000);
+  CHECK(app.watch_events_due(2150));
+  CHECK(tree_visible(app, other.root / "sub2" / "y.txt"));
+}
+
+TEST_CASE("tree watch reconcile: the cap evicts least-recently-touched") {
+  using otter::app::App;
+  // wanted (traversal order): r, a, b, c, d; cap 2 bounds the NON-ROOT
+  // keeps — the root (wanted[0], the caller's contract) is pinned and
+  // rides outside the race. registered {a, b, d}; stamps a=10, b=30,
+  // d=20; c is unstamped (ranked as touched now, 100). The cap keeps the
+  // newest two non-root dirs: c and b. add {r, c}; evict {a, d}.
+  const auto over =
+      App::tree_watch_reconcile({"r", "a", "b", "c", "d"}, {"a", "b", "d"},
+                                {{"a", 10}, {"b", 30}, {"d", 20}}, 100, 2);
+  CHECK(over.add == std::vector<std::string>{"r", "c"});
+  CHECK(over.evict == std::vector<std::string>{"a", "d"});
+
+  // A reconcile is stable: repeating with the TRUE post-reconcile state
+  // (registered {r, b, c}, adds stamped at now) swaps nothing — no
+  // per-bump churn.
+  const auto again = App::tree_watch_reconcile(
+      {"r", "a", "b", "c", "d"}, {"r", "b", "c"},
+      {{"a", 10}, {"b", 30}, {"d", 20}, {"r", 100}, {"c", 100}}, 100, 2);
+  CHECK(again.add.empty());
+  CHECK(again.evict.empty());
+
+  // Under the cap nothing is evicted; the unregistered are additions.
+  const auto under =
+      App::tree_watch_reconcile({"x", "y"}, {"x"}, {{"x", 1}}, 100, 64);
+  CHECK(under.add == std::vector<std::string>{"y"});
+  CHECK(under.evict.empty());
+
+  // A registered dir that vanished from `wanted` is evicted whatever its
+  // stamp age: collapsed, rooted away — invisible state gets no watch.
+  const auto gone = App::tree_watch_reconcile({"x"}, {"x", "gone"},
+                                              {{"x", 1}, {"gone", 2}}, 100, 64);
+  CHECK(gone.add.empty());
+  CHECK(gone.evict == std::vector<std::string>{"gone"});
+}
+
 // -- view-control bindings (focus-scoped key layers, soft wrap) ---------------
 
 namespace {
@@ -6649,10 +6885,12 @@ TEST_CASE("replace_all on a streamed document survives the mapped leaves") {
   // this path was a stack overflow, so the shape is pinned here on every
   // platform: a few hundred matches inside a 2 MiB streamed buffer.
   REQUIRE(g_dummy_env);
-  const std::string path = otter::test::temp_path("otter_replace_stream_big.txt");
+  const std::string path =
+      otter::test::temp_path("otter_replace_stream_big.txt");
   {
     std::ofstream out(path, std::ios::binary);
-    std::string line = "the quick brown fox jumps over the lazy dog 0123456789\n";
+    std::string line =
+        "the quick brown fox jumps over the lazy dog 0123456789\n";
     std::string block;
     for (int i = 0; i < 1000; ++i)
       block += line; // ~56 KiB
@@ -7170,8 +7408,8 @@ TEST_CASE("a save whose undo-history attach fails warns instead of Saved") {
   REQUIRE_FALSE(undo_dir.empty());
   REQUIRE(std::filesystem::create_directories(undo_dir));
   otter::platform::File_lock owner;
-  REQUIRE(owner.try_acquire(std::filesystem::path(undo_dir) / "lock")
-              .has_value());
+  REQUIRE(
+      owner.try_acquire(std::filesystem::path(undo_dir) / "lock").has_value());
 
   App app;
   otter::test::hide_files_panel(app);

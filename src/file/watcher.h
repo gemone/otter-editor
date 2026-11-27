@@ -1,18 +1,20 @@
-// Filesystem watching for open documents. SDL-free and dependency-free, so
-// the file target (and its tests) build without a window or a logger.
+// Filesystem watching for open documents and expanded file-tree
+// directories. SDL-free and dependency-free, so the file target (and its
+// tests) build without a window or a logger.
 //
 // The Linux backend uses inotify and watches the PARENT directory of every
 // registered file, filtering events by exact name: an atomic save
 // (temp + rename) therefore shows up as an event for the real name, and the
-// save temp itself is never reported. Other platforms poll: the backend
-// snapshots (exists, mtime, size) at registration and diffs on every
-// poll(). poll() itself never sleeps; the caller owns the cadence (App
-// polls native backends every loop iteration and the polling backend once a
-// second), which keeps tests free of long sleeps.
+// save temp itself is never reported. Directory targets (watch_dir) watch
+// the directory itself and report every name inside it. Other platforms
+// poll: the backend snapshots (exists, mtime, size) at registration and
+// diffs on every poll(). poll() itself never sleeps; the caller owns the
+// cadence (App polls native backends every loop iteration and the polling
+// backend once a second), which keeps tests free of long sleeps.
 //
-// Errors are silent values: watch_file() returns false for an unreadable or
-// non-existent parent, and every path is normalized with error_code
-// overloads. No exception crosses this boundary.
+// Errors are silent values: watch_file() and watch_dir() return false for
+// an unreadable or non-existent path, and every path is normalized with
+// error_code overloads. No exception crosses this boundary.
 
 #pragma once
 
@@ -51,9 +53,30 @@ public:
   // watch_file is idempotent for a path already registered; unwatch of an
   // unregistered path is a no-op.
   virtual bool watch_file(const std::filesystem::path &path) = 0;
+
+  // Watch the directory `path` ITSELF and report events for its direct
+  // entries (created/deleted/modified, renamed on Linux) plus one `deleted`
+  // event for `path` when the directory itself vanishes or is renamed
+  // aside. `path` must exist as a directory at registration. Relative
+  // paths resolve against the process cwd. Returns false silently when the
+  // directory cannot be watched (missing, not a directory, permissions).
+  // Dir and file registrations live in separate tables: an unwatch of a
+  // directory never disturbs an open document's parent-watch inside it,
+  // and watch_dir is idempotent for an already-registered directory.
+  // Unwatch of an unregistered path is a no-op. An entry of any kind is
+  // reported; the watcher applies no name filter (the tree model re-stats
+  // and re-lists idempotently, so save temps need no exclusion).
+  //
+  // After a self-deleted directory the backends diverge by design:
+  // the polling backend silently re-arms (a re-appearing directory gets a
+  // fresh baseline, no invented created events), while inotify's watch
+  // died with the directory, so it re-arms only through a fresh watch_dir
+  // — the App's tree-watch policy unwatchs on the self-deleted event and
+  // the reconcile re-registers an expanded dir.
+  virtual bool watch_dir(const std::filesystem::path &path) = 0;
   virtual void unwatch(const std::filesystem::path &path) = 0;
   virtual void unwatch_all() = 0;
-  // True while `path` is registered (same normalization as watch_file).
+  // True while `path` is registered either way (same normalization).
   virtual bool watching(const std::filesystem::path &path) const = 0;
 
   // Drain pending events without blocking or sleeping. An empty vector means
@@ -75,6 +98,7 @@ public:
 class Watcher_base : public File_watcher {
 public:
   bool watch_file(const std::filesystem::path &path) override;
+  bool watch_dir(const std::filesystem::path &path) override;
   void unwatch(const std::filesystem::path &path) override;
   void unwatch_all() override;
   bool watching(const std::filesystem::path &path) const override;
@@ -82,8 +106,12 @@ public:
 
 protected:
   struct Target {
-    std::filesystem::path path;   // absolute, lexically normalized
-    std::filesystem::path parent; // absolute parent directory
+    std::filesystem::path path; // absolute, lexically normalized
+    // File mode: the watched parent directory. Empty in dir mode — the
+    // dir IS the target, so a parent would be dead weight (all backends
+    // key off `path` when target.dir).
+    std::filesystem::path parent;
+    bool dir = false; // dir-mode target: `path` IS the watched directory
   };
 
   // Backend hooks. add_target returns false when registration is impossible
@@ -97,10 +125,17 @@ protected:
   const std::map<std::filesystem::path, Target> &targets() const {
     return targets_;
   }
+  const std::map<std::filesystem::path, Target> &dir_targets() const {
+    return dir_targets_;
+  }
   bool degraded_ = false;
 
 private:
   std::map<std::filesystem::path, Target> targets_;
+  // Dir registrations live apart from file ones: a directory path and a
+  // document path inside it never collide in the tables or the backend, so
+  // an unwatch of one never disturbs the other.
+  std::map<std::filesystem::path, Target> dir_targets_;
 };
 
 // Testing/fallback factories: the concrete backends are chosen explicitly.

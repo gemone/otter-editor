@@ -41,6 +41,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <system_error>
@@ -2139,6 +2140,31 @@ void App::note_save_for_watch(const std::string &path, std::uint64_t now_ms) {
 void App::handle_watch_event(const file::Watch_event &event,
                              std::uint64_t now_ms) {
   const std::string key = watch_key(event.path);
+  // Tree watches route first: an event for a watched dir (the dir itself)
+  // or for an entry inside one collapses to "refresh this dir" through the
+  // same 150 ms trailing debounce. The event still falls through to the tab
+  // path below — the same path can be an open document at once, and the
+  // tree refresh must not swallow the tab's copy.
+  if (!key.empty()) {
+    if (tree_watched_.contains(key)) {
+      const bool gone = event.kind == file::Watch_kind::deleted ||
+                        event.kind == file::Watch_kind::renamed;
+      // The dir_deleted flag is sticky across the debounce window: a
+      // delete followed by a re-create must still re-list the parent.
+      Tree_pending_refresh &pending = tree_pending_[key];
+      pending.due_ms = now_ms + kWatchDebounceMs;
+      pending.dir_deleted |= gone;
+    } else {
+      const std::string parent = watch_key(event.path.parent_path());
+      if (!parent.empty() && tree_watched_.contains(parent)) {
+        // Bump the due time only: dir_deleted is sticky across the window,
+        // and a child event must not clear a delete that landed earlier in
+        // the same debounce span.
+        Tree_pending_refresh &pending = tree_pending_[parent];
+        pending.due_ms = now_ms + kWatchDebounceMs;
+      }
+    }
+  }
   // Every open tab's file is watched in this detail; an event for a path
   // nothing registered is stale (a closed tab, a retarget).
   if (key.empty() || watcher_ == nullptr || !watcher_->watching(key))
@@ -2155,17 +2181,39 @@ void App::handle_watch_event(const file::Watch_event &event,
   pending_watch_[key] = Pending_watch_event{event, now_ms + kWatchDebounceMs};
 }
 
-bool App::watch_events_due(std::uint64_t now_ms) {
-  // Apply in due order across every watched path.
+// One debounce table's due entries: the (due_ms, key) pairs due at or
+// before `now_ms`, due time first. The tab path applies oldest-first (the
+// earliest event's state decides what the user sees); the tree path is
+// order-insensitive but shares the shape.
+template <typename Pending>
+static std::vector<std::pair<std::uint64_t, std::string>>
+drain_due(const Pending &pending, std::uint64_t now_ms) {
   std::vector<std::pair<std::uint64_t, std::string>> due;
-  for (const auto &[key, pending] : pending_watch_)
-    if (pending.due_ms <= now_ms)
-      due.emplace_back(pending.due_ms, key);
-  if (due.empty())
-    return false;
+  for (const auto &[key, entry] : pending)
+    if (entry.due_ms <= now_ms)
+      due.emplace_back(entry.due_ms, key);
   std::sort(due.begin(), due.end());
+  return due;
+}
+
+bool App::watch_events_due(std::uint64_t now_ms) {
   bool dirty = false;
-  for (const auto &[due_ms, key] : due) {
+
+  // Tree refreshes drain first: the same batch can carry a child event
+  // that both a watched dir and an open tab care about, and the tree
+  // should re-list before the tab policy decides on notices.
+  for (const auto &[due_ms, key] : drain_due(tree_pending_, now_ms)) {
+    const auto it = tree_pending_.find(key);
+    if (it == tree_pending_.end())
+      continue;
+    const bool dir_deleted = it->second.dir_deleted;
+    tree_pending_.erase(it);
+    if (apply_tree_watch(key, dir_deleted, now_ms))
+      dirty = true;
+  }
+
+  // Apply in due order across every watched path.
+  for (const auto &[due_ms, key] : drain_due(pending_watch_, now_ms)) {
     const auto it = pending_watch_.find(key);
     if (it == pending_watch_.end())
       continue;
@@ -2244,6 +2292,181 @@ bool App::apply_watch_event(const file::Watch_event &event) {
   const std::string path =
       path_string(event.path).value_or(owner->session.path());
   return adopt_external_content(path);
+}
+
+// -- tree watching ----------------------------------------------------------
+
+void App::sync_tree_watches() {
+  // The generation gate first: only a tree mutation since the last
+  // reconcile can have changed the wanted set, so the per-frame call is
+  // otherwise a no-op — and an App that never roots a tree never pays for
+  // a watcher backend at all.
+  const std::uint64_t generation = file_tree_.generation();
+  if (generation == tree_watch_generation_)
+    return;
+  tree_watch_generation_ = generation;
+  // The wanted list, pre-order: the root first, then the visible
+  // expanded dirs — the same derivation apply_tree_watch's
+  // watched_tree_node uses (the root qualifies even though visible()
+  // excludes it). Empty keys (unrepresentable names) are skipped: the
+  // reconcile maps keys, not nodes.
+  std::vector<std::string> wanted;
+  if (const file::TreeNode *root = file_tree_.root_node()) {
+    const std::string root_key = watch_key(root->path);
+    if (!root_key.empty())
+      wanted.push_back(root_key);
+  }
+  for (const file::TreeNode *node : file_tree_.visible())
+    if (node->is_dir && node->expanded) {
+      const std::string key = watch_key(node->path);
+      if (!key.empty())
+        wanted.push_back(key);
+    }
+  // Nothing to watch: an App that never rooted a tree (or has every dir
+  // collapsed) never pays for a watcher backend.
+  if (wanted.empty())
+    return;
+  // Tree watching is independent of open documents: the backend is created
+  // on the first reconcile with something to watch — the same lazy
+  // construction watch_path uses — so browse-only sessions watch their
+  // expanded dirs too. A failed create leaves the generation consumed, so
+  // the per-frame call does not retry the construction in a loop.
+  if (!watcher_) {
+    watcher_ = file::File_watcher::create();
+    if (!watcher_)
+      return;
+  }
+  const std::set<std::string> wanted_keys(wanted.begin(), wanted.end());
+  const std::uint64_t now = history::now_ms();
+  const Tree_watch_diff diff =
+      tree_watch_reconcile(std::move(wanted), tree_watched_, tree_touch_stamps_,
+                           now, kMaxTreeWatchDirs);
+  for (const std::string &key : diff.evict) {
+    watcher_->unwatch(key);
+    tree_watched_.erase(key);
+  }
+  for (const std::string &key : diff.add) {
+    // A failed registration stays unregistered and unstamped; the next
+    // generation bump reconciles again. No notice: a vanished directory is
+    // the reconcile's normal degrade, like the one-shot degraded() latch.
+    if (watcher_->watch_dir(key)) {
+      tree_watched_.insert(key);
+      tree_touch_stamps_[key] = now;
+    }
+  }
+  // Prune the stamps of keys that left the wanted set (collapsed, rooted
+  // away). A cap eviction is NOT a prune: the evicted dir keeps its stamp,
+  // so it stays ranked old instead of rotating back in as "touched now".
+  for (auto it = tree_touch_stamps_.begin(); it != tree_touch_stamps_.end();) {
+    if (!wanted_keys.contains(it->first))
+      it = tree_touch_stamps_.erase(it);
+    else
+      ++it;
+  }
+}
+
+App::Tree_watch_diff
+App::tree_watch_reconcile(std::vector<std::string> wanted,
+                          const std::set<std::string> &registered,
+                          const std::map<std::string, std::uint64_t> &stamps,
+                          std::uint64_t now, std::size_t cap) {
+  Tree_watch_diff out;
+  // A dir not yet stamped (just expanded) ranks as touched now, so the
+  // newest expansions win the cap; ties fall back to the traversal order,
+  // which puts the root — and every ancestor — ahead of its descendants.
+  auto rank = [&](const std::string &key) {
+    const auto it = stamps.find(key);
+    return it == stamps.end() ? now : it->second;
+  };
+  // The root — always wanted[0] by the caller's contract — is PINNED: it
+  // never competes for the cap, so the always-watching root can never be
+  // the first cap casualty.
+  std::size_t pinned = 0;
+  std::set<std::string> kept_keys;
+  if (!wanted.empty()) {
+    kept_keys.insert(wanted.front());
+    pinned = 1;
+  }
+  std::vector<std::size_t> order(wanted.size() - pinned);
+  for (std::size_t i = 0; i < order.size(); ++i)
+    order[i] = i + pinned;
+  std::stable_sort(order.begin(), order.end(),
+                   [&](std::size_t a, std::size_t b) {
+                     return rank(wanted[a]) > rank(wanted[b]);
+                   });
+  // kept_count bounds the NON-ROOT keeps: the pinned head rides outside
+  // the cap, so kMaxTreeWatchDirs bounds expanded dirs beyond the root.
+  const std::size_t kept_count = std::min(cap, order.size());
+  for (std::size_t i = 0; i < kept_count; ++i)
+    kept_keys.insert(wanted[order[i]]);
+  // add: kept but not (yet) registered — a new expansion, or a dir whose
+  // earlier registration died (self-deleted). evict: registered but no
+  // longer kept — collapsed, rooted away, or pushed out by the cap.
+  for (const std::string &key : wanted)
+    if (kept_keys.contains(key) && !registered.contains(key))
+      out.add.push_back(key);
+  for (const std::string &key : registered)
+    if (!kept_keys.contains(key))
+      out.evict.push_back(key);
+  return out;
+}
+
+bool App::apply_tree_watch(const std::string &key, bool dir_deleted,
+                           std::uint64_t now_ms) {
+  // A root swap or an unwatch since queueing: the event is stale.
+  // tree_watched_ is the registration record; a watching(key) re-check
+  // would only re-ask the watcher what the set already knows.
+  if (watcher_ == nullptr || !tree_watched_.contains(key))
+    return false;
+  if (dir_deleted) {
+    // The watched directory itself vanished (deleted or renamed aside):
+    // the watch is dead, and the parent's listing must re-read to show the
+    // removal.
+    watcher_->unwatch(key);
+    tree_watched_.erase(key);
+    const std::string parent_key =
+        watch_key(std::filesystem::path(key).parent_path());
+    if (!parent_key.empty() && tree_watched_.contains(parent_key) &&
+        watched_tree_node(parent_key) != nullptr) {
+      tree_pending_[parent_key] = {now_ms + kWatchDebounceMs, false};
+      return true;
+    }
+    // Nothing watches the parent (cap-evicted, or the watched dir was the
+    // root itself): a full refresh re-lists the removal.
+    file_tree_.refresh();
+    return true;
+  }
+  // A child event: the node must still be a materialized expanded
+  // directory — a collapse (or a rebuild that dropped it) between event
+  // and apply wins; sync_tree_watches already unwatched it on the
+  // collapse's own generation bump.
+  if (watched_tree_node(key) == nullptr)
+    return false;
+  file_tree_.refresh_node(std::filesystem::path(key));
+  return true;
+}
+
+const file::TreeNode *App::watched_tree_node(const std::string &key) const {
+  const file::TreeNode *root = file_tree_.root_node();
+  if (root == nullptr)
+    return nullptr;
+  if (key == watch_key(root->path))
+    return root;
+  // A materialized expanded dir is exactly a visible() node with both
+  // flags set (the root is excluded from visible() and handled above).
+  for (const file::TreeNode *node : file_tree_.visible())
+    if (node->is_dir && node->expanded && watch_key(node->path) == key)
+      return node;
+  return nullptr;
+}
+
+void App::clear_tree_watches() {
+  tree_pending_.clear();
+  if (watcher_ != nullptr)
+    for (const std::string &key : tree_watched_)
+      watcher_->unwatch(key);
+  tree_watched_.clear();
+  tree_touch_stamps_.clear();
 }
 
 bool App::announce_change(Tab::External_change kind) {
@@ -6814,6 +7037,10 @@ void App::set_file_tree_root(const std::filesystem::path &path) {
   // set_root clears the selection; the panel re-clamps its scroll offset on
   // its next geometry/render pass, so no stale row index survives the swap.
   file_tree_.set_root(path);
+  // The watched set described the old root: drop it (registrations and any
+  // queued refreshes). The reconcile re-adds after the new root's first
+  // generation bump.
+  clear_tree_watches();
 }
 
 bool App::set_workspace(const std::filesystem::path &dir) {
@@ -6827,6 +7054,9 @@ bool App::set_workspace(const std::filesystem::path &dir) {
   // DIFFERENT tree root uses otter.filetree.set_root without moving the
   // workspace's notion of "current directory".
   file_tree_.set_root(workspace_root_);
+  // The watched set described the old root: drop it, like set_file_tree_root
+  // (the reconcile re-adds after the new root's first generation bump).
+  clear_tree_watches();
   // A workspace change moves the session file's identity (the hash key),
   // so the change is a session change too.
   note_session_change();
@@ -8779,6 +9009,10 @@ bool App::service_timers() {
   // Open-document watching. Native backends are drained every iteration
   // (a non-blocking read); the polling backend's stat sweep runs on the
   // 1 s cadence. App owns the cadence so watcher tests never sleep.
+  // The tree-watch reconcile runs first: a directory the user just
+  // expanded is registered before this frame's poll can deliver events
+  // for it, and it creates the backend for browse-only sessions.
+  sync_tree_watches();
   if (watcher_) {
     const std::uint64_t watch_now = history::now_ms();
     if (watcher_->native() || watch_now - last_watch_poll_ms_ >= kWatchPollMs) {

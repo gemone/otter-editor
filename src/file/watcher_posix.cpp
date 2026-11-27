@@ -1,7 +1,8 @@
 // Linux inotify backend. The whole translation unit is guarded so the file
 // target still compiles on Windows/macOS (where create() returns the
-// polling backend). One watch per parent directory; a per-directory name
-// set filters out the atomic-save temp files.
+// polling backend). One watch per directory; file targets filter events by
+// a per-directory name set (skipping atomic-save temps), dir targets
+// report every name inside their directory.
 
 #include "file/watcher.h"
 
@@ -19,6 +20,14 @@ namespace otter::file {
 
 namespace {
 
+// A MOVED_FROM held for cookie pairing: where the entry moved FROM, and
+// whether its directory reported every name (a dir target's listing — the
+// held source must still leave it, even when the rename pairs).
+struct Held_move {
+  std::filesystem::path path;
+  bool from_all_names = false;
+};
+
 // Every event type the open-document watching needs. IN_Q_OVERFLOW is a
 // global event, not a watch mask bit, and is always reported.
 constexpr std::uint32_t kWatchMask = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE |
@@ -29,6 +38,10 @@ struct Dir {
   int wd = -1;
   std::filesystem::path path;
   std::set<std::string> names;
+  // True when a watch_dir target uses this watch: every entry name inside
+  // is reported (the tree model re-lists idempotently, so no save-temp
+  // exclusion applies).
+  bool all_names = false;
 };
 
 class Inotify_watcher final : public Watcher_base {
@@ -49,8 +62,10 @@ public:
 
     std::vector<Watch_event> events;
     // MOVED_FROM/MOVED_TO pairing across all reads of this poll() call:
-    // a rename between two WATCHED names becomes one "renamed" event.
-    std::map<std::uint32_t, std::filesystem::path> moved_from;
+    // a rename between two watched names becomes one "renamed" event; a
+    // dir target's source side also reports the removal from its listing
+    // (Held_move).
+    std::map<std::uint32_t, Held_move> moved_from;
     alignas(struct inotify_event) char buffer[64 * 1024];
     for (;;) {
       const ssize_t n = ::read(fd_, buffer, sizeof(buffer));
@@ -88,26 +103,37 @@ public:
           continue;
         }
         if (event->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) {
-          // The watched directory itself is gone: every name in it with it.
+          // The watched directory itself is gone: every file target in it
+          // with it, plus one deleted event for a dir target naming the
+          // watched directory itself.
           for (const auto &name : dir.names)
             events.push_back({Watch_kind::deleted, dir.path / name});
+          if (dir.all_names)
+            events.push_back({Watch_kind::deleted, dir.path});
           drop_dir(wd_it->first);
           continue;
         }
         if (event->len == 0 || event->name[0] == '\0')
           continue;
         const std::string name(event->name);
-        if (!dir.names.contains(name))
+        if (!dir.all_names && !dir.names.contains(name))
           continue; // a save temp or a sibling: not one of ours
         const std::filesystem::path full = dir.path / name;
         if (event->mask & IN_MOVED_FROM) {
           // Hold it until the batch end (or a matching MOVED_TO) so a
           // rename between watched names is not reported as delete+create.
-          moved_from[event->cookie] = full;
+          // The source side's dir mode is captured at hold time: by pairing
+          // time the dir may have been dropped.
+          moved_from[event->cookie] = {full, dir.all_names};
         } else if (event->mask & IN_MOVED_TO) {
           const auto paired = moved_from.find(event->cookie);
           if (paired != moved_from.end()) {
+            // The file-watch filter wants only the dest name; a dir
+            // target's SOURCE listing must also re-read, or the moved-away
+            // entry would linger there forever.
             events.push_back({Watch_kind::renamed, full});
+            if (paired->second.from_all_names)
+              events.push_back({Watch_kind::deleted, paired->second.path});
             moved_from.erase(paired);
           } else {
             // An external atomic save renames a temp over the watched name:
@@ -124,21 +150,35 @@ public:
       }
     }
     // An unpaired MOVED_FROM is a real removal from the watched tree.
-    for (const auto &[cookie, path] : moved_from)
-      events.push_back({Watch_kind::deleted, path});
+    for (const auto &[cookie, held] : moved_from)
+      events.push_back({Watch_kind::deleted, held.path});
     return events;
   }
 
 protected:
   bool add_target(const Target &target) override {
     if (fallback_) {
-      fallback_->watch_file(target.path);
+      if (target.dir)
+        fallback_->watch_dir(target.path);
+      else
+        fallback_->watch_file(target.path);
       return true;
     }
-    const std::string parent = target.parent.native();
-    auto dir = dirs_.find(parent);
+    if (target.dir) {
+      // watch_dir's contract: only a real directory registers —
+      // inotify_add_watch would happily take a regular file.
+      std::error_code ec;
+      if (!std::filesystem::is_directory(target.path, ec) || ec)
+        return false;
+    }
+    // A dir target watches the directory itself; a file target watches its
+    // parent. One inotify watch per directory serves both.
+    const std::filesystem::path watched_dir =
+        target.dir ? target.path : target.parent;
+    const std::string dir_key = watched_dir.native();
+    auto dir = dirs_.find(dir_key);
     if (dir == dirs_.end()) {
-      const int wd = ::inotify_add_watch(fd_, parent.c_str(), kWatchMask);
+      const int wd = ::inotify_add_watch(fd_, dir_key.c_str(), kWatchMask);
       if (wd < 0) {
         const int err = errno;
         // Watch-table exhaustion: preserve the registration by falling back
@@ -150,10 +190,13 @@ protected:
         }
         return false; // missing parent, permissions, ...
       }
-      dir = dirs_.emplace(parent, Dir{wd, target.parent, {}}).first;
-      wd_to_dir_[wd] = parent;
+      dir = dirs_.emplace(dir_key, Dir{wd, watched_dir, {}, false}).first;
+      wd_to_dir_[wd] = dir_key;
     }
-    dir->second.names.insert(target.path.filename().native());
+    if (target.dir)
+      dir->second.all_names = true;
+    else
+      dir->second.names.insert(target.path.filename().native());
     return true;
   }
 
@@ -162,11 +205,16 @@ protected:
       fallback_->unwatch(target.path);
       return;
     }
-    const auto dir = dirs_.find(target.parent.native());
+    const std::filesystem::path watched_dir =
+        target.dir ? target.path : target.parent;
+    const auto dir = dirs_.find(watched_dir.native());
     if (dir == dirs_.end())
       return;
-    dir->second.names.erase(target.path.filename().native());
-    if (dir->second.names.empty()) {
+    if (target.dir)
+      dir->second.all_names = false;
+    else
+      dir->second.names.erase(target.path.filename().native());
+    if (dir->second.names.empty() && !dir->second.all_names) {
       const int wd = dir->second.wd;
       ::inotify_rm_watch(fd_, wd);
       wd_to_dir_.erase(wd);
@@ -203,9 +251,12 @@ private:
     if (!poll)
       return;
     // Replay every registration (the base inserted the failing target
-    // before calling add_target, so it is already in targets()).
+    // before calling add_target, so it is already in targets()); dir
+    // targets replay through the poller's child sweep and ride along.
     for (const auto &[key, target] : targets())
       poll->watch_file(target.path);
+    for (const auto &[key, target] : dir_targets())
+      poll->watch_dir(target.path);
     fallback_ = std::move(poll);
     for (const auto &[key, dir] : dirs_)
       if (dir.wd >= 0)

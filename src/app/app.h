@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -355,6 +356,34 @@ public:
   // due entries through the policy and returns whether a redraw is due.
   void handle_watch_event(const file::Watch_event &event, std::uint64_t now_ms);
   bool watch_events_due(std::uint64_t now_ms);
+  // Reconcile the watcher's directory registrations with the file tree's
+  // expanded directories (root included; expanded-under-collapsed excluded
+  // — invisible state gets no watch). Runs only after a tree mutation (the
+  // Tree::generation gate) and creates the backend itself, so browse-only
+  // sessions watch too. Test seam, mirroring handle_watch_event:
+  // production calls it from the timer block, before the watcher poll.
+  void sync_tree_watches();
+  // The cap/LRU planner behind sync_tree_watches, pure so tests exercise
+  // the 64-dir bound without 64 real directories. Ranks `wanted` by its
+  // LRU stamp (a not-yet-stamped dir counts as touched `now`, ties by
+  // traversal order), keeps the newest `cap`, and diffs against the
+  // registration set: add = kept but unregistered, evict = registered
+  // dirs that are no longer kept (collapsed, rooted away or over the cap).
+  // Stamps only RANK here: a cap eviction keeps its stamp, so a repeated
+  // reconcile with unchanged inputs is stable instead of rotating.
+  struct Tree_watch_diff {
+    std::vector<std::string> add;
+    std::vector<std::string> evict;
+  };
+  static Tree_watch_diff
+  tree_watch_reconcile(std::vector<std::string> wanted,
+                       const std::set<std::string> &registered,
+                       const std::map<std::string, std::uint64_t> &stamps,
+                       std::uint64_t now, std::size_t cap);
+  // Test seam: the active watcher backend (null until the first tree sync
+  // or document open created it). Read-only: tests assert registration
+  // state through watching().
+  const file::File_watcher *watcher() const { return watcher_.get(); }
   // Record a completed save for self-write suppression (events for this
   // path inside the 500 ms window are ignored).
   void note_save_for_watch(const std::string &path, std::uint64_t now_ms);
@@ -1243,6 +1272,22 @@ private:
   // The policy for one debounced event; true when the UI changed. Events
   // for a background tab only latch Tab::external_change.
   bool apply_watch_event(const file::Watch_event &event);
+  // The tree-watch policy for one debounced dir event: a child event
+  // re-lists the dir when it is still a materialized expanded directory
+  // (a collapse between event and apply wins — drop, don't fight); a
+  // deleted/renamed event for the dir itself drops the registration and
+  // queues the parent's refresh through the same debounce (a full
+  // refresh() when nothing watches the parent).
+  bool apply_tree_watch(const std::string &key, bool dir_deleted,
+                        std::uint64_t now_ms);
+  // The materialized expanded dir node for `key` (the root qualifies: it is
+  // always expanded though excluded from visible()), or null when the node
+  // is gone from the tree, collapsed, or no longer a directory.
+  const file::TreeNode *watched_tree_node(const std::string &key) const;
+  // Drop every tree watch (registrations, LRU stamps and queued
+  // refreshes): the root changed, so the watched set described the old
+  // tree.
+  void clear_tree_watches();
   // What a disk change means for the ACTIVE buffer, shared by the live
   // event and the switch-in replay: a deletion, or a change under a dirty
   // buffer, only announces itself (true: the UI changed); a clean buffer
@@ -1473,6 +1518,26 @@ private:
     std::uint64_t due_ms = 0;
   };
   std::map<std::string, Pending_watch_event> pending_watch_;
+  // Tree watches: expanded file-tree directories re-list themselves when
+  // their contents change on disk. tree_pending_ is the App-owned trailing
+  // debounce (dir key -> due time and whether the event named the dir
+  // itself); tree_watched_ is the active registration set; tree_touch_stamps_
+  // holds the LRU stamps, deliberately separate from the registrations so a
+  // cap eviction keeps its stamp instead of rotating the set. The tree root
+  // is PINNED: it never competes for the cap (kMaxTreeWatchDirs bounds the
+  // non-root dirs only), so the always-watching root cannot be the first
+  // cap casualty.
+  struct Tree_pending_refresh {
+    std::uint64_t due_ms = 0;
+    bool dir_deleted = false; // the event named the watched dir itself
+  };
+  static constexpr std::size_t kMaxTreeWatchDirs = 64;
+  std::map<std::string, Tree_pending_refresh> tree_pending_;
+  std::set<std::string> tree_watched_;
+  std::map<std::string, std::uint64_t> tree_touch_stamps_;
+  // Last Tree::generation the reconcile saw: the gate that keeps the
+  // per-frame sync_tree_watches a no-op between tree mutations.
+  std::uint64_t tree_watch_generation_ = 0;
   // Self-write suppression: the saved path and the monotonic time the
   // save completed. Events for it inside kWatchSelfWriteMs are our own.
   std::string last_save_path_;

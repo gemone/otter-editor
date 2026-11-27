@@ -145,8 +145,8 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
   const float line_h = line_h_;
   const editor::Cursor &cur = editor_->cursor();
   const auto selections = editor_->selections();
-  const std::size_t caret_line = cur.line();
-  const std::size_t caret_byte = cur.byte_offset(*doc_);
+  const std::size_t caret_line = cur.line(*doc_);
+  const std::size_t caret_byte = cur.byte();
   const std::size_t caret_in_line = byte_in_line(caret_line, caret_byte);
   const std::uint32_t caret_segment =
       display_.segment_of(caret_line, caret_in_line).value_or(0);
@@ -343,8 +343,8 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
   if (!frame_.echo_mode) {
     for (const editor::Selection &sel : selections) {
       const editor::Cursor &caret = sel.caret;
-      const std::size_t line = caret.line();
-      const std::size_t cb = caret.byte_offset(*doc_);
+      const std::size_t line = caret.line(*doc_);
+      const std::size_t cb = caret.byte();
       const bool is_primary = &sel == &selections.front();
       // The primary caret's segment was already computed for the preedit row
       // above; only secondary carets need their own byte_in_line/segment_of.
@@ -519,8 +519,8 @@ void Editor_view::scroll_rows(int delta) {
 
 void Editor_view::center_on_caret() {
   const editor::Cursor &caret = editor_->cursor();
-  const std::size_t line = caret.line();
-  const std::size_t in_line = byte_in_line(line, caret.byte_offset(*doc_));
+  const std::size_t line = caret.line(*doc_);
+  const std::size_t in_line = byte_in_line(line, caret.byte());
   display_.set_anchor(line, display_.segment_of(line, in_line).value_or(0));
   display_.scroll_rows(-static_cast<int>(rows_ / 2));
   clamp_last_page();
@@ -529,8 +529,8 @@ void Editor_view::center_on_caret() {
 
 void Editor_view::ensure_caret_visible() {
   const editor::Cursor &caret = editor_->cursor();
-  const std::size_t line = caret.line();
-  const std::size_t in_line = byte_in_line(line, caret.byte_offset(*doc_));
+  const std::size_t line = caret.line(*doc_);
+  const std::size_t in_line = byte_in_line(line, caret.byte());
   display_.ensure_caret_visible(line, in_line);
   sync_viewport();
 }

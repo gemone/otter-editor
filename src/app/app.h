@@ -1693,13 +1693,11 @@ private:
   // frame's value to detect change.
   std::pair<std::size_t, std::size_t> last_visible_range_{
       static_cast<std::size_t>(-1), static_cast<std::size_t>(-1)};
-  // One row per selection: anchor (line, char_col) + caret (line,
-  // char_col) + shape flags — integers only, no per-frame rope walks.
+  // One row per selection: the anchor/caret BYTE offsets + shape flags —
+  // integers only, no per-frame rope walks (the caret stores its byte).
   struct Selection_sig {
-    std::size_t anchor_line;
-    std::size_t anchor_col;
-    std::size_t caret_line;
-    std::size_t caret_col;
+    std::size_t anchor_byte;
+    std::size_t caret_byte;
     bool linewise;
     bool selecting;
     bool operator==(const Selection_sig &) const = default;

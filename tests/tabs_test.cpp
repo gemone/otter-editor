@@ -137,11 +137,13 @@ TEST_CASE("each tab keeps its own cursor") {
   REQUIRE(app.load_file(a));
   REQUIRE(app.editor().select_range(app.document().byte_offset_of_line(2),
                                     app.document().byte_offset_of_line(2)));
-  CHECK(app.editor().cursor().line() == 2);
+  CHECK(app.editor().cursor().line(app.document()) == 2);
   REQUIRE(app.load_file(b));
-  CHECK(app.editor().cursor().line() == 0); // the new tab starts at the top
+  CHECK(app.editor().cursor().line(app.document()) ==
+        0); // the new tab starts at the top
   REQUIRE(app.switch_tab(0));
-  CHECK(app.editor().cursor().line() == 2); // and the old one remembers
+  CHECK(app.editor().cursor().line(app.document()) ==
+        2); // and the old one remembers
   REQUIRE(app.switch_tab(1));
   CHECK_FALSE(app.switch_tab(1)); // already active: a no-op, reported
   CHECK_FALSE(app.switch_tab(99));
@@ -1053,13 +1055,14 @@ TEST_CASE("clicks outside the strip never switch; the strip's remainder "
   // caret must stay parked and the tab must not switch or close.
   run_command(app, "move_line_down");
   run_command(app, "move_line_down");
-  REQUIRE(app.editor().cursor().line() == 2);
+  REQUIRE(app.editor().cursor().line(app.document()) == 2);
   otter::sdl::push_mouse_button(1270.0f, 14.0f);
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
-  CHECK(app.active_tab_index() == 1);       // no switch
-  CHECK(app.tab_count() == 2);              // no close
-  CHECK(app.editor().cursor().line() == 2); // the press never reached byte_at
+  CHECK(app.active_tab_index() == 1); // no switch
+  CHECK(app.tab_count() == 2);        // no close
+  CHECK(app.editor().cursor().line(app.document()) ==
+        2); // the press never reached byte_at
 
   // editor hidden: the strip's slot is gone; the same click does nothing
   App app2;

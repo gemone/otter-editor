@@ -335,7 +335,7 @@ TEST_CASE("typed input drives the document through the event loop") {
   // enter split line 0 after the (edited) head; "tail" opens line 1
   CHECK(text.find("\ntail") != std::string::npos);
   CHECK(doc.line_count() == 5); // 4 seed lines + 1 split
-  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.editor().cursor().line(app.document()) == 1);
 }
 
 TEST_CASE("backspace at column zero joins lines") {
@@ -361,7 +361,8 @@ TEST_CASE("backspace at column zero joins lines") {
   const auto &doc = app.document();
   CHECK(doc.line_count() == 3); // 4 seed lines - 1 join
   CHECK(text_of(doc).find("making.编辑器") != std::string::npos);
-  CHECK(app.editor().cursor().line() == 0); // caret at the junction
+  CHECK(app.editor().cursor().line(app.document()) ==
+        0); // caret at the junction
 }
 
 TEST_CASE("ctrl-alt-down adds a cursor below") {
@@ -459,7 +460,8 @@ TEST_CASE("mouse wheel scrolls without editing") {
   REQUIRE(app3.run() == 0);
   const std::size_t rows = app3.viewport().visible_rows();
   CHECK(app3.viewport().first_line() == app3.document().line_count() - rows);
-  CHECK(app3.editor().cursor().line() == 0); // caret untouched by wheel
+  CHECK(app3.editor().cursor().line(app3.document()) ==
+        0); // caret untouched by wheel
 
   // after browsing past the caret, the next caret move snaps the view back
   App app6;
@@ -469,7 +471,7 @@ TEST_CASE("mouse wheel scrolls without editing") {
   otter::sdl::push_key(Key::down);
   otter::sdl::push_quit();
   REQUIRE(app6.run() == 0);
-  CHECK(app6.editor().cursor().line() == 1);
+  CHECK(app6.editor().cursor().line(app6.document()) == 1);
   CHECK(app6.viewport().first_line() <= 1);
 }
 
@@ -492,8 +494,8 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(app.viewport().first_line() == 31);
-  CHECK(app.editor().cursor().line() == 31);
-  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 31);
+  CHECK(app.editor().cursor().char_col(app.document()) == 0);
 
   // far right: the caret sits at end-of-line (13 chars)
   App app2;
@@ -503,8 +505,8 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   otter::sdl::push_mouse_button(2000.0f, 73.0f);
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
-  CHECK(app2.editor().cursor().line() == 31);
-  CHECK(app2.editor().cursor().char_col() == 13);
+  CHECK(app2.editor().cursor().line(app2.document()) == 31);
+  CHECK(app2.editor().cursor().char_col(app2.document()) == 13);
 
   // bottom-margin click on a short doc clamps onto the last line (y=690 is
   // still inside the content area; the status bar starts at 720-24=696, and
@@ -521,8 +523,9 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   otter::sdl::push_mouse_button(100.0f, 690.0f);
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
-  CHECK(app3.editor().cursor().line() == 3); // implied empty last line
-  CHECK(app3.editor().cursor().char_col() == 0);
+  CHECK(app3.editor().cursor().line(app3.document()) ==
+        3); // implied empty last line
+  CHECK(app3.editor().cursor().char_col(app3.document()) == 0);
 }
 
 TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
@@ -653,7 +656,7 @@ TEST_CASE("block selection: alt-shift drag materializes per-line selections") {
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(app2.editor().cursor_count() == 2);
-  CHECK(app2.editor().selections()[1].caret.byte_offset(app2.document()) == 10);
+  CHECK(app2.editor().selections()[1].caret.byte() == 10);
 
   // Esc mid-drag: the preview drops and nothing was recorded (the block
   // gesture is not an edit, so no undo step exists to replay).
@@ -1234,8 +1237,8 @@ TEST_CASE("modal plugin: hjkl move and i enters insert") {
   REQUIRE(app.run() == 0);
 
   CHECK(text_of(app.document()) == "one\ntwXo\nthree\n");
-  CHECK(app.editor().cursor().char_col() == 3);
-  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.editor().cursor().char_col(app.document()) == 3);
+  CHECK(app.editor().cursor().line(app.document()) == 1);
 }
 
 TEST_CASE("modal plugin: G and g g jump through the document") {
@@ -1257,8 +1260,8 @@ TEST_CASE("modal plugin: G and g g jump through the document") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == 0);
-  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 0);
+  CHECK(app.editor().cursor().char_col(app.document()) == 0);
 }
 
 TEST_CASE("modal plugin: esc cancels a pending g-sequence without quitting") {
@@ -1280,8 +1283,8 @@ TEST_CASE("modal plugin: esc cancels a pending g-sequence without quitting") {
   push_quit_cmd();
   REQUIRE(app.run() == 0); // reached: esc did not exit
 
-  CHECK(app.editor().cursor().line() == 1);
-  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 1);
+  CHECK(app.editor().cursor().char_col(app.document()) == 0);
   CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // unedited
 }
 
@@ -1312,8 +1315,8 @@ TEST_CASE("M-x: filter by name, enter runs, esc dismisses") {
 
   CHECK(text_of(app.document()) == "Zone\ntwo\nthree\n");
   // "one\ntwo\nthree\n" has a trailing empty line 3 — doc end sits there
-  CHECK(app.editor().cursor().line() == 3);
-  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 3);
+  CHECK(app.editor().cursor().char_col(app.document()) == 0);
   CHECK(app.states().active() == nullptr);
 }
 
@@ -1339,7 +1342,7 @@ TEST_CASE("esc clears a selection before it could ever quit") {
   REQUIRE(app.run() == 0);
 
   CHECK_FALSE(app.editor().has_selection()); // dropped by esc, not by quit
-  CHECK(app.editor().cursor().char_col() == 2);
+  CHECK(app.editor().cursor().char_col(app.document()) == 2);
   CHECK(text_of(app.document()) == "one two three\n"); // unedited
 }
 
@@ -1439,8 +1442,9 @@ TEST_CASE("mx: base chords do not fire under the echo line") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.document().modified() == false);    // only the last ctrl+s saved
-  CHECK(app.editor().cursor().char_col() == 1); // caret after the typed X
+  CHECK(app.document().modified() == false); // only the last ctrl+s saved
+  CHECK(app.editor().cursor().char_col(app.document()) ==
+        1); // caret after the typed X
 }
 
 TEST_CASE("mx: backspace refilters, CJK query erases whole characters") {
@@ -1565,7 +1569,8 @@ TEST_CASE("real events: mx query takes each character exactly once") {
 
   // with the old double-feed the query read "mmoonnee..." and matched
   // nothing; only a clean query runs move_doc_end
-  CHECK(app.editor().cursor().line() == 1); // doc end: past "one\n"
+  CHECK(app.editor().cursor().line(app.document()) ==
+        1); // doc end: past "one\n"
   CHECK(text_of(app.document()) == "one\n");
 }
 
@@ -1672,7 +1677,7 @@ TEST_CASE("mx speaks the base vocabulary: C-n/C-p drive the candidates") {
   // _fwd removes the 'c' UNDER the caret; the list's first entry
   // (delete_char_back) would have removed 'b' leaving "ac"
   CHECK(text_of(app.document()) == "ab\n");
-  CHECK(app.editor().cursor().char_col() == 2);
+  CHECK(app.editor().cursor().char_col(app.document()) == 2);
 }
 
 // -- a consumed key's text dies with it
@@ -1708,8 +1713,8 @@ TEST_CASE("real events: a matched base sequence types nothing after itself") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == 0); // move_doc_start ran
-  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 0); // move_doc_start ran
+  CHECK(app.editor().cursor().char_col(app.document()) == 0);
   CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // no 'g' typed
 }
 
@@ -1737,7 +1742,8 @@ TEST_CASE("real events: a stray key ending a sequence types nothing") {
   REQUIRE(app.run() == 0);
 
   CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // no 'z' typed
-  CHECK(app.editor().cursor().line() == 0); // nothing ran, nothing moved
+  CHECK(app.editor().cursor().line(app.document()) ==
+        0); // nothing ran, nothing moved
 }
 
 TEST_CASE("real events: a bound bare key runs without typing its letter") {
@@ -1760,8 +1766,8 @@ TEST_CASE("real events: a bound bare key runs without typing its letter") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == 3);              // move_doc_end ran
-  CHECK(text_of(app.document()) == "one\ntwo\nthree\n"); // no 'q' typed
+  CHECK(app.editor().cursor().line(app.document()) == 3); // move_doc_end ran
+  CHECK(text_of(app.document()) == "one\ntwo\nthree\n");  // no 'q' typed
 }
 
 TEST_CASE("wheel under M-x skips missing pager commands, never crashes") {
@@ -1840,7 +1846,7 @@ TEST_CASE(
   REQUIRE(app.load_file(path));
   REQUIRE(app.load_plugin(plugin_path()));
   REQUIRE(app.states().active_name() == "normal");
-  const std::size_t start_line = app.editor().cursor().line();
+  const std::size_t start_line = app.editor().cursor().line(app.document());
 
   app.open_nonmodal_popup("detail", "long text");
   CHECK(app.popup_count() == 1);
@@ -1853,7 +1859,7 @@ TEST_CASE(
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == start_line + 1);
+  CHECK(app.editor().cursor().line(app.document()) == start_line + 1);
   CHECK(app.popup_count() == 0);
   CHECK(app.states().active_name() == "normal"); // Esc did not leave the mode
 }
@@ -1904,7 +1910,7 @@ TEST_CASE("modal plugin: ctrl-d and ctrl-u carry the caret with the page") {
     const std::size_t rows = app.viewport().visible_rows();
     REQUIRE(rows > 8); // the assertions below assume the caret starts inside
     const std::size_t half = rows / 2;
-    CHECK(app.editor().cursor().line() == 5 + half);
+    CHECK(app.editor().cursor().line(app.document()) == 5 + half);
     CHECK(app.viewport().first_line() == half);
   }
 
@@ -1926,7 +1932,7 @@ TEST_CASE("modal plugin: ctrl-d and ctrl-u carry the caret with the page") {
     const std::size_t rows = app.viewport().visible_rows();
     REQUIRE(rows > 8);
     const std::size_t half = rows / 2;
-    CHECK(app.editor().cursor().line() == 5 + half);
+    CHECK(app.editor().cursor().line(app.document()) == 5 + half);
     CHECK(app.viewport().first_line() == half);
   }
 }
@@ -1951,7 +1957,7 @@ TEST_CASE("modal plugin: half-page edges and off-screen carets") {
     otter::sdl::push_raw_key('g', true); // G: the last line, window clamped
     push_quit_cmd();
     REQUIRE(app.run() == 0);
-    const std::size_t eof_line = app.editor().cursor().line();
+    const std::size_t eof_line = app.editor().cursor().line(app.document());
     const std::size_t eof_first = app.viewport().first_line();
 
     App again;
@@ -1962,7 +1968,7 @@ TEST_CASE("modal plugin: half-page edges and off-screen carets") {
     otter::sdl::push_ctrl_key('d');
     push_quit_cmd();
     REQUIRE(again.run() == 0);
-    CHECK(again.editor().cursor().line() == eof_line);
+    CHECK(again.editor().cursor().line(again.document()) == eof_line);
     CHECK(again.viewport().first_line() == eof_first);
   }
 
@@ -1990,7 +1996,7 @@ TEST_CASE("modal plugin: half-page edges and off-screen carets") {
     // one pull runs AFTER the whole half page (otter.command.execute
     // bypasses App::execute's per-command pull): an above-window caret
     // lands at the window TOP row, anchor = caret
-    CHECK(app.editor().cursor().line() == caret);
+    CHECK(app.editor().cursor().line(app.document()) == caret);
     CHECK(app.viewport().first_line() == caret); // the caret at the top row
   }
 
@@ -2016,7 +2022,7 @@ TEST_CASE("modal plugin: half-page edges and off-screen carets") {
     const std::size_t caret = 60 - half;
     // one pull runs AFTER the whole half page: a below-window caret lands
     // at the window BOTTOM row (anchor = caret, retreat rows-1)
-    CHECK(app.editor().cursor().line() == caret);
+    CHECK(app.editor().cursor().line(app.document()) == caret);
     CHECK(app.viewport().first_line() == caret - (rows - 1)); // bottom row
   }
 }
@@ -2686,10 +2692,8 @@ TEST_CASE("completion, goto and hover work against clangd") {
   auto *goto_command = app.commands().find_by_name("lsp_goto_definition");
   REQUIRE(goto_command != nullptr);
   CHECK(app.commands().execute(goto_command->id).has_value());
-  pump([&app, call] {
-    return app.editor().cursor().byte_offset(app.document()) != call;
-  });
-  const std::size_t landed = app.editor().cursor().byte_offset(app.document());
+  pump([&app, call] { return app.editor().cursor().byte() != call; });
+  const std::size_t landed = app.editor().cursor().byte();
   CHECK(landed >= definition);
   CHECK(landed <= definition + 3); // the "add" token
 
@@ -2852,8 +2856,9 @@ TEST_CASE("dispatch order: state beats mode layers, mode layers beat base") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == end_line); // mode layer beat base
-  CHECK(view["STATE_Z"].get<int>() == 1);          // the state beat the mode
+  CHECK(app.editor().cursor().line(app.document()) ==
+        end_line);                        // mode layer beat base
+  CHECK(view["STATE_Z"].get<int>() == 1); // the state beat the mode
 }
 
 TEST_CASE("pending owner: a mode-layer sequence feeds only its owner") {
@@ -2885,7 +2890,7 @@ TEST_CASE("pending owner: a mode-layer sequence feeds only its owner") {
   // "g g" completed through the mode layer (doc start), and base's g —
   // the lower layer that would have matched the first key — never saw
   // either key: the owner memory kept the sequence in its layer.
-  CHECK(app.editor().cursor().line() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 0);
   CHECK(view["BASE_G"].get<int>() == 0);
 }
 
@@ -2965,7 +2970,7 @@ TEST_CASE("pending owner: removing the owning state drops the memory") {
 
   CHECK(view["GONE"].get<bool>());       // the removal ran and exited it
   CHECK(app.pending_owner() == nullptr); // the stale memory did not survive
-  CHECK(app.editor().cursor().line() ==
+  CHECK(app.editor().cursor().line(app.document()) ==
         app.document().line_count() - 1); // the trailing g reached base
 }
 
@@ -3006,7 +3011,7 @@ otter.keymap.bind({ z = "move_doc_end" })
 
   CHECK(app.script()->loader()->is_loaded("trigger_plug"));
   CHECK(app.script()->loader()->pending_count() == 0);
-  CHECK(app.editor().cursor().line() ==
+  CHECK(app.editor().cursor().line(app.document()) ==
         app.document().line_count() - 1); // the replayed key moved the caret
   otter::test::unset_env_var("OTTER_CONFIG_DIR");
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
@@ -3468,7 +3473,7 @@ TEST_CASE("clicking the vertical scrollbar scrolls by byte position") {
   REQUIRE(app.run() == 0);
 
   CHECK(app.viewport().first_line() > 0);
-  CHECK(app.editor().cursor().line() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 0);
 }
 
 TEST_CASE("a one-line document hides the vertical scrollbar") {
@@ -3565,7 +3570,7 @@ TEST_CASE("panel focus: cycling to a shown file tree preserves editor state") {
   const auto *move = app.commands().find_by_name("move_line_down");
   REQUIRE(move != nullptr);
   REQUIRE(app.commands().execute(move->id).has_value());
-  const std::size_t cursor_line = app.editor().cursor().line();
+  const std::size_t cursor_line = app.editor().cursor().line(app.document());
   const std::size_t first_line = app.viewport().first_line();
   const std::size_t selection_count = app.editor().selections().size();
 
@@ -3576,7 +3581,7 @@ TEST_CASE("panel focus: cycling to a shown file tree preserves editor state") {
   CHECK(focus.focus()->id() == "files");
 
   // Focus is not a modal state: nothing about the body moved.
-  CHECK(app.editor().cursor().line() == cursor_line);
+  CHECK(app.editor().cursor().line(app.document()) == cursor_line);
   CHECK(app.viewport().first_line() == first_line);
   CHECK(app.editor().selections().size() == selection_count);
 
@@ -3717,7 +3722,7 @@ TEST_CASE("panel focus: focus_editor restores the active mode's keys") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.editor().cursor().line(app.document()) == 1);
   CHECK(app.states().active_name() == "normal");
   CHECK(text_of(app.document()) == "one\ntwo\nthree\n");
 }
@@ -3741,7 +3746,7 @@ TEST_CASE(
   const auto *move = app.commands().find_by_name("move_line_down");
   REQUIRE(move != nullptr);
   REQUIRE(app.commands().execute(move->id).has_value());
-  const std::size_t cursor_line = app.editor().cursor().line();
+  const std::size_t cursor_line = app.editor().cursor().line(app.document());
   REQUIRE(cursor_line == 1);
 
   auto &focus = app.focus_manager();
@@ -3755,7 +3760,7 @@ TEST_CASE(
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == cursor_line);
+  CHECK(app.editor().cursor().line(app.document()) == cursor_line);
   CHECK(focus.focus()->id() == "files");
 }
 
@@ -4021,7 +4026,7 @@ TEST_CASE(
   const auto *move = app.commands().find_by_name("move_line_down");
   REQUIRE(move != nullptr);
   REQUIRE(app.commands().execute(move->id).has_value());
-  const std::size_t cursor_line = app.editor().cursor().line();
+  const std::size_t cursor_line = app.editor().cursor().line(app.document());
   const std::size_t first_line = app.viewport().first_line();
   const std::size_t selection_count = app.editor().selections().size();
   REQUIRE(cursor_line == 1);
@@ -4036,7 +4041,7 @@ TEST_CASE(
   REQUIRE(focus.focus() != nullptr);
   CHECK(focus.focus()->id() == "files");
   // Focus is not a modal state: the document, caret and scroll are untouched.
-  CHECK(app.editor().cursor().line() == cursor_line);
+  CHECK(app.editor().cursor().line(app.document()) == cursor_line);
   CHECK(app.viewport().first_line() == first_line);
   CHECK(app.editor().selections().size() == selection_count);
   CHECK(text_of(app.document()) == original);
@@ -4063,7 +4068,7 @@ TEST_CASE(
   const auto *move = app.commands().find_by_name("move_line_down");
   REQUIRE(move != nullptr);
   REQUIRE(app.commands().execute(move->id).has_value());
-  REQUIRE(app.editor().cursor().line() == 1);
+  REQUIRE(app.editor().cursor().line(app.document()) == 1);
 
   REQUIRE(app.set_panel_visible("files", true));
   // First press focuses files (no caret move), second (560 >= 256) focuses
@@ -4076,7 +4081,8 @@ TEST_CASE(
   auto &focus = app.focus_manager();
   REQUIRE(focus.focus() != nullptr);
   CHECK(focus.focus()->id() == "editor");
-  CHECK(app.editor().cursor().line() == 0); // y=73 maps to the first line
+  CHECK(app.editor().cursor().line(app.document()) ==
+        0); // y=73 maps to the first line
   CHECK(text_of(app.document()) == original);
   std::filesystem::remove(path);
 }
@@ -4118,7 +4124,7 @@ TEST_CASE("layout: a status-bar click does not move the caret") {
   const auto *move = app.commands().find_by_name("move_line_down");
   REQUIRE(move != nullptr);
   REQUIRE(app.commands().execute(move->id).has_value());
-  REQUIRE(app.editor().cursor().line() == 1);
+  REQUIRE(app.editor().cursor().line(app.document()) == 1);
   const std::string original = text_of(app.document());
 
   // The content area ends at 720-24=696; y=700 is in the status bar. A press
@@ -4127,7 +4133,7 @@ TEST_CASE("layout: a status-bar click does not move the caret") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.editor().cursor().line(app.document()) == 1);
   CHECK(text_of(app.document()) == original);
   std::filesystem::remove(path);
 }
@@ -4636,8 +4642,8 @@ TEST_CASE("file tree: clicking away dismisses the menu without fall-through") {
   REQUIRE(app.run() == 0);
   CHECK(app.popup_count() == 0);
   // The dismissal press never fell through to the body: the caret stays.
-  CHECK(app.editor().cursor().line() == 0);
-  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 0);
+  CHECK(app.editor().cursor().char_col(app.document()) == 0);
 }
 
 TEST_CASE("file tree: <mouse-right> rebinds like every panel row") {
@@ -6622,7 +6628,7 @@ TEST_CASE("fuzzy: base ctrl-p still moves the editor line up") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == 1u);
+  CHECK(app.editor().cursor().line(app.document()) == 1u);
   CHECK_FALSE(app.fuzzy_popup_open());
 }
 
@@ -6638,7 +6644,7 @@ otter::file::Watch_event watch_event(otter::file::Watch_kind kind,
 } // namespace
 
 TEST_CASE(
-    "watch: a clean buffer reloads a changed file and restores the caret") {
+    "watch: a clean reload restores the SAVED BYTE (caret is byte-authority)") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_watch_reload.txt");
   {
@@ -6648,11 +6654,11 @@ TEST_CASE(
   App app;
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
-  // caret at line 2, character column 1
+  // caret at line 2, character column 1 (byte 13)
   const std::size_t line2 = app.document().byte_offset_of_line(2);
   REQUIRE(app.editor().select_range(line2 + 1, line2 + 1));
-  REQUIRE(app.editor().cursor().line() == 2);
-  REQUIRE(app.editor().cursor().char_col() == 1);
+  REQUIRE(app.editor().cursor().line(app.document()) == 2);
+  REQUIRE(app.editor().cursor().char_col(app.document()) == 1);
 
   { // an external writer replaces the content
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -6663,8 +6669,53 @@ TEST_CASE(
   CHECK_FALSE(app.watch_events_due(1149)); // still inside the debounce
   CHECK(app.watch_events_due(1150));
   CHECK(text_of(app.document()) == "new0\nnew1\nnew2\n");
-  CHECK(app.editor().cursor().line() == 2);
-  CHECK(app.editor().cursor().char_col() == 1);
+  // Byte authority: the saved byte 13 clamps against the new length and is
+  // restored verbatim — it now names '2' on line 2 (col 3). The (line, col)
+  // era re-derived the byte from the stale column instead (col 1).
+  CHECK(app.editor().cursor().byte() == 13);
+  CHECK(app.editor().cursor().line(app.document()) == 2);
+  CHECK(app.editor().cursor().char_col(app.document()) == 3);
+}
+
+TEST_CASE(
+    "watch: a reload that keeps the bytes above the caret keeps the column") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_watch_bytes.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "αα\ncccc\ndddd\n"; // caret at line 1 col 2 = byte 7
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.editor().select_range(7, 7));
+  REQUIRE(app.editor().cursor().line(app.document()) == 1);
+  REQUIRE(app.editor().cursor().char_col(app.document()) == 2);
+
+  { // external change entirely at/after the caret byte: exact restore
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "αα\nccccXX\ndddd\n";
+  }
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::modified, path),
+                         1000);
+  CHECK(app.watch_events_due(1150));
+  CHECK(text_of(app.document()) == "αα\nccccXX\ndddd\n");
+  // the saved byte 7 restores verbatim: same line, same column
+  CHECK(app.editor().cursor().byte() == 7);
+  CHECK(app.editor().cursor().line(app.document()) == 1);
+  CHECK(app.editor().cursor().char_col(app.document()) == 2);
+
+  { // a shrink ABOVE the caret byte clamps to the new end
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "α\n";
+  }
+  app.handle_watch_event(watch_event(otter::file::Watch_kind::modified, path),
+                         2000);
+  CHECK(app.watch_events_due(2150));
+  CHECK(text_of(app.document()) == "α\n");
+  CHECK(app.editor().cursor().byte() == 3); // clamped to the new length
+  CHECK(app.editor().cursor().line(app.document()) == 1);
+  CHECK(app.editor().cursor().char_col(app.document()) == 0);
 }
 
 TEST_CASE("watch: a dirty buffer keeps its text and warns") {
@@ -7391,7 +7442,7 @@ TEST_CASE("search past the match cap keeps n/N and highlights exact") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
 
-  CHECK(app.editor().cursor().line() == 199999);
+  CHECK(app.editor().cursor().line(app.document()) == 199999);
   const auto range = app.editor().selections().front().range(app.document());
   CHECK(range.first == 399998);
   CHECK(range.second == 399999);
@@ -8527,8 +8578,8 @@ TEST_CASE("normal mode remaps the base editing keys like vim") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
   CHECK(text_of(app.document()) == "ab\ncd\n");
-  CHECK(app.editor().cursor().line() == 1);
-  CHECK(app.editor().cursor().char_col() == 0);
+  CHECK(app.editor().cursor().line(app.document()) == 1);
+  CHECK(app.editor().cursor().char_col(app.document()) == 0);
 }
 
 TEST_CASE("visual backspace cuts the selection like d") {
@@ -8575,7 +8626,7 @@ TEST_CASE("visual Enter extends down and Del does not delete") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
   CHECK(text_of(app.document()) == "abc\ndef\n");
-  CHECK(app.editor().cursor().line() == 1);
+  CHECK(app.editor().cursor().line(app.document()) == 1);
 }
 
 TEST_CASE("clicking the files panel focuses it and the wheel scrolls it") {
@@ -9537,9 +9588,9 @@ TEST_CASE("app: gg then j lands on line 1 on a streamed document") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
   fprintf(stderr, "[app-g] line=%zu view_top=%zu lines=%zu\n",
-          app.editor().cursor().line(), app.viewport().first_line(),
-          app.document().line_count());
-  CHECK(app.editor().cursor().line() == 1);
+          app.editor().cursor().line(app.document()),
+          app.viewport().first_line(), app.document().line_count());
+  CHECK(app.editor().cursor().line(app.document()) == 1);
 }
 
 TEST_CASE("app: cut, paste, then gg and j on a streamed document") {
@@ -9568,9 +9619,9 @@ TEST_CASE("app: cut, paste, then gg and j on a streamed document") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
   fprintf(stderr, "[app-cp] line=%zu view_top=%zu len=%zu\\n",
-          app.editor().cursor().line(), app.viewport().first_line(),
-          app.document().byte_length());
-  CHECK(app.editor().cursor().line() == 1);
+          app.editor().cursor().line(app.document()),
+          app.viewport().first_line(), app.document().byte_length());
+  CHECK(app.editor().cursor().line(app.document()) == 1);
   CHECK(app.viewport().first_line() <= 1);
 }
 
@@ -9609,8 +9660,8 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
     push_forget();
   REQUIRE(app.run() == 0);
   fprintf(stderr, "[user-file] line=%zu view_top=%zu len=%zu\n",
-          app.editor().cursor().line(), app.viewport().first_line(),
-          app.document().byte_length());
+          app.editor().cursor().line(app.document()),
+          app.viewport().first_line(), app.document().byte_length());
   CHECK(app.document().line_index_consistent());
   // Zero-copy round trip: after cut + paste + undo + undo the restored
   // bytes must be MAPPED leaves over the payload store, not heap copies
@@ -9645,7 +9696,8 @@ TEST_CASE("app: the user's giant file survives cut/paste/gg/j/G") {
   }
   // the final G lands at the tail when the scan finished, or at the last
   // confirmed line otherwise — never after a synchronous full scan
-  CHECK(app.editor().cursor().line() <= app.document().known_line_count());
+  CHECK(app.editor().cursor().line(app.document()) <=
+        app.document().known_line_count());
 }
 
 TEST_CASE("app: G on the user's file after gg (scan warmth)") {
@@ -9669,10 +9721,10 @@ TEST_CASE("app: G on the user's file after gg (scan warmth)") {
   fprintf(stderr,
           "[G-app] total %lld ms, cursor line=%zu, known_lines=%zu "
           "complete=%d\n",
-          (long long)ms, app.editor().cursor().line(),
+          (long long)ms, app.editor().cursor().line(app.document()),
           app.document().known_line_count(),
           (int)app.document().line_index_complete());
-  CHECK(app.editor().cursor().line() > 0);
+  CHECK(app.editor().cursor().line(app.document()) > 0);
 }
 
 // -- per-Tab syntax park/resume ----------------------------------------------

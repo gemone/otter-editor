@@ -194,6 +194,45 @@ TEST_CASE("display map maps bytes to segments and back") {
   CHECK(map.wrap_starts(0)[2] == 8);
 }
 
+TEST_CASE("T5: wrapped multibyte line maps the caret byte after edits above") {
+  // Line 1: ten wide chars (3 bytes, 2 columns each). rules(8) wraps it
+  // into 3 segments of 4 chars (byte breaks 0/12/24). After an edit ABOVE
+  // shifts line 1's absolute bytes, the relative segment map is identical
+  // and the caret's in-line position re-derives from the stored byte.
+  Document doc;
+  doc.set_text("xx\nあいうえおかきくけこ\nyy");
+  otter::editor::Viewport viewport(doc);
+  Display_map map(viewport);
+  map.set_rules(rules(8));
+  REQUIRE(map.wrap_starts(1) == std::vector<std::uint32_t>{0, 12, 24});
+  CHECK(map.segment_of(1, 0).value() == 0);
+  CHECK(map.segment_of(1, 11).value() == 0);
+  CHECK(map.segment_of(1, 12).value() == 1);
+  CHECK(map.segment_of(1, 23).value() == 1);
+  CHECK(map.segment_of(1, 24).value() == 2);
+  CHECK(map.segment_of(1, 29).value() == 2);
+  // the caret at the line's end (segment 2) keeps its row on screen: with
+  // 2 visible rows the window covers segments 1..2
+  map.set_rows(2);
+  map.ensure_caret_visible(1, 29);
+  CHECK(map.anchor().line == 1);
+  CHECK(map.anchor().segment == 1);
+  // an edit above (line 0 grows by 2 bytes) shifts line 1's bytes; after
+  // the change fan-out the relative map is byte-identical
+  otter::document::Change change{};
+  doc.set_change_listener([&](const Change &c) { change = c; });
+  doc.insert(2, "ZZ");
+  viewport.on_change(change);
+  map.on_document_change(change);
+  CHECK(map.wrap_starts(1) == std::vector<std::uint32_t>{0, 12, 24});
+  CHECK(map.segment_of(1, 0).value() == 0);
+  CHECK(map.segment_of(1, 24).value() == 2);
+  CHECK(map.segment_of(1, 26).value() == 2);
+  map.ensure_caret_visible(1, 26); // the caret byte's new in-line position
+  CHECK(map.anchor().line == 1);
+  CHECK(map.anchor().segment == 1);
+}
+
 TEST_CASE("display map scrolls by visual rows, not document lines") {
   Document doc;
   doc.set_text("abcdefghij\nklm");

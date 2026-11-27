@@ -36,29 +36,36 @@ class UndoJournal;
 
 namespace otter::editor {
 
+// The caret is a BYTE offset: the stored value is the authority and every
+// (line, column) view is derived from the document on demand. Storage never
+// goes stale — a bulk edit or a jump cannot leave the cursor on a line that
+// no longer exists (the (line, col) era clamped and could throw); placement
+// clamps instead. Derived views pay the same bounded per-line walk the
+// (line, col) storage paid on every byte conversion.
 class Cursor {
 public:
   Cursor() = default;
+  explicit Cursor(std::size_t byte) : byte_(byte) {}
 
-  std::size_t line() const { return line_; }
-  std::size_t char_col() const { return char_col_; }
+  // The stored position. Unclamped on purpose: placement (place_cursor)
+  // clamps against the document, storage does not.
+  std::size_t byte() const { return byte_; }
+  void set_byte(std::size_t byte) { byte_ = byte; }
 
-  void set(std::size_t line, std::size_t char_col) {
-    line_ = line;
-    char_col_ = char_col;
-  }
+  // Derived views (the document converts the byte). O(log n) through the
+  // rope's per-leaf aggregates; the column additionally walks the line's
+  // bytes (the same bounded walk the old storage paid on every conversion).
+  std::size_t line(const document::Document &doc) const;
+  std::size_t char_col(const document::Document &doc) const;
 
   // One character left/right, wrapping across line boundaries.
   void move_left(const document::Document &doc);
   void move_right(const document::Document &doc);
 
-  std::size_t byte_offset(const document::Document &doc) const;
-
   bool operator==(const Cursor &) const = default;
 
 private:
-  std::size_t line_ = 0;
-  std::size_t char_col_ = 0;
+  std::size_t byte_ = 0;
 };
 
 // One caret plus its selection anchor. `caret` is the active end (where
@@ -72,9 +79,10 @@ struct Selection {
   Cursor anchor;
   bool selecting = false;
   bool linewise = false;
-  // Vertical-motion column memory (character column). Horizontal moves,
+  // Vertical-motion column memory (CHARACTER column). Horizontal moves,
   // clicks and edits clear it; up/down keep it so a trip through a short
-  // line does not forget the wanted column.
+  // line does not forget the wanted column. Its application writes the
+  // clamped target as a byte (char_to_byte_on_line of the target line).
   std::size_t desired_col = npos;
 
   // True when nothing is selected: no live anchor, or an empty charwise
@@ -143,8 +151,9 @@ public:
   // Place the caret at a byte offset (mouse click). extend = shift+click:
   // the caret moves and the existing anchor is kept (or is armed at the old
   // caret when nothing was selected). A plain click drops extra cursors.
-  // The offset derives from pixel geometry the app computed; the caller
-  // guarantees it is a valid position (<= byte_length()).
+  // The offset derives from pixel geometry the app computed; a byte past
+  // byte_length() is fine — placement clamps to the document and snaps onto
+  // a UTF-8 boundary (the tests exercise 9999/999999 deliberately).
   bool on_click(std::size_t byte_offset, bool extend = false);
   // Select the word run around the byte (double click).
   bool on_double_click(std::size_t byte_offset);

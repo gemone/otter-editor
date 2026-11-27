@@ -1948,7 +1948,8 @@ std::pair<std::size_t, std::size_t> App::tab_cursor(std::size_t index) const {
   // 1-based for the Lua info rows (the doc methods count from 0, but the
   // info surface spells caret positions 1-based like the status bar).
   const editor::Cursor &caret = tabs_.at(index)->editor.cursor();
-  return {caret.line() + 1, caret.char_col() + 1};
+  const document::Document &doc = tabs_.at(index)->doc;
+  return {caret.line(doc) + 1, caret.char_col(doc) + 1};
 }
 
 // -- tab bar (stage 14 F3): the strip's data and the status segment --------
@@ -2338,24 +2339,21 @@ bool App::watch_events_due(std::uint64_t now_ms) {
   return dirty;
 }
 
-// A clean buffer adopts the disk content silently and puts the caret back
-// where it was when the position still exists — the watcher's policy for the
-// ACTIVE tab, replayed when a background tab with a latched change is
+// A clean buffer adopts the disk content silently and restores the SAVED
+// BYTE (clamped to the new length): the caret is byte-authority, so the
+// absolute position survives whenever the bytes above it did — the session
+// pass-2 pattern, replayed when a background tab with a latched change is
 // switched to. False keeps the buffer (the reload already set the notice).
 bool App::adopt_external_content(const std::string &path) {
   Tab &t = tab();
-  const editor::Cursor saved = t.editor.cursor();
+  const std::size_t saved_byte = t.editor.cursor().byte();
   std::string content;
   std::shared_ptr<const platform::Mapped_file> mapped;
   if (!read_for_open(path, t.session, content, mapped))
     return false;
   finish_buffer_swap(path, std::move(content), std::move(mapped));
-  const std::size_t lines = t.doc.line_count();
-  const std::size_t line = lines == 0 ? 0 : std::min(saved.line(), lines - 1);
-  const std::size_t byte = t.doc.char_to_byte_on_line(
-      t.doc.byte_offset_of_line(line), saved.char_col());
-  t.editor.select_range(byte, byte);
-  t.viewport.ensure_cursor_visible(line);
+  t.editor.select_range(saved_byte, saved_byte);
+  t.viewport.ensure_cursor_visible(t.editor.cursor().line(t.doc));
   return true;
 }
 
@@ -4553,9 +4551,8 @@ void App::draw() {
   std::vector<Selection_sig> selection_sig;
   selection_sig.reserve(selections.size());
   for (const editor::Selection &sel : selections)
-    selection_sig.push_back({sel.anchor.line(), sel.anchor.char_col(),
-                             sel.caret.line(), sel.caret.char_col(),
-                             sel.linewise, sel.selecting});
+    selection_sig.push_back(
+        {sel.anchor.byte(), sel.caret.byte(), sel.linewise, sel.selecting});
   if (selection_sig != last_selection_sig_) {
     last_selection_sig_ = selection_sig;
     queue_script_hook("on_selection_change");
@@ -4853,9 +4850,10 @@ void App::queue_script_hook(std::string_view name) {
 
 std::size_t App::completion_prefix_start() const {
   const editor::Cursor &cur = tab().editor.cursor();
-  const std::size_t caret = cur.byte_offset(tab().doc);
-  const std::string text = tab().doc.line_at(cur.line());
-  const std::size_t line_start = tab().doc.byte_offset_of_line(cur.line());
+  const std::size_t caret = cur.byte();
+  const std::size_t line_no = cur.line(tab().doc);
+  const std::string text = tab().doc.line_at(line_no);
+  const std::size_t line_start = tab().doc.byte_offset_of_line(line_no);
   std::size_t col = caret > line_start ? caret - line_start : 0;
   col = std::min(col, text.size());
   while (col > 0) {
@@ -4904,7 +4902,7 @@ void App::land_lsp_response(Tab::Lsp_latch latch, const Lsp_stamp &stamp) {
   // promotion (promote_lsp_landing) runs the same rule. A mismatch drops
   // the response — the prefix it would replace no longer matches.
   if (latch.kind == Tab::Lsp_latch::Kind::completion &&
-      t->editor.cursor().byte_offset(t->doc) != latch.caret)
+      t->editor.cursor().byte() != latch.caret)
     return;
   if (t != &tab()) {
     // The active path ignores the latch's revision field (the stamp judge
@@ -4935,7 +4933,7 @@ void App::promote_lsp_landing(Tab &t) {
   // Completion also re-checks the caret (land_lsp_response's rule): a
   // caret that moved while the tab sat in the background drops the latch.
   if (latch.kind == Tab::Lsp_latch::Kind::completion &&
-      t.editor.cursor().byte_offset(t.doc) != latch.caret)
+      t.editor.cursor().byte() != latch.caret)
     return;
   run_lsp_landing(latch);
 }
@@ -5017,7 +5015,7 @@ void App::lsp_request_completion() {
   const std::string uri = lsp_.uri_for(tab().doc);
   if (uri.empty())
     return;
-  const std::size_t caret = tab().editor.cursor().byte_offset(tab().doc);
+  const std::size_t caret = tab().editor.cursor().byte();
   const lsp::Position pos = lsp::to_lsp_position(tab().doc, caret);
   const std::size_t start = completion_prefix_start();
   if (completion_request_ != 0)
@@ -5060,8 +5058,7 @@ void App::lsp_confirm_completion() {
   const std::size_t anchor = completion_panel_->anchor;
   completion_panel_.reset();
   // Replace the typed prefix with the item's text as one undo step.
-  tab().editor.select_range(anchor,
-                            tab().editor.cursor().byte_offset(tab().doc));
+  tab().editor.select_range(anchor, tab().editor.cursor().byte());
   tab().editor.paste(item.insert_text);
 }
 
@@ -5076,8 +5073,8 @@ void App::lsp_goto_definition() {
   const std::string uri = lsp_.uri_for(tab().doc);
   if (uri.empty())
     return;
-  const lsp::Position pos = lsp::to_lsp_position(
-      tab().doc, tab().editor.cursor().byte_offset(tab().doc));
+  const lsp::Position pos =
+      lsp::to_lsp_position(tab().doc, tab().editor.cursor().byte());
   const nlohmann::json params = {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
@@ -5139,7 +5136,7 @@ void App::notify_prompt_change() {
 }
 
 void App::record_nav_point() {
-  record_nav_point_at(tab().editor.cursor().byte_offset(tab().doc));
+  record_nav_point_at(tab().editor.cursor().byte());
 }
 
 void App::record_nav_point_at(std::size_t byte) {
@@ -5189,8 +5186,7 @@ void App::restart_search_scan() {
   // exactly (the literal path's rule, now the only rule).
   job.case_sensitive = editor::has_upper_ascii(job.text);
   job.whole_word = search_whole_word_;
-  job.origin = std::min(tab().editor.cursor().byte_offset(tab().doc),
-                        tab().doc.byte_length());
+  job.origin = std::min(tab().editor.cursor().byte(), tab().doc.byte_length());
   search_origin_ = job.origin;
   search_engine_.start(job, tab().doc.byte_length());
   // Publish the fresh (empty) snapshot at once so the previous query's
@@ -5710,8 +5706,8 @@ void App::open_search_prompt() {
     prompt.history.push_back(*entry);
   prompt.buffer = last_search_query_;
   prompt.caret = prompt.buffer.size();
-  search_origin_ = std::min(tab().editor.cursor().byte_offset(tab().doc),
-                            tab().doc.byte_length());
+  search_origin_ =
+      std::min(tab().editor.cursor().byte(), tab().doc.byte_length());
   // Typing edits the draft and arms the debounce (default 150 ms): the
   // scan runs from the service tick when it expires, so a fast burst of
   // keystrokes starts at most one scan. Enter flushes immediately; Esc
@@ -6164,9 +6160,9 @@ bool App::write_session_file(std::uint64_t now_ms) {
     Session_tab &entry = data.tabs.emplace_back();
     entry.path = t->session.path();
     const editor::Cursor &caret = t->editor.cursor();
-    entry.cursor.byte_offset = caret.byte_offset(t->doc);
-    entry.cursor.line = static_cast<std::uint32_t>(caret.line());
-    entry.cursor.char_col = static_cast<std::uint32_t>(caret.char_col());
+    entry.cursor.byte_offset = caret.byte();
+    entry.cursor.line = static_cast<std::uint32_t>(caret.line(t->doc));
+    entry.cursor.char_col = static_cast<std::uint32_t>(caret.char_col(t->doc));
     entry.has_selection = t->editor.has_selection();
     if (entry.has_selection) {
       const auto [first, second] = t->editor.selection_range();
@@ -6442,14 +6438,14 @@ bool App::open_recent(std::size_t index) {
 }
 
 void App::lsp_request_hover() {
-  request_hover_at(tab().editor.cursor().byte_offset(tab().doc), -1.0f, -1.0f);
+  request_hover_at(tab().editor.cursor().byte(), -1.0f, -1.0f);
 }
 
 void App::lsp_hover_or_diagnostic() {
   const std::string uri = lsp_.uri_for(tab().doc);
   std::vector<const lsp::Diagnostic *> diagnostics;
   if (!uri.empty()) {
-    const std::size_t caret = tab().editor.cursor().byte_offset(tab().doc);
+    const std::size_t caret = tab().editor.cursor().byte();
     diagnostics = lsp_.diagnostics().query(uri, caret, caret + 1);
     if (diagnostics.empty()) {
       // K anywhere on an error line explains it, not only on the exact

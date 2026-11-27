@@ -69,7 +69,7 @@ TEST_CASE("an active tab lands the response immediately") {
   CHECK(app.hover_popup_text() == "int main");
 
   // Completion: the panel carries the items at the request-time caret.
-  const std::size_t caret = t->editor.cursor().byte_offset(t->doc);
+  const std::size_t caret = t->editor.cursor().byte();
   app.land_lsp_response(completion_latch(0, caret), stamp);
   CHECK(app.completion_popup_open());
   CHECK(app.completion_popup_size() == 2);
@@ -85,7 +85,7 @@ TEST_CASE("an active tab lands the response immediately") {
   definition.target_end = {0, 4};
   app.land_lsp_response(definition, stamp);
   // select_range puts the caret at the range's active end.
-  CHECK(t->editor.cursor().byte_offset(t->doc) == 4);
+  CHECK(t->editor.cursor().byte() == 4);
 }
 
 TEST_CASE("a background tab latches and switch-in promotes exactly once") {
@@ -201,13 +201,13 @@ TEST_CASE("completion drops when the caret moved") {
   REQUIRE(t != nullptr);
 
   // Active: the judge drops a mismatched caret even with a fresh stamp.
-  const std::size_t caret = t->editor.cursor().byte_offset(t->doc);
+  const std::size_t caret = t->editor.cursor().byte();
   app.land_lsp_response(completion_latch(0, caret + 1), app.lsp_stamp());
   CHECK_FALSE(app.completion_popup_open());
 
   // Background: the latch stores the request-time caret; a caret that
   // moved while the tab sat in the background drops at switch-in.
-  const std::size_t caret_a = t->editor.cursor().byte_offset(t->doc);
+  const std::size_t caret_a = t->editor.cursor().byte();
   const App::Lsp_stamp stamp{t->id, t->doc.revision()};
   app.land_lsp_response(completion_latch(0, caret_a), stamp);
   REQUIRE(t->lsp_latch.has_value());

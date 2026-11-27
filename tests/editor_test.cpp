@@ -6,7 +6,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
-
 #include "document/document.h"
 #include "editor/editor.h"
 #include "editor/viewport.h"
@@ -44,9 +43,9 @@ void compare(Editor &editor, const std::string &s, std::size_t cb) {
   if (got != s)
     return;
   const Cursor &cur = editor.cursor();
-  CHECK(cur.line() == shadow::line_of(s, cb));
-  CHECK(cur.char_col() == shadow::col_of(s, cb));
-  CHECK(cur.byte_offset(doc) == cb);
+  CHECK(cur.line(doc) == shadow::line_of(s, cb));
+  CHECK(cur.char_col(doc) == shadow::col_of(s, cb));
+  CHECK(cur.byte() == cb);
 }
 
 } // namespace
@@ -62,8 +61,8 @@ void drain_history(Editor &editor) {
 TEST_CASE("editor starts empty") {
   Document doc;
   Editor editor(doc);
-  CHECK(editor.cursor().line() == 0);
-  CHECK(editor.cursor().char_col() == 0);
+  CHECK(editor.cursor().line(doc) == 0);
+  CHECK(editor.cursor().char_col(doc) == 0);
   CHECK(doc.line_count() == 1);
   CHECK(doc.byte_length() == 0);
 }
@@ -77,8 +76,8 @@ TEST_CASE("text input advances the cursor by characters") {
   CHECK(editor.on_text_input("中")); // 3 bytes, 1 char
   compare(editor, "hello中", 8);
   CHECK(editor.document().line_at(0) == "hello中");
-  CHECK(editor.cursor().char_col() == 6);
-  CHECK(editor.cursor().byte_offset(doc) == 8);
+  CHECK(editor.cursor().char_col(doc) == 6);
+  CHECK(editor.cursor().byte() == 8);
 
   CHECK_FALSE(editor.on_text_input("")); // empty input is a no-op
 }
@@ -105,7 +104,7 @@ TEST_CASE("byte offsets with multibyte line") {
   editor.on_key_action(Key_action::left); // (0,2) -> byte 6
   editor.on_key_action(Key_action::left); // (0,1) -> byte 3
   compare(editor, "你好吗", 3);
-  CHECK(editor.cursor().byte_offset(doc) == 3);
+  CHECK(editor.cursor().byte() == 3);
 
   editor.on_key_action(Key_action::backspace); // remove 你
   compare(editor, "好吗", 0);
@@ -117,24 +116,24 @@ TEST_CASE("emoji move and delete as single characters") {
   editor.on_text_input("a😀b🚀"); // 10 bytes, 4 chars
   CHECK(doc.byte_length() == 10);
   CHECK(doc.char_length() == 4);
-  CHECK(editor.cursor().char_col() == 4);
-  CHECK(editor.cursor().byte_offset(doc) == 10);
+  CHECK(editor.cursor().char_col(doc) == 4);
+  CHECK(editor.cursor().byte() == 10);
 
   CHECK(editor.on_key_action(Key_action::left)); // before 🚀 (byte 6)
-  CHECK(editor.cursor().byte_offset(doc) == 6);
+  CHECK(editor.cursor().byte() == 6);
   CHECK(editor.on_key_action(Key_action::left)); // before b (byte 5)
-  CHECK(editor.cursor().byte_offset(doc) == 5);
+  CHECK(editor.cursor().byte() == 5);
   CHECK(editor.on_key_action(Key_action::right)); // after b (byte 6)
 
   CHECK(editor.on_key_action(Key_action::backspace)); // deletes b
   CHECK(doc.text_in_range(0, doc.byte_length()) == "a😀🚀");
-  CHECK(editor.cursor().byte_offset(doc) == 5);
+  CHECK(editor.cursor().byte() == 5);
 
   // backspace at the 🚀 start removes the whole 4-byte character
   CHECK(editor.on_key_action(Key_action::backspace));
   CHECK(doc.text_in_range(0, doc.byte_length()) == "a🚀");
-  CHECK(editor.cursor().byte_offset(doc) == 1);
-  CHECK(editor.cursor().char_col() == 1);
+  CHECK(editor.cursor().byte() == 1);
+  CHECK(editor.cursor().char_col(doc) == 1);
   CHECK(editor.undo());
   drain_history(editor);
   CHECK(doc.text_in_range(0, doc.byte_length()) == "a😀🚀");
@@ -147,8 +146,8 @@ TEST_CASE("enter splits, backspace joins") {
   editor.on_key_action(Key_action::enter);
   compare(editor, "ab\n", 3);
   CHECK(editor.document().line_count() == 2);
-  CHECK(editor.cursor().line() == 1);
-  CHECK(editor.cursor().char_col() == 0);
+  CHECK(editor.cursor().line(doc) == 1);
+  CHECK(editor.cursor().char_col(doc) == 0);
 
   editor.on_text_input("cd");
   compare(editor, "ab\ncd", 5);
@@ -681,12 +680,12 @@ TEST_CASE("a mapped giant line is capped for the viewport and word spans") {
   Editor editor(doc);
   // a click near the start lands on the exact byte
   CHECK(editor.on_click(123));
-  CHECK(editor.cursor().byte_offset(doc) == 123);
+  CHECK(editor.cursor().byte() == 123);
 
   // a click at the far end of what the viewport exposes (the furthest a
   // real click inside a giant line can reach) stays within the cap
   CHECK(editor.on_click(vp.line_offset(0) + cached.size()));
-  CHECK(editor.cursor().byte_offset(doc) <= Viewport::kLineTextCap);
+  CHECK(editor.cursor().byte() <= Viewport::kLineTextCap);
 
   // a word span far past the cap materializes a bounded window only: both
   // endpoints stay within the cap distance of the clicked byte
@@ -1567,8 +1566,8 @@ TEST_CASE("multiple cursors type everywhere and undo once") {
   CHECK(doc.text_in_range(0, doc.byte_length()) == "aXbc\ndXef");
   CHECK(editor.cursor_count() == 2);
   const auto all = editor.selections();
-  CHECK(all[0].caret.byte_offset(doc) == 2);
-  CHECK(all[1].caret.byte_offset(doc) == 7);
+  CHECK(all[0].caret.byte() == 2);
+  CHECK(all[1].caret.byte() == 7);
 
   CHECK(editor.undo());
   drain_history(editor); // one undo step for every cursor
@@ -1585,8 +1584,8 @@ TEST_CASE("multiple cursors backspace and map a no-op caret") {
   CHECK(editor.on_key_action(Key_action::backspace));
   CHECK(doc.text_in_range(0, doc.byte_length()) == "bd");
   CHECK(editor.cursor_count() == 2);
-  CHECK(editor.selections()[0].caret.byte_offset(doc) == 0);
-  CHECK(editor.selections()[1].caret.byte_offset(doc) == 1);
+  CHECK(editor.selections()[0].caret.byte() == 0);
+  CHECK(editor.selections()[1].caret.byte() == 1);
 
   // the caret at the document start is a no-op, but still rides the other
   // cursor's edit: deleting 'd' leaves it at the new end of the buffer
@@ -1595,8 +1594,8 @@ TEST_CASE("multiple cursors backspace and map a no-op caret") {
   editor.add_cursor_at(4);
   CHECK(editor.on_key_action(Key_action::backspace));
   CHECK(doc.text_in_range(0, doc.byte_length()) == "abc");
-  CHECK(editor.selections()[0].caret.byte_offset(doc) == 0);
-  CHECK(editor.selections()[1].caret.byte_offset(doc) == 3);
+  CHECK(editor.selections()[0].caret.byte() == 0);
+  CHECK(editor.selections()[1].caret.byte() == 3);
 }
 
 TEST_CASE("select_word_next walks occurrences") {
@@ -1644,8 +1643,8 @@ TEST_CASE("cut removes every selection") {
   CHECK(*cut == "b\ne");
   CHECK(doc.text_in_range(0, doc.byte_length()) == "acdf");
   CHECK(editor.cursor_count() == 2);
-  CHECK(editor.selections()[0].caret.byte_offset(doc) == 1);
-  CHECK(editor.selections()[1].caret.byte_offset(doc) == 3);
+  CHECK(editor.selections()[0].caret.byte() == 1);
+  CHECK(editor.selections()[1].caret.byte() == 3);
 }
 
 TEST_CASE("linewise selections delete across cursors") {
@@ -1677,7 +1676,7 @@ TEST_CASE("extra cursors are one per character and can be cleared") {
   CHECK(editor.cursor_count() == 2);
   editor.on_click(0);
   CHECK(editor.cursor_count() == 1);
-  CHECK(editor.cursor().byte_offset(doc) == 0);
+  CHECK(editor.cursor().byte() == 0);
 }
 
 TEST_CASE("shift+click keeps extra cursors and extends the primary") {
@@ -1693,10 +1692,10 @@ TEST_CASE("shift+click keeps extra cursors and extends the primary") {
   // (nothing was selected) and the extras keep their carets.
   CHECK(editor.on_click(3, /*extend=*/true));
   CHECK(editor.cursor_count() == 3);
-  CHECK(editor.selections()[0].caret.byte_offset(doc) == 3);
-  CHECK(editor.selections()[0].anchor.byte_offset(doc) == 1);
-  CHECK(editor.selections()[1].caret.byte_offset(doc) == 5);
-  CHECK(editor.selections()[2].caret.byte_offset(doc) == 8);
+  CHECK(editor.selections()[0].caret.byte() == 3);
+  CHECK(editor.selections()[0].anchor.byte() == 1);
+  CHECK(editor.selections()[1].caret.byte() == 5);
+  CHECK(editor.selections()[2].caret.byte() == 8);
 
   // a second shift+click extends from that same anchor
   CHECK(editor.on_click(6, /*extend=*/true));
@@ -1706,7 +1705,7 @@ TEST_CASE("shift+click keeps extra cursors and extends the primary") {
   // a plain click still resets to one caret
   editor.on_click(0);
   CHECK(editor.cursor_count() == 1);
-  CHECK(editor.cursor().byte_offset(doc) == 0);
+  CHECK(editor.cursor().byte() == 0);
 }
 
 TEST_CASE("add cursor above and below clone the column") {
@@ -1716,14 +1715,14 @@ TEST_CASE("add cursor above and below clone the column") {
   editor.on_click(3);               // (0,3)
   CHECK(editor.add_cursor_below()); // (1,1) clamped, primary unchanged
   CHECK(editor.cursor_count() == 2);
-  CHECK(editor.selections()[0].caret.byte_offset(doc) == 3);
-  CHECK(editor.selections()[1].caret.byte_offset(doc) == 11); // 9 + 1 + 1
+  CHECK(editor.selections()[0].caret.byte() == 3);
+  CHECK(editor.selections()[1].caret.byte() == 11); // 9 + 1 + 1
 
   editor.on_click(3); // back to one caret on the first line
   CHECK(editor.add_cursor_above() == false); // already on the first line
   editor.on_click(editor.document().byte_offset_of_line(2) + 3);
   CHECK(editor.add_cursor_above());
-  CHECK(editor.selections()[1].caret.line() == 1);
+  CHECK(editor.selections()[1].caret.line(doc) == 1);
 }
 
 TEST_CASE("dd over adjacent lines including the last clears the buffer") {
@@ -1780,7 +1779,7 @@ TEST_CASE("repeated add_cursor_below keeps growing the set") {
   CHECK(editor.add_cursor_below()); // (3,1)
   CHECK(editor.cursor_count() == 4);
   for (std::size_t i = 0; i < 4; ++i)
-    CHECK(editor.selections()[i].caret.line() == i);
+    CHECK(editor.selections()[i].caret.line(doc) == i);
   CHECK_FALSE(editor.add_cursor_below()); // already on the last line
 
   CHECK(editor.on_text_input("X"));
@@ -1796,10 +1795,10 @@ TEST_CASE("repeated add_cursor_above keeps growing the set") {
   CHECK(editor.add_cursor_above()); // (1,1): the topmost cursor moves
   CHECK(editor.add_cursor_above()); // (0,1)
   CHECK(editor.cursor_count() == 4);
-  CHECK(editor.selections()[0].caret.line() == 3); // primary stays put
-  CHECK(editor.selections()[1].caret.line() == 2);
-  CHECK(editor.selections()[2].caret.line() == 1);
-  CHECK(editor.selections()[3].caret.line() == 0);
+  CHECK(editor.selections()[0].caret.line(doc) == 3); // primary stays put
+  CHECK(editor.selections()[1].caret.line(doc) == 2);
+  CHECK(editor.selections()[2].caret.line(doc) == 1);
+  CHECK(editor.selections()[3].caret.line(doc) == 0);
   CHECK_FALSE(editor.add_cursor_above());
 }
 
@@ -1861,17 +1860,17 @@ TEST_CASE("motions move every cursor") {
   editor.on_click(1);
   CHECK(editor.add_cursor_below()); // lines 0 and 1, col 1
   CHECK(editor.on_key_action(Key_action::down));
-  CHECK(editor.selections()[0].caret.line() == 1);
-  CHECK(editor.selections()[1].caret.line() == 2);
+  CHECK(editor.selections()[0].caret.line(doc) == 1);
+  CHECK(editor.selections()[1].caret.line(doc) == 2);
   CHECK(editor.on_key_action(Key_action::left));
-  CHECK(editor.selections()[0].caret.char_col() == 0);
-  CHECK(editor.selections()[1].caret.char_col() == 0);
+  CHECK(editor.selections()[0].caret.char_col(doc) == 0);
+  CHECK(editor.selections()[1].caret.char_col(doc) == 0);
   CHECK(editor.on_key_action(Key_action::end));
-  CHECK(editor.selections()[0].caret.char_col() == 3);
-  CHECK(editor.selections()[1].caret.char_col() == 3);
+  CHECK(editor.selections()[0].caret.char_col(doc) == 3);
+  CHECK(editor.selections()[1].caret.char_col(doc) == 3);
   CHECK(editor.on_key_action(Key_action::up));
-  CHECK(editor.selections()[0].caret.line() == 0);
-  CHECK(editor.selections()[1].caret.line() == 1);
+  CHECK(editor.selections()[0].caret.line(doc) == 0);
+  CHECK(editor.selections()[1].caret.line(doc) == 1);
 }
 
 TEST_CASE("ctrl-alt-up retracts the last added cursor") {
@@ -1886,13 +1885,13 @@ TEST_CASE("ctrl-alt-up retracts the last added cursor") {
 
   CHECK(editor.remove_last_cursor()); // pops line 3
   CHECK(editor.cursor_count() == 3);
-  CHECK(editor.selections()[2].caret.line() == 2);
+  CHECK(editor.selections()[2].caret.line(doc) == 2);
   CHECK(editor.remove_last_cursor());
   CHECK(editor.remove_last_cursor());
   CHECK(editor.cursor_count() == 1);
   CHECK_FALSE(editor.remove_last_cursor()); // the primary never pops
-  CHECK(editor.cursor().line() == 0);
-  CHECK(editor.cursor().char_col() == 1);
+  CHECK(editor.cursor().line(doc) == 0);
+  CHECK(editor.cursor().char_col(doc) == 1);
 }
 
 TEST_CASE("redo replays a coalesced typing run after a save") {
@@ -2205,12 +2204,12 @@ TEST_CASE("select_range selects a byte range and paste replaces it") {
   CHECK(editor.selection_range() == std::pair<std::size_t, std::size_t>{0, 5});
   CHECK(editor.paste("goodbye"));
   CHECK(doc.text_in_range(0, doc.byte_length()) == "goodbye world");
-  CHECK(editor.cursor().byte_offset(doc) == 7);
+  CHECK(editor.cursor().byte() == 7);
 
   // An empty range is a plain caret move with no selection.
   CHECK(editor.select_range(3, 3));
   CHECK_FALSE(editor.has_selection());
-  CHECK(editor.cursor().byte_offset(doc) == 3);
+  CHECK(editor.cursor().byte() == 3);
 
   // Out-of-range endpoints clamp to the document.
   CHECK(editor.select_range(2, 999));
@@ -2666,7 +2665,7 @@ TEST_CASE("G jump on a streamed GiB document is fast") {
                       .count();
   fprintf(stderr, "[G] incomplete move_doc_end %lld ms\n",
           static_cast<long long>(ms));
-  CHECK(editor.cursor().line() + 1 == known);
+  CHECK(editor.cursor().line(doc) + 1 == known);
   CHECK(ms < 100);
   // A completed index jumps to the true end, still without a scan.
   REQUIRE(doc.line_count() > 1000);
@@ -2677,7 +2676,7 @@ TEST_CASE("G jump on a streamed GiB document is fast") {
                        .count();
   fprintf(stderr, "[G] complete move_doc_end %lld ms\n",
           static_cast<long long>(ms2));
-  CHECK(editor.cursor().line() > 0);
+  CHECK(editor.cursor().line(doc) > 0);
   CHECK(ms2 < 100);
 }
 
@@ -2713,7 +2712,7 @@ TEST_CASE("the line index keeps up with a giant paste") {
   CHECK(tail_ms < 2500); // -O0 cold walk acceptance
   CHECK(editor.move_doc_start());
   CHECK(editor.on_key_action(otter::editor::Key_action::down));
-  CHECK(editor.cursor().line() == 1);
+  CHECK(editor.cursor().line(doc) == 1);
 }
 
 TEST_CASE("caret survives the giant cut/paste/undo flow") {
@@ -2730,9 +2729,9 @@ TEST_CASE("caret survives the giant cut/paste/undo flow") {
   REQUIRE(doc.streaming());
   Editor editor(doc);
   const auto check_caret = [&](const char *step) {
-    const std::size_t byte = editor.cursor().byte_offset(doc);
+    const std::size_t byte = editor.cursor().byte();
     fprintf(stderr, "[caret] %s: line=%zu col=%zu byte=%zu len=%zu\n", step,
-            editor.cursor().line(), editor.cursor().char_col(), byte,
+            editor.cursor().line(doc), editor.cursor().char_col(doc), byte,
             doc.byte_length());
     CHECK(byte <= doc.byte_length());
   };
@@ -2790,12 +2789,12 @@ TEST_CASE("mid-paste motion keeps the user's caret") {
   editor.advance_paste(); // a slice lands while the caret sits at the end
   CHECK(editor.move_doc_start());
   CHECK(editor.on_key_action(otter::editor::Key_action::down));
-  CHECK(editor.cursor().line() == 1);
+  CHECK(editor.cursor().line(doc) == 1);
   while (editor.paste_active())
     editor.advance_paste(); // the remaining slices must not yank it back
-  fprintf(stderr, "[midmove] final line=%zu col=%zu\n", editor.cursor().line(),
-          editor.cursor().char_col());
-  CHECK(editor.cursor().line() == 1);
+  fprintf(stderr, "[midmove] final line=%zu col=%zu\n",
+          editor.cursor().line(doc), editor.cursor().char_col(doc));
+  CHECK(editor.cursor().line(doc) == 1);
 }
 
 TEST_CASE("G without a completed index never scans") {
@@ -2819,48 +2818,321 @@ TEST_CASE("G without a completed index never scans") {
                       std::chrono::steady_clock::now() - t0)
                       .count();
   fprintf(stderr, "[G-bounded] %lld ms, line=%zu\n",
-          (static_cast<long long>(ms)), editor.cursor().line());
+          (static_cast<long long>(ms)), editor.cursor().line(doc));
   CHECK(ms < 200);
-  CHECK(editor.cursor().line() + 1 == doc.known_line_count());
+  CHECK(editor.cursor().line(doc) + 1 == doc.known_line_count());
 }
 
-TEST_CASE("a stale cursor line clamps instead of throwing") {
-  // A (line, col) cursor can lag the document for a moment after a bulk
-  // edit or a jump. Converting it to a byte offset used to throw from
-  // Document::line_col_to_offset; uncaught, that aborted the editor
-  // (live 2 GiB session). Both storage paths must clamp.
+TEST_CASE("a cursor byte beyond the document clamps at placement") {
+  // The (line, col) era clamped a stale display position against the known
+  // line count (and once threw out_of_range — an uncaught throw aborted the
+  // editor on a live 2 GiB session). The byte cursor cannot go stale: the
+  // stored byte is the authority, and every placement path (click, range)
+  // clamps it against the document length instead.
   {
     Document doc;
     doc.set_text("aaa\nbbb\nccc\n");
-    Cursor c;
-    c.set(999, 5); // line and column both far past the document
-    CHECK(c.byte_offset(doc) <= doc.byte_length());
-    c.set(1, 0);
-    CHECK(c.byte_offset(doc) == 4);
+    Editor editor(doc);
+    CHECK_NOTHROW(editor.on_click(9999));
+    CHECK(editor.cursor().byte() == doc.byte_length());
+    CHECK_NOTHROW(editor.select_range(1, 9999));
+    CHECK(editor.cursor().byte() == doc.byte_length());
+    // a raw Cursor stores what it is given (storage is not clamped); the
+    // derived views of a legal byte still convert exactly
+    Cursor c{4};
+    CHECK(c.byte() == 4);
+    CHECK(c.line(doc) == 1);
+    CHECK(c.char_col(doc) == 0);
   }
   {
     std::string text;
     for (std::size_t i = 0; i < 64; ++i)
-      text += "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
+      text +=
+          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
     otter::test::Mapped_blob blob =
         otter::test::make_blob("otter_stale_cursor.txt", text);
     Document doc;
     doc.open_mapped(blob.file, 64);
     REQUIRE(doc.streaming());
-    Cursor c;
-    c.set(999, 99); // beyond the unscanned index too
-    CHECK(c.byte_offset(doc) <= doc.byte_length());
-    // ...and it must not SCAN to get there: the clamp compares against the
-    // known line count instead of line_exists() (which would walk the
-    // unscanned remainder — gigabytes on a real file).
+    Editor editor(doc);
+    // a placement far past the scanned frontier never scans: snap_boundary
+    // walks single bytes and place_cursor compares lengths only
     const std::size_t known_before = doc.known_line_count();
-    Cursor distant; // NOT `far`: a legacy Windows macro expands it to nothing
-    distant.set(999999, 0);
-    CHECK(distant.byte_offset(doc) <= doc.byte_length());
-    // Bounded: LineIndex::line_col_to_offset probes line + 1 internally, so
-    // at most ONE more line is scanned — never the unscanned remainder.
-    CHECK(doc.known_line_count() <= known_before + 1);
+    CHECK_NOTHROW(editor.on_click(999999));
+    CHECK(editor.cursor().byte() == doc.byte_length());
+    CHECK(doc.known_line_count() == known_before); // zero new lines scanned
+    // ... and motion near the frontier stays local (T8's contract)
+    CHECK(editor.move_doc_start());
+    CHECK(editor.cursor().byte() == 0);
+    CHECK(doc.known_line_count() == known_before);
+    CHECK(editor.on_key_action(Key_action::down));
+    CHECK(editor.cursor().byte() == 63); // line 1 starts at byte 63
+    // Bounded discovery (T8): exists() scans only to the target line and
+    // the line-length probe scans one line past it — never the unscanned
+    // remainder (gigabytes on a real file).
+    CHECK(doc.known_line_count() <= known_before + 2);
   }
+}
+
+TEST_CASE("T1: edits above keep the parked caret byte exact") {
+  // Byte authority: the caret is stored as a byte and only the remap
+  // arithmetic moves it — never a re-derivation from a stale display
+  // position. The primary parks on the empty tail line (its own del is a
+  // zero-width no-op there), so the extra caret's edit above is the only
+  // mutation and the parked byte must ride the -2 shift exactly.
+  Document doc;
+  doc.set_text("αα\nβββ\nγγγ\n");
+  Editor editor(doc);
+  const std::size_t parked = doc.byte_length(); // 19: the empty tail line
+  REQUIRE(editor.select_range(parked, parked));
+  REQUIRE(editor.add_cursor_at(0));
+  REQUIRE(editor.on_key_action(Key_action::del));
+  CHECK(doc.text_in_range(0, doc.byte_length()) == "α\nβββ\nγγγ\n");
+  CHECK(editor.cursor().byte() == parked - 2);
+  CHECK(editor.cursor().line(doc) == 3);
+  CHECK(editor.cursor().char_col(doc) == 0);
+  // undo restores the text AND the parked byte
+  REQUIRE(editor.undo());
+  CHECK(editor.cursor().byte() == parked);
+}
+
+TEST_CASE("T2: a large delete above keeps the parked caret byte exact") {
+  // 300 numbered lines; the primary parked on the empty tail line (its own
+  // linewise del is a zero-width no-op there); a 100-line linewise delete
+  // above, applied as ONE multi-run apply_edits (the byte remap only - no
+  // (line, col) re-derivation to go stale).
+  std::string text;
+  for (std::size_t i = 0; i < 300; ++i)
+    text += "line " + std::to_string(i) + "\n";
+  Document doc;
+  doc.set_text(text);
+  Editor editor(doc);
+  const std::size_t parked = doc.byte_length(); // the empty tail line
+  REQUIRE(editor.select_range(parked, parked));
+  for (int i = 99; i >= 0; --i)
+    REQUIRE(editor.add_cursor_at(shadow::line_start(text, i)));
+  REQUIRE(editor.select_line());
+  REQUIRE(editor.delete_selection());
+  const std::size_t removed = shadow::line_start(text, 100);
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text.substr(removed));
+  // the primary rode the remap exactly: minus the removed bytes, now on
+  // the new tail (line 200 = "line 299"); the derived views agree
+  CHECK(editor.cursor().byte() == parked - removed);
+  CHECK(editor.cursor().line(doc) == 200);
+  CHECK(doc.text_in_range(editor.cursor().byte() - 9, editor.cursor().byte()) ==
+        "line 299\n");
+  // one undo step restores the text AND the parked byte
+  REQUIRE(editor.undo());
+  CHECK(editor.cursor().byte() == parked);
+  CHECK(doc.text_in_range(0, doc.byte_length()) == text);
+}
+
+TEST_CASE("T3: desired_col survives up/down and clamps to the target line "
+          "(char columns)") {
+  // "ααα\nxy\nββββ\n": line 0 = 7 bytes (3 chars), line 1 = 3 bytes
+  // (2 chars), line 2 = 9 bytes (4 chars); bytes: line1 at 7, line2 at 10,
+  // EOF 19.
+  Document doc;
+  doc.set_text("ααα\nxy\nββββ\n");
+  Editor editor(doc);
+  // parked at the EOL position of line 0 (byte 6, char col 3)
+  REQUIRE(editor.select_range(6, 6));
+  REQUIRE(editor.cursor().char_col(doc) == 3);
+  // down: col 3 clamps to line 1's 2 chars → the '\n' byte (9)
+  REQUIRE(editor.on_key_action(Key_action::down));
+  CHECK(editor.cursor().byte() == 9);
+  CHECK(editor.cursor().line(doc) == 1);
+  CHECK(editor.cursor().char_col(doc) == 2);
+  // down again: the remembered 3 lands col 3 of the 4-char β line (byte 16)
+  REQUIRE(editor.on_key_action(Key_action::down));
+  CHECK(editor.cursor().byte() == 16);
+  CHECK(editor.cursor().char_col(doc) == 3);
+  // up: the memory survives the short line both ways
+  REQUIRE(editor.on_key_action(Key_action::up));
+  CHECK(editor.cursor().byte() == 9);
+  REQUIRE(editor.on_key_action(Key_action::up));
+  CHECK(editor.cursor().byte() == 6);
+  CHECK(editor.cursor().char_col(doc) == 3);
+  // a horizontal move clears the memory: down now follows the CURRENT col
+  REQUIRE(editor.on_key_action(Key_action::left));
+  CHECK(editor.cursor().byte() == 4); // prev char (α spans bytes 4-5)
+  REQUIRE(editor.on_key_action(Key_action::down));
+  CHECK(editor.cursor().byte() == 9);
+  REQUIRE(editor.on_key_action(Key_action::down));
+  CHECK(editor.cursor().byte() == 14);
+  // home clears the memory too...
+  REQUIRE(editor.on_key_action(Key_action::home));
+  CHECK(editor.cursor().byte() == 10);
+  // ... a trip through the empty last line keeps nothing: down clamps to
+  // col 0 at EOF and up comes back to col 0 (want was re-taken from col 0)
+  REQUIRE(editor.on_key_action(Key_action::down));
+  CHECK(editor.cursor().byte() == 19);
+  REQUIRE(editor.on_key_action(Key_action::up));
+  CHECK(editor.cursor().byte() == 10);
+  // an edit clears the memory: typing lands after the text, then down uses
+  // the typed col (1), not the remembered one
+  REQUIRE(editor.on_text_input("Z"));
+  CHECK(editor.cursor().byte() == 11);
+  REQUIRE(editor.on_key_action(Key_action::down));
+  CHECK(editor.cursor().byte() == 20); // line 3 (empty): col 1 clamps to 0
+}
+
+TEST_CASE("T4: add_cursor_above/below keep multibyte columns") {
+  Document doc;
+  doc.set_text("ααα\nβββ\nγγγ\n"); // 7-byte lines; char N at byte 2N
+  Editor editor(doc);
+  // primary at line 1 char 1 (byte 9)
+  REQUIRE(editor.select_range(9, 9));
+  REQUIRE(editor.add_cursor_above());
+  REQUIRE(editor.selections().size() == 2);
+  CHECK(editor.selections()[1].caret.byte() == 2); // line 0 char 1
+  CHECK(editor.selections()[1].caret.line(doc) == 0);
+  CHECK(editor.selections()[1].caret.char_col(doc) == 1);
+  REQUIRE(editor.clear_extra_cursors());
+  REQUIRE(editor.add_cursor_below());
+  REQUIRE(editor.selections().size() == 2);
+  CHECK(editor.selections()[1].caret.byte() == 16); // line 2 char 1
+  CHECK(editor.selections()[1].caret.line(doc) == 2);
+  CHECK(editor.selections()[1].caret.char_col(doc) == 1);
+  // a SELECTION clones both ends: anchor (line 1 col 0) and caret (col 1)
+  REQUIRE(editor.select_range(7, 9));
+  REQUIRE(editor.add_cursor_below());
+  REQUIRE(editor.selections().size() == 2);
+  CHECK(editor.selections()[1].anchor.byte() == 14); // line 2 col 0
+  CHECK(editor.selections()[1].caret.byte() == 16);  // line 2 col 1
+}
+
+TEST_CASE("T7: undo/redo restore the caret byte across multibyte lines") {
+  Document doc;
+  doc.set_text("αα\nβββ\nγγγ\n");
+  Editor editor(doc);
+  // parked at line 1 col 0 (byte 5)
+  REQUIRE(editor.select_range(5, 5));
+  REQUIRE(editor.on_text_input("XY"));
+  CHECK(editor.cursor().byte() == 7);
+  CHECK(editor.cursor().line(doc) == 1);
+  CHECK(editor.cursor().char_col(doc) == 2);
+  REQUIRE(editor.undo());
+  CHECK(editor.cursor().byte() == 5); // the journal's cursor_before byte
+  CHECK(editor.cursor().line(doc) == 1);
+  CHECK(editor.cursor().char_col(doc) == 0);
+  REQUIRE(editor.redo());
+  CHECK(editor.cursor().byte() == 7); // the journal's cursor_after byte
+  CHECK(editor.cursor().char_col(doc) == 2);
+}
+
+TEST_CASE("T9: multi-cursor edits write back byte carets equal to the shadow") {
+  Document doc;
+  std::string s = "αα\nβββ\nγγγ\nγγγ\n";
+  doc.set_text(s);
+  Editor editor(doc);
+  // shadow model: one std::string plus a byte per selection (ascending)
+  std::vector<std::size_t> cur{2, 7, 11, 19};
+  REQUIRE(editor.select_range(cur[0], cur[0]));
+  for (std::size_t i = 1; i < 4; ++i)
+    REQUIRE(editor.add_cursor_at(cur[i]));
+  const auto expect = [&] {
+    for (std::size_t i = 0; i < cur.size(); ++i) {
+      CHECK_MESSAGE(editor.selections()[i].caret.byte() == cur[i], "sel ", i,
+                    ": got ", editor.selections()[i].caret.byte(), " want ",
+                    cur[i]);
+      CHECK(editor.selections()[i].caret.line(doc) ==
+            shadow::line_of(s, cur[i]));
+      CHECK(editor.selections()[i].caret.char_col(doc) ==
+            shadow::col_of(s, cur[i]));
+    }
+  };
+  expect(); // the starting set agrees with the shadow
+  // step A — type one multibyte char at every cursor (the insert shift)
+  REQUIRE(editor.on_text_input("中"));
+  for (std::size_t i = cur.size(); i-- > 0;) {
+    s.insert(cur[i], "中");
+    cur[i] += 3;
+    for (std::size_t j = i + 1; j < cur.size(); ++j)
+      cur[j] += 3; // bytes inserted BELOW shift the higher cursors
+  }
+  expect();
+  // step B — del at every cursor: independent runs; the EOL del joins the
+  // next line by eating the '\n' (mirrors Editor's del exactly)
+  REQUIRE(editor.on_key_action(Key_action::del));
+  const std::vector<std::size_t> before = cur;
+  for (std::size_t i = cur.size(); i-- > 0;) {
+    const std::size_t c = before[i];
+    const std::size_t line = shadow::line_of(s, c);
+    const std::size_t le =
+        shadow::line_start(s, line) + shadow::line_at(s, line).size(); // BYTES
+    std::size_t n = 0;
+    if (c < le) {
+      n = shadow::advance(s, c) - c;
+      s.erase(c, n);
+    } else if (line + 1 < shadow::lines(s)) {
+      n = 1;
+      s.erase(c, 1); // the join eats the '\n'
+    }
+    for (std::size_t j = i + 1; j < cur.size(); ++j)
+      cur[j] -= n; // bytes removed BELOW shift the higher cursors
+  }
+  expect();
+  CHECK_MESSAGE(doc.text_in_range(0, doc.byte_length()) == s, "content got=[",
+                doc.text_in_range(0, doc.byte_length()), "] want=[", s, "]");
+  // one undo reverts step B; the primary keeps its pre-step byte
+  REQUIRE(editor.undo());
+  CHECK(editor.cursor().byte() == 5);
+}
+
+TEST_CASE("T10: state() derives the status line/col from the stored byte, "
+          "frame-stably") {
+  Document doc;
+  doc.set_text("αα\nβββ\nγγγ\n");
+  Editor editor(doc);
+  REQUIRE(editor.select_range(9, 9)); // line 1, char col 2 (byte 9)
+  const auto st1 = editor.state();
+  CHECK(st1.cursor_line == 1);
+  CHECK(st1.cursor_char_col == 2);
+  const auto st2 = editor.state(); // repeated calls: no drift, no mutation
+  CHECK(st2.cursor_line == st1.cursor_line);
+  CHECK(st2.cursor_char_col == st1.cursor_char_col);
+  REQUIRE(editor.on_text_input("中")); // inserted at byte 9; caret rides
+  const auto st3 = editor.state();
+  CHECK(st3.cursor_line == 1);
+  CHECK(st3.cursor_char_col == 3);
+  CHECK(st3.line_count == 4);
+  CHECK(st3.line_count_complete);
+  CHECK(st3.cursor_count == 1);
+}
+
+TEST_CASE("bulk shrink below the caret leaves derivation safe and storage "
+          "byte-authoritative") {
+  // The bulk-shrink window: a rewrite that bypasses apply_edits (undo
+  // replay's per-tick erase, set_text) drops byte_length BELOW a stored
+  // caret byte without remapping. The deleted (line, col)-era
+  // known_line_count clamp guarded this lazily at derive time; the guard is
+  // on the derive side now. Derivation must clamp instead of throwing; the
+  // stored byte stays byte-authoritative (unclamped on purpose) until a
+  // convergence point (the replay drain completion's place_cursor) re-clamps.
+  Document doc;
+  doc.set_text("hello world\nsecond line\n");
+  Editor editor(doc);
+  REQUIRE(editor.move_doc_end());
+  REQUIRE(editor.cursor().byte() == doc.byte_length());
+  // Direct rewrite, NOT apply_edits: erase past the caret's stored byte
+  // straight on the document, exactly what a replay tick does.
+  doc.erase(5, doc.byte_length() - 5);
+  REQUIRE(doc.text_in_range(0, doc.byte_length()) == "hello");
+  // Derivation clamps to the shrunken EOF: no throw, (line, char col) of
+  // the clamped byte.
+  std::size_t line = 0;
+  CHECK_NOTHROW(line = editor.cursor().line(doc));
+  CHECK(line == 0);
+  CHECK_NOTHROW(line = editor.cursor().char_col(doc));
+  CHECK(line == 5);
+  const auto st = editor.state();
+  CHECK(st.cursor_line == 0);
+  CHECK(st.cursor_char_col == 5);
+  // Storage stays byte-authoritative; the next convergence point re-clamps
+  // (clamp + boundary snap), which is the exact drain-completion behavior.
+  CHECK(editor.cursor().byte() == 24);
+  CHECK(editor.cursor().byte() > doc.byte_length());
 }
 
 TEST_CASE("deleting most of a streamed document keeps the cursor usable") {
@@ -2877,14 +3149,13 @@ TEST_CASE("deleting most of a streamed document keeps the cursor usable") {
   const std::size_t keep = 64;
   REQUIRE(editor.select_range(0, doc.byte_length() - keep));
   REQUIRE(editor.delete_selection());
-  // the crashed call: a caret left on a line the erase removed
-  Cursor stale;
-  stale.set(199, 0);
+  // the byte cursor cannot go stale: whatever the delete shifted, the
+  // stored byte stays valid and the derived views never throw
   std::size_t byte = 0;
-  CHECK_NOTHROW(byte = stale.byte_offset(doc));
+  CHECK_NOTHROW(byte = editor.cursor().byte());
   CHECK(byte <= doc.byte_length());
-  CHECK_NOTHROW(byte = editor.cursor().byte_offset(doc));
-  CHECK(byte <= doc.byte_length());
+  CHECK_NOTHROW(byte = editor.cursor().line(doc));
+  CHECK_NOTHROW((void)editor.cursor().char_col(doc));
 }
 
 TEST_CASE("a 2 GiB paste and its undo stay mapped (zero copy)") {
@@ -2895,8 +3166,8 @@ TEST_CASE("a 2 GiB paste and its undo stay mapped (zero copy)") {
     return;
   auto opened = otter::platform::Mapped_file::open(file);
   REQUIRE(opened);
-  auto shared = std::make_shared<const otter::platform::Mapped_file>(
-      std::move(*opened));
+  auto shared =
+      std::make_shared<const otter::platform::Mapped_file>(std::move(*opened));
   Document doc;
   doc.open_mapped(shared);
   Editor editor(doc);
@@ -2906,8 +3177,8 @@ TEST_CASE("a 2 GiB paste and its undo stay mapped (zero copy)") {
             "[trace] %s len=%.0fMiB leaves(mapped=%zu heap=%zu) nodes=%zu "
             "depth=%zu max_leaf=%.1fKiB heap=%.1fMiB\n",
             when, doc.byte_length() / 1048576.0, st.mapped_leaves,
-            st.heap_leaves, st.nodes, st.max_depth,
-            st.max_leaf_bytes / 1024.0, st.heap_bytes / 1048576.0);
+            st.heap_leaves, st.nodes, st.max_depth, st.max_leaf_bytes / 1024.0,
+            st.heap_bytes / 1048576.0);
   };
   dump("load");
   REQUIRE(editor.select_range(0, doc.byte_length()));
@@ -2967,7 +3238,8 @@ TEST_CASE("a 2 GiB paste and its undo stay mapped (zero copy)") {
     bool ok = true;
     std::uint64_t walked = 0;
     for (const auto &span : snap.spans) {
-      const std::uint64_t span_len = span.mapping ? span.length : span.text.size();
+      const std::uint64_t span_len =
+          span.mapping ? span.length : span.text.size();
       std::string bytes;
       if (span.mapping)
         bytes = std::string(span.mapping->view(span.file_offset, span.length));
@@ -3012,11 +3284,9 @@ TEST_CASE("a 2 GiB paste and its undo stay mapped (zero copy)") {
         std::size_t k = 0;
         while (k < got.size() && k < want.size() && got[k] == want[k])
           ++k;
-        fprintf(stderr, "[trace] MISMATCH at %zu (window %zu)\n", off + k,
-                off);
-        for (std::size_t j = 0; j < 24 && k + j < got.size() &&
-                                k + j < want.size();
-             ++j)
+        fprintf(stderr, "[trace] MISMATCH at %zu (window %zu)\n", off + k, off);
+        for (std::size_t j = 0;
+             j < 24 && k + j < got.size() && k + j < want.size(); ++j)
           fprintf(stderr, "  [%zu] got=%02x want=%02x (%c%c)\n", k + j,
                   static_cast<unsigned char>(got[k + j]),
                   static_cast<unsigned char>(want[k + j]), got[k + j],
@@ -3036,8 +3306,8 @@ TEST_CASE("pasting over a 2 GiB selection captures it without materializing") {
     return;
   auto opened = otter::platform::Mapped_file::open(file);
   REQUIRE(opened);
-  auto shared = std::make_shared<const otter::platform::Mapped_file>(
-      std::move(*opened));
+  auto shared =
+      std::make_shared<const otter::platform::Mapped_file>(std::move(*opened));
   Document doc;
   doc.open_mapped(shared);
   Editor editor(doc);
@@ -3074,9 +3344,9 @@ TEST_CASE("pasting over a 2 GiB selection captures it without materializing") {
   // CAPTURED into the store, not materialized in paste_->sel_text.
   REQUIRE(editor.select_range(0, doc.byte_length()));
   const bool started = editor.paste_unnamed();
-  CHECK_FALSE(started);                         // the capture job starts
+  CHECK_FALSE(started); // the capture job starts
   CHECK(editor.has_pending_edit_job());
-  editor.wait_pending_edits(); // the capture runs as a pending job
+  editor.wait_pending_edits();    // the capture runs as a pending job
   REQUIRE(editor.paste_active()); // completion retried the paste
   int guard = 0;
   while (editor.paste_active() && guard++ < 200000)
@@ -3133,7 +3403,8 @@ TEST_CASE("multi-cursor progressive paste inserts at every lane") {
     editor.advance_paste();
   REQUIRE(doc.byte_length() == expect.size());
   for (std::size_t off = 0; off < expect.size(); off += (1u << 20)) {
-    const std::size_t take = std::min<std::size_t>(1u << 20, expect.size() - off);
+    const std::size_t take =
+        std::min<std::size_t>(1u << 20, expect.size() - off);
     CHECK(doc.text_in_range(off, off + take) == expect.substr(off, take));
   }
   CHECK(doc.rope_stats().heap_bytes <= (1u << 20));
@@ -3148,8 +3419,10 @@ TEST_CASE("multi-cursor progressive paste inserts at every lane") {
     while (k < got.size() && got[k] == text[k])
       ++k;
     if (k != got.size())
-      fprintf(stderr, "[multilane] undo: first mismatch at %zu (got '%c' "
-                      "want '%c')\n", k, got[k], text[k]);
+      fprintf(stderr,
+              "[multilane] undo: first mismatch at %zu (got '%c' "
+              "want '%c')\n",
+              k, got[k], text[k]);
     CHECK(got == text);
   }
 }

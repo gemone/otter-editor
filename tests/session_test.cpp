@@ -101,7 +101,8 @@ TEST_CASE("round trip: tabs, cursors, selection and scroll") {
     CHECK(app.editor_panel().first_line() == 40); // the scroll came back
     REQUIRE(app.switch_tab(1));
     CHECK_FALSE(app.editor().has_selection());
-    CHECK(app.editor().cursor().line() == 2); // byte authority re-derived
+    CHECK(app.editor().cursor().line(app.document()) ==
+          2); // byte authority re-derived
     // Restore is not user activity: recent.json stays empty.
     CHECK(app.recent_files().size() == 0);
   }
@@ -182,7 +183,7 @@ TEST_CASE("a caret beyond a truncated file clamps to byte_length") {
     CHECK(app.tab_count() == 1);
     CHECK(app.document().byte_length() == 2);
     CHECK(app.editor().selection_range().first == 2);
-    CHECK(app.editor().cursor().line() == 0);
+    CHECK(app.editor().cursor().line(app.document()) == 0);
   }
 }
 

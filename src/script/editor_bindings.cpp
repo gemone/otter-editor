@@ -58,7 +58,7 @@ void Editor_bindings::bind_all(sol::state &lua) {
     document::Document *doc = engine.focused_doc();
     if (app == nullptr || doc == nullptr)
       throw std::invalid_argument("otter.editor.caret needs an editor session");
-    return static_cast<long long>(app->editor().cursor().byte_offset(*doc));
+    return static_cast<long long>(app->editor().cursor().byte());
   });
   record_api_entry(manifest, "editor.caret", "", "integer");
 
@@ -77,8 +77,8 @@ void Editor_bindings::bind_all(sol::state &lua) {
                         if (selections.empty())
                           return sol::make_object(ts, sol::lua_nil);
                         const editor::Selection &first = selections.front();
-                        const std::size_t a = first.caret.byte_offset(*doc);
-                        const std::size_t b = first.anchor.byte_offset(*doc);
+                        const std::size_t a = first.caret.byte();
+                        const std::size_t b = first.anchor.byte();
                         sol::table out = sol::state_view(ts).create_table();
                         out["start"] = static_cast<long long>(std::min(a, b));
                         out["finish"] = static_cast<long long>(std::max(a, b));
@@ -201,8 +201,7 @@ void Editor_bindings::bind_all(sol::state &lua) {
   // otter.editor.configure{padding={top,bottom,left,right}} — blank space
   // around the text (pixels, 0..400); omitted fields keep their value.
   editor.set_function(
-      "configure",
-      [&engine](sol::optional<sol::table> options) -> bool {
+      "configure", [&engine](sol::optional<sol::table> options) -> bool {
         app::App *app = engine.app();
         if (app == nullptr)
           return warn_false("otter.editor.configure", "no editor session");

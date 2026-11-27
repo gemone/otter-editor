@@ -255,13 +255,13 @@ public:
   //
   // Why pump-only is safe: run()'s per-iteration body is
   //   wait → update_geometry → dialog poll → drain → service_timers →
-  //   pump_idle → layout fix → draw-if-dirty,
+  //   pump_idle → reap → layout fix → draw-if-dirty,
   // and the seam replays that body minus the wait: update_geometry, the
   // SAME handle_event/sync_text_input drain over sdl::poll, service_timers
   // and one pump_idle pass (both are no-ops in the context-menu tests: no
   // armed search debounce, no paste/replay, no busy jobs — kept so the
-  // frame stays a faithful loop iteration), the layout fix, and an
-  // UNCONDITIONAL draw — run() draws only when dirty and skips the draw
+  // frame stays a faithful loop iteration), the reap, the layout fix, and
+  // an UNCONDITIONAL draw — run() draws only when dirty and skips the draw
   // once quit latches, so a card opened by run()'s final (quit-skipped)
   // iteration gets its frame here (never via the session-save dirty side
   // effect). Intentionally skipped: run()'s dialog_.poll() (no async
@@ -454,6 +454,10 @@ public:
   const std::vector<std::string> &created_panels() const {
     return created_panels_;
   }
+  // Panels parked by destroy_panel and not yet reaped (test seam: the pile
+  // drains at the frame seam — run()/pump_frame_for_test — so a production
+  // frame never observes it).
+  std::size_t pending_grave_count() const { return panel_graveyard_.size(); }
   // Tree-driven activation: opens the file but keeps the tree focused.
   bool open_from_file_tree(const std::filesystem::path &path);
   // Best-effort canonicalization: the raw spelling on any failure (recent
@@ -1583,7 +1587,9 @@ private:
   // ids created through otter.panel.create; only these are destroyable.
   std::vector<std::string> created_panels_;
   // Content bounds and the seam a press grabbed. The hit stores a pointer
-  // into panel_layout_, valid until the next otter.layout.set replaces it.
+  // into panel_layout_, so the two tree mutations end the drag BEFORE they
+  // mutate: set_panel_layout (the tree swap) and destroy_panel
+  // (remove_leaf + collapse) each call end_seam_drag() first.
   ui::Rect layout_bounds_{};
   ui::Layout_node::Seam_hit seam_drag_{};
   bool seam_dragging_ = false;
@@ -2084,6 +2090,21 @@ private:
   // drive slot operations (rect/visibility/focus); the view pointers are the
   // content APIs above, resolved once at construction.
   ui::Focus_manager focus_manager_;
+  // destroy_panel never destroys inside a Lua callback: unregister_panel's
+  // moved-out owner parks in this graveyard and the frame seam clears it
+  // (reap_dead_panels, called from run() after pump_idle and from
+  // pump_frame_for_test before layout/draw — both outside every Lua entry
+  // point). Invariant: destruction runs no Lua — the Panel and view
+  // destructors do not re-enter script, so a bulk clear at the frame seam is
+  // safe right after pump_idle's queue work. A future view dtor that grows
+  // Lua teardown breaks this invariant and must defer its own teardown or
+  // move the reap.
+  // Declared after focus_manager_: parked panels borrow the same state the
+  // live registry's panels borrow (the active tab's objects, file_tree_), so
+  // the grave must die before the registry does (reverse declaration order).
+  std::vector<std::unique_ptr<ui::Panel>> panel_graveyard_;
+  // The graveyard's only drain; see panel_graveyard_ for the invariant.
+  void reap_dead_panels();
   ui::Panel *editor_container_ = nullptr;
   ui::Panel *file_tree_container_ = nullptr;
   ui::Panel *output_container_ = nullptr;

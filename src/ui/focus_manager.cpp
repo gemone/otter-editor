@@ -15,12 +15,12 @@ Panel *Focus_manager::register_panel(std::unique_ptr<Panel> panel) {
   return raw;
 }
 
-void Focus_manager::unregister_panel(std::string_view id) {
+std::unique_ptr<Panel> Focus_manager::unregister_panel(std::string_view id) {
   const auto it =
       std::find_if(panels_.begin(), panels_.end(),
                    [&](const auto &panel) { return panel->id() == id; });
   if (it == panels_.end())
-    return;
+    return nullptr;
   const bool was_focused = it->get() == focused_;
   const std::size_t slot = static_cast<std::size_t>(it - panels_.begin());
   Panel *replacement = nullptr;
@@ -35,12 +35,15 @@ void Focus_manager::unregister_panel(std::string_view id) {
   }
   // Keep the outgoing panel alive until focus has moved: apply_focus derives
   // the transition's `from` id (and notifies the outgoing panel) through
-  // focused_, so the object must outlive the erase.
+  // focused_, so the object must outlive the erase. The moved-out owner IS
+  // the return value: the caller picks the destruction point (the focus
+  // migration below runs with the object alive; a caller executing on the
+  // panel itself parks the return and destroys it outside the callback).
   std::unique_ptr<Panel> removed = std::move(*it);
   panels_.erase(it);
   rebuild_view();
   if (!was_focused)
-    return;
+    return removed;
   if (replacement != nullptr) {
     apply_focus(replacement);
   } else {
@@ -49,6 +52,7 @@ void Focus_manager::unregister_panel(std::string_view id) {
     // the change hook reports the removed panel's id as `from`.
     apply_focus(nullptr);
   }
+  return removed;
 }
 
 Panel *Focus_manager::find(std::string_view id) const {

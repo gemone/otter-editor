@@ -354,7 +354,7 @@ LuaLS 按该配置启动；补全/悬停来自 stub，真实诊断来自 LuaLS�
 |---|---|
 | `otter.panel.create(id, kind)` | 以内置 kind 创建新面板：`"filetree"`（共享文件树模型）、`"placeholder"`（id 作为居中标签）；`"editor"`/`"output"` 是单例，重复创建失败 |
 | `otter.panel.unbind(id, seq)` | 移除面板键层中的一条绑定（可删除 `default_keys.lua` 的默认行） |
-| `otter.panel.destroy(id)` | 仅可销毁脚本创建的面板；内置三面板（editor/files/output）受保护。销毁时从布局树移除该叶并折叠单子节点，焦点按 hide 规则迁移 |
+| `otter.panel.destroy(id)` | 仅可销毁脚本创建的面板；内置三面板（editor/files/output）受保护。销毁时从布局树移除该叶并折叠单子节点，焦点按 hide 规则迁移。面板对象**同步脱离注册表、延迟到帧缝才析构**（run()/pump 的 reap 点），因此渲染/回调可安全销毁自身所在面板 |
 | 布局引用 | 新面板创建后处于**未放置**状态（rect 为空 = 不可见），在 `otter.layout.set` 的 spec 里引用其 id 即可放置 |
 
 已知限制：面板键层（`otter.panel.bind` 行）不参与配置回滚（布局/可见性/焦点/脚本面板已入快照）；`ScriptEngine::reload()` 会清理命令已随代际消亡的层行。

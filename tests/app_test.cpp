@@ -8646,6 +8646,202 @@ TEST_CASE("panel lifecycle: create, place, focus, destroy") {
   CHECK(root.panel_id() == "editor");
 }
 
+TEST_CASE("destroy parks the panel; the frame seam reaps the grave") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0); // the frame pump needs the window run() creates
+
+  CHECK(app.pending_grave_count() == 0);
+  CHECK(app.create_panel("notes", "placeholder"));
+  CHECK(app.destroy_panel("notes"));
+  // The registry drops the panel immediately (find() is the only lifecycle
+  // observable), but the object parks: the destructor runs at the frame
+  // seam, outside whatever was executing on the panel when it died.
+  CHECK(app.focus_manager().find("notes") == nullptr);
+  CHECK(app.pending_grave_count() == 1);
+  // A same-id recreate does not collide with the parked grave: the live
+  // registry is the only gate.
+  CHECK(app.create_panel("notes", "placeholder"));
+  CHECK(app.focus_manager().find("notes") != nullptr);
+  CHECK(app.pending_grave_count() == 1);
+
+  // pump_frame_for_test mirrors run()'s reap timing: the grave drains and
+  // the recreated panel is untouched.
+  app.pump_frame_for_test();
+  CHECK(app.pending_grave_count() == 0);
+  CHECK(app.focus_manager().find("notes") != nullptr);
+}
+
+TEST_CASE("a filetree.render handler can destroy its own panel mid-ask") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  Temp_tree tree("otter_ft_self_destroy");
+  tree.file("one.txt", "one\n");
+  app.set_file_tree_root(tree.root);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0); // the frame pump needs the window run() creates
+  REQUIRE(app.create_panel("mytree", "filetree"));
+  otter::ui::Panel *mine = app.focus_manager().find("mytree");
+  REQUIRE(mine != nullptr);
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.slot.register("filetree.render", function()
+      otter.panel.destroy("mytree")
+      return "SLOT:name"
+    end)
+  )lua");
+
+  Slot_draw_backend backend;
+  const otter::ui::Rect rect{0.0f, 0.0f, 300.0f, 100.0f};
+  const otter::ui::Chrome chrome;
+  // The ask destroys the panel whose render pass is running; the pass must
+  // complete on the parked object (destroying inside the callback was a
+  // use-after-free before the graveyard).
+  mine->render(backend, rect, chrome);
+  CHECK(std::find(backend.texts.begin(), backend.texts.end(), "SLOT:name") !=
+        backend.texts.end());
+  CHECK(app.focus_manager().find("mytree") == nullptr);
+  CHECK(std::find(app.created_panels().begin(), app.created_panels().end(),
+                  std::string("mytree")) == app.created_panels().end());
+  CHECK(app.pending_grave_count() == 1);
+
+  // Same-id recreate works immediately (the live registry is the only
+  // gate); the old grave still waits for the seam.
+  CHECK(app.create_panel("mytree", "filetree"));
+  REQUIRE(app.focus_manager().find("mytree") != nullptr);
+  CHECK(app.pending_grave_count() == 1);
+  // Unregister the slot first so nothing else runs it, then drain.
+  view.safe_script(R"lua(otter.slot.unregister("filetree.render"))lua");
+  app.pump_frame_for_test();
+  CHECK(app.pending_grave_count() == 0);
+}
+
+TEST_CASE(
+    "a placed panel's render slot can destroy it through the real draw loop") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  Temp_tree tree("otter_ft_self_destroy_draw");
+  tree.file("one.txt", "one\n");
+  app.set_file_tree_root(tree.root);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0); // the frame pump needs the window run() creates
+  REQUIRE(app.create_panel("mytree", "filetree"));
+  // The sibling painted AFTER mytree carries a long id (> 15-char SSO):
+  // when the mid-render destroy rebuilds layout_.panels, the loop's tail
+  // reads that id out of the rebuilt vector. Without the paint-order copy
+  // ASan flags the read as heap-use-after-free (the pre-fix binary fails
+  // this case; the regression pin lives in the id length, not the checks).
+  REQUIRE(app.create_panel("sibling-after-the-destroy-tail", "placeholder"));
+  app.set_panel_layout(otter::ui::Layout_node::split(
+      otter::ui::Split_direction::row,
+      {otter::ui::Layout_node::leaf("editor", 2.0f),
+       otter::ui::Layout_node::split(
+           otter::ui::Split_direction::column,
+           {otter::ui::Layout_node::leaf("mytree", 1.0f),
+            otter::ui::Layout_node::leaf("sibling-after-the-destroy-tail",
+                                         1.0f)})}));
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.slot.register("filetree.render", function()
+      otter.panel.destroy("mytree")
+      return "SLOT:name"
+    end)
+  )lua");
+
+  // The real draw() path: the loop paints editor, then mytree (its ask
+  // destroys it mid-pass, rebuilding the live panel list under the loop),
+  // then the sibling — the tail read that went through freed memory before
+  // the paint-order copy.
+  app.pump_frame_for_test();
+
+  CHECK(app.focus_manager().find("mytree") == nullptr);
+  CHECK(app.pending_grave_count() == 1); // draw itself never reaps
+  CHECK(std::find(app.created_panels().begin(), app.created_panels().end(),
+                  std::string("mytree")) == app.created_panels().end());
+  // The tail panel survived the mid-loop rebuild — and the tree collapsed
+  // past the dead leaf: row{ editor, sibling-after-the-destroy-tail }.
+  CHECK(std::find(app.created_panels().begin(), app.created_panels().end(),
+                  std::string("sibling-after-the-destroy-tail")) !=
+        app.created_panels().end());
+  const otter::ui::Layout_node &root = app.panel_layout();
+  REQUIRE_FALSE(root.is_leaf());
+  REQUIRE(root.children().size() == 2);
+  CHECK(root.children()[0].panel_id() == "editor");
+  CHECK(root.children()[1].panel_id() == "sibling-after-the-destroy-tail");
+
+  // The parked object drains at the NEXT seam (the pump reaps before it
+  // draws); this follow-up frame also proves the loop's tail and the next
+  // frame stayed healthy.
+  view.safe_script(R"lua(otter.slot.unregister("filetree.render"))lua");
+  app.pump_frame_for_test();
+  CHECK(app.pending_grave_count() == 0);
+}
+
+TEST_CASE("destroying a panel ends a live seam drag before the tree mutates") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0); // the frame pump needs the window run() creates
+  REQUIRE(app.create_panel("notes", "placeholder"));
+  REQUIRE(app.create_panel("second", "placeholder"));
+  REQUIRE(app.create_panel("scratch", "placeholder"));
+
+  // row{ editor(2), column{ row{ notes, second }, scratch } }: destroying
+  // scratch collapses the column, and the collapse FREES the inner row node
+  // (the children buffer of the collapsing node held it) — the node a live
+  // seam drag's hit points into. A drag must end before the tree mutates
+  // (the set_panel_layout contract, extended to destroy_panel).
+  app.set_panel_layout(otter::ui::Layout_node::split(
+      otter::ui::Split_direction::row,
+      {otter::ui::Layout_node::leaf("editor", 2.0f),
+       otter::ui::Layout_node::split(
+           otter::ui::Split_direction::column,
+           {otter::ui::Layout_node::split(
+                otter::ui::Split_direction::row,
+                {otter::ui::Layout_node::leaf("notes", 1.0f),
+                 otter::ui::Layout_node::leaf("second", 1.0f)}),
+            otter::ui::Layout_node::leaf("scratch", 1.0f)})}));
+  app.pump_frame_for_test(); // geometry: real seam coordinates
+  const auto rect_of = [&](const char *id) {
+    for (const otter::ui::Panel_rect &entry : app.panel_rects())
+      if (entry.id == id)
+        return entry.rect;
+    return otter::ui::Rect{};
+  };
+
+  const otter::ui::Rect notes0 = rect_of("notes");
+  const otter::ui::Rect second0 = rect_of("second");
+  REQUIRE_FALSE(notes0.empty());
+  REQUIRE_FALSE(second0.empty());
+
+  // Arm a seam drag on the notes|second seam and prove it is live first:
+  // the motion must move the seam.
+  const float seam_x = second0.x;
+  const float seam_y = notes0.y + notes0.h * 0.5f;
+  otter::sdl::push_mouse_button(seam_x, seam_y);
+  app.pump_frame_for_test();
+  otter::sdl::push_mouse_motion(seam_x + 40.0f, seam_y);
+  app.pump_frame_for_test();
+  CHECK(rect_of("notes").w > notes0.w + 10.0f); // the drag was live
+
+  // Destroy the sibling that keeps the inner split alive. The drag ends
+  // unconditionally here; the follow-up motion below must be a no-op for
+  // the split (it would dereference the freed node without the guard).
+  CHECK(app.destroy_panel("scratch"));
+  CHECK(app.pending_grave_count() == 1);
+  const otter::ui::Rect frozen = rect_of("notes");
+  otter::sdl::push_mouse_motion(seam_x + 80.0f, seam_y);
+  app.pump_frame_for_test(); // the motion and the reap share one seam
+  CHECK(rect_of("notes").w == doctest::Approx(frozen.w).epsilon(0.001));
+  CHECK(app.pending_grave_count() == 0);
+}
+
 TEST_CASE("a failing config rolls the panel layout, visibility, focus and "
           "panels back") {
   REQUIRE(g_dummy_env);
@@ -8797,6 +8993,11 @@ TEST_CASE("rollback seam: script panels diff-recreate across a restore") {
   CHECK(app.focus_manager().find("scratch") == nullptr);
   CHECK(std::find(app.created_panels().begin(), app.created_panels().end(),
                   std::string("scratch")) == app.created_panels().end());
+  // The three destroys parked all three outgoing panels (notes twice by
+  // direct call, scratch via the sweep); nothing in this test pumps a
+  // frame, so the pile still stands here — parked objects release at a
+  // frame seam or with ~App.
+  CHECK(app.pending_grave_count() == 3);
 }
 
 TEST_CASE("rollback restores the snapshot's kind when a script re-creates "
@@ -8812,8 +9013,8 @@ TEST_CASE("rollback restores the snapshot's kind when a script re-creates "
   // just-installed tree, and only the re-assert lays it out again. An
   // id-only diff would skip the recreate and keep the script's new kind.
   REQUIRE(app.create_panel("notes", "placeholder"));
-  app.set_panel_layout(otter::ui::Layout_node::split(
-      otter::ui::Split_direction::row,
+  app.set_panel_layout(
+      otter::ui::Layout_node::split(otter::ui::Split_direction::row,
       {otter::ui::Layout_node::leaf("files"),
        otter::ui::Layout_node::leaf("editor"),
        otter::ui::Layout_node::leaf("notes")}));

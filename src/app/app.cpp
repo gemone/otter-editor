@@ -1047,6 +1047,10 @@ int App::run() {
       // jobs are sampled every iteration so a completion toast cannot miss
       // one that ends between two (throttled) redraws.
       dirty = pump_idle(waiting.has_value()) || dirty;
+      // Destroyed panels park until this seam: the reap sits after all
+      // event/idle work (so any Lua callback that destroyed its own panel
+      // has long returned) and before layout/draw touch the tree.
+      reap_dead_panels();
       // A visibility toggle inside the drained events changed the layout after
       // this iteration's update_geometry: recompute before painting.
       if (!quit_requested_ && layout_dirty_) {
@@ -1191,6 +1195,7 @@ void App::pump_frame_for_test() {
   // must not be load-bearing.
   (void)service_timers();
   (void)pump_idle(false);
+  reap_dead_panels(); // the run() reap, mirrored on the test seam
   if (layout_dirty_) {
     update_geometry();
     layout_dirty_ = false;
@@ -4574,7 +4579,13 @@ void App::draw() {
   if (search_highlights_dirty_)
     refresh_search_highlights();
   const ui::Chrome chrome{&applied_theme_.styles};
-  for (const ui::Panel_rect &entry : layout_.panels) {
+  // A copy: a render slot can destroy the panel being painted, and the
+  // destroy rebuilds layout_.panels mid-loop (the remove_leaf recompute), so
+  // the range-for would read destroyed elements for the rest of the frame —
+  // iterate the snapshot instead and let find() skip the departed id. (Same
+  // shape as the rollback sweep's created-list copy.)
+  const std::vector<ui::Panel_rect> paint_order = layout_.panels;
+  for (const ui::Panel_rect &entry : paint_order) {
     ui::Panel *panel = focus_manager_.find(entry.id);
     if (panel == nullptr)
       continue;
@@ -7404,6 +7415,14 @@ void App::end_seam_drag() {
   seam_drag_ = {};
 }
 
+// The graveyard's only drain. run() and pump_frame_for_test both call this,
+// so the pump-side grave tests pin the run() reap's ordering (a dedicated
+// run-loop pin would need a live event loop; presence after run() is
+// pinned by the existing run-driven tests).
+// The destruction-runs-no-Lua invariant and its future-dtor clause live on
+// the panel_graveyard_ member (app.h) — cited here, not restated.
+void App::reap_dead_panels() { panel_graveyard_.clear(); }
+
 bool App::open_from_file_tree(const std::filesystem::path &path) {
   tree_click_open_ = true;
   const bool opened = open_path(path);
@@ -7453,9 +7472,19 @@ bool App::destroy_panel(const std::string &id) {
   if (ui::Panel *panel = focus_manager_.find(id))
     if (pending_keymap() != nullptr && pending_owner_ == panel->key_layer())
       cancel_pending();
+  // The drag's hit points into panel_layout_; remove_leaf can destroy the
+  // hit's split node (a single-child collapse), so the drag ends BEFORE the
+  // tree mutates — the same unconditional contract set_panel_layout holds,
+  // and it covers the rollback sweep's destroy-before-recreate path too.
+  end_seam_drag();
   static_cast<void>(panel_layout_.remove_leaf(id));
   layout_dirty_ = true;
-  focus_manager_.unregister_panel(id); // focus moves on if it was focused
+  // Ownership moves out of the registry: the object parks in the graveyard
+  // (reap_dead_panels clears it at the frame seam) so a Lua callback running
+  // on this very panel — the filetree.render ask chain, a hook — finishes
+  // on a live object instead of pulling its code out from under itself.
+  if (auto grave = focus_manager_.unregister_panel(id))
+    panel_graveyard_.push_back(std::move(grave));
   created_panels_.erase(created);
   recompute_layout_rects();
   return true;

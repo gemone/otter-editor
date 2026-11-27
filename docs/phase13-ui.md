@@ -132,6 +132,24 @@ id、深度上限 64、根必须是带非空 `children` 数组的 split）后才
 - 鼠标：点击任意面板先聚焦它再派发按下事件；文件树行单击即选中并执行（文件打开、目录切换），
   双击不会重复执行。
 
+#### 4.1.1 右键菜单（context menu）
+
+- 触发：**右键按下**（`<mouse-right>`，树键层的默认行，可被 `otter.panel.bind("files", {...})` 重绑；
+  ctrl- 变体照常可绑）。右键按下会先把焦点移到指针下的面板（编辑器也聚焦——`<mouse-right>` 永远到达
+  指针下面板键层，不会从陈旧焦点漏到别的面板）；接缝处静默消费，内容带外静默忽略。
+- 卡片锚点：**开菜单瞬间捕获的指针位置**（开菜单后移动指针不会拖动卡片；越界时钳制在内容带内）。右键按下时
+  若菜单已开：先消费这次按下（命中行执行、行带外关闭，**不再重开**）；左键按下同样先消费（行内执行、行带外
+  关闭且不穿透到底下表面）。`Esc` 关闭；方向键/数字键照常。
+- 行来源：`otter.filetree.action(name, fn, opts)` 注册的行按注册序过滤生成（`opts.for` =
+  `"any"`/`"file"`/`"dir"`/扩展名 token，kind 词区分大小写；保留词的大小写变体按疑似笔误拒绝），
+  fn 收到 info 表 `{path, name, is_dir, is_symlink, expanded, depth}`。菜单行是一次性的：卡片离场即从
+  ActionRegistry 擦除；超 9 行截断（1s 限频告警）。
+- 内置默认（`builtin/filetree_menu.lua`，随内置资产载入；**`OTTER_NO_PLUGIN` 一并抑制**；用户配置同名
+  注册即覆盖）：`Open`（目录：切换展开）／`Reveal`（文件：选中并滚入视野）／`Copy path`（任意行：
+  `otter.clipboard.set` 写系统剪贴板）。
+- 无脚本引擎或注册表为空时：右键是**静默无操作**（面板键层的 `<mouse-right>` 默认行仍在，C++ 与
+  Lua 双源镜像）。
+
 ### 4.2 文件操作
 
 | 命令 | 行为 |
@@ -222,8 +240,10 @@ Lua 的 `otter.file.*` **直接执行、不弹 prompt/popup**，由调用方负�
 | `otter.filetree.set_root(path)` | 只换文件树根（不动 workspace）；非目录返回 false 且保留旧根 |
 | `otter.filetree.refresh/selected/reveal/open/expand/collapse` | 树操作；相对路径基于文件树根（`set_root` 的相对路径基于进程 CWD） |
 | `otter.filetree.set_icons(table)` | 合并图标覆盖，坏表整体拒绝。键为精确文件名或扩展名 token（点前缀或已知扩展名，如 `cpp`/`.CPP`）；值为字形字符串或 `{glyph=string, style=<主题样式 id>?}`；多次调用累加、无重置；已知扩展名键按扩展名归类（要按文件名覆盖 `Makefile` 就用裸名） |
+| `otter.filetree.action(name, fn, opts?)` | 注册右键菜单行：`opts.for` = `"any"`(默认)/`"file"`/`"dir"`/扩展名 token（`.lua`/`lua` 等价）；kind 词区分大小写（`Dir` 等保留词的大小写变体按疑似笔误拒绝）；fn 收到 `{path, name, is_dir, is_symlink, expanded, depth}`；校验整次先于写入，同名注册原地替换；行一次性（卡片离场即擦除），超 9 行截断 |
 | `otter.file.new/rename/delete/copy/move` | 直接文件操作，失败写 notice |
 | `otter.file.current_path()` | 当前文档路径，无则 `""` |
+| `otter.clipboard.set(text)` | 写系统剪贴板；失败（无编辑会话或剪贴板服务不可用）返回 false 并写 warning（读侧无 Lua API：粘贴路径在 C++ 侧） |
 | `otter.output.append/clear/scroll_to_top/scroll_to_bottom` | 日志面板 |
 | `otter.fuzzy.search(query, max?)` | 返回 `{path, score}` 数组；`max` 默认 50、上限 1000；负数/非数字返回空表并写 warning；`path` 相对树根、以 `/` 连接；索引未就绪或属于旧根（`set_root` 后）均返回空表，直到 `otter.fuzzy.rebuild()` |
 | `otter.fuzzy.ready()` / `rebuild()` | 索引状态 / 请求重建 |

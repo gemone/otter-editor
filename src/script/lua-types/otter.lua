@@ -31,6 +31,7 @@
 otter = {}
 otter._internal = {}
 otter.buffer = {}
+otter.clipboard = {}
 otter.command = {}
 otter.config = {}
 otter.editor = {}
@@ -538,6 +539,18 @@ function otter.filetree.collapse(path) end
 ---@return boolean
 function otter.filetree.set_icons(icons) end
 
+---Register one context-menu action for the file-tree right-click menu. `fn`
+---receives the pressed row's info table {path: string, name: string,
+---is_dir: boolean, is_symlink: boolean, expanded: boolean, depth: integer}.
+---opts.for narrows the rows served: "any" (default), "file", "dir", or an
+---extension token (".lua"/"lua"; kind words are case-sensitive). A rejected
+---call leaves the registry untouched; a duplicate name replaces its row in place.
+---@param name string
+---@param fn function
+---@param opts {for: string?}?
+---@return boolean
+function otter.filetree.action(name, fn, opts) end
+
 -- otter.file: direct file operations (no prompt or confirmation — the Lua
 -- caller owns its UX). Paths are relative to the tree root; on failure the
 -- operation's message lands in the status notice.
@@ -576,6 +589,15 @@ function otter.file.move(src, dst) end
 ---The open document's path ("" when no document has a path).
 ---@return string
 function otter.file.current_path() end
+
+-- otter.clipboard: write access to the system clipboard (reading stays C++
+-- side; the paste path reads the unnamed register, not the clipboard).
+
+---Put `text` on the system clipboard; false on failure (e.g. no editor
+---session or a full clipboard service).
+---@param text string
+---@return boolean
+function otter.clipboard.set(text) end
 
 -- otter.output: the scrolling output log.
 

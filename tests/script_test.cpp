@@ -6,6 +6,7 @@
 #include "document/document.h"
 #include "env_helper.h"
 #include "app/app.h"
+#include "platform/config.h"
 #include "script/action_registry.h"
 #include "script/config_store.h"
 #include "script/hook_dispatcher.h"
@@ -3952,6 +3953,296 @@ end))lua");
   CHECK(text_at(0.0f) == "sub");
   CHECK(text_at(10.0f) == "alpha.txt");
   CHECK(text_at(20.0f) == "beta.txt");
+}
+
+TEST_CASE("otter.filetree.action validates and replaces its registrations") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  otter::script::MenuRegistry &menus = app.script()->menus();
+  // OTTER_NO_PLUGIN suppressed the built-in defaults: the registry starts
+  // empty and every accepted registration is one the test made.
+  REQUIRE(menus.size() == 0);
+
+  // Whole-call-first validation (the message.post actions precedent): each
+  // rejection leaves the registry untouched.
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.filetree.action('')"));
+  CHECK(menus.size() == 0);
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.filetree.action('X', 42)"));
+  CHECK(menus.size() == 0);
+  // A bare word IS a valid extension token by design ("md" == ".md"), so
+  // only a non-string, a separator, or a CASE-VARIANT of a reserved kind
+  // word ("Dir" — the D4 note's cheap validation) is refused here.
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.filetree.action('X', function() "
+                                 "end, {['for'] = 42})"));
+  CHECK(menus.size() == 0);
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.filetree.action('X', function() "
+                                 "end, {['for'] = '/nope'})"));
+  CHECK(menus.size() == 0);
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.filetree.action('X', function() "
+                                 "end, {['for'] = 'Dir'})"));
+  CHECK(menus.size() == 0);
+
+  // Valid registrations: the named kinds and both extension spellings; the
+  // registry keeps registration order and the normalized tokens.
+  CHECK(script_value<bool>(
+      *app.script(), "return otter.filetree.action('Any', function() end)"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.filetree.action('File', "
+                           "function() end, {['for'] = 'file'})"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.filetree.action('Dir', "
+                           "function() end, {['for'] = 'dir'})"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.filetree.action('Lua', "
+                           "function() end, {['for'] = '.lua'})"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.filetree.action('Bare', "
+                           "function() end, {['for'] = 'md'})"));
+
+  REQUIRE(menus.rows().size() == 5);
+  CHECK(menus.rows()[0].name == "Any");
+  CHECK(menus.rows()[0].for_kind == "any");
+  CHECK(menus.rows()[0].ext.empty());
+  CHECK(menus.rows()[1].name == "File");
+  CHECK(menus.rows()[1].for_kind == "file");
+  CHECK(menus.rows()[1].ext.empty());
+  CHECK(menus.rows()[2].name == "Dir");
+  CHECK(menus.rows()[2].for_kind == "dir");
+  CHECK(menus.rows()[2].ext.empty());
+  CHECK(menus.rows()[3].name == "Lua");
+  CHECK(menus.rows()[3].for_kind == "file");
+  CHECK(menus.rows()[3].ext == "lua");
+  CHECK(menus.rows()[4].name == "Bare");
+  CHECK(menus.rows()[4].for_kind == "file");
+  CHECK(menus.rows()[4].ext == "md");
+
+  // Duplicate name = replace in place: size and position kept, the fields
+  // updated.
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.filetree.action('Any', "
+                           "function() end, {['for'] = 'dir'})"));
+  REQUIRE(menus.rows().size() == 5);
+  CHECK(menus.rows()[0].name == "Any");
+  CHECK(menus.rows()[0].for_kind == "dir");
+
+  // The pure filter (any/file/dir/ext; ext compare is case-insensitive) on
+  // dedicated rows (the replace above left "Any" as a dir row).
+  CHECK(script_value<bool>(
+      *app.script(), "return otter.filetree.action('QAny', function() end)"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.filetree.action('QFile', "
+                           "function() end, {['for'] = 'file'})"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.filetree.action('QDir', "
+                           "function() end, {['for'] = 'dir'})"));
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.filetree.action('QLua', "
+                           "function() end, {['for'] = '.lua'})"));
+  const auto find_row = [&](const char *name) {
+    for (const otter::script::MenuRegistry::Row &row : menus.rows())
+      if (row.name == name)
+        return &row;
+    return static_cast<const otter::script::MenuRegistry::Row *>(nullptr);
+  };
+  const auto *any = find_row("QAny");
+  const auto *file = find_row("QFile");
+  const auto *dir = find_row("QDir");
+  const auto *lua = find_row("QLua");
+  REQUIRE(any != nullptr);
+  REQUIRE(file != nullptr);
+  REQUIRE(dir != nullptr);
+  REQUIRE(lua != nullptr);
+  CHECK(
+      otter::script::MenuRegistry::matches(*any, /*is_dir=*/true, /*ext=*/""));
+  CHECK(otter::script::MenuRegistry::matches(*any, false, "txt"));
+  CHECK_FALSE(otter::script::MenuRegistry::matches(*file, true, "txt"));
+  CHECK(otter::script::MenuRegistry::matches(*file, false, "txt"));
+  CHECK(otter::script::MenuRegistry::matches(*dir, true, ""));
+  CHECK_FALSE(otter::script::MenuRegistry::matches(*dir, false, ""));
+  CHECK_FALSE(otter::script::MenuRegistry::matches(*lua, true, "lua"));
+  CHECK(otter::script::MenuRegistry::matches(*lua, false, "lua"));
+  CHECK(otter::script::MenuRegistry::matches(*lua, false, "LUA"));
+  CHECK_FALSE(otter::script::MenuRegistry::matches(*lua, false, "txt"));
+}
+
+TEST_CASE("filetree_menu builds the card and delivers the row info") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const std::string dir = otter::test::fresh_temp_dir("otter_filetree_menu");
+  write_file(dir + "/alpha.txt", "a\n");
+  write_file(dir + "/beta.lua", "x=1\n");
+  REQUIRE(std::filesystem::create_directories(dir + "/sub"));
+  write_file(dir + "/sub/inner.txt", "i\n");
+  app.set_file_tree_root(dir);
+  // The sidebar starts visible by default: hide it first so the toggle is
+  // a genuine show (and hands focus to the files panel).
+  REQUIRE(app.set_panel_visible("files", false));
+  const auto *toggle = app.commands().find_by_name("toggle_files_panel");
+  REQUIRE(toggle != nullptr);
+  REQUIRE(app.commands().execute(toggle->id).has_value());
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  REQUIRE(app.focus_manager().focus()->id() == "files");
+
+  // One run-loop pass: computes the layout rects (the command's panel hit
+  // test reads them) and arms the tree's press window with the real line
+  // height — the row y positions below are multiples of it.
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  const float h = app.line_height();
+  REQUIRE(h > 0.0f);
+
+  // Two probes: one captures the info table, one raises.
+  view.safe_script(R"lua(
+    CAPTURED = nil
+    otter.filetree.action("Probe", function(info)
+      CAPTURED = string.format("%s|%s|%s|%s|%s|%s", info.path, info.name,
+                   tostring(info.is_dir), tostring(info.is_symlink),
+                   tostring(info.expanded), info.depth)
+      return true
+    end, {["for"] = "any"})
+    otter.filetree.action("Boom", function() error("boom") end, {["for"] = "any"})
+    otter.filetree.action("LuaOnly", function() end, {["for"] = ".lua"})
+  )lua");
+
+  const auto *cmd = app.commands().find_by_name("filetree_menu");
+  REQUIRE(cmd != nullptr);
+  const auto run_menu = [&] {
+    REQUIRE(app.commands().execute(cmd->id).has_value());
+  };
+
+  // Dir row 0 ("sub"): only the two "any" probes match; the card anchors at
+  // the pointer and carries the row name.
+  app.set_pointer(5.0f, h / 2.0f);
+  run_menu();
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.popup_front_anchor() == otter::app::Popup_anchor::pointer);
+  CHECK(app.popup_front_title() == "sub");
+  REQUIRE(app.popup_action_count() == 2);
+  app.popup_run_action(0);
+  REQUIRE(app.popup_count() == 0);
+  const std::string sub = (std::filesystem::path(dir) / "sub").string();
+  CHECK(view["CAPTURED"].get<std::string>() == sub + "|sub|true|false|false|0");
+
+  // File row 1 ("alpha.txt"): same two probes; depth stays 0.
+  app.set_pointer(5.0f, 1.5f * h);
+  run_menu();
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "alpha.txt");
+  app.popup_run_action(0);
+  const std::string alpha = (std::filesystem::path(dir) / "alpha.txt").string();
+  CHECK(view["CAPTURED"].get<std::string>() ==
+        alpha + "|alpha.txt|false|false|false|0");
+
+  // Extension filter through the command: the .lua row also matches the
+  // LuaOnly probe, the .txt rows did not.
+  app.set_pointer(5.0f, 2.5f * h);
+  run_menu();
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "beta.lua");
+  CHECK(app.popup_action_count() == 3);
+  app.popup_run_action(0);
+  CHECK(app.popup_count() == 0);
+
+  // A nested row: expand sub, then probe the child — the info's depth
+  // field is 1 (the depth_at/depth_of shared computation).
+  REQUIRE(
+      script_value<bool>(*app.script(), "return otter.filetree.expand('sub')"));
+  app.set_pointer(5.0f, 1.5f * h); // expanded: row 1 is sub/inner.txt
+  run_menu();
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "inner.txt");
+  REQUIRE(app.popup_action_count() == 2); // Probe + Boom; the .lua row skips
+  app.popup_run_action(0);
+  const std::string inner =
+      (std::filesystem::path(dir) / "sub" / "inner.txt").string();
+  CHECK(view["CAPTURED"].get<std::string>() ==
+        inner + "|inner.txt|false|false|false|1");
+
+  // A raising action: the card still closes (popup_run_action pops before
+  // the callback runs) and the error is logged rate-limited by the
+  // ActionRegistry — never a crash.
+  app.set_pointer(5.0f, h / 2.0f);
+  run_menu();
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(1); // "Boom" — slot 1
+  CHECK(app.popup_count() == 0);
+
+  // A blank strip (past the last drawn row, still inside the panel): the
+  // command is a silent no-op.
+  app.set_pointer(5.0f, 690.0f);
+  run_menu();
+  CHECK(app.popup_count() == 0);
+}
+
+TEST_CASE("reload clears the menu registry; a per-file rollback restores it") {
+  Loader_fixture fx;
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  engine.loader()->load_all("");
+  otter::script::MenuRegistry &menus = engine.menus();
+  REQUIRE(menus.size() == 0);
+
+  sol::state_view view(engine.lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.filetree.action("Keep", function() end)
+  )lua");
+  CHECK(menus.size() == 1);
+
+  // A file that registers a row then fails: the per-file rollback restores
+  // the pre-file rows (the failing file's own row goes with it).
+  const std::string bad = fx.dir + "/bad.lua";
+  write_file(bad, R"lua(
+    otter.filetree.action("Bad", function() end)
+    error("boom")
+  )lua");
+  auto loaded = engine.loader()->load_file(bad);
+  CHECK_FALSE(loaded.has_value());
+  CHECK(menus.size() == 1);
+  REQUIRE(menus.rows().size() == 1);
+  CHECK(menus.rows()[0].name == "Keep");
+
+  // A reload clears the rows; registering again against the rebuilt state
+  // works.
+  engine.reload();
+  CHECK(menus.size() == 0);
+  view = sol::state_view(engine.lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.filetree.action("Fresh", function() end)
+  )lua");
+  CHECK(menus.size() == 1);
+  CHECK(menus.rows()[0].name == "Fresh");
+}
+
+// The built-in defaults under a normal load (the config_test
+// load_builtin_assets pattern): three rows with their kind filters —
+// OTTER_NO_PLUGIN suppresses them, so this opts out explicitly.
+TEST_CASE("the built-in filetree_menu defaults load with the builtins") {
+  Loader_fixture fx;
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  const auto exe_dir = otter::platform::executable_dir();
+  REQUIRE(std::filesystem::exists(exe_dir / "builtin" / "filetree_menu.lua"));
+  otter::script::ScriptEngine engine{nullptr};
+  REQUIRE(engine.initialize());
+  engine.loader()->load_all(exe_dir.string());
+  otter::test::set_env_var("OTTER_NO_PLUGIN", "1");
+  otter::script::MenuRegistry &menus = engine.menus();
+  REQUIRE(menus.rows().size() == 3);
+  CHECK(menus.rows()[0].name == "Open");
+  CHECK(menus.rows()[0].for_kind == "dir");
+  CHECK(menus.rows()[1].name == "Reveal");
+  CHECK(menus.rows()[1].for_kind == "file");
+  CHECK(menus.rows()[2].name == "Copy path");
+  CHECK(menus.rows()[2].for_kind == "any");
 }
 
 TEST_CASE("api manifest carries the tab/session surface") {

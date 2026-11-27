@@ -244,6 +244,20 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
     } else {
       warn_missing_asset(default_keys);
     }
+    // The file-tree context menu's default actions (open/reveal/copy path):
+    // same escape as every built-in asset (OTTER_NO_PLUGIN suppresses), and
+    // a user config re-registering the same names overrides them (the
+    // duplicate-name replace contract). The menu file is all-or-nothing:
+    // a load failure leaves NO default rows (nothing retained).
+    const std::filesystem::path menu = builtin_asset("filetree_menu.lua");
+    if (file_exists(menu)) {
+      auto loaded = load_file(menu.string());
+      if (!loaded)
+        log_.warning("builtin filetree menu failed to load: " +
+                     script::message(loaded.error()));
+    } else {
+      warn_missing_asset(menu);
+    }
     // The modes call into this helper module through their own import;
     // preloading it keeps a mode from depending on directory order.
     const std::filesystem::path shared = builtin_asset("shared.lua");

@@ -8,12 +8,14 @@
 #include "script/config_store.h"
 #include "script/hook_dispatcher.h"
 #include "script/memory_guard.h"
+#include "script/menu_registry.h"
 #include "script/result.h"
 #include "script/rule_registry.h"
 #include "script/slot_registry.h"
 
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -114,6 +116,34 @@ struct Tabbar_material {
   std::size_t cursor_col = 1;
   bool is_active = false;
   bool is_untitled = true;
+};
+
+// One resolved context-menu card row: label + the ActionRegistry ref the
+// App's Popup_action carries. sol types never leave script/ (the App
+// converts, the Script_action precedent).
+struct Menu_action {
+  std::string label;
+  std::uint64_t ref = 0;
+};
+
+// The pressed tree row the context menu builds from (the filetree_menu
+// command's inputs). The path/extension UTF-8 conversions happen inside
+// build_menu through the binding_support helpers.
+struct Menu_row {
+  std::filesystem::path path;
+  std::string name;
+  bool is_dir = false;
+  bool is_symlink = false;
+  bool expanded = false;
+  std::size_t depth = 0;
+};
+
+// The context menu's build result: matched rows in registration order
+// (capped at the caller's slot count) plus the truncation flag — the
+// warning is rate-limited here in script/, not the App.
+struct Menu_build {
+  std::vector<Menu_action> rows;
+  bool truncated = false;
 };
 
 // The engine owns the Lua state and every registry. Construction never
@@ -297,9 +327,20 @@ public:
   HookDispatcher &hooks() { return hooks_; }
   SlotRegistry &slots() { return slots_; }
   ActionRegistry &actions() { return actions_; }
+  MenuRegistry &menus() { return menus_; }
   RuleRegistry &rules() { return rules_; }
   MemoryGuard &memory_guard() { return memory_; }
   ConfigStore &config() { return config_; }
+
+  // The file-tree context menu's card rows for a pressed tree row (the
+  // filetree_menu command's build half): filter menus() by the row's shape
+  // (the MenuRegistry::matches contract), wrap each callback with the row's
+  // info table, cap at max_rows (extras report truncated), and store every
+  // callback through ActionRegistry — the same generation-tagged path
+  // message.post uses, so a reload/rollback prunes them. The UTF-8
+  // conversions (path, extension) go through the binding_support helpers;
+  // no sol handle leaves script/. An uninitialized state builds nothing.
+  Menu_build build_menu(const Menu_row &row, std::size_t max_rows);
 
   // The binding-time key alias registry (expand_key_name resolves
   // through it; rollback snapshots/restores it). Engine-owned since A4:
@@ -395,6 +436,11 @@ private:
   HookDispatcher hooks_;
   SlotRegistry slots_;
   ActionRegistry actions_;
+  MenuRegistry menus_;
+  // At most one truncation line per second (the ActionRegistry warn_limited
+  // cadence): a context menu reopens often and the cap fires on every open
+  // once a config out-registers the slots.
+  std::chrono::steady_clock::time_point menu_truncate_warn_{};
   RuleRegistry rules_;
   MemoryGuard memory_;
   ConfigStore config_;

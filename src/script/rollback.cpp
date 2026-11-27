@@ -45,6 +45,7 @@ Snapshot take_snapshot(ScriptEngine &engine) {
   s.slots = engine.slots().snapshot();
   s.actions = engine.actions().snapshot();
   s.action_generation = engine.actions().generation();
+  s.menus = engine.menus().snapshot();
   s.rules = engine.rules().snapshot();
   s.config = engine.config().snapshot();
   if (ModeManager *modes = engine.mode_manager()) {
@@ -129,6 +130,7 @@ std::string restore_snapshot(ScriptEngine &engine, const Snapshot &s,
   if (s.action_generation != engine.actions().generation())
     log_.debug("restore: action snapshot generation {} != live {}",
                s.action_generation, engine.actions().generation());
+  engine.menus().restore(s.menus);
   engine.rules().restore(s.rules);
   engine.config().restore(s.config);
   if (ModeManager *modes = engine.mode_manager()) {

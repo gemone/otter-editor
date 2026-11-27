@@ -4486,6 +4486,407 @@ TEST_CASE("file tree: list_expand/list_collapse change the visible rows") {
   CHECK(app.file_tree().visible().size() == collapsed);
 }
 
+// -- file tree context menu ---------------------------------------------------
+
+static void push_right_press(float x, float y, int clicks = 1) {
+  otter::sdl::push_mouse_button(x, y, clicks, /*down=*/true, /*mods=*/0,
+                                otter::sdl::Mouse_button::right);
+}
+
+// Injects follow-up events from a helper thread once the menu card is live
+// AND one frame has landed: run()'s drain handles every pre-pushed event
+// BEFORE the first draw, so a follow-up pushed before run() would drain
+// with popup_rect_ still empty and the row-hit path (popup_row_at) would
+// never execute — the gap the first round's tests missed. The thread polls
+// the live card (a size_t sample the main loop reads while parked in
+// sdl::wait), sleeps past the end-of-iteration draw, runs `inject`, then
+// quits the loop. SDL_PushEvent is thread-safe (keep_offering_forget
+// precedent).
+template <class F> class After_menu_frame {
+public:
+  After_menu_frame(App &app, F inject)
+      : thread_([&app, inject = std::move(inject)] {
+          const auto deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds(5);
+          while (app.popup_count() == 0 &&
+                 std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          if (app.popup_count() == 0) {
+            // Never opened: quit anyway so run() returns and the
+            // main-thread CHECKs report the miss (no hang).
+            otter::sdl::push_quit();
+            return;
+          }
+          // Past iteration 1's end-of-drain draw: popup_rect_ is armed.
+          std::this_thread::sleep_for(std::chrono::milliseconds(80));
+          inject();
+          otter::sdl::push_quit();
+        }) {}
+  ~After_menu_frame() { thread_.join(); }
+  After_menu_frame(const After_menu_frame &) = delete;
+  After_menu_frame &operator=(const After_menu_frame &) = delete;
+
+private:
+  std::thread thread_;
+};
+
+// The suite's headless env sets OTTER_NO_PLUGIN, so the built-in
+// filetree_menu.lua never loads here; every menu case registers the rows it
+// asserts against (the same registration path the built-in uses).
+static void register_menu_rows(App &app) {
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.filetree.action("Open", function(info)
+      return otter.filetree.open(info.path)
+    end, {["for"] = "dir"})
+    otter.filetree.action("Mark", function(info)
+      CAPTURE = info.path
+    end, {["for"] = "any"})
+  )lua");
+}
+
+TEST_CASE("file tree: right-click opens the context menu at the pointer") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu");
+  tree.dir("sub");
+  tree.file("sub/inner.txt", "i");
+  tree.file("alpha.txt", "a");
+  tree.file("beta.lua", "x=1");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+
+  // Right-press row 0 = "sub" (dirs first). The card anchors at the pointer
+  // captured at open (not the configured message anchor) and carries the
+  // row's name.
+  push_right_press(5.0f, 2.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_modal_active());
+  CHECK(app.popup_front_anchor() == otter::app::Popup_anchor::pointer);
+  CHECK(app.popup_front_title() == "sub");
+  // The registered rows: Open (dir) + Mark (any); nothing else matches.
+  CHECK(app.popup_action_count() == 2);
+
+  // Run slot 0 ("Open"): the directory toggles (visible rows grow by one).
+  const std::size_t before = app.file_tree().visible().size();
+  app.popup_run_action(0);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.file_tree().visible().size() == before + 1);
+}
+
+TEST_CASE(
+    "file tree: Esc dismisses the context menu; a right release is a no-op") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu2");
+  tree.dir("sub");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+
+  // Esc dismisses the card (the popup state owns the keyboard).
+  push_right_press(5.0f, 2.0f);
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+}
+
+// The card from a right press survives its own release: the release is
+// dropped before the gesture layer (no <mouse-right-up> exists).
+TEST_CASE("file tree: the right release never closes the menu") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu2b");
+  tree.dir("sub");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  push_right_press(5.0f, 2.0f);
+  otter::sdl::push_mouse_button(5.0f, 2.0f, 1, /*down=*/false, /*mods=*/0,
+                                otter::sdl::Mouse_button::right);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 1);
+}
+
+// A clicks=2 right press still opens exactly one card (clicks are a left
+// gesture concept).
+TEST_CASE("file tree: a double right press still opens one card") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu2c");
+  tree.dir("sub");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  push_right_press(5.0f, 2.0f, /*clicks=*/2);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 1);
+}
+
+TEST_CASE("file tree: clicking away dismisses the menu without fall-through") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu3");
+  tree.dir("sub");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  push_right_press(5.0f, 2.0f);
+  otter::sdl::push_mouse_button(600.0f, 300.0f); // left press in the editor
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+  // The dismissal press never fell through to the body: the caret stays.
+  CHECK(app.editor().cursor().line() == 0);
+  CHECK(app.editor().cursor().char_col() == 0);
+}
+
+TEST_CASE("file tree: <mouse-right> rebinds like every panel row") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu4");
+  tree.dir("sub");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  // otter.panel.bind overrides the default row: the bare press now walks
+  // the list and the chord'd variant takes the menu binding.
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.panel.bind("files", {
+      ["<mouse-right>"] = "list_next",
+      ["ctrl-<mouse-right>"] = "filetree_menu",
+    })
+  )lua");
+  // Bare right-press runs list_next: the tree starts on row 0 ("sub"), so
+  // the step walks to row 1 ("alpha.txt"); no card opens.
+  REQUIRE(app.file_tree().select_path(tree / "sub"));
+  otter::sdl::push_mouse_button(5.0f, 2.0f, 1, true, 0,
+                                otter::sdl::Mouse_button::right);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+  REQUIRE(app.file_tree().selected_index().has_value());
+  CHECK(*app.file_tree().selected_index() == 1);
+}
+
+// The ctrl- chord rides the same rebind: it still opens the menu (the
+// rebind took both rows).
+TEST_CASE("file tree: ctrl-<mouse-right> still opens the menu") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu4b");
+  tree.dir("sub");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.panel.bind("files", {
+      ["<mouse-right>"] = "list_next",
+      ["ctrl-<mouse-right>"] = "filetree_menu",
+    })
+  )lua");
+  otter::sdl::push_mouse_button(5.0f, 2.0f, /*clicks=*/1, /*down=*/true,
+                                otter::key::mod_ctrl,
+                                otter::sdl::Mouse_button::right);
+  otter::sdl::push_quit(); // the chord dies while the card owns the keyboard
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "sub");
+}
+
+// The blocker's pin: the card anchors at the pointer CAPTURED at open — a
+// pointer move after open must not move the card. The click targets the
+// row rect the card was DRAWN at (computed from the anchor point + the
+// backend's line height); with the live-pointer anchor the motion would
+// re-anchor the card and the click would land above the moved band and
+// dismiss instead of running the row.
+TEST_CASE("file tree: the menu stays anchored after a pointer move") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu5");
+  tree.dir("sub");
+  tree.file("sub/inner.txt", "i");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  push_right_press(5.0f, 2.0f);
+  After_menu_frame frame(app, [&] {
+    // The backend lives once run() started: compute the drawn band here
+    // (the clamped anchor (5, 2 → kOverlayTop 12): title at +6, one body
+    // line, rows at +12+2*line_h).
+    const float h = app.line_height();
+    if (h <= 0.0f)
+      return;
+    const float row0_y = 24.0f + 2.0f * h + h / 2.0f;
+    otter::sdl::push_mouse_motion(5.0f, 60.0f); // the cursor, not the card
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    otter::sdl::push_mouse_button(100.0f, row0_y); // the recorded row rect
+  });
+  REQUIRE(app.run() == 0);
+  // The row ran where the card was drawn: "Open" toggled the directory
+  // (the collapsed tree lists sub + alpha.txt; expanding sub adds its child).
+  CHECK(app.popup_count() == 0);
+  CHECK(app.file_tree().visible().size() == 3);
+}
+
+// The row-hit path needs a drawn frame: the click lands inside the drawn
+// card, popup_row_at executes and runs the hit row (the frame-between
+// pattern the first round's tests lacked).
+TEST_CASE("file tree: a frame between open and click runs the hit row") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu6");
+  tree.dir("sub");
+  tree.file("sub/inner.txt", "i");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  push_right_press(5.0f, 2.0f);
+  After_menu_frame frame(app, [&] {
+    // The backend lives once run() started: compute the drawn row here.
+    const float h = app.line_height();
+    if (h <= 0.0f)
+      return;
+    const float row0_y = 24.0f + 2.0f * h + h / 2.0f; // row 0, as drawn
+    otter::sdl::push_mouse_button(100.0f, row0_y);
+  });
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.file_tree().visible().size() == 3); // "Open" ran
+}
+
+// The dismissal pins (title-band press and the second right press): a press
+// on the card above the rows dismisses without running anything, and a
+// right press while the menu is live dismisses WITHOUT reopening (the
+// context-menu convention; the same consuming press can never reopen).
+TEST_CASE("file tree: title-band and repeat-right presses dismiss") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu7");
+  tree.dir("sub");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  sol::state_view view(app.script()->lua_state()->raw());
+  push_right_press(5.0f, 2.0f);
+  After_menu_frame frame(app, [&] {
+    // (1) A left press on the title band: above the rows — dismisses,
+    // nothing runs.
+    otter::sdl::push_mouse_button(100.0f, 16.0f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    // (2) The same right press that just dismissed reopens (the menu is a
+    // press gesture: open again on the tree row).
+    push_right_press(5.0f, 2.0f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    // (3) A second right press while the menu is live dismisses WITHOUT
+    // reopening (Gap A: the consuming press returns before the focus move
+    // and the dispatch).
+    push_right_press(600.0f, 300.0f);
+  });
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+  // No row ever ran: the tree is unchanged and "Mark" never captured.
+  CHECK(app.file_tree().visible().size() == 2);
+  CHECK_FALSE(view["CAPTURE"].valid()); // "Mark" never ran
+}
+
+// The wrong-target pin (MAJOR 1): a right press over the EDITOR while the
+// tree is focused focuses the editor (the shared press-to-focus move) and
+// <mouse-right> reaches the editor's key layer — no menu can open from a
+// stale tree focus, and filetree_menu's panel hit test would refuse anyway.
+TEST_CASE("file tree: a right press over the editor focuses the editor") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu8");
+  tree.dir("sub");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  sol::state_view view(app.script()->lua_state()->raw());
+  push_right_press(600.0f, 100.0f); // over the editor (tree spans x < 256)
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.popup_count() == 0);
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+  CHECK_FALSE(view["CAPTURE"].valid()); // "Mark" never ran
+}
+
+// The edge clamp (MINOR 8's pointer-clamp pin): a right press near the
+// bottom of the content band opens the card clamped INSIDE the band — the
+// click at the clamped card's row rect runs the row (an unclamped card
+// would sit past the status bar and the click would miss).
+TEST_CASE("file tree: the menu clamps inside the band near the screen edge") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu9");
+  // Enough rows that the bottom-edge press (y=690) sits ON a drawn row:
+  // zero-padded names keep the case-insensitive sort contiguous.
+  for (int i = 0; i < 45; ++i) {
+    const std::string name = "w" + (i < 10 ? std::string("0") : std::string()) +
+                             std::to_string(i) + ".txt";
+    tree.file(name, "x");
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+  // The last FULLY drawn row's band ends at 31*h = 682 (the 32nd row is
+  // the blank partial strip), so press at y=675: row 30, near the bottom.
+  push_right_press(5.0f, 675.0f);
+  After_menu_frame frame(app, [&] {
+    // The backend lives once run() started: compute the clamped geometry
+    // here (panel_h = 5*line_h + 14: one body line + 2 modal rows + 1
+    // action; the clamp keeps the card top at status_top - panel_h - 4).
+    const float h = app.line_height();
+    if (h <= 0.0f)
+      return;
+    // clamped_y = 678 - 4h (status_top 696 - panel_h - 4); band_top adds
+    // the 12px pad + the title/body lines (2h); row 0 is one half-line in.
+    const float row0_y = 678.0f - 4.0f * h + 12.0f + 2.0f * h + h / 2.0f;
+    otter::sdl::push_mouse_button(100.0f, row0_y);
+  });
+  REQUIRE(app.run() == 0);
+  // The clamped card's row 0 ran "Mark" on the pressed row: the captured
+  // path names the row under the ORIGINAL press (w30 at h=22).
+  CHECK(app.popup_count() == 0);
+  sol::state_view view(app.script()->lua_state()->raw());
+  REQUIRE(view["CAPTURE"].valid());
+  const std::string captured = view["CAPTURE"].get<std::string>();
+  const int pressed = static_cast<int>(675.0f / app.line_height());
+  CHECK(captured.ends_with("w" + std::to_string(pressed) + ".txt"));
+  CHECK(app.file_tree().visible().size() == 45); // nothing toggled
+}
+
 // The drawn-output check (output_view_test precedent): width == byte
 // length, and the backend captures what draw_text paints so the slot
 // answer can be read straight off the rendered frame.

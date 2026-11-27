@@ -160,7 +160,10 @@ Action_window popup_action_window(std::span<const Popup_action> actions,
                                   std::size_t selected);
 
 // Where a floating card anchors inside the content band. Nine anchors; the
-// default (top-center) reproduces the pre-configuration geometry.
+// default (top-center) reproduces the pre-configuration geometry. `pointer`
+// is the internal tenth: the drawer clamps the card around the stashed
+// pointer (the context menu); otter.message.configure keeps its nine
+// parseable names, so a config can never ask for it.
 enum class Popup_anchor {
   top_left,
   top_center,
@@ -171,6 +174,7 @@ enum class Popup_anchor {
   bottom_left,
   bottom_center,
   bottom_right,
+  pointer,
 };
 // The API/Lua spelling ("top-left", "center", "bottom-right", ...).
 std::optional<Popup_anchor> parse_popup_anchor(std::string_view name);
@@ -999,6 +1003,11 @@ public:
   void open_action_popup(std::string title, std::string body,
                          std::vector<Popup_action> actions,
                          Severity severity = Severity::info);
+  // The file-tree context menu: an action card anchored at the stashed
+  // pointer that dismisses on any press away from its rows. Title is the
+  // pressed row's name; body stays empty. Modal (the popup state owns the
+  // keyboard: Esc dismisses, up/down/1-9 run rows).
+  void open_context_menu(std::string title, std::vector<Popup_action> actions);
   // Run slot `index` (0-based) of the live card's actions. Out of range (or
   // no live action) is a no-op: the card stays.
   void popup_run_action(std::size_t index);
@@ -1029,6 +1038,25 @@ public:
   // anchor when no card is up).
   Popup_anchor popup_front_anchor() const {
     return popups_.empty() ? popup_anchor_ : popups_.front().anchor;
+  }
+  // Test seam: the live card's title ("" when none).
+  const std::string &popup_front_title() const {
+    static const std::string empty;
+    return popups_.empty() ? empty : popups_.front().title;
+  }
+  // Test seam: place the stashed pointer (the press path stores it; the
+  // context-menu command reads it). Coordinates are window pixels, the
+  // same coordinates the event handler stashes.
+  void set_pointer(float x, float y) {
+    pointer_x_ = x;
+    pointer_y_ = y;
+  }
+  // Test seam: the render backend's line height — the measure every popup
+  // card row band and tree row is laid out with (0 with no backend). The
+  // context-menu tests compute the drawn row band from it instead of
+  // hardcoding a font metric.
+  float line_height() const {
+    return backend_ != nullptr ? backend_->line_height() : 0.0f;
   }
   // Give the keyboard to the front queued modal when the "popup" state is
   // not already active (the promotion is identical on every path: answer,
@@ -1134,6 +1162,17 @@ private:
   // Iterates the layout's paint-ordered list in reverse (last painted is
   // topmost), so overlapping panels resolve exactly as they render.
   ui::Panel *panel_at(float x, float y) const;
+  // The content-band panel under a press point (the band guard, the x
+  // clamp and panel_at — the prefix both press paths share), or nullptr
+  // outside the band or in a layout gap.
+  ui::Panel *hit_panel(float x, float y);
+  // The focus move a press performs before the panel under the pointer
+  // takes it (identical for left and right): the editor container gets the
+  // keyboard back; any other panel yields the echo line first and disarms
+  // the stale drag state. The per-button follow-ups (on_mouse_press for a
+  // non-editor, tab-strip/scrollbar/caret for the editor) stay at the call
+  // sites.
+  void focus_hit_panel(ui::Panel *hit);
   // Drops any in-progress scrollbar drag (off-bar press, pointer leave, and
   // the scrollbar_release command).
   void end_scrollbar_drag();
@@ -1755,6 +1794,17 @@ private:
     // This card must not supersede a live prompt/M-x/picker (async failures
     // must not kill a half-typed command line); it queues instead.
     bool defer_while_redirect = false;
+    // The context menu's dismissal rule: any press either runs the hit row
+    // (the card's own hit-test below) or dismisses the card — a press away
+    // never falls through to the surface underneath. Confirm cards leave it
+    // false and keep today's fall-through press behavior.
+    bool dismiss_on_press_away = false;
+    // The context menu's draw origin: the pointer position captured AT OPEN
+    // (open_context_menu stashes it here), NOT the live pointer — motion
+    // after open must never move the card. The drawer clamps the point into
+    // the content band; the nine configured anchors ignore the fields.
+    float anchor_x = 0.0f;
+    float anchor_y = 0.0f;
     bool default_yes = false; // Enter picks "yes"
     std::function<void()> yes;
     std::function<void()> no;
@@ -1869,6 +1919,22 @@ private:
   void run_action(const Popup &outgoing, std::size_t index);
   // The clamped highlighted row of `card` (0 for a card without actions).
   static std::size_t selected_action(const Popup &card);
+  // The context menu's press contract (both buttons route through here):
+  // true when a live dismiss_on_press_away card consumed the press — a
+  // press on one of its rows runs the row, every other press dismisses the
+  // card and stops here (no fall-through, no reopen on the same press).
+  bool consume_press_away_card(float x, float y);
+  // The absolute action index under a window point on the live card's row
+  // band (popup_rect_ plus the pure popup_action_window layout), or nullopt
+  // when the point misses the band (title, hint, away). `x` participates
+  // through the card-rect containment; within the band, only y picks the
+  // row.
+  std::optional<std::size_t> popup_row_at(float x, float y) const;
+  // A context menu's wrapped callbacks are one-shot: erase their
+  // ActionRegistry rows when the card leaves the deque, whatever closed it
+  // (run, dismiss, prune). Non-menu cards keep their rows (a message card's
+  // rows survive to be re-run).
+  void erase_menu_rows(const Popup &card);
   // Decline and drop every queued popup (a different redirect surface is
   // taking the keyboard). Each no callback runs once.
   void discard_popups();

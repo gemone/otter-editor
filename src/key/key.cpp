@@ -47,6 +47,7 @@ constexpr SpecialName kSpecials[] = {
     {"right", kRight},
     {"mouse-left", kMouseLeft},
     {"mouse-click", kMouseLeft},
+    {"mouse-right", kMouseRight},
     {"mouse-double", kMouseDouble},
     {"mouse-triple", kMouseTriple},
     {"mouse-drag", kMouseDrag},

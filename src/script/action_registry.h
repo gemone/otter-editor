@@ -44,6 +44,11 @@ public:
   enum class Outcome { ran, stale_generation, gone };
   Outcome run(std::uint64_t ref);
   bool alive(std::uint64_t ref) const;
+  // Drop one row: the context menu's wrapped callbacks are one-shot (each
+  // right-click rebuilds the card), so they must not stay live after the
+  // card leaves. Same generation gate as alive(): a stale or unknown ref
+  // erases nothing.
+  void erase(std::uint64_t ref);
   std::uint64_t generation_of(std::uint64_t ref) const { return ref >> 32; }
 
   std::uint64_t generation() const { return generation_; }

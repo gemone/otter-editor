@@ -1929,6 +1929,11 @@ TEST_CASE("default_keys.lua arms the panel key layers") {
   CHECK(files->key_layer()->lookup(otter::test::seq_of("j")).has_value());
   CHECK(files->key_layer()->lookup(otter::test::seq_of("<ret>")).has_value());
   CHECK(files->key_layer()->lookup(otter::test::seq_of("a")).has_value());
+  // The context-menu gesture (item 8's Lua-side pin: default_keys.lua is
+  // the mirror of the C++ bind_default_keys row).
+  CHECK(files->key_layer()
+            ->lookup(otter::test::seq_of("<mouse-right>"))
+            .has_value());
   auto *output = app.focus_manager().find("output");
   REQUIRE(output != nullptr);
   REQUIRE(output->key_layer() != nullptr);

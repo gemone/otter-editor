@@ -335,6 +335,13 @@ constexpr render::Color kMessage_error{235, 120, 110, 255};
 constexpr float kOverlayWidth = 560.0f;
 constexpr float kOverlayTop = 12.0f;
 constexpr float kOverlayPad = 12.0f;
+// The action band's fixed top pad inside the card (title inset + the gap
+// under the hairline + the first row's inset): the same 12.0f draw_popup
+// lays the band out with, so the hit-test cannot drift from the drawer.
+// The hit-test band offset (popup_row_at) must equal the draw offsets —
+// title at +6, body at title+line_h+4, rows at body+rows*line_h+2 — so
+// the band and the drawn rows cannot drift apart. Sum the draw constants.
+constexpr float kPopupBandPad = 6.0f + 4.0f + 2.0f;
 
 // The status line's "working" notice for the n/N window sweep (progress is
 // appended where the sweep reports a percentage).
@@ -2632,6 +2639,8 @@ void App::dismiss_top_popup() {
   popups_.pop_front();
   if (outgoing.no)
     outgoing.no();
+  // The menu's one-shot rows go with the card (see erase_menu_rows).
+  erase_menu_rows(outgoing);
   // The state is already gone on this path (Esc, C-g, a focus click): the
   // next queued card must take the keyboard, or the remaining popups would
   // draw without any way to answer them and freeze the toast countdown.
@@ -2673,6 +2682,8 @@ void App::popup_dismiss(bool accepted) {
   } else if (outgoing.no) {
     outgoing.no();
   }
+  // The menu's one-shot rows go with the card (see erase_menu_rows).
+  erase_menu_rows(outgoing);
   // A queued modal becomes live: the front is the only card to show/key now.
   promote_queued_popup();
 }
@@ -2686,6 +2697,10 @@ void App::popup_run_action(std::size_t index) {
   promote_queued_popup();
   // Exactly once: the card is out of the deque before its callback runs.
   run_action(outgoing, index);
+  // The menu's one-shot rows go with the card — AFTER the run (the run must
+  // still resolve its own ref), unlike the dismiss paths where the erase
+  // lands right after the pop.
+  erase_menu_rows(outgoing);
 }
 
 void App::run_action(const Popup &outgoing, std::size_t index) {
@@ -2707,6 +2722,87 @@ void App::run_action(const Popup &outgoing, std::size_t index) {
   }
   if (action.run)
     action.run();
+}
+
+// The body rows a card draws: the newline split count clipped to what fits
+// above the status bar (draw_popup's cap — the same 14px chrome rows and
+// extra_rows math). popup_row_at mirrors the SAME clip: without it a long
+// body would place the band at a different line than the drawer.
+std::size_t popup_drawn_body_lines(std::size_t split_lines, bool modal,
+                                   const Action_window &window, float line_h,
+                                   float status_top) {
+  const float extra_rows =
+      (modal ? 2.0f : 1.0f) + static_cast<float>(window.rows.size());
+  const float max_h = std::max(0.0f, status_top - kOverlayTop) - 14.0f;
+  const auto max_rows =
+      static_cast<std::size_t>(std::max(1.0f, max_h / line_h - extra_rows));
+  return std::min(split_lines, max_rows);
+}
+
+std::optional<std::size_t> App::popup_row_at(float x, float y) const {
+  if (popups_.empty() || !popup_rect_.contains(x, y))
+    return std::nullopt;
+  const Popup &card = popups_.front();
+  if (card.actions.empty())
+    return std::nullopt;
+  // The drawer's geometry: the title row sits at +6px, the body starts one
+  // line lower plus a 4px gap, and the action rows begin 2px below the
+  // body's last line (draw_popup). line_height is the render backend's
+  // measure — the same value the card was laid out with. kPopupBandPad is
+  // the 6+4+2 sum the drawer uses, and the body row count goes through the
+  // SHARED clip helper, so a clipped body cannot shift the band.
+  const float line_h = backend_ != nullptr ? backend_->line_height() : 0.0f;
+  if (line_h <= 0.0f)
+    return std::nullopt;
+  // The body's drawn rows: the same split (an empty body reserves one row)
+  // and the same clip the drawer applies.
+  std::size_t split_lines = 1;
+  for (const char c : card.body)
+    if (c == '\n')
+      ++split_lines;
+  const Action_window window =
+      popup_action_window(card.actions, card.action_selected);
+  const float band_top =
+      popup_rect_.y + kPopupBandPad +
+      static_cast<float>(1 + popup_drawn_body_lines(split_lines, card.modal,
+                                                    window, line_h,
+                                                    layout_.status_top)) *
+          line_h;
+  const float offset = y - band_top;
+  if (offset < 0.0f)
+    return std::nullopt;
+  std::size_t row = static_cast<std::size_t>(offset / line_h);
+  // Map the drawn row to its absolute slot: the "↑ more" indicator (when
+  // shown) occupies drawn row 0, then [scroll, scroll+visible) follows.
+  if (window.more_above && row == 0)
+    return std::nullopt;
+  if (window.more_above)
+    --row;
+  if (row >= window.visible)
+    return std::nullopt; // "↓ more" indicator, hint row, or past the band
+  return window.scroll + row;
+}
+
+bool App::consume_press_away_card(float x, float y) {
+  if (popups_.empty() || !popups_.front().dismiss_on_press_away)
+    return false; // no live context menu: nothing consumes the press here
+  if (const std::optional<std::size_t> row = popup_row_at(x, y)) {
+    popup_run_action(*row);
+    return true;
+  }
+  // A press away (or on the title/hint band): dismiss, and stop here so the
+  // same press can never reopen the menu.
+  popup_dismiss(false);
+  return true;
+}
+
+void App::erase_menu_rows(const Popup &card) {
+  if (!card.dismiss_on_press_away || script_ == nullptr)
+    return; // only a context menu's rows are one-shot
+  script::ActionRegistry &registry = script_->actions();
+  for (const Popup_action &action : card.actions)
+    if (action.lua_ref != 0)
+      registry.erase(action.lua_ref);
 }
 
 void App::prune_script_actions(bool announce) {
@@ -2741,9 +2837,18 @@ void App::prune_script_actions(bool announce) {
 
   // The front leaves through take_front_popup() so the "popup" state exits
   // exactly as popup_dismiss does (its on_exit must not decline twice).
-  if (!popups_.empty() && drop(popups_.front()))
-    (void)take_front_popup();
-  std::erase_if(popups_, drop);
+  if (!popups_.empty() && drop(popups_.front())) {
+    Popup outgoing = take_front_popup();
+    // The dropped card's one-shot rows go with it (the erase validates the
+    // ref, so a ref this very prune already reported stale erases nothing).
+    erase_menu_rows(outgoing);
+  }
+  std::erase_if(popups_, [&](const Popup &card) {
+    const bool gone = drop(card);
+    if (gone)
+      erase_menu_rows(card);
+    return gone;
+  });
 
   // At most one message per reason; the centre's dedup collapses repeats.
   // A detection probe is quiet: its file body runs but always rolls back.
@@ -2889,6 +2994,27 @@ void App::open_action_popup(std::string title, std::string body,
   // per frame from the highlighted row (action_selected moves).
   if (popup.actions.empty())
     popup.hint = popup_confirm_hint(popup.default_yes);
+  open_popup(std::move(popup));
+}
+
+void App::open_context_menu(std::string title,
+                            std::vector<Popup_action> actions) {
+  if (actions.empty())
+    return;
+  Popup popup = make_card(std::move(title), /*body=*/std::string{},
+                          Severity::info, /*modal=*/true);
+  // The context menu draws at the pointer CAPTURED NOW — the anchor goes on
+  // the card, so motion after open never moves it (the drawer reads
+  // anchor_x/anchor_y, not the live pointer). Otherwise identical to an
+  // action card (modal, Enter runs the highlighted row, defer-while-redirect,
+  // dismisses on any press away from its rows).
+  popup.anchor = Popup_anchor::pointer;
+  popup.anchor_x = pointer_x_;
+  popup.anchor_y = pointer_y_;
+  popup.dismiss_on_press_away = true;
+  popup.default_yes = true;
+  popup.defer_while_redirect = true;
+  popup.actions = std::move(actions);
   open_popup(std::move(popup));
 }
 
@@ -6533,19 +6659,35 @@ void App::draw_popup(float line_h) {
   // status bar (a long body is clipped, not spilled over the editor). A
   // modal card also reserves its action rows and hint row; a non-modal one
   // does not. The action window is derived per frame: the highlight moves.
+  // The cap goes through the shared clip helper (popup_row_at mirrors the
+  // identical computation).
   const Action_window window =
       popup_action_window(popup.actions, popup.action_selected);
-  const float action_rows = static_cast<float>(window.rows.size());
-  const float extra_rows = (popup.modal ? 2.0f : 1.0f) + action_rows;
-  const float max_h = std::max(0.0f, layout_.status_top - kOverlayTop) - 14.0f;
-  const auto max_rows =
-      static_cast<std::size_t>(std::max(1.0f, max_h / line_h - extra_rows));
+  const float extra_rows =
+      (popup.modal ? 2.0f : 1.0f) + static_cast<float>(window.rows.size());
+  const auto max_rows = static_cast<std::size_t>(popup_drawn_body_lines(
+      body.size(), popup.modal, window, line_h, layout_.status_top));
   if (body.size() > max_rows)
     body.resize(max_rows);
   const float panel_h =
       (static_cast<float>(body.size()) + extra_rows) * line_h + 14.0f;
-  const Popup_origin origin = popup_origin_at(
-      popup.anchor, win_w, layout_.status_top, panel_w, panel_h);
+  // The pointer anchor draws around the CAPTURED anchor (the context menu's
+  // anchor_x/anchor_y — the pointer at open; motion since never moves the
+  // card): clamp the card inside the content band like popup_origin_at
+  // does, so a right-click near an edge keeps the card fully visible. The
+  // pure helper is untouched (its signature has no pointer), so the nine
+  // configured anchors keep their pinned geometry.
+  Popup_origin origin;
+  if (popup.anchor == Popup_anchor::pointer) {
+    origin.x = std::clamp(popup.anchor_x, kMargin,
+                          std::max(kMargin, win_w - panel_w - kMargin));
+    origin.y =
+        std::clamp(popup.anchor_y, kOverlayTop,
+                   std::max(kOverlayTop, layout_.status_top - panel_h - 4.0f));
+  } else {
+    origin = popup_origin_at(popup.anchor, win_w, layout_.status_top, panel_w,
+                             panel_h);
+  }
   const float panel_x = origin.x;
   const float panel_y = origin.y;
   const float text_x = panel_x + kOverlayPad;
@@ -6813,6 +6955,12 @@ void App::handle_event(const sdl::Event &event) {
     pointer_x_ = event.mouse_x;
     pointer_y_ = event.mouse_y;
     if (!event.mouse_down) {
+      // Right release: no key and no drag state touch — the menu opened on
+      // the press, and the release must neither close it nor end a left
+      // drag the right button never owned (it branches BEFORE the block
+      // drag's commit point).
+      if (event.mouse_button == sdl::Mouse_button::right)
+        return;
       // The release is the block drag's commit point; it ends the drag
       // whatever surface the pointer is over (a panel taking the keyboard
       // below must not strand an armed drag). The keymap's <mouse-release>
@@ -6835,6 +6983,35 @@ void App::handle_event(const sdl::Event &event) {
       dispatch_key(key::Key{key::kMouseRelease, key::mod_none});
       return;
     }
+    // Right press: the context-menu gesture. A live context menu consumes
+    // the press first (a row runs, away dismisses); otherwise the press
+    // moves focus to the panel UNDER THE POINTER (the editor included — the
+    // shared focus_hit_panel move, so <mouse-right> always reaches the key
+    // layer of the surface the user aimed at, never a stale focused panel)
+    // and dispatches the pseudo-key. The per-button differences stay: no
+    // caret mapping, no drag arming, no scrollbar/tab-strip hit tests, and
+    // a seam press is consumed silently (resize is a left-drag affair).
+    if (event.mouse_button == sdl::Mouse_button::right) {
+      if (consume_press_away_card(event.mouse_x, event.mouse_y))
+        return;
+      if (event.mouse_y < 0.0f || event.mouse_y >= layout_.status_top)
+        return;
+      if (ui::Layout_node::Seam_hit seam;
+          panel_layout_.seam_at(layout_bounds_, visible_panels(), event.mouse_x,
+                                event.mouse_y, 3.0f, seam))
+        return;
+      ui::Panel *hit = hit_panel(event.mouse_x, event.mouse_y);
+      if (hit == nullptr)
+        return; // layout gap: nothing to focus, nothing to dispatch
+      focus_hit_panel(hit);
+      dispatch_key(key::Key{key::kMouseRight, event.key_mods});
+      return;
+    }
+    // The left press consumes a live context menu too (run a row, or click
+    // away to dismiss) — before the drag-arming machinery, so the dismissal
+    // press never starts a gesture.
+    if (consume_press_away_card(event.mouse_x, event.mouse_y))
+      return;
     // Record the press's shift intent up front: some presses are consumed
     // before on_click (popup, toast, status bar, a non-editor panel), yet a
     // drag that follows still has to know whether it extends or starts over.
@@ -6900,14 +7077,8 @@ void App::handle_event(const sdl::Event &event) {
       // to focus and no caret to move.
       return;
     }
+    focus_hit_panel(hit);
     if (hit != editor_container_) {
-      if (echo_active())
-        switch_state_back();
-      focus_manager_.set_focus(hit->id());
-      end_scrollbar_drag();
-      // Same staleness guard as the seam press above: the preview drops
-      // uncommitted when another surface takes the press.
-      end_block_drag(false);
       // The focused panel now owns the press: hand it RECT-LOCAL coordinates
       // so it can hit-test its own rows without knowing where it sits. The
       // file tree selects the row first and activates it (single click).
@@ -6918,9 +7089,9 @@ void App::handle_event(const sdl::Event &event) {
                                               event.mouse_y - hit->rect().y));
       return;
     }
-    // A press in the editor hands the keyboard back and continues below
-    // (scrollbar, byte mapping, pseudo-key dispatch).
-    focus_manager_.set_focus(editor_container_->id());
+    // A press in the editor continues below (tab strip, scrollbars, byte
+    // mapping, pseudo-key dispatch); focus_hit_panel already handed the
+    // keyboard back.
 
     // The tab strip owns the panel's top kTabBarHeight px; hit-test it
     // before the scrollbars and the caret mapping so a click on chrome
@@ -7260,6 +7431,30 @@ ui::Panel *App::panel_at(float x, float y) const {
   return nullptr;
 }
 
+ui::Panel *App::hit_panel(float x, float y) {
+  if (y < 0.0f || y >= layout_.status_top)
+    return nullptr; // outside the content band: no panel owns the point
+  const float hit_x =
+      std::clamp(x, 0.0f, static_cast<float>(window_->size().first) - 1.0f);
+  return panel_at(hit_x, y);
+}
+
+void App::focus_hit_panel(ui::Panel *hit) {
+  if (hit == editor_container_) {
+    // A press in the editor hands the keyboard back and lets the caller
+    // continue (scrollbar, byte mapping, pseudo-key dispatch).
+    focus_manager_.set_focus(editor_container_->id());
+    return;
+  }
+  if (echo_active())
+    switch_state_back();
+  focus_manager_.set_focus(hit->id());
+  end_scrollbar_drag();
+  // Same staleness guard as the seam press: the preview drops uncommitted
+  // when another surface takes the press.
+  end_block_drag(false);
+}
+
 void App::end_scrollbar_drag() {
   dragging_axis_ = ui::Scroll_axis::none;
   editor_view_->scrollbar_release();
@@ -7554,6 +7749,49 @@ void App::setup_keymap() {
                 block_anchor_col_ = editor::column_at_byte(
                     text, std::min(col_byte, text.size()), tab);
               });
+  add_command(
+      "filetree_menu", "Open the context menu for the row under the pointer",
+      "mouse", [this] {
+        if (script_ == nullptr)
+          return; // no engine, no menu (built-ins may be absent)
+        auto *panel = focused_file_tree();
+        if (panel == nullptr)
+          return; // the menu is a panel-layer gesture
+        ui::Panel *slot = focus_manager_.focus();
+        if (slot == nullptr)
+          return;
+        // The pointer must be inside the file-tree panel's rect (the panel
+        // hit test, not pointer_y_ alone): a stale by-name invocation with
+        // the pointer over the editor — or anywhere else — is a silent
+        // no-op, and a menu can never open for a row the pointer is not over.
+        ui::Panel *hit = hit_panel(pointer_x_, pointer_y_);
+        if (hit == nullptr || hit != slot)
+          return;
+        // The row under the captured pointer (the press put it there); a
+        // blank strip is a silent no-op.
+        const float local_y = pointer_y_ - slot->rect().y;
+        const auto row = panel->row_under(local_y);
+        if (!row)
+          return;
+        const file::TreeNode &node = *file_tree().visible()[*row];
+        // Depth reuses the view's own depth_at (the render pass's shared
+        // computation, not a re-derived copy); the card build (info table,
+        // filtering, the ActionRegistry wrapping, the truncation warning)
+        // lives in script/ (ScriptEngine::build_menu) beside the registries.
+        const script::Menu_build build = script_->build_menu(
+            script::Menu_row{node.path, node.name, node.is_dir, node.is_symlink,
+                             node.expanded, panel->depth_at(*row)},
+            kPopupActionSlots);
+        std::vector<Popup_action> card;
+        card.reserve(build.rows.size());
+        for (const script::Menu_action &menu : build.rows) {
+          Popup_action row_action;
+          row_action.label = menu.label;
+          row_action.lua_ref = menu.ref;
+          card.push_back(std::move(row_action));
+        }
+        open_context_menu(node.name, std::move(card));
+      });
   add_command("switch_back", "Return to the previous mode", "app",
               [this] { switch_state_back(); });
   // -- panel focus ------------------------------------------------------------

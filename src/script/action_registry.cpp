@@ -56,6 +56,12 @@ bool ActionRegistry::alive(std::uint64_t ref) const {
   return found != rows_.end() && found->second.generation == generation_;
 }
 
+void ActionRegistry::erase(std::uint64_t ref) {
+  if (ref == 0 || generation_of(ref) != generation_)
+    return; // stale or unknown: the reload's clear() owns those rows
+  rows_.erase(id_of(ref));
+}
+
 void ActionRegistry::next_generation() { ++generation_; }
 
 void ActionRegistry::warn_limited(std::string_view detail) {

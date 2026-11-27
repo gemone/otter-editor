@@ -3,6 +3,7 @@
 #include "app/app.h"
 #include "document/property.h"
 #include "script/api_bindings.h"
+#include "script/binding_support.h"
 #include "script/doc_usertype.h"
 #include "script/language_bindings.h"
 #include "script/loader.h"
@@ -453,6 +454,74 @@ void ScriptEngine::set_focused_doc(document::Document *doc) {
     modes_->set_focused_doc(doc);
 }
 
+Menu_build ScriptEngine::build_menu(const Menu_row &row,
+                                    const std::size_t max_rows) {
+  Menu_build out;
+  if (lua_ == nullptr)
+    return out; // never built: no state, no card
+  sol::state_view view(lua_->sol());
+  sol::table info = view.create_table();
+  // The u8string hop keeps multi-byte names intact (the binding_support
+  // path_to_utf8 contract): the path AND its extension go through it — a
+  // raw .string() can throw or mangle on Windows code pages.
+  info["path"] = path_to_utf8(row.path).value_or(std::string{});
+  info["name"] = row.name;
+  info["is_dir"] = row.is_dir;
+  info["is_symlink"] = row.is_symlink;
+  info["expanded"] = row.expanded;
+  info["depth"] = row.depth;
+  // The extension token the filter compares: utf8-aware, dot stripped.
+  std::string ext = path_to_utf8(row.path.extension()).value_or(std::string{});
+  if (!ext.empty() && ext.front() == '.')
+    ext.erase(0, 1);
+  // One row per matching registration, in registration order: each
+  // callback is re-wrapped with THIS row's info table and stored through
+  // the same generation-tagged registry the message.post cards use.
+  for (const MenuRegistry::Row &menu : menus_.rows()) {
+    if (!MenuRegistry::matches(menu, row.is_dir, ext))
+      continue;
+    if (out.rows.size() == max_rows) {
+      out.truncated = true;
+      break;
+    }
+    sol::protected_function fn = menu.fn;
+    sol::object info_obj = info;
+    // sol2 v3.5 has no anonymous-function factory: the closure is built
+    // through a scratch table (set_function), then extracted as a
+    // reference-backed function — the scratch table itself is garbage
+    // once the reference lands in the generation-tagged registry below.
+    sol::table scratch = view.create_table();
+    scratch.set_function("run", [fn, info_obj]() -> void {
+      sol::protected_function_result result = fn(info_obj);
+      // An inner error re-throws as a Lua error so the ActionRegistry's
+      // protected call reports it (the card already closed: popup_run_action
+      // pops before running, so the report lands after the card is gone).
+      if (!result.valid()) {
+        const sol::error e = result;
+        throw sol::error(e.what());
+      }
+    });
+    Menu_action action;
+    action.label = menu.name;
+    action.ref = actions_.add(
+        menu.name, /*key=*/"",
+        sol::protected_function(scratch.get<sol::function>("run")));
+    out.rows.push_back(std::move(action));
+  }
+  if (out.truncated) {
+    // At most one line per second (the ActionRegistry warn_limited
+    // cadence): a context menu reopens often.
+    const auto now = std::chrono::steady_clock::now();
+    if (menu_truncate_warn_ == std::chrono::steady_clock::time_point{} ||
+        now - menu_truncate_warn_ >= std::chrono::seconds(1)) {
+      menu_truncate_warn_ = now;
+      log_.warning("filetree_menu: context actions truncated to " +
+                   std::to_string(max_rows));
+    }
+  }
+  return out;
+}
+
 void ScriptEngine::reload() {
   if (modes_ == nullptr || lua_ == nullptr)
     return; // never built: nothing to reload
@@ -467,6 +536,7 @@ void ScriptEngine::reload() {
   // restore_snapshot, while the state can still free these refs).
   actions_.next_generation();
   actions_.clear();
+  menus_.clear();
   rules_.clear();
   config_.clear();
   if (modes_ != nullptr)

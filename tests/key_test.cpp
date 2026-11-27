@@ -144,6 +144,12 @@ TEST_CASE("format(parse(x)) roundtrips through the canonical form") {
 TEST_CASE("mouse gestures are ordinary keymap keys") {
   CHECK(key_of("<mouse-left>").code == otter::key::kMouseLeft);
   CHECK(key_of("<mouse-click>") == key_of("<mouse-left>"));
+  CHECK(key_of("<mouse-right>").code == otter::key::kMouseRight);
+  CHECK(key_of("<mouse-right>").mods == otter::key::mod_none);
+  CHECK(otter::key::format_key(key_of("<mouse-right>")) == "<mouse-right>");
+  CHECK(otter::key::format_key(key_of("ctrl-<mouse-right>")) ==
+        "ctrl-<mouse-right>");
+  CHECK(key_of("ctrl-<mouse-right>").mods == otter::key::mod_ctrl);
   CHECK(key_of("<mouse-double>").code == otter::key::kMouseDouble);
   CHECK(key_of("<mouse-triple>").code == otter::key::kMouseTriple);
   CHECK(key_of("<mouse-drag>").code == otter::key::kMouseDrag);

@@ -322,10 +322,13 @@ bool translate(const SDL_Event &in, Event &out) {
   }
   case SDL_EVENT_MOUSE_BUTTON_DOWN:
   case SDL_EVENT_MOUSE_BUTTON_UP:
-    // Left click places the caret / extends the selection; other buttons
-    // have no action yet. Multi-window setups should check windowID.
-    if (in.button.button != SDL_BUTTON_LEFT)
+    // Left click places the caret / extends the selection; right press is
+    // the context-menu gesture. Middle/X1/X2 have no action yet and stay
+    // dropped at the seam. Multi-window setups should check windowID.
+    if (in.button.button != SDL_BUTTON_LEFT &&
+        in.button.button != SDL_BUTTON_RIGHT)
       return false;
+    out.mouse_button = static_cast<Mouse_button>(in.button.button);
     out.type = Event_type::mouse_button;
     out.mouse_down = in.button.down;
     out.mouse_clicks = in.button.clicks;
@@ -467,11 +470,11 @@ void push_wheel(float y, bool flipped) {
 }
 
 void push_mouse_button(float x, float y, int clicks, bool down,
-                       std::uint8_t mods) {
+                       std::uint8_t mods, Mouse_button button) {
   SDL_Event event;
   SDL_zero(event);
   event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
-  event.button.button = SDL_BUTTON_LEFT;
+  event.button.button = static_cast<Uint8>(button);
   event.button.clicks = static_cast<Uint8>(clicks);
   event.button.down = down;
   event.button.x = x;

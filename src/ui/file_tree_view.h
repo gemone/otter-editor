@@ -100,6 +100,19 @@ public:
   // per the confirmed design). A press past the last row changes nothing.
   bool on_mouse_press(float local_x, float local_y) override;
 
+  // The visible row under a panel-local y: the same window on_mouse_press
+  // resolves — min(visible rows, first_row_ + drawn_rows_), so a y over the
+  // blank strip below the last painted rows (or above the first) is
+  // "no row". Read-only: no selection change, no activation. The context
+  // menu reads it at the captured pointer before building the card.
+  std::optional<std::size_t> row_under(float local_y) const;
+
+  // The depth the render pass draws for visible row `row` (out of range is
+  // depth 0): the shared depth_of computation with the pass's own base —
+  // the context menu's info.depth reuses it instead of re-deriving the
+  // component arithmetic.
+  std::size_t depth_at(std::size_t row) const;
+
   void set_activate(Activate activate) { activate_ = std::move(activate); }
 
   // The filetree.render ask chain (set_activate style: inline setters, the

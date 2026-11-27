@@ -29,6 +29,8 @@ otter.panel.bind("files", {
   ["<f2>"] = "file_rename",
   c = "file_copy",
   m = "file_move",
+  -- the context menu: right-press runs the row-scoped action card
+  ["<mouse-right>"] = "filetree_menu",
 })
 
 -- -- output (the log view) -------------------------------------------------

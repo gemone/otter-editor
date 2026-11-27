@@ -81,6 +81,10 @@ inline constexpr std::uint32_t kMouseRelease = kMouseBase | 7;
 inline constexpr std::uint32_t kScrollbarVertical = kMouseBase | 8;
 inline constexpr std::uint32_t kScrollbarHorizontal = kMouseBase | 9;
 inline constexpr std::uint32_t kScrollbarDrag = kMouseBase | 10;
+// Right-button press (the context-menu gesture; chords like ctrl-<mouse-right>
+// are ordinary keymap rows). A right RELEASE is deliberately not a key: the
+// App drops it before the gesture layer, so no <mouse-right-up> exists.
+inline constexpr std::uint32_t kMouseRight = kMouseBase | 11;
 
 inline constexpr bool is_modifier_key(std::uint32_t code) {
   switch (code) {

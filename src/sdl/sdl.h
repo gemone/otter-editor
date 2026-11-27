@@ -101,6 +101,12 @@ enum class Key {
   tab,
 };
 
+// Which physical button a mouse_button event carries. The numbering mirrors
+// SDL's (left 1, middle 2, right 3), so translate() passes the raw field
+// through; only left and right survive translation today (middle/X1/X2 are
+// dropped at the sdl seam like every non-left button was before).
+enum class Mouse_button : std::uint8_t { left = 1, middle = 2, right = 3 };
+
 struct Event {
   Event_type type = Event_type::other;
   // text_input: the committed text. text_editing: the IME composition
@@ -127,6 +133,10 @@ struct Event {
   // Left-button press state and click count; mouse_button only.
   bool mouse_down = true;
   int mouse_clicks = 1; // 1 single, 2 double, 3 triple, ...
+  // Which button (Mouse_button; mouse_button events only). Left keeps every
+  // existing consumer unchanged; right survives translation for the
+  // context-menu press, middle/X1/X2 stay dropped at the seam.
+  Mouse_button mouse_button = Mouse_button::left;
   // Keyboard modifiers. On key_down they come from the event itself; on
   // mouse_button from the global modifier state (SDL button events do not
   // carry modifiers) — shift+click works either way, and alt+click adds a
@@ -156,9 +166,12 @@ void push_wheel(float y, bool flipped = false);
 // clicks simulates double/triple presses, down=false a release. `mods`
 // carries otter key::mod bits (the same layout Event::key_mods uses): the
 // real path reads the global modifier state, which a queued test event
-// cannot carry, so the seams stash them on the event (see sdl.cpp).
+// cannot carry, so the seams stash them on the event (see sdl.cpp). `button`
+// selects the physical button (left default; right feeds the context-menu
+// press).
 void push_mouse_button(float x, float y, int clicks = 1, bool down = true,
-                       std::uint8_t mods = 0);
+                       std::uint8_t mods = 0,
+                       Mouse_button button = Mouse_button::left);
 // Test seam: synthetic pointer motion while the left button is held (the
 // drag path; bare motion is dropped by translation).
 void push_mouse_motion(float x, float y);

@@ -10,6 +10,7 @@
 #include "script/action_registry.h"
 #include "script/config_store.h"
 #include "script/hook_dispatcher.h"
+#include "script/menu_registry.h"
 #include "script/mode_manager.h"
 #include "script/rule_registry.h"
 #include "script/slot_registry.h"
@@ -48,6 +49,7 @@ struct Snapshot {
   // Written for diagnostics only: the live registry owns the counter (a
   // reload bumps it; a rollback never rewrites it).
   std::uint64_t action_generation = 0;
+  MenuRegistry::Rows menus;
   // otter.message.configure's anchor at snapshot time ("" = no App).
   std::string popup_position;
   std::vector<RuleDef> rules;

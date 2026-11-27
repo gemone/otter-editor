@@ -263,6 +263,9 @@ void File_tree_view::bind_default_keys(
       {"<f2>", "file_rename"},
       {"c", "file_copy"},
       {"m", "file_move"},
+      // The context-menu gesture is an ordinary panel-layer row, so
+      // otter.panel.bind can rebind or unbind it like every other row.
+      {"<mouse-right>", "filetree_menu"},
   };
   bind_defaults(keymap_, commands, kDefaults);
 }
@@ -375,20 +378,35 @@ void File_tree_view::list_scroll_down() {
 
 bool File_tree_view::on_mouse_press(float local_x, float local_y) {
   (void)local_x; // the whole row width is the hit target
-  const auto &rows = tree_.visible();
-  // Only the full rows the last pass drew are clickable; the partial strip
-  // below them is blank, so a press there keeps the selection.
-  const std::size_t row_count = std::min(rows.size(), first_row_ + drawn_rows_);
-  const std::optional<std::size_t> row =
-      list_view::row_at(local_y, line_height_, first_row_, row_count);
+  const auto row = row_under(local_y);
   if (!row)
     return false; // below the last row: keep the selection
   // Selection follows the click before it acts (a directory toggle and a
   // file open both keep the clicked row selected).
-  tree_.select(rows[*row]->path);
+  tree_.select(tree_.visible()[*row]->path);
   ensure_selection_visible();
   list_activate();
   return true;
+}
+
+std::optional<std::size_t> File_tree_view::row_under(float local_y) const {
+  const auto &rows = tree_.visible();
+  // Only the full rows the last pass drew are clickable; the partial strip
+  // below them is blank, so a press there is "no row" (on_mouse_press keeps
+  // the selection; the context menu opens nothing).
+  const std::size_t row_count = std::min(rows.size(), first_row_ + drawn_rows_);
+  return list_view::row_at(local_y, line_height_, first_row_, row_count);
+}
+
+std::size_t File_tree_view::depth_at(std::size_t row) const {
+  const auto &rows = tree_.visible();
+  if (row >= rows.size())
+    return 0; // out of range: the render pass's own guard
+  // The root's component count does not change during a pass — the same
+  // hoist the render pass uses before its per-row depth_of calls.
+  const std::size_t base = static_cast<std::size_t>(
+      std::distance(tree_.root().begin(), tree_.root().end()));
+  return depth_of(rows[row]->path, base);
 }
 
 bool File_tree_view::reveal(const std::filesystem::path &path) {

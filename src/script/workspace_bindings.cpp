@@ -11,6 +11,7 @@
 #include <sol/sol.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <optional>
@@ -292,6 +293,76 @@ void Workspace_bindings::bind_all(sol::state &lua) {
       manifest, "filetree.set_icons",
       "icons:table<string, string|{glyph: string, style: string?}>", "boolean");
 
+  // Registers one context-menu action: name -> fn(info), with the optional
+  // opts.for narrowing the rows it serves ("any"/"file"/"dir" or an
+  // extension token ".lua"/"lua"). Validation is whole-call-first (the
+  // message.post actions precedent): a rejected call leaves the registry
+  // untouched; a duplicate name replaces its row in place.
+  filetree.set_function("action", [&engine](sol::object name_obj,
+                                            sol::object fn_obj,
+                                            sol::optional<sol::table> opts) {
+    return guarded("otter.filetree.action", false, [&]() {
+      const auto name = read_string("otter.filetree.action", name_obj);
+      if (!name || name->empty())
+        return warn_false("otter.filetree.action",
+                          "action name must be a non-empty string");
+      if (fn_obj.get_type() != sol::type::function)
+        return warn_false("otter.filetree.action",
+                          "action '" + *name + "' needs a function");
+      sol::protected_function fn = fn_obj;
+      std::string for_kind = "any";
+      std::string ext;
+      if (opts) {
+        const sol::object for_value = opts->get<sol::object>("for");
+        if (for_value.valid() && for_value.get_type() != sol::type::lua_nil) {
+          const auto token = read_string("otter.filetree.action", for_value);
+          if (!token || token->empty())
+            return warn_false("otter.filetree.action",
+                              "action '" + *name +
+                                  "' for must be a non-empty string");
+          if (token == "any" || token == "file" || token == "dir") {
+            for_kind = *token;
+          } else {
+            // A case-variant of a reserved kind word ("Dir", "FILE") is
+            // almost certainly a typo, not an extension token: refuse it.
+            // Kind words are case-sensitive by design and the ext tier is
+            // for real extension tokens — the D4 deviation's cheap
+            // validation.
+            std::string folded = *token;
+            std::transform(folded.begin(), folded.end(), folded.begin(),
+                           [](unsigned char c) { return std::tolower(c); });
+            if (folded == "any" || folded == "file" || folded == "dir") {
+              return warn_false(
+                  "otter.filetree.action",
+                  "action '" + *name +
+                      "' for kind words are case-sensitive: use any/file/dir");
+            }
+            // Extension token: ".lua" or "lua" both land in the
+            // extension tier (the set_icons classification, minus the
+            // icon map). A separator makes the match target ambiguous —
+            // the set_icons key contract; the dot is optional.
+            std::string normalized = *token;
+            if (!normalized.empty() && normalized.front() == '.')
+              normalized.erase(normalized.begin());
+            if (normalized.empty() ||
+                normalized.find('/') != std::string::npos ||
+                normalized.find('\\') != std::string::npos)
+              return warn_false("otter.filetree.action",
+                                "action '" + *name +
+                                    "' for must be any/file/dir or an "
+                                    "extension token");
+            for_kind = "file";
+            ext = normalized;
+          }
+        }
+      }
+      engine.menus().add(*name, for_kind, std::move(ext), std::move(fn));
+      return true;
+    });
+  });
+  record_api_entry(manifest, "filetree.action",
+                   "name:string, fn:function, opts?:{for: string?}", "boolean");
+
   // -- otter.file -------------------------------------------------------
   sol::table file = otter["file"].get_or_create<sol::table>();
 
@@ -371,6 +442,29 @@ void Workspace_bindings::bind_all(sol::state &lua) {
         });
   });
   record_api_entry(manifest, "file.current_path", "", "string");
+
+  // -- otter.clipboard -----------------------------------------------------
+  // String exchange with the system clipboard: writing only. The file-tree
+  // context menu's copy-path action is the reader side in Lua terms —
+  // otter.clipboard.get stayed out (no consumer; the paste path is C++
+  // side and reads through the editor's register, not the clipboard).
+  sol::table clipboard = otter["clipboard"].get_or_create<sol::table>();
+  clipboard.set_function("set", [app](sol::object text_obj) {
+    return guarded("otter.clipboard.set", false, [&]() {
+      const auto text = read_string("otter.clipboard.set", text_obj);
+      if (!text)
+        return false;
+      if (app == nullptr)
+        return warn_false("otter.clipboard.set", "no editor session");
+      if (auto copied = otter::sdl::set_clipboard_text(*text); !copied) {
+        log_.warning("otter.clipboard.set: {}",
+                     otter::sdl::message(copied.error()));
+        return false;
+      }
+      return true;
+    });
+  });
+  record_api_entry(manifest, "clipboard.set", "text:string", "boolean");
 
   // -- otter.output -----------------------------------------------------
   sol::table output = otter["output"].get_or_create<sol::table>();

@@ -243,6 +243,39 @@ public:
   // Returns true when the frame changed.
   bool pump_idle(bool event_waiting = false);
 
+  // Test seam: one synchronous frame for the frame-between tests
+  // (replaces the After_menu_frame helper thread, which read
+  // popups_.size()/backend_ from a second thread — formally a data
+  // race). Must be called AFTER run() has returned successfully:
+  // run()'s window_ and backend_ persist as members, so drawing and the
+  // pointer hit tests keep working — a second run() does NOT
+  // (quit_requested_ never resets), and a pre-run call (or one after a
+  // FAILED startup) null-derefs window_/backend_: update_geometry and
+  // draw use them unconditionally.
+  //
+  // Why pump-only is safe: run()'s per-iteration body is
+  //   wait → update_geometry → dialog poll → drain → service_timers →
+  //   pump_idle → layout fix → draw-if-dirty,
+  // and the seam replays that body minus the wait: update_geometry, the
+  // SAME handle_event/sync_text_input drain over sdl::poll, service_timers
+  // and one pump_idle pass (both are no-ops in the context-menu tests: no
+  // armed search debounce, no paste/replay, no busy jobs — kept so the
+  // frame stays a faithful loop iteration), the layout fix, and an
+  // UNCONDITIONAL draw — run() draws only when dirty and skips the draw
+  // once quit latches, so a card opened by run()'s final (quit-skipped)
+  // iteration gets its frame here (never via the session-save dirty side
+  // effect). Intentionally skipped: run()'s dialog_.poll() (no async
+  // file dialog exists in these tests), the bulk-paste draw throttle
+  // (no bulk work in these tests), the
+  // drain's break on quit_requested_ (run() already latched it; a quit
+  // event drained here still lands through handle_event), and run()'s
+  // per-frame try/catch (an error aborts the test, which is what a test
+  // wants). One SDL wrinkle the seam handles: run()'s final wait() queues
+  // a poll sentinel that the quit break skips consuming — SDL dequeues it
+  // only with the NEXT poll call, which then reports "no event" — so the
+  // drain primes with one poll and re-polls when the first answer is empty.
+  void pump_frame_for_test();
+
   // Open-or-switch: a file already open in a tab switches to it; otherwise
   // the file opens in a NEW tab (an untitled, clean active tab is a
   // placeholder the file takes the place of). Opening never discards the

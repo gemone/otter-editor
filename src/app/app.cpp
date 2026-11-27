@@ -1154,6 +1154,50 @@ bool App::pump_idle(bool event_waiting) {
   return dirty;
 }
 
+// The frame-between test seam: see app.h for the run()-structure citation
+// (what is replayed, what is intentionally skipped, and why pump-only is
+// safe after run() has returned).
+void App::pump_frame_for_test() {
+  update_geometry();
+  bool dirty = false;
+  // Prime the drain: run()'s final iteration parks in sdl::wait, which
+  // queues an SDL poll sentinel; when quit latches, the drain's quit break
+  // skips the closing poll that would normally consume it. The sentinel is
+  // dequeued only by the NEXT poll call — which reports "no event" — so a
+  // poll can answer empty while real events follow it. Polling again when
+  // the first answer is empty walks past the stale sentinel (a second empty
+  // answer is a genuinely empty queue).
+  std::optional<sdl::Event> waiting = sdl::poll();
+  if (!waiting)
+    waiting = sdl::poll();
+  while (waiting) {
+    // Same per-event shape as run()'s drain: re-layout after a visibility
+    // toggle earlier in the batch, handle, resync the IME policy, mark
+    // dirty. No quit break: run() has already latched quit_requested_.
+    if (layout_dirty_) {
+      update_geometry();
+      layout_dirty_ = false;
+      dirty = true;
+    }
+    handle_event(*waiting);
+    sync_text_input();
+    if (waiting->type != sdl::Event_type::other)
+      dirty = true;
+    waiting = sdl::poll();
+  }
+  // The draw is UNCONDITIONAL (the header's contract): a card opened by
+  // run()'s final quit-skipped iteration must get its frame here even
+  // when nothing marks the frame dirty — the session-save side effect
+  // must not be load-bearing.
+  (void)service_timers();
+  (void)pump_idle(false);
+  if (layout_dirty_) {
+    update_geometry();
+    layout_dirty_ = false;
+  }
+  draw();
+}
+
 bool App::load_file(const std::string &path) {
   // The active tab's progressive paste (and its queued input, the replay
   // of a big jump) is driven by the ACTIVE editor: switching away from it

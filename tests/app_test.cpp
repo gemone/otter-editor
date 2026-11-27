@@ -4495,43 +4495,6 @@ static void push_right_press(float x, float y, int clicks = 1) {
                                 otter::sdl::Mouse_button::right);
 }
 
-// Injects follow-up events from a helper thread once the menu card is live
-// AND one frame has landed: run()'s drain handles every pre-pushed event
-// BEFORE the first draw, so a follow-up pushed before run() would drain
-// with popup_rect_ still empty and the row-hit path (popup_row_at) would
-// never execute — the gap the first round's tests missed. The thread polls
-// the live card (a size_t sample the main loop reads while parked in
-// sdl::wait), sleeps past the end-of-iteration draw, runs `inject`, then
-// quits the loop. SDL_PushEvent is thread-safe (keep_offering_forget
-// precedent).
-template <class F> class After_menu_frame {
-public:
-  After_menu_frame(App &app, F inject)
-      : thread_([&app, inject = std::move(inject)] {
-          const auto deadline =
-              std::chrono::steady_clock::now() + std::chrono::seconds(5);
-          while (app.popup_count() == 0 &&
-                 std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-          if (app.popup_count() == 0) {
-            // Never opened: quit anyway so run() returns and the
-            // main-thread CHECKs report the miss (no hang).
-            otter::sdl::push_quit();
-            return;
-          }
-          // Past iteration 1's end-of-drain draw: popup_rect_ is armed.
-          std::this_thread::sleep_for(std::chrono::milliseconds(80));
-          inject();
-          otter::sdl::push_quit();
-        }) {}
-  ~After_menu_frame() { thread_.join(); }
-  After_menu_frame(const After_menu_frame &) = delete;
-  After_menu_frame &operator=(const After_menu_frame &) = delete;
-
-private:
-  std::thread thread_;
-};
-
 // The suite's headless env sets OTTER_NO_PLUGIN, so the built-in
 // filetree_menu.lua never loads here; every menu case registers the rows it
 // asserts against (the same registration path the built-in uses).
@@ -4735,19 +4698,19 @@ TEST_CASE("file tree: the menu stays anchored after a pointer move") {
   show_files_panel(app);
   register_menu_rows(app);
   push_right_press(5.0f, 2.0f);
-  After_menu_frame frame(app, [&] {
-    // The backend lives once run() started: compute the drawn band here
-    // (the clamped anchor (5, 2 → kOverlayTop 12): title at +6, one body
-    // line, rows at +12+2*line_h).
-    const float h = app.line_height();
-    if (h <= 0.0f)
-      return;
-    const float row0_y = 24.0f + 2.0f * h + h / 2.0f;
-    otter::sdl::push_mouse_motion(5.0f, 60.0f); // the cursor, not the card
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
-    otter::sdl::push_mouse_button(100.0f, row0_y); // the recorded row rect
-  });
-  REQUIRE(app.run() == 0);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);   // startup + open; the quit-latched draw is skipped
+  app.pump_frame_for_test(); // the card's frame: popup_rect_ armed as drawn
+  // The backend lives once run() started: compute the drawn band here
+  // (the anchor (5, 2 → kOverlayTop 12): title at +6, one body line, rows
+  // at +12+2*line_h).
+  const float h = app.line_height();
+  REQUIRE(h > 0.0f);
+  const float row0_y = 24.0f + 2.0f * h + h / 2.0f;
+  otter::sdl::push_mouse_motion(5.0f, 60.0f); // the cursor, not the card
+  app.pump_frame_for_test(); // the motion drains in its own frame
+  otter::sdl::push_mouse_button(100.0f, row0_y); // the recorded row rect
+  app.pump_frame_for_test(); // the click drains in the next frame
   // The row ran where the card was drawn: "Open" toggled the directory
   // (the collapsed tree lists sub + alpha.txt; expanding sub adds its child).
   CHECK(app.popup_count() == 0);
@@ -4769,15 +4732,15 @@ TEST_CASE("file tree: a frame between open and click runs the hit row") {
   show_files_panel(app);
   register_menu_rows(app);
   push_right_press(5.0f, 2.0f);
-  After_menu_frame frame(app, [&] {
-    // The backend lives once run() started: compute the drawn row here.
-    const float h = app.line_height();
-    if (h <= 0.0f)
-      return;
-    const float row0_y = 24.0f + 2.0f * h + h / 2.0f; // row 0, as drawn
-    otter::sdl::push_mouse_button(100.0f, row0_y);
-  });
-  REQUIRE(app.run() == 0);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);   // startup + open; the quit-latched draw is skipped
+  app.pump_frame_for_test(); // the card's frame: popup_rect_ armed as drawn
+  // The backend lives once run() started: compute the drawn row here.
+  const float h = app.line_height();
+  REQUIRE(h > 0.0f);
+  const float row0_y = 24.0f + 2.0f * h + h / 2.0f; // row 0, as drawn
+  otter::sdl::push_mouse_button(100.0f, row0_y);
+  app.pump_frame_for_test(); // the click drains in its own frame
   CHECK(app.popup_count() == 0);
   CHECK(app.file_tree().visible().size() == 3); // "Open" ran
 }
@@ -4798,21 +4761,24 @@ TEST_CASE("file tree: title-band and repeat-right presses dismiss") {
   register_menu_rows(app);
   sol::state_view view(app.script()->lua_state()->raw());
   push_right_press(5.0f, 2.0f);
-  After_menu_frame frame(app, [&] {
-    // (1) A left press on the title band: above the rows — dismisses,
-    // nothing runs.
-    otter::sdl::push_mouse_button(100.0f, 16.0f);
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
-    // (2) The same right press that just dismissed reopens (the menu is a
-    // press gesture: open again on the tree row).
-    push_right_press(5.0f, 2.0f);
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
-    // (3) A second right press while the menu is live dismisses WITHOUT
-    // reopening (Gap A: the consuming press returns before the focus move
-    // and the dispatch).
-    push_right_press(600.0f, 300.0f);
-  });
-  REQUIRE(app.run() == 0);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);   // startup + open; the quit-latched draw is skipped
+  app.pump_frame_for_test(); // the card's frame: popup_rect_ armed as drawn
+  // (1) A left press on the title band: above the rows — dismisses,
+  // nothing runs.
+  otter::sdl::push_mouse_button(100.0f, 16.0f);
+  app.pump_frame_for_test();
+  CHECK(app.popup_count() == 0);
+  // (2) The same right press that just dismissed reopens (the menu is a
+  // press gesture: open again on the tree row).
+  push_right_press(5.0f, 2.0f);
+  app.pump_frame_for_test(); // opens AND draws (the end-of-batch draw)
+  REQUIRE(app.popup_count() == 1);
+  // (3) A second right press while the menu is live dismisses WITHOUT
+  // reopening (Gap A: the consuming press returns before the focus move
+  // and the dispatch).
+  push_right_press(600.0f, 300.0f);
+  app.pump_frame_for_test();
   CHECK(app.popup_count() == 0);
   // No row ever ran: the tree is unchanged and "Mark" never captured.
   CHECK(app.file_tree().visible().size() == 2);
@@ -4865,19 +4831,19 @@ TEST_CASE("file tree: the menu clamps inside the band near the screen edge") {
   // The last FULLY drawn row's band ends at 31*h = 682 (the 32nd row is
   // the blank partial strip), so press at y=675: row 30, near the bottom.
   push_right_press(5.0f, 675.0f);
-  After_menu_frame frame(app, [&] {
-    // The backend lives once run() started: compute the clamped geometry
-    // here (panel_h = 5*line_h + 14: one body line + 2 modal rows + 1
-    // action; the clamp keeps the card top at status_top - panel_h - 4).
-    const float h = app.line_height();
-    if (h <= 0.0f)
-      return;
-    // clamped_y = 678 - 4h (status_top 696 - panel_h - 4); band_top adds
-    // the 12px pad + the title/body lines (2h); row 0 is one half-line in.
-    const float row0_y = 678.0f - 4.0f * h + 12.0f + 2.0f * h + h / 2.0f;
-    otter::sdl::push_mouse_button(100.0f, row0_y);
-  });
-  REQUIRE(app.run() == 0);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);   // startup + open; the quit-latched draw is skipped
+  app.pump_frame_for_test(); // the clamped card's frame: rect armed as drawn
+  // The backend lives once run() started: compute the clamped geometry
+  // here (panel_h = 5*line_h + 14: one body line + 2 modal rows + 1
+  // action; the clamp keeps the card top at status_top - panel_h - 4).
+  const float h = app.line_height();
+  REQUIRE(h > 0.0f);
+  // clamped_y = 678 - 4h (status_top 696 - panel_h - 4); band_top adds
+  // the 12px pad + the title/body lines (2h); row 0 is one half-line in.
+  const float row0_y = 678.0f - 4.0f * h + 12.0f + 2.0f * h + h / 2.0f;
+  otter::sdl::push_mouse_button(100.0f, row0_y);
+  app.pump_frame_for_test(); // the click drains in its own frame
   // The clamped card's row 0 ran "Mark" on the pressed row: the captured
   // path names the row under the ORIGINAL press (w30 at h=22).
   CHECK(app.popup_count() == 0);
@@ -4887,6 +4853,52 @@ TEST_CASE("file tree: the menu clamps inside the band near the screen edge") {
   const int pressed = static_cast<int>(675.0f / app.line_height());
   CHECK(captured.ends_with("w" + std::to_string(pressed) + ".txt"));
   CHECK(app.file_tree().visible().size() == 45); // nothing toggled
+}
+
+// The one-shot contract behind erase_menu_rows: the card's wrapped refs are
+// live in the ActionRegistry while the menu is up, and they go with the
+// card at BOTH leave points — dismissing without invoking prunes them
+// (popup_dismiss), and invoking a row prunes the whole card's rows after the
+// run (popup_run_action). size() is the existing seam (script_test uses it).
+TEST_CASE("file tree: menu rows are one-shot in the ActionRegistry") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_ft_menu_erase");
+  tree.dir("prune");
+  tree.file("alpha.txt", "a");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  show_files_panel(app);
+  register_menu_rows(app);
+
+  const std::size_t baseline = app.script()->actions().size();
+  push_right_press(5.0f, 2.0f);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.popup_count() == 1);
+  // Both rows are live refs while the card is up.
+  CHECK(app.script()->actions().size() == baseline + 2);
+
+  // Dismiss WITHOUT invoking: Esc pops the card and prunes every row it
+  // carried (the card-leave erase in dismiss_top_popup/popup_dismiss).
+  otter::sdl::push_key(Key::escape);
+  app.pump_frame_for_test();
+  CHECK(app.popup_count() == 0);
+  CHECK(app.script()->actions().size() == baseline);
+
+  // Invoke instead (the second card rides the pump seam — a second run()
+  // never works: quit_requested_ never resets). popup_run_action runs the
+  // row and THEN erases the whole card's rows.
+  push_right_press(5.0f, 2.0f);
+  app.pump_frame_for_test();
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.script()->actions().size() == baseline + 2);
+  app.popup_run_action(1); // "Mark" — captures the path, tree untouched
+  CHECK(app.popup_count() == 0);
+  CHECK(app.script()->actions().size() == baseline);
+  sol::state_view view(app.script()->lua_state()->raw());
+  REQUIRE(view["CAPTURE"].valid());
+  CHECK(view["CAPTURE"].get<std::string>() == tree / "prune");
 }
 
 // The drawn-output check (output_view_test precedent): width == byte
@@ -8820,6 +8832,37 @@ TEST_CASE("rollback restores the snapshot's kind when a script re-creates "
   CHECK_FALSE(notes->rect().empty());
 }
 
+// RAII for the reload tests' config-env windows: each guard sets one
+// variable in the ctor (nullptr unsets) and restores the PREVIOUS state in
+// the dtor, so a throwing reload() — or a failed REQUIRE, which unwinds —
+// cannot leak the override, or OTTER_NO_CONFIG's absence, into the rest of
+// the suite (the later cases need the headless escapes in force).
+struct Scoped_env_var {
+  Scoped_env_var(const char *name, const char *value) : name_(name) {
+    if (const char *prev = std::getenv(name)) {
+      had_value_ = true;
+      previous_ = prev;
+    }
+    if (value != nullptr)
+      otter::test::set_env_var(name, value);
+    else
+      otter::test::unset_env_var(name);
+  }
+  ~Scoped_env_var() {
+    if (had_value_)
+      otter::test::set_env_var(name_, previous_.c_str());
+    else
+      otter::test::unset_env_var(name_);
+  }
+  Scoped_env_var(const Scoped_env_var &) = delete;
+  Scoped_env_var &operator=(const Scoped_env_var &) = delete;
+
+private:
+  const char *name_;
+  bool had_value_ = false;
+  std::string previous_;
+};
+
 TEST_CASE("reload sweeps the layout back to the baseline, then config "
           "files re-apply") {
   REQUIRE(g_dummy_env);
@@ -8875,8 +8918,10 @@ assert(otter.panel.focus("notes"))
 
   // Phase B: a config the loader discovers (a pinned OTTER_CONFIG_DIR with
   // an init.lua) re-applies on the reload's load_all: the panel returns
-  // with its layout and visibility. The env is restored before the
-  // asserts so a failure cannot leak the overrides into the suite.
+  // with its layout and visibility. The guards restore the headless env in
+  // the dtor — even when reload() throws (or a failed REQUIRE unwinds) —
+  // so the overrides, and OTTER_NO_CONFIG's absence, cannot leak into the
+  // suite.
   const std::string dir = otter::test::fresh_temp_dir("otter_reload_cfg_dir");
   // fresh_temp_dir only CLEARS the path; the ofstream below cannot create
   // the directory, and a missing init.lua is a quiet skip (load_file's
@@ -8898,11 +8943,13 @@ assert(otter.layout.set{
 assert(otter.panel.hide("files"))
 )lua";
   }
-  otter::test::unset_env_var("OTTER_NO_CONFIG");
-  otter::test::set_env_var("OTTER_CONFIG_DIR", dir.c_str());
-  app.script()->reload();
-  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
-  otter::test::unset_env_var("OTTER_CONFIG_DIR");
+  {
+    const Scoped_env_var no_config_off("OTTER_NO_CONFIG", nullptr);
+    const Scoped_env_var config_dir("OTTER_CONFIG_DIR", dir.c_str());
+    app.script()->reload();
+  }
+  // The guards have restored the headless env; the asserts below run with
+  // the suite's escapes back in force.
 
   auto *reapplied = app.focus_manager().find("notes");
   REQUIRE(reapplied != nullptr);
@@ -8911,6 +8958,42 @@ assert(otter.panel.hide("files"))
   CHECK(app.created_panels().size() == 1);
   REQUIRE(app.focus_manager().find("files") != nullptr);
   CHECK_FALSE(app.focus_manager().find("files")->visible());
+
+  // Phase C: precedence pin (loader.cpp user_config_path): OTTER_CONFIG
+  // names an explicit init.lua file and WINS over OTTER_CONFIG_DIR's —
+  // with both set to different valid configs, only the OTTER_CONFIG file
+  // applies (the dir's init.lua must not also load).
+  const std::string cfg_c = otter::test::temp_path("otter_reload_cfg_c.lua");
+  {
+    std::ofstream out(cfg_c, std::ios::binary);
+    out << R"lua(
+assert(otter.panel.create("cfg_c", "placeholder"))
+)lua";
+  }
+  const std::string dir_c =
+      otter::test::fresh_temp_dir("otter_reload_cfg_dir_c");
+  REQUIRE(std::filesystem::create_directory(dir_c));
+  {
+    std::ofstream out(std::filesystem::path(dir_c) / "init.lua",
+                      std::ios::binary);
+    REQUIRE(static_cast<bool>(out));
+    out << R"lua(
+assert(otter.panel.create("cfg_dir_c", "placeholder"))
+)lua";
+  }
+  {
+    const Scoped_env_var no_config_off("OTTER_NO_CONFIG", nullptr);
+    const Scoped_env_var config("OTTER_CONFIG", cfg_c.c_str());
+    const Scoped_env_var config_dir("OTTER_CONFIG_DIR", dir_c.c_str());
+    app.script()->reload();
+  }
+  // Guards have restored the headless env. Only cfg_c ran: its panel is
+  // back, the dir's marker is nowhere.
+  auto *from_config = app.focus_manager().find("cfg_c");
+  REQUIRE(from_config != nullptr);
+  CHECK(from_config->kind() == otter::ui::Widget_kind::placeholder);
+  CHECK(app.focus_manager().find("cfg_dir_c") == nullptr);
+  CHECK(app.created_panels().size() == 1);
 }
 
 TEST_CASE("search highlights cover every match") {

@@ -1,0 +1,13 @@
+# Check out LF everywhere: a Windows runner's git converting tracked text
+# to CRLF at checkout made the script-test canonical gate (which pins the
+# generator's LF output against the shipped otter.lua) see drift that is
+# not semantic.
+* text=auto eol=lf
+
+# Binary assets: never any conversion. Nothing tracked matches today
+# (fonts ship from xmake packages, not the repo), but pin the asset
+# extensions the build stages so a future checkin cannot be corrupted.
+*.ttf binary
+*.otf binary
+*.png binary
+*.ico binary

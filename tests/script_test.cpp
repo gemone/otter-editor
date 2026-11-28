@@ -21,6 +21,7 @@
 
 #include <sol/sol.hpp>
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -2168,8 +2169,17 @@ TEST_CASE("the shipped otter.lua signatures match the api manifest") {
   // memory must change nothing (the tool wrote it, the test pins it).
   const std::string rewritten =
       otter::script::rewrite_lua_types(text, manifest);
+  // A Windows runner's git can hand the checkout CRLF while the generator
+  // emits LF; the gate pins canonical semantics, not line endings (the
+  // parity parse above already drops \r), so compare \r-stripped on both
+  // sides.
+  const auto strip_cr = [](const std::string &s) {
+    std::string out = s;
+    out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+    return out;
+  };
   CHECK_MESSAGE(
-      rewritten == text,
+      strip_cr(rewritten) == strip_cr(text),
       "otter.lua is not in canonical form; run `xmake gen-lua-types`");
 }
 

@@ -205,7 +205,7 @@ TEST_CASE(
   REQUIRE(reg.switch_to("visual"));
   CHECK(reg.active()->name == "visual");
   CHECK(reg.previous_mode() == "normal");
-  reg.switch_to_none();
+  (void)reg.switch_to_none(); // switch_to_none returns the previous mode; the test only needs the state change.
   CHECK(reg.active() == nullptr);
   CHECK(reg.previous_mode() == "visual");
 
@@ -226,7 +226,7 @@ TEST_CASE("switching states drops their half-typed sequences") {
   REQUIRE(reg.switch_to("normal"));
   reg.active()->keymap.feed(otter::key::Key{'d'});
   REQUIRE(reg.active()->keymap.has_pending());
-  reg.switch_to_none();
+  (void)reg.switch_to_none(); // switch_to_none returns the previous mode; the test only needs the state change.
   CHECK_FALSE(reg.active() != nullptr);
   REQUIRE(reg.switch_to("normal"));
   CHECK_FALSE(reg.active()->keymap.has_pending()); // died with the mode
@@ -317,7 +317,7 @@ TEST_CASE("state hooks may mutate the registry while switching") {
   });
   REQUIRE(reg.register_state(std::move(boom)));
   REQUIRE(reg.switch_to("boom"));
-  reg.switch_to_none();
+  (void)reg.switch_to_none(); // switch_to_none returns the previous mode; the test only needs the state change.
   CHECK(boom_exit);
   CHECK(reg.active() == nullptr);
   CHECK(reg.find("late") != nullptr);
@@ -369,7 +369,7 @@ TEST_CASE("state changes notify observers with from/to after settling") {
   CHECK(seen.back() == std::make_pair(std::string("a"), std::string()));
 
   REQUIRE(reg.switch_to("b"));
-  reg.switch_to_none();
+  (void)reg.switch_to_none(); // switch_to_none returns the previous mode; the test only needs the state change.
   REQUIRE(seen.size() == 4);
   CHECK(seen[2] == std::make_pair(std::string(), std::string("b")));
   CHECK(seen[3] == std::make_pair(std::string("b"), std::string()));

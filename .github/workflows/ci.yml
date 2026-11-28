@@ -72,8 +72,10 @@ jobs:
         shell: pwsh
         run: |
           Write-Output "::group::doctest detail"
-          ./build/windows/x64/release/test_script.exe --duration=true 2>&1 | Select-Object -Last 240
-          ./build/windows/x64/release/test_app.exe --duration=true 2>&1 | Select-Object -Last 80
+          ./build/windows/x64/release/test_script.exe --duration=true *> test_script_detail.txt
+          Select-String -Path test_script_detail.txt -Pattern "ERROR" -Context 3,6 | ForEach-Object { $_.Context.PreContext; $_.Line; $_.Context.PostContext }
+          Get-Content test_script_detail.txt -Tail 10
+          ./build/windows/x64/release/test_app.exe --duration=true 2>&1 | Select-Object -Last 20
           Write-Output "::endgroup::"
           exit 1
 

@@ -3150,9 +3150,10 @@ float App::band_height() const {
     return static_cast<float>(band_rows) * line_h + 10.0f;
   }
   if (references_band_) {
-    const std::size_t rows =
-        std::min(references_band_->refs.size(), std::size_t{12});
-    return (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
+    const std::size_t rows = std::min(references_band_->refs.size(),
+                                      std::size_t{12});
+    const float extra = references_band_->pending ? 2.0f : 1.0f;
+    return (static_cast<float>(rows) + extra) * line_h + 10.0f;
   }
   return 0.0f;
 }
@@ -3422,8 +3423,8 @@ std::string ref_row_label(const lsp::Ref_location &ref,
 } // namespace
 
 void App::open_references_band(std::vector<lsp::Ref_location> refs,
-                               std::string request_uri) {
-  if (refs.empty())
+                               std::string request_uri, bool pending) {
+  if (refs.empty() && !pending)
     return;
   // Supersede any open dialog the same way open_fuzzy does: route the
   // outgoing cancel once, then leave the surface state (its on_exit drops
@@ -3449,6 +3450,27 @@ void App::open_references_band(std::vector<lsp::Ref_location> refs,
   band.refs = std::move(refs);
   band.request_uri = std::move(request_uri);
   band.revision = tab().doc.revision();
+  band.pending = pending;
+  references_band_ = std::move(band);
+  if (!pending)
+    rebuild_refs_rows();
+  clear_superseded_redirect("references");
+  if (auto switched = states_.switch_to("references"); !switched) {
+    log_.warning("references switch failed: " +
+                 keymap::state::message(switched.error()));
+    references_band_.reset();
+    return;
+  }
+  if (!pending)
+    refresh_references_peek();
+  lsp_ui_dirty_ = true;
+}
+
+void App::rebuild_refs_rows() {
+  if (!references_band_)
+    return;
+  Refs_band &band = *references_band_;
+  band.rows.clear();
   band.rows.reserve(band.refs.size());
   std::filesystem::path base;
   try {
@@ -3462,15 +3484,25 @@ void App::open_references_band(std::vector<lsp::Ref_location> refs,
         path.empty() ? nullptr : find_tab_by_path(path.string());
     band.rows.push_back(ref_row_label(ref, target, base));
   }
-  references_band_ = std::move(band);
-  clear_superseded_redirect("references");
-  if (auto switched = states_.switch_to("references"); !switched) {
-    log_.warning("references switch failed: " +
-                 keymap::state::message(switched.error()));
-    references_band_.reset();
+}
+
+void App::fill_references_band(std::vector<lsp::Ref_location> refs,
+                               std::string request_uri) {
+  if (references_band_ && references_band_->pending) {
+    // The pending band takes its rows: no state churn, the user watches
+    // the same surface fill in.
+    Refs_band &band = *references_band_;
+    band.refs = std::move(refs);
+    band.request_uri = std::move(request_uri);
+    band.revision = tab().doc.revision();
+    band.selected = 0;
+    band.pending = false;
+    rebuild_refs_rows();
+    refresh_references_peek();
+    lsp_ui_dirty_ = true;
     return;
   }
-  refresh_references_peek();
+  open_references_band(std::move(refs), std::move(request_uri));
 }
 
 void App::references_move(int delta) {
@@ -3515,8 +3547,19 @@ void App::references_accept() {
 }
 
 void App::references_close() {
+  const bool was_pending = references_band_ && references_band_->pending;
   references_band_.reset();
   references_peek_.reset();
+  if (was_pending) {
+    // The in-flight response must not land into a dismissed band: bump
+    // the generation (the landing drops on mismatch) and cancel.
+    ++references_pending_gen_;
+    if (lsp::LspClient *client = lsp_.client_for(tab().doc);
+        client != nullptr && references_request_ != 0) {
+      client->cancel(references_request_);
+      references_request_ = 0;
+    }
+  }
   if (states_.active_name() == "references")
     switch_state_back();
 }
@@ -3531,8 +3574,13 @@ void App::draw_references_band(float line_h) {
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
   const float text_y = y + 5.0f;
   const std::string header =
-      "References (" + std::to_string(references_band_->refs.size()) + ")";
+      references_band_->pending
+          ? std::string("References (searching…)")
+          : "References (" + std::to_string(references_band_->refs.size()) +
+                ")";
   backend_->draw_text(kMargin, text_y, header, kStatusFg);
+  if (references_band_->pending)
+    return;
   const std::size_t selected = references_band_->selected;
   const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
   for (std::size_t i = 0; i < rows; ++i) {
@@ -5289,17 +5337,27 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
     return;
   }
   case Tab::Lsp_latch::Kind::references: {
+    // A response whose generation moved (Esc cancelled the pending band, a
+    // newer grr superseded it) lands nowhere.
+    if (latch.request_gen != 0 &&
+        latch.request_gen != references_pending_gen_)
+      return;
     if (latch.refs.empty()) {
+      if (references_band_ && references_band_->pending)
+        references_close();
       status_notice_ = "No references found";
       return;
     }
     if (latch.refs.size() == 1) {
-      // grep-style: a lone hit jumps straight there.
+      // grep-style: a lone hit jumps straight there (the pending band
+      // closes first).
+      if (references_band_ && references_band_->pending)
+        references_close();
       jump_to_lsp_location(latch.request_uri, latch.refs.front().uri,
                            latch.refs.front().start, latch.refs.front().end);
       return;
     }
-    open_references_band(latch.refs, latch.request_uri);
+    fill_references_band(latch.refs, latch.request_uri);
     return;
   }
   case Tab::Lsp_latch::Kind::rename: {
@@ -5429,15 +5487,20 @@ void App::lsp_find_references() {
   };
   if (references_request_ != 0)
     client->cancel(references_request_);
+  const std::uint64_t gen = ++references_pending_gen_;
+  // The band opens NOW in pending form: the server roundtrip can take a
+  // while on a cold index and an input that shows nothing reads as broken.
+  open_references_band({}, uri, /*pending=*/true);
   const Lsp_stamp stamp = lsp_stamp();
   references_request_ = client->request(
       "textDocument/references", params,
-      [this, uri, stamp](const nlohmann::json &result) {
+      [this, uri, stamp, gen](const nlohmann::json &result) {
         if (stamp.tab_id == tab().id)
           references_request_ = 0;
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::references;
         latch.request_uri = uri;
+        latch.request_gen = gen;
         latch.refs = lsp::parse_references(result);
         land_lsp_response(std::move(latch), stamp);
       },

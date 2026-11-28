@@ -2205,6 +2205,10 @@ private:
     std::size_t selected = 0;
     std::uint64_t revision = 0; // requesting doc's revision at open
     std::string request_uri;    // same-file detection at jump time
+    // A pending band opens the moment grr is pressed ("searching...")
+    // and takes its rows when the response lands; Esc while pending
+    // invalidates the in-flight response through the generation.
+    bool pending = false;
   };
   std::optional<Refs_band> references_band_;
   // The peek window for the selected hit: the target file's lines around
@@ -2307,7 +2311,11 @@ private:
   void request_rename_prompt();
   void replace_smart();
   void open_references_band(std::vector<lsp::Ref_location> refs,
+                            std::string request_uri, bool pending = false);
+  void fill_references_band(std::vector<lsp::Ref_location> refs,
                             std::string request_uri);
+  void rebuild_refs_rows();
+  std::uint64_t references_pending_gen_ = 0;
   void draw_references_band(float line_h);
   void apply_workspace_edits(const std::vector<lsp::File_edits> &files);
   void jump_to_lsp_location(const std::string &request_uri,

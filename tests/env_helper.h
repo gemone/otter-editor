@@ -17,6 +17,9 @@
 #endif
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX // windows.h's min/max macros break std::min/std::max callsites
+#endif
 #include <windows.h>
 
 #include <psapi.h>

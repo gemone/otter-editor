@@ -51,7 +51,31 @@ jobs:
           xmake f -y
           xmake -y
       - name: Test
+        id: test
         run: xmake test -y
+      # xmake test collapses each suite to a suite-level pass/fail line, so a
+      # failure hides doctest's per-case output. Re-run the failure-prone
+      # suites directly (bounded by tail) so the detail survives in the log.
+      # The || true guards the bash shell's -e -o pipefail; exit 1 keeps the
+      # step (and the job) red.
+      - name: Test detail (bash)
+        if: failure() && steps.test.outcome == 'failure' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          echo "::group::doctest detail"
+          ./build/*/*/release/test_app --duration=true 2>&1 | tail -120 || true
+          ./build/*/*/release/test_history --duration=true 2>&1 | tail -80 || true
+          echo "::endgroup::"
+          exit 1
+      - name: Test detail (pwsh)
+        if: failure() && steps.test.outcome == 'failure' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Write-Output "::group::doctest detail"
+          ./build/windows/x64/release/test_script.exe --duration=true 2>&1 | Select-Object -Last 80
+          ./build/windows/x64/release/test_app.exe --duration=true 2>&1 | Select-Object -Last 80
+          Write-Output "::endgroup::"
+          exit 1
 
   # First-class ASan lane (docs/asan-lane.md): per-target instrumentation via
   # the project's "asan" option, isolated in build-asan so ASan objects never
@@ -99,7 +123,14 @@ jobs:
       - name: Build
         run: xmake -y
       - name: Test
-        run: xmake test -y
+        run: |
+          xmake test -y || {
+            echo "::group::doctest detail"
+            ./build-asan/*/*/release/test_app --duration=true 2>&1 | tail -120 || true
+            ./build-asan/*/*/release/test_history --duration=true 2>&1 | tail -80 || true
+            echo "::endgroup::"
+            false
+          }
         env:
           # test_script's exit-time tree-sitter retention noise (docs/asan-lane.md,
           # tests/lsan.supp): frame-specific suppressions, never detect_leaks=0.

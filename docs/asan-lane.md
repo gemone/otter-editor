@@ -14,7 +14,10 @@
 
     export LSAN_OPTIONS=suppressions=$PWD/tests/lsan.supp
 
-CI 里 `asan` job 与此一致（ubuntu-26.04 + macos-26，`continue-on-error` 见下）。
+CI 里 `asan` job 与此一致（ubuntu-26.04 + macos-26），并已随首个双 runner 全绿
+（46129212860）翻转为**阻塞**——本地分类成立：规划预言的 macOS 伪影未复现，
+各自的 windows/mac 抖动已树内修复（windows 套件串行化；layout 自别名 move-assign
+UAF）。
 
 ## 车道规则（option 的 after_check 守卫，xmake.lua）
 
@@ -60,6 +63,6 @@ CI 里 `asan` job 与此一致（ubuntu-26.04 + macos-26，`continue-on-error` �
   `App::wire_tab`）。按计划用帧级抑制（tests/lsan.supp，经 `LSAN_OPTIONS=suppressions=`
   注入）而非 `detect_leaks=0`；抑制后 exit=0。
 - **test_focus：干净。** 16/16，无抑制即可 exit=0。
-- CI `asan` job 维持 `continue-on-error: true`：本地分类只覆盖 Linux；等两个 runner 的
+- CI `asan` job 已翻转为阻塞（首个双 runner 全绿后）。
   首轮 CI 证实本分类后把该字段去掉（test_app 若在 macos 复现产物，同时补 doctest
   排除）。

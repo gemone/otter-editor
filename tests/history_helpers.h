@@ -44,6 +44,23 @@ inline void copy_journal(const std::string &from, const std::string &to) {
   REQUIRE_FALSE(ec);
 }
 
+// Plant an obstacle that makes file::write_atomic fail on every platform:
+// a directory at the final path fails the POSIX rename (a file cannot
+// replace a directory) and the first two Windows replace steps, and a
+// second directory at write_atomic's .otter-old aside name fails the
+// last-resort fallback (MoveFileEx REPLACE reports an error on a
+// directory destination) that would otherwise move the first directory
+// aside and publish anyway. A direct final-path write — the new WAL's
+// open — needs only the first directory. Plain directories keep cleanup
+// (remove_all) and copy_journal working on Windows.
+inline void plant_write_obstacle(const std::string &path) {
+  std::error_code ec;
+  REQUIRE(std::filesystem::create_directory(path, ec));
+  REQUIRE_FALSE(ec);
+  REQUIRE(std::filesystem::create_directory(path + ".otter-old", ec));
+  REQUIRE_FALSE(ec);
+}
+
 inline std::string file_named(const std::string &dir, std::string_view prefix) {
   for (const auto &entry : std::filesystem::directory_iterator(dir)) {
     const std::string name = entry.path().filename().string();

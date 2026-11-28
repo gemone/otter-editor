@@ -127,8 +127,76 @@ std::vector<Record> read_wal(const std::string &path) {
 } // namespace
 
 UndoJournal::~UndoJournal() {
+  // Drain-then-join — deliberately NOT the stop_save / stop_pending_edits
+  // cancellation shape. Those jobs stream payload windows whose result a
+  // quitting editor drops, so they are cancellable mid-run; the journal's
+  // jobs carry already-committed decisions (the anchor moved in memory at
+  // the save, the threshold crossing was consumed at enqueue), and their
+  // outcome is what keeps the on-disk state matching the in-memory view.
+  // A job holds the journal mutex whole — there is no cancellation point
+  // inside a job — so shutdown drains the queue and lets a running job
+  // finish before the join. (The RAM journal's first save is the one
+  // synchronous exception: migrate_to runs on the UI thread.)
+  if (worker_.joinable()) {
+    worker_.request_stop();
+    write_cv_.notify_all();
+    worker_.join();
+  }
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   (void)flush(); // destructors cannot report; a failed tail is already latched
   close_wal();
+}
+
+void UndoJournal::ensure_worker() {
+  if (!worker_.joinable())
+    worker_ = std::jthread([this](std::stop_token stop) { worker_loop(stop); });
+}
+
+void UndoJournal::enqueue_write(Write_job job) {
+  ensure_worker();
+  {
+    std::lock_guard<std::mutex> lk(cv_mutex_);
+    write_queue_.push_back(std::move(job));
+  }
+  write_cv_.notify_one();
+}
+
+void UndoJournal::drain_writes() {
+  std::unique_lock<std::mutex> lk(cv_mutex_);
+  drain_cv_.wait(lk, [&] { return write_queue_.empty() && !job_running_; });
+}
+
+void UndoJournal::set_first_job_gate(std::function<void()> gate) {
+  // Documented seam: a test sets this before the first enqueue, when no
+  // worker thread exists — no synchronization needed.
+  first_job_gate_ = std::move(gate);
+}
+
+void UndoJournal::worker_loop(std::stop_token stop) {
+  std::unique_lock<std::mutex> lk(cv_mutex_);
+  for (;;) {
+    write_cv_.wait(
+        lk, [&] { return stop.stop_requested() || !write_queue_.empty(); });
+    if (write_queue_.empty())
+      break; // stop with the queue drained
+    Write_job job = std::move(write_queue_.front());
+    write_queue_.pop_front();
+    job_running_ = true;
+    // One-shot TEST-ONLY gate (set before the first enqueue — the worker
+    // cannot be mid-run yet, so moving it under cv_mutex_ races with
+    // nothing): holds the job BEFORE it runs, with no locks held, so the
+    // UI thread keeps appending while the gate's own unblock condition
+    // lands. Contract: the callable never waits on a signal the draining
+    // main thread would owe it (see set_first_job_gate).
+    const auto gate = std::move(first_job_gate_);
+    lk.unlock();
+    if (gate)
+      gate();
+    run_write_job(job);
+    lk.lock();
+    job_running_ = false;
+    drain_cv_.notify_all();
+  }
 }
 
 std::string UndoJournal::path_of(std::string_view name) const {
@@ -308,8 +376,8 @@ Result<void> UndoJournal::load_existing(const Manifest &manifest) {
     if (classify(name) != Journal_file::wal)
       return std::unexpected(corrupt_error(path_of(name), "bad WAL name"));
   generation_ = manifest.generation;
-  base_seq_ = manifest.base_seq;
-  head_seq_ = manifest.head_seq;
+  base_seq_.store(manifest.base_seq, std::memory_order_relaxed);
+  head_seq_.store(manifest.head_seq, std::memory_order_relaxed);
   durable_seq_ = manifest.durable_seq;
   segment_files_ = manifest.segments;
   wal_files_ = manifest.wals;
@@ -338,8 +406,8 @@ Result<void> UndoJournal::load_existing(const Manifest &manifest) {
       segment_seq_max_ = std::max(segment_seq_max_, record.seq);
     }
   }
-  if (base_seq_ != 0 &&
-      (base_seq_ > segment_seq_max_ || !tree_.contains(base_seq_)))
+  if (base_seq() != 0 &&
+      (base_seq() > segment_seq_max_ || !tree_.contains(base_seq())))
     return std::unexpected(
         corrupt_error(dir_, "base sequence is not in the segments"));
 
@@ -356,21 +424,24 @@ Result<void> UndoJournal::load_existing(const Manifest &manifest) {
           break;
         tree_.try_emplace(record.seq,
                           Entry{record.parent_seq, std::move(record.txn)});
-        head_seq_ = record.seq;
+        head_seq_.store(record.seq, std::memory_order_relaxed);
         max_seq = std::max(max_seq, record.seq);
       } else if (record.move_to == 0 || tree_.contains(record.move_to)) {
-        head_seq_ = record.move_to;
+        head_seq_.store(record.move_to, std::memory_order_relaxed);
       }
     }
   }
   next_seq_ = max_seq + 1;
   durable_seq_ = std::max(durable_seq_, max_seq);
   last_appended_seq_ = max_seq;
-  if (head_seq_ != 0 && !tree_.contains(head_seq_))
-    head_seq_ = 0;
-  if (base_seq_ != 0 && !tree_.contains(base_seq_))
+  if (head_seq() != 0 && !tree_.contains(head_seq()))
+    head_seq_.store(0, std::memory_order_relaxed);
+  if (base_seq() != 0 && !tree_.contains(base_seq()))
     return std::unexpected(
         corrupt_error(dir_, "base sequence is not in the tree"));
+  // The manifest on disk names exactly this anchor: it is the published
+  // view a failed save would roll back to.
+  published_view_ = live_view();
   return {};
 }
 
@@ -404,6 +475,7 @@ void UndoJournal::remove_stale_files() {
 }
 
 Result<void> UndoJournal::open_wal(const std::string &name) {
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   const auto path = path_of(name);
   std::FILE *file = open_append(path);
   if (file == nullptr)
@@ -417,6 +489,7 @@ Result<void> UndoJournal::open_wal(const std::string &name) {
 }
 
 void UndoJournal::close_wal() {
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (wal_ != nullptr) {
     std::fclose(wal_);
     wal_ = nullptr;
@@ -462,6 +535,7 @@ Result<void> UndoJournal::append(const Record &record) {
 }
 
 void UndoJournal::flush_buffers() {
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   store_.flush_buffers(); // payload bytes before the records that cite them
   if (wal_ == nullptr)
     return;
@@ -474,10 +548,16 @@ void UndoJournal::flush_buffers() {
 }
 
 Result<void> UndoJournal::sync_wal() {
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (!persistent())
     return {};
-  if (auto synced = store_.flush(); !synced)
+  if (auto synced = store_.flush(); !synced) {
+    // The payload bytes a WAL record cites must reach disk too: a failed
+    // store flush is a durability failure like a failed WAL fsync, and a
+    // later record would cite bytes whose tail did not survive.
+    write_failed_ = true;
     return synced;
+  }
   auto synced = file::sync_stream(wal_);
   if (!synced) {
     write_failed_ = true;
@@ -531,11 +611,11 @@ bool UndoJournal::refs_valid(const Transaction &txn) const {
 
 std::uint64_t UndoJournal::record(Transaction txn) {
   if (txn.changes.empty())
-    return head_seq_;
+    return head_seq();
   const std::uint64_t seq = next_seq_++;
   Entry &entry = tree_[seq];
-  entry.parent_seq = head_seq_;
-  head_seq_ = seq;
+  entry.parent_seq = head_seq();
+  head_seq_.store(seq, std::memory_order_relaxed);
   redo_path_.clear();
 
   if (persistent()) {
@@ -547,7 +627,13 @@ std::uint64_t UndoJournal::record(Transaction txn) {
     record.parent_seq = entry.parent_seq;
     record.txn = std::move(txn);
     spill_oversized_sides(record.txn);
-    (void)append(record); // a failure latches write_failed_
+    {
+      // The mutex closes over the append (and its auto-flush): a worker
+      // job holding it for a checkpoint window makes a group close wait,
+      // which is the documented v1 trade.
+      std::lock_guard<std::recursive_mutex> guard(mutex_);
+      (void)append(record); // a failure latches write_failed_
+    }
     entry.txn = std::move(record.txn);
   } else {
     // RAM journal: no WAL, but large sides still spill into the temp
@@ -556,8 +642,9 @@ std::uint64_t UndoJournal::record(Transaction txn) {
     entry.txn = std::move(txn);
   }
 
-  if (persistent() && records_since_checkpoint_ >= checkpoint_threshold_)
-    (void)checkpoint(next_seq_ - 1); // failures latch degraded_
+  // The threshold check runs inside enqueue_checkpoint under the mutex:
+  // the counter is worker-visible bookkeeping, not a UI-owned read.
+  enqueue_checkpoint(next_seq_ - 1);
   return seq;
 }
 
@@ -570,22 +657,25 @@ std::optional<Entry_info> UndoJournal::entry(std::uint64_t seq) const {
 }
 
 bool UndoJournal::can_undo() const {
-  return head_seq_ != 0 && tree_.contains(head_seq_);
+  return head_seq() != 0 && tree_.contains(head_seq());
 }
 
 bool UndoJournal::can_redo() const {
   if (redo_path_.empty())
     return false;
   const auto it = tree_.find(redo_path_.back());
-  return it != tree_.end() && it->second.parent_seq == head_seq_;
+  return it != tree_.end() && it->second.parent_seq == head_seq();
 }
 
 Result<void> UndoJournal::append_head_move(std::uint64_t from,
                                            std::uint64_t to) {
+  // The mutex covers the append only; the tree/head bookkeeping around it
+  // stays UI-owned.
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   Record record;
   record.type = Record_type::head_move;
   record.seq = 0; // meta records do not own a tree node
-  record.parent_seq = head_seq_;
+  record.parent_seq = head_seq();
   record.move_from = from;
   record.move_to = to;
   return append(record);
@@ -594,9 +684,9 @@ Result<void> UndoJournal::append_head_move(std::uint64_t from,
 std::optional<UndoJournal::Replay> UndoJournal::prepare_undo() const {
   if (!can_undo())
     return std::nullopt;
-  const auto it = tree_.find(head_seq_);
+  const auto it = tree_.find(head_seq());
   Replay replay;
-  replay.from = head_seq_;
+  replay.from = head_seq();
   replay.target = it->second.parent_seq;
   replay.redo = false;
   replay.txn = it->second.txn; // copy: the tree entry stays untouched
@@ -609,7 +699,7 @@ std::optional<UndoJournal::Replay> UndoJournal::prepare_undo() const {
 std::vector<UndoJournal::Replay>
 UndoJournal::prepare_undo_chain(std::size_t steps) const {
   std::vector<Replay> chain;
-  std::uint64_t seq = head_seq_;
+  std::uint64_t seq = head_seq();
   for (std::size_t i = 0; i < steps; ++i) {
     const auto it = tree_.find(seq);
     if (it == tree_.end())
@@ -639,7 +729,7 @@ std::vector<UndoJournal::Replay> UndoJournal::prepare_redo_chain() const {
     if (!chain.empty() && tag != "typing+")
       break; // the run ends at the first non-continuation
     Replay replay;
-    replay.from = head_seq_; // unused for redo ordering; commit updates
+    replay.from = head_seq(); // unused for redo ordering; commit updates
     replay.target = *it;
     replay.redo = true;
     replay.txn = entry->second.txn;
@@ -659,7 +749,7 @@ std::optional<UndoJournal::Replay> UndoJournal::prepare_redo() const {
   const std::uint64_t target = redo_path_.back();
   const auto it = tree_.find(target);
   Replay replay;
-  replay.from = head_seq_;
+  replay.from = head_seq();
   replay.target = target;
   replay.redo = true;
   replay.txn = it->second.txn;
@@ -737,9 +827,9 @@ bool UndoJournal::apply_step(Replay &replay, document::Document &doc,
             replay.positioned = true;
           }
           const document::Document::Mapped_scan info =
-              document::Document::scan_mapped(
-                  *mapping, ref.offset + offset_in_side,
-                  static_cast<std::size_t>(take));
+              document::Document::scan_mapped(*mapping,
+                                              ref.offset + offset_in_side,
+                                              static_cast<std::size_t>(take));
           doc.insert_mapped(at, mapping, ref.offset + offset_in_side,
                             static_cast<std::size_t>(take),
                             static_cast<std::size_t>(replay.line),
@@ -816,11 +906,11 @@ bool UndoJournal::apply_step(Replay &replay, document::Document &doc,
 void UndoJournal::commit(Replay &replay) {
   if (!replay.redo) {
     redo_path_.push_back(replay.from);
-    head_seq_ = replay.target;
+    head_seq_.store(replay.target, std::memory_order_relaxed);
     (void)append_head_move(replay.from, replay.target);
     return;
   }
-  head_seq_ = replay.target;
+  head_seq_.store(replay.target, std::memory_order_relaxed);
   redo_path_.pop_back();
   (void)append_head_move(replay.from, replay.target);
 }
@@ -828,12 +918,12 @@ void UndoJournal::commit(Replay &replay) {
 bool UndoJournal::undo(document::Document &doc) {
   if (!can_undo())
     return false;
-  const auto it = tree_.find(head_seq_);
-  const std::uint64_t from = head_seq_;
+  const auto it = tree_.find(head_seq());
+  const std::uint64_t from = head_seq();
   apply(doc, it->second.txn, true);
   redo_path_.push_back(from);
-  head_seq_ = it->second.parent_seq;
-  (void)append_head_move(from, head_seq_); // persistence latches write_failed_
+  head_seq_.store(it->second.parent_seq, std::memory_order_relaxed);
+  (void)append_head_move(from, head_seq()); // persistence latches write_failed_
   return true;
 }
 
@@ -842,9 +932,9 @@ bool UndoJournal::redo(document::Document &doc) {
     return false;
   const std::uint64_t target = redo_path_.back();
   const auto it = tree_.find(target);
-  const std::uint64_t from = head_seq_;
+  const std::uint64_t from = head_seq();
   apply(doc, it->second.txn, false);
-  head_seq_ = target;
+  head_seq_.store(target, std::memory_order_relaxed);
   redo_path_.pop_back();
   (void)append_head_move(from, target);
   return true;
@@ -852,27 +942,27 @@ bool UndoJournal::redo(document::Document &doc) {
 
 Result<void> UndoJournal::jump_to(std::uint64_t target,
                                   document::Document &doc) {
-  if (target == head_seq_)
+  if (target == head_seq())
     return {};
   if (target != 0 && !tree_.contains(target))
     return std::unexpected(Error{Error_code::not_found, dir_,
                                  "sequence " + std::to_string(target)});
-  const std::uint64_t from = head_seq_;
+  const std::uint64_t from = head_seq();
   if (auto applied = apply_path(from, target, doc); !applied)
     return applied;
-  head_seq_ = target;
+  head_seq_.store(target, std::memory_order_relaxed);
   redo_path_.clear();
   (void)append_head_move(from, target);
   return {};
 }
 
 Result<void> UndoJournal::restore_to_head(document::Document &doc) {
-  if (head_seq_ == base_seq_)
+  if (head_seq() == base_seq())
     return {};
-  const std::uint64_t target = head_seq_;
-  if (auto applied = apply_path(base_seq_, target, doc); !applied) {
+  const std::uint64_t target = head_seq();
+  if (auto applied = apply_path(base_seq(), target, doc); !applied) {
     // the document is at base; leave the journal consistent with it
-    head_seq_ = base_seq_;
+    head_seq_.store(base_seq(), std::memory_order_relaxed);
     redo_path_.clear();
     return applied;
   }
@@ -1043,27 +1133,64 @@ Result<void> UndoJournal::apply(document::Document &doc, const Transaction &txn,
   return {};
 }
 
+// The live in-memory anchor under the held mutex: what a manifest written
+// right now must say. Threshold jobs capture this at run time (a failed
+// save's rollback has landed by then — FIFO), save jobs publish their
+// enqueue-time capture, and the open/migrate paths use it directly.
+UndoJournal::Manifest_view UndoJournal::live_view() const {
+  Manifest_view view;
+  view.base_doc_hash = base_doc_hash_;
+  view.base_meta = base_meta_;
+  view.base_block_size = base_block_size_;
+  view.base_block_count = base_block_count_;
+  view.base_blocks_file = base_blocks_file_;
+  view.base_blocks_digest = base_blocks_digest_;
+  view.base_seq = base_seq();
+  view.head_seq = head_seq();
+  return view;
+}
+
 Result<void> UndoJournal::write_manifest_now() {
+  // Open and migrate paths only — no worker job can be in flight here:
+  // open runs before any worker exists for this journal, and the
+  // migrate/relocate/move paths hold the journal mutex so queued jobs
+  // wait. The worker side never uses this path: threshold jobs re-capture
+  // live_view() at run time, save jobs publish job.view.
+  return write_manifest_view(live_view());
+}
+
+// The worker's manifest write: the anchor and head come from the view the
+// caller passes (a save's enqueue-time capture, a threshold job's run-time
+// re-capture clamped to last_appended_seq_, or an open/migrate's live
+// view), the file-side state from the live (mutex-held) members, so the
+// two never disagree. On success published_view_ moves with it — the
+// rollback source the next failed save restores to.
+Result<void> UndoJournal::write_manifest_view(const Manifest_view &view) {
   Manifest manifest;
   manifest.version = 3;
   manifest.doc_id = doc_id_;
-  manifest.base_doc_hash = base_doc_hash_;
-  manifest.base_doc_size = base_meta_.size;
-  manifest.base_doc_mtime_ns = base_meta_.mtime_ns;
-  manifest.base_doc_file_id = base_meta_.id;
-  manifest.base_block_size = base_block_size_;
-  manifest.base_block_count = base_block_count_;
-  manifest.base_blocks_file = base_blocks_file_;
-  manifest.base_blocks_digest = base_blocks_digest_;
+  manifest.base_doc_hash = view.base_doc_hash;
+  manifest.base_doc_size = view.base_meta.size;
+  manifest.base_doc_mtime_ns = view.base_meta.mtime_ns;
+  manifest.base_doc_file_id = view.base_meta.id;
+  manifest.base_block_size = view.base_block_size;
+  manifest.base_block_count = view.base_block_count;
+  manifest.base_blocks_file = view.base_blocks_file;
+  manifest.base_blocks_digest = view.base_blocks_digest;
   manifest.generation = generation_;
-  manifest.base_seq = base_seq_;
-  manifest.head_seq = head_seq_;
+  manifest.base_seq = view.base_seq;
+  manifest.head_seq = view.head_seq;
   manifest.durable_seq = durable_seq_;
   manifest.segments = segment_files_;
   manifest.wals = wal_files_;
   // A failed manifest write leaves the WAL and all segments intact; the
   // caller decides whether that is a degraded anchor or a dead journal.
-  return save_manifest(path_of("manifest.json"), manifest);
+  if (auto saved = save_manifest(path_of("manifest.json"), manifest); !saved)
+    return saved;
+  // Committed: published_view_ moves with the manifest — the rollback
+  // source the next failed save restores to.
+  published_view_ = view;
+  return {};
 }
 
 std::vector<Record> UndoJournal::collect_records(std::uint64_t from,
@@ -1086,10 +1213,8 @@ std::vector<Record> UndoJournal::collect_records(std::uint64_t from,
   return records;
 }
 
-Result<void> UndoJournal::write_segment_for(std::uint64_t from,
-                                            std::uint64_t upto,
-                                            std::string &name) {
-  auto records = collect_records(from, upto);
+Result<void> UndoJournal::write_segment_records(std::vector<Record> records,
+                                                std::string &name) {
   if (records.empty())
     return std::unexpected(corrupt_error(dir_, "no records to fold"));
   // A record the reader rejects must not reach a segment: the next open
@@ -1130,33 +1255,142 @@ UndoJournal::compact_segments(const std::vector<std::string> &files,
   return write_segment(path_of(name), all);
 }
 
-Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
-  if (!persistent())
-    return {};
-  if (auto synced = sync_wal(); !synced)
-    return synced;
-
-  // Everything the WAL holds (changesets, including abandoned branches)
-  // must land in the cold segments before the WAL may be dropped.
-  const std::uint64_t covered = std::max(upto, segment_seq_max_);
-  if (records_since_checkpoint_ == 0 && covered == segment_seq_max_ &&
-      segment_files_.size() <= kMaxSegments) {
-    // nothing new to fold in: only the base anchor can have moved, so
-    // refresh the manifest and leave the WAL generation alone
-    if (auto written = write_manifest_now(); !written) {
-      degraded_ = true; // the WAL is still valid; only the anchor lags
-      return written;
+void UndoJournal::run_write_job(Write_job &job) {
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
+  if (job.is_save && job.has_blocks) {
+    // The blocks file lands before the manifest switch: a failure leaves
+    // the previous anchor (and its manifest) fully intact.
+    if (auto written =
+            file::write_atomic(path_of(job.blocks_name), job.blocks_raw);
+        !written) {
+      restore_anchor(); // the disk never left the published anchor
+      degraded_ = true;
+      return;
     }
-    return {};
+  }
+  if (!run_checkpoint_job(job)) {
+    if (job.is_save) {
+      // The synchronous path's rollback, now on the worker under this
+      // mutex: the manifest never left published_view_, so the in-memory
+      // view rolls back to exactly that — not to the intermediate,
+      // never-published anchor a later queued save's enqueue switch had
+      // moved it to.
+      restore_anchor();
+      // The anchor's blocks payload (if it landed) is an orphan now; a
+      // reused name stays: the old manifest still points at it.
+      if (job.has_blocks && job.blocks_name != job.old_blocks_file) {
+        std::error_code ec;
+        std::filesystem::remove(path_of(job.blocks_name), ec);
+      }
+    }
+    return;
+  }
+  if (job.is_save && !job.old_blocks_file.empty() &&
+      job.old_blocks_file != job.blocks_name) {
+    std::error_code ec;
+    std::filesystem::remove(path_of(job.old_blocks_file), ec);
+  }
+  // A successful save whose epoch is still the newest re-applies its
+  // captured view: an earlier save's failure rolled the in-memory anchor
+  // back to published_view_, and this job's manifest just committed with
+  // the same view — memory converges to the manifest. (Not the newest: a
+  // later save is queued behind; its own success converges. No earlier
+  // failure: memory already holds this view from the enqueue-time switch
+  // — the re-apply is idempotent.)
+  if (job.is_save && job.save_epoch == save_epoch_)
+    apply_view(job.view);
+}
+
+// The memory anchor fields of a Manifest_view: the shared body of the
+// failed-save rollback and the newest-save convergence (run_write_job
+// holds the journal mutex for both).
+void UndoJournal::apply_view(const Manifest_view &view) {
+  base_seq_.store(view.base_seq, std::memory_order_relaxed);
+  base_doc_hash_ = view.base_doc_hash;
+  base_meta_ = view.base_meta;
+  base_block_size_ = view.base_block_size;
+  base_block_count_ = view.base_block_count;
+  base_blocks_file_ = view.base_blocks_file;
+  base_blocks_digest_ = view.base_blocks_digest;
+}
+
+// A save job failed: the on-disk manifest never left published_view_ —
+// the anchor as it stood at the last successful manifest write — so the
+// in-memory view rolls back to exactly that under the job's mutex (never
+// to the intermediate, never-published anchor a later queued save's
+// enqueue switch had moved it to). The one worker->UI crossing — see
+// Editor::at_saved_position for the unlocked base_seq() read.
+void UndoJournal::restore_anchor() { apply_view(published_view_); }
+
+// Queue a threshold-triggered checkpoint (no anchor move). The threshold
+// check and the tree snapshot happen under the mutex: the counter is
+// worker-visible bookkeeping, not a UI-owned read.
+void UndoJournal::enqueue_checkpoint(std::uint64_t upto) {
+  Write_job job;
+  {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    if (!persistent() || records_since_checkpoint_ < checkpoint_threshold_)
+      return;
+    job.upto = upto;
+    job.records = collect_records(segment_seq_max_ + 1, upto);
+    job.wal_pos =
+        wal_ != nullptr ? static_cast<std::uint64_t>(std::ftell(wal_)) : 0;
+    // The manifest view is captured at RUN time (run_checkpoint_job calls
+    // live_view() for threshold jobs): FIFO puts any earlier save ahead,
+    // so a failed save's rollback has landed before this job publishes,
+    // and no manifest carries a failed save's uncommitted anchor.
+    // The crossing is consumed here, not at the worker's publish: a job
+    // that cannot rotate (late appends) or fails must not leave the
+    // threshold latched, or every later record re-enqueues a no-op job
+    // (each an fsync round trip behind the mutex).
+    records_since_checkpoint_ = 0;
+  }
+  enqueue_write(std::move(job));
+}
+
+// The worker's checkpoint: fold the enqueue-time snapshot above the live
+// segment_seq_max_ into a new segment, commit the manifest, and rotate the
+// WAL. Records appended after the enqueue went into the SAME WAL, so a
+// rotation that would strand them is skipped: the fold + manifest commit
+// still land, the WAL is kept, and the next checkpoint folds the rest.
+// Nothing the WAL holds is ever deleted uncovered.
+bool UndoJournal::run_checkpoint_job(Write_job &job) {
+  if (auto synced = sync_wal(); !synced) {
+    // sync_wal latched write_failed_ (a failed WAL fsync or a failed
+    // payload-store flush): durability is broken and no checkpoint can
+    // make it whole.
+    return false;
+  }
+
+  // Everything the WAL held at enqueue time (changesets, including
+  // abandoned branches) must land in the cold segments before the WAL may
+  // be dropped.
+  const std::uint64_t covered = std::max(job.upto, segment_seq_max_);
+  std::vector<Record> delta;
+  delta.reserve(job.records.size());
+  for (Record &record : job.records)
+    if (record.seq > segment_seq_max_)
+      delta.push_back(std::move(record));
+
+  // Nothing foldable and only the anchor moved: refresh the manifest from
+  // the job's captured view and leave the WAL generation alone.
+  if (delta.empty() && covered == segment_seq_max_ &&
+      segment_files_.size() <= kMaxSegments) {
+    if (job.is_save) {
+      if (auto written = write_manifest_view(job.view); !written) {
+        degraded_ = true; // the WAL is still valid; only the anchor lags
+        return false;
+      }
+    }
+    return true;
   }
   std::string new_segment;
   bool wrote_segment = false;
-  if (covered > segment_seq_max_) {
-    if (auto wrote =
-            write_segment_for(segment_seq_max_ + 1, covered, new_segment);
+  if (!delta.empty()) {
+    if (auto wrote = write_segment_records(std::move(delta), new_segment);
         !wrote) {
       degraded_ = true; // the WAL is intact; only this checkpoint failed
-      return wrote;     // keep the WAL; nothing is lost
+      return false;
     }
     wrote_segment = true;
   }
@@ -1164,7 +1398,6 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
   std::vector<std::string> next_segments = segment_files_;
   if (wrote_segment)
     next_segments.push_back(new_segment);
-
   std::string merged;
   if (next_segments.size() > kMaxSegments &&
       compact_segments(next_segments, merged).has_value()) {
@@ -1172,12 +1405,69 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
     next_segments = {merged};
   }
 
+  // The view this job publishes: saves carry the enqueue-time capture (the
+  // anchor at the save call); threshold jobs re-capture the live anchor —
+  // FIFO put any earlier save before them, so a failed save's rollback has
+  // landed and the published manifest stays consistent. The re-captured
+  // head is clamped to last_appended_seq_: the UI writes head_seq_ (a
+  // relaxed atomic) BEFORE the record's WAL append, so the read can see a
+  // head whose record is still waiting behind this job's mutex window —
+  // publishing it would name a seq the manifest's own files never
+  // covered, and the next open clamps head to base, dropping the undo
+  // position. (last_appended_seq_ is updated by append() under the same
+  // mutex this job holds, so the clamp cannot race.)
+  Manifest_view view = job.is_save ? job.view : live_view();
+  if (!job.is_save)
+    view.head_seq = std::min<std::uint64_t>(view.head_seq, last_appended_seq_);
+
+  // Something appended after the enqueue - changesets or seq-0 HEAD_MOVEs
+  // the seq counter cannot see - shares the old WAL: keep it. A rotation
+  // would delete records the snapshot never saw; the fold and the manifest
+  // commit still land, and the late writes fold at the next checkpoint.
+  // Detected by stream position, which catches every append kind (and the
+  // conservative false positives — a WAL rotated by an earlier FIFO job —
+  // are safe: keeping the WAL only defers the rotation).
+  if (job.wal_pos !=
+      (wal_ != nullptr ? static_cast<std::uint64_t>(std::ftell(wal_)) : 0)) {
+    if (!wrote_segment && !job.is_save)
+      return true; // nothing landed; the WAL keeps everything
+    const auto old_generation = generation_;
+    const auto old_segments = segment_files_;
+    const auto old_max = segment_seq_max_;
+    ++generation_; // folds without rotation still need fresh file names
+    segment_files_ = next_segments;
+    // Records <= covered are in the committed segment; the rest stay in
+    // the kept WAL for the next job's fold. Skipping this leaves
+    // segment_seq_max_ behind the manifest's base_seq forever: under
+    // sustained recording the WAL never rotates, and every threshold
+    // crossing re-folds the whole unrotated range under the mutex — the
+    // stall this worker exists to remove — and a save anchored past the
+    // segments' reach fails the next open outright ("base sequence is not
+    // in the segments"), wiping the history on reopen.
+    if (wrote_segment)
+      segment_seq_max_ = covered;
+    if (auto written = write_manifest_view(view); !written) {
+      generation_ = old_generation;
+      segment_files_ = old_segments;
+      segment_seq_max_ = old_max;
+      degraded_ = true;
+      return false;
+    }
+    // committed: sweep segment files the new list dropped
+    std::error_code ec;
+    for (const auto &old : old_segments)
+      if (std::find(segment_files_.begin(), segment_files_.end(), old) ==
+          segment_files_.end())
+        std::filesystem::remove(path_of(old), ec);
+    return true;
+  }
+
   const std::uint64_t new_gen = generation_ + 1;
   const auto new_wal = numbered("wal-", ".log", new_gen);
   std::FILE *new_file = open_append(path_of(new_wal));
   if (new_file == nullptr) {
     degraded_ = true; // the old WAL is still valid and appendable
-    return std::unexpected(io_error(path_of(new_wal), "cannot open new WAL"));
+    return false;
   }
 
   const auto old_generation = generation_;
@@ -1185,11 +1475,14 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
   const auto old_max = segment_seq_max_;
   const auto old_wals = wal_files_;
   generation_ = new_gen;
+  // Unconditional: when no segment was written (an earlier FIFO job
+  // already folded the range) covered == segment_seq_max_, so the
+  // assignment is a no-op; a successful compaction still publishes.
   segment_files_ = next_segments;
   segment_seq_max_ = covered;
   wal_files_.push_back(new_wal);
 
-  if (auto written = write_manifest_now(); !written) {
+  if (auto written = write_manifest_view(view); !written) {
     generation_ = old_generation;
     segment_files_ = old_segments;
     segment_seq_max_ = old_max;
@@ -1198,7 +1491,7 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
     std::error_code ec;
     std::filesystem::remove(path_of(new_wal), ec);
     degraded_ = true; // the WAL is intact; only the manifest update failed
-    return written;
+    return false;
   }
 
   // committed: switch the append stream, then delete superseded files
@@ -1206,7 +1499,6 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
   wal_ = new_file;
   wal_name_ = new_wal;
   wal_files_ = {new_wal};
-  records_since_checkpoint_ = 0;
 
   std::error_code ec;
   for (const auto &old : old_wals)
@@ -1216,43 +1508,44 @@ Result<void> UndoJournal::checkpoint(std::uint64_t upto) {
     if (std::find(segment_files_.begin(), segment_files_.end(), old) ==
         segment_files_.end())
       std::filesystem::remove(path_of(old), ec);
-  return {};
+  return true;
 }
 
+// Async save (string anchor): the in-memory anchor switches right here
+// (the UI sees the new base immediately); the checkpoint and the manifest
+// commit run on the worker, and a failure latches degraded_ and rolls the
+// in-memory view back to the published anchor (restore_anchor). A later
+// queued save's success re-applies its own view, so memory converges to
+// the manifest it committed.
 Result<void> UndoJournal::mark_saved(std::string_view doc_hash) {
-  const std::uint64_t old_base_seq = base_seq_;
-  base_seq_ = head_seq_;
-  if (!persistent())
+  if (!persistent()) {
+    base_seq_.store(head_seq(), std::memory_order_relaxed);
     return {};
-  const std::string old_hash = base_doc_hash_;
-  const platform::File_metadata old_meta = base_meta_;
-  const std::uint64_t old_size = base_block_size_;
-  const std::uint64_t old_count = base_block_count_;
-  const std::string old_blocks_file = base_blocks_file_;
-  const std::string old_digest = base_blocks_digest_;
-  base_doc_hash_ = std::string(doc_hash);
-  // A plain-string anchor describes neither blocks nor a file identity.
-  base_meta_ = {};
-  base_block_size_ = 0;
-  base_block_count_ = 0;
-  base_blocks_file_.clear();
-  base_blocks_digest_.clear();
-  if (auto saved = checkpoint(next_seq_ - 1); !saved) {
-    // The old manifest is still on disk and still points at the old
-    // anchor: restore the in-memory view to match it.
-    base_seq_ = old_base_seq;
-    base_doc_hash_ = old_hash;
-    base_meta_ = old_meta;
-    base_block_size_ = old_size;
-    base_block_count_ = old_count;
-    base_blocks_file_ = old_blocks_file;
-    base_blocks_digest_ = old_digest;
-    return saved;
   }
-  if (!old_blocks_file.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(path_of(old_blocks_file), ec);
+  Write_job job;
+  job.is_save = true;
+  {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    job.upto = next_seq_ - 1;
+    job.records = collect_records(segment_seq_max_ + 1, job.upto);
+    job.old_blocks_file = base_blocks_file_;
+    base_seq_.store(head_seq(), std::memory_order_relaxed);
+    job.wal_pos =
+        wal_ != nullptr ? static_cast<std::uint64_t>(std::ftell(wal_)) : 0;
+    // A save job covers the accumulated WAL as well: consume the crossing
+    // (see enqueue_checkpoint for why this cannot wait for the publish).
+    records_since_checkpoint_ = 0;
+    base_doc_hash_ = std::string(doc_hash);
+    // A plain-string anchor describes neither blocks nor a file identity.
+    base_meta_ = {};
+    base_block_size_ = 0;
+    base_block_count_ = 0;
+    base_blocks_file_.clear();
+    base_blocks_digest_.clear();
+    job.save_epoch = ++save_epoch_;
+    job.view = live_view();
   }
+  enqueue_write(std::move(job));
   return {};
 }
 
@@ -1260,7 +1553,7 @@ Result<void> UndoJournal::apply_anchor(const Save_anchor &anchor) {
   std::string new_file;
   std::string new_digest;
   if (!anchor.blocks.empty()) {
-    new_file = numbered("blocks-", ".bin", base_seq_);
+    new_file = numbered("blocks-", ".bin", base_seq());
     std::string raw(anchor.blocks.size() * sizeof(Block_digest), '\0');
     std::memcpy(raw.data(), anchor.blocks.data(), raw.size());
     if (auto written = file::write_atomic(path_of(new_file), raw); !written)
@@ -1278,50 +1571,55 @@ Result<void> UndoJournal::apply_anchor(const Save_anchor &anchor) {
 }
 
 Result<void> UndoJournal::mark_saved(const Save_anchor &anchor) {
-  return mark_saved(anchor, head_seq_);
+  return mark_saved(anchor, head_seq());
 }
 
+// The async save: same contract as the string variant. The blocks payload
+// (name, bytes, digest) is prepared here and handed to the worker; its
+// write lands before the job's manifest commit, so a failure leaves the
+// previous anchor's manifest fully intact.
 Result<void> UndoJournal::mark_saved(const Save_anchor &anchor,
                                      std::uint64_t base_seq) {
-  const std::uint64_t old_base_seq = base_seq_;
-  base_seq_ = base_seq;
-  if (!persistent())
+  if (!persistent()) {
+    base_seq_.store(base_seq, std::memory_order_relaxed);
     return {};
-
-  // The new blocks file is written before the manifest switch; a failure
-  // leaves the previous anchor (and its manifest) fully intact.
-  const std::string old_blocks_file = base_blocks_file_;
-  const std::string old_hash = base_doc_hash_;
-  const platform::File_metadata old_meta = base_meta_;
-  const std::uint64_t old_size = base_block_size_;
-  const std::uint64_t old_count = base_block_count_;
-  const std::string old_digest = base_blocks_digest_;
-  if (auto applied = apply_anchor(anchor); !applied) {
-    base_seq_ = old_base_seq;
-    degraded_ = true; // the WAL stays appendable; the anchor did not land
-    return applied;
   }
-  const std::string new_blocks_file = base_blocks_file_;
-  if (auto saved = checkpoint(next_seq_ - 1); !saved) {
-    base_seq_ = old_base_seq;
-    base_doc_hash_ = old_hash;
-    base_meta_ = old_meta;
-    base_block_size_ = old_size;
-    base_block_count_ = old_count;
-    base_blocks_file_ = old_blocks_file;
-    base_blocks_digest_ = old_digest;
-    // Re-saving at the same base seq reuses the old file name; deleting it
-    // would take out the file the untouched manifest still references.
-    if (!new_blocks_file.empty() && new_blocks_file != old_blocks_file) {
-      std::error_code ec;
-      std::filesystem::remove(path_of(new_blocks_file), ec);
+  Write_job job;
+  job.is_save = true;
+  {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
+    job.upto = next_seq_ - 1;
+    job.records = collect_records(segment_seq_max_ + 1, job.upto);
+    job.old_blocks_file = base_blocks_file_;
+    base_seq_.store(base_seq, std::memory_order_relaxed);
+    job.wal_pos =
+        wal_ != nullptr ? static_cast<std::uint64_t>(std::ftell(wal_)) : 0;
+    // A save job covers the accumulated WAL as well: consume the crossing
+    // (see enqueue_checkpoint for why this cannot wait for the publish).
+    records_since_checkpoint_ = 0;
+    if (anchor.blocks.empty()) {
+      base_block_size_ = 0;
+      base_block_count_ = 0;
+      base_blocks_file_.clear();
+      base_blocks_digest_.clear();
+    } else {
+      job.has_blocks = true;
+      job.blocks_name = numbered("blocks-", ".bin", base_seq);
+      std::string raw(anchor.blocks.size() * sizeof(Block_digest), '\0');
+      std::memcpy(raw.data(), anchor.blocks.data(), raw.size());
+      job.blocks_raw = std::move(raw);
+      job.blocks_digest = sha256_hex(job.blocks_raw);
+      base_block_size_ = hash_block_size;
+      base_block_count_ = anchor.blocks.size();
+      base_blocks_file_ = job.blocks_name;
+      base_blocks_digest_ = job.blocks_digest;
     }
-    return saved;
+    base_doc_hash_ = anchor.strong_hash;
+    base_meta_ = anchor.meta;
+    job.save_epoch = ++save_epoch_;
+    job.view = live_view();
   }
-  if (!old_blocks_file.empty() && old_blocks_file != new_blocks_file) {
-    std::error_code ec;
-    std::filesystem::remove(path_of(old_blocks_file), ec);
-  }
+  enqueue_write(std::move(job));
   return {};
 }
 
@@ -1416,13 +1714,13 @@ bool UndoJournal::anchor_matches(const Manifest &manifest,
 
 Result<void> UndoJournal::discard_unsaved() {
   redo_path_.clear(); // an undo back to base can still hold a redo path
-  if (head_seq_ == base_seq_)
+  if (head_seq() == base_seq())
     return {};
-  const std::uint64_t from = head_seq_;
-  head_seq_ = base_seq_;
+  const std::uint64_t from = head_seq();
+  head_seq_.store(base_seq(), std::memory_order_relaxed);
   if (!persistent())
     return {};
-  return append_head_move(from, base_seq_);
+  return append_head_move(from, base_seq());
 }
 
 Result<Payload_ref> UndoJournal::append_payload(std::string_view bytes) {
@@ -1480,6 +1778,7 @@ Result<void> UndoJournal::flush() {
 }
 
 void UndoJournal::set_checkpoint_threshold(std::size_t records) {
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   checkpoint_threshold_ = records == 0 ? 1 : records;
 }
 
@@ -1517,6 +1816,9 @@ Result<void> UndoJournal::prepare_target(const std::string &dir,
 }
 
 Result<void> UndoJournal::begin_migration(const std::string &new_dir) {
+  // The directory preparation holds the mutex: queued jobs wait until the
+  // new journal is ready before they touch it.
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (!dir_.empty() || new_dir.empty())
     return std::unexpected(
         Error{Error_code::no_path, new_dir, "not a memory journal"});
@@ -1554,6 +1856,7 @@ Result<void> UndoJournal::begin_migration(const std::string &new_dir) {
 
 Result<void> UndoJournal::migrate_to(const std::string &new_dir,
                                      std::string_view doc_hash) {
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (auto begun = begin_migration(new_dir); !begun)
     return begun;
   // The formerly-RAM journal persists: the temp payloads.bin moves into
@@ -1564,7 +1867,7 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
     lock_.release();
     return std::unexpected(moved.error());
   }
-  base_seq_ = head_seq_;
+  base_seq_.store(head_seq(), std::memory_order_relaxed);
   base_doc_hash_ = std::string(doc_hash);
   base_meta_ = {};
   base_block_size_ = 0;
@@ -1582,12 +1885,13 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
 
 Result<void> UndoJournal::migrate_to(const std::string &new_dir,
                                      const Save_anchor &anchor) {
-  return migrate_to(new_dir, anchor, head_seq_);
+  return migrate_to(new_dir, anchor, head_seq());
 }
 
 Result<void> UndoJournal::migrate_to(const std::string &new_dir,
                                      const Save_anchor &anchor,
                                      std::uint64_t base_seq) {
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (auto begun = begin_migration(new_dir); !begun)
     return begun;
   // Same as the string-hash migrate: the temp payloads.bin moves into
@@ -1598,7 +1902,7 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
     lock_.release();
     return std::unexpected(moved.error());
   }
-  base_seq_ = base_seq;
+  base_seq_.store(base_seq, std::memory_order_relaxed);
   if (auto applied = apply_anchor(anchor); !applied) {
     close_wal();
     dir_.clear();
@@ -1617,6 +1921,10 @@ Result<void> UndoJournal::migrate_to(const std::string &new_dir,
 Result<void> UndoJournal::relocate_to(const std::string &new_dir) {
   if (dir_ == new_dir)
     return {}; // same path: only the anchor moves
+
+  // The whole file shuffle (sync, close, move, reopen) holds the mutex:
+  // queued jobs wait until the journal sits at its new path.
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
 
   // Validate and empty the target *before* touching our own journal: a
   // refused move must leave the old path's history exactly as it was.
@@ -1680,6 +1988,9 @@ Result<void> UndoJournal::relocate_to(const std::string &new_dir) {
 
 Result<void> UndoJournal::move_to(const std::string &new_dir,
                                   std::string_view doc_hash) {
+  // The dispatch and everything it chains into holds the mutex; queued
+  // jobs wait until the move has settled.
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (new_dir.empty())
     return std::unexpected(Error{Error_code::no_path, new_dir, "empty path"});
   if (!persistent())
@@ -1691,12 +2002,15 @@ Result<void> UndoJournal::move_to(const std::string &new_dir,
 
 Result<void> UndoJournal::move_to(const std::string &new_dir,
                                   const Save_anchor &anchor) {
-  return move_to(new_dir, anchor, head_seq_);
+  return move_to(new_dir, anchor, head_seq());
 }
 
 Result<void> UndoJournal::move_to(const std::string &new_dir,
                                   const Save_anchor &anchor,
                                   std::uint64_t base_seq) {
+  // The dispatch and everything it chains into holds the mutex; queued
+  // jobs wait until the move has settled.
+  std::lock_guard<std::recursive_mutex> guard(mutex_);
   if (new_dir.empty())
     return std::unexpected(Error{Error_code::no_path, new_dir, "empty path"});
   if (!persistent())

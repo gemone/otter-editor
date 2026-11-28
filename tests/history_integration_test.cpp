@@ -291,7 +291,8 @@ TEST_CASE("integration: saves anchor, unsaved edits replay after a crash") {
   CHECK(text_of(doc) == at_crash);
   REQUIRE(journal->head_seq() == 4);
 
-  (void)journal->flush(); // the crash image holds every fflushed record
+  (void)journal->flush();  // the crash image holds every fflushed record
+  journal->drain_writes(); // and the worker's committed save, too
   copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   journal.reset();
 
@@ -439,7 +440,9 @@ TEST_CASE("integration: editor timeline survives save, crash and reopen") {
     REQUIRE(editor.redo());
     CHECK(text_of(doc) == s4);
 
-    // crash image: still-open journal, no destructor, no extra flush
+    // Crash image: the worker's committed jobs land first (a quiescent
+    // image; no destructor flush behind it).
+    editor.journal_->drain_writes();
     copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   }
 
@@ -533,6 +536,7 @@ TEST_CASE("integration: async save anchors the snapshot, not later edits") {
 
     // Crash image after the save: reopening the saved bytes (s1) replays
     // the edits recorded after the snapshot sequence.
+    editor.journal_->drain_writes();
     copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
     CHECK(snapshot_seq < editor.save_point().value_or(0));
   }
@@ -573,6 +577,7 @@ TEST_CASE("integration: save-as move keeps the timeline across a crash") {
     REQUIRE(editor.on_text_input(">"));
     CHECK(text_of(doc) == ">hello!");
     editor.mark_saved(sha256_hex(">hello!")); // close the burst, checkpoint
+    editor.journal_->drain_writes();
     copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   }
 
@@ -620,6 +625,7 @@ TEST_CASE("integration: a torn WAL tail loses only the torn record") {
   insert_at(*journal, doc, 9, "jkl");
   REQUIRE(text_of(doc) == "abcdefghijkl");
   (void)journal->flush();
+  journal->drain_writes(); // the worker's save commits before the image
 
   copy_journal(dir, (std::filesystem::path(snaps) / "torn").string());
   journal.reset();
@@ -734,6 +740,7 @@ TEST_CASE("integration: 1 MiB document keeps every history state") {
   const std::size_t final_entries = journal->entry_count();
   const std::string final_text = shadow;
   (void)journal->flush();
+  journal->drain_writes(); // the worker's saves commit before the image
   copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   journal.reset();
 

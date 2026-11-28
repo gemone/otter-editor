@@ -20,12 +20,16 @@
 #include "platform/config.h"
 #include "platform/process.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -299,7 +303,8 @@ TEST_CASE("anchor: a tail appended past the last block is refused") {
   std::filesystem::remove_all(dir);
 }
 
-TEST_CASE("anchor: a failed blocks write keeps the previous base seq") {
+TEST_CASE(
+    "anchor: a failed blocks write restores the anchor and republishes it") {
   const std::string dir = fresh_temp_dir("otter_anchor_apply_fail");
   const std::string text = "apply anchor failure";
   Document doc;
@@ -313,18 +318,123 @@ TEST_CASE("anchor: a failed blocks write keeps the previous base seq") {
     anchor.meta = meta;
     anchor.blocks = blocks;
     REQUIRE((*opened)->mark_saved(anchor, 1).has_value());
+    (*opened)->drain_writes();
     REQUIRE((*opened)->base_seq() == 1);
 
-    // A directory where the blocks temp file must go fails the write.
-    std::error_code ec;
-    REQUIRE(std::filesystem::create_directory(
-        otter::file::temp_path_for(
-            (std::filesystem::path(dir) / "blocks-000002.bin").string()),
-        ec));
-    REQUIRE_FALSE(ec);
+    // A write obstacle at the blocks file's final path fails the worker's
+    // blocks write on both platforms (see plant_write_obstacle).
+    plant_write_obstacle(
+        (std::filesystem::path(dir) / "blocks-000002.bin").string());
 
-    CHECK_FALSE((*opened)->mark_saved(anchor, 2).has_value());
-    CHECK((*opened)->base_seq() == 1);
+    // Async save: the enqueue succeeds, the worker's blocks write fails,
+    // the failure latches degraded_ (the poll the App reads), and the
+    // in-memory anchor rolls back to the prior one - the on-disk manifest
+    // never left it, so the next manifest must not name a file that was
+    // never written (a dangling base_blocks_file_ fails the next Layer-2
+    // open and wipes the history).
+    CHECK((*opened)->mark_saved(anchor, 2).has_value());
+    (*opened)->drain_writes();
+    CHECK((*opened)->degraded());
+    CHECK((*opened)->base_seq() == 1); // rolled back, not left moved
+    auto manifest = read_manifest(dir + "/manifest.json");
+    REQUIRE(manifest);
+    CHECK(manifest->base_seq == 1); // the on-disk anchor did not move
+
+    // A later checkpoint must publish a CONSISTENT manifest (never the
+    // failed save's uncommitted anchor): the named blocks file exists and
+    // the anchor still verifies on Layer 2.
+    (*opened)->set_checkpoint_threshold(2);
+    insert_at(**opened, doc, text.size(), "!");
+    insert_at(**opened, doc, text.size() + 1, "?");
+    (*opened)->drain_writes();
+    auto published = read_manifest(dir + "/manifest.json");
+    REQUIRE(published);
+    CHECK(published->base_seq == 1);
+    CHECK(published->base_blocks_file == "blocks-000001.bin");
+    CHECK(std::filesystem::exists(
+        (std::filesystem::path(dir) / "blocks-000001.bin").string()));
+  }
+  // Reopen: Layer 2 verifies the published anchor and the timeline after
+  // the failed save replays in full.
+  {
+    auto reopened = UndoJournal::open(dir, make_witness(meta, blocks));
+    REQUIRE(reopened);
+    CHECK((*reopened)->base_seq() == 1);
+    CHECK((*reopened)->head_seq() == 2);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("anchor: two queued saves, the first fails — memory converges") {
+  // The pre-fix rollback restored the in-memory anchor to job.prior_view:
+  // for the second of two QUEUED saves that was the first save's
+  // never-published anchor. The first job failing then left memory on a
+  // never-published anchor (or — both failing — on an anchor whose blocks
+  // file the failure sweep had removed) while later manifests carried it
+  // forward; reopening as the saved file wiped the history (30/30 in the
+  // reviewer's repro). Now: a failure rolls back to published_view_ (the
+  // anchor the manifest actually carries) and the newest save's success
+  // re-applies its own view — memory converges to the manifest.
+  const auto dir = fresh_temp_dir("otter_anchor_chain_fail");
+  {
+    auto journal = open_journal(dir, sha256_hex(""));
+    REQUIRE(journal);
+    Document doc;
+    doc.insert(0, "seed");
+    insert_at(*journal, doc, doc.byte_length(), "a"); // seq 1
+    insert_at(*journal, doc, doc.byte_length(), "b"); // seq 2
+
+    // A write obstacle at the first save's blocks file final path fails
+    // the worker's blocks write on both platforms (see
+    // plant_write_obstacle); a second save (a plain string anchor at the
+    // head) queues right behind it.
+    plant_write_obstacle(
+        (std::filesystem::path(dir) / "blocks-000001.bin").string());
+
+    Save_anchor anchor;
+    anchor.blocks.push_back(Block_digest{});
+    anchor.strong_hash = sha256_hex("saved-a");
+    CHECK(journal->mark_saved(anchor, 1).has_value()); // job A — will fail
+    CHECK(journal->mark_saved(sha256_hex("saved-b"))
+              .has_value()); // job B, queued behind A
+
+    journal->drain_writes();
+    CHECK(journal->degraded()); // A's failure surfaced through the poll
+    CHECK_FALSE(journal->write_failed());
+    // Memory converged to B's published view: base 2 with B's hash — not
+    // A's never-published anchor (base 1) and not the V0 rollback.
+    CHECK(journal->base_seq() == 2);
+    auto manifest = read_manifest(dir + "/manifest.json");
+    REQUIRE(manifest);
+    CHECK(manifest->base_seq == 2);
+    CHECK(manifest->base_doc_hash == sha256_hex("saved-b"));
+
+    // No stale republish: a threshold checkpoint publishes the live view
+    // (B's anchor + the moved head), never the failed A's.
+    journal->set_checkpoint_threshold(2);
+    insert_at(*journal, doc, doc.byte_length(), "c"); // seq 3
+    insert_at(*journal, doc, doc.byte_length(), "d"); // seq 4
+    journal->drain_writes();
+    auto published = read_manifest(dir + "/manifest.json");
+    REQUIRE(published);
+    CHECK(published->base_seq == 2);
+    CHECK(published->base_doc_hash == sha256_hex("saved-b"));
+    CHECK(published->head_seq == 4);
+  }
+  // Reopen as the saved file: the full timeline returns (the pre-fix
+  // stale republish re-anchored V0 into the manifest, so this reopen
+  // wiped the history).
+  {
+    Document doc;
+    doc.insert(0, "seedab");
+    auto recovered = open_journal(dir, sha256_hex("saved-b"));
+    REQUIRE(recovered);
+    CHECK(recovered->base_seq() == 2);
+    CHECK(recovered->head_seq() == 4);
+    CHECK(recovered->entry_count() == 4);
+    recovered->restore_to_head(doc);
+    CHECK(text_of(doc) == "seedabcd");
+    recovered.reset();
   }
   std::filesystem::remove_all(dir);
 }
@@ -343,28 +453,40 @@ TEST_CASE("anchor: a failed checkpoint keeps a reused blocks file") {
     anchor.meta = meta;
     anchor.blocks = blocks;
     REQUIRE((*opened)->mark_saved(anchor, 1).has_value());
+    (*opened)->drain_writes();
     const std::string blocks_file =
         (std::filesystem::path(dir) / "blocks-000001.bin").string();
     REQUIRE(std::filesystem::exists(blocks_file));
 
-    // The manifest temp file cannot be created, so the checkpoint fails.
+    // One more edit: the re-save now has a record to fold, so its job
+    // takes the rotation path (which is where the failure gets injected).
+    insert_at(**opened, doc, text.size(), "!");
+    REQUIRE((*opened)->head_seq() == 1);
+
+    // The checkpoint cannot rotate to the next generation (a directory
+    // sits at the new WAL's name), so the worker's job fails before the
+    // commit point.
     std::error_code ec;
     REQUIRE(std::filesystem::create_directory(
-        otter::file::temp_path_for(
-            (std::filesystem::path(dir) / "manifest.json").string()),
-        ec));
+        (std::filesystem::path(dir) / "wal-000002.log").string(), ec));
     REQUIRE_FALSE(ec);
 
-    // Re-saving at the same base seq reuses the blocks file name; the failed
-    // rollback must not delete it (the on-disk manifest still points at it).
-    CHECK_FALSE((*opened)->mark_saved(anchor, 1).has_value());
+    // Re-saving at the same base seq reuses the blocks file name. The
+    // worker's failed job must not delete it (the on-disk manifest still
+    // points at it), and the failure surfaces through degraded_.
+    CHECK((*opened)->mark_saved(anchor, 1).has_value());
+    (*opened)->drain_writes();
+    CHECK((*opened)->degraded());
     CHECK((*opened)->base_seq() == 1);
     CHECK(std::filesystem::exists(blocks_file));
+    auto manifest = read_manifest(dir + "/manifest.json");
+    REQUIRE(manifest);
+    CHECK(manifest->base_seq == 1); // the on-disk anchor did not move
   }
   std::filesystem::remove_all(dir);
 }
 
-TEST_CASE("anchor: a failed string save keeps the previous base seq") {
+TEST_CASE("anchor: a failed string save restores the base and republishes it") {
   const std::string dir = fresh_temp_dir("otter_anchor_string_fail");
   auto journal = open_journal(dir, sha256_hex("base"));
   Transaction first;
@@ -378,13 +500,39 @@ TEST_CASE("anchor: a failed string save keeps the previous base seq") {
 
   std::error_code ec;
   REQUIRE(std::filesystem::create_directory(
-      otter::file::temp_path_for(
-          (std::filesystem::path(dir) / "manifest.json").string()),
-      ec));
+      (std::filesystem::path(dir) / "wal-000003.log").string(), ec));
   REQUIRE_FALSE(ec);
 
-  CHECK_FALSE(journal->mark_saved(sha256_hex("next")).has_value());
-  CHECK(journal->base_seq() == seq);
+  // Async save: the enqueue succeeds; the worker's rotation open fails and
+  // latches degraded_ (the poll the App reads). The in-memory base rolls
+  // back to the last published anchor - the disk kept the old one - and
+  // nothing durable is lost (the fsync'd WAL replays past the failed
+  // anchor).
+  CHECK(journal->mark_saved(sha256_hex("next")).has_value());
+  journal->drain_writes();
+  CHECK(journal->degraded());
+  CHECK(journal->base_seq() == 1); // rolled back, not left moved
+  auto failed_manifest = read_manifest(dir + "/manifest.json");
+  REQUIRE(failed_manifest);
+  CHECK(failed_manifest->base_doc_hash == sha256_hex("base"));
+
+  // A later checkpoint publishes the restored anchor again - never a
+  // half-rolled state.
+  std::error_code r_ec;
+  std::filesystem::remove(dir + "/wal-000003.log", r_ec);
+  REQUIRE_FALSE(r_ec);
+  journal->set_checkpoint_threshold(4);
+  for (int i = 0; i < 4; ++i) {
+    Transaction extra;
+    extra.changes = {{0, "", "z"}};
+    (void)journal->record(std::move(extra));
+  }
+  journal->drain_writes();
+  auto published = read_manifest(dir + "/manifest.json");
+  REQUIRE(published);
+  CHECK(published->base_doc_hash == sha256_hex("base"));
+  CHECK(published->base_seq == 1);
+
   journal.reset(); // Windows cannot delete the journal's open files
   std::filesystem::remove_all(dir);
 }
@@ -724,6 +872,7 @@ TEST_CASE("journal: disk save anchors the content, reopen undoes") {
     (void)journal->mark_saved(sha256_hex(text_of(doc)));
     CHECK(journal->base_seq() == 1);
     CHECK(journal->head_seq() == 1);
+    journal->drain_writes(); // the anchor + checkpoint run on the worker
     CHECK(std::filesystem::exists(dir + "/manifest.json"));
     CHECK(std::filesystem::exists(dir + "/seg-000002.undo"));
     CHECK(std::filesystem::exists(dir + "/wal-000002.log"));
@@ -977,6 +1126,7 @@ TEST_CASE("journal: frequent checkpoints compact cold segments") {
     REQUIRE(text_of(doc) == "xxxxxxxxxx");
     (void)journal->mark_saved(sha256_hex(text_of(doc)));
     CHECK(journal->base_seq() == 10);
+    journal->drain_writes(); // the on-disk shape needs the worker settled
 
     std::size_t segments = 0;
     for (const auto &name : list_files(dir))
@@ -1189,21 +1339,19 @@ TEST_CASE(
   Document doc;
   insert_at(*journal, doc, 0, "a");
 
-  // the save folds seq 1 into seg-000002.undo; its temp file cannot be
-  // created because a directory sits in the way
-  std::error_code ec;
-  REQUIRE(std::filesystem::create_directory(
-      otter::file::temp_path_for(
-          (std::filesystem::path(dir) / "seg-000002.undo").string()),
-      ec));
-  REQUIRE_FALSE(ec);
+  // the save folds seq 1 into seg-000002.undo; a write obstacle at that
+  // name fails the atomic write on both platforms (see
+  // plant_write_obstacle), and no half segment is left behind
+  plant_write_obstacle(
+      (std::filesystem::path(dir) / "seg-000002.undo").string());
 
-  CHECK_FALSE(journal->mark_saved(sha256_hex("a")).has_value());
+  journal->mark_saved(sha256_hex("a")); // failure surfaces via the poll
+  journal->drain_writes();
   CHECK(journal->degraded());
   CHECK_FALSE(journal->write_failed()); // the WAL is intact and appendable
-  CHECK_FALSE(
-      std::filesystem::exists(dir + "/seg-000002.undo")); // no half segment
-  CHECK(journal->can_undo()); // the in-memory tree still works
+  CHECK_FALSE(std::filesystem::is_regular_file(
+      dir + "/seg-000002.undo")); // no half segment
+  CHECK(journal->can_undo());     // the in-memory tree still works
 
   // A checkpoint failure must not stop later edits from reaching the WAL.
   const auto next = insert_at(*journal, doc, 1, "b");
@@ -1228,7 +1376,8 @@ TEST_CASE("journal: a failed new WAL open degrades but keeps the old WAL") {
       (std::filesystem::path(dir) / "wal-000002.log").string(), ec));
   REQUIRE_FALSE(ec);
 
-  CHECK_FALSE(journal->mark_saved(sha256_hex("a")).has_value());
+  journal->mark_saved(sha256_hex("a")); // failure surfaces via the poll
+  journal->drain_writes();
   CHECK(journal->degraded());
   CHECK_FALSE(journal->write_failed()); // the old WAL is still appendable
   auto manifest = read_manifest(dir + "/manifest.json");
@@ -1650,4 +1799,224 @@ TEST_CASE("records from a newer version are rejected") {
   auto decoded =
       decode_record(std::as_bytes(std::span(bytes.data(), bytes.size())));
   CHECK_FALSE(decoded.has_value());
+}
+
+// -- async journal writer ----------------------------------------------------
+// The save anchor + checkpoint run on the journal's serial worker; these
+// pin the ordering contract and the teardown contract.
+
+TEST_CASE("journal: two queued saves land FIFO, the last anchor wins") {
+  const auto dir = fresh_temp_dir("otter_journal_async_fifo");
+  {
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
+    REQUIRE(journal);
+    Document doc;
+    insert_at(*journal, doc, 0, "a");
+    (void)journal->mark_saved(sha256_hex("a"));
+    insert_at(*journal, doc, 1, "b");
+    (void)journal->mark_saved(sha256_hex("ab"));
+    // One drain waits out the whole FIFO: both saves committed in order.
+    journal->drain_writes();
+    CHECK(journal->base_seq() == 2);
+    auto manifest = read_manifest(dir + "/manifest.json");
+    REQUIRE(manifest);
+    CHECK(manifest->base_doc_hash == sha256_hex("ab"));
+    CHECK(manifest->base_seq == 2);
+    CHECK_FALSE(journal->degraded());
+    CHECK_FALSE(journal->write_failed());
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("journal: typing during the save window is never lost") {
+  const auto dir = fresh_temp_dir("otter_journal_async_window");
+  {
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
+    REQUIRE(journal);
+    Document doc;
+    insert_at(*journal, doc, 0, "a");
+    (void)journal->mark_saved(sha256_hex("a"));
+    // Records appended while the save job runs (or sits queued) share the
+    // live WAL: the job keeps it when it cannot rotate, and appends after
+    // the commit land in the new WAL. Either way the reopen walks the
+    // whole timeline.
+    for (int i = 0; i < 16; ++i) {
+      insert_at(*journal, doc, doc.byte_length(), "x");
+      (void)journal->flush_buffers(), journal->drain_writes();
+    }
+    CHECK(journal->head_seq() == 17);
+    CHECK(journal->entry_count() == 17);
+  }
+  // the destructor drained and joined; the reopen sees everything
+  {
+    Document doc;
+    doc.insert(0, "a");
+    auto recovered = otter::test::open_journal(dir, sha256_hex("a"));
+    REQUIRE(recovered);
+    CHECK(recovered->base_seq() == 1);
+    CHECK(recovered->head_seq() == 17);
+    CHECK(recovered->entry_count() == 17);
+    recovered->restore_to_head(doc);
+    CHECK(text_of(doc) == std::string("a") + std::string(16, 'x'));
+    recovered.reset();
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("journal: the destructor drains an in-flight save") {
+  const auto dir = fresh_temp_dir("otter_journal_async_dtor");
+  {
+    auto journal = otter::test::open_journal(dir, sha256_hex(""));
+    REQUIRE(journal);
+    Document doc;
+    for (int i = 0; i < 512; ++i)
+      insert_at(*journal, doc, doc.byte_length(), "y");
+    // enqueue and immediately tear down: the destructor drains the queue
+    // (and any running job) before it closes the WAL
+    (void)journal->mark_saved(sha256_hex(text_of(doc)));
+  }
+  {
+    Document doc;
+    doc.insert(0, std::string(512, 'y'));
+    auto recovered =
+        otter::test::open_journal(dir, sha256_hex(std::string(512, 'y')));
+    REQUIRE(recovered);
+    CHECK(recovered->base_seq() == 512);
+    CHECK(recovered->head_seq() == 512);
+    recovered->restore_to_head(doc);
+    CHECK(text_of(doc) == std::string(512, 'y'));
+    recovered.reset();
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("journal: one journal's save never blocks another's writes") {
+  const auto dir_a = fresh_temp_dir("otter_journal_async_tab_a");
+  const auto dir_b = fresh_temp_dir("otter_journal_async_tab_b");
+  {
+    auto a = otter::test::open_journal(dir_a, sha256_hex(""));
+    auto b = otter::test::open_journal(dir_b, sha256_hex(""));
+    REQUIRE(a);
+    REQUIRE(b);
+    Document doc_a, doc_b;
+    for (int i = 0; i < 512; ++i)
+      insert_at(*a, doc_a, doc_a.byte_length(), "y");
+    (void)a->mark_saved(sha256_hex(text_of(doc_a))); // A's job starts
+    // B types and saves while A's job may still be in flight: B has its
+    // own worker and its own mutex. B's drain waits out its QUEUED save
+    // (no in-flight window involved).
+    insert_at(*b, doc_b, 0, "z");
+    (void)b->mark_saved(sha256_hex("z"));
+    b->drain_writes();
+    CHECK(b->head_seq() == 1);
+    CHECK_FALSE(b->write_failed());
+    a.reset(); // A drains + joins while B keeps its open journal
+    CHECK(b->head_seq() == 1);
+    CHECK_FALSE(b->write_failed());
+  }
+  std::filesystem::remove_all(dir_a);
+  std::filesystem::remove_all(dir_b);
+}
+
+TEST_CASE("journal: sustained recording folds deltas, never re-folds") {
+  // The reviewer's bench finding: a fold that runs with appends already
+  // landed behind it (the kept-WAL branch) once left segment_seq_max_ in
+  // place — the WAL never rotated, and every crossing re-folded the whole
+  // unrotated range under the mutex. The branch only triggers when the
+  // worker lags behind the appender, so the lag is now forced with the
+  // TEST-ONLY first-job gate: the first checkpoint job is held before it
+  // runs while the test appends behind its enqueue-time WAL capture; the
+  // gate unblocks on its own once those appends land, so the kept-WAL
+  // branch runs deterministically. Pin the structural invariants:
+  // disjoint folds (each seq exactly once), rotation, and full replay.
+  const auto dir = fresh_temp_dir("otter_journal_async_crossings");
+  {
+    auto journal = open_journal(dir, sha256_hex(""));
+    REQUIRE(journal);
+    // The gate is self-releasing: it unblocks once the 8 late appends
+    // have landed behind the job's enqueue-time wal_pos capture — a
+    // condition the main thread establishes BEFORE it drains, so the
+    // worker can never park in the gate waiting on a signal the draining
+    // main thread owes it (the semaphore shape let the macOS scheduler
+    // park the worker in acquire while main entered drain_writes; each
+    // waited on the other).
+    std::atomic<unsigned> late_appends{0};
+    journal->set_first_job_gate([&] {
+      while (late_appends.load() < 8)
+        std::this_thread::yield();
+    });
+
+    Document doc;
+    insert_at(*journal, doc, 0, "seed"); // seq 1
+    journal->set_checkpoint_threshold(32);
+    for (int i = 0; i < 32; ++i) // the crossing enqueues job 1 (gated)
+      insert_at(*journal, doc, doc.byte_length(), "x");
+    // The worker parks in the gate until these appends land behind the
+    // job's enqueue-time wal_pos capture — the lag the old bench bug
+    // needed, on demand instead of whenever the scheduler obliged. Main
+    // bumps the count AFTER each record is in the WAL; the gate unblocks
+    // on the count alone — never on a signal drain_writes would owe it.
+    for (int i = 0; i < 8; ++i) {
+      insert_at(*journal, doc, doc.byte_length(), "x");
+      ++late_appends;
+    }
+    (void)journal->flush();
+    journal->drain_writes(); // job 1: kept-WAL fold, rotation skipped
+
+    // The deterministic kept-WAL branch: the fold landed (the first 33
+    // seqs are in a segment) while the WAL stayed (the 8 late appends).
+    auto manifest = read_manifest(dir + "/manifest.json");
+    REQUIRE(manifest);
+    CHECK(manifest->segments.size() == 1);
+    CHECK(manifest->wals == std::vector<std::string>{"wal-000001.log"});
+    CHECK_FALSE(journal->write_failed());
+    CHECK_FALSE(journal->degraded());
+
+    // Un-gated recording: the later crossings rotate the WAL, and the
+    // mid-storm save advances fold coverage even when rotation is
+    // skipped.
+    for (int i = 0; i < 96; ++i)
+      insert_at(*journal, doc, doc.byte_length(), "x");
+    (void)journal->mark_saved(sha256_hex(text_of(doc))); // mid-storm
+    for (int i = 0; i < 32; ++i)
+      insert_at(*journal, doc, doc.byte_length(), "x");
+    (void)journal->mark_saved(sha256_hex(text_of(doc))); // quiescent
+    (void)journal->flush();
+    journal->drain_writes();
+    CHECK_FALSE(journal->write_failed());
+    CHECK_FALSE(journal->degraded());
+    CHECK(journal->base_seq() == journal->head_seq());
+    CHECK(journal->head_seq() == 169);
+
+    manifest = read_manifest(dir + "/manifest.json");
+    REQUIRE(manifest);
+    CHECK(manifest->wals.size() == 1);
+    CHECK(manifest->wals[0] != "wal-000001.log");
+    CHECK(manifest->segments.size() <= 8);
+    // Disjoint folds: every seq folded exactly once (a re-fold duplicates
+    // seq 1 across segments).
+    std::set<std::uint64_t> seqs;
+    for (const std::string &name : manifest->segments) {
+      auto records = read_segment(dir + "/" + name);
+      REQUIRE(records);
+      for (const auto &record : *records)
+        CHECK(seqs.insert(record.seq).second); // no duplicates
+    }
+    CHECK(seqs.size() == 169);
+  }
+  // Reopen: a save anchored past the segments' reach (the stale
+  // segment_seq_max_ bug) fails this open outright and would have wiped
+  // the history.
+  {
+    Document doc;
+    doc.insert(0, "seed" + std::string(168, 'x'));
+    auto recovered = open_journal(dir, sha256_hex(text_of(doc)));
+    REQUIRE(recovered);
+    CHECK(recovered->base_seq() == 169);
+    CHECK(recovered->head_seq() == 169);
+    recovered->restore_to_head(doc);
+    CHECK(text_of(doc) == "seed" + std::string(168, 'x'));
+    recovered.reset();
+  }
+  std::filesystem::remove_all(dir);
 }

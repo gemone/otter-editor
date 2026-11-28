@@ -8,20 +8,49 @@
 // replays segments + WAL, trims a torn tail at the last good record, and
 // rebuilds the seq/parent tree.
 //
-// Single-threaded by contract (like the rest of the document stack). The
-// write side appends into the stdio buffer (auto-flushed at its size) and
-// fsyncs at explicit points; the Editor forces a buffer flush when a user
-// action closes, so closed actions reach the OS without an fsync.
+// Threading: the document stack runs on the UI thread; this journal adds
+// one serial background worker for its slow disk writes (the save anchor's
+// blocks file and the checkpoint's segment + manifest + WAL rotation). WAL
+// appends stay synchronous on the UI thread, and every file-side access
+// (append, flush, sync, rotation, close) passes through the journal mutex,
+// so a UI append at worst waits for an in-flight checkpoint job to finish
+// (the documented v1 trade; the worker only ever moves the anchor +
+// checkpoint writes OFF the UI thread). The tree and the payload
+// bookkeeping stay UI-thread-owned; the worker never reads them. The
+// head/base seqs are relaxed atomics: the UI writes head_seq_ outside the
+// mutex (the tree bookkeeping in record() precedes the append's mutex
+// window) and the worker reads it under the mutex for a threshold job's
+// live_view() re-capture; the one unlocked UI read is
+// at_saved_position()'s base_seq() compare (see
+// Editor::at_saved_position). Writes the job needs are captured at enqueue
+// (the save's blocks bytes and anchor view); threshold jobs re-capture the
+// live anchor at run time instead — FIFO puts any earlier save ahead of
+// them, so a failed save's rollback has landed before they publish, and no
+// manifest ever carries a failed save's uncommitted anchor. Failures latch
+// degraded_ / write_failed_ for the App's per-frame polls, and a FAILED
+// SAVE rolls the in-memory anchor back to published_view_ — the anchor as
+// it stood at the last successful manifest write, never to an intermediate
+// never-published anchor a later queued save captured (see
+// restore_anchor) — and the NEWEST queued save's success re-applies its
+// captured view, so memory converges to the manifest the next job
+// committed.
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -81,8 +110,18 @@ public:
   std::uint64_t record(Transaction txn);
 
   std::optional<Entry_info> entry(std::uint64_t seq) const;
-  std::uint64_t head_seq() const { return head_seq_; }
-  std::uint64_t base_seq() const { return base_seq_; }
+  // Relaxed loads: head_seq_ is UI-thread-owned (the worker reads it only
+  // under the mutex for a threshold job's re-capture), and base_seq_ is
+  // the one cross-thread word (Editor::at_saved_position reads it
+  // unlocked). Relaxed suffices: both values are only compared — the
+  // dirty flag re-polls per frame — and no other state is derived from
+  // the ordering.
+  std::uint64_t head_seq() const {
+    return head_seq_.load(std::memory_order_relaxed);
+  }
+  std::uint64_t base_seq() const {
+    return base_seq_.load(std::memory_order_relaxed);
+  }
   std::size_t entry_count() const { return tree_.size(); }
   bool persistent() const { return !dir_.empty(); }
   const std::string &dir() const { return dir_; }
@@ -119,7 +158,14 @@ public:
   Result<void> restore_to_head(document::Document &doc);
 
   // The content just written to disk: anchor the history to it
-  // (base_seq = head) and checkpoint.
+  // (base_seq = head). Async since the journal-writer work: the in-memory
+  // anchor moves at the call; the blocks file, the checkpoint and the
+  // manifest commit run on the journal's worker and the call returns
+  // immediately. The Result always succeeds — a failure latches degraded()
+  // (the App's per-frame poll) and rolls the in-memory anchor back to the
+  // last published one under the mutex, so the next manifest publishes a
+  // consistent anchor again. (The RAM journal's first save is the
+  // exception: migrate_to still runs synchronously on the UI thread.)
   Result<void> mark_saved(std::string_view doc_hash);
   Result<void> mark_saved(const Save_anchor &anchor);
   // Async save: the written bytes correspond to the head captured when the
@@ -135,6 +181,25 @@ public:
 
   // fsync the WAL (durable_seq catches up); the manifest is untouched.
   Result<void> flush();
+
+  // Wait until every queued write job (save anchors and checkpoints) has
+  // committed. Tests and teardown paths use this to make the on-disk state
+  // deterministic; the destructor drains the same way before it joins.
+  void drain_writes();
+
+  // TEST-ONLY seam for deterministic worker-lag pins: hold the next job
+  // the worker pops BEFORE it runs, until the gate callable returns. Set
+  // it before the first enqueue (before the worker thread exists, so no
+  // synchronization is needed); it fires once and clears itself. The
+  // callable runs ON THE WORKER with no locks held, and it must not wait
+  // on the main thread for anything the main thread does only after it
+  // enters drain_writes() (or the destructor's drain): the worker parks
+  // in the gate while drain_writes waits for the job, so a gate blocked
+  // on a post-drain main-thread signal deadlocks — gates unblock on a
+  // condition the test establishes BEFORE draining (the self-releasing
+  // shape in history_test.cpp's crossing pin). Not called by production
+  // code.
+  void set_first_job_gate(std::function<void()> gate);
 
   // Session-level payload access for the editor's registers: a large
   // yank/delete lands in payloads.bin and the register keeps only the
@@ -222,8 +287,7 @@ public:
   // Zero-copy reads: a read-only mapping of the payload store (see
   // Payload_store::mapping). The replay and the progressive paste splice
   // payload ranges into the document as mapped leaves through this.
-  Result<std::shared_ptr<const platform::Mapped_file>>
-  payload_mapping() const {
+  Result<std::shared_ptr<const platform::Mapped_file>> payload_mapping() const {
     return store_.mapping();
   }
   // Push buffered records to the OS without fsync. Appends batch on a
@@ -275,11 +339,10 @@ private:
   Result<void> open_wal(const std::string &name);
   void close_wal();
   Result<void> write_manifest_now();
-  Result<void> checkpoint(std::uint64_t upto);
   std::vector<Record> collect_records(std::uint64_t from,
                                       std::uint64_t upto) const;
-  Result<void> write_segment_for(std::uint64_t from, std::uint64_t upto,
-                                 std::string &name);
+  Result<void> write_segment_records(std::vector<Record> records,
+                                     std::string &name);
   Result<void> compact_segments(const std::vector<std::string> &files,
                                 std::string &name);
   Result<void> migrate_to(const std::string &new_dir,
@@ -306,8 +369,10 @@ private:
 
   std::string dir_;
   platform::File_lock lock_; // held for the journal's lifetime
-  bool write_failed_ = false;
-  bool degraded_ = false;
+  // Latched by whichever thread writes files (UI appends or the worker):
+  // sticky booleans surfaced through per-frame App polls.
+  std::atomic<bool> write_failed_{false};
+  std::atomic<bool> degraded_{false};
   std::string doc_id_;
   std::string base_doc_hash_;
   platform::File_metadata base_meta_;
@@ -318,10 +383,24 @@ private:
   bool weak_base_ = false;
   bool anchor_discarded_ = false;
   std::uint64_t generation_ = 1;
-  std::uint64_t base_seq_ = 0;
-  std::uint64_t head_seq_ = 0;
+  // Relaxed atomics — see the class-head comment. The UI writes head_seq_
+  // outside the mutex (record()'s tree bookkeeping precedes the append's
+  // mutex window), the worker reads both under the mutex (live_view), and
+  // Editor::at_saved_position reads base_seq_ unlocked. Relaxed is
+  // sufficient: both values are only compared, every other consumer is
+  // serialized by the journal mutex, and a std::atomic cannot tear — so a
+  // threshold job's re-capture never observes a torn sequence; it clamps
+  // the re-captured head to last_appended_seq_ (a plain mutex-guarded
+  // member) so no manifest ever names a head whose record is still
+  // waiting behind the job's mutex window.
+  std::atomic<std::uint64_t> base_seq_{0};
+  std::atomic<std::uint64_t> head_seq_{0};
   std::uint64_t durable_seq_ = 0;
   std::uint64_t last_appended_seq_ = 0;
+  // Enqueue order of save jobs: mark_saved bumps it under the mutex; a
+  // save's success compares its epoch under the mutex and re-applies its
+  // view only when it is still the newest save of the chain.
+  std::uint64_t save_epoch_ = 0;
   std::uint64_t next_seq_ = 1;
   std::uint64_t segment_seq_max_ = 0;
   std::vector<std::string> segment_files_;
@@ -339,6 +418,128 @@ private:
   std::size_t checkpoint_threshold_ = 2048;
   std::size_t unflushed_bytes_ = 0;
   std::uint64_t last_flush_ms_ = 0;
+
+  // -- serial write worker ----------------------------------------------------
+  // The manifest fields the UI thread owns (anchor + head): a job carries
+  // them captured at enqueue, so the worker never reads UI bookkeeping.
+  // generation, segments, wals and durable_seq stay live: only the mutex
+  // holder (UI flush/sync or the worker) touches them.
+  struct Manifest_view {
+    std::string base_doc_hash;
+    platform::File_metadata base_meta;
+    std::uint64_t base_block_size = 0;
+    std::uint64_t base_block_count = 0;
+    std::string base_blocks_file;
+    std::string base_blocks_digest;
+    std::uint64_t base_seq = 0;
+    std::uint64_t head_seq = 0;
+  };
+
+  // One FIFO unit of worker work: a save anchor (the blocks file) and/or a
+  // checkpoint (segment fold + manifest commit + WAL rotation). Everything
+  // the job reads from UI-owned state was captured at enqueue under the
+  // journal mutex; the worker runs the job under the same mutex, so no UI
+  // append interleaves with the file-side effects.
+  struct Write_job {
+    bool is_save = false;
+    // The blocks payload of a save anchor (empty when the anchor carries
+    // no block list): written BEFORE the manifest switch, so a failure
+    // leaves the previous anchor (and its manifest) fully intact.
+    bool has_blocks = false;
+    std::string blocks_name;
+    std::string blocks_raw;
+    std::string blocks_digest;
+    // The anchor + head a save publishes, captured at enqueue. Threshold
+    // jobs leave it empty and re-capture live_view() at run time instead
+    // (clamped to last_appended_seq_ — see run_checkpoint_job).
+    Manifest_view view;
+    // The save's enqueue order (mark_saved bumps save_epoch_ under the
+    // mutex). The worker re-applies a SUCCESSFUL save's view only when
+    // its epoch still matches save_epoch_ — the newest save of a queued
+    // chain — so an earlier failure's rollback is undone exactly once, by
+    // the save whose manifest actually committed.
+    std::uint64_t save_epoch = 0;
+    // The checkpoint payload: the tree snapshot taken at enqueue, limited
+    // to (segment_seq_max_ + 1 .. upto). The worker folds only entries
+    // above the live segment_seq_max_ (an earlier job in the FIFO may
+    // have folded part of the range already).
+    std::vector<Record> records;
+    std::uint64_t upto = 0;
+    // The WAL's stream position at enqueue: any difference at run time
+    // means something appended after the enqueue (including seq-0
+    // HEAD_MOVEs the seq counter cannot see) and the WAL must be kept.
+    std::uint64_t wal_pos = 0;
+    // The previous save's blocks file, unlinked only after this job's
+    // manifest commit (the old manifest may still reference it).
+    std::string old_blocks_file;
+  };
+
+  // The anchor as it stood at the last successful manifest write (a job's
+  // publish, an open's initialize, or a migrate — write_manifest_view
+  // keeps it in lockstep). Mutex-guarded: the worker writes it at every
+  // successful publish; the UI writes it only where the mutex already
+  // holds queued jobs off (open/migrate). A failed save rolls the
+  // in-memory anchor back to this (never to an intermediate,
+  // never-published anchor a later queued save captured), and the newest
+  // save's success re-applies its captured view — which
+  // write_manifest_view just made equal to it — so memory converges to
+  // the manifest.
+  Manifest_view published_view_;
+
+  // Worker-side helpers. The enqueue-side snapshots (mark_saved /
+  // enqueue_checkpoint) take the journal mutex; if a job is mid-run the
+  // snapshot waits for the window to close (exclusion, not recursion —
+  // enqueue_write itself never takes mutex_).
+  void enqueue_write(Write_job job);
+  void enqueue_checkpoint(std::uint64_t upto);
+  void ensure_worker();
+  void worker_loop(std::stop_token stop);
+  void run_write_job(Write_job &job);
+  // A failed save job: the on-disk manifest never left published_view_
+  // (the anchor as it stood at the last successful manifest write), so
+  // the in-memory view rolls back to it (under the job's mutex) — never
+  // to an intermediate, never-published anchor a later queued save
+  // captured. The newest save's success re-applies its view (see
+  // Write_job::save_epoch), so memory converges to the manifest again.
+  // The one worker->UI crossing: base_seq() is read unlocked (a relaxed
+  // atomic) by Editor::at_saved_position — at worst one frame of
+  // staleness on the dirty flag.
+  void restore_anchor();
+  // The anchor fields of a Manifest_view written into the members: the
+  // shared body of restore_anchor (the failed-save rollback) and
+  // run_write_job's newest-save convergence. Mutex-held both times.
+  void apply_view(const Manifest_view &view);
+  bool run_checkpoint_job(Write_job &job);
+  // The live in-memory anchor under the held mutex: what a manifest
+  // written right now must say. Threshold jobs capture this at run time
+  // (a failed save's rollback has landed by then — FIFO); save jobs
+  // publish the enqueue-time capture (job.view).
+  Manifest_view live_view() const;
+  Result<void> write_manifest_view(const Manifest_view &view);
+
+  // The journal mutex: guards every file-side access (append, flush,
+  // sync, rotation, close) on both threads. Recursive because the UI
+  // entry points legitimately nest (record -> append -> flush_buffers).
+  std::recursive_mutex mutex_;
+
+  // TEST-ONLY one-shot gate the worker pops with its next job (see
+  // set_first_job_gate). Set before the first enqueue (no worker thread
+  // exists yet — no synchronization needed); the worker moves it out
+  // under cv_mutex_ and runs it with no locks held.
+  std::function<void()> first_job_gate_;
+
+  // The FIFO job queue (guarded by cv_mutex_; jobs themselves run one at
+  // a time under mutex_). drain_cv_ wakes drain_writes() whenever a job
+  // finishes.
+  std::mutex cv_mutex_;
+  std::condition_variable write_cv_;
+  std::condition_variable drain_cv_;
+  std::deque<Write_job> write_queue_;
+  bool job_running_ = false;
+
+  // Declared LAST: joins before every field above is destroyed (the same
+  // discipline as Save_job / Pending_edit_job).
+  std::jthread worker_;
 };
 
 } // namespace otter::history

@@ -73,8 +73,7 @@ bool is_continuation(unsigned char c) { return (c & 0xC0) == 0x80; }
 // One snap invariant, two consumers: byte-authority placement (place_cursor)
 // and click/selection callers (Editor::snap_boundary) share the exact
 // clamp-to-length + leftward UTF-8 boundary walk.
-std::size_t snap_to_boundary(const document::Document &doc,
-                             std::size_t byte) {
+std::size_t snap_to_boundary(const document::Document &doc, std::size_t byte) {
   const std::size_t length = doc.byte_length();
   byte = std::min(byte, length);
   while (byte > 0 && byte < length &&
@@ -638,7 +637,9 @@ void Editor::mark_saved(std::string_view content_hash) {
     computed = history::document_hash(doc_);
     content_hash = computed;
   }
-  (void)journal_->mark_saved(content_hash); // failures latch write_failed
+  (void)journal_->mark_saved(
+      content_hash); // a worker failure latches degraded_ and rolls the
+                     // in-memory anchor back to the last published one
 }
 
 void Editor::mark_saved(const history::Save_anchor &anchor,
@@ -659,6 +660,17 @@ std::optional<std::uint64_t> Editor::save_point() const {
 }
 
 bool Editor::at_saved_position() const {
+  // Cross-thread read, unlocked by design: the save anchor moves at
+  // mark_saved's enqueue and — on a FAILED save — is rolled back on the
+  // journal's worker under the journal mutex (to published_view_, the
+  // anchor the last committed manifest actually carries; the newest
+  // queued save's success re-applies its own view, so memory converges to
+  // the manifest). base_seq_ is a relaxed atomic — no torn reads, so this
+  // compare is at worst one frame of stale dirty flag, and the poll
+  // re-reads next frame. head_seq_ is UI-thread-owned (the worker reads
+  // it only under the mutex for a threshold job's re-capture, clamped to
+  // last_appended_seq_). The journal's other restored fields (strings)
+  // are only read under the mutex at enqueue sites.
   return journal_ && !group_.open &&
          journal_->head_seq() == journal_->base_seq();
 }

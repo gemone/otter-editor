@@ -124,6 +124,7 @@ TEST_CASE("soak: a million-action history keeps every state") {
 
   const std::string final_text = shadow;
   (void)journal->flush();
+  journal->drain_writes(); // the worker's checkpoints commit pre-image
   progress("snapshot", actions, actions);
   copy_journal(dir, (std::filesystem::path(snaps) / "crash").string());
   journal.reset();

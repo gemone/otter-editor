@@ -414,3 +414,212 @@ TEST_CASE("power loss: a suspended edit job never reaches the WAL") {
   std::filesystem::remove_all(dir);
   std::filesystem::remove_all(snaps);
 }
+
+TEST_CASE(
+    "power loss: typing during the async save never replays wrong bytes") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_pl_async_window");
+  const std::string snaps =
+      otter::test::fresh_temp_dir("otter_pl_async_window_snaps");
+  std::filesystem::create_directories(snaps);
+  const std::string image =
+      (std::filesystem::path(snaps) / "quiescent").string();
+
+  const std::string base = make_base(8192, 20261126);
+  std::string shadow = base;
+  std::mt19937_64 rng(77);
+  std::unordered_map<std::uint64_t, std::string> state;
+  state[0] = sha256_hex(base);
+
+  {
+    auto journal = otter::test::open_journal(dir, sha256_hex(base));
+    REQUIRE(journal);
+    Document doc;
+    doc.insert(0, base);
+    (void)journal->mark_saved(
+        sha256_hex(base)); // the save job queues; the user keeps typing
+    // One spilled record (> 4 KiB) makes the worker's fsync exercise the
+    // store-before-WAL ordering; the rest keep the WAL growing while the
+    // job may be in flight.
+    const std::string big(5u * 1024, 'p');
+    const auto spill_seq = insert_at(*journal, doc, doc.byte_length(), big);
+    shadow += big;
+    state[spill_seq] = sha256_hex(shadow);
+    for (int i = 0; i < 24; ++i) {
+      const auto seq = edit(*journal, doc, shadow, rng, base.size());
+      state[seq] = sha256_hex(shadow);
+    }
+    (void)journal->flush();
+    journal->drain_writes();  // a quiescent image, exactly what a later
+    copy_journal(dir, image); // crash point would leave behind
+  }
+
+  // reopen: the whole timeline returns, the spilled record included
+  auto recovered = otter::test::open_journal(image, sha256_hex(base));
+  REQUIRE(recovered);
+  CHECK(recovered->base_seq() == 0);
+  CHECK(recovered->head_seq() == 25);
+  Document restored;
+  restored.insert(0, base);
+  REQUIRE(recovered->restore_to_head(restored));
+  CHECK(sha256_hex(text_of(restored)) == state.at(25));
+  // every state behind the durable head replays exactly
+  while (recovered->can_undo()) {
+    REQUIRE(recovered->undo(restored));
+    const auto it = state.find(recovered->head_seq());
+    REQUIRE(it != state.end());
+    CHECK(sha256_hex(text_of(restored)) == it->second);
+  }
+  while (recovered->can_redo()) {
+    REQUIRE(recovered->redo(restored));
+    const auto it = state.find(recovered->head_seq());
+    REQUIRE(it != state.end());
+    CHECK(sha256_hex(text_of(restored)) == it->second);
+  }
+  recovered.reset();
+  std::filesystem::remove_all(dir);
+  std::filesystem::remove_all(snaps);
+}
+
+TEST_CASE("power loss: a degraded worker job keeps appends durable") {
+  const std::string dir =
+      otter::test::fresh_temp_dir("otter_pl_async_degraded");
+  const std::string snaps =
+      otter::test::fresh_temp_dir("otter_pl_async_degraded_snaps");
+  std::filesystem::create_directories(snaps);
+  const std::string image =
+      (std::filesystem::path(snaps) / "degraded").string();
+
+  const std::string base = make_base(2048, 20261128);
+  std::string shadow = base;
+  std::mt19937_64 rng(88);
+  std::unordered_map<std::uint64_t, std::string> state;
+  state[0] = sha256_hex(base);
+
+  {
+    auto journal = otter::test::open_journal(dir, sha256_hex(base));
+    REQUIRE(journal);
+    Document doc;
+    doc.insert(0, base);
+    // The first save folds into a segment whose name a write obstacle
+    // blocks (see plant_write_obstacle); the worker's job fails and
+    // latches degraded_ (the App's poll sees it). Appends continue; the
+    // WAL stays the records' only home until a later checkpoint succeeds.
+    plant_write_obstacle(
+        (std::filesystem::path(dir) / "seg-000002.undo").string());
+    for (int i = 0; 8 * i < (int)base.size(); ++i) {
+      const auto seq = edit(*journal, doc, shadow, rng, base.size());
+      state[seq] = sha256_hex(shadow);
+    }
+    (void)journal->mark_saved(sha256_hex(shadow)); // fails: degraded latch
+    journal->drain_writes();
+    CHECK(journal->degraded());
+    CHECK_FALSE(journal->write_failed()); // the WAL is intact
+
+    // appends keep landing while degraded
+    for (int i = 0; i < 60; ++i) {
+      const auto seq = edit(*journal, doc, shadow, rng, base.size());
+      state[seq] = sha256_hex(shadow);
+    }
+    CHECK(journal->head_seq() == 316);
+    CHECK(journal->write_failed() == false);
+    (void)journal->flush();
+    journal->drain_writes();
+    copy_journal(dir, image);
+  }
+
+  // the crash image replays everything: the degraded checkpoint never
+  // cost a record, and the fold attempt left no half segment
+  auto recovered = otter::test::open_journal(image, sha256_hex(base));
+  REQUIRE(recovered);
+  CHECK(recovered->degraded() == false);
+  CHECK(recovered->head_seq() == 316);
+  CHECK(recovered->entry_count() == 316);
+  Document restored;
+  restored.insert(0, base);
+  REQUIRE(recovered->restore_to_head(restored));
+  CHECK(sha256_hex(text_of(restored)) == state.at(316));
+  while (recovered->can_undo()) {
+    REQUIRE(recovered->undo(restored));
+    const auto it = state.find(recovered->head_seq());
+    REQUIRE(it != state.end());
+    CHECK(sha256_hex(text_of(restored)) == it->second);
+  }
+  recovered.reset();
+  std::filesystem::remove_all(dir);
+  std::filesystem::remove_all(snaps);
+}
+
+TEST_CASE("power loss: a fold commits, the manifest does not, and the kept "
+          "WAL holds the late appends") {
+  const std::string dir =
+      otter::test::fresh_temp_dir("otter_pl_async_midflight");
+  const std::string snaps =
+      otter::test::fresh_temp_dir("otter_pl_async_midflight_snaps");
+  std::filesystem::create_directories(snaps);
+  const std::string image =
+      (std::filesystem::path(snaps) / "midflight").string();
+
+  const std::string base = make_base(2048, 20261127);
+  std::string shadow = base;
+  std::mt19937_64 rng(99);
+  std::unordered_map<std::uint64_t, std::string> state;
+  state[0] = sha256_hex(base);
+
+  {
+    auto journal = otter::test::open_journal(dir, sha256_hex(base));
+    REQUIRE(journal);
+    Document doc;
+    doc.insert(0, base);
+    // Build the base history; the default threshold keeps auto jobs away.
+    for (int i = 0; i < 40; ++i) {
+      const auto seq = edit(*journal, doc, shadow, rng, base.size());
+      state[seq] = sha256_hex(shadow);
+    }
+    // The save's fold lands (seg-000002.undo) and the ROTATION fails: a
+    // directory sits at the next generation's WAL name. Exactly the
+    // mid-flight shape: a segment the manifest never listed, and a WAL
+    // that keeps appends the manifest never saw.
+    std::error_code ec;
+    REQUIRE(std::filesystem::create_directory(
+        (std::filesystem::path(dir) / "wal-000002.log").string(), ec));
+    REQUIRE_FALSE(ec);
+    (void)journal->mark_saved(sha256_hex(shadow));
+    journal->drain_writes();
+    CHECK(journal->degraded());
+    CHECK(journal->base_seq() == 0);      // restored: the disk kept base 0
+    CHECK_FALSE(journal->write_failed()); // the WAL is intact
+
+    // Late appends keep landing in the kept WAL while the orphan fold
+    // sits on disk and the manifest never committed any of it.
+    for (int i = 0; i < 30; ++i) {
+      const auto seq = edit(*journal, doc, shadow, rng, base.size());
+      state[seq] = sha256_hex(shadow);
+    }
+    (void)journal->flush();
+    journal->drain_writes();
+    copy_journal(dir, image);
+  }
+
+  // Reopen the image: the orphan fold is swept, the kept WAL replays
+  // everything, base stays 0, every state behind the durable head replays.
+  auto recovered = otter::test::open_journal(image, sha256_hex(base));
+  REQUIRE(recovered);
+  CHECK(recovered->degraded() == false);
+  CHECK(recovered->base_seq() == 0);
+  CHECK(recovered->head_seq() == 70);
+  CHECK_FALSE(std::filesystem::exists(
+      (std::filesystem::path(image) / "seg-000002.undo").string()));
+  Document restored;
+  restored.insert(0, base);
+  REQUIRE(recovered->restore_to_head(restored));
+  CHECK(sha256_hex(text_of(restored)) == state.at(70));
+  while (recovered->can_undo()) {
+    REQUIRE(recovered->undo(restored));
+    const auto it = state.find(recovered->head_seq());
+    REQUIRE(it != state.end());
+    CHECK(sha256_hex(text_of(restored)) == it->second);
+  }
+  recovered.reset();
+  std::filesystem::remove_all(dir);
+  std::filesystem::remove_all(snaps);
+}

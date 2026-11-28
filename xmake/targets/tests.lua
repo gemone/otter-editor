@@ -324,3 +324,18 @@ target("bench_edit")
     if is_plat("windows") then
         add_syslinks("psapi")
     end
+
+-- Manual history benchmark (not a test): the undo journal's save-path
+-- latency fixture. Phase A records through the DEFAULT auto-checkpoint
+-- threshold (a crossing enqueues a worker job; the slowest single record
+-- shows the enqueue-side mutex window behind a mid-fold job) and Phase B
+-- times the mark_saved enqueue + the worker drain with the threshold
+-- disabled. Measured numbers belong to the fix's commit/task notes.
+--   xmake run bench_history
+target("bench_history")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    otter_asan_policy()
+    add_deps("document", "history")
+    add_files("$(projectdir)/tests/bench_history.cpp")

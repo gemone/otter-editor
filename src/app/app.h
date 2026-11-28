@@ -958,6 +958,18 @@ public:
   std::size_t references_band_selected() const {
     return references_band_ ? references_band_->selected : 0;
   }
+  bool references_peek_open() const { return references_peek_.has_value(); }
+  std::string references_peek_title() const {
+    return references_peek_ ? references_peek_->title : std::string{};
+  }
+  std::size_t references_peek_highlight() const {
+    return references_peek_ ? references_peek_->highlight : 0;
+  }
+  std::string references_peek_line(std::size_t index) const {
+    return references_peek_ && index < references_peek_->lines.size()
+               ? references_peek_->lines[index]
+               : std::string{};
+  }
   std::string references_band_row(std::size_t index) const {
     return references_band_ && index < references_band_->rows.size()
                ? references_band_->rows[index]
@@ -2195,6 +2207,17 @@ private:
     std::string request_uri;    // same-file detection at jump time
   };
   std::optional<Refs_band> references_band_;
+  // The peek window for the selected hit: the target file's lines around
+  // the hit, floating above the band while the selection moves. Visual
+  // only: Enter performs the real jump.
+  struct Refs_peek {
+    std::string title;              // the selected row's label
+    std::vector<std::string> lines; // the +-4-line window
+    std::size_t highlight = 0;      // index of the hit line inside lines
+  };
+  std::optional<Refs_peek> references_peek_;
+  void refresh_references_peek();
+  void draw_references_peek(float line_h);
   // Navigation history is the only timeline (back/forward); recent files
   // and command names are recency logs. All three persist through
   // history/linear_history.h and are loaded on the first run().

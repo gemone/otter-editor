@@ -3468,7 +3468,9 @@ void App::open_references_band(std::vector<lsp::Ref_location> refs,
     log_.warning("references switch failed: " +
                  keymap::state::message(switched.error()));
     references_band_.reset();
+    return;
   }
+  refresh_references_peek();
 }
 
 void App::references_move(int delta) {
@@ -3482,6 +3484,7 @@ void App::references_move(int delta) {
     band.selected =
         (band.selected + count - (static_cast<std::size_t>(-delta) % count)) %
         count;
+  refresh_references_peek();
   lsp_ui_dirty_ = true;
 }
 
@@ -3513,6 +3516,7 @@ void App::references_accept() {
 
 void App::references_close() {
   references_band_.reset();
+  references_peek_.reset();
   if (states_.active_name() == "references")
     switch_state_back();
 }
@@ -3538,6 +3542,89 @@ void App::draw_references_band(float line_h) {
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
     backend_->draw_text(kMargin, row_y, references_band_->rows[index],
                         index == selected ? kLineNoCurFg : kStatusFg);
+  }
+}
+
+void App::refresh_references_peek() {
+  references_peek_.reset();
+  if (!references_band_ || references_band_->refs.empty())
+    return;
+  const lsp::Ref_location &ref =
+      references_band_->refs[references_band_->selected];
+  Refs_peek peek;
+  peek.title = references_band_->rows[references_band_->selected];
+  const std::size_t line = ref.start.line;
+  const std::size_t begin = line > 4 ? line - 4 : 0;
+  peek.highlight = line - begin;
+  const std::filesystem::path path = platform::uri_to_path(ref.uri);
+  const Tab *target =
+      path.empty() ? nullptr : find_tab_by_path(path.string());
+  bool sliced = false;
+  if (target != nullptr) {
+    // Open tab: one bounded slice (the rope throws on an out-of-range
+    // line, and a stale hit can point past EOF): the byte cap keeps the
+    // window honest for normal lines, and any throw falls back to disk.
+    try {
+      const std::size_t from = target->doc.line_col_to_offset(begin, 0);
+      const std::size_t to =
+          std::min(target->doc.byte_length(), from + (8u << 10));
+      const std::string text = target->doc.text_in_range(from, to);
+      std::size_t at = 0;
+      while (peek.lines.size() < line + 5 - begin) {
+        const std::size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) {
+          if (at < text.size())
+            peek.lines.push_back(text.substr(at)); // the final partial line
+          break;
+        }
+        peek.lines.push_back(text.substr(at, nl - at));
+        at = nl + 1;
+      }
+      sliced = true;
+    } catch (const std::exception &) {
+      sliced = false;
+    }
+  }
+  if (!sliced && !path.empty()) {
+    std::ifstream in(path, std::ios::binary);
+    std::string text;
+    std::size_t i = 0;
+    while (i <= line + 4 && std::getline(in, text)) {
+      if (i >= begin)
+        peek.lines.push_back(text);
+      ++i;
+    }
+    for (std::string &l : peek.lines)
+      if (!l.empty() && l.back() == '\r')
+        l.pop_back();
+  }
+  if (peek.lines.empty())
+    return;
+  references_peek_ = std::move(peek);
+}
+
+void App::draw_references_peek(float line_h) {
+  if (!references_peek_ || references_peek_->lines.empty())
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  const float width = std::min(win_w - 2.0f * kMargin, win_w * 0.62f);
+  const float height =
+      (static_cast<float>(references_peek_->lines.size()) + 1.0f) * line_h +
+      10.0f;
+  const float band_top = layout_.status_top - band_height();
+  const float y = std::max(0.0f, band_top - height - 4.0f);
+  backend_->draw_rect(kMargin, y, width, height, kPanelBg);
+  backend_->draw_rect(kMargin, y, width, 1.0f, separator_color());
+  const std::string title = fit_status_text(
+      *backend_, references_peek_->title, width - 2.0f * kMargin);
+  backend_->draw_text(kMargin * 2.0f, y + 5.0f, title, kStatusFg);
+  for (std::size_t i = 0; i < references_peek_->lines.size(); ++i) {
+    const float row_y = y + 5.0f + static_cast<float>(i + 1) * line_h + 2.0f;
+    if (i == references_peek_->highlight)
+      backend_->draw_rect(kMargin, row_y, width, line_h, kCurrentLineBg);
+    backend_->draw_text(kMargin * 2.0f, row_y, references_peek_->lines[i],
+                        i == references_peek_->highlight ? kLineNoCurFg
+                                                         : kStatusFg);
   }
 }
 
@@ -5029,8 +5116,10 @@ void App::draw() {
       echo_active() && states_.active_name() != "popup";
   if (popup_modal_active() && !modal_card_waiting)
     draw_popup(line_h);
-  else if (references_band_)
+  else if (references_band_) {
+    draw_references_peek(line_h);
     draw_references_band(line_h);
+  }
   else if (fuzzy_)
     draw_fuzzy(line_h);
   else if (browser_)
@@ -9075,8 +9164,10 @@ void App::setup_keymap() {
   references.display_name = "REFERENCES";
   references.text_input_policy =
       keymap::state::Text_input_policy::redirect;
-  references.on_exit =
-      keymap::state::as_hook([this] { references_band_.reset(); });
+  references.on_exit = keymap::state::as_hook([this] {
+    references_band_.reset();
+    references_peek_.reset();
+  });
   references.on_text_input =
       keymap::state::as_text_hook([](std::string_view) {});
   if (auto added = states_.register_state(std::move(references)); !added)

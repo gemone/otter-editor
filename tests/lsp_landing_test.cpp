@@ -270,12 +270,23 @@ TEST_CASE("references land as a band; a same-file hit jumps; stale lists drop") 
   CHECK(app.references_band_row(0).find(":1") != std::string::npos);
   CHECK(app.references_band_row(1).find("gamma") != std::string::npos);
 
+  // The peek floats the selected hit's window (open targets read through
+  // the line index; the highlight marks the hit line).
+  CHECK(app.references_peek_open());
+  CHECK(app.references_peek_title() == app.references_band_row(0));
+  CHECK(app.references_peek_highlight() == 0);
+  CHECK(app.references_peek_line(0) == "alpha one");
+
   // Enter on the active file's hit: an immediate select_range jump, and a
   // jump dismisses the list.
   app.references_move(1);
+  CHECK(app.references_peek_open());
+  CHECK(app.references_peek_title() == app.references_band_row(1));
+  CHECK(app.references_peek_line(0) == "gamma");
   CHECK(app.references_band_selected() == 1);
   app.references_accept();
   CHECK_FALSE(app.references_band_open());
+  CHECK_FALSE(app.references_peek_open());
   CHECK(tb->editor.cursor().byte() == 5); // the range's active end
 
   // Revision drift: reopen the list, edit the requesting doc, then accept —

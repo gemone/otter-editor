@@ -52,7 +52,13 @@ jobs:
           xmake -y
       - name: Test
         id: test
-        run: xmake test -y
+        # Serialized on this 2-core runner: parallel suite execution
+        # interferes (run 46127636673: test_script failed at 36.4 s under
+        # the default parallel jobs, while the same binaries pass 92/92
+        # and 291/291 when run directly — suites share temp-name and
+        # cross-suite state; the direct-run detail steps prove the
+        # binaries themselves are green).
+        run: xmake test -y -j1
       # xmake test collapses each suite to a suite-level pass/fail line, so a
       # failure hides doctest's per-case output. Re-run the failure-prone
       # suites directly (bounded by tail) so the detail survives in the log.

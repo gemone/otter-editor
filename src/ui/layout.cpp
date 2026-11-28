@@ -66,21 +66,38 @@ bool Layout_node::set_panel_ratio(std::string_view panel_id, float ratio) {
   return false;
 }
 
+// A split left with exactly one child becomes that child. The survivor
+// moves OUT of children_ before the assignment into *this: the defaulted
+// Layout_node move starts with children_ = std::move(other.children_), and
+// libc++'s vector move-assign deallocates this->children_'s old buffer
+// BEFORE it reads the source's begin/end — so a direct
+// `*this = std::move(children_.front())` reads the survivor's members out
+// of the very buffer it just freed. Plain lanes never notice (libc++ reads
+// freed-but-intact bytes; libstdc++ swaps pointers instead of
+// free-then-steal), so the macOS ASan lane was the bug's only detector: it
+// aborted the panel-lifecycle test case with SIGABRT. Moving the survivor
+// into a local first means the buffer freed during the assignment no
+// longer contains the source.
+void Layout_node::collapse_to_survivor() {
+  if (children_.size() != 1)
+    return;
+  Layout_node survivor = std::move(children_.front());
+  *this = std::move(survivor);
+}
+
 bool Layout_node::remove_leaf(std::string_view panel_id) {
   if (is_leaf())
     return false; // the root leaf cannot go: an empty layout is invalid
   for (auto it = children_.begin(); it != children_.end(); ++it) {
     if (it->is_leaf() && it->panel_id_ == panel_id) {
       children_.erase(it);
-      if (children_.size() == 1)
-        *this = std::move(children_.front());
+      collapse_to_survivor();
       return true;
     }
   }
   for (auto &child : children_) {
     if (child.remove_leaf(panel_id)) {
-      if (children_.size() == 1)
-        *this = std::move(children_.front());
+      collapse_to_survivor();
       return true;
     }
   }

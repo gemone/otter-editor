@@ -136,6 +136,10 @@ private:
   void compute_into(Rect bounds, const Visible &visible,
                     std::vector<Panel_rect> &out) const;
 
+  // The remove_leaf collapse, shared by both of its removal loops so the
+  // self-aliasing hazard is handled (and commented) exactly once.
+  void collapse_to_survivor();
+
   std::string panel_id_; // empty for a split
   Split_direction direction_ = Split_direction::row;
   float weight_ = 1.0f;

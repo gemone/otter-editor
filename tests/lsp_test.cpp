@@ -1004,3 +1004,61 @@ TEST_CASE("references and workspace-edit response shapes") {
   CHECK(doc_changes[0].edits[0].new_text == "q");
   CHECK(otter::lsp::parse_workspace_edit(nlohmann::json()).empty());
 }
+
+TEST_CASE("clients key by (server, workspace root)") {
+  FakeTransport *fake = nullptr;
+  otter::lsp::LspManager manager([&fake] {
+    auto transport = std::make_unique<FakeTransport>();
+    fake = transport.get();
+    return std::unique_ptr<otter::lsp::Transport>(std::move(transport));
+  });
+  manager.register_server("srv", "cpp", {".cpp"}, "srv");
+  const auto fresh_dir = [](const char *name) {
+    const auto dir = std::filesystem::temp_directory_path() / name;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir.string();
+  };
+  const std::string dir_a = fresh_dir("otter_lsp_root_a");
+  const std::string dir_b = fresh_dir("otter_lsp_root_b");
+  Document a;
+  Document b;
+  Document c;
+  a.insert(0, "int a;\n");
+  b.insert(0, "int b;\n");
+  c.insert(0, "int c;\n");
+  REQUIRE(manager.on_document_opened(a, dir_a + "/a.cpp"));
+  REQUIRE(manager.on_document_opened(b, dir_a + "/b.cpp"));
+  CHECK(manager.client_count() == 1); // one root, one server instance
+  REQUIRE(manager.on_document_opened(c, dir_b + "/c.cpp"));
+  CHECK(manager.client_count() == 2); // a second directory gets its own
+  // Closing a root's last document recycles that instance only.
+  manager.on_document_closed(c);
+  CHECK(manager.client_count() == 1);
+  CHECK(manager.has_client_for(a));
+  CHECK(manager.has_client_for(b));
+}
+
+TEST_CASE("the workspace root is the shared launch root for its documents") {
+  FakeTransport *fake = nullptr;
+  otter::lsp::LspManager manager([&fake] {
+    auto transport = std::make_unique<FakeTransport>();
+    fake = transport.get();
+    return std::unique_ptr<otter::lsp::Transport>(std::move(transport));
+  });
+  manager.register_server("srv", "cpp", {".cpp"}, "srv");
+  const auto dir = std::filesystem::temp_directory_path() / "otter_lsp_ws";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  const std::string workspace = dir.string();
+  manager.set_workspace_root(workspace);
+  Document a;
+  Document b;
+  a.insert(0, "int a;\n");
+  b.insert(0, "int b;\n");
+  // Two different subdirectories of one workspace ride ONE instance: the
+  // server indexes the workspace, not the file's folder.
+  REQUIRE(manager.on_document_opened(a, workspace + "/src/a.cpp"));
+  REQUIRE(manager.on_document_opened(b, workspace + "/tests/b.cpp"));
+  CHECK(manager.client_count() == 1);
+}

@@ -304,9 +304,10 @@ bool LspManager::on_document_opened(document::Document &doc,
     return false;
   }
 
-  auto existing = clients_.find(config->name);
+  const Client_key key{config->name, root_for(path)};
+  auto existing = clients_.find(key);
   if (existing != clients_.end() && existing->second->crashed()) {
-    cleanup_client(config->name);
+    cleanup_client(key);
     existing = clients_.end();
   }
 
@@ -335,19 +336,16 @@ bool LspManager::on_document_opened(document::Document &doc,
           ingest_diagnostics(uri, params);
         });
     client = owned.get();
-    clients_[config->name] = std::move(owned);
+    clients_[key] = std::move(owned);
 
-    const std::filesystem::path file(path);
-    const std::filesystem::path parent = file.parent_path();
-    std::error_code ec;
-    const std::filesystem::path root =
-        parent.empty() ? std::filesystem::current_path(ec) : parent;
-    if (!client->start(config->command, args,
-                       parent.empty() ? std::string{} : parent.string(),
-                       platform::path_to_uri(root), config->language_id)) {
+    // The server launches AT the workspace root: its cwd and rootUri are
+    // the project it indexes, not whichever file happened to open first.
+    if (!client->start(config->command, args, key.root,
+                       platform::path_to_uri(key.root),
+                       config->language_id)) {
       log_.warning("cannot start " + config->command + " for " + path +
                    " (install the server binary to enable its features)");
-      clients_.erase(config->name);
+      clients_.erase(key);
       return false;
     }
   }
@@ -356,7 +354,7 @@ bool LspManager::on_document_opened(document::Document &doc,
   Session session;
   session.doc = &doc;
   session.uri = uri;
-  session.client_name = config->name;
+  session.client = key;
   sessions_[&doc] = std::move(session);
   client->did_open(uri, doc.text_in_range(0, doc.byte_length()));
   return true;
@@ -368,7 +366,7 @@ void LspManager::on_document_changed(document::Document &doc) {
     return;
   session->dirty = true;
   session->last_edit = std::chrono::steady_clock::now();
-  const auto client = clients_.find(session->client_name);
+  const auto client = clients_.find(session->client);
   if (client != clients_.end() &&
       client->second->capabilities().diagnostic_pull)
     session->pull_pending = true;
@@ -378,12 +376,18 @@ void LspManager::on_document_closed(document::Document &doc) {
   const auto it = sessions_.find(&doc);
   if (it == sessions_.end())
     return;
-  const Session &session = it->second;
-  if (const auto client = clients_.find(session.client_name);
+  const Session session = it->second;
+  if (const auto client = clients_.find(session.client);
       client != clients_.end())
     client->second->did_close(session.uri);
   diagnostics_.clear(session.uri);
   sessions_.erase(it);
+  // Recycle the instance once its last document closed: a workspace's
+  // server lives exactly as long as the workspace has open documents.
+  for (const auto &[other_doc, other] : sessions_)
+    if (other.client == session.client)
+      return;
+  clients_.erase(session.client);
 }
 
 bool LspManager::tick() {
@@ -393,7 +397,7 @@ bool LspManager::tick() {
   for (auto &[doc, session] : sessions_) {
     if (!session.dirty || now - session.last_edit < kChangeDebounce)
       continue;
-    const auto client = clients_.find(session.client_name);
+    const auto client = clients_.find(session.client);
     if (client == clients_.end())
       continue;
     client->second->did_change(session.uri,
@@ -407,7 +411,7 @@ bool LspManager::tick() {
   for (auto &[doc, session] : sessions_) {
     if (!session.pull_pending || now - session.last_pull < kPullThrottle)
       continue;
-    const auto client = clients_.find(session.client_name);
+    const auto client = clients_.find(session.client);
     if (client == clients_.end() ||
         client->second->state() != LspClient::State::initialized)
       continue;
@@ -431,14 +435,14 @@ bool LspManager::tick() {
         std::chrono::seconds(5));
   }
 
-  std::vector<std::string> crashed;
-  for (auto &[name, client] : clients_) {
+  std::vector<Client_key> crashed;
+  for (auto &[key, client] : clients_) {
     client->tick();
     if (client->crashed())
-      crashed.push_back(name);
+      crashed.push_back(key);
   }
-  for (const std::string &name : crashed) {
-    cleanup_client(name);
+  for (const Client_key &key : crashed) {
+    cleanup_client(key);
     changed = true;
   }
 
@@ -452,22 +456,49 @@ bool LspManager::tick() {
 // A provider-backed client just died (crash or handshake timeout): the
 // config's one fallback restart arms here, so the next launch of the
 // server runs with the fallback arguments instead of the failed ones.
-void LspManager::cleanup_client(const std::string &name) {
+void LspManager::cleanup_client(const Client_key &key) {
   std::vector<const document::Document *> stale;
   for (const auto &[doc, session] : sessions_) {
-    if (session.client_name == name) {
+    if (session.client == key) {
       diagnostics_.clear(session.uri);
       stale.push_back(doc);
     }
   }
   for (const document::Document *doc : stale)
     sessions_.erase(doc);
+  // The fallback latch is per-server, not per-root: a provider failure in
+  // any workspace arms the one-shot fallback for every future launch.
   for (Server_config &config : configs_) {
-    if (config.name == name && config.launched_from_provider &&
+    if (config.name == key.name && config.launched_from_provider &&
         !config.fallback_used)
       config.fallback_pending = true;
   }
-  clients_.erase(name);
+  clients_.erase(key);
+}
+
+void LspManager::set_workspace_root(std::string root) {
+  if (!root.empty()) {
+    std::filesystem::path p(root);
+    if (p.is_relative()) {
+      std::error_code ec;
+      const auto cwd = std::filesystem::current_path(ec);
+      if (!ec)
+        p = cwd / p;
+    }
+    root = p.lexically_normal().string();
+  }
+  workspace_root_ = std::move(root);
+}
+
+std::string LspManager::root_for(const std::string &path) const {
+  if (!workspace_root_.empty())
+    return workspace_root_;
+  const std::filesystem::path parent =
+      std::filesystem::path(path).parent_path();
+  std::error_code ec;
+  const std::filesystem::path root =
+      parent.empty() ? std::filesystem::current_path(ec) : parent;
+  return ec ? std::string{} : root.lexically_normal().string();
 }
 
 std::string LspManager::uri_for(const document::Document &doc) const {
@@ -483,7 +514,7 @@ LspClient *LspManager::client_for(document::Document &doc) {
   Session *session = session_for(doc);
   if (session == nullptr)
     return nullptr;
-  const auto it = clients_.find(session->client_name);
+  const auto it = clients_.find(session->client);
   return it == clients_.end() ? nullptr : it->second.get();
 }
 

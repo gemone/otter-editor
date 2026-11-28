@@ -1,5 +1,8 @@
 // Routes open documents to language servers, owns the clients and the
-// diagnostic store. One client per server name, shared by its documents.
+// diagnostic store. One client per (server, WORKSPACE ROOT): language
+// servers index a project, not a tab — a workspace with C++ and Lua runs
+// one server per language, and documents from a second directory get a
+// client rooted there instead of riding the first spawn's root.
 
 #pragma once
 
@@ -7,6 +10,8 @@
 #include "lsp/lsp_client.h"
 
 #include <chrono>
+#include <compare>
+#include <map>
 #include <functional>
 #include <memory>
 #include <string>
@@ -86,6 +91,12 @@ public:
   // clients. True when the visible state changed (a redraw is due).
   bool tick();
 
+  // The root language servers are launched for (the current workspace).
+  // Empty falls back per document to the file's parent directory. The
+  // root participates in the client key, so documents from outside the
+  // workspace still get a correctly rooted server.
+  void set_workspace_root(std::string root);
+
   const DiagnosticStore &diagnostics() const { return diagnostics_; }
   std::string uri_for(const document::Document &doc) const;
   // The server that would handle this path (config match, before opening).
@@ -122,10 +133,17 @@ private:
     bool fallback_used = false;
   };
 
+  // The identity of a server instance: one per (server, workspace root).
+  struct Client_key {
+    std::string name;
+    std::string root;
+    auto operator<=>(const Client_key &) const = default;
+  };
+
   struct Session {
     document::Document *doc = nullptr;
     std::string uri;
-    std::string client_name;
+    Client_key client;
     bool dirty = false;
     std::chrono::steady_clock::time_point last_edit;
     // Pull diagnostics: one throttled textDocument/diagnostic after edits,
@@ -146,12 +164,16 @@ private:
   // 8.3 short names), so fall back to file identity when the strings differ.
   Session *session_for_equivalent_uri(const std::string &uri);
   void ingest_diagnostics(const std::string &uri, const nlohmann::json &params);
-  void cleanup_client(const std::string &name);
+  void cleanup_client(const Client_key &key);
+  // The launch root for one document: the workspace root when set, the
+  // file's parent directory otherwise (both lexically normalized).
+  std::string root_for(const std::string &path) const;
 
   Transport_factory factory_;
   std::vector<Server_config> configs_;
   std::size_t config_generation_ = 0;
-  std::unordered_map<std::string, std::unique_ptr<LspClient>> clients_;
+  std::map<Client_key, std::unique_ptr<LspClient>> clients_;
+  std::string workspace_root_;
   std::unordered_map<const document::Document *, Session> sessions_;
   DiagnosticStore diagnostics_;
   bool diagnostics_changed_ = false;

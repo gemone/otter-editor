@@ -7696,6 +7696,9 @@ bool App::set_workspace(const std::filesystem::path &dir) {
   if (!std::filesystem::is_directory(target, ec) || ec)
     return false;
   workspace_root_ = target.lexically_normal();
+  // Language servers index the workspace: every server instance is keyed
+  // and launched by this root (documents from outside get their own).
+  lsp_.set_workspace_root(workspace_root_.string());
   // The file tree is the workspace view: re-root it. A script that wants a
   // DIFFERENT tree root uses otter.filetree.set_root without moving the
   // workspace's notion of "current directory".

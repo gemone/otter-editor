@@ -1,5 +1,10 @@
 add_rules("mode.debug", "mode.release")
 
+-- Project license (also clears the ttf-unifont package warning: the font
+-- is GPL-2.0-or-later WITH a font-embedding exception, whose "or-later"
+-- lets this project use it under GPL-3.0-or-later).
+set_license("GPL-3.0-or-later")
+
 -- POSIX builds use clang throughout development; Windows uses MSVC, which
 -- the package ports expect (e.g. blake3's MASM sources). Pinned here so both
 -- survive `xmake clean --all` (which wipes .xmake/config).

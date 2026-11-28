@@ -1987,6 +1987,17 @@ TEST_CASE("a config-registered server reattaches every open document") {
     // Replacing the built-in clangd name is what bumps the config
     // generation (a same-name replacement changed the launch args), so
     // run()'s post-load restart really fires.
+#ifdef _WIN32
+    // cmd /c exit: the portable no-op process (cmd has no `true`).
+    out << R"lua(
+otter.lsp.register_server("clangd", {
+  language_id = "cpp",
+  command = "cmd",
+  args = { "/c", "exit" },
+  extensions = { ".cpp" },
+})
+)lua";
+#else
     out << R"lua(
 otter.lsp.register_server("clangd", {
   language_id = "cpp",
@@ -1994,6 +2005,7 @@ otter.lsp.register_server("clangd", {
   extensions = { ".cpp" },
 })
 )lua";
+#endif
   }
   const std::string a = otter::test::temp_path("otter_lsp_reattach_a.cpp");
   const std::string b = otter::test::temp_path("otter_lsp_reattach_b.cpp");

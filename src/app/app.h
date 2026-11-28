@@ -275,6 +275,10 @@ public:
   // only with the NEXT poll call, which then reports "no event" — so the
   // drain primes with one poll and re-polls when the first answer is empty.
   void pump_frame_for_test();
+  // The service half of a frame, drivable before run() ever starts (the
+  // loop's own call site is quit-gated, so a test that queues a deferred
+  // jump and then quits would never drain it).
+  void service_frame_for_test() { static_cast<void>(service_timers()); }
 
   // Open-or-switch: a file already open in a tab switches to it; otherwise
   // the file opens in a NEW tab (an untitled, clean active tab is a

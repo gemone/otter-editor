@@ -3351,6 +3351,24 @@ namespace {
 // "relpath:line  <snippet>" for one hit. The snippet comes from the target
 // document when it is open in a tab (unopened files would need a whole line
 // index for one line — not worth it); the label stays readable either way.
+// One line of `path` (0-based) read straight off disk — the preview for
+// hits in files no tab holds. A per-ref seek scan; band opens are one-shot
+// and the snippet is what makes a row readable without opening the file.
+std::string disk_line_preview(const std::filesystem::path &path,
+                              std::size_t line) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return {};
+  std::string text;
+  for (std::size_t i = 0; i <= line && std::getline(in, text); ++i) {
+  }
+  if (!text.empty() && text.back() == '\r')
+    text.pop_back();
+  if (text.size() > 60)
+    text.resize(60);
+  return text;
+}
+
 std::string ref_row_label(const lsp::Ref_location &ref,
                           const Tab *target,
                           const std::filesystem::path &base) {
@@ -3372,6 +3390,18 @@ std::string ref_row_label(const lsp::Ref_location &ref,
     label = "<unrepresentable path>";
   }
   label += ':' + std::to_string(ref.start.line + 1);
+  if (target == nullptr) {
+    // Not open in a tab: a disk read gives the row its preview text. The
+    // path is re-derived above only inside the try; recompute defensively.
+    try {
+      const std::string snippet = disk_line_preview(
+          otter::platform::uri_to_path(ref.uri), ref.start.line);
+      if (!snippet.empty())
+        label += "  " + snippet;
+    } catch (const std::exception &) {
+      // A label without preview still jumps correctly.
+    }
+  }
   if (target != nullptr) {
     // Two-space gutter, then up to 60 bytes of the target line.
     label += "  ";
@@ -3471,11 +3501,14 @@ void App::references_accept() {
       return;
     }
   }
-  const lsp::Ref_location ref = references_band_->refs[references_band_->selected];
+  const lsp::Ref_location ref =
+      references_band_->refs[references_band_->selected];
   const std::string request_uri = references_band_->request_uri;
+  // A jump dismisses the list: capture everything first, then close (the
+  // close resets the storage and leaves the redirect state), then queue
+  // the jump for the service tick.
+  references_close();
   jump_to_lsp_location(request_uri, ref.uri, ref.start, ref.end);
-  // The band stays open (quickfix-style): rows remain navigable and the
-  // list outlives the tab switch a jump may cause.
 }
 
 void App::references_close() {
@@ -6957,6 +6990,10 @@ void App::service_pending_jump() {
     return; // load_file has set the status notice
   const std::size_t byte = lsp::from_lsp_position(tab().doc, jump.position);
   tab().editor.select_range(byte, byte);
+  // This landing runs outside the command path (execute's caret pull never
+  // sees it): without the pull the file opens at its top and a target
+  // below the fold reads as "the jump did not happen".
+  editor_view_->ensure_caret_visible();
   if (!jump.via_nav)
     record_nav_point(); // walking the timeline must not add new entries
 }

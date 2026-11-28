@@ -270,19 +270,53 @@ TEST_CASE("references land as a band; a same-file hit jumps; stale lists drop") 
   CHECK(app.references_band_row(0).find(":1") != std::string::npos);
   CHECK(app.references_band_row(1).find("gamma") != std::string::npos);
 
-  // Enter on the active file's hit: an immediate select_range jump, and the
-  // band survives the jump (quickfix-style).
+  // Enter on the active file's hit: an immediate select_range jump, and a
+  // jump dismisses the list.
   app.references_move(1);
   CHECK(app.references_band_selected() == 1);
   app.references_accept();
-  CHECK(app.references_band_open());
+  CHECK_FALSE(app.references_band_open());
   CHECK(tb->editor.cursor().byte() == 5); // the range's active end
 
-  // Revision drift: edit the requesting doc, then accept — the list cannot
-  // be trusted anymore and closes with a notice instead of jumping.
+  // Revision drift: reopen the list, edit the requesting doc, then accept —
+  // the list cannot be trusted anymore and closes without jumping.
+  app.land_lsp_response(refs, stamp);
+  REQUIRE(app.references_band_open());
   REQUIRE(app.editor().on_text_input("X"));
   app.references_accept();
   CHECK_FALSE(app.references_band_open());
+}
+
+TEST_CASE("a cross-file references jump lands with the caret in view") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  std::string a_text;
+  for (int i = 0; i < 200; ++i)
+    a_text += "alpha line " + std::to_string(i) + "\n";
+  const std::string a = write_file("otter_lsp_refs_jump_a.txt", a_text.c_str());
+  const std::string b = write_file("otter_lsp_refs_jump_b.txt", "beta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b)); // b is active; the hits live in a
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  Tab::Lsp_latch refs;
+  refs.kind = Kind::references;
+  refs.request_uri = otter::platform::path_to_uri(b);
+  refs.refs = {{otter::platform::path_to_uri(a), {150, 0}, {150, 5}},
+               {otter::platform::path_to_uri(a), {151, 0}, {151, 5}}};
+  app.land_lsp_response(refs, stamp);
+  REQUIRE(app.references_band_open());
+  app.references_move(1); // pick the line-151 hit
+  app.references_accept();
+  CHECK_FALSE(app.references_band_open());
+  // One service frame drains the queued jump (the loop's own call site is
+  // quit-gated, so a queued quit would end run() before the drain).
+  app.service_frame_for_test();
+  CHECK(app.session_path() == a); // the jump switched to the target's tab
+  CHECK(app.editor().cursor().line(app.document()) == 151);
+  // The landing pulls the viewport: without it the file opens at its top
+  // and the caret sits a screen below the fold ("the jump did nothing").
+  CHECK(app.viewport().first_line() > 100);
 }
 
 TEST_CASE("a background tab's references latch promotes on switch-in") {

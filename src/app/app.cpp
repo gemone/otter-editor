@@ -3342,7 +3342,9 @@ std::string ref_row_label(const lsp::Ref_location &ref,
       std::error_code ec;
       const std::filesystem::path rel =
           std::filesystem::relative(path, base, ec);
-      if (!ec && !rel.empty() && !(rel.native().starts_with("..")))
+      // string(), not native(): Windows native() is wide, and the check
+      // must compile for both char and wchar_t paths.
+      if (!ec && !rel.empty() && !rel.string().starts_with(".."))
         shown = rel;
     }
     label = shown.string();

@@ -26,6 +26,8 @@ struct ServerCapabilities {
   bool completion = false;
   bool hover = false;
   bool definition = false;
+  bool references = false;
+  bool rename = false;
   bool diagnostic_push = true;
   bool diagnostic_pull = false;
 };

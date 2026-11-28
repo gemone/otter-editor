@@ -17,6 +17,7 @@
 #include "app_helper.h"
 #include "document_helpers.h"
 #include "env_helper.h"
+#include "platform/uri.h"
 
 using otter::app::App;
 using otter::app::Tab;
@@ -242,4 +243,97 @@ TEST_CASE("a late response for a closed tab's id drops") {
   // The late response for the dead id drops instead of landing anywhere.
   app.land_lsp_response(hover_latch("late"), stamp);
   CHECK_FALSE(app.hover_popup_open());
+}
+
+TEST_CASE("references land as a band; a same-file hit jumps; stale lists drop") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a =
+      write_file("otter_lsp_refs_a.txt", "alpha one\nbeta two\n");
+  const std::string b = write_file("otter_lsp_refs_b.txt", "gamma\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b)); // b is active; a sits in the background
+  Tab *const tb = app.find_tab_by_path(b);
+  REQUIRE(tb != nullptr);
+  const App::Lsp_stamp stamp = app.lsp_stamp(); // b's identity + revision
+
+  Tab::Lsp_latch refs;
+  refs.kind = Kind::references;
+  refs.request_uri = otter::platform::path_to_uri(b);
+  refs.refs = {{otter::platform::path_to_uri(a), {0, 0}, {0, 5}},
+               {otter::platform::path_to_uri(b), {0, 0}, {0, 5}}};
+  app.land_lsp_response(refs, stamp);
+  REQUIRE(app.references_band_open());
+  CHECK(app.references_band_size() == 2);
+  // Rows carry the relative-path:line label and, for open targets, the line.
+  CHECK(app.references_band_row(0).find(":1") != std::string::npos);
+  CHECK(app.references_band_row(1).find("gamma") != std::string::npos);
+
+  // Enter on the active file's hit: an immediate select_range jump, and the
+  // band survives the jump (quickfix-style).
+  app.references_move(1);
+  CHECK(app.references_band_selected() == 1);
+  app.references_accept();
+  CHECK(app.references_band_open());
+  CHECK(tb->editor.cursor().byte() == 5); // the range's active end
+
+  // Revision drift: edit the requesting doc, then accept — the list cannot
+  // be trusted anymore and closes with a notice instead of jumping.
+  REQUIRE(app.editor().on_text_input("X"));
+  app.references_accept();
+  CHECK_FALSE(app.references_band_open());
+}
+
+TEST_CASE("a background tab's references latch promotes on switch-in") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_lsp_refs_bg_a.txt", "one\n");
+  const std::string b = write_file("otter_lsp_refs_bg_b.txt", "two\n");
+  REQUIRE(app.load_file(a));
+  const App::Lsp_stamp stamp = app.lsp_stamp(); // a is the requester
+  REQUIRE(app.load_file(b));                    // b becomes active
+
+  Tab::Lsp_latch refs;
+  refs.kind = Kind::references;
+  refs.request_uri = otter::platform::path_to_uri(a);
+  refs.refs = {{otter::platform::path_to_uri(a), {0, 0}, {0, 3}},
+               {otter::platform::path_to_uri(b), {0, 0}, {0, 3}}};
+  app.land_lsp_response(refs, stamp); // a is a background tab: latch only
+  CHECK_FALSE(app.references_band_open());
+  REQUIRE(app.switch_tab(0)); // promote exactly once
+  CHECK(app.references_band_open());
+  CHECK(app.references_band_size() == 2);
+}
+
+TEST_CASE("rename applies to open tabs as one undo record per file") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a =
+      write_file("otter_lsp_rename_a.txt", "alpha one\nalpha two\n");
+  const std::string b = write_file("otter_lsp_rename_b.txt", "alpha beta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));
+  Tab *const ta = app.find_tab_by_path(a);
+  REQUIRE(ta != nullptr);
+  const App::Lsp_stamp stamp = app.lsp_stamp(); // b is active
+
+  Tab::Lsp_latch rename;
+  rename.kind = Kind::rename;
+  rename.workspace_edits = {
+      {otter::platform::path_to_uri(a),
+       {{{0, 0}, {0, 5}, "zulu"}, {{1, 0}, {1, 5}, "zulu"}}},
+      {otter::platform::path_to_uri(b), {{{0, 0}, {0, 5}, "zulu"}}},
+  };
+  app.land_lsp_response(rename, stamp);
+  CHECK(ta->doc.text_in_range(0, ta->doc.byte_length()) ==
+        "zulu one\nzulu two\n");
+  CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
+        "zulu beta\n");
+  // One undo record restores BOTH occurrences in file a.
+  REQUIRE(ta->editor.undo());
+  CHECK(ta->doc.text_in_range(0, ta->doc.byte_length()) ==
+        "alpha one\nalpha two\n");
 }

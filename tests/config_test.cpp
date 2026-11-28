@@ -658,6 +658,37 @@ error("intentional failure")
   CHECK(bound_command(app, "ctrl-x k") == "tab_close");
   CHECK(bound_command(app, "<f6>") == "focus_next_panel");
   CHECK(bound_command(app, "<scrollbar-drag>") == "scrollbar_drag");
+  // The vim g-chords ride the normal state: gd definition, grr references
+  // (gr itself is a pure prefix now), gR the contextual replace (LSP
+  // rename when the server supports it, the search flow otherwise).
+  const auto state_cmd = [&app](const char *seq) -> std::string {
+    const auto *st = app.states().find("normal");
+    if (st == nullptr)
+      return {};
+    const auto id = st->keymap.lookup(otter::test::seq_of(seq));
+    if (!id)
+      return {};
+    const auto *cmd = app.commands().get(*id);
+    return cmd ? cmd->name : std::string{};
+  };
+  CHECK(state_cmd("g d") == "lsp_goto_definition");
+  CHECK(state_cmd("g r r") == "lsp_find_references");
+  CHECK(state_cmd("g R") == "replace_smart");
+  CHECK(state_cmd("g r") == ""); // a pure prefix: no leaf command
+  // The references band's own rows (grr's list navigation).
+  const auto refs_state_cmd = [&app](const char *seq) -> std::string {
+    const auto *st = app.states().find("references");
+    if (st == nullptr)
+      return {};
+    const auto id = st->keymap.lookup(otter::test::seq_of(seq));
+    if (!id)
+      return {};
+    const auto *cmd = app.commands().get(*id);
+    return cmd ? cmd->name : std::string{};
+  };
+  CHECK(refs_state_cmd("<down>") == "references_next");
+  CHECK(refs_state_cmd("<ret>") == "references_accept");
+  CHECK(refs_state_cmd("<esc>") == "references_cancel");
 
   // Restore the suite's baseline escapes.
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");

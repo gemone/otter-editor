@@ -648,6 +648,82 @@ TEST_CASE("integration: clangd publishes diagnostics") {
   std::filesystem::remove(path, ec);
 }
 
+TEST_CASE("integration: clangd answers references and rename") {
+  if (std::getenv("OTTER_LSP") == nullptr)
+    return; // opt-in: needs clangd and a working subprocess environment
+
+  const auto path = std::filesystem::temp_directory_path() /
+                    "otter_lsp_refs_integration.cpp";
+  const std::string text =
+      "int helper() { return 1; }\nint main() { return helper(); }\n";
+  {
+    std::ofstream out(path);
+    out << text;
+  }
+  Document doc;
+  doc.insert(0, text);
+  otter::lsp::LspManager manager; // the real stdio transport
+  manager.register_server("clangd", "cpp", {".cpp", ".c", ".h", ".hpp"},
+                          "clangd");
+  REQUIRE(manager.on_document_opened(doc, path.string()));
+  otter::lsp::LspClient *client = manager.client_for(doc);
+  REQUIRE(client != nullptr);
+  for (int i = 0;
+       i < 200 &&
+       client->state() != otter::lsp::LspClient::State::initialized;
+       ++i) {
+    manager.tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  REQUIRE(client->state() == otter::lsp::LspClient::State::initialized);
+  REQUIRE(client->capabilities().references);
+  REQUIRE(client->capabilities().rename);
+
+  const std::string uri = otter::platform::path_to_uri(path);
+  // The call site's helper name (mid-name: +2 bytes from the rfind).
+  const otter::lsp::Position pos =
+      otter::lsp::to_lsp_position(doc, text.rfind("helper") + 2);
+  const nlohmann::json ref_params = {
+      {"textDocument", {{"uri", uri}}},
+      {"position", {{"line", pos.line}, {"character", pos.character}}},
+      {"context", {{"includeDeclaration", true}}},
+  };
+  int hits = -1;
+  client->request(
+      "textDocument/references", ref_params,
+      [&](const nlohmann::json &result) {
+        hits = static_cast<int>(otter::lsp::parse_references(result).size());
+      },
+      std::chrono::seconds(5));
+  for (int i = 0; i < 200 && hits < 0; ++i) {
+    manager.tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  CHECK(hits >= 2); // the declaration plus the call
+
+  const nlohmann::json rename_params = {
+      {"textDocument", {{"uri", uri}}},
+      {"position", {{"line", pos.line}, {"character", pos.character}}},
+      {"newName", "renamed"},
+  };
+  int edited_files = -1;
+  client->request(
+      "textDocument/rename", rename_params,
+      [&](const nlohmann::json &result) {
+        edited_files = static_cast<int>(
+            otter::lsp::parse_workspace_edit(result).size());
+      },
+      std::chrono::seconds(5));
+  for (int i = 0; i < 200 && edited_files < 0; ++i) {
+    manager.tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  CHECK(edited_files >= 1);
+
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+}
+
 TEST_CASE("pull diagnostics are requested and ingested") {
   FakeTransport *fake = nullptr;
   otter::lsp::LspManager manager([&fake] {
@@ -843,4 +919,88 @@ TEST_CASE("diagnostics for a background session's URI land in the store; "
 
   manager.restart(active, active_path);
   CHECK(manager.diagnostics().query(active_uri, 0, 100).empty());
+}
+
+TEST_CASE("references and rename capabilities and request frames") {
+  auto transport = std::make_unique<FakeTransport>();
+  FakeTransport *fake = transport.get();
+  otter::lsp::LspClient client(std::move(transport));
+  REQUIRE(client.start("fake-server", {}, "/tmp", "file:///tmp", "cpp"));
+  // renameProvider in its object form ({prepareProvider}) counts as support.
+  fake->push(
+      R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{"referencesProvider":true,"renameProvider":{"prepareProvider":true}}}})");
+  client.tick();
+  CHECK(client.state() == otter::lsp::LspClient::State::initialized);
+  CHECK(client.capabilities().references);
+  CHECK(client.capabilities().rename);
+
+  bool references_answered = false;
+  const nlohmann::json ref_params = {
+      {"textDocument", {{"uri", "file:///tmp/a.cpp"}}},
+      {"position", {{"line", 1}, {"character", 2}}},
+      {"context", {{"includeDeclaration", true}}},
+  };
+  client.request(
+      "textDocument/references", ref_params,
+      [&](const nlohmann::json &result) {
+        references_answered = result.is_array();
+      },
+      std::chrono::seconds(1));
+  const std::string ref_frame = frame_payload(fake->sent.back());
+  CHECK(ref_frame.find("\"method\":\"textDocument/references\"") !=
+        std::string::npos);
+  CHECK(ref_frame.find("\"includeDeclaration\":true") != std::string::npos);
+  fake->push(R"({"jsonrpc":"2.0","id":2,"result":[]})");
+  client.tick();
+  CHECK(references_answered);
+
+  bool rename_answered = false;
+  const nlohmann::json rename_params = {
+      {"textDocument", {{"uri", "file:///tmp/a.cpp"}}},
+      {"position", {{"line", 0}, {"character", 0}}},
+      {"newName", "zulu"},
+  };
+  client.request(
+      "textDocument/rename", rename_params,
+      [&](const nlohmann::json &result) {
+        rename_answered = result.is_object();
+      },
+      std::chrono::seconds(1));
+  const std::string rename_frame = frame_payload(fake->sent.back());
+  CHECK(rename_frame.find("\"method\":\"textDocument/rename\"") !=
+        std::string::npos);
+  CHECK(rename_frame.find("\"newName\":\"zulu\"") != std::string::npos);
+  fake->push(
+      R"({"jsonrpc":"2.0","id":3,"result":{"changes":{}}})");
+  client.tick();
+  CHECK(rename_answered);
+}
+
+TEST_CASE("references and workspace-edit response shapes") {
+  using otter::lsp::Position;
+  auto refs = otter::lsp::parse_references(nlohmann::json::parse(
+      R"([{"uri":"file:///a.cpp","range":{"start":{"line":3,"character":2},"end":{"line":3,"character":7}}},{"uri":"","range":{}},{"nope":1}])"));
+  REQUIRE(refs.size() == 1);
+  CHECK(refs[0].uri == "file:///a.cpp");
+  CHECK(refs[0].start == Position{3, 2});
+  CHECK(refs[0].end == Position{3, 7});
+  CHECK(otter::lsp::parse_references(nlohmann::json()).empty());
+  CHECK(otter::lsp::parse_references(nlohmann::json::parse("null")).empty());
+
+  auto changes = otter::lsp::parse_workspace_edit(nlohmann::json::parse(
+      R"({"changes":{"file:///a.cpp":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":4}},"newText":"baz"},{"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":2}},"newText":"baz"}]}})"));
+  REQUIRE(changes.size() == 1);
+  CHECK(changes[0].uri == "file:///a.cpp");
+  REQUIRE(changes[0].edits.size() == 2);
+  CHECK(changes[0].edits[0].start == Position{0, 1});
+  CHECK(changes[0].edits[0].new_text == "baz");
+  CHECK(changes[0].edits[1].start == Position{2, 0});
+
+  auto doc_changes = otter::lsp::parse_workspace_edit(nlohmann::json::parse(
+      R"({"documentChanges":[{"textDocument":{"uri":"file:///b.cpp","version":1},"edits":[{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":1}},"newText":"q"}]},{"kind":"create","uri":"file:///c.cpp"}]})"));
+  REQUIRE(doc_changes.size() == 1);
+  CHECK(doc_changes[0].uri == "file:///b.cpp");
+  REQUIRE(doc_changes[0].edits.size() == 1);
+  CHECK(doc_changes[0].edits[0].new_text == "q");
+  CHECK(otter::lsp::parse_workspace_edit(nlohmann::json()).empty());
 }

@@ -118,4 +118,89 @@ std::string hover_text(const nlohmann::json &contents) {
   return {};
 }
 
+std::vector<Ref_location> parse_references(const nlohmann::json &result) {
+  std::vector<Ref_location> out;
+  if (!result.is_array())
+    return out;
+  for (const auto &node : result) {
+    if (!node.is_object())
+      continue;
+    const auto uri = node.find("uri");
+    if (uri == node.end() || !uri->is_string())
+      continue;
+    Ref_location ref;
+    ref.uri = uri->get<std::string>();
+    if (ref.uri.empty())
+      continue;
+    if (const auto range = node.find("range");
+        range != node.end() && range->is_object()) {
+      if (const auto s = range->find("start"); s != range->end())
+        ref.start = json_position(*s);
+      if (const auto e = range->find("end"); e != range->end())
+        ref.end = json_position(*e);
+    }
+    out.push_back(std::move(ref));
+  }
+  return out;
+}
+
+namespace {
+
+void append_text_edits(const nlohmann::json &list, File_edits &file) {
+  if (!list.is_array())
+    return;
+  for (const auto &node : list) {
+    if (!node.is_object())
+      continue;
+    File_edits::Edit edit;
+    if (const auto range = node.find("range");
+        range != node.end() && range->is_object()) {
+      if (const auto s = range->find("start"); s != range->end())
+        edit.start = json_position(*s);
+      if (const auto e = range->find("end"); e != range->end())
+        edit.end = json_position(*e);
+    }
+    if (const auto text = node.find("newText"); text != node.end())
+      edit.new_text = json_text(*text);
+    file.edits.push_back(std::move(edit));
+  }
+}
+
+} // namespace
+
+std::vector<File_edits> parse_workspace_edit(const nlohmann::json &result) {
+  std::vector<File_edits> out;
+  if (!result.is_object())
+    return out;
+  const auto find_or_add = [&out](const std::string &uri) -> File_edits & {
+    for (auto &file : out)
+      if (file.uri == uri)
+        return file;
+    out.push_back(File_edits{});
+    out.back().uri = uri;
+    return out.back();
+  };
+  if (const auto changes = result.find("changes");
+      changes != result.end() && changes->is_object()) {
+    for (auto it = changes->begin(); it != changes->end(); ++it)
+      append_text_edits(it.value(), find_or_add(it.key()));
+  }
+  if (const auto docs = result.find("documentChanges");
+      docs != result.end() && docs->is_array()) {
+    for (const auto &node : *docs) {
+      if (!node.is_object())
+        continue;
+      const auto doc = node.find("textDocument");
+      if (doc == node.end() || !doc->is_object())
+        continue; // CreateFile/RenameFile/DeleteFile: no text to edit
+      const auto uri = doc->find("uri");
+      if (uri == doc->end() || !uri->is_string())
+        continue;
+      if (const auto edits = node.find("edits"); edits != node.end())
+        append_text_edits(*edits, find_or_add(uri->get<std::string>()));
+    }
+  }
+  return out;
+}
+
 } // namespace otter::lsp

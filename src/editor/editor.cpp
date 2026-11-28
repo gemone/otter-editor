@@ -814,6 +814,31 @@ bool Editor::overlaps_any(std::size_t first, std::size_t second) const {
   return false;
 }
 
+std::string Editor::word_at(std::size_t byte) const {
+  const auto [first, second] = word_span_at(byte);
+  if (second <= first)
+    return {};
+  return doc_.text_in_range(first, second);
+}
+
+bool Editor::replace_ranges(
+    const std::vector<std::pair<std::size_t, std::size_t>> &ranges,
+    std::string_view text, std::string_view tag) {
+  if (ranges.empty() || !select_ranges(ranges))
+    return false;
+  std::vector<Edit_intent> intents;
+  intents.reserve(selections_.size());
+  for (std::size_t i = 0; i < selections_.size(); ++i) {
+    const auto [first, second] = selections_[i].range(doc_);
+    intents.push_back(Edit_intent{i, first, second - first,
+                                  std::string(text), first});
+  }
+  apply_edits(std::move(intents), tag, /*mergeable=*/false);
+  close_group();
+  clear_extra_cursors();
+  return true;
+}
+
 bool Editor::select_ranges(
     const std::vector<std::pair<std::size_t, std::size_t>> &ranges) {
   close_group();

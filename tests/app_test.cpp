@@ -9527,8 +9527,11 @@ TEST_CASE("modal g chords drive the match vocabulary") {
   otter::sdl::push_raw_key('g');
   otter::sdl::push_raw_key('s');     // select every match
   otter::sdl::push_key(Key::escape); // collapse back to one caret
-  otter::sdl::push_raw_key('g');
-  otter::sdl::push_raw_key('r', true); // R = replace every match
+  // replace_all has no chord since gR became the contextual replace_smart;
+  // the command stays reachable through M-x.
+  push_alt_x();
+  otter::sdl::push_text_input("replace_all");
+  otter::sdl::push_key(Key::enter);
   otter::sdl::push_text_input("baz");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_raw_key('g');
@@ -9540,7 +9543,7 @@ TEST_CASE("modal g chords drive the match vocabulary") {
   CHECK(app.search_matches().empty()); // g c dropped the query
 }
 
-TEST_CASE("modal g r replaces the current match and advances") {
+TEST_CASE("modal g R replaces the current match and advances") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_g_r.txt");
   {
@@ -9556,7 +9559,9 @@ TEST_CASE("modal g r replaces the current match and advances") {
   otter::sdl::push_text_input("foo");
   otter::sdl::push_key(Key::enter);
   otter::sdl::push_raw_key('g');
-  otter::sdl::push_raw_key('r'); // replace the current match
+  otter::sdl::push_raw_key('r', true); // gR = replace_smart: no LSP server
+                                       // here -> the
+                                 // search replace flow (the old g r)
   otter::sdl::push_text_input("qux");
   otter::sdl::push_key(Key::enter);
   push_save();

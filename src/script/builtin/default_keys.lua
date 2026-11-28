@@ -144,6 +144,19 @@ otter.state.keys("fuzzy", {
   ["ctrl-e"] = "fuzzy_end",
 })
 
+-- -- references: the grr list (Up/Down move, Enter jumps, Esc dismisses) ----
+otter.state.keys("references", {
+  ["<up>"] = "references_prev",
+  ["<down>"] = "references_next",
+  ["<wheel-up>"] = "references_prev",
+  ["<wheel-down>"] = "references_next",
+  ["ctrl-n"] = "references_next",
+  ["ctrl-p"] = "references_prev",
+  ["<ret>"] = "references_accept",
+  ["<esc>"] = "references_cancel",
+  ["ctrl-g"] = "references_cancel",
+})
+
 -- -- browser: the file manager (C-x C-f / C-x C-d) --------------------------
 otter.state.keys("browser", {
   ["<up>"] = "browser_prev",

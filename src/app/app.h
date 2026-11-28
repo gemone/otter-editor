@@ -915,6 +915,12 @@ public:
   // stamped here from the response's own judge inputs. Public so the
   // landing judge/latch unit tests can inject responses without a server.
   void land_lsp_response(Tab::Lsp_latch latch, const Lsp_stamp &stamp);
+  // The references band's actions (public like the landing seam above: the
+  // band's unit tests drive the list without a window; the key layer is
+  // covered by the binding rows).
+  void references_move(int delta);
+  void references_accept();
+  void references_close();
   // Fuzzy finder popup state (tests assert the redirect + ranking pipeline
   // without a window). The finder itself is exposed so tests can seed an
   // index and poll index_ready().
@@ -940,6 +946,19 @@ public:
     return browser_ ? browser_->filter : std::string{};
   }
   std::size_t browser_visible_size() const;
+  // The references band (grr): list state without a window.
+  bool references_band_open() const { return references_band_.has_value(); }
+  std::size_t references_band_size() const {
+    return references_band_ ? references_band_->refs.size() : 0;
+  }
+  std::size_t references_band_selected() const {
+    return references_band_ ? references_band_->selected : 0;
+  }
+  std::string references_band_row(std::size_t index) const {
+    return references_band_ && index < references_band_->rows.size()
+               ? references_band_->rows[index]
+               : std::string{};
+  }
   // The statusline the last drawn frame used (empty = the built-in
   // segments drew). Tests assert the slot's fit/truncation through it.
   const std::string &drawn_statusline() const { return drawn_statusline_; }
@@ -2138,6 +2157,8 @@ private:
   std::optional<Hover_panel> hover_panel_;
   std::uint64_t completion_request_ = 0;
   std::uint64_t hover_request_ = 0;
+  std::uint64_t references_request_ = 0;
+  std::uint64_t rename_request_ = 0;
   // An async LSP response changed UI state: the next service_timers asks
   // for a redraw.
   bool lsp_ui_dirty_ = false;
@@ -2158,6 +2179,18 @@ private:
     bool via_nav = false;
   };
   std::optional<Pending_jump> pending_jump_;
+  // The references band (grr): a quickfix-style list over the LSP hits.
+  // App-owned, not tab-owned — it survives tab switches (jumping between
+  // hits), and closes on Esc, a superseding surface, or a revision drift
+  // of the requesting document.
+  struct Refs_band {
+    std::vector<lsp::Ref_location> refs;
+    std::vector<std::string> rows; // "relpath:line  text" labels
+    std::size_t selected = 0;
+    std::uint64_t revision = 0; // requesting doc's revision at open
+    std::string request_uri;    // same-file detection at jump time
+  };
+  std::optional<Refs_band> references_band_;
   // Navigation history is the only timeline (back/forward); recent files
   // and command names are recency logs. All three persist through
   // history/linear_history.h and are loaded on the first run().
@@ -2242,6 +2275,17 @@ private:
   void nav_forward();
   void lsp_request_completion();
   void lsp_goto_definition();
+  void lsp_find_references();
+  void lsp_rename(std::string new_name);
+  void request_rename_prompt();
+  void replace_smart();
+  void open_references_band(std::vector<lsp::Ref_location> refs,
+                            std::string request_uri);
+  void draw_references_band(float line_h);
+  void apply_workspace_edits(const std::vector<lsp::File_edits> &files);
+  void jump_to_lsp_location(const std::string &request_uri,
+                            const std::string &target_uri,
+                            lsp::Position start, lsp::Position end);
   void lsp_request_hover();
   // K: show the diagnostic covering the caret (or the cursor line), and
   // fall back to hover when the line is clean.

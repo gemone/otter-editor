@@ -26,4 +26,32 @@ bool first_location(const nlohmann::json &result, std::string &uri,
 // Hover contents: string, MarkupContent, or MarkedString[].
 std::string hover_text(const nlohmann::json &contents);
 
+// One textDocument/references hit (Location). The uri stays as the server
+// sent it; the App maps it to a path at jump time.
+struct Ref_location {
+  std::string uri;
+  Position start;
+  Position end;
+};
+
+// A Location[] response (null / non-array results are empty).
+std::vector<Ref_location> parse_references(const nlohmann::json &result);
+
+// One file's slice of a WorkspaceEdit.
+struct File_edits {
+  struct Edit {
+    Position start;
+    Position end;
+    std::string new_text;
+  };
+  std::string uri;
+  std::vector<Edit> edits;
+};
+
+// WorkspaceEdit in both shapes: `changes` ({uri: TextEdit[]}) and
+// `documentChanges` (TextDocumentEdit[]; Create/Rename/Delete entries are
+// skipped). Per-uri order is the server's array order — LSP requires
+// same-file edits applied in the order given when ranges overlap.
+std::vector<File_edits> parse_workspace_edit(const nlohmann::json &result);
+
 } // namespace otter::lsp

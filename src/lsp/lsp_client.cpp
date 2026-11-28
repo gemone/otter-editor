@@ -89,6 +89,8 @@ bool LspClient::start(const std::string &command, std::vector<std::string> args,
           capabilities_.completion = enabled(*caps, "completionProvider");
           capabilities_.hover = enabled(*caps, "hoverProvider");
           capabilities_.definition = enabled(*caps, "definitionProvider");
+          capabilities_.references = enabled(*caps, "referencesProvider");
+          capabilities_.rename = enabled(*caps, "renameProvider");
           capabilities_.diagnostic_pull = enabled(*caps, "diagnosticProvider");
         }
         send_notification("initialized", nlohmann::json::object());

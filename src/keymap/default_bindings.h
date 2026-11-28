@@ -242,6 +242,17 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"fuzzy", "ctrl-a", "fuzzy_home"},
     {"fuzzy", "ctrl-e", "fuzzy_end"},
 
+    // ---- references: the grr list (Up/Down move, Enter jumps, Esc out) ----
+    {"references", "<up>", "references_prev"},
+    {"references", "<down>", "references_next"},
+    {"references", "<wheel-up>", "references_prev"},
+    {"references", "<wheel-down>", "references_next"},
+    {"references", "ctrl-n", "references_next"},
+    {"references", "ctrl-p", "references_prev"},
+    {"references", "<ret>", "references_accept"},
+    {"references", "<esc>", "references_cancel"},
+    {"references", "ctrl-g", "references_cancel"},
+
     // ---- browser: the file manager (C-x C-f / C-x C-d) --------------------
     // The same echo-line vocabulary; Up/Down move the listing selection,
     // Enter descends/opens, Backspace erases the filter then climbs out.

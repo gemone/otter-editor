@@ -81,8 +81,12 @@ otter.state.define("normal", {
   g = {
     g = "move_doc_start",
     s = "search_select_all",
-    r = "replace",
-    R = "replace_all",
+    d = "lsp_goto_definition",
+    -- grr is the references prefix (gr is a pure prefix now); replace is
+    -- the CONTEXTUAL gR: a rename on LSP buffers, the search replace flow
+    -- elsewhere. replace_all keeps its command for M-x.
+    r = { r = "lsp_find_references" },
+    R = "replace_smart",
     c = "search_clear",
   },
   G = "move_doc_end",

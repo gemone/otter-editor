@@ -3099,7 +3099,7 @@ void App::clear_superseded_redirect(std::string_view target) {
   // predates the prompt/popup/fuzzy triad. Only these names are cleared; a
   // mode or plugin state is legitimately something to return to.
   if (active == "mx" || active == "prompt" || active == "popup" ||
-      active == "fuzzy" || active == "browser")
+      active == "fuzzy" || active == "browser" || active == "references")
     // Return to the state the redirect was opened FROM (normal/visual), not
     // to none: clearing to none would silently turn a modal config into
     // plain insert after the popup closes.
@@ -3128,6 +3128,11 @@ float App::band_height() const {
     const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
     const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
     return static_cast<float>(band_rows) * line_h + 10.0f;
+  }
+  if (references_band_) {
+    const std::size_t rows =
+        std::min(references_band_->refs.size(), std::size_t{12});
+    return (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
   }
   return 0.0f;
 }
@@ -3316,6 +3321,168 @@ void App::draw_fuzzy(float line_h) {
         "+" + std::to_string(fuzzy_->results.size() - rows) + " more";
     const float more_w = backend_->measure_text(more);
     backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
+  }
+}
+
+// -- references band (grr) ---------------------------------------------------
+
+namespace {
+
+// "relpath:line  <snippet>" for one hit. The snippet comes from the target
+// document when it is open in a tab (unopened files would need a whole line
+// index for one line — not worth it); the label stays readable either way.
+std::string ref_row_label(const lsp::Ref_location &ref,
+                          const Tab *target,
+                          const std::filesystem::path &base) {
+  std::string label;
+  try {
+    const std::filesystem::path path = otter::platform::uri_to_path(ref.uri);
+    std::filesystem::path shown = path;
+    if (!base.empty() && !path.empty()) {
+      std::error_code ec;
+      const std::filesystem::path rel =
+          std::filesystem::relative(path, base, ec);
+      if (!ec && !rel.empty() && !(rel.native().starts_with("..")))
+        shown = rel;
+    }
+    label = shown.string();
+  } catch (const std::system_error &) {
+    label = "<unrepresentable path>";
+  }
+  label += ':' + std::to_string(ref.start.line + 1);
+  if (target != nullptr) {
+    // Two-space gutter, then up to 60 bytes of the target line.
+    label += "  ";
+    try {
+      const std::size_t byte = lsp::from_lsp_position(target->doc, ref.start);
+      std::string line = target->doc.text_in_range(
+          byte, std::min(target->doc.byte_length(), byte + 60));
+      if (const auto nl = line.find('\n'); nl != std::string::npos)
+        line.erase(nl);
+      label += line;
+    } catch (const std::exception &) {
+      // A snapshotless doc still shows the label; the snippet is optional.
+    }
+  }
+  return label;
+}
+
+} // namespace
+
+void App::open_references_band(std::vector<lsp::Ref_location> refs,
+                               std::string request_uri) {
+  if (refs.empty())
+    return;
+  // Supersede any open dialog the same way open_fuzzy does: route the
+  // outgoing cancel once, then leave the surface state (its on_exit drops
+  // the storage).
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  discard_popups();
+  completion_panel_.reset();
+  hover_panel_.reset();
+  cancel_pending();
+  clear_preedit();
+  const std::string active = states_.active_name();
+  if (active == "fuzzy" || active == "browser" || active == "references")
+    switch_state_back();
+  fuzzy_.reset();
+  browser_.reset();
+
+  Refs_band band;
+  band.refs = std::move(refs);
+  band.request_uri = std::move(request_uri);
+  band.revision = tab().doc.revision();
+  band.rows.reserve(band.refs.size());
+  std::filesystem::path base;
+  try {
+    base = std::filesystem::current_path();
+  } catch (const std::system_error &) {
+    base.clear();
+  }
+  for (const lsp::Ref_location &ref : band.refs) {
+    const std::filesystem::path path = platform::uri_to_path(ref.uri);
+    const Tab *target =
+        path.empty() ? nullptr : find_tab_by_path(path.string());
+    band.rows.push_back(ref_row_label(ref, target, base));
+  }
+  references_band_ = std::move(band);
+  clear_superseded_redirect("references");
+  if (auto switched = states_.switch_to("references"); !switched) {
+    log_.warning("references switch failed: " +
+                 keymap::state::message(switched.error()));
+    references_band_.reset();
+  }
+}
+
+void App::references_move(int delta) {
+  if (!references_band_ || references_band_->refs.empty())
+    return;
+  auto &band = *references_band_;
+  const std::size_t count = band.refs.size();
+  if (delta >= 0)
+    band.selected = (band.selected + static_cast<std::size_t>(delta)) % count;
+  else
+    band.selected =
+        (band.selected + count - (static_cast<std::size_t>(-delta) % count)) %
+        count;
+  lsp_ui_dirty_ = true;
+}
+
+void App::references_accept() {
+  if (!references_band_ || references_band_->refs.empty())
+    return;
+  // Revision drift: the requesting document moved since the list opened,
+  // so every range in it may be stale — drop the band instead of jumping
+  // to bytes that no longer mean anything.
+  const std::filesystem::path request_path =
+      platform::uri_to_path(references_band_->request_uri);
+  if (!request_path.empty()) {
+    if (Tab *t = find_tab_by_path(request_path.string());
+        t != nullptr && t->doc.revision() != references_band_->revision) {
+      references_close();
+      status_notice_ = "References list is stale";
+      return;
+    }
+  }
+  const lsp::Ref_location ref = references_band_->refs[references_band_->selected];
+  const std::string request_uri = references_band_->request_uri;
+  jump_to_lsp_location(request_uri, ref.uri, ref.start, ref.end);
+  // The band stays open (quickfix-style): rows remain navigable and the
+  // list outlives the tab switch a jump may cause.
+}
+
+void App::references_close() {
+  references_band_.reset();
+  if (states_.active_name() == "references")
+    switch_state_back();
+}
+
+void App::draw_references_band(float line_h) {
+  if (!references_band_)
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  const std::size_t rows =
+      std::min(references_band_->refs.size(), std::size_t{12});
+  const std::size_t band_rows = rows + 1;
+  const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
+  const float text_y = y + 5.0f;
+  const std::string header =
+      "References (" + std::to_string(references_band_->refs.size()) + ")";
+  backend_->draw_text(kMargin, text_y, header, kStatusFg);
+  const std::size_t selected = references_band_->selected;
+  const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    const std::size_t index = first_row + i;
+    const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    if (index == selected)
+      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+    backend_->draw_text(kMargin, row_y, references_band_->rows[index],
+                        index == selected ? kLineNoCurFg : kStatusFg);
   }
 }
 
@@ -4807,6 +4974,8 @@ void App::draw() {
       echo_active() && states_.active_name() != "popup";
   if (popup_modal_active() && !modal_card_waiting)
     draw_popup(line_h);
+  else if (references_band_)
+    draw_references_band(line_h);
   else if (fuzzy_)
     draw_fuzzy(line_h);
   else if (browser_)
@@ -4971,34 +5140,30 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
       status_notice_ = "No definition found";
       return;
     }
-    // Remember where the jump started so ctrl-o / alt-left can come
-    // back and ctrl-i can go forward.
-    record_nav_point();
-    // Servers may spell the same file's URI differently (Windows 8.3
-    // vs long paths): compare canonical files, not strings, so a
-    // same-file jump never reloads the buffer through load_file.
-    bool same_file = latch.target_uri == latch.request_uri;
-    if (!same_file && tab().session.has_path()) {
-      std::error_code ec;
-      same_file =
-          std::filesystem::equivalent(platform::uri_to_path(latch.target_uri),
-                                      tab().session.path(), ec) &&
-          !ec;
-    }
-    if (same_file) {
-      tab().editor.select_range(
-          lsp::from_lsp_position(tab().doc, latch.target_start),
-          lsp::from_lsp_position(tab().doc, latch.target_end));
-      record_nav_point();
-      lsp_ui_dirty_ = true;
+    jump_to_lsp_location(latch.request_uri, latch.target_uri,
+                         latch.target_start, latch.target_end);
+    return;
+  }
+  case Tab::Lsp_latch::Kind::references: {
+    if (latch.refs.empty()) {
+      status_notice_ = "No references found";
       return;
     }
-    const std::filesystem::path path = platform::uri_to_path(latch.target_uri);
-    if (path.empty()) {
-      status_notice_ = "Definition has no local file";
+    if (latch.refs.size() == 1) {
+      // grep-style: a lone hit jumps straight there.
+      jump_to_lsp_location(latch.request_uri, latch.refs.front().uri,
+                           latch.refs.front().start, latch.refs.front().end);
       return;
     }
-    pending_jump_ = Pending_jump{path.string(), latch.target_start};
+    open_references_band(latch.refs, latch.request_uri);
+    return;
+  }
+  case Tab::Lsp_latch::Kind::rename: {
+    if (latch.workspace_edits.empty()) {
+      status_notice_ = "Nothing to rename";
+      return;
+    }
+    apply_workspace_edits(latch.workspace_edits);
     return;
   }
   }
@@ -5060,6 +5225,186 @@ void App::lsp_confirm_completion() {
   // Replace the typed prefix with the item's text as one undo step.
   tab().editor.select_range(anchor, tab().editor.cursor().byte());
   tab().editor.paste(item.insert_text);
+}
+
+// The one jump body behind definition and references: nav recording,
+// canonical same-file detection against the ACTIVE tab, and the deferred
+// cross-file jump.
+void App::jump_to_lsp_location(const std::string &request_uri,
+                               const std::string &target_uri,
+                               lsp::Position start, lsp::Position end) {
+  (void)request_uri; // the active tab is the jump origin on every route
+  // Remember where the jump started so alt-left can come back and the
+  // forward step can follow.
+  record_nav_point();
+  // Servers may spell the same file's URI differently (Windows 8.3 vs long
+  // paths): compare canonical files, not strings, so a same-file jump never
+  // reloads the buffer through load_file. URI equality stays a valid
+  // same-file answer on its own (the landing judge already pinned the
+  // active tab to the requesting document).
+  bool same_file = target_uri == request_uri;
+  if (!same_file && tab().session.has_path()) {
+    std::error_code ec;
+    same_file = std::filesystem::equivalent(
+                    platform::uri_to_path(target_uri), tab().session.path(),
+                    ec) &&
+                !ec;
+  }
+  if (same_file) {
+    tab().editor.select_range(lsp::from_lsp_position(tab().doc, start),
+                              lsp::from_lsp_position(tab().doc, end));
+    record_nav_point();
+    lsp_ui_dirty_ = true;
+    return;
+  }
+  const std::filesystem::path path = platform::uri_to_path(target_uri);
+  if (path.empty()) {
+    status_notice_ = "No local file for this location";
+    return;
+  }
+  pending_jump_ = Pending_jump{path.string(), start};
+}
+
+void App::lsp_find_references() {
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      !client->capabilities().references) {
+    status_notice_ = "No references support for this file";
+    return;
+  }
+  const std::string uri = lsp_.uri_for(tab().doc);
+  if (uri.empty())
+    return;
+  const lsp::Position pos =
+      lsp::to_lsp_position(tab().doc, tab().editor.cursor().byte());
+  const nlohmann::json params = {
+      {"textDocument", {{"uri", uri}}},
+      {"position", {{"line", pos.line}, {"character", pos.character}}},
+      {"context", {{"includeDeclaration", true}}},
+  };
+  if (references_request_ != 0)
+    client->cancel(references_request_);
+  const Lsp_stamp stamp = lsp_stamp();
+  references_request_ = client->request(
+      "textDocument/references", params,
+      [this, uri, stamp](const nlohmann::json &result) {
+        if (stamp.tab_id == tab().id)
+          references_request_ = 0;
+        Tab::Lsp_latch latch;
+        latch.kind = Tab::Lsp_latch::Kind::references;
+        latch.request_uri = uri;
+        latch.refs = lsp::parse_references(result);
+        land_lsp_response(std::move(latch), stamp);
+      },
+      std::chrono::seconds(5));
+}
+
+void App::lsp_rename(std::string new_name) {
+  if (new_name.empty())
+    return;
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      !client->capabilities().rename) {
+    status_notice_ = "No rename support for this file";
+    return;
+  }
+  const std::string uri = lsp_.uri_for(tab().doc);
+  if (uri.empty())
+    return;
+  const lsp::Position pos =
+      lsp::to_lsp_position(tab().doc, tab().editor.cursor().byte());
+  const nlohmann::json params = {
+      {"textDocument", {{"uri", uri}}},
+      {"position", {{"line", pos.line}, {"character", pos.character}}},
+      {"newName", new_name},
+  };
+  if (rename_request_ != 0)
+    client->cancel(rename_request_);
+  const Lsp_stamp stamp = lsp_stamp();
+  rename_request_ = client->request(
+      "textDocument/rename", params,
+      [this, stamp](const nlohmann::json &result) {
+        if (stamp.tab_id == tab().id)
+          rename_request_ = 0;
+        Tab::Lsp_latch latch;
+        latch.kind = Tab::Lsp_latch::Kind::rename;
+        latch.workspace_edits = lsp::parse_workspace_edit(result);
+        land_lsp_response(std::move(latch), stamp);
+      },
+      std::chrono::seconds(5));
+}
+
+void App::request_rename_prompt() {
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      !client->capabilities().rename) {
+    status_notice_ = "No rename support for this file";
+    return;
+  }
+  Prompt prompt;
+  prompt.title = "Rename to: ";
+  prompt.buffer = tab().editor.word_at(tab().editor.cursor().byte());
+  prompt.caret = prompt.buffer.size();
+  prompt.submit = [this](const std::string &text) {
+    if (!text.empty())
+      lsp_rename(text);
+  };
+  open_prompt(std::move(prompt));
+}
+
+// gR: LSP rename when the buffer has a rename-capable server, the search
+// replace flow otherwise (the pre-edit "replace" behavior, unchanged).
+void App::replace_smart() {
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
+  if (client != nullptr &&
+      client->state() == lsp::LspClient::State::initialized &&
+      client->capabilities().rename) {
+    request_rename_prompt();
+    return;
+  }
+  open_replace_prompt(false);
+}
+
+void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
+  std::size_t renamed = 0;
+  std::size_t skipped = 0;
+  for (const lsp::File_edits &file : files) {
+    if (file.edits.empty())
+      continue;
+    const std::filesystem::path path = platform::uri_to_path(file.uri);
+    Tab *target = path.empty() ? nullptr : find_tab_by_path(path.string());
+    if (target == nullptr) {
+      ++skipped; // v1: unopened files are never written without undo
+      continue;
+    }
+    // A rename carries one identical text everywhere; the ranges are
+    // pre-edit, so convert them all against the current doc and apply
+    // bottom-up as ONE undo record per file.
+    std::vector<std::pair<std::size_t, std::size_t>> ranges;
+    ranges.reserve(file.edits.size());
+    for (const lsp::File_edits::Edit &edit : file.edits)
+      ranges.emplace_back(lsp::from_lsp_position(target->doc, edit.start),
+                          lsp::from_lsp_position(target->doc, edit.end));
+    static_cast<void>(target->editor.replace_ranges(
+        ranges, file.edits.front().new_text, "rename"));
+    ++renamed;
+    if (target == &tab())
+      lsp_ui_dirty_ = true;
+  }
+  if (renamed == 0) {
+    status_notice_ = "Rename touched no open file";
+    return;
+  }
+  if (skipped > 0)
+    status_notice_ = "Renamed " + std::to_string(renamed) +
+                     " open file(s); " + std::to_string(skipped) +
+                     " not open — not modified";
+  else
+    status_notice_ = "Renamed " + std::to_string(renamed) + " file(s)";
+  lsp_ui_dirty_ = true;
 }
 
 void App::lsp_goto_definition() {
@@ -7721,6 +8066,10 @@ void App::setup_keymap() {
               "lsp", [this] { lsp_request_completion(); });
   add_command("lsp_goto_definition", "Jump to the definition (F12)", "lsp",
               [this] { lsp_goto_definition(); });
+  add_command("lsp_find_references", "Find references (grr)", "lsp",
+              [this] { lsp_find_references(); });
+  add_command("lsp_rename", "Rename the symbol (LSP)", "lsp",
+              [this] { request_rename_prompt(); });
   add_command("lsp_hover", "Show hover information", "lsp",
               [this] { lsp_request_hover(); });
   add_command("lsp_hover_or_diagnostic",
@@ -7769,6 +8118,9 @@ void App::setup_keymap() {
               [this] { open_replace_prompt(false); });
   add_command("replace_all", "Replace every match", "search",
               [this] { open_replace_prompt(true); });
+  add_command("replace_smart",
+              "Replace: LSP rename when the server supports it", "lsp",
+              [this] { replace_smart(); });
   add_command("nav_back", "Return to the previous jump position", "nav",
               [this] { nav_back(); });
   add_command("nav_forward", "Move forward to the next jump position", "nav",
@@ -8641,6 +8993,32 @@ void App::setup_keymap() {
       });
   if (auto added = states_.register_state(std::move(fuzzy)); !added)
     log_.error("fuzzy state registration failed: " +
+               keymap::state::message(added.error()));
+
+  // -- references band (grr) --------------------------------------------------
+  add_command("references_next", "References: select the next hit",
+              "references", [this] { references_move(1); });
+  add_command("references_prev", "References: select the previous hit",
+              "references", [this] { references_move(-1); });
+  add_command("references_accept", "References: jump to the selected hit",
+              "references", [this] { references_accept(); });
+  add_command("references_cancel", "References: dismiss the list", "references",
+              [this] { references_close(); });
+
+  // A redirect state like fuzzy: unbound keys die here and text is inert
+  // (the list has no query line). open_references_band switches storage in
+  // before the switch; on_exit drops it for Esc/supersede.
+  keymap::state::State references;
+  references.name = "references";
+  references.display_name = "REFERENCES";
+  references.text_input_policy =
+      keymap::state::Text_input_policy::redirect;
+  references.on_exit =
+      keymap::state::as_hook([this] { references_band_.reset(); });
+  references.on_text_input =
+      keymap::state::as_text_hook([](std::string_view) {});
+  if (auto added = states_.register_state(std::move(references)); !added)
+    log_.error("references state registration failed: " +
                keymap::state::message(added.error()));
 
   // -- file manager commands and state ---------------------------------------

@@ -196,6 +196,20 @@ public:
   // Drop every cursor but the primary.
   bool clear_extra_cursors();
 
+  // Rename-style multi-range replacement: one identical text over N
+  // pre-edit ranges (ascending), applied as ONE undo record. Ranges are
+  // installed as the temporary selection set first, so invalid/overlapping
+  // rows are refused exactly like select_ranges; the carets that would
+  // have multiplied collapse before the call returns (only the primary
+  // survives, at its range start). Returns false when nothing was edited.
+  bool replace_ranges(
+      const std::vector<std::pair<std::size_t, std::size_t>> &ranges,
+      std::string_view text, std::string_view tag);
+
+  // The word run around a byte as text (the double-click classifier decides
+  // boundaries; rename prefills from it). Empty on a separator byte.
+  std::string word_at(std::size_t byte) const;
+
   // -- modal command surface -------------------------------------------------
   // The primitives behind the keymap's default bindings (w/b, gg/G, dd,
   // ctrl-k, ...). Motions take extend like on_key_action; mutations are

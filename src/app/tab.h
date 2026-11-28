@@ -19,6 +19,7 @@
 #include "editor/viewport.h"
 #include "file/file.h"
 #include "lsp/completion.h"
+#include "lsp/features.h"
 #include "lsp/position.h"
 
 namespace otter::app {
@@ -94,7 +95,13 @@ public:
   // exists. Parsed fields per kind — the payload the landing body needs,
   // kept free of the raw response json (no nlohmann here).
   struct Lsp_latch {
-    enum class Kind : std::uint8_t { hover, completion, definition };
+    enum class Kind : std::uint8_t {
+      hover,
+      completion,
+      definition,
+      references,
+      rename,
+    };
     // Defaulted so a default-constructed latch is never indeterminate (the
     // landing switch reads kind unconditionally).
     Kind kind = Kind::hover;
@@ -122,6 +129,12 @@ public:
     std::string target_uri;
     lsp::Position target_start;
     lsp::Position target_end;
+    // References: the parsed hits, in server order. The requesting
+    // document's own URI rides request_uri for same-file detection.
+    std::vector<lsp::Ref_location> refs;
+    // Rename: the per-uri edit sets of the WorkspaceEdit, applied to open
+    // tabs at landing (unopened files are reported, never written).
+    std::vector<lsp::File_edits> workspace_edits;
   };
   std::optional<Lsp_latch> lsp_latch;
 };

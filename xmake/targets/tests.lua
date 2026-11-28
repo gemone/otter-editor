@@ -163,13 +163,18 @@ target("test_config")
     set_languages("c++23")
     otter_asan_policy()
     add_deps("app")
-    add_packages("doctest", "lua", "sol2")
+    -- The font packages let ship_font find the TTFs next to the binary:
+    -- the two App-run cases (the mx filter, the broken-init.lua fallback)
+    -- run the full startup, which opens the compiled-in default font
+    -- from the exe dir.
+    add_packages("doctest", "lua", "sol2", "ttf-jetbrains-mono",
+                 "ttf-unifont", "ttf-unifont-upper")
     add_files("$(projectdir)/tests/config_test.cpp")
     add_tests("config")
     -- One after_build for both asset sets: the built-in Lua assets the
-    -- loader phase reads, plus the shipped example config the end-to-end
-    -- example test loads.
-    ship_assets(target("test_config"), true, false, true)
+    -- loader phase reads, the shipped example config the end-to-end
+    -- example test loads, and the font the App-run cases open at startup.
+    ship_assets(target("test_config"), true, false, true, true)
     sol2_include_root()
 
 -- Script engine (batch A1): registries + guards, no window needed.
@@ -210,8 +215,11 @@ target("test_script")
     add_files("$(projectdir)/src/script/*.cpp")
     add_files("$(projectdir)/tests/script_test.cpp")
     add_tests("script")
-    -- The grammar fixture and the built-in Lua assets (see ship_assets).
-    ship_assets(target("test_script"), true, true)
+    -- The grammar fixture and the built-in Lua assets, plus the font: the
+    -- four App-run cases (tabbar.render, count-budget, on_before_tab_close,
+    -- filetree_menu) run the full startup, which opens the compiled-in
+    -- default font from the exe dir.
+    ship_assets(target("test_script"), true, true, false, true)
     sol2_include_root()
 
 -- The otter.lua type-surface generator: compiles its own copy of src/script

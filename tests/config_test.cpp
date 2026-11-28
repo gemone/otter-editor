@@ -1970,3 +1970,56 @@ TEST_CASE("default_keys.lua arms the panel key layers") {
   REQUIRE(output->key_layer() != nullptr);
   CHECK(output->key_layer()->lookup(otter::test::seq_of("g g")).has_value());
 }
+
+TEST_CASE("a config-registered server reattaches every open document") {
+  REQUIRE(g_dummy_env);
+  // OTTER_CONFIG names the file directly: the directory form resolves
+  // through a path cache and other cases may have pinned it already.
+  const std::string init =
+      otter::test::temp_path("otter_lsp_reattach_init.lua");
+  otter::test::set_env_var("OTTER_CONFIG", init.c_str());
+  otter::test::unset_env_var("OTTER_NO_PLUGIN");
+  otter::test::unset_env_var("OTTER_NO_CONFIG");
+  {
+    std::ofstream out(init, std::ios::binary);
+    // A registration makes run()'s post-load restart fire; the command
+    // need not work — the attach (session creation) is what the bug lost.
+    // Replacing the built-in clangd name is what bumps the config
+    // generation (a same-name replacement changed the launch args), so
+    // run()'s post-load restart really fires.
+    out << R"lua(
+otter.lsp.register_server("clangd", {
+  language_id = "cpp",
+  command = "true",
+  extensions = { ".cpp" },
+})
+)lua";
+  }
+  const std::string a = otter::test::temp_path("otter_lsp_reattach_a.cpp");
+  const std::string b = otter::test::temp_path("otter_lsp_reattach_b.cpp");
+  {
+    std::ofstream out(a, std::ios::binary);
+    out << "int a() { return 1; }\n";
+  }
+  {
+    std::ofstream out(b, std::ios::binary);
+    out << "int b() { return 2; }\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  // Both documents were opened BEFORE init.lua ran; the restart must have
+  // re-attached both (the bug re-attached only the startup tab, leaving
+  // every other tab without a server for the whole session).
+  otter::app::Tab *const ta = app.find_tab_by_path(a);
+  otter::app::Tab *const tb = app.find_tab_by_path(b);
+  REQUIRE(ta != nullptr);
+  REQUIRE(tb != nullptr);
+  CHECK(app.lsp().client_for(ta->doc) != nullptr);
+  CHECK(app.lsp().client_for(tb->doc) != nullptr);
+
+  otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+}

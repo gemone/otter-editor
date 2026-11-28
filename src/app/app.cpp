@@ -930,12 +930,32 @@ int App::run() {
     // against an empty pending table; re-evaluate it (and any document
     // opened through the App earlier) now that plugins are known.
     script_->notify_open_documents();
-    // The startup file also attached its LSP client before init.lua could
+    // Every document attached its LSP client before init.lua could
     // register or replace a server. Reattach only when a registration
     // actually happened: this is what lets a filename-specific entry (say
     // xmake.lua) apply to `otter xmake.lua` on the command line.
-    if (tab().session.has_path() && lsp_.config_generation() != lsp_generation)
-      lsp_.restart(tab().doc, tab().session.path());
+    if (lsp_.config_generation() != lsp_generation) {
+      // restart() drops EVERY client and session (a same-name replacement
+      // changes the launch args); re-attach every open document, not just
+      // the startup one — session-restored tabs were opened before the
+      // load sequence ran, and re-attaching only one left the rest without
+      // a server for the whole session (gd/grr/hover silently refused).
+      std::optional<std::size_t> first;
+      for (std::size_t i = 0; i < tabs_.size(); ++i)
+        if (tabs_[i]->session.has_path()) {
+          first = i;
+          break;
+        }
+      if (first) {
+        Tab &lead = *tabs_[*first];
+        lsp_.restart(lead.doc, lead.session.path());
+        for (std::size_t i = 0; i < tabs_.size(); ++i) {
+          if (i == *first || !tabs_[i]->session.has_path())
+            continue;
+          lsp_.on_document_opened(tabs_[i]->doc, tabs_[i]->session.path());
+        }
+      }
+    }
   }
   // Re-apply the startup theme AFTER the load sequence: the config may
   // register on_theme_changed, and the re-application is idempotent —

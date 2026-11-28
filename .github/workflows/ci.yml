@@ -72,7 +72,7 @@ jobs:
         shell: pwsh
         run: |
           Write-Output "::group::doctest detail"
-          ./build/windows/x64/release/test_script.exe --duration=true 2>&1 | Select-Object -Last 80
+          ./build/windows/x64/release/test_script.exe --duration=true 2>&1 | Select-Object -Last 240
           ./build/windows/x64/release/test_app.exe --duration=true 2>&1 | Select-Object -Last 80
           Write-Output "::endgroup::"
           exit 1

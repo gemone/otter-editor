@@ -33,6 +33,8 @@
 #include "script/lua_state.h"
 #include "script/script.h"
 #include "sdl/sdl.h"
+
+#include <SDL3/SDL_events.h>
 #include "ui/editor_view.h"
 #include "ui/tab_bar.h"
 
@@ -1227,4 +1229,81 @@ TEST_CASE("quit_forget bypasses the quit veto") {
   run_command(app, "quit_forget");
   CHECK(app.quit_requested());               // the explicit escape hatch wins
   CHECK(view["VETO_COUNT"].get<int>() == 0); // the veto never ran
+}
+
+TEST_CASE("closing a tab with the strip x keeps the caret clickable") {
+  REQUIRE(g_env);
+  const auto make_doc = [](const char *name) {
+    std::string text;
+    for (int i = 0; i < 30; ++i)
+      text += "line " + std::to_string(i) + "\n";
+    return write_file(name, text.c_str());
+  };
+  // Control: without any close, a bottom click moves the caret — proves the
+  // coordinates below are valid on this harness.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(make_doc("otter_tabs_click_ctl.txt")));
+    otter::sdl::push_mouse_button(100.0f, 690.0f);
+    push_quit_cmd();
+    REQUIRE(app.run() == 0);
+    CHECK(app.editor().cursor().line(app.document()) > 0);
+  }
+  // The bug: three tabs, close the middle one with the strip's ×, then a
+  // body click on the surviving active tab must still move the caret.
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(make_doc("otter_tabs_click_padding_a.txt")));
+    REQUIRE(app.load_file(make_doc("otter_tabs_click_padding_b.txt")));
+    REQUIRE(app.load_file(make_doc("otter_tabs_click_padding_c.txt")));
+    REQUIRE(app.tab_count() == 3);
+    // Geometry without the backend (tab_bar_items needs run()): the file
+    // names below measure well past the 200px cap, so every live tab lays
+    // at clamp(max)=200 and this mirror matches the press path.
+    std::vector<otter::ui::Tab_bar_item> items(3);
+    for (auto &item : items)
+      item.width = otter::ui::kTabMaxWidth; // +42 pads, clamped to 200
+    const otter::ui::Tab_bar_geometry geo = otter::ui::compute_tab_bar(
+        otter::ui::Rect{0.0f, 0.0f, 4000.0f, 696.0f}, items);
+    REQUIRE(geo.entries.size() == 3);
+    const otter::ui::Rect &close = geo.entries[1].close;
+    otter::sdl::push_mouse_button(close.x + close.w * 0.5f,
+                                  close.y + close.h * 0.5f);
+    otter::sdl::push_mouse_button(100.0f, 690.0f);
+    push_quit_cmd();
+    REQUIRE(app.run() == 0);
+    CHECK(app.tab_count() == 2);
+    CHECK(app.editor().cursor().line(app.document()) > 0);
+  }
+}
+
+TEST_CASE("a button event's padding byte never overrides the modifier state") {
+  REQUIRE(g_env);
+  // Real SDL button events leave the padding byte uninitialized; a
+  // nonzero stack value used to win over the global modifier state and
+  // turned every plain click into an unmatchable <mouse-left>+junk chord
+  // (the "clicks stop moving the caret" bug). A click must place the caret
+  // no matter what the padding carries.
+  App app;
+  otter::test::hide_files_panel(app);
+  std::string text;
+  for (int i = 0; i < 30; ++i)
+    text += "line " + std::to_string(i) + "\n";
+  REQUIRE(app.load_file(
+      write_file("otter_tabs_padding.txt", text.c_str())));
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+  event.button.button = SDL_BUTTON_LEFT;
+  event.button.down = true;
+  event.button.clicks = 1;
+  event.button.x = 100.0f;
+  event.button.y = 690.0f;
+  event.button.padding = 149; // the garbage that killed clicks in the wild
+  SDL_PushEvent(&event);
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+  CHECK(app.editor().cursor().line(app.document()) > 0);
 }

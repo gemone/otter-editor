@@ -166,7 +166,8 @@ void push_wheel(float y, bool flipped = false);
 // clicks simulates double/triple presses, down=false a release. `mods`
 // carries otter key::mod bits (the same layout Event::key_mods uses): the
 // real path reads the global modifier state, which a queued test event
-// cannot carry, so the seams stash them on the event (see sdl.cpp). `button`
+// cannot carry, so the seams carry them in an ordered side queue consumed
+// per synthetic event (see sdl.cpp). `button`
 // selects the physical button (left default; right feeds the context-menu
 // press).
 void push_mouse_button(float x, float y, int clicks = 1, bool down = true,

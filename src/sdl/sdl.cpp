@@ -13,6 +13,8 @@
 #include <SDL3/SDL_log.h>
 #include <SDL3/SDL_platform.h>
 #include <SDL3/SDL_rect.h>
+
+#include <deque>
 #include <SDL3/SDL_render.h>
 #include <SDL3/SDL_video.h>
 #include <SDL3_ttf/SDL_ttf.h>
@@ -241,6 +243,17 @@ void fold_super_into_ctrl(Event &e) {
 }
 
 // Translate one SDL event; false when it should be dropped.
+// Test seam (see push_mouse_button): per-event otter key::mod bits for
+// synthetic button events, consumed in push order. SDL button events carry
+// no per-event modifier field, and stashing the test bits in the event's
+// padding byte made PRODUCTION read uninitialized stack garbage there —
+// a nonzero garbage value (149 once) overrode the real modifier state and
+// every plain click became an unmatchable <mouse-left>+junk chord. The
+// queue is empty outside tests, so the translator reads the global state.
+namespace {
+std::deque<std::uint8_t> g_test_mouse_mods;
+} // namespace
+
 bool translate(const SDL_Event &in, Event &out) {
   switch (in.type) {
   // A layout or input-method switch changes what shift produces; the
@@ -334,12 +347,19 @@ bool translate(const SDL_Event &in, Event &out) {
     out.mouse_clicks = in.button.clicks;
     out.mouse_x = in.button.x;
     out.mouse_y = in.button.y;
-    // button events carry no modifiers: read the global state so
-    // shift+click works. The test seam stashes explicit bits in the
-    // event's unused padding byte (see push_mouse_button) because the
-    // global state cannot vary per queued event; a nonzero stash wins.
-    out.key_mods = in.button.padding != 0 ? in.button.padding
-                                          : mod_mask(SDL_GetModState());
+    // Button events carry no modifiers: read the global state so
+    // shift+click works; synthetic test events carry their bits in an
+    // ordered side queue (push_mouse_button) because the global state
+    // cannot vary per queued event. The padding byte is NOT consulted:
+    // SDL leaves it uninitialized in real events.
+    out.key_mods = [] {
+      if (!g_test_mouse_mods.empty()) {
+        const std::uint8_t mods = g_test_mouse_mods.front();
+        g_test_mouse_mods.pop_front();
+        return mods;
+      }
+      return static_cast<std::uint8_t>(mod_mask(SDL_GetModState()));
+    }();
     out.key_shift = (out.key_mods & key::mod_shift) != 0;
     out.key_alt = (out.key_mods & key::mod_alt) != 0;
     return true;
@@ -481,10 +501,10 @@ void push_mouse_button(float x, float y, int clicks, bool down,
   event.button.y = y;
   // Button events carry no modifier bits, and the global modifier state
   // cannot express per-event values here (a test pushes every event before
-  // the app polls, so a state change would apply to the whole batch).
-  // Stash the otter key::mod bits in the event's unused padding byte;
-  // translate() prefers the stash over the global read.
-  event.button.padding = mods;
+  // the app polls, so a state change would apply to the whole batch). The
+  // bits ride an ordered side queue consumed by translate() — never the
+  // event's padding byte, which SDL leaves uninitialized in real events.
+  g_test_mouse_mods.push_back(mods);
   SDL_PushEvent(&event);
 }
 

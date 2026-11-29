@@ -135,6 +135,8 @@ public:
     // The pending-band generation the request was issued under: a landing
     // whose generation moved (Esc cancelled, a newer grr superseded) drops.
     std::uint64_t request_gen = 0;
+    // Rename: the name to show in the confirmation card.
+    std::string rename_to;
     // Rename: the per-uri edit sets of the WorkspaceEdit, applied to open
     // tabs at landing (unopened files are reported, never written).
     std::vector<lsp::File_edits> workspace_edits;

@@ -418,6 +418,8 @@ TEST_CASE("a rename is one undo across files, and redo re-applies") {
       {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
+  REQUIRE(app.popup_count() == 1); // the rename confirms before touching anything
+  otter::test::run_command(app, "popup_accept"); // the Apply row
   REQUIRE(app.document().text_in_range(0, app.document().byte_length()) ==
           "zulu one\n");
 
@@ -458,6 +460,8 @@ TEST_CASE("an edit after the rename falls back to the tab's own history") {
       {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
+  REQUIRE(app.popup_count() == 1); // the rename confirms before touching anything
+  otter::test::run_command(app, "popup_accept"); // the Apply row
   // An edit invalidates the transaction: undo reverts the EDIT, and the
   // rename (and its disk file) stay as applied.
   REQUIRE(app.editor().on_text_input("X"));
@@ -487,6 +491,8 @@ TEST_CASE("rename writes files no tab holds") {
       {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
+  REQUIRE(app.popup_count() == 1); // the rename confirms before touching anything
+  otter::test::run_command(app, "popup_accept"); // the Apply row
   // The open tab renamed in place; the tabless file renamed on disk via the
   // atomic write — and no tab appeared for it.
   CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
@@ -519,6 +525,8 @@ TEST_CASE("rename applies to open tabs as one undo record per file") {
       {otter::platform::path_to_uri(b), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
+  REQUIRE(app.popup_count() == 1); // the rename confirms before touching anything
+  otter::test::run_command(app, "popup_accept"); // the Apply row
   CHECK(ta->doc.text_in_range(0, ta->doc.byte_length()) ==
         "zulu one\nzulu two\n");
   CHECK(app.document().text_in_range(0, app.document().byte_length()) ==

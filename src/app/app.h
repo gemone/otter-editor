@@ -2353,6 +2353,10 @@ private:
   std::uint64_t references_pending_gen_ = 0;
   void draw_references_band(float line_h);
   void apply_workspace_edits(const std::vector<lsp::File_edits> &files);
+  // The rename confirms first: a card lists the affected files and their
+  // change counts; the Apply row is what edits buffers and writes disk.
+  void open_rename_confirm(std::vector<lsp::File_edits> edits,
+                           std::string new_name);
   // One rename's complete undo record: open tabs revert through their own
   // journals (the recorded revisions pin validity), tabless files carry
   // their full pre and post content. A plain undo/redo consumes the txn

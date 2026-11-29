@@ -5493,7 +5493,7 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
       status_notice_ = "Nothing to rename";
       return;
     }
-    apply_workspace_edits(latch.workspace_edits);
+    open_rename_confirm(latch.workspace_edits, latch.rename_to);
     return;
   }
   }
@@ -5664,11 +5664,12 @@ void App::lsp_rename(std::string new_name) {
   const Lsp_stamp stamp = lsp_stamp();
   rename_request_ = client->request(
       "textDocument/rename", params,
-      [this, stamp](const nlohmann::json &result) {
+      [this, stamp, new_name](const nlohmann::json &result) {
         if (stamp.tab_id == tab().id)
           rename_request_ = 0;
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::rename;
+        latch.rename_to = new_name;
         latch.workspace_edits = lsp::parse_workspace_edit(result);
         land_lsp_response(std::move(latch), stamp);
       },
@@ -5705,6 +5706,50 @@ void App::replace_smart() {
     return;
   }
   open_replace_prompt(false);
+}
+
+void App::open_rename_confirm(std::vector<lsp::File_edits> edits,
+                              std::string new_name) {
+  std::size_t files_n = 0;
+  std::size_t edit_n = 0;
+  std::size_t open_n = 0;
+  std::size_t disk_n = 0;
+  std::string body = "Rename to \"" + new_name + "\"\n";
+  for (const lsp::File_edits &file : edits) {
+    if (file.edits.empty())
+      continue;
+    ++files_n;
+    edit_n += file.edits.size();
+    const std::filesystem::path path = platform::uri_to_path(file.uri);
+    const bool open =
+        !path.empty() && find_tab_by_path(path.string()) != nullptr;
+    open ? ++open_n : ++disk_n;
+    if (files_n <= 8) {
+      std::string name;
+      try {
+        name = path.filename().string();
+      } catch (const std::system_error &) {
+        name = "?";
+      }
+      body += "  " + name + " (" + std::to_string(file.edits.size()) +
+              (open ? ", open" : ", on disk") + ")\n";
+    }
+  }
+  if (files_n > 8)
+    body += "  +" + std::to_string(files_n - 8) + " more\n";
+  body += std::to_string(edit_n) + " edit(s) in " + std::to_string(files_n) +
+          " file(s): " + std::to_string(open_n) + " open buffer(s), " +
+          std::to_string(disk_n) + " written to disk";
+  Popup_action apply_row(
+      "Apply", [this, edits = std::move(edits)]() mutable {
+        apply_workspace_edits(edits);
+      });
+  apply_row.key = "y";
+  Popup_action cancel_row("Cancel", [] {});
+  cancel_row.key = "n";
+  open_action_popup("Rename", body,
+                    {std::move(apply_row), std::move(cancel_row)},
+                    Severity::info);
 }
 
 void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {

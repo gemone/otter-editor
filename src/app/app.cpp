@@ -3770,6 +3770,27 @@ void App::refresh_references_peek() {
   references_peek_ = std::move(peek);
 }
 
+void App::draw_rename_preview(float line_h) {
+  if (!rename_preview_ || rename_preview_->empty())
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  const float width = std::min(win_w - 2.0f * kMargin, win_w * 0.62f);
+  // Title + code line per row.
+  const float height =
+      static_cast<float>(rename_preview_->size() * 2) * line_h + 10.0f;
+  const float y = std::max(0.0f, layout_.status_top - height - 4.0f);
+  backend_->draw_rect(kMargin, y, width, height, kPanelBg);
+  backend_->draw_rect(kMargin, y, width, 1.0f, separator_color());
+  float row_y = y + 5.0f;
+  for (const Rename_preview_row &row : *rename_preview_) {
+    backend_->draw_text(kMargin * 2.0f, row_y, row.title, kStatusFg);
+    row_y += line_h;
+    draw_segments(kMargin * 2.0f, row_y, row.segments, row.from, row.to,
+                  kLineNoCurFg);
+    row_y += line_h + 2.0f;
+  }
+}
+
 void App::draw_references_peek(float line_h) {
   if (!references_peek_ || references_peek_->lines.empty())
     return;
@@ -5290,8 +5311,10 @@ void App::draw() {
   const bool modal_card_waiting =
       popup_modal_active() && popups_.front().defer_while_redirect &&
       echo_active() && states_.active_name() != "popup";
-  if (popup_modal_active() && !modal_card_waiting)
+  if (popup_modal_active() && !modal_card_waiting) {
     draw_popup(line_h);
+    draw_rename_preview(line_h);
+  }
   else if (references_band_) {
     draw_references_peek(line_h);
     draw_references_band(line_h);
@@ -5740,12 +5763,105 @@ void App::open_rename_confirm(std::vector<lsp::File_edits> edits,
   body += std::to_string(edit_n) + " edit(s) in " + std::to_string(files_n) +
           " file(s): " + std::to_string(open_n) + " open buffer(s), " +
           std::to_string(disk_n) + " written to disk";
+  // Preview rows: the changed line per file with the rename applied,
+  // syntax-colored. Capped (4 files x 3 lines) — a preview, not a diff.
+  std::vector<Rename_preview_row> preview;
+  for (const lsp::File_edits &file : edits) {
+    if (preview.size() >= 10)
+      break;
+    if (file.edits.empty())
+      continue;
+    const std::filesystem::path path = platform::uri_to_path(file.uri);
+    const Tab *target =
+        path.empty() ? nullptr : find_tab_by_path(path.string());
+    const std::string lang =
+        path.empty() ? std::string{}
+                     : std::string(syntax::language_for_path(path.string()));
+    std::string file_name;
+    try {
+      file_name = path.filename().string();
+    } catch (const std::system_error &) {
+      file_name = "?";
+    }
+    std::size_t per_file = 0;
+    // Group the file's edits by their start line (a rename usually hits
+    // one line once; several hits on one line splice together).
+    for (std::size_t e = 0; e < file.edits.size() && per_file < 3; ++e) {
+      const std::uint32_t line = file.edits[e].start.line;
+      if (e > 0 && file.edits[e - 1].start.line == line)
+        continue; // the first edit of each line builds the row
+      std::string line_text;
+      bool have_line = false;
+      if (target != nullptr) {
+        try {
+          const std::size_t from = target->doc.line_col_to_offset(line, 0);
+          const std::size_t to = std::min(
+              target->doc.byte_length(), from + (8u << 10));
+          line_text = target->doc.text_in_range(from, to);
+          have_line = true;
+        } catch (const std::exception &) {
+          have_line = false;
+        }
+      } else if (!path.empty()) {
+        std::ifstream in(path, std::ios::binary);
+        std::string text;
+        std::uint32_t current = 0;
+        while (current <= line && std::getline(in, text)) {
+          if (current == line) {
+            line_text = text;
+            have_line = true;
+          }
+          ++current;
+        }
+      }
+      if (!have_line)
+        continue;
+      const std::size_t nl = line_text.find('\n');
+      const std::size_t line_len =
+          nl == std::string::npos ? line_text.size() : nl;
+      line_text.resize(line_len);
+      // Splice this line's edits, bottom-up.
+      std::vector<std::pair<std::size_t, std::pair<std::size_t, std::string>>>
+          line_splices;
+      for (const lsp::File_edits::Edit &edit : file.edits) {
+        if (edit.start.line != line)
+          continue;
+        std::size_t begin =
+            lsp::from_lsp_position(std::string_view(line_text), edit.start);
+        std::size_t end =
+            lsp::from_lsp_position(std::string_view(line_text), edit.end);
+        if (end < begin)
+          std::swap(begin, end);
+        begin = std::min(begin, line_text.size());
+        end = std::min(end, line_text.size());
+        line_splices.push_back({begin, {end, edit.new_text}});
+      }
+      std::sort(line_splices.begin(), line_splices.end(),
+                [](const auto &a, const auto &b) {
+                  return a.first > b.first;
+                });
+      for (const auto &[begin, rest] : line_splices)
+        line_text.replace(begin, rest.first - begin, rest.second);
+      Rename_preview_row row;
+      row.title = file_name + ":" + std::to_string(line + 1);
+      row.segments = syntax_segments(line_text, lang);
+      row.from = 0;
+      row.to = line_text.size();
+      preview.push_back(std::move(row));
+      ++per_file;
+    }
+  }
+  rename_preview_ =
+      preview.empty() ? std::nullopt
+                      : std::optional<std::vector<Rename_preview_row>>(
+                            std::move(preview));
   Popup_action apply_row(
       "Apply", [this, edits = std::move(edits)]() mutable {
         apply_workspace_edits(edits);
+        rename_preview_.reset();
       });
   apply_row.key = "y";
-  Popup_action cancel_row("Cancel", [] {});
+  Popup_action cancel_row("Cancel", [this] { rename_preview_.reset(); });
   cancel_row.key = "n";
   open_action_popup("Rename", body,
                     {std::move(apply_row), std::move(cancel_row)},
@@ -7941,8 +8057,27 @@ void App::handle_event(const sdl::Event &event) {
     // A click outside the content band (the status bar, or above it) is not
     // a body click: without this guard it would fall through to byte_at,
     // whose y clamp lands on the last line and moves the caret.
-    if (event.mouse_y < 0.0f || event.mouse_y >= layout_.status_top)
+    if (event.mouse_y < 0.0f || event.mouse_y >= layout_.status_top) {
       return;
+    }
+    // A surface that BINDS the pointer pseudo-key (the references band
+    // rows) owns the press across its whole rect: the band reserves its
+    // layout space BELOW the editor panel, so its clicks land in the
+    // layout gap and must still reach the state's keymap row.
+    const std::uint32_t pointer_code =
+        event.mouse_clicks >= 3   ? key::kMouseTriple
+        : event.mouse_clicks == 2 ? key::kMouseDouble
+                                  : key::kMouseLeft;
+    const key::Key pointer_probe{pointer_code, event.key_mods};
+    const auto *pointer_state = states_.active();
+    const bool surface_owns_pointer =
+        pointer_state != nullptr &&
+        pointer_state->text_input_policy ==
+            keymap::state::Text_input_policy::redirect &&
+        pointer_state->keymap
+            .lookup(std::span<const key::Key>(&pointer_probe, 1))
+            .has_value();
+
     // Horizontal overflow means "past the end of the line": clamp x to the
     // content edge so the hit test still resolves to the panel owning that
     // row and byte_at keeps its end-of-line mapping.
@@ -7965,6 +8100,15 @@ void App::handle_event(const sdl::Event &event) {
     if (hit == nullptr) {
       // Inside the content band but in a layout gap between panels: nothing
       // to focus and no caret to move.
+      if (surface_owns_pointer) {
+        // The band's rows live exactly here (its reserved layout strip):
+        // the owning state's keymap row handles the press.
+        pointer_x_ = event.mouse_x;
+        pointer_y_ = event.mouse_y;
+        // The owning state stays active: its keymap row IS the handler.
+        dispatch_key(key::Key{pointer_code, event.key_mods});
+        return;
+      }
       return;
     }
     focus_hit_panel(hit);
@@ -8020,7 +8164,7 @@ void App::handle_event(const sdl::Event &event) {
     // never see it. The keymap stays the single dispatch path.
     const ui::Scroll_axis axis =
         editor_view_->scrollbar_hit(event.mouse_x, event.mouse_y);
-    if (axis != ui::Scroll_axis::none) {
+    if (axis != ui::Scroll_axis::none && !surface_owns_pointer) {
       if (echo_active())
         switch_state_back();
       const std::uint32_t code = axis == ui::Scroll_axis::vertical
@@ -8043,9 +8187,12 @@ void App::handle_event(const sdl::Event &event) {
     end_scrollbar_drag();
     end_block_drag(false);
 
-    // a click in the document is focus moving back to the body: any
-    // echo-line state (M-x) yields before the caret lands
-    if (echo_active())
+    // A click in the document is focus moving back to the body: an
+    // echo-line state (M-x) yields before the caret lands. A surface that
+    // BINDS the pointer pseudo-key itself (the references band rows) keeps
+    // the press — the keymap row is the owner, and the dispatch below is
+    // what selects the clicked row.
+    if (echo_active() && !surface_owns_pointer)
       switch_state_back();
     pointer_x_ = event.mouse_x;
     pointer_y_ = event.mouse_y;
@@ -8054,10 +8201,7 @@ void App::handle_event(const sdl::Event &event) {
     // chords: <mouse-left>, <mouse-double>, <mouse-triple>. The default
     // table binds ctrl-/alt-<mouse-left> to mouse_add_cursor; a user can
     // rebind any of them from Lua.
-    const std::uint32_t code = event.mouse_clicks >= 3   ? key::kMouseTriple
-                               : event.mouse_clicks == 2 ? key::kMouseDouble
-                                                         : key::kMouseLeft;
-    dispatch_key(key::Key{code, event.key_mods});
+    dispatch_key(key::Key{pointer_code, event.key_mods});
     return;
   }
   case sdl::Event_type::mouse_motion:
@@ -10359,6 +10503,10 @@ bool App::service_timers() {
   }
   if (pending_jump_) {
     service_pending_jump();
+    dirty = true;
+  }
+  if (rename_preview_ && !popup_modal_active()) {
+    rename_preview_.reset();
     dirty = true;
   }
   if (references_band_) {

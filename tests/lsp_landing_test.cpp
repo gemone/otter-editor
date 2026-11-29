@@ -17,6 +17,7 @@
 #include "app_helper.h"
 #include "document_helpers.h"
 #include "env_helper.h"
+#include "key_helpers.h"
 #include "platform/uri.h"
 
 using otter::app::App;
@@ -345,6 +346,36 @@ TEST_CASE("a same-file definition jump lands with the caret in view") {
   // The landing pulls the viewport itself: a definition below the fold must
   // show immediately, not on the next keypress.
   CHECK(app.viewport().first_line() > 100);
+}
+
+TEST_CASE("a press selects the band row under the pointer") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a =
+      write_file("otter_lsp_click_a.txt", "one\ntwo\nthree\n");
+  REQUIRE(app.load_file(a));
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  Tab::Lsp_latch refs;
+  refs.kind = Kind::references;
+  refs.request_uri = otter::platform::path_to_uri(a);
+  refs.refs = {{otter::platform::path_to_uri(a), {0, 0}, {0, 3}},
+               {otter::platform::path_to_uri(a), {1, 0}, {1, 3}},
+               {otter::platform::path_to_uri(a), {2, 0}, {2, 3}}};
+  app.land_lsp_response(refs, stamp);
+  REQUIRE(app.references_band_open());
+  CHECK(app.references_band_selected() == 0);
+  // The pointer lands on the THIRD row (index 2). Geometry mirrors the
+  // draw: header at band_top+5, rows one line lower each, +2 breathing.
+  const float line_h = 22.0f; // the headless font's line height
+  const float band_top = 696.0f - ((3.0f + 1.0f) * line_h + 10.0f);
+  const float rows_top = band_top + 5.0f + line_h + 2.0f;
+  otter::sdl::push_mouse_button(100.0f, rows_top + 2.5f * line_h);
+  // The references state (a redirect) owns the keyboard: the C-x C-c chord
+  // would die there, so quit through the SDL event instead.
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(app.references_band_selected() == 2);
 }
 
 TEST_CASE("a cross-file references jump lands with the caret in view") {

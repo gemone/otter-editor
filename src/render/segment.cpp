@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "render/render.h"
+
 namespace otter::render {
 
 namespace {
@@ -84,6 +86,7 @@ build_segments(std::string_view text, std::size_t line_start_byte,
     segment.text = std::string(text.substr(from, to - from));
     segment.style_id = face_of(prop, styles);
     segment.doc_offset = line_start_byte + from;
+    note_segment();
     out.push_back(std::move(segment));
   }
   return out;

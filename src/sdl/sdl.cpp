@@ -562,13 +562,44 @@ Result<std::unique_ptr<Window>> Window::create(std::string_view title,
   if (!window->window_)
     return std::unexpected(sdl_error(Error_code::window, "SDL_CreateWindow"));
 
-  // "software" explicitly: the default GL path can wedge inside Mesa's
-  // DRI3 buffer allocation under XWayland/llvmpipe setups (first present
-  // never completes, full-core spin, black window). A GPU backend is a
-  // later, deliberate step.
-  window->renderer_ = SDL_CreateRenderer(window->window_, "software");
+  // Renderer choice is a POLICY here, not a hard pin: the editor draws
+  // through render::Backend, so the SDL backend can be swapped without
+  // touching any widget. Measured on the same 1280x800 window and a 60
+  // notch/s scroll loop: software present costs ~3.5 ms/frame (~29% CPU),
+  // SDL3's GPU backend ~0.3 ms (~8.5% CPU). Priority:
+  //
+  //   gpu -> vulkan -> opengl -> software
+  //
+  // The dummy video driver (headless tests/benchmarks) draws into a memory
+  // surface and must stay on software: probing GPU backends there only
+  // wastes time and can emit spurious window events.
+  // OTTER_RENDERER=<name> tries that driver first (benchmark/diagnostic),
+  // then the chain.
+  std::vector<const char *> chain{"gpu", "vulkan", "opengl", "software"};
+  if (const char *video = SDL_GetCurrentVideoDriver();
+      video != nullptr && std::strcmp(video, "dummy") == 0)
+    chain = {"software"};
+  const char *requested = std::getenv("OTTER_RENDERER");
+  if (requested != nullptr && requested[0] != '\0') {
+    window->renderer_ = SDL_CreateRenderer(window->window_, requested);
+    if (!window->renderer_)
+      log_.warning(std::string("renderer '") + requested +
+                   "' unavailable; falling back");
+  }
+  for (const char *driver : chain) {
+    if (window->renderer_)
+      break;
+    if (requested != nullptr && std::strcmp(driver, requested) == 0)
+      continue; // already tried
+    window->renderer_ = SDL_CreateRenderer(window->window_, driver);
+  }
   if (!window->renderer_)
     return std::unexpected(sdl_error(Error_code::window, "SDL_CreateRenderer"));
+  // One line so a user report can name the backend in use. SDL3 dropped
+  // SDL_RendererInfo; the driver name is the diagnostic that matters.
+  if (const char *chosen = SDL_GetRendererName(window->renderer_);
+      chosen != nullptr)
+    log_.info(std::string("renderer: ") + chosen);
   return window;
 }
 

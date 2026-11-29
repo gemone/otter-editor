@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "render/style.h"
@@ -67,20 +68,82 @@ public:
   create(sdl::Renderer renderer, const std::string &font_path, float pixel_size,
          const std::vector<std::string> &fallback_font_paths = {});
 
-  // Reuse the internal text object across frames; only the first call
-  // allocates. Returns false if drawing failed (logged once per failure).
+  // Draw a string. The cost that matters is TTF shaping (TTF_SetTextString),
+  // so shaped runs are cached by (text, colour): a scrolling editor re-draws
+  // the same lines and segments every frame, and only a cache miss re-shapes.
+  // Returns false if drawing failed (logged once per failure).
   bool draw_text(float x, float y, std::string_view text, Color color);
 
   float line_height() const;
   float text_ascent() const;
+  // Cached advance width: TTF_GetStringSize is per-call otherwise, and the
+  // editor measures the same prefixes many times per row.
   float measure_text(std::string_view text) const;
 
 private:
   TextRenderer(sdl::Font font, sdl::Text_engine engine);
 
+  // A cached sdl::Text bakes BOTH the string and its colour, so the key is
+  // (UTF-8 text, packed RGBA). Transparent lookup probes the map with a
+  // string_view + colour, without allocating a temporary key.
+  struct Draw_view {
+    std::string_view text;
+    std::uint32_t color = 0;
+  };
+  struct Draw_key {
+    std::string text;
+    std::uint32_t color = 0;
+    bool operator==(const Draw_key &) const = default;
+  };
+  struct Draw_hash {
+    using is_transparent = void;
+    std::size_t operator()(const Draw_key &key) const;
+    std::size_t operator()(const Draw_view &view) const;
+  };
+  struct Draw_eq {
+    using is_transparent = void;
+    bool operator()(const Draw_key &a, const Draw_key &b) const {
+      return a.color == b.color && a.text == b.text;
+    }
+    bool operator()(const Draw_key &a, const Draw_view &b) const {
+      return a.color == b.color && a.text == b.text;
+    }
+    bool operator()(const Draw_view &a, const Draw_key &b) const {
+      return a.color == b.color && a.text == b.text;
+    }
+  };
+  struct Draw_entry {
+    std::unique_ptr<sdl::Text> text;
+    std::size_t bytes = 0;
+  };
+  struct Str_hash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view text) const {
+      return std::hash<std::string_view>{}(text);
+    }
+  };
+  struct Str_eq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const {
+      return a == b;
+    }
+  };
+
+  // Bounded caches: arbitrary (unordered) eviction when over either cap.
+  // The working set is the visible screen plus a few frames; the caps only
+  // exist so a pathological document cannot grow memory without bound.
+  static constexpr std::size_t kDrawCacheEntries = 4096;
+  static constexpr std::size_t kDrawCacheBytes = 16u << 20;
+  static constexpr std::size_t kMeasureCacheEntries = 16384;
+
+  void evict_draw();
+
   sdl::Font font_;
   sdl::Text_engine engine_;
-  std::unique_ptr<sdl::Text> text_;
+  std::unordered_map<Draw_key, Draw_entry, Draw_hash, Draw_eq> draw_cache_;
+  std::size_t draw_bytes_ = 0;
+  mutable std::unordered_map<std::string, float, Str_hash, Str_eq>
+      measure_cache_;
 };
 
 class BackendFactory {
@@ -89,5 +152,19 @@ public:
   create(sdl::Renderer renderer, const std::string &font_path,
          const std::vector<std::string> &fallback_font_paths = {});
 };
+
+// Process-wide text-draw counters (UI thread only; read at exit by
+// OTTER_RENDER_STATS). `misses` counts calls that had to re-shape the one
+// shared TTF_Text object — the baseline before the shape cache existed.
+struct Text_stats {
+  std::uint64_t draw_calls = 0;
+  std::uint64_t draw_misses = 0;
+  std::uint64_t measure_calls = 0;
+  std::uint64_t measure_misses = 0;
+  std::uint64_t segments = 0;
+};
+Text_stats text_stats();
+// Segment construction counter (render/segment.cpp), folded into Text_stats.
+void note_segment();
 
 } // namespace otter::render

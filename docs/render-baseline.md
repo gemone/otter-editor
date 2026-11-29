@@ -1,0 +1,67 @@
+# 渲染性能：基线、分层与复测方法
+
+## 1. 分层（"随时可换核心"的边界）
+
+```
+Widget / App       只依赖 render::Backend（无 SDL 类型）
+src/render/*       Backend 实现 + TextRenderer（TTF 文本）
+src/sdl/*          唯一的 SDL 翻译单元；窗口/事件/渲染器/纹理
+```
+
+- 控件永远通过 `render::Backend::clear/draw_rect/draw_text/present/measure_text`
+  绘制；换渲染核心（SDL 软件 / SDL GPU / 未来自研）只改 `src/sdl` 与
+  `src/render` 的工厂，**不触碰任何 Widget**。
+- 渲染后端选择在 `src/sdl/sdl.cpp` 的 `Window::create` 内是**策略**：
+  `gpu → vulkan → opengl → software`；`SDL_VIDEODRIVER=dummy`（headless
+  测试/基准）强制 software，避免在内存 surface 上探测 GPU。`OTTER_RENDERER=<name>`
+  先试指定驱动再回退，供基准与用户诊断。启动日志打印实际后端名。
+- 测试用的 recording Backend 与此同层，因此渲染策略变更不进入测试契约。
+
+## 2. 测量工具
+
+- `tests/bench_render.cpp`（`xmake build -y bench_render`，默认不构建）：
+  dummy 驱动（`OTTER_BENCH_REAL=1` 走真实合成器），打开一个源文件，以
+  ~60 notch/s 驱动 5s 滚轮，进程退出时打印：
+  - `[render]` 帧数、draw 平均/总时长、geometry 次数/平均；
+  - `[phase]` draw 分段：prep / paint（含编辑器正文）/ tabs / status / present；
+  - `[text]` draw_text 调用/未命中、measure 调用/未命中、segment 数；
+  - `[bench]` 进程 CPU 秒数。
+- `OTTER_RENDER_STATS=1` 对真实实例同样生效（打印到 stderr），用于复测用户场景。
+- perf 在本机沙箱内不可用（`perf record` 无法打开事件），因此以 phase 计时 +
+  进程 CPU + 计数为主。
+
+## 3. 基线（Linux，Wayland 真实合成器，1280×800，60 notch/s × 5s）
+
+同一提交、同一文件（`src/app/app.cpp`）对比三档实现（CPU 为进程总秒数）：
+
+| 实现 | paint/帧 | present/帧 | CPU 5s |
+|---|---|---|---|
+| 原始（software + 每次重 shape） | ~1.6 ms | 3.5–7.9 ms | 1.5–2.8 s |
+| + 文本 shape/measure 缓存 | 0.6–1.8 ms | 同左 | 1.0–2.7 s |
+| + 渲染器默认 GPU | 0.57–0.62 ms | 0.34–0.40 ms | **0.54–0.59 s** |
+
+结论：
+1. **滚动 CPU 的大头是 `present`**：SDL3 软件渲染器每帧整窗
+   `SDL_UpdateWindowSurface`；滚动时整块编辑器都在变，脏区无法省掉这次像素搬运。
+2. 文本 shape/measure 缓存把每帧 ~70k 次 `TTF_SetTextString` 降到 ~2k 次
+   （命中率 97%），paint 段降低约 40–60%。
+3. 换成 SDL3 GPU 后端后 present 降到 ~0.35 ms/帧，滚动 CPU 约为软件路径的
+   1/4–1/5。
+
+## 4. 复测
+
+```sh
+xmake build -y bench_render
+./build/linux/x86_64/release/bench_render "$PWD/src/app/app.cpp"          # headless
+OTTER_BENCH_REAL=1 ./build/linux/x86_64/release/bench_render "$PWD/src/app/app.cpp"   # 真实合成器
+OTTER_BENCH_REAL=1 OTTER_RENDERER=software ./build/.../bench_render ...   # 对照软件路径
+OTTER_RENDER_STATS=1 ./build/linux/x86_64/release/otter                    # 实际使用
+```
+
+## 5. 未做的部分（后续阶段）
+
+- 行级保留缓存（滚动只重绘新暴露的行）与带 padding 的语法/属性窗口。
+- 脏区合成：在 GPU 后端下收益主要来自减少绘制调用，而非 present；
+  是否值得做以 phase 数据为准（当前 paint 已 < 0.7 ms）。
+- `present()` 之后 backbuffer 内容未定义，任何增量合成都必须自带 frame
+  texture，不能依赖 backbuffer 保留。

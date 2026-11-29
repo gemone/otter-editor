@@ -891,6 +891,29 @@ namespace {
 
 const otter::log::Logger log_;
 
+// OTTER_RENDER_STATS=1: frame/geometry wall time and text-draw counters,
+// printed at exit. The benchmark (bench_render) and the manual perf runs read
+// this; the disabled path is one cached getenv.
+struct Render_stats {
+  std::uint64_t frames = 0;
+  std::uint64_t draw_ns = 0;
+  std::uint64_t geometry_calls = 0;
+  std::uint64_t geometry_ns = 0;
+  // draw() phases: property/selection prep, clear+panels (editor body
+  // included), tab strip, status bar, present.
+  std::uint64_t prep_ns = 0;
+  std::uint64_t paint_ns = 0;
+  std::uint64_t tabs_ns = 0;
+  std::uint64_t status_ns = 0;
+  std::uint64_t present_ns = 0;
+};
+Render_stats g_render_stats;
+
+bool render_stats_enabled() {
+  static const bool on = std::getenv("OTTER_RENDER_STATS") != nullptr;
+  return on;
+}
+
 // Log and report a startup step's failure; the message already names the
 // failing operation.
 int startup_failed(const sdl::Error &error) {
@@ -1174,6 +1197,36 @@ int App::run() {
             (int)quit_requested_, (int)(save_ != nullptr),
             (int)tab().editor.has_pending_edit_job(),
             (int)tab().editor.paste_active(), paste_queue_.size());
+  if (render_stats_enabled()) {
+    const Render_stats &s = g_render_stats;
+    const render::Text_stats text = render::text_stats();
+    const auto avg_ms = [](std::uint64_t total, std::uint64_t count) {
+      return count == 0 ? 0.0
+                        : static_cast<double>(total) /
+                              static_cast<double>(count) / 1e6;
+    };
+    fprintf(stderr,
+            "[render] frames=%llu draw_ms_avg=%.2f draw_ms_total=%.1f "
+            "geom_calls=%llu geom_ms_avg=%.3f\n",
+            static_cast<unsigned long long>(s.frames),
+            avg_ms(s.draw_ns, s.frames),
+            static_cast<double>(s.draw_ns) / 1e6,
+            static_cast<unsigned long long>(s.geometry_calls),
+            avg_ms(s.geometry_ns, s.geometry_calls));
+    fprintf(stderr,
+            "[phase] prep=%.2f paint=%.2f tabs=%.2f status=%.2f present=%.2f\n",
+            avg_ms(s.prep_ns, s.frames), avg_ms(s.paint_ns, s.frames),
+            avg_ms(s.tabs_ns, s.frames), avg_ms(s.status_ns, s.frames),
+            avg_ms(s.present_ns, s.frames));
+    fprintf(stderr,
+            "[text] draw=%llu draw_misses=%llu measure=%llu "
+            "measure_misses=%llu segments=%llu\n",
+            static_cast<unsigned long long>(text.draw_calls),
+            static_cast<unsigned long long>(text.draw_misses),
+            static_cast<unsigned long long>(text.measure_calls),
+            static_cast<unsigned long long>(text.measure_misses),
+            static_cast<unsigned long long>(text.segments));
+  }
   return 0;
 }
 
@@ -5062,6 +5115,10 @@ void App::clear_preedit() {
 }
 
 void App::draw() {
+  const bool render_stats = render_stats_enabled();
+  const auto stats_begin =
+      render_stats ? std::chrono::steady_clock::now()
+                   : std::chrono::steady_clock::time_point{};
   const float line_h = backend_->line_height();
   // The editor body reports the document-line span it draws. Visual rows are
   // the scroll unit, so a wrapped window must not feed a row count into the
@@ -5188,6 +5245,7 @@ void App::draw() {
   }
 
   backend_->clear({30, 30, 30, 255});
+  const auto phase_prep = std::chrono::steady_clock::now();
 
   // Panels paint in the layout's PRE-ORDER (first painted first, so the
   // last entry is topmost). Every panel forwards to its content widget; the
@@ -5226,6 +5284,7 @@ void App::draw() {
       panel->render(*backend_, panel->rect(), chrome);
     }
   }
+  const auto phase_paint = std::chrono::steady_clock::now();
   // The tab strip paints after the panels (it covers the body's first rows)
   // and before the seams/overlays: rebuilt from the live tabs_ every frame,
   // the same on-demand geometry the press handler hit-tests.
@@ -5252,6 +5311,7 @@ void App::draw() {
   }
   if (search_highlights_dirty_)
     refresh_search_highlights();
+  const auto phase_tabs = std::chrono::steady_clock::now();
   // The focused non-editor panel paints a 2px accent on its top edge: the
   // visible half of click-to-focus (the keyboard follows it too).
   if (ui::Panel *focused = focus_manager_.focus();
@@ -5428,6 +5488,7 @@ void App::draw() {
     toast_rect_ = {};
   }
 
+  const auto phase_status = std::chrono::steady_clock::now();
   // -- floating panels above the status bar ---------------------------------
   // Surfaces that REPLACE the editor (the command palette, the pickers) dim
   // the body: the interface has switched. The command line does not — `/`
@@ -5485,6 +5546,21 @@ void App::draw() {
     static_cast<void>(script_->emit_hook(
         "on_after_render", std::span<const std::string>(mode_stack)));
   backend_->present();
+  const auto phase_present = std::chrono::steady_clock::now();
+  if (render_stats) {
+    ++g_render_stats.frames;
+    const auto ns = [](auto from, auto to) {
+      return static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(to - from)
+              .count());
+    };
+    g_render_stats.draw_ns += ns(stats_begin, phase_present);
+    g_render_stats.prep_ns += ns(stats_begin, phase_prep);
+    g_render_stats.paint_ns += ns(phase_prep, phase_paint);
+    g_render_stats.tabs_ns += ns(phase_paint, phase_tabs);
+    g_render_stats.status_ns += ns(phase_tabs, phase_status);
+    g_render_stats.present_ns += ns(phase_status, phase_present);
+  }
 }
 
 void App::queue_script_hook(std::string_view name) {
@@ -8755,6 +8831,10 @@ void App::end_block_drag(bool commit) {
 }
 
 void App::update_geometry() {
+  const bool render_stats = render_stats_enabled();
+  const auto stats_begin =
+      render_stats ? std::chrono::steady_clock::now()
+                   : std::chrono::steady_clock::time_point{};
   layout_.status_top =
       static_cast<float>(window_->size().second) - kStatusHeight;
   layout_width_ = static_cast<float>(window_->size().first);
@@ -8782,6 +8862,13 @@ void App::update_geometry() {
   // clamps a scrolled-away view, a growth keeps a follower on the tail.
   if (output_view_ != nullptr && !output_container_->rect().empty())
     output_view_->update_metrics(*backend_, output_container_->rect());
+  if (render_stats) {
+    ++g_render_stats.geometry_calls;
+    g_render_stats.geometry_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - stats_begin)
+            .count());
+  }
 }
 
 // -- key dispatch -----------------------------------------------------------

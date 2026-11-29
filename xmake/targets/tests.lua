@@ -353,3 +353,18 @@ target("bench_history")
     otter_asan_policy()
     add_deps("document", "history")
     add_files("$(projectdir)/tests/bench_history.cpp")
+
+-- Manual render/scroll benchmark: headless dummy driver, opens a source
+-- file, drives a 5 s wheel burst; pair with perf stat/record. OTTER_RENDER_STATS
+-- is set by the binary itself.
+target("bench_render")
+    set_kind("binary")
+    set_default(false)
+    set_languages("c++23")
+    otter_asan_policy()
+    add_deps("app")
+    add_packages("libsdl3", "ttf-jetbrains-mono", "ttf-unifont",
+                 "ttf-unifont-upper", "lua", "sol2")
+    add_files("$(projectdir)/tests/bench_render.cpp")
+    ship_assets(target("bench_render"), true, false, false, true)
+    sol2_include_root()

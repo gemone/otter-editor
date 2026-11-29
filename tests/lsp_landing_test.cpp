@@ -401,6 +401,75 @@ TEST_CASE("a background tab's references latch promotes on switch-in") {
   CHECK(app.references_band_size() == 2);
 }
 
+TEST_CASE("a rename is one undo across files, and redo re-applies") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a =
+      write_file("otter_lsp_txn_a.txt", "alpha one\n");
+  const std::string c =
+      write_file("otter_lsp_txn_c.txt", "alpha gamma\n");
+  REQUIRE(app.load_file(a));
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  Tab::Lsp_latch rename;
+  rename.kind = Kind::rename;
+  rename.workspace_edits = {
+      {otter::platform::path_to_uri(a), {{{0, 0}, {0, 5}, "zulu"}}},
+      {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
+  };
+  app.land_lsp_response(rename, stamp);
+  REQUIRE(app.document().text_in_range(0, app.document().byte_length()) ==
+          "zulu one\n");
+
+  const auto disk_text = [&](const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return buffer.str();
+  };
+  REQUIRE(disk_text(c) == "zulu gamma\n");
+
+  // One plain undo reverts EVERY file of the rename, not just this tab.
+  otter::test::run_command(app, "undo");
+  CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
+        "alpha one\n");
+  CHECK(disk_text(c) == "alpha gamma\n");
+  // And redo re-applies every file.
+  otter::test::run_command(app, "redo");
+  CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
+        "zulu one\n");
+  CHECK(disk_text(c) == "zulu gamma\n");
+}
+
+TEST_CASE("an edit after the rename falls back to the tab's own history") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a =
+      write_file("otter_lsp_txn_fb_a.txt", "alpha one\n");
+  const std::string c =
+      write_file("otter_lsp_txn_fb_c.txt", "alpha gamma\n");
+  REQUIRE(app.load_file(a));
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  Tab::Lsp_latch rename;
+  rename.kind = Kind::rename;
+  rename.workspace_edits = {
+      {otter::platform::path_to_uri(a), {{{0, 0}, {0, 5}, "zulu"}}},
+      {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
+  };
+  app.land_lsp_response(rename, stamp);
+  // An edit invalidates the transaction: undo reverts the EDIT, and the
+  // rename (and its disk file) stay as applied.
+  REQUIRE(app.editor().on_text_input("X"));
+  otter::test::run_command(app, "undo");
+  CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
+        "zulu one\n");
+  std::ifstream in(c, std::ios::binary);
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  CHECK(buffer.str() == "zulu gamma\n");
+}
+
 TEST_CASE("rename writes files no tab holds") {
   REQUIRE(g_env);
   App app;

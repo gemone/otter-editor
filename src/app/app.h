@@ -2352,6 +2352,26 @@ private:
   std::uint64_t references_pending_gen_ = 0;
   void draw_references_band(float line_h);
   void apply_workspace_edits(const std::vector<lsp::File_edits> &files);
+  // One rename's complete undo record: open tabs revert through their own
+  // journals (the recorded revisions pin validity), tabless files carry
+  // their full pre and post content. A plain undo/redo consumes the txn
+  // before the per-tab history; any mismatch falls back to normal history.
+  struct Rename_txn {
+    struct Part {
+      std::string path;
+      bool open_tab = false;
+      std::uint64_t tab_id = 0;
+      std::uint64_t revision = 0; // the tab's revision for the CURRENT side
+      std::string pre_content;    // tabless files: the restore record
+      std::string post_content;   // tabless files: the forward record
+    };
+    std::vector<Part> parts;
+    bool applied = true; // true: the rename is in place (undo reverts it)
+  };
+  std::optional<Rename_txn> rename_txn_;
+  // Returns true when the txn handled the undo (forward=false) or redo
+  // (forward=true) in full; false leaves the command to the tab history.
+  bool consume_rename_txn(bool forward);
   void jump_to_lsp_location(const std::string &request_uri,
                             const std::string &target_uri,
                             lsp::Position start, lsp::Position end);

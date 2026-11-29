@@ -5681,6 +5681,9 @@ void App::replace_smart() {
 void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
   std::size_t renamed = 0;
   std::size_t failed = 0;
+  // The complete record of this rename: one plain undo/redo reverts or
+  // re-applies every file (consume_rename_txn), not just the focused tab's.
+  Rename_txn txn;
   for (const lsp::File_edits &file : files) {
     if (file.edits.empty())
       continue;
@@ -5727,11 +5730,19 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
                 });
       for (const Splice &splice : splices)
         content.replace(splice.begin, splice.end - splice.begin, splice.text);
+      const std::string pre = [&] {
+        std::ifstream in2(path, std::ios::binary);
+        std::ostringstream buffer;
+        buffer << in2.rdbuf();
+        return buffer.str();
+      }();
       if (auto written = file::write_atomic(path.string(), content);
           !written) {
         ++failed;
         continue;
       }
+      txn.parts.push_back(Rename_txn::Part{path.string(), false, 0, 0, pre,
+                                           content});
       ++renamed;
       continue;
     }
@@ -5745,6 +5756,8 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
                           lsp::from_lsp_position(target->doc, edit.end));
     static_cast<void>(target->editor.replace_ranges(
         ranges, file.edits.front().new_text, "rename"));
+    txn.parts.push_back(Rename_txn::Part{path.string(), true, target->id,
+                                         target->doc.revision(), {}, {}});
     ++renamed;
     if (target == &tab())
       lsp_ui_dirty_ = true;
@@ -5754,10 +5767,60 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
         failed > 0 ? "Rename failed" : "Rename found nothing to change";
     return;
   }
+  rename_txn_ = std::move(txn);
   status_notice_ = "Renamed " + std::to_string(renamed) + " file(s)";
   if (failed > 0)
     status_notice_ += " (" + std::to_string(failed) + " failed)";
   lsp_ui_dirty_ = true;
+}
+
+bool App::consume_rename_txn(bool forward) {
+  if (!rename_txn_)
+    return false;
+  Rename_txn &txn = *rename_txn_;
+  // The undo is available only from the side the record describes, and
+  // only while EVERY part still holds the recorded state (any edit, undo
+  // or external write anywhere invalidates the whole transaction).
+  if (forward == txn.applied)
+    return false;
+  for (const Rename_txn::Part &part : txn.parts) {
+    if (part.open_tab) {
+      Tab *t = find_tab_by_id(part.tab_id);
+      if (t == nullptr || t->doc.revision() != part.revision)
+        return false;
+      continue;
+    }
+    std::ifstream in(part.path, std::ios::binary);
+    if (!in)
+      return false;
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    if (buffer.str() != (txn.applied ? part.post_content : part.pre_content))
+      return false;
+  }
+  // Apply: open tabs pop (undo) or re-push (redo) their own rename group —
+  // the revisions were just verified, so that group is the top entry —
+  // and tabless files swap their full recorded content.
+  for (Rename_txn::Part &part : txn.parts) {
+    if (part.open_tab) {
+      Tab *t = find_tab_by_id(part.tab_id);
+      if (t == nullptr)
+        return false; // unreachable: validated above
+      if (txn.applied)
+        static_cast<void>(t->editor.undo());
+      else
+        static_cast<void>(t->editor.redo());
+      part.revision = t->doc.revision();
+      continue;
+    }
+    const std::string &target_content =
+        txn.applied ? part.pre_content : part.post_content;
+    static_cast<void>(file::write_atomic(part.path, target_content));
+  }
+  txn.applied = !txn.applied;
+  status_notice_ = txn.applied ? "Rename re-applied" : "Rename reverted";
+  lsp_ui_dirty_ = true;
+  return true;
 }
 
 void App::lsp_goto_definition() {
@@ -8810,11 +8873,15 @@ void App::setup_keymap() {
 
   // -- history ----------------------------------------------------------------
   add_command("undo", "Undo the last edit", "history", [this] {
-    tab().editor.undo();
+    // A rename is ONE user action across files: the transaction consumes
+    // the undo first (and falls back when anything moved since).
+    if (!consume_rename_txn(/*forward=*/false))
+      tab().editor.undo();
     static_cast<void>(emit_script_hook(*this, "on_undo"));
   });
   add_command("redo", "Redo the undone edit", "history", [this] {
-    tab().editor.redo();
+    if (!consume_rename_txn(/*forward=*/true))
+      tab().editor.redo();
     static_cast<void>(emit_script_hook(*this, "on_redo"));
   });
 

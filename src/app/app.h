@@ -2233,10 +2233,11 @@ private:
     // and takes its rows when the response lands; Esc while pending
     // invalidates the in-flight response through the generation.
     bool pending = false;
-    // Rename payload: the edits Enter applies, the new name the header and
-    // the peek show, and the distinct-file count for the header.
+    // Rename payload: the edits Enter applies, the new and old names the
+    // header and the peek show, and the distinct-file count for the header.
     std::vector<lsp::File_edits> edits;
     std::string rename_to;
+    std::string rename_from;
     std::size_t file_count = 0;
   };
   std::optional<Refs_band> references_band_;
@@ -2347,7 +2348,7 @@ private:
   void lsp_request_completion();
   void lsp_goto_definition();
   void lsp_find_references();
-  void lsp_rename(std::string new_name);
+  void lsp_rename(std::string new_name, std::string old_name);
   void request_rename_prompt();
   void replace_smart();
   void open_references_band(std::vector<lsp::Ref_location> refs,
@@ -2370,16 +2371,22 @@ private:
                       std::size_t from, std::size_t to, render::Color base);
   std::uint64_t references_pending_gen_ = 0;
   void draw_references_band(float line_h);
-  void apply_workspace_edits(const std::vector<lsp::File_edits> &files);
+  // Applies the WorkspaceEdit; every edit's current text must equal
+  // `old_name` or that file is skipped (a drifted buffer never gets a
+  // silently partial rewrite). Files that were rewritten are recorded as
+  // one transaction.
+  void apply_workspace_edits(const std::vector<lsp::File_edits> &files,
+                             std::string_view old_name);
   // gR confirms on the references surface (mode=rename): the rows ARE the
   // occurrences, the peek shows the new name in place, Enter applies.
   void open_rename_confirm(std::vector<lsp::File_edits> edits,
-                           std::string new_name, std::uint64_t revision);
+                           std::string new_name, std::string old_name,
+                           std::uint64_t revision);
   void rename_apply();
   void rename_cancel();
   // Builds the band storage and enters the references state (superseding
   // any other open surface). Shared by the grr fill and the gR confirm.
-  bool enter_references_band(Refs_band band);
+  void enter_references_band(Refs_band band);
   // One rename's complete undo record: open tabs revert through their own
   // journals (the recorded revisions pin validity), tabless files carry
   // their full pre and post content. A plain undo/redo consumes the txn
@@ -2396,7 +2403,11 @@ private:
     std::vector<Part> parts;
     bool applied = true; // true: the rename is in place (undo reverts it)
   };
-  std::optional<Rename_txn> rename_txn_;
+  // Rename records stack LIFO: only the newest may be consumed, and only
+  // from the side it describes, so two renames in a row still undo in
+  // order. Beyond the cap the oldest record is dropped (its open-tab parts
+  // remain undoable one tab at a time through their own journals).
+  std::deque<Rename_txn> rename_txns_;
   // Returns true when the txn handled the undo (forward=false) or redo
   // (forward=true) in full; false leaves the command to the tab history.
   bool consume_rename_txn(bool forward);

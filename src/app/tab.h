@@ -135,10 +135,14 @@ public:
     // The pending-band generation the request was issued under: a landing
     // whose generation moved (Esc cancelled, a newer grr superseded) drops.
     std::uint64_t request_gen = 0;
-    // Rename: the name to show in the confirmation card.
+    // Rename: the name to show in the confirmation card, and the identifier
+    // it replaces — every edit's current text must still equal rename_from
+    // before the rewrite applies.
     std::string rename_to;
-    // Rename: the per-uri edit sets of the WorkspaceEdit, applied to open
-    // tabs at landing (unopened files are reported, never written).
+    std::string rename_from;
+    // Rename: the per-uri edit sets of the WorkspaceEdit; open tabs are
+    // edited in place and tabless files are rewritten on disk, both
+    // recorded as one transaction for undo/redo.
     std::vector<lsp::File_edits> workspace_edits;
   };
   std::optional<Lsp_latch> lsp_latch;

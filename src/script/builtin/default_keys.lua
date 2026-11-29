@@ -144,7 +144,8 @@ otter.state.keys("fuzzy", {
   ["ctrl-e"] = "fuzzy_end",
 })
 
--- -- references: the grr list (Up/Down move, Enter jumps, Esc dismisses) ----
+-- -- references: the grr list, also the gR rename confirm (Up/Down move;
+-- -- Enter jumps in grr / applies the rename in gR; Esc dismisses) ----------
 otter.state.keys("references", {
   ["<up>"] = "references_prev",
   ["<down>"] = "references_next",

@@ -242,7 +242,7 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"fuzzy", "ctrl-a", "fuzzy_home"},
     {"fuzzy", "ctrl-e", "fuzzy_end"},
 
-    // ---- references: the grr list (Up/Down move, Enter jumps, Esc out) ----
+    // ---- references: the grr list, also the gR rename confirm --------------
     {"references", "<up>", "references_prev"},
     {"references", "<down>", "references_next"},
     {"references", "<wheel-up>", "references_prev"},

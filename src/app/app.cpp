@@ -321,8 +321,18 @@ std::size_t utf8_byte_at(std::string_view text, std::size_t chars) {
 std::pair<std::size_t, std::size_t>
 splice_rename_line(std::string &line, const lsp::Ref_location &ref,
                    std::string_view new_name) {
-  std::size_t begin = lsp::from_lsp_position(std::string_view(line), ref.start);
-  std::size_t end = lsp::from_lsp_position(std::string_view(line), ref.end);
+  // `line` is ONE line of text, so the edit's line component is spent:
+  // map its columns against a line-0 position (passing start.line through
+  // would walk to EOF and append the name at the end of the line), and an
+  // end that runs past this line clamps to its end.
+  const auto column = [&](const lsp::Position &pos) -> std::size_t {
+    if (pos.line > ref.start.line)
+      return line.size();
+    return lsp::from_lsp_position(std::string_view(line),
+                                  lsp::Position{0, pos.character});
+  };
+  std::size_t begin = column(ref.start);
+  std::size_t end = column(ref.end);
   if (end < begin)
     std::swap(begin, end);
   begin = std::min(begin, line.size());
@@ -3374,7 +3384,7 @@ namespace {
 // index for one line — not worth it); the label stays readable either way.
 } // namespace
 
-bool App::enter_references_band(Refs_band band) {
+void App::enter_references_band(Refs_band band) {
   // Supersede any open dialog the same way open_fuzzy does: route the
   // outgoing cancel once, then leave the surface state (its on_exit drops
   // the storage).
@@ -3416,17 +3426,16 @@ bool App::enter_references_band(Refs_band band) {
     // with the editor (typing must not freeze behind the server roundtrip).
     // The references state enters when the results land.
     lsp_ui_dirty_ = true;
-    return true;
+    return;
   }
   if (auto switched = states_.switch_to("references"); !switched) {
     log_.warning("references switch failed: " +
                  keymap::state::message(switched.error()));
     references_band_.reset();
-    return false;
+    return;
   }
   refresh_references_peek();
   lsp_ui_dirty_ = true;
-  return true;
 }
 
 void App::open_references_band(std::vector<lsp::Ref_location> refs,
@@ -3875,7 +3884,12 @@ void App::draw_references_peek(float line_h) {
       const std::string_view hit(
           references_peek_->lines[i].data() + (hit_begin - from),
           hit_end - hit_begin);
-      backend_->draw_text(x, row_y, hit, kRenameHitFg);
+      // Themed like the editor's match highlight (§3.4): the fallback is
+      // only for a theme that omits the style.
+      backend_->draw_text(
+          x, row_y, hit,
+          ui::resolve_color(&applied_theme_.styles, "search.match",
+                            kRenameHitFg));
       x += backend_->measure_text(hit);
       draw_segments(x, row_y, references_peek_->segments, hit_end, to, base);
       continue;
@@ -5294,7 +5308,13 @@ void App::draw() {
     // modes get the badge for free (nothing shows in the pure-Emacs shape)
     if (const auto *active = states_.active();
         active != nullptr && !active->display_name.empty()) {
-      segment(active->display_name, kLineNoCurFg);
+      // The gR confirm rides the references state; its surface name is the
+      // mode's, not the state's.
+      const bool rename_band =
+          references_band_ && references_band_->mode == Refs_band::Mode::rename;
+      segment(rename_band ? std::string_view{"RENAME"}
+                          : std::string_view(active->display_name),
+              kLineNoCurFg);
     }
     // tab segment (stage 14 F3): the active tab's name, its dirty bullet
     // and the 1-based position. Passive: it advances `left` like the mode
@@ -5575,7 +5595,7 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
       return;
     }
     open_rename_confirm(latch.workspace_edits, latch.rename_to,
-                        latch.revision);
+                        latch.rename_from, latch.revision);
     return;
   }
   }
@@ -5721,7 +5741,7 @@ void App::lsp_find_references() {
       std::chrono::seconds(5));
 }
 
-void App::lsp_rename(std::string new_name) {
+void App::lsp_rename(std::string new_name, std::string old_name) {
   if (new_name.empty())
     return;
   lsp::LspClient *client = lsp_.client_for(tab().doc);
@@ -5746,13 +5766,14 @@ void App::lsp_rename(std::string new_name) {
   const Lsp_stamp stamp = lsp_stamp();
   rename_request_ = client->request(
       "textDocument/rename", params,
-      [this, stamp, new_name](const nlohmann::json &result) {
+      [this, stamp, new_name, old_name](const nlohmann::json &result) {
         if (stamp.tab_id == tab().id)
           rename_request_ = 0;
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::rename;
         latch.revision = stamp.revision;
         latch.rename_to = new_name;
+        latch.rename_from = old_name;
         latch.workspace_edits = lsp::parse_workspace_edit(result);
         land_lsp_response(std::move(latch), stamp);
       },
@@ -5769,11 +5790,13 @@ void App::request_rename_prompt() {
   }
   Prompt prompt;
   prompt.title = "Rename to: ";
-  prompt.buffer = tab().editor.word_at(tab().editor.cursor().byte());
+  const std::string old_name =
+      tab().editor.word_at(tab().editor.cursor().byte());
+  prompt.buffer = old_name;
   prompt.caret = prompt.buffer.size();
-  prompt.submit = [this](const std::string &text) {
+  prompt.submit = [this, old_name](const std::string &text) {
     if (!text.empty())
-      lsp_rename(text);
+      lsp_rename(text, old_name);
   };
   open_prompt(std::move(prompt));
 }
@@ -5792,13 +5815,15 @@ void App::replace_smart() {
 }
 
 void App::open_rename_confirm(std::vector<lsp::File_edits> edits,
-                              std::string new_name, std::uint64_t revision) {
+                              std::string new_name, std::string old_name,
+                              std::uint64_t revision) {
   // gR reuses the references surface: the rows ARE every occurrence the
   // WorkspaceEdit rewrites, so the list, the peek and the pointer behave
   // exactly like grr; Enter applies instead of jumping.
   Refs_band band;
   band.mode = Refs_band::Mode::rename;
   band.rename_to = std::move(new_name);
+  band.rename_from = std::move(old_name);
   band.revision = revision;
   band.request_uri = lsp_.uri_for(tab().doc);
   for (const lsp::File_edits &file : edits) {
@@ -5819,10 +5844,12 @@ void App::rename_apply() {
     return;
   // The edits were resolved against the requesting document when gR was
   // pressed; an edit since then makes every range suspect, so drop the
-  // list instead of rewriting stale offsets.
+  // list instead of rewriting stale offsets. Revision 0 is a real value
+  // (a freshly opened, never-edited buffer), so the check is unconditional
+  // — same rule as the references jump guard.
   const std::filesystem::path request_path =
       platform::uri_to_path(references_band_->request_uri);
-  if (!request_path.empty() && references_band_->revision != 0) {
+  if (!request_path.empty()) {
     if (Tab *t = find_tab_by_path(request_path.string());
         t != nullptr && t->doc.revision() != references_band_->revision) {
       references_close();
@@ -5831,13 +5858,15 @@ void App::rename_apply() {
     }
   }
   std::vector<lsp::File_edits> edits = std::move(references_band_->edits);
+  const std::string old_name = references_band_->rename_from;
   references_close();
-  apply_workspace_edits(edits);
+  apply_workspace_edits(edits, old_name);
 }
 
 void App::rename_cancel() { references_close(); }
 
-void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
+void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
+                                std::string_view old_name) {
   std::size_t renamed = 0;
   std::size_t failed = 0;
   // The complete record of this rename: one plain undo/redo reverts or
@@ -5866,6 +5895,29 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
       if (content.size() > (32u << 20)) { // the LSP sync cap, same guard
         ++failed;
         continue;
+      }
+      // Every range must still hold the identifier being renamed: a file
+      // that drifted since the server looked at it is skipped, never half
+      // rewritten at stale offsets.
+      if (!old_name.empty()) {
+        bool matches = true;
+        for (const lsp::File_edits::Edit &edit : file.edits) {
+          std::size_t begin = lsp::from_lsp_position(content, edit.start);
+          std::size_t end = lsp::from_lsp_position(content, edit.end);
+          if (end < begin)
+            std::swap(begin, end);
+          begin = std::min(begin, content.size());
+          end = std::min(end, content.size());
+          if (std::string_view(content).substr(begin, end - begin) !=
+              old_name) {
+            matches = false;
+            break;
+          }
+        }
+        if (!matches) {
+          ++failed;
+          continue;
+        }
       }
       struct Splice {
         std::size_t begin;
@@ -5907,7 +5959,28 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
     }
     // A rename carries one identical text everywhere; the ranges are
     // pre-edit, so convert them all against the current doc and apply
-    // bottom-up as ONE undo record per file.
+    // bottom-up as ONE undo record per file. Ranges whose current text no
+    // longer holds the old name mean the buffer drifted: skip the file
+    // instead of a silently partial rewrite.
+    if (!old_name.empty()) {
+      bool matches = true;
+      for (const lsp::File_edits::Edit &edit : file.edits) {
+        std::size_t begin = lsp::from_lsp_position(target->doc, edit.start);
+        std::size_t end = lsp::from_lsp_position(target->doc, edit.end);
+        if (end < begin)
+          std::swap(begin, end);
+        begin = std::min(begin, target->doc.byte_length());
+        end = std::min(end, target->doc.byte_length());
+        if (target->doc.text_in_range(begin, end) != old_name) {
+          matches = false;
+          break;
+        }
+      }
+      if (!matches) {
+        ++failed;
+        continue;
+      }
+    }
     std::vector<std::pair<std::size_t, std::size_t>> ranges;
     ranges.reserve(file.edits.size());
     for (const lsp::File_edits::Edit &edit : file.edits)
@@ -5926,7 +5999,12 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
         failed > 0 ? "Rename failed" : "Rename found nothing to change";
     return;
   }
-  rename_txn_ = std::move(txn);
+  // The record stack is LIFO and bounded; the oldest rename beyond the cap
+  // loses only its one-key undo (its open tabs keep their own journals).
+  constexpr std::size_t kRename_txn_cap = 8;
+  if (rename_txns_.size() >= kRename_txn_cap)
+    rename_txns_.pop_front();
+  rename_txns_.push_back(std::move(txn));
   status_notice_ = "Renamed " + std::to_string(renamed) + " file(s)";
   if (failed > 0)
     status_notice_ += " (" + std::to_string(failed) + " failed)";
@@ -5934,12 +6012,13 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
 }
 
 bool App::consume_rename_txn(bool forward) {
-  if (!rename_txn_)
+  if (rename_txns_.empty())
     return false;
-  Rename_txn &txn = *rename_txn_;
-  // The undo is available only from the side the record describes, and
-  // only while EVERY part still holds the recorded state (any edit, undo
-  // or external write anywhere invalidates the whole transaction).
+  Rename_txn &txn = rename_txns_.back();
+  // LIFO: only the newest record can be consumed, and only from the side
+  // it describes (undo wants an applied rename, redo a reverted one). The
+  // undo also requires EVERY part to still hold the recorded state (any
+  // edit, undo or external write invalidates the transaction).
   if (forward == txn.applied)
     return false;
   for (const Rename_txn::Part &part : txn.parts) {
@@ -9626,7 +9705,8 @@ void App::setup_keymap() {
               "references", [this] { references_move(1); });
   add_command("references_prev", "References: select the previous hit",
               "references", [this] { references_move(-1); });
-  add_command("references_accept", "References: jump to the selected hit",
+  add_command("references_accept",
+              "References: open the selected hit (rename mode applies)",
               "references", [this] { references_accept(); });
   add_command("references_click",
               "References: select the row under the pointer", "references",

@@ -509,31 +509,41 @@ TEST_CASE("the gR confirm is the references band in rename mode") {
   REQUIRE(g_env);
   App app;
   otter::test::hide_files_panel(app);
-  const std::string a = write_file("otter_lsp_rdlg_a.txt", "alpha one\n");
+  const std::string a =
+      write_file("otter_lsp_rdlg_a.txt", "alpha one\nbeta alpha\n");
   const std::string c = write_file("otter_lsp_rdlg_c.txt", "alpha gamma\n");
   REQUIRE(app.load_file(a));
   const App::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch rename;
   rename.kind = Kind::rename;
   rename.rename_to = "zulu";
+  rename.rename_from = "alpha";
   rename.workspace_edits = {
-      {otter::platform::path_to_uri(a), {{{0, 0}, {0, 5}, "zulu"}}},
+      {otter::platform::path_to_uri(a),
+       {{{0, 0}, {0, 5}, "zulu"}, {{1, 5}, {1, 10}, "zulu"}}},
       {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
   REQUIRE(app.references_band_open());
-  // The rows ARE the occurrences the rename rewrites, grr-style path:line
+  // The rows ARE the occurrences the rename rewrites, grr-style path:line:col
   // (an unopened file included).
-  REQUIRE(app.references_band_size() == 2);
-  CHECK(app.references_band_row(0).find("rdlg_a.txt:1") != std::string::npos);
-  CHECK(app.references_band_row(1).find("rdlg_c.txt:1") != std::string::npos);
+  REQUIRE(app.references_band_size() == 3);
+  CHECK(app.references_band_row(0).find("rdlg_a.txt:1:1") != std::string::npos);
+  CHECK(app.references_band_row(1).find("rdlg_a.txt:2:6") != std::string::npos);
+  CHECK(app.references_band_row(2).find("rdlg_c.txt:1:1") != std::string::npos);
   // The peek shows the selected occurrence with the new name in place.
   REQUIRE(app.references_peek_open());
   CHECK(app.references_peek_title().find("rdlg_a.txt:1") != std::string::npos);
   CHECK(app.references_peek_line(app.references_peek_highlight()) ==
         "zulu one");
+  // A hit on line > 0 splices at its column, not at the end of the line.
   otter::test::run_command(app, "references_next");
   CHECK(app.references_band_selected() == 1);
+  CHECK(app.references_peek_title().find("rdlg_a.txt:2") != std::string::npos);
+  CHECK(app.references_peek_line(app.references_peek_highlight()) ==
+        "beta zulu");
+  otter::test::run_command(app, "references_next");
+  CHECK(app.references_band_selected() == 2);
   CHECK(app.references_peek_title().find("rdlg_c.txt:1") != std::string::npos);
   CHECK(app.references_peek_line(app.references_peek_highlight()) ==
         "zulu gamma");
@@ -541,7 +551,41 @@ TEST_CASE("the gR confirm is the references band in rename mode") {
   otter::test::run_command(app, "rename_apply");
   CHECK_FALSE(app.references_band_open());
   CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
-        "zulu one\n");
+        "zulu one\nbeta zulu\n");
+  std::ifstream in(c, std::ios::binary);
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  CHECK(buffer.str() == "zulu gamma\n");
+}
+
+TEST_CASE("a rename skips a file whose text drifted from the old name") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_lsp_drift_a.txt", "alpha one\n");
+  const std::string b = write_file("otter_lsp_drift_b.txt", "alpha beta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));
+  const App::Lsp_stamp stamp = app.lsp_stamp(); // b is active
+  Tab::Lsp_latch rename;
+  rename.kind = Kind::rename;
+  rename.rename_to = "zulu";
+  rename.rename_from = "alpha";
+  rename.workspace_edits = {
+      {otter::platform::path_to_uri(a), {{{0, 0}, {0, 5}, "zulu"}}},
+      {otter::platform::path_to_uri(b), {{{0, 0}, {0, 5}, "zulu"}}},
+  };
+  app.land_lsp_response(rename, stamp);
+  REQUIRE(app.references_band_open());
+  // The band is up; b drifts (an edit in front of the recorded range).
+  Tab *const tb = app.find_tab_by_path(b);
+  REQUIRE(tb != nullptr);
+  REQUIRE(tb->editor.on_text_input("X"));
+  otter::test::run_command(app, "rename_apply");
+  // a renamed; b's range now reads "Xalph", so the file is skipped whole.
+  CHECK(app.find_tab_by_path(a)->doc.text_in_range(
+            0, app.find_tab_by_path(a)->doc.byte_length()) == "zulu one\n");
+  CHECK(tb->doc.text_in_range(0, tb->doc.byte_length()) == "Xalpha beta\n");
 }
 
 TEST_CASE("rename writes files no tab holds") {

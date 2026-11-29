@@ -524,12 +524,21 @@ TEST_CASE("the rename dialog lists files and the preview follows the selection")
   REQUIRE(app.rename_dialog_open());
   CHECK(app.rename_dialog_row(0).find("open") != std::string::npos);
   CHECK(app.rename_dialog_row(1).find("disk") != std::string::npos);
+  // The row names the first change's 1-based line:col, not just the count.
+  CHECK(app.rename_dialog_row(0).find("1:1") != std::string::npos);
   // The preview follows the selection, with the rename already applied.
   REQUIRE(app.rename_preview_rows() >= 1);
-  CHECK(app.rename_preview_title().find("rdlg_a.txt:1") != std::string::npos);
+  CHECK(app.rename_preview_title().find("rdlg_a.txt:1:1") != std::string::npos);
+  // A file with no known language still yields the changed line's text
+  // (draw falls back to it when there are no syntax segments).
+  CHECK(app.rename_preview_text() == "zulu one");
+  // The rewritten span is recorded so the draw can mark the change position.
+  CHECK(app.rename_preview_first_changed() ==
+        std::make_pair(std::size_t{0}, std::size_t{4}));
   otter::test::run_command(app, "rename_next");
   CHECK(app.rename_dialog_selected() == 1);
-  CHECK(app.rename_preview_title().find("rdlg_c.txt:1") != std::string::npos);
+  CHECK(app.rename_preview_title().find("rdlg_c.txt:1:1") != std::string::npos);
+  CHECK(app.rename_preview_text() == "zulu gamma");
   // Enter (rename_apply) is the confirm.
   otter::test::run_command(app, "rename_apply");
   CHECK_FALSE(app.rename_dialog_open());

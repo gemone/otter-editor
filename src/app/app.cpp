@@ -3677,10 +3677,10 @@ std::vector<render::Segment> App::syntax_segments(std::string_view text,
   return out;
 }
 
-void App::draw_segments(float x, float y,
-                        const std::vector<render::Segment> &segments,
-                        std::size_t from, std::size_t to,
-                        render::Color base) {
+float App::draw_segments(float x, float y,
+                         const std::vector<render::Segment> &segments,
+                         std::size_t from, std::size_t to,
+                         render::Color base) {
   for (const render::Segment &segment : segments) {
     const std::size_t seg_start = segment.doc_offset;
     const std::size_t seg_end = seg_start + segment.text.size();
@@ -3698,6 +3698,7 @@ void App::draw_segments(float x, float y,
     backend_->draw_text(x, y, part, color);
     x += backend_->measure_text(part);
   }
+  return x;
 }
 
 bool App::build_ref_window(const lsp::Ref_location &ref,
@@ -3781,18 +3782,54 @@ void App::draw_rename_preview(float line_h) {
     return;
   const float win_w = static_cast<float>(window_->size().first);
   const float width = std::min(win_w - 2.0f * kMargin, win_w * 0.62f);
+  // The file-list band is drawn AFTER this card, so the preview stacks
+  // above the band (the references-peek rule). Anchoring at the status top
+  // hid the preview under the band whenever the band was tall: only the
+  // files whose preview happened to be taller than the band showed a sliver.
+  const float band_top = layout_.status_top - band_height();
+  const float per_row = 2.0f * line_h + 2.0f;
+  std::size_t visible = rename_preview_->size();
+  const float available = std::max(0.0f, band_top - 8.0f);
+  while (visible > 1 &&
+         10.0f + static_cast<float>(visible) * per_row > available)
+    --visible;
   // Title + code line per row.
-  const float height =
-      static_cast<float>(rename_preview_->size() * 2) * line_h + 10.0f;
-  const float y = std::max(0.0f, layout_.status_top - height - 4.0f);
+  const float height = static_cast<float>(visible) * per_row + 10.0f;
+  const float y = std::max(0.0f, band_top - height - 4.0f);
   backend_->draw_rect(kMargin, y, width, height, kPanelBg);
   backend_->draw_rect(kMargin, y, width, 1.0f, separator_color());
   float row_y = y + 5.0f;
-  for (const Rename_preview_row &row : *rename_preview_) {
+  // The rewritten span — the position of the change — stands out in green;
+  // the rest of the line keeps its syntax colours.
+  const render::Color hit{120, 200, 120, 255};
+  for (std::size_t i = 0; i < visible; ++i) {
+    const Rename_preview_row &row = (*rename_preview_)[i];
     backend_->draw_text(kMargin * 2.0f, row_y, row.title, kStatusFg);
     row_y += line_h;
-    draw_segments(kMargin * 2.0f, row_y, row.segments, row.from, row.to,
-                  kLineNoCurFg);
+    float cx = kMargin * 2.0f;
+    std::size_t pos = 0;
+    // A file with no known language yields no segments; its code line must
+    // still show (plain), or the preview looks empty for exactly those files.
+    const auto draw_part = [&](std::size_t from, std::size_t to,
+                               render::Color color) {
+      if (from >= to)
+        return;
+      if (row.segments.empty()) {
+        const std::string_view part(row.text.data() + from, to - from);
+        backend_->draw_text(cx, row_y, part, color);
+        cx += backend_->measure_text(part);
+      } else {
+        cx = draw_segments(cx, row_y, row.segments, from, to, color);
+      }
+    };
+    for (const auto &[b, e] : row.changed) {
+      const std::size_t begin = std::min(b, row.text.size());
+      const std::size_t end = std::min(e, row.text.size());
+      draw_part(pos, begin, kLineNoCurFg);
+      draw_part(begin, end, hit);
+      pos = std::max(pos, end);
+    }
+    draw_part(pos, row.text.size(), kLineNoCurFg);
     row_y += line_h + 2.0f;
   }
 }
@@ -5751,12 +5788,17 @@ void App::open_rename_confirm(std::vector<lsp::File_edits> edits,
         !path.empty() && find_tab_by_path(path.string()) != nullptr;
     std::string name;
     try {
-      name = path.filename().string();
+      name = path.empty() ? std::string{"?"} : rename_display_path(path);
     } catch (const std::system_error &) {
       name = "?";
     }
+    // The row carries the first change's 1-based line:col so the list says
+    // where each file is touched, not just that it is touched.
+    const lsp::File_edits::Edit &first = file.edits.front();
     dialog.rows.push_back(name + " (" + std::to_string(file.edits.size()) +
-                          (open ? " edits, open)" : " edits, disk)"));
+                          (open ? " edits, open)" : " edits, disk)") + " " +
+                          std::to_string(first.start.line + 1) + ":" +
+                          std::to_string(first.start.character + 1));
   }
   if (dialog.rows.empty())
     return;
@@ -5793,6 +5835,21 @@ void App::open_rename_confirm(std::vector<lsp::File_edits> edits,
   lsp_ui_dirty_ = true;
 }
 
+std::string
+App::rename_display_path(const std::filesystem::path &path) const {
+  if (path.empty())
+    return "?";
+  if (!workspace_root_.empty()) {
+    std::error_code ec;
+    const std::filesystem::path rel =
+        std::filesystem::path(path).lexically_relative(workspace_root_);
+    const std::string text = rel.string();
+    if (!rel.empty() && !text.starts_with("..") && text != ".")
+      return text;
+  }
+  return path.filename().string();
+}
+
 void App::refresh_rename_preview() {
   rename_preview_.reset();
   if (!rename_dialog_ || rename_dialog_->rows.empty())
@@ -5814,7 +5871,7 @@ void App::refresh_rename_preview() {
                    : std::string(syntax::language_for_path(path.string()));
   std::string file_name;
   try {
-    file_name = path.filename().string();
+    file_name = rename_display_path(path);
   } catch (const std::system_error &) {
     file_name = "?";
   }
@@ -5871,13 +5928,20 @@ void App::refresh_rename_preview() {
               [](const auto &a, const auto &b) {
                 return a.first > b.first;
               });
-    for (const auto &[begin, rest] : line_splices)
+    std::vector<std::pair<std::size_t, std::size_t>> changed;
+    for (const auto &[begin, rest] : line_splices) {
       line_text.replace(begin, rest.first - begin, rest.second);
+      // Bottom-up splicing keeps this edit's offset valid: only later
+      // (higher) edits were applied before it, and they sit past it.
+      changed.push_back({begin, begin + rest.second.size()});
+    }
+    std::sort(changed.begin(), changed.end());
     Rename_preview_row row;
-    row.title = file_name + ":" + std::to_string(line + 1);
+    row.title = file_name + ":" + std::to_string(line + 1) + ":" +
+                std::to_string(file.edits[e].start.character + 1);
+    row.text = line_text;
+    row.changed = std::move(changed);
     row.segments = syntax_segments(line_text, lang);
-    row.from = 0;
-    row.to = line_text.size();
     preview.push_back(std::move(row));
     ++per_file;
   }
@@ -5970,8 +6034,12 @@ void App::draw_rename_band(float line_h) {
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
-    backend_->draw_text(kMargin, row_y, rename_dialog_->rows[index],
-                        index == selected ? kLineNoCurFg : kStatusFg);
+    // Workspace paths can be long; elide rather than spill past the window.
+    backend_->draw_text(
+        kMargin, row_y,
+        fit_status_text(*backend_, rename_dialog_->rows[index],
+                        win_w - 2.0f * kMargin),
+        index == selected ? kLineNoCurFg : kStatusFg);
   }
 }
 
@@ -6098,6 +6166,7 @@ bool App::consume_rename_txn(bool forward) {
   // Apply: open tabs pop (undo) or re-push (redo) their own rename group —
   // the revisions were just verified, so that group is the top entry —
   // and tabless files swap their full recorded content.
+  std::size_t failed = 0;
   for (Rename_txn::Part &part : txn.parts) {
     if (part.open_tab) {
       Tab *t = find_tab_by_id(part.tab_id);
@@ -6112,10 +6181,16 @@ bool App::consume_rename_txn(bool forward) {
     }
     const std::string &target_content =
         txn.applied ? part.pre_content : part.post_content;
-    static_cast<void>(file::write_atomic(part.path, target_content));
+    // A failed disk write leaves that file on the other side: count it and
+    // say so rather than reporting a clean revert/re-apply.
+    if (auto written = file::write_atomic(part.path, target_content);
+        !written)
+      ++failed;
   }
   txn.applied = !txn.applied;
   status_notice_ = txn.applied ? "Rename re-applied" : "Rename reverted";
+  if (failed > 0)
+    status_notice_ += " (" + std::to_string(failed) + " failed)";
   lsp_ui_dirty_ = true;
   return true;
 }

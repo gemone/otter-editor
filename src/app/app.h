@@ -988,6 +988,18 @@ public:
   std::size_t rename_preview_rows() const {
     return rename_preview_ ? rename_preview_->size() : 0;
   }
+  std::string rename_preview_text(std::size_t index = 0) const {
+    return rename_preview_ && index < rename_preview_->size()
+               ? (*rename_preview_)[index].text
+               : std::string{};
+  }
+  std::pair<std::size_t, std::size_t>
+  rename_preview_first_changed(std::size_t index = 0) const {
+    return rename_preview_ && index < rename_preview_->size() &&
+                   !(*rename_preview_)[index].changed.empty()
+               ? (*rename_preview_)[index].changed.front()
+               : std::pair<std::size_t, std::size_t>{0, 0};
+  }
   std::string rename_dialog_row(std::size_t index) const {
     return rename_dialog_ && index < rename_dialog_->rows.size()
                ? rename_dialog_->rows[index]
@@ -2365,9 +2377,11 @@ private:
   bool build_ref_window(const lsp::Ref_location &ref,
                         std::vector<std::string> &lines,
                         std::size_t &highlight);
-  void draw_segments(float x, float y,
-                     const std::vector<render::Segment> &segments,
-                     std::size_t from, std::size_t to, render::Color base);
+  // Draws a byte window of `segments` at (x, y); returns the x it ended at
+  // so a caller can stitch plain (highlighted) text between windows.
+  float draw_segments(float x, float y,
+                      const std::vector<render::Segment> &segments,
+                      std::size_t from, std::size_t to, render::Color base);
   std::uint64_t references_pending_gen_ = 0;
   void draw_references_band(float line_h);
   void apply_workspace_edits(const std::vector<lsp::File_edits> &files);
@@ -2380,7 +2394,7 @@ private:
   // with its changed lines (syntax-colored), Enter applies, Esc cancels.
   struct Rename_dialog {
     std::vector<lsp::File_edits> edits;
-    std::vector<std::string> rows; // "name (N edits, open|disk)"
+    std::vector<std::string> rows; // "path (N edits, open|disk)  line:col"
     std::size_t selected = 0;
     std::string new_name;
   };
@@ -2391,13 +2405,18 @@ private:
   void rename_cancel();
   void draw_rename_band(float line_h);
   void refresh_rename_preview();
+  // Workspace-rooted display path for the rename surfaces ("src/app/app.h"
+  // rather than a bare filename that two directories could share).
+  std::string rename_display_path(const std::filesystem::path &path) const;
   // The rename confirm shows the changed lines, syntax-colored, in a
   // preview panel next to the card (the scratch segment pipeline).
   struct Rename_preview_row {
-    std::string title; // "name:line"
+    std::string title; // "path:line:col"
+    std::string text;  // the changed line, plain (fallback when uncolored)
     std::vector<render::Segment> segments;
-    std::size_t from = 0;
-    std::size_t to = 0;
+    // Byte ranges of `text` the rename rewrote: drawn in the hit colour so
+    // the position of the change on the line is visible, not just the line.
+    std::vector<std::pair<std::size_t, std::size_t>> changed;
   };
   std::optional<std::vector<Rename_preview_row>> rename_preview_;
   void draw_rename_preview(float line_h);

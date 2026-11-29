@@ -214,7 +214,9 @@ void apply_theme(const ThemeDef &theme, Applied_theme &out) {
 std::uint32_t capture_style(const Applied_theme &theme,
                             std::string_view capture) {
   while (!capture.empty()) {
-    const auto it = theme.captures.find(std::string(capture));
+    // Transparent lookup: no std::string temporary per probe (this runs
+    // once per highlighted span per frame).
+    const auto it = theme.captures.find(capture);
     if (it != theme.captures.end())
       return it->second;
     const std::size_t dot = capture.rfind('.');

@@ -651,7 +651,7 @@ std::vector<Span> Syntax_engine::highlight_spans(std::size_t from,
   // query re-run
   if (generation_ != span_gen_ || tree_from < span_from_ ||
       tree_to > span_to_) {
-    constexpr std::size_t kMargin = 4096; // bytes beyond the view
+    constexpr std::size_t kMargin = 1024; // bytes beyond the view
     const std::size_t tree_end = ts_node_end_byte(ts_tree_root_node(tree_));
     rebuild_span_cache(tree_from > kMargin ? tree_from - kMargin : 0,
                        std::min(tree_to + kMargin, tree_end));

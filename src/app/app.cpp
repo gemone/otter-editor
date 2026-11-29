@@ -922,6 +922,7 @@ struct Render_stats {
   std::uint64_t present_ns = 0;
   // Inside prep: the syntax query + property build, and the Lua rule pass.
   std::uint64_t syntax_ns = 0;
+  std::uint64_t syntax_query_ns = 0;
   std::uint64_t rules_ns = 0;
 };
 Render_stats g_render_stats;
@@ -1262,11 +1263,11 @@ int App::run() {
             avg_ms(s.geometry_ns, s.geometry_calls));
     fprintf(stderr,
             "[phase] prep=%.2f paint=%.2f tabs=%.2f status=%.2f present=%.2f "
-            "syntax=%.2f rules=%.2f\n",
+            "syntax=%.2f syn_query=%.2f rules=%.2f\n",
             avg_ms(s.prep_ns, s.frames), avg_ms(s.paint_ns, s.frames),
             avg_ms(s.tabs_ns, s.frames), avg_ms(s.status_ns, s.frames),
             avg_ms(s.present_ns, s.frames), avg_ms(s.syntax_ns, s.frames),
-            avg_ms(s.rules_ns, s.frames));
+            avg_ms(s.syntax_query_ns, s.frames), avg_ms(s.rules_ns, s.frames));
     fprintf(stderr,
             "[text] draw=%llu draw_misses=%llu measure=%llu "
             "measure_misses=%llu segments=%llu\n",
@@ -5223,7 +5224,16 @@ void App::draw() {
     // Windowed parsing: only a streamed document needs this (heap documents
     // were parsed whole at open); it is a no-op inside the current window.
     syntax_.ensure_window(from, to, tab().doc);
-    for (const syntax::Span &span : syntax_.highlight_spans(from, to)) {
+    const auto query_begin =
+        render_stats ? std::chrono::steady_clock::now()
+                     : std::chrono::steady_clock::time_point{};
+    const std::vector<syntax::Span> spans = syntax_.highlight_spans(from, to);
+    if (render_stats)
+      g_render_stats.syntax_query_ns += static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - query_begin)
+              .count());
+    for (const syntax::Span &span : spans) {
       document::PropertySpan prop;
       prop.start_byte = span.start_byte;
       prop.end_byte = span.end_byte;

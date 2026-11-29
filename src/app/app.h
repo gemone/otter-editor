@@ -47,6 +47,7 @@
 #include "lsp/lsp_manager.h"
 #include "lsp/position.h"
 #include "render/render.h"
+#include "render/segment.h"
 #include "render/theme.h"
 #include "script/result.h"
 #include "sdl/sdl.h"
@@ -969,6 +970,9 @@ public:
     return references_peek_ && index < references_peek_->lines.size()
                ? references_peek_->lines[index]
                : std::string{};
+  }
+  std::size_t references_peek_segment_count() const {
+    return references_peek_ ? references_peek_->segments.size() : 0;
   }
   std::string references_band_row(std::size_t index) const {
     return references_band_ && index < references_band_->rows.size()
@@ -2202,6 +2206,15 @@ private:
   struct Refs_band {
     std::vector<lsp::Ref_location> refs;
     std::vector<std::string> rows; // "relpath:line  text" labels
+    // Per-row syntax coloring for the snippet tail of the label (parallel
+    // to rows; empty segments = draw the row plain).
+    struct Row_style {
+      std::vector<render::Segment> segments;
+      std::size_t from = 0;
+      std::size_t to = 0;
+      std::size_t snippet_at = 0; // byte offset in rows[i] of the snippet
+    };
+    std::vector<Row_style> row_styles;
     std::size_t selected = 0;
     std::uint64_t revision = 0; // requesting doc's revision at open
     std::string request_uri;    // same-file detection at jump time
@@ -2218,6 +2231,12 @@ private:
     std::string title;              // the selected row's label
     std::vector<std::string> lines; // the +-4-line window
     std::size_t highlight = 0;      // index of the hit line inside lines
+    // Syntax-colored draw segments for the whole window (doc offsets are
+    // window-relative) and each line's byte range inside it: the preview
+    // colors come from a scratch parse of just these lines, so targets in
+    // unopened files get highlighting too.
+    std::vector<render::Segment> segments;
+    std::vector<std::pair<std::size_t, std::size_t>> line_ranges;
   };
   std::optional<Refs_peek> references_peek_;
   void refresh_references_peek();
@@ -2315,6 +2334,16 @@ private:
   void fill_references_band(std::vector<lsp::Ref_location> refs,
                             std::string request_uri);
   void rebuild_refs_rows();
+  std::vector<render::Segment> syntax_segments(std::string_view text,
+                                               std::string_view lang);
+  // The +-4-line window around a hit (open tab slice, disk fallback) plus
+  // the hit line's index inside it. Feeds both the peek and the row tails.
+  bool build_ref_window(const lsp::Ref_location &ref,
+                        std::vector<std::string> &lines,
+                        std::size_t &highlight);
+  void draw_segments(float x, float y,
+                     const std::vector<render::Segment> &segments,
+                     std::size_t from, std::size_t to, render::Color base);
   std::uint64_t references_pending_gen_ = 0;
   void draw_references_band(float line_h);
   void apply_workspace_edits(const std::vector<lsp::File_edits> &files);

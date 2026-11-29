@@ -3352,74 +3352,6 @@ namespace {
 // "relpath:line  <snippet>" for one hit. The snippet comes from the target
 // document when it is open in a tab (unopened files would need a whole line
 // index for one line — not worth it); the label stays readable either way.
-// One line of `path` (0-based) read straight off disk — the preview for
-// hits in files no tab holds. A per-ref seek scan; band opens are one-shot
-// and the snippet is what makes a row readable without opening the file.
-std::string disk_line_preview(const std::filesystem::path &path,
-                              std::size_t line) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in)
-    return {};
-  std::string text;
-  for (std::size_t i = 0; i <= line && std::getline(in, text); ++i) {
-  }
-  if (!text.empty() && text.back() == '\r')
-    text.pop_back();
-  if (text.size() > 60)
-    text.resize(60);
-  return text;
-}
-
-std::string ref_row_label(const lsp::Ref_location &ref,
-                          const Tab *target,
-                          const std::filesystem::path &base) {
-  std::string label;
-  try {
-    const std::filesystem::path path = otter::platform::uri_to_path(ref.uri);
-    std::filesystem::path shown = path;
-    if (!base.empty() && !path.empty()) {
-      std::error_code ec;
-      const std::filesystem::path rel =
-          std::filesystem::relative(path, base, ec);
-      // string(), not native(): Windows native() is wide, and the check
-      // must compile for both char and wchar_t paths.
-      if (!ec && !rel.empty() && !rel.string().starts_with(".."))
-        shown = rel;
-    }
-    label = shown.string();
-  } catch (const std::system_error &) {
-    label = "<unrepresentable path>";
-  }
-  label += ':' + std::to_string(ref.start.line + 1);
-  if (target == nullptr) {
-    // Not open in a tab: a disk read gives the row its preview text. The
-    // path is re-derived above only inside the try; recompute defensively.
-    try {
-      const std::string snippet = disk_line_preview(
-          otter::platform::uri_to_path(ref.uri), ref.start.line);
-      if (!snippet.empty())
-        label += "  " + snippet;
-    } catch (const std::exception &) {
-      // A label without preview still jumps correctly.
-    }
-  }
-  if (target != nullptr) {
-    // Two-space gutter, then up to 60 bytes of the target line.
-    label += "  ";
-    try {
-      const std::size_t byte = lsp::from_lsp_position(target->doc, ref.start);
-      std::string line = target->doc.text_in_range(
-          byte, std::min(target->doc.byte_length(), byte + 60));
-      if (const auto nl = line.find('\n'); nl != std::string::npos)
-        line.erase(nl);
-      label += line;
-    } catch (const std::exception &) {
-      // A snapshotless doc still shows the label; the snippet is optional.
-    }
-  }
-  return label;
-}
-
 } // namespace
 
 void App::open_references_band(std::vector<lsp::Ref_location> refs,
@@ -3472,6 +3404,8 @@ void App::rebuild_refs_rows() {
   Refs_band &band = *references_band_;
   band.rows.clear();
   band.rows.reserve(band.refs.size());
+  band.row_styles.clear();
+  band.row_styles.reserve(band.refs.size());
   std::filesystem::path base;
   try {
     base = std::filesystem::current_path();
@@ -3480,9 +3414,45 @@ void App::rebuild_refs_rows() {
   }
   for (const lsp::Ref_location &ref : band.refs) {
     const std::filesystem::path path = platform::uri_to_path(ref.uri);
-    const Tab *target =
-        path.empty() ? nullptr : find_tab_by_path(path.string());
-    band.rows.push_back(ref_row_label(ref, target, base));
+    std::string label;
+    try {
+      std::filesystem::path shown = path;
+      if (!base.empty() && !path.empty()) {
+        std::error_code ec;
+        const std::filesystem::path rel =
+            std::filesystem::relative(path, base, ec);
+        if (!ec && !rel.empty() && !rel.string().starts_with(".."))
+          shown = rel;
+      }
+      label = shown.string();
+    } catch (const std::system_error &) {
+      label = "<unrepresentable path>";
+    }
+    label += ':' + std::to_string(ref.start.line + 1);
+
+    Refs_band::Row_style style;
+    std::vector<std::string> window;
+    std::size_t highlight = 0;
+    if (build_ref_window(ref, window, highlight) &&
+        highlight < window.size()) {
+      label += "  ";
+      style.snippet_at = label.size();
+      label += window[highlight];
+      // The same scratch parse colors the tail: the window around the hit
+      // is what the grammar needs for a sane parse.
+      std::string text;
+      for (std::size_t i = 0; i < window.size(); ++i) {
+        if (i == highlight)
+          style.from = text.size();
+        text += window[i];
+        text += '\n';
+      }
+      style.to = style.from + window[highlight].size();
+      style.segments =
+          syntax_segments(text, syntax::language_for_path(path.string()));
+    }
+    band.rows.push_back(std::move(label));
+    band.row_styles.push_back(std::move(style));
   }
 }
 
@@ -3588,22 +3558,84 @@ void App::draw_references_band(float line_h) {
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
-    backend_->draw_text(kMargin, row_y, references_band_->rows[index],
-                        index == selected ? kLineNoCurFg : kStatusFg);
+    const render::Color base =
+        index == selected ? kLineNoCurFg : kStatusFg;
+    const Refs_band::Row_style *style =
+        index < references_band_->row_styles.size()
+            ? &references_band_->row_styles[index]
+            : nullptr;
+    if (style == nullptr || style->segments.empty() ||
+        style->snippet_at >= references_band_->rows[index].size()) {
+      backend_->draw_text(kMargin, row_y, references_band_->rows[index], base);
+      continue;
+    }
+    const std::string prefix =
+        references_band_->rows[index].substr(0, style->snippet_at);
+    backend_->draw_text(kMargin, row_y, prefix, base);
+    draw_segments(kMargin + backend_->measure_text(prefix), row_y,
+                  style->segments, style->from, style->to, base);
   }
 }
 
-void App::refresh_references_peek() {
-  references_peek_.reset();
-  if (!references_band_ || references_band_->refs.empty())
-    return;
-  const lsp::Ref_location &ref =
-      references_band_->refs[references_band_->selected];
-  Refs_peek peek;
-  peek.title = references_band_->rows[references_band_->selected];
+std::vector<render::Segment> App::syntax_segments(std::string_view text,
+                                                  std::string_view lang) {
+  std::vector<render::Segment> out;
+  if (text.empty() || lang.empty())
+    return out;
+  // A throwaway document + engine over just this window: preview text has
+  // no tab and no parse, and a 9-line scratch parse is cheap enough to run
+  // once per band open / selection move.
+  document::Document scratch;
+  scratch.insert(0, text);
+  syntax::Syntax_engine engine;
+  if (!engine.open(lang, scratch))
+    return out;
+  document::PropertyIntervalTree props;
+  for (const syntax::Span &span : engine.highlight_spans(0, text.size())) {
+    document::PropertySpan prop;
+    prop.start_byte = span.start_byte;
+    prop.end_byte = span.end_byte;
+    prop.source = "tree-sitter";
+    prop.priority = 10;
+    prop.props.emplace("face",
+                       render::capture_style(applied_theme_, span.scope));
+    props.insert(std::move(prop));
+  }
+  out = render::build_segments(text, 0, props.query(0, text.size()),
+                               &applied_theme_.styles);
+  return out;
+}
+
+void App::draw_segments(float x, float y,
+                        const std::vector<render::Segment> &segments,
+                        std::size_t from, std::size_t to,
+                        render::Color base) {
+  for (const render::Segment &segment : segments) {
+    const std::size_t seg_start = segment.doc_offset;
+    const std::size_t seg_end = seg_start + segment.text.size();
+    const std::size_t start = std::max(seg_start, from);
+    const std::size_t stop = std::min(seg_end, to);
+    if (stop <= start)
+      continue;
+    const std::string_view part(segment.text.data() + (start - seg_start),
+                                stop - start);
+    render::Color color = base;
+    if (segment.style_id != 0) {
+      const render::Style &style = applied_theme_.styles.get(segment.style_id);
+      color = render::Color{style.r, style.g, style.b, style.a};
+    }
+    backend_->draw_text(x, y, part, color);
+    x += backend_->measure_text(part);
+  }
+}
+
+bool App::build_ref_window(const lsp::Ref_location &ref,
+                           std::vector<std::string> &lines,
+                           std::size_t &highlight) {
+  lines.clear();
   const std::size_t line = ref.start.line;
   const std::size_t begin = line > 4 ? line - 4 : 0;
-  peek.highlight = line - begin;
+  highlight = line - begin;
   const std::filesystem::path path = platform::uri_to_path(ref.uri);
   const Tab *target =
       path.empty() ? nullptr : find_tab_by_path(path.string());
@@ -3618,14 +3650,14 @@ void App::refresh_references_peek() {
           std::min(target->doc.byte_length(), from + (8u << 10));
       const std::string text = target->doc.text_in_range(from, to);
       std::size_t at = 0;
-      while (peek.lines.size() < line + 5 - begin) {
+      while (lines.size() < line + 5 - begin) {
         const std::size_t nl = text.find('\n', at);
         if (nl == std::string::npos) {
           if (at < text.size())
-            peek.lines.push_back(text.substr(at)); // the final partial line
+            lines.push_back(text.substr(at)); // the final partial line
           break;
         }
-        peek.lines.push_back(text.substr(at, nl - at));
+        lines.push_back(text.substr(at, nl - at));
         at = nl + 1;
       }
       sliced = true;
@@ -3639,15 +3671,37 @@ void App::refresh_references_peek() {
     std::size_t i = 0;
     while (i <= line + 4 && std::getline(in, text)) {
       if (i >= begin)
-        peek.lines.push_back(text);
+        lines.push_back(text);
       ++i;
     }
-    for (std::string &l : peek.lines)
+    for (std::string &l : lines)
       if (!l.empty() && l.back() == '\r')
         l.pop_back();
   }
-  if (peek.lines.empty())
+  return !lines.empty();
+}
+
+void App::refresh_references_peek() {
+  references_peek_.reset();
+  if (!references_band_ || references_band_->refs.empty())
     return;
+  const lsp::Ref_location &ref =
+      references_band_->refs[references_band_->selected];
+  Refs_peek peek;
+  peek.title = references_band_->rows[references_band_->selected];
+  if (!build_ref_window(ref, peek.lines, peek.highlight))
+    return;
+  const std::filesystem::path path = platform::uri_to_path(ref.uri);
+  // One scratch parse colors the whole window; the per-line byte ranges
+  // carve it for the row draws.
+  std::string window;
+  for (const std::string &l : peek.lines) {
+    peek.line_ranges.emplace_back(window.size(), window.size() + l.size());
+    window += l;
+    window += '\n';
+  }
+  peek.segments =
+      syntax_segments(window, syntax::language_for_path(path.string()));
   references_peek_ = std::move(peek);
 }
 
@@ -3670,9 +3724,18 @@ void App::draw_references_peek(float line_h) {
     const float row_y = y + 5.0f + static_cast<float>(i + 1) * line_h + 2.0f;
     if (i == references_peek_->highlight)
       backend_->draw_rect(kMargin, row_y, width, line_h, kCurrentLineBg);
-    backend_->draw_text(kMargin * 2.0f, row_y, references_peek_->lines[i],
-                        i == references_peek_->highlight ? kLineNoCurFg
-                                                         : kStatusFg);
+    const render::Color base = i == references_peek_->highlight
+                                   ? kLineNoCurFg
+                                   : kStatusFg;
+    if (references_peek_->segments.empty() ||
+        i >= references_peek_->line_ranges.size()) {
+      backend_->draw_text(kMargin * 2.0f, row_y, references_peek_->lines[i],
+                          base);
+      continue;
+    }
+    const auto [from, to] = references_peek_->line_ranges[i];
+    draw_segments(kMargin * 2.0f, row_y, references_peek_->segments, from, to,
+                  base);
   }
 }
 

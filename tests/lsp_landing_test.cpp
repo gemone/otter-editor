@@ -298,6 +298,28 @@ TEST_CASE("references land as a band; a same-file hit jumps; stale lists drop") 
   CHECK_FALSE(app.references_band_open());
 }
 
+TEST_CASE("the peek colors its window for a known language") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_lsp_peek_color.cpp",
+                                   "int helper() { return 1; }\n"
+                                   "int user() { return helper(); }\n");
+  REQUIRE(app.load_file(a));
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  Tab::Lsp_latch refs;
+  refs.kind = Kind::references;
+  refs.request_uri = otter::platform::path_to_uri(a);
+  refs.refs = {{otter::platform::path_to_uri(a), {0, 4}, {0, 10}},
+               {otter::platform::path_to_uri(a), {0, 4}, {0, 10}}};
+  app.land_lsp_response(refs, stamp);
+  REQUIRE(app.references_peek_open());
+  CHECK(app.references_peek_line(0) == "int helper() { return 1; }");
+  // A cpp target carries captures: the scratch parse produced draw segments
+  // (a .txt target would stay plain by design).
+  CHECK(app.references_peek_segment_count() > 0);
+}
+
 TEST_CASE("a cross-file references jump lands with the caret in view") {
   REQUIRE(g_env);
   App app;

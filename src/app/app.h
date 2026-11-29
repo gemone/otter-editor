@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "app/notifications.h"
+#include "app/app_state.h"
 #include "app/tab.h"
 #include "command/command.h"
 #include "document/document.h"
@@ -110,22 +111,6 @@ inline constexpr float kStatusBarHeight = 24.0f;
 // the whole main column.
 ui::Layout_node make_default_panel_layout();
 
-// One fixed action slot on a modal card. A Lua-provided action carries a
-// generation-tagged `lua_ref` that resolves through ScriptEngine::actions()
-// (a sol handle in the App would outlive a Lua reload/rollback,
-// docs/notifications.md §5).
-struct Popup_action {
-  std::string label;
-  std::string key;           // one printable; letters lowercase; "" = slot
-  std::function<void()> run; // must not throw (like every command handler)
-  std::uint64_t lua_ref = 0; // 0 = C++ callback
-  // Keeps every existing 2-field brace-init compiling:
-  // Popup_action{"Retry save", [] {}}.
-  Popup_action() = default;
-  Popup_action(std::string l, std::function<void()> r)
-      : label(std::move(l)), run(std::move(r)) {}
-};
-
 // A Lua-provided action: `ref` resolves through ScriptEngine::actions().
 struct Script_action {
   std::string label;
@@ -164,23 +149,6 @@ struct Action_window {
 Action_window popup_action_window(std::span<const Popup_action> actions,
                                   std::size_t selected);
 
-// Where a floating card anchors inside the content band. Nine anchors; the
-// default (top-center) reproduces the pre-configuration geometry. `pointer`
-// is the internal tenth: the drawer clamps the card around the stashed
-// pointer (the context menu); otter.message.configure keeps its nine
-// parseable names, so a config can never ask for it.
-enum class Popup_anchor {
-  top_left,
-  top_center,
-  top_right,
-  center_left,
-  center,
-  center_right,
-  bottom_left,
-  bottom_center,
-  bottom_right,
-  pointer,
-};
 // The API/Lua spelling ("top-left", "center", "bottom-right", ...).
 std::optional<Popup_anchor> parse_popup_anchor(std::string_view name);
 std::string_view popup_anchor_name(Popup_anchor anchor);
@@ -226,6 +194,32 @@ class App {
   static const otter::log::Logger log_;
 
 public:
+
+  // Implementation state aggregates live in app/app_state.h (split out
+  // of this header); the aliases preserve every App:: spelling.
+  using Tree_watch_diff = detail::Tree_watch_diff;
+  using Search_nav_job = detail::Search_nav_job;
+  using Replace_all_job = detail::Replace_all_job;
+  using Lsp_stamp = detail::Lsp_stamp;
+  using Layout = detail::Layout;
+  using Save_outcome = detail::Save_outcome;
+  using Save_job = detail::Save_job;
+  using Pending_watch_event = detail::Pending_watch_event;
+  using Tree_pending_refresh = detail::Tree_pending_refresh;
+  using Dialog_intent = detail::Dialog_intent;
+  using Selection_sig = detail::Selection_sig;
+  using Mx = detail::Mx;
+  using Prompt = detail::Prompt;
+  using Popup = detail::Popup;
+  using Fuzzy_popup = detail::Fuzzy_popup;
+  using Browser_mode = detail::Browser_mode;
+  using Browser_popup = detail::Browser_popup;
+  using Lsp_completion_panel = detail::Lsp_completion_panel;
+  using Hover_panel = detail::Hover_panel;
+  using Pending_jump = detail::Pending_jump;
+  using Refs_band = detail::Refs_band;
+  using Refs_peek = detail::Refs_peek;
+  using Rename_txn = detail::Rename_txn;
   App();
   ~App();
 
@@ -410,18 +404,7 @@ public:
   // sessions watch too. Test seam, mirroring handle_watch_event:
   // production calls it from the timer block, before the watcher poll.
   void sync_tree_watches();
-  // The cap/LRU planner behind sync_tree_watches, pure so tests exercise
-  // the 64-dir bound without 64 real directories. Ranks `wanted` by its
-  // LRU stamp (a not-yet-stamped dir counts as touched `now`, ties by
-  // traversal order), keeps the newest `cap`, and diffs against the
-  // registration set: add = kept but unregistered, evict = registered
-  // dirs that are no longer kept (collapsed, rooted away or over the cap).
-  // Stamps only RANK here: a cap eviction keeps its stamp, so a repeated
-  // reconcile with unchanged inputs is stable instead of rotating.
-  struct Tree_watch_diff {
-    std::vector<std::string> add;
-    std::vector<std::string> evict;
-  };
+
   static Tree_watch_diff
   tree_watch_reconcile(std::vector<std::string> wanted,
                        const std::set<std::string> &registered,
@@ -580,41 +563,9 @@ public:
   // the scan to finish (so "replace all" really means all known matches),
   // shows "Waiting for search...", and Esc cancels it.
   std::optional<std::string> pending_replace_all_;
-  // Past kMatch_cap the stored list ends, but n/N must still reach the
-  // remaining matches: this job sweeps one window per service tick from
-  // the caret outward (wrapping once) and stops on the first hit.
-  struct Search_nav_job {
-    bool active = false;
-    bool forward = true;
-    bool wrapped = false;
-    std::size_t from = 0; // the caret byte at the press
-    std::size_t cursor =
-        0;                 // the next window's start (forward) / end (backward)
-    std::size_t swept = 0; // bytes evaluated since the press
-    // The boundary rule the job was started with: scanning with the LIVE
-    // flag would silently change which matches the sweep accepts.
-    bool whole_word = false;
-    editor::Regex_program program; // compiled once from the query
-  };
+
   Search_nav_job nav_job_;
-  // Streaming replace-all for documents too large (or too match-dense) for
-  // one batch: windows are replaced in document order across ticks, each
-  // window's edits are one undo step (a single record cannot hold a
-  // gigabyte of deleted text), input is queued like during a paste, and
-  // Esc stops after the current batch. It re-finds the matches itself, so
-  // the kMatch_cap list cannot limit coverage.
-  struct Replace_all_job {
-    bool active = false;
-    std::string replacement;
-    bool regex = false;
-    bool whole_word =
-        false; // captured with the program: the live flag may toggle
-    bool expandable = false; // regex with capture groups (\0..\9)
-    editor::Regex_program program;
-    std::size_t cursor = 0; // next document byte (post-edit coordinates)
-    std::size_t replaced = 0;
-    std::size_t batches = 0;
-  };
+
   Replace_all_job replace_all_job_;
   bool replace_all_active() const { return replace_all_job_.active; }
   // A document change marks the results STALE instead of re-scanning the
@@ -909,18 +860,7 @@ public:
   std::string hover_popup_text() const {
     return hover_panel_ ? hover_panel_->text : std::string{};
   }
-  // Per-tab LSP landing: the feature requests (hover, completion,
-  // definition) capture the requesting tab's identity and document revision
-  // when they leave, and the response lands only on that tab with those
-  // exact bytes — directly when it is still the active tab, otherwise as a
-  // Tab::Lsp_latch that switch-in promotes (activate_tab). This replaces
-  // the old App-level document_generation_ counter, which dropped every
-  // response the moment the user switched tabs while a request was in
-  // flight.
-  struct Lsp_stamp {
-    std::uint64_t tab_id = 0;
-    std::uint64_t revision = 0;
-  };
+
   // The judge inputs of the active tab: its identity plus the exact bytes
   // (Document::revision()) the request was made on.
   Lsp_stamp lsp_stamp() const;
@@ -1174,20 +1114,6 @@ public:
   void set_popup_exit_guard(bool guard) { popup_dismissing_ = guard; }
 
 private:
-  // Derived window geometry: the status bar's top edge plus the visible
-  // leaves in paint order. Recomputed each loop iteration, before events,
-  // so clicks and rendering share one geometry. The per-panel rectangles
-  // live on the panels themselves (Panel::rect); this list only fixes IDs
-  // to a paint order.
-  struct Layout {
-    float status_top = 0.0f; // status bar's top y
-    // Visible leaves from the layout tree, in paint order (first painted
-    // first). Hidden panels are absent and get an empty rect.
-    std::vector<ui::Panel_rect> panels;
-    // 1px seams between adjacent visible panels, derived by the same
-    // placement pass that produced `panels` (so they cannot drift apart).
-    std::vector<ui::Rect> separators;
-  };
 
   void handle_event(const sdl::Event &event);
   // Queues a mergeable hook (ruling 4: no arguments, at most once per
@@ -1578,29 +1504,7 @@ private:
   // address must never mis-target a later tab.
   void close_confirm_save(std::uint64_t owner_id);
   void close_confirm_discard(std::uint64_t owner_id);
-  // Background save: the document is snapshotted on this thread, a worker
-  // writes + hashes it. The buffer stays editable; open/save/quit wait.
-  struct Save_outcome {
-    file::Result<std::string> written; // aside path (Windows) or error
-    std::vector<history::Block_digest> blocks;
-  };
-  struct Save_job {
-    // The tab the snapshot came from: the completion routes back to it even
-    // when another tab is active by the time the worker finishes.
-    Tab *owner = nullptr;
-    std::size_t total = 0;
-    std::string path;
-    bool save_as = false;
-    std::optional<std::uint64_t> token; // journal head at snapshot time
-    std::uint64_t revision = 0;         // Document::revision() at snapshot
-    std::atomic<std::size_t> progress{0};
-    std::mutex mutex;
-    std::optional<Save_outcome> outcome; // guarded by mutex
-    int last_percent = -1;               // main thread only
-    // Declared last: its destructor joins the worker before the fields
-    // above it are destroyed.
-    std::jthread thread;
-  };
+
   bool start_save(const std::string &path, bool save_as);
   // Poll the worker; true when the job finished (success or failure).
   bool service_save();
@@ -1656,24 +1560,9 @@ private:
   // open tab's file (one registration each); pending_watch_ is the
   // App-owned trailing debounce (path key -> last event + due time).
   std::unique_ptr<file::File_watcher> watcher_;
-  struct Pending_watch_event {
-    file::Watch_event event;
-    std::uint64_t due_ms = 0;
-  };
+
   std::map<std::string, Pending_watch_event> pending_watch_;
-  // Tree watches: expanded file-tree directories re-list themselves when
-  // their contents change on disk. tree_pending_ is the App-owned trailing
-  // debounce (dir key -> due time and whether the event named the dir
-  // itself); tree_watched_ is the active registration set; tree_touch_stamps_
-  // holds the LRU stamps, deliberately separate from the registrations so a
-  // cap eviction keeps its stamp instead of rotating the set. The tree root
-  // is PINNED: it never competes for the cap (kMaxTreeWatchDirs bounds the
-  // non-root dirs only), so the always-watching root cannot be the first
-  // cap casualty.
-  struct Tree_pending_refresh {
-    std::uint64_t due_ms = 0;
-    bool dir_deleted = false; // the event named the watched dir itself
-  };
+
   static constexpr std::size_t kMaxTreeWatchDirs = 64;
   std::map<std::string, Tree_pending_refresh> tree_pending_;
   std::set<std::string> tree_watched_;
@@ -1706,8 +1595,7 @@ private:
   // once it drains (the same finish-then-retry hook as request_quit).
   bool quit_forget_pending_ = false;
   sdl::File_dialog dialog_;
-  // What a pending dialog answer means once it arrives.
-  enum class Dialog_intent { none, open, save_as };
+
   Dialog_intent dialog_intent_ = Dialog_intent::none;
   // Title text tracks the modified flag's EDGES (SDL_SetWindowTitle on
   // every frame can flicker); true here means "title shows the dot".
@@ -1747,15 +1635,7 @@ private:
   // frame's value to detect change.
   std::pair<std::size_t, std::size_t> last_visible_range_{
       static_cast<std::size_t>(-1), static_cast<std::size_t>(-1)};
-  // One row per selection: the anchor/caret BYTE offsets + shape flags —
-  // integers only, no per-frame rope walks (the caret stores its byte).
-  struct Selection_sig {
-    std::size_t anchor_byte;
-    std::size_t caret_byte;
-    bool linewise;
-    bool selecting;
-    bool operator==(const Selection_sig &) const = default;
-  };
+
   std::vector<Selection_sig> last_selection_sig_;
   // Byte under the last pointer gesture. Mouse bindings are keymap
   // entries (<mouse-left>, ctrl-<mouse-left>, <mouse-drag>, ...) whose
@@ -1826,23 +1706,7 @@ private:
   std::uint32_t which_key_delay_ms_ = 300;
   bool which_key_visible_ = false;
   bool quit_requested_ = false;
-  // M-x echo line: the mx state's data, owned here and wired into the
-  // state's hooks. caret is a byte offset into query (UTF-8 aware).
-  struct Mx {
-    std::string query;
-    std::size_t caret = 0;
-    // filtered candidates with their name widths, measured ONCE at
-    // refilter (names are immutable; per-redraw shaping was the waste).
-    // Candidates hold CommandIds, resolved through commands_.get() at
-    // use — a command unregistered while the palette is open renders
-    // inert instead of leaving a dangling Command pointer in the panel.
-    struct Hit {
-      command::CommandId id;
-      float name_width;
-    };
-    std::vector<Hit> filtered;
-    std::size_t selected = 0;
-  } mx_;
+  Mx mx_;
   // wheel pager command ids, resolved at setup (get() re-checks liveness)
   command::CommandId mx_pager_[2] = {0, 0};
   void draw_mx_panel(float line_h);
@@ -1854,71 +1718,6 @@ private:
   Mx_filter mx_filter_;
   void mx_refilter();
 
-  // -- prompt / popup dialogs ----------------------------------------------
-  // Both reuse the M-x machinery: a keymap::state::State with the redirect
-  // text policy ("prompt" edits a line, "popup" is the yes/no modal card).
-  // One redirect state owns the keyboard ahead of every panel layer, so the
-  // dialog stays typable while a non-editor panel holds focus. The two STATE
-  // NAMES keep the keymaps minimal; this storage is shared by every redirect
-  // surface.
-  //
-  // Lifecycle: submit/dismiss move the data out BEFORE switch_state_back(),
-  // so the state's on_exit only routes the cancel/no callback for a dialog
-  // that is still open (Esc, C-g, a focus click).
-  struct Prompt {
-    std::string title;
-    std::string buffer;    // UTF-8
-    std::size_t caret = 0; // byte offset into buffer
-    std::function<void(const std::string &)> submit;
-    // Called after every buffer edit (typing, backspace, kill). The search
-    // prompt uses it to arm the live-search debounce; other prompts leave
-    // it empty.
-    std::function<void(const std::string &)> change;
-    std::function<void()> cancel;
-    // Search-history recall (newest first). index 0 is the draft the user
-    // was typing; history[0] is the newest saved entry.
-    std::vector<std::string> history;
-    std::size_t history_index = 0;
-    std::string draft;
-  };
-  // A floating card. Its storage is a deque: the front is the live popup,
-  // the rest wait behind it (at most one is drawn/keyed at a time). Only a
-  // modal front takes the keyboard; a non-modal front draws only.
-  struct Popup {
-    std::string title;
-    std::string body;
-    Severity severity = Severity::info;
-    bool modal = false;
-    // Where this card draws: message cards take the configured anchor;
-    // confirm cards keep top-center.
-    Popup_anchor anchor = Popup_anchor::top_center;
-    // This card must not supersede a live prompt/M-x/picker (async failures
-    // must not kill a half-typed command line); it queues instead.
-    bool defer_while_redirect = false;
-    // The context menu's dismissal rule: any press either runs the hit row
-    // (the card's own hit-test below) or dismisses the card — a press away
-    // never falls through to the surface underneath. Confirm cards leave it
-    // false and keep today's fall-through press behavior.
-    bool dismiss_on_press_away = false;
-    // The context menu's draw origin: the pointer position captured AT OPEN
-    // (open_context_menu stashes it here), NOT the live pointer — motion
-    // after open must never move the card. The drawer clamps the point into
-    // the content band; the nine configured anchors ignore the fields.
-    float anchor_x = 0.0f;
-    float anchor_y = 0.0f;
-    bool default_yes = false; // Enter picks "yes"
-    std::function<void()> yes;
-    std::function<void()> no;
-    // Fixed action slots (action cards are always modal). `no` never runs an
-    // action; the accept path runs the highlighted row.
-    std::vector<Popup_action> actions;
-    // The highlighted row of an action card: an ABSOLUTE index into actions.
-    // Enter/y and the dynamic-key path run this row; next/prev wrap it.
-    std::size_t action_selected = 0;
-    // The confirm hint (action cards derive theirs per frame from the
-    // highlighted label and the action count).
-    std::string hint;
-  };
   std::optional<Prompt> prompt_;
   std::deque<Popup> popups_;
   // otter.message.configure({popup_position=...}); message cards share it.
@@ -1938,48 +1737,11 @@ private:
   // state's on_exit does not decline the next queued popup by mistake.
   bool popup_dismissing_ = false;
 
-  // -- fuzzy file finder ----------------------------------------------------
-  // A third redirect surface: the "fuzzy" state owns typing (like M-x and the
-  // prompt), the popup draws a query line plus the ranked paths. Opening it
-  // supersedes an open prompt or modal popup (and vice versa), so only one
-  // redirect surface ever owns the keyboard.
-  struct Fuzzy_popup {
-    std::string query;
-    std::size_t caret = 0; // byte offset into query
-    std::vector<file::Fuzzy_match> results;
-    std::size_t selected = 0;
-    std::filesystem::path root;   // root the results belong to
-    std::uint64_t index_seen = 0; // index_ready() at the last refilter
-    // The state active before the finder opened ("" = none). Accept exits to
-    // THIS state, captured at open: load_file runs mode/open hooks that may
-    // switch states, and switch_back() would then return into an emptied
-    // "fuzzy" surface instead of the state the user actually came from.
-    std::string return_state;
-  };
   std::optional<Fuzzy_popup> fuzzy_;
   // The index model. Declared next to file_tree_ so the destructor can stop
   // its worker alongside the other background jobs.
   file::Fuzzy_finder fuzzy_finder_;
-  // -- internal file manager (C-x C-f / C-x C-d / workspace switch) --------
-  // Browses the whole filesystem: the Browser model owns the directory
-  // listing, `visible` is the filtered view the popup draws/navigates and
-  // typing edits `filter` at `caret` (fuzzy subsequence on names). The mode
-  // picks what the listing offers: files+directories (open a file),
-  // directories only (open a directory) or the workspace chooser.
-  enum class Browser_mode : std::uint8_t {
-    open_file,
-    open_directory,
-    choose_workspace,
-  };
-  struct Browser_popup {
-    file::Browser model;
-    std::vector<const file::Browser_entry *> visible;
-    std::size_t selected = 0;
-    std::string filter;
-    std::size_t caret = 0;
-    std::string return_state;
-    Browser_mode mode = Browser_mode::open_file;
-  };
+
   std::optional<Browser_popup> browser_;
   void open_browser(const std::filesystem::path &dir, Browser_mode mode);
   void browser_refilter();
@@ -2178,19 +1940,9 @@ private:
   // language server's types library and the loader's builtin_dir both
   // resolve through it.
   std::string builtin_base_;
-  // LSP UI: completion and hover are App-drawn panels (no generic popup
-  // layer yet). While completion is open it owns Up/Down/Enter/Esc.
-  struct Lsp_completion_panel {
-    std::vector<lsp::CompletionItem> items;
-    std::size_t selected = 0;
-    std::size_t anchor = 0; // byte offset the chosen text replaces from
-  };
+
   std::optional<Lsp_completion_panel> completion_panel_;
-  struct Hover_panel {
-    std::string text;
-    float x = -1.0f; // < 0: place next to the caret (keyboard request)
-    float y = -1.0f;
-  };
+
   std::optional<Hover_panel> hover_panel_;
   std::uint64_t completion_request_ = 0;
   std::uint64_t hover_request_ = 0;
@@ -2206,76 +1958,11 @@ private:
   std::size_t last_hover_byte_ = static_cast<std::size_t>(-1);
   float hover_x_ = 0.0f;
   float hover_y_ = 0.0f;
-  // A cross-file jump is deferred out of the LSP response callback (which
-  // runs while the manager iterates its clients) to service_timers.
-  struct Pending_jump {
-    std::string path;
-    lsp::Position position;
-    // True when this jump IS a nav_back/nav_forward step: the destination
-    // must not be recorded as a fresh timeline entry.
-    bool via_nav = false;
-  };
+
   std::optional<Pending_jump> pending_jump_;
-  // The references band (grr): a quickfix-style list over the LSP hits.
-  // App-owned, not tab-owned — it survives tab switches (jumping between
-  // hits), and closes on Esc, a superseding surface, or a revision drift
-  // of the requesting document.
-  struct Refs_band {
-    // gR reuses this surface: in rename mode the rows are every occurrence
-    // the WorkspaceEdit rewrites, Enter applies (references_accept
-    // dispatches), and the peek shows the selected occurrence with the new
-    // name spliced in — the list, peek and pointer behave exactly like grr.
-    enum class Mode : std::uint8_t { references, rename };
-    Mode mode = Mode::references;
-    std::vector<lsp::Ref_location> refs;
-    std::vector<std::string> rows; // "relpath:line  text" labels
-    // Per-row syntax coloring for the snippet tail of the label (parallel
-    // to rows; empty segments = draw the row plain).
-    struct Row_style {
-      std::vector<render::Segment> segments;
-      std::size_t from = 0;
-      std::size_t to = 0;
-      std::size_t snippet_at = 0; // byte offset in rows[i] of the snippet
-    };
-    std::vector<Row_style> row_styles;
-    // Rows gain their snippet + colors incrementally (a couple per service
-    // tick): filling must never read disk or parse for the whole list in
-    // one frame.
-    std::size_t enrich_cursor = 0;
-    std::size_t selected = 0;
-    std::uint64_t revision = 0; // requesting doc's revision at open
-    std::string request_uri;    // same-file detection at jump time
-    // A pending band opens the moment grr is pressed ("searching...")
-    // and takes its rows when the response lands; Esc while pending
-    // invalidates the in-flight response through the generation.
-    bool pending = false;
-    // Rename payload: the edits Enter applies, the new and old names the
-    // header and the peek show, and the distinct-file count for the header.
-    std::vector<lsp::File_edits> edits;
-    std::string rename_to;
-    std::string rename_from;
-    std::size_t file_count = 0;
-  };
+
   std::optional<Refs_band> references_band_;
-  // The peek window for the selected hit: the target file's lines around
-  // the hit, floating above the band while the selection moves. Visual
-  // only: Enter performs the real jump.
-  struct Refs_peek {
-    std::string title;              // the selected row's label
-    std::vector<std::string> lines; // the +-4-line window
-    std::size_t highlight = 0;      // index of the hit line inside lines
-    // Syntax-colored draw segments for the whole window (doc offsets are
-    // window-relative) and each line's byte range inside it: the preview
-    // colors come from a scratch parse of just these lines, so targets in
-    // unopened files get highlighting too.
-    std::vector<render::Segment> segments;
-    std::vector<std::pair<std::size_t, std::size_t>> line_ranges;
-    // Rename mode: byte range of the new name inside the highlighted line
-    // (drawn green) — shows where on the line the change lands.
-    bool has_hit = false;
-    std::size_t hit_from = 0;
-    std::size_t hit_to = 0;
-  };
+
   std::optional<Refs_peek> references_peek_;
   void refresh_references_peek();
   void draw_references_peek(float line_h);
@@ -2403,22 +2090,7 @@ private:
   // Builds the band storage and enters the references state (superseding
   // any other open surface). Shared by the grr fill and the gR confirm.
   void enter_references_band(Refs_band band);
-  // One rename's complete undo record: open tabs revert through their own
-  // journals (the recorded revisions pin validity), tabless files carry
-  // their full pre and post content. A plain undo/redo consumes the txn
-  // before the per-tab history; any mismatch falls back to normal history.
-  struct Rename_txn {
-    struct Part {
-      std::string path;
-      bool open_tab = false;
-      std::uint64_t tab_id = 0;
-      std::uint64_t revision = 0; // the tab's revision for the CURRENT side
-      std::string pre_content;    // tabless files: the restore record
-      std::string post_content;   // tabless files: the forward record
-    };
-    std::vector<Part> parts;
-    bool applied = true; // true: the rename is in place (undo reverts it)
-  };
+
   // Rename records stack LIFO: only the newest may be consumed, and only
   // from the side it describes, so two renames in a row still undo in
   // order. Beyond the cap the oldest record is dropped (its open-tab parts

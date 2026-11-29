@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace otter::document {
 class Document;
@@ -29,5 +30,9 @@ Position to_lsp_position(const document::Document &doc,
 // line, and a character past the line end (or inside a surrogate pair)
 // clamps to the last valid boundary.
 std::size_t from_lsp_position(const document::Document &doc, Position pos);
+
+// The plain-text form: same clamping rules, for content that has no
+// Document (rename applied to files no tab holds).
+std::size_t from_lsp_position(std::string_view text, Position pos);
 
 } // namespace otter::lsp

@@ -3,6 +3,7 @@
 #include "app/session.h"
 #include "document/property.h"
 #include "editor/wrap.h"
+#include "file/file.h"
 #include "file/operations.h"
 #include "history/blake3.h"
 #include "history/linear_history.h"
@@ -5679,14 +5680,59 @@ void App::replace_smart() {
 
 void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
   std::size_t renamed = 0;
-  std::size_t skipped = 0;
+  std::size_t failed = 0;
   for (const lsp::File_edits &file : files) {
     if (file.edits.empty())
       continue;
     const std::filesystem::path path = platform::uri_to_path(file.uri);
     Tab *target = path.empty() ? nullptr : find_tab_by_path(path.string());
     if (target == nullptr) {
-      ++skipped; // v1: unopened files are never written without undo
+      // No tab holds the file: rename it on disk. The edits are pre-edit
+      // UTF-16 positions, applied bottom-up so earlier offsets stay valid,
+      // and the write goes through the same atomic temp+rename as saves.
+      std::string content;
+      {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+          ++failed;
+          continue;
+        }
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        content = buffer.str();
+      }
+      if (content.size() > (32u << 20)) { // the LSP sync cap, same guard
+        ++failed;
+        continue;
+      }
+      struct Splice {
+        std::size_t begin;
+        std::size_t end;
+        std::string text;
+      };
+      std::vector<Splice> splices;
+      splices.reserve(file.edits.size());
+      for (const lsp::File_edits::Edit &edit : file.edits) {
+        std::size_t begin = lsp::from_lsp_position(content, edit.start);
+        std::size_t end = lsp::from_lsp_position(content, edit.end);
+        if (end < begin)
+          std::swap(begin, end);
+        begin = std::min(begin, content.size());
+        end = std::min(end, content.size());
+        splices.push_back(Splice{begin, end, edit.new_text});
+      }
+      std::sort(splices.begin(), splices.end(),
+                [](const Splice &a, const Splice &b) {
+                  return a.begin > b.begin;
+                });
+      for (const Splice &splice : splices)
+        content.replace(splice.begin, splice.end - splice.begin, splice.text);
+      if (auto written = file::write_atomic(path.string(), content);
+          !written) {
+        ++failed;
+        continue;
+      }
+      ++renamed;
       continue;
     }
     // A rename carries one identical text everywhere; the ranges are
@@ -5704,15 +5750,13 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
       lsp_ui_dirty_ = true;
   }
   if (renamed == 0) {
-    status_notice_ = "Rename touched no open file";
+    status_notice_ =
+        failed > 0 ? "Rename failed" : "Rename found nothing to change";
     return;
   }
-  if (skipped > 0)
-    status_notice_ = "Renamed " + std::to_string(renamed) +
-                     " open file(s); " + std::to_string(skipped) +
-                     " not open — not modified";
-  else
-    status_notice_ = "Renamed " + std::to_string(renamed) + " file(s)";
+  status_notice_ = "Renamed " + std::to_string(renamed) + " file(s)";
+  if (failed > 0)
+    status_notice_ += " (" + std::to_string(failed) + " failed)";
   lsp_ui_dirty_ = true;
 }
 

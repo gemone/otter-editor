@@ -401,6 +401,34 @@ TEST_CASE("a background tab's references latch promotes on switch-in") {
   CHECK(app.references_band_size() == 2);
 }
 
+TEST_CASE("rename writes files no tab holds") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a =
+      write_file("otter_lsp_rename_disk_a.txt", "alpha one\n");
+  const std::string c =
+      write_file("otter_lsp_rename_disk_c.txt", "alpha gamma\n");
+  REQUIRE(app.load_file(a));
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  Tab::Lsp_latch rename;
+  rename.kind = Kind::rename;
+  rename.workspace_edits = {
+      {otter::platform::path_to_uri(a), {{{0, 0}, {0, 5}, "zulu"}}},
+      {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
+  };
+  app.land_lsp_response(rename, stamp);
+  // The open tab renamed in place; the tabless file renamed on disk via the
+  // atomic write — and no tab appeared for it.
+  CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
+        "zulu one\n");
+  CHECK(app.tab_count() == 1);
+  std::ifstream in(c, std::ios::binary);
+  std::ostringstream buffer;
+  buffer << in.rdbuf();
+  CHECK(buffer.str() == "zulu gamma\n");
+}
+
 TEST_CASE("rename applies to open tabs as one undo record per file") {
   REQUIRE(g_env);
   App app;

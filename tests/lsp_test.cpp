@@ -976,6 +976,27 @@ TEST_CASE("references and rename capabilities and request frames") {
   CHECK(rename_answered);
 }
 
+TEST_CASE("the plain-text position mapping clamps like the document form") {
+  const std::string text = "ab\ncd\xe4\xb8\xad\n\xf0\x9f\x98\x80z\n";
+  using otter::lsp::Position;
+  CHECK(otter::lsp::from_lsp_position(std::string_view(text), Position{0, 0}) ==
+        0);
+  CHECK(otter::lsp::from_lsp_position(std::string_view(text), Position{0, 1}) ==
+        1);
+  CHECK(otter::lsp::from_lsp_position(std::string_view(text), Position{1, 2}) ==
+        5); // past the CJK char: clamped to its end
+  CHECK(otter::lsp::from_lsp_position(std::string_view(text), Position{1, 9}) ==
+        8); // past the line end: clamped to the line's end
+  // The astral emoji is two UTF-16 units; a position inside it clamps.
+  CHECK(otter::lsp::from_lsp_position(std::string_view(text), Position{2, 1}) ==
+        9);
+  CHECK(otter::lsp::from_lsp_position(std::string_view(text), Position{2, 2}) ==
+        13);
+  // Past EOF: the end of the text.
+  CHECK(otter::lsp::from_lsp_position(std::string_view(text), Position{9, 0}) ==
+        text.size());
+}
+
 TEST_CASE("references and workspace-edit response shapes") {
   using otter::lsp::Position;
   auto refs = otter::lsp::parse_references(nlohmann::json::parse(

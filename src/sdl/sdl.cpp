@@ -748,8 +748,8 @@ Result<Text_engine> Text_engine::create(const Renderer &renderer) {
   // fills under a full-screen editor with CJK/emoji fallbacks, and an
   // overflowing atlas adds a second texture — which splits every text draw
   // into one geometry call per atlas. 2048² is still a 16 MiB streaming
-  // texture and comfortably holds the whole working set. Falls back to the
-  // plain constructor when the property is unsupported.
+  // texture. The properties constructor is used only when the packaged
+  // SDL_ttf supports it; the plain constructor is the fallback.
   SDL_PropertiesID props = SDL_CreateProperties();
   if (props != 0) {
     SDL_SetNumberProperty(

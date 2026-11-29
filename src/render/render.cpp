@@ -100,6 +100,11 @@ bool TextRenderer::draw_text(float x, float y, std::string_view text,
       log_.warning(sdl::message(created.error()));
       return false;
     }
+    // Evict BEFORE inserting: eviction may erase an arbitrary entry, and an
+    // iterator taken before it could be the victim (use-after-free).
+    if (draw_cache_.size() >= kDrawCacheEntries ||
+        draw_bytes_ >= kDrawCacheBytes)
+      evict_draw();
     // ~256 B is the per-handle overhead on top of the string itself; the
     // byte cap is an estimate, not an exact TTF allocation.
     const std::size_t bytes = text.size() + 256;
@@ -109,9 +114,6 @@ bool TextRenderer::draw_text(float x, float y, std::string_view text,
              .emplace(std::move(key),
                       Draw_entry{std::move(*created), bytes})
              .first;
-    if (draw_cache_.size() > kDrawCacheEntries ||
-        draw_bytes_ > kDrawCacheBytes)
-      evict_draw();
   }
   // The colour is per draw, not part of the shape: setting it never dirties
   // the text layout, and it keeps one shaped run shared across every syntax

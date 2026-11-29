@@ -13,6 +13,7 @@
 #include "script/rule_bindings.h"
 #include "script/search_bindings.h"
 #include "script/tab_bindings.h"
+#include "script/terminal_bindings.h"
 #include "script/ts_bindings.h"
 #include "script/view_bindings.h"
 #include "script/workspace_bindings.h"
@@ -40,6 +41,7 @@ void ApiBindings::bind_all(LuaState &state) {
   Misc_bindings(engine_, &manifest_).bind_all(lua);
   View_bindings(engine_, &manifest_).bind_all(lua);
   Workspace_bindings(engine_, &manifest_).bind_all(lua);
+  Terminal_bindings(engine_, &manifest_).bind_all(lua);
   Tab_bindings(engine_, &manifest_).bind_all(lua);
   History_bindings(engine_, &manifest_).bind_all(lua);
   Search_bindings(engine_, &manifest_).bind_all(lua);

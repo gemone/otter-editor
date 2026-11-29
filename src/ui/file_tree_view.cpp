@@ -376,8 +376,12 @@ void File_tree_view::list_scroll_down() {
       first_row_ + 1, tree_.visible().size(), viewport_rows_);
 }
 
-bool File_tree_view::on_mouse_press(float local_x, float local_y) {
+bool File_tree_view::on_mouse_press(float local_x, float local_y,
+                                    unsigned clicks, std::uint8_t mods) {
   (void)local_x; // the whole row width is the hit target
+  (void)mods;
+  if (clicks > 1)
+    return false; // the first click already acted
   const auto row = row_under(local_y);
   if (!row)
     return false; // below the last row: keep the selection

@@ -20,7 +20,10 @@ built with C++20 and SDL3.
 
 ## Building
 
-Requires [xmake](https://xmake.io) and a C++23 toolchain.
+Requires [xmake](https://xmake.io) and a C++23 toolchain. The terminal panel
+also needs `cargo`/`rustup` on `PATH`: the `librio` terminal core is built
+from its pinned upstream sources by xmake's package manager on first
+configure (no Zig or checked-in binaries).
 
 ```sh
 xmake f -y && xmake -y        # build

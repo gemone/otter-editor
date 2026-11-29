@@ -122,6 +122,9 @@ otter_test("focus", "ui")
 -- SDL-free ui target (render::Backend is a header-only interface), so this
 -- suite links no SDL/freetype and opens no window.
 otter_test("output_view", "ui")
+-- Terminal core: key/mod/UTF-8 vocabulary plus a gated real-PTY smoke
+-- (OTTER_TERMINAL=1); the default suite never spawns a shell.
+otter_test("terminal", "terminal")
 otter_test("history", "history")
 -- Linear histories: navigation timeline, recency logs and their files.
 otter_test("history_linear", "history")
@@ -255,6 +258,9 @@ headless_app_test("app")
 headless_app_test("tabs")
 headless_app_test("session")
 headless_app_test("lsp_landing")
+-- Terminal panel wiring: the built-in panel, toggle/close lifecycle and
+-- focus handoff. The real-PTY cases are gated by OTTER_TERMINAL=1.
+headless_app_test("terminal_app")
 
 -- tree-sitter grammars + queries ship next to this binary so the dlopen
 -- fallback and highlight loading find them.

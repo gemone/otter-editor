@@ -100,6 +100,14 @@ ThemeDef default_theme() {
       {"icon.image", rgb(86, 182, 194)},
       {"icon.binary", rgb(140, 140, 140)},
       {"icon.unknown", rgb(120, 120, 120)},
+      // Terminal panel (stage 15): the resolved foreground/background/cursor
+      // and the selection wash. A theme that omits them keeps the terminal's
+      // xterm-flavored defaults.
+      {"terminal.foreground", rgb(208, 208, 208)},
+      {"terminal.background", rgb(20, 20, 25)},
+      {"terminal.cursor", rgb(208, 208, 208)},
+      {"terminal.selection", rgba(64, 96, 200, 120)},
+      {"terminal.status", rgb(170, 170, 170)},
   };
   // Diagnostics underline their range (the renderer draws the line when
   // the style asks for it); themes/dark.json carries the same flags.

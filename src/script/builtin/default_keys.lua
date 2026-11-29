@@ -46,7 +46,25 @@ otter.panel.bind("output", {
   ["<esc>"] = "focus_editor",
 })
 
--- -- mx: the echo line speaks the SAME vocabulary as base ------------------
+-- -- terminal (stage 15) ----------------------------------------------------
+-- ONLY host chords are bound here: every other key reaches the shell
+-- through the widget's key encoder (Ctrl-W stays the shell's word-delete;
+-- the design sketch's tab_close row would have been a trap). The wheel and
+-- Shift-Page keys drive the scrollback view.
+otter.panel.bind("terminal", {
+  ["<esc>"] = "focus_editor",
+  ["ctrl-shift-c"] = "terminal_copy",
+  ["ctrl-shift-v"] = "terminal_paste",
+  ["shift-<pgup>"] = "terminal_scroll_page_up",
+  ["shift-<pgdn>"] = "terminal_scroll_page_down",
+  ["<wheel-up>"] = "terminal_scroll_up",
+  ["<wheel-down>"] = "terminal_scroll_down",
+  ["ctrl-<tab>"] = "tab_next",
+  ["ctrl-shift-<tab>"] = "tab_prev",
+  ["<f6>"] = "focus_next_panel",
+  ["shift-<f6>"] = "focus_prev_panel",
+  ["ctrl-`"] = "toggle_terminal_panel",
+})
 otter.state.keys("mx", {
   ["<up>"] = "mx_prev",
   ["<down>"] = "mx_next",

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include "key/key.h"
 #include "ui/layout.h"
 
 namespace otter::render {
@@ -26,7 +27,13 @@ namespace otter::ui {
 
 // Content kinds the C++ side provides. A Lua layout names a kind per panel
 // instance; the instance id is Lua's to choose.
-enum class Widget_kind : std::uint8_t { editor, filetree, output, placeholder };
+enum class Widget_kind : std::uint8_t {
+  editor,
+  filetree,
+  output,
+  placeholder,
+  terminal,
+};
 
 // The Lua-visible name of a widget kind ("" is never returned for a
 // registered panel; the enum is exhaustive). Shared with the script
@@ -41,6 +48,8 @@ inline std::string_view kind_name(Widget_kind kind) {
     return "output";
   case Widget_kind::placeholder:
     return "placeholder";
+  case Widget_kind::terminal:
+    return "terminal";
   }
   return "";
 }
@@ -49,6 +58,15 @@ inline std::string_view kind_name(Widget_kind kind) {
 // Panel owns a Widget: putting it with the container would force a cycle.
 struct Chrome {
   const render::StyleTable *styles = nullptr;
+};
+
+// What a widget did with a key its panel's key layer did not match. Only
+// content that consumes raw input (the terminal) needs this; every other
+// widget leaves the default and the App's usual chain runs.
+enum class Key_result : std::uint8_t {
+  not_consumed,       // fall through to the App's guards and base layer
+  consumed,           // handled; the key's paired text event (if any) dies
+  consumed_with_text, // handled, and the paired text event belongs to us
 };
 
 class Widget {
@@ -63,10 +81,39 @@ public:
   // returns null: its keys belong to the state/mode chain.
   virtual keymap::Keymap *key_layer() { return nullptr; }
 
-  // A left-button press inside the panel's rect, in RECT-LOCAL coordinates.
-  // App focuses the clicked panel first, then routes the press here; the
-  // default ignores it. True means the widget consumed the press.
-  virtual bool on_mouse_press(float /*local_x*/, float /*local_y*/) {
+  // A key the panel layer above did not match. The terminal uses this to
+  // feed its key encoder; everything else declines and the App's guards
+  // (edit chords, wheel, base) keep working exactly as before.
+  virtual Key_result on_key(const key::Key &) { return Key_result::not_consumed; }
+
+  // Committed text while the panel owns the keyboard. The App only routes
+  // text here when wants_text_input() is true; returning false lets the
+  // App drop it exactly as it did before this hook existed.
+  virtual bool on_text_input(std::string_view) { return false; }
+
+  // True when the widget wants SDL text input (IME, composed characters)
+  // while focused. This both turns text_input ON and suppresses a panel's
+  // usual "printable keys die here" rule so the text event can arrive.
+  virtual bool wants_text_input() const { return false; }
+
+  // A left-button press inside the panel's rect, in RECT-LOCAL coordinates,
+  // with the click count (1/2/3) and modifier bits. App focuses the clicked
+  // panel first, then routes the press here; the default ignores it. True
+  // means the widget consumed the press.
+  virtual bool on_mouse_press(float /*local_x*/, float /*local_y*/,
+                              unsigned /*clicks*/, std::uint8_t /*mods*/) {
+    return false;
+  }
+
+  // Pointer motion while the button is held, routed only to the focused
+  // panel's widget (the editor keeps its own drag model). The terminal
+  // extends a selection here; the default declines.
+  virtual bool on_mouse_drag(float /*local_x*/, float /*local_y*/) {
+    return false;
+  }
+
+  // The button release for a press the widget may have captured.
+  virtual bool on_mouse_release(float /*local_x*/, float /*local_y*/) {
     return false;
   }
 

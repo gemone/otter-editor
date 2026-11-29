@@ -81,6 +81,10 @@ class Output_view;
 struct Filetree_row;
 } // namespace otter::ui
 
+namespace otter::terminal {
+class Terminal_view;
+} // namespace otter::terminal
+
 namespace otter::platform {
 class Mapped_file;
 }
@@ -468,6 +472,16 @@ public:
   // Best-effort canonicalization: the raw spelling on any failure (recent
   // history stores and compares with the same contract).
   std::string canon_path_or_same(const std::string &path);
+
+  // -- terminal (stage 15) ---------------------------------------------------
+  // The built-in terminal panel is hidden and LAZILY started: no shell runs
+  // until the first open. These are also the Lua surface
+  // (otter.terminal.open/close/running/send/spawn).
+  bool terminal_open();
+  bool terminal_close();
+  bool terminal_running();
+  bool terminal_send(std::string_view text);
+  bool terminal_spawn(const std::string &shell, const std::string &working_dir);
 
   // -- workspace -----------------------------------------------------------
   // The workspace is the "current directory" every file operation starts
@@ -2146,9 +2160,11 @@ private:
   ui::Panel *editor_container_ = nullptr;
   ui::Panel *file_tree_container_ = nullptr;
   ui::Panel *output_container_ = nullptr;
+  ui::Panel *terminal_container_ = nullptr;
   ui::Editor_view *editor_view_ = nullptr;
   ui::File_tree_view *file_tree_view_ = nullptr;
   ui::Output_view *output_view_ = nullptr;
+  terminal::Terminal_view *terminal_view_ = nullptr;
   // One-shot auto-reveal latch. Output arriving while the log has never been
   // shown reveals it; after that (or after any user toggle) new lines must not
   // undo an explicit hide.

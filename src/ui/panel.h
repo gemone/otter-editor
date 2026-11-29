@@ -33,7 +33,17 @@ public:
   Widget_kind kind() const;
   void render(render::Backend &backend, const Rect &rect, const Chrome &chrome);
   keymap::Keymap *key_layer();
-  bool on_mouse_press(float local_x, float local_y);
+
+  // Keyboard/text/pointer extensions. The App addresses the focused
+  // PANEL, never its content: a widget's raw-input hooks stay private to
+  // the ui layer (the terminal is the only current consumer).
+  Key_result on_key(const key::Key &key);
+  bool on_text_input(std::string_view text);
+  bool wants_text_input() const;
+  bool on_mouse_press(float local_x, float local_y, unsigned clicks,
+                      std::uint8_t mods);
+  bool on_mouse_drag(float local_x, float local_y);
+  bool on_mouse_release(float local_x, float local_y);
   void on_focus_changed(bool focused);
 
   // Visibility is a container concern: the widget hears about the change so

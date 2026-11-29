@@ -34,7 +34,12 @@
     "icon.config": { "fg": "#d19a66" },
     "icon.image": { "fg": "#56b6c2" },
     "icon.binary": { "fg": "#8c8c8c" },
-    "icon.unknown": { "fg": "#787878" }
+    "icon.unknown": { "fg": "#787878" },
+    "terminal.foreground": { "fg": "#d0d0d0" },
+    "terminal.background": { "fg": "#141419" },
+    "terminal.cursor": { "fg": "#d0d0d0" },
+    "terminal.selection": { "fg": "#4060c878" },
+    "terminal.status": { "fg": "#aaaaaa" }
   },
   "captures": {
     "keyword": "keyword",

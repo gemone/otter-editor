@@ -36,7 +36,7 @@ target("app")
     set_kind("static")
     set_languages("c++23")
     otter_asan_policy()
-    add_deps("platform", "log", "editor", "document", "file", "history", "keymap", "sdl", "render", "syntax", "lsp", "ui", "ui_panel")
+    add_deps("platform", "log", "editor", "document", "file", "history", "keymap", "sdl", "render", "syntax", "lsp", "ui", "ui_panel", "terminal")
     add_packages("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono", "ttf-unifont",
                  "ttf-unifont-upper", "lua", "sol2")
     -- app.h includes syntax/syntax.h, which includes <tree_sitter/api.h>:

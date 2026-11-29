@@ -97,8 +97,11 @@ public:
   void list_scroll_down(); // move the viewport one row down
 
   // A press selects the row under the pointer and activates it (single click
-  // per the confirmed design). A press past the last row changes nothing.
-  bool on_mouse_press(float local_x, float local_y) override;
+  // per the confirmed design). A press past the last row changes nothing;
+  // clicks after the first are ignored (a double click must not toggle a
+  // directory twice or re-open a file).
+  bool on_mouse_press(float local_x, float local_y, unsigned clicks,
+                      std::uint8_t mods) override;
 
   // The visible row under a panel-local y: the same window on_mouse_press
   // resolves — min(visible rows, first_row_ + drawn_rows_), so a y over the

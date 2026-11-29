@@ -1289,13 +1289,15 @@ TEST_CASE("view bindings: panel focus, list, kind and visibility round-trip") {
   const std::string path = write_config("view_panel_roundtrip", R"lua(
 -- Registration order IS the focus-cycle order.
 local ids = otter.panel.list()
-assert(#ids == 3)
-assert(ids[1] == "files" and ids[2] == "editor" and ids[3] == "output")
+assert(#ids == 4)
+assert(ids[1] == "files" and ids[2] == "editor" and ids[3] == "output"
+       and ids[4] == "terminal")
 
 assert(otter.panel.focused() == "editor")
 assert(otter.panel.kind("files") == "filetree")
 assert(otter.panel.kind("editor") == "editor")
 assert(otter.panel.kind("output") == "output")
+assert(otter.panel.kind("terminal") == "terminal")
 assert(otter.panel.kind("missing") == "")
 
 -- The sidebar starts hidden: it refuses focus without raising.
@@ -1468,10 +1470,12 @@ TEST_CASE("view bindings: layout.resize changes the split through "
   const std::string path = write_config("view_layout_resize", R"lua(
 assert(otter.layout.show("files") == true)
 local shown = otter.layout.panels()
-assert(#shown == 3)
+assert(#shown == 4)
 assert(shown[1].id == "files")
 assert(shown[1].w == 256)      -- default 1/(1+4) of 1280, integer edges
 assert(shown[2].x == 256)
+assert(shown[4].id == "terminal")
+assert(shown[4].w == 0)        -- hidden: reserves no space
 
 assert(otter.layout.resize("files", 0.5) == true)
 local split = otter.layout.panels()

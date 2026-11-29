@@ -3933,9 +3933,9 @@ TEST_CASE(
   CHECK(output->rect().empty());
 
   // otter.layout.panels() (App::panel_rects) reports every registered panel
-  // in paint order; the hidden output carries an empty rect.
+  // in paint order; the hidden output and terminal carry empty rects.
   const auto rects = app.panel_rects();
-  REQUIRE(rects.size() == 3);
+  REQUIRE(rects.size() == 4);
   CHECK(rects[0].id == "files");
   CHECK(rects[0].rect.x == f.x);
   CHECK(rects[0].rect.w == f.w);
@@ -8947,14 +8947,15 @@ error("boom")
   REQUIRE_FALSE(failed.has_value()); // the fixture died at its LAST line
   CHECK(failed.error().detail.find("boom") != std::string::npos);
 
-  // The default tree is back: row{ files, column{ editor, output } }.
+  // The default tree is back: row{ files, column{ editor, terminal, output } }.
   const otter::ui::Layout_node &root = app.panel_layout();
   CHECK_FALSE(root.is_leaf());
   REQUIRE(root.children().size() == 2);
   CHECK(root.children()[0].panel_id() == "files");
-  REQUIRE(root.children()[1].children().size() == 2);
+  REQUIRE(root.children()[1].children().size() == 3);
   CHECK(root.children()[1].children()[0].panel_id() == "editor");
-  CHECK(root.children()[1].children()[1].panel_id() == "output");
+  CHECK(root.children()[1].children()[1].panel_id() == "terminal");
+  CHECK(root.children()[1].children()[2].panel_id() == "output");
   // The script panel is gone, the files panel is hidden again (the script
   // showed it) and the pre-config focus (the script focused notes) stands.
   CHECK(app.focus_manager().find("notes") == nullptr);
@@ -9177,14 +9178,15 @@ assert(otter.panel.focus("notes"))
 
   CHECK(app.focus_manager().find("notes") == nullptr);
   CHECK(app.created_panels().empty());
-  // The default tree is back: row{ files, column{ editor, output } }.
+  // The default tree is back: row{ files, column{ editor, terminal, output } }.
   const otter::ui::Layout_node &root = app.panel_layout();
   CHECK_FALSE(root.is_leaf());
   REQUIRE(root.children().size() == 2);
   CHECK(root.children()[0].panel_id() == "files");
-  REQUIRE(root.children()[1].children().size() == 2);
+  REQUIRE(root.children()[1].children().size() == 3);
   CHECK(root.children()[1].children()[0].panel_id() == "editor");
-  CHECK(root.children()[1].children()[1].panel_id() == "output");
+  CHECK(root.children()[1].children()[1].panel_id() == "terminal");
+  CHECK(root.children()[1].children()[2].panel_id() == "output");
   // The baseline's visibility and focus stand (the config's hide/focus do
   // not survive a reload, and the test's pre-config hide_files_panel call
   // does not either — the baseline predates it).

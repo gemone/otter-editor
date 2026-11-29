@@ -97,6 +97,7 @@ includes("xmake/targets/log.lua")
 includes("xmake/targets/platform.lua")
 includes("xmake/targets/text.lua")
 includes("xmake/targets/ui.lua")
+includes("xmake/targets/terminal.lua")
 includes("xmake/targets/tests.lua")
 includes("xmake/targets/otter.lua")
 

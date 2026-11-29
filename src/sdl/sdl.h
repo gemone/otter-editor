@@ -81,6 +81,9 @@ enum class Event_type {
   mouse_button,
   mouse_motion,
   mouse_leave,
+  // A cross-thread "drain something" nudge (the terminal's PTY reader).
+  // Carries no payload; the loop only needs to know a redraw is due.
+  wakeup,
   other
 };
 
@@ -147,6 +150,12 @@ struct Event {
 
 // Next translated event, or nullopt when the queue is empty.
 std::optional<Event> poll();
+
+// Wake a sleeping event loop from ANOTHER thread: the terminal's PTY reader
+// calls this after output arrives so the UI thread wakes instead of waiting
+// out the idle timeout. The event carries no data; the caller re-pulls its
+// own state. Safe to call before SDL_Init (returns false).
+bool push_wakeup();
 
 // Block up to `timeout_ms` (0 = forever) for the next event; nullopt on
 // timeout. The idle path of the render loop sleeps here instead of

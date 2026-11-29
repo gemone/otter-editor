@@ -4020,7 +4020,7 @@ TEST_CASE("filetree.render: a mid-pass refresh aborts the pass safely") {
   CHECK(text_at(20.0f) == "");
   // The press window shrank with the paint: the undrawn row resolves to
   // no row (and does not activate the file behind it).
-  CHECK_FALSE(files->on_mouse_press(5.0f, 20.0f));
+  CHECK_FALSE(files->on_mouse_press(5.0f, 20.0f, 1, 0));
 
   // The abort is per-frame: the next pass with a non-mutating handler
   // asks every row again and paints all three.

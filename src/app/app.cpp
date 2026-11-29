@@ -22,6 +22,7 @@
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/script.h"
+#include "terminal/terminal_view.h"
 #include "ui/bind_defaults.h"
 #include "ui/editor_view.h"
 #include "ui/file_tree_view.h"
@@ -181,12 +182,15 @@ std::string popup_confirm_hint(bool default_yes) {
 } // namespace
 
 ui::Layout_node make_default_panel_layout() {
-  // Editor 3 / output 1 inside the main column (75/25 of its height). Built
-  // as a value and weighted so the whole column competes with the sidebar at
-  // 4:1 in the outer row: row{ files(1), column{ editor(3), output(1) }(4) }.
+  // Editor 3 / terminal 1 / output 1 inside the main column. The terminal
+  // and the output log both start hidden, so the initial split is still the
+  // 75/25 editor/output shape; showing the terminal grows the column to
+  // thirds without moving the sidebar's 4:1 share.
   ui::Layout_node column = ui::Layout_node::split(
-      ui::Split_direction::column, {ui::Layout_node::leaf("editor", 3.0f),
-                                    ui::Layout_node::leaf("output", 1.0f)});
+      ui::Split_direction::column,
+      {ui::Layout_node::leaf("editor", 3.0f),
+       ui::Layout_node::leaf("terminal", 1.0f),
+       ui::Layout_node::leaf("output", 1.0f)});
   column.set_weight(4.0f);
   return ui::Layout_node::split(
       ui::Split_direction::row,
@@ -575,6 +579,16 @@ App::App() {
       std::make_unique<ui::Panel>("output", std::move(output_view));
   output_panel->set_visible(false);
   output_container_ = focus_manager_.register_panel(std::move(output_panel));
+  // The terminal panel is built in, hidden, and LAZILY spawned: no shell
+  // runs until the first open. It registers after output so F6's cycle
+  // order is files -> editor -> output -> terminal.
+  auto terminal_view = std::make_unique<terminal::Terminal_view>();
+  terminal_view_ = terminal_view.get();
+  auto terminal_panel =
+      std::make_unique<ui::Panel>("terminal", std::move(terminal_view));
+  terminal_panel->set_visible(false);
+  terminal_container_ =
+      focus_manager_.register_panel(std::move(terminal_panel));
   // Startup focus is the editor, NOT the first visible panel: the sidebar
   // registers first and is visible by default, so first-visible auto-focus
   // would land there. Set it now, after every panel exists and BEFORE the
@@ -861,6 +875,11 @@ bool App::close_blocked(std::size_t index) const {
 }
 
 App::~App() {
+  // Stop the shell BEFORE any other member teardown: librio's IO thread may
+  // still call the wake trampoline, and SDL is already gone by the time the
+  // panel registry (which owns the view) is destroyed.
+  if (terminal_view_ != nullptr)
+    terminal_view_->stop();
   stop_save();
   // Deterministic teardown: the finder's worker must be joined before the
   // members it reads are destroyed (it is independent, but a join here keeps
@@ -4942,6 +4961,10 @@ void App::update_title() {
 
 void App::apply_theme() {
   render::apply_theme(theme_, applied_theme_);
+  // The terminal resolves its foreground/background/cursor/selection from
+  // the same table; the engine is told the palette at (re)creation too.
+  if (terminal_view_ != nullptr)
+    terminal_view_->apply_palette(applied_theme_.styles);
   // (B2) The theme hook: after the style table rebuilt. Null-safe — the
   // constructor's first application has no engine yet, so Lua hears the
   // startup theme through run()'s post-load_all re-application.
@@ -4963,15 +4986,18 @@ void App::sync_text_input() {
   // alphabet. A redirect state with NO text hook is a yes/no popup: it has
   // no field to compose into, and an active IME would otherwise swallow y/n
   // before the keymap saw them. A non-editor panel focus stops input
-  // regardless: its keys are commands, and a printable must never reach the
-  // document.
+  // regardless — UNLESS its widget asks for text (the terminal: composed
+  // characters and IME commits are program input).
+  const bool panel_wants_text =
+      panel_owns_keyboard() && keyboard_panel()->wants_text_input();
   const bool wants_text =
       active == nullptr ||
       active->text_input_policy == keymap::state::Text_input_policy::insert ||
       (active->text_input_policy ==
            keymap::state::Text_input_policy::redirect &&
        active->on_text_input);
-  const bool want = !panel_owns_keyboard() && wants_text;
+  const bool want =
+      panel_wants_text || (!panel_owns_keyboard() && wants_text);
   if (want == text_input_on_)
     return;
   text_input_on_ = want;
@@ -5305,9 +5331,16 @@ void App::draw() {
                             ", Col " + std::to_string(st.cursor_char_col + 1);
     segment(pos, kStatusFg);
     // mode indicator: whatever state is active names itself here — plugin
-    // modes get the badge for free (nothing shows in the pure-Emacs shape)
-    if (const auto *active = states_.active();
-        active != nullptr && !active->display_name.empty()) {
+    // modes get the badge for free (nothing shows in the pure-Emacs shape).
+    // A focused terminal panel names itself TERM: the keyboard is the
+    // program's, not any keymap state's.
+    const bool terminal_focus =
+        focus_manager_.focus() != nullptr &&
+        focus_manager_.focus()->kind() == ui::Widget_kind::terminal;
+    if (terminal_focus) {
+      segment("TERM", kLineNoCurFg);
+    } else if (const auto *active = states_.active();
+               active != nullptr && !active->display_name.empty()) {
       // The gR confirm rides the references state; its surface name is the
       // mode's, not the state's.
       const bool rename_band =
@@ -7948,6 +7981,14 @@ void App::handle_event(const sdl::Event &event) {
     dispatch_key(key::Key{event.key_code, event.key_mods});
     return;
   case sdl::Event_type::text_editing: {
+    // A focused panel that wants text (the terminal) keeps the composition
+    // state so its key events can be suppressed while the IME owns the
+    // keyboard. No composition text is drawn for a panel.
+    if (ui::Panel *owner = keyboard_panel();
+        owner != nullptr && owner->wants_text_input()) {
+      set_preedit(event.text, event.text_start, event.text_length);
+      return;
+    }
     // A focused non-editor panel owns the keyboard: no IME composition is
     // drawn or recorded for it.
     if (panel_owns_keyboard())
@@ -7985,9 +8026,13 @@ void App::handle_event(const sdl::Event &event) {
       return;
     }
     // A focused non-editor panel never inserts: a printable key and its
-    // text die at the panel instead of reaching the document.
-    if (panel_owns_keyboard())
+    // text die at the panel instead of reaching the document. A panel that
+    // wants text (the terminal) receives the commit instead.
+    if (panel_owns_keyboard()) {
+      if (ui::Panel *owner = keyboard_panel())
+        static_cast<void>(owner->on_text_input(event.text));
       return;
+    }
     handle_text_input(event.text);
     return;
   }
@@ -8025,6 +8070,12 @@ void App::handle_event(const sdl::Event &event) {
       // drag's commit point).
       if (event.mouse_button == sdl::Mouse_button::right)
         return;
+      // A focused panel's widget may have captured the press (a terminal
+      // selection drag); the release ends it before the body's drag state is
+      // touched.
+      if (ui::Panel *owner = keyboard_panel())
+        static_cast<void>(owner->on_mouse_release(
+            event.mouse_x - owner->rect().x, event.mouse_y - owner->rect().y));
       // The release is the block drag's commit point; it ends the drag
       // whatever surface the pointer is over (a panel taking the keyboard
       // below must not strand an armed drag). The keymap's <mouse-release>
@@ -8173,12 +8224,13 @@ void App::handle_event(const sdl::Event &event) {
     if (hit != editor_container_) {
       // The focused panel now owns the press: hand it RECT-LOCAL coordinates
       // so it can hit-test its own rows without knowing where it sits. The
-      // file tree selects the row first and activates it (single click).
-      // Only the first click acts: a second click of a double click would
-      // toggle a directory twice (a no-op) or re-run load_file on a file.
-      if (event.mouse_clicks < 2)
-        static_cast<void>(hit->on_mouse_press(event.mouse_x - hit->rect().x,
-                                              event.mouse_y - hit->rect().y));
+      // file tree selects the row first and activates it (single click;
+      // later clicks of a double/triple are its to ignore). The terminal
+      // reads the count to pick character/word/line selection.
+      static_cast<void>(hit->on_mouse_press(event.mouse_x - hit->rect().x,
+                                            event.mouse_y - hit->rect().y,
+                                            event.mouse_clicks,
+                                            event.key_mods));
       return;
     }
     // A press in the editor continues below (tab strip, scrollbars, byte
@@ -8279,10 +8331,14 @@ void App::handle_event(const sdl::Event &event) {
       // extends the selection (the binding is <mouse-drag>) — unless a
       // scrollbar owns the drag, in which case the bar follows instead.
       hover_panel_.reset();
-      // A focused non-editor panel owns the pointer: a body drag would move
-      // a caret the user cannot see (behind the panel).
-      if (panel_owns_keyboard())
+      // A focused non-editor panel owns the pointer: the terminal extends
+      // its own selection; a body drag would move a caret the user cannot
+      // see (behind the panel).
+      if (ui::Panel *owner = keyboard_panel()) {
+        static_cast<void>(owner->on_mouse_drag(event.mouse_x - owner->rect().x,
+                                               event.mouse_y - owner->rect().y));
         return;
+      }
       if (dragging_axis_ != ui::Scroll_axis::none) {
         dispatch_key(key::Key{key::kScrollbarDrag, key::mod_none});
         return;
@@ -8334,12 +8390,68 @@ void App::handle_event(const sdl::Event &event) {
     end_block_drag(true);
     return;
   case sdl::Event_type::window:
+  case sdl::Event_type::wakeup: // a cross-thread nudge: the loop redraws
   case sdl::Event_type::other:
     return;
   }
 }
 
 ui::Output_view &App::output_panel() { return *output_view_; }
+
+// -- terminal ----------------------------------------------------------------
+
+bool App::terminal_open() {
+  if (terminal_container_ == nullptr || terminal_view_ == nullptr)
+    return false;
+  if (!set_panel_visible(terminal_container_->id(), true))
+    return false;
+  focus_manager_.set_focus(terminal_container_->id());
+  if (!terminal_view_->started()) {
+    if (!terminal_view_->start(workspace_root_string())) {
+      if (!terminal_view_->last_error().empty())
+        show_status_notice(terminal_view_->last_error());
+      return false;
+    }
+  }
+  return true;
+}
+
+bool App::terminal_close() {
+  if (terminal_container_ == nullptr || terminal_view_ == nullptr)
+    return false;
+  terminal_view_->stop();
+  return set_panel_visible(terminal_container_->id(), false);
+}
+
+bool App::terminal_running() {
+  return terminal_view_ != nullptr && terminal_view_->running();
+}
+
+bool App::terminal_send(std::string_view text) {
+  if (!terminal_running())
+    return false;
+  terminal_view_->send_text(text);
+  return true;
+}
+
+bool App::terminal_spawn(const std::string &shell,
+                         const std::string &working_dir) {
+  if (terminal_container_ == nullptr || terminal_view_ == nullptr)
+    return false;
+  terminal_view_->stop();
+  terminal_view_->set_shell(shell);
+  if (!set_panel_visible(terminal_container_->id(), true))
+    return false;
+  focus_manager_.set_focus(terminal_container_->id());
+  const std::string cwd =
+      working_dir.empty() ? workspace_root_string() : working_dir;
+  if (!terminal_view_->start(cwd)) {
+    if (!terminal_view_->last_error().empty())
+      show_status_notice(terminal_view_->last_error());
+    return false;
+  }
+  return true;
+}
 
 void App::append_output(std::string line) {
   if (output_view_ == nullptr)
@@ -8476,7 +8588,9 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
   if (id.empty() || focus_manager_.find(id) != nullptr)
     return false; // bad id or already taken
   std::unique_ptr<ui::Widget> content;
-  if (kind == "editor") {
+  if (kind == "terminal") {
+    return false; // singleton: the built-in panel carries the App wiring
+  } else if (kind == "editor") {
     return false; // singleton: the editor panel carries the App's document
   } else if (kind == "output") {
     // singleton: the output sink appends into the one built-in view
@@ -9043,6 +9157,58 @@ void App::setup_keymap() {
               "list", [this] {
                 if (output_view_ != nullptr)
                   output_view_->scroll_to_bottom();
+              });
+  // -- terminal ---------------------------------------------------------------
+  // Lifecycle commands are "panel" (a focus move must not pull the editor
+  // caret); view actions are "list" for the same reason. The panel key
+  // layer binds the same names from builtin/default_keys.lua, so every one
+  // is overridable.
+  add_command("toggle_terminal_panel", "Show or hide the terminal panel",
+              "panel", [this] {
+                if (terminal_container_ == nullptr)
+                  return;
+                if (terminal_container_->visible())
+                  set_panel_visible(terminal_container_->id(), false);
+                else
+                  static_cast<void>(terminal_open());
+              });
+  add_command("terminal_open", "Open, focus and start the terminal", "panel",
+              [this] { static_cast<void>(terminal_open()); });
+  add_command("terminal_close", "Terminate the shell and hide the terminal",
+              "panel", [this] { static_cast<void>(terminal_close()); });
+  add_command("terminal_restart", "Restart the terminal's shell", "panel",
+              [this] {
+                if (terminal_view_ != nullptr)
+                  static_cast<void>(terminal_view_->restart());
+              });
+  add_command("terminal_copy", "Copy the terminal selection", "list", [this] {
+    if (terminal_view_ != nullptr)
+      terminal_view_->copy_selection();
+  });
+  add_command("terminal_paste", "Paste the clipboard into the terminal",
+              "list", [this] {
+                if (terminal_view_ != nullptr)
+                  terminal_view_->paste_clipboard();
+              });
+  add_command("terminal_scroll_up", "Scroll the terminal view up", "list",
+              [this] {
+                if (terminal_view_ != nullptr)
+                  terminal_view_->scroll_lines(3);
+              });
+  add_command("terminal_scroll_down", "Scroll the terminal view down", "list",
+              [this] {
+                if (terminal_view_ != nullptr)
+                  terminal_view_->scroll_lines(-3);
+              });
+  add_command("terminal_scroll_page_up", "Scroll the terminal view a page up",
+              "list", [this] {
+                if (terminal_view_ != nullptr)
+                  terminal_view_->scroll_page(1);
+              });
+  add_command("terminal_scroll_page_down",
+              "Scroll the terminal view a page down", "list", [this] {
+                if (terminal_view_ != nullptr)
+                  terminal_view_->scroll_page(-1);
               });
   add_command("scroll_line_up", "Scroll the view up one line", "view",
               [this] { editor_view_->scroll_rows(-1); });
@@ -9876,6 +10042,8 @@ void App::setup_keymap() {
       file_tree_view_->bind_default_keys(commands_);
     if (output_view_ != nullptr)
       output_view_->bind_default_keys(commands_);
+    if (terminal_view_ != nullptr)
+      terminal_view_->bind_default_keys(commands_);
   }
 
   // the wheel pagers by id: no per-tick name lookups
@@ -10301,6 +10469,23 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     if (keymap::Keymap *layer = owner->key_layer()) {
       if (feed_layer(k, *layer, {}, {}, owner->id()))
         return;
+    }
+    // The widget's raw-input hook (the terminal's key encoder) runs after
+    // its layer and before every fallback: only explicitly bound rows are
+    // host commands; everything else belongs to the program.
+    if (owner->wants_text_input() && !preedit_.empty())
+      return; // an input method owns the keyboard: no raw key escapes
+    switch (owner->on_key(k)) {
+    case ui::Key_result::consumed:
+      // The key's paired text event (if any) dies with it.
+      arm_swallow(k);
+      return;
+    case ui::Key_result::consumed_with_text:
+      // The widget waits for the character the platform produced.
+      swallow_next_text_ = false;
+      return;
+    case ui::Key_result::not_consumed:
+      break;
     }
     // Base binds the wheel to the body's scroll commands; a focused panel
     // must never scroll the editor behind it, so an unbound wheel notch dies

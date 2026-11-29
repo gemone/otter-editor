@@ -67,6 +67,9 @@ otter.keymap.bind("ctrl-shift-b", "toggle_files_panel")
 -- Ctrl-O stays Emacs' open-line slot; the output toggle takes the shift
 -- chord (files keeps Ctrl-Shift-B).
 otter.keymap.bind("ctrl-shift-o", "toggle_output_panel")
+-- Ctrl-` is the terminal toggle (the VS Code chord; it collides with no
+-- Emacs binding the base owns).
+otter.keymap.bind("ctrl-`", "toggle_terminal_panel")
 otter.keymap.bind("ctrl-n", "move_line_down")
 otter.keymap.bind("ctrl-p", "move_line_up")
 -- Ctrl-P stays Emacs move_line_up (like Ctrl-B); the fuzzy file finder

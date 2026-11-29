@@ -378,6 +378,32 @@ function otter.workspace.set_root(dir) end
 ---@return boolean
 function otter.workspace.switch() end
 
+-- otter.terminal: the built-in terminal panel. The shell starts lazily on
+-- the first open; hiding the panel keeps the process running.
+---Show and focus the terminal, starting the shell when it is not running.
+---@return boolean
+function otter.terminal.open() end
+
+---Terminate the shell and hide the panel.
+---@return boolean
+function otter.terminal.close() end
+
+---Whether the shell process is running.
+---@return boolean
+function otter.terminal.running() end
+
+---Write `text` to the shell verbatim (no newline is added).
+---@param text string
+---@return boolean
+function otter.terminal.send(text) end
+
+---Restart the terminal with `shell` (empty = platform default) in `dir`
+---(empty = the workspace root).
+---@param shell string
+---@param dir string?
+---@return boolean
+function otter.terminal.spawn(shell, dir) end
+
 -- otter.tab: the open-buffer tab list. Indices are 0-based everywhere
 -- (they are the App indices switch_to takes), while the caret fields in
 -- the info rows are 1-based like the status bar. Misuse keeps the

@@ -16,3 +16,6 @@ gcm.cache/
 
 # script(1) terminal recording files
 typescript
+
+# Debug lane
+build-dbg/

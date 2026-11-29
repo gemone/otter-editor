@@ -17,19 +17,20 @@ namespace otter::terminal {
 
 namespace {
 
-// xterm's 16 ANSI colors, the terminal default when a theme names nothing.
+// The terminal default when a theme names nothing. The background matches
+// the editor's clear color so the panel reads as the same surface.
 Palette default_palette() {
   constexpr std::uint8_t kAnsi[16][3] = {
-      {0, 0, 0},       {205, 0, 0},     {0, 205, 0},     {205, 205, 0},
-      {0, 0, 238},     {205, 0, 205},   {0, 205, 205},   {229, 229, 229},
-      {127, 127, 127}, {255, 0, 0},     {0, 255, 0},     {255, 255, 0},
-      {92, 92, 255},   {255, 0, 255},   {0, 255, 255},   {255, 255, 255},
+      {92, 110, 125},  {224, 108, 117}, {152, 195, 121}, {229, 192, 123},
+      {97, 175, 239},  {198, 120, 221}, {86, 182, 194},  {208, 208, 208},
+      {120, 120, 120}, {245, 140, 148}, {183, 219, 158}, {244, 214, 161},
+      {140, 199, 245}, {220, 160, 235}, {130, 208, 216}, {255, 255, 255},
   };
   Palette palette;
   for (int i = 0; i < 16; ++i)
     palette.ansi[i] = {kAnsi[i][0], kAnsi[i][1], kAnsi[i][2], true};
   palette.foreground = {208, 208, 208, true};
-  palette.background = {20, 20, 25, true};
+  palette.background = {30, 30, 30, true};
   palette.cursor = {208, 208, 208, true};
   return palette;
 }
@@ -66,6 +67,10 @@ constexpr ui::Binding kTerminalBindings[] = {
     {"<esc>", "focus_editor"},
     {"ctrl-shift-c", "terminal_copy"},
     {"ctrl-shift-v", "terminal_paste"},
+    // The ONLY way to terminate the shell from the keyboard: the toggle and
+    // Esc both leave it running (a closed panel that keeps its long build
+    // alive is the sane default; killing it must be explicit).
+    {"ctrl-shift-w", "terminal_close"},
     {"shift-<pgup>", "terminal_scroll_page_up"},
     {"shift-<pgdn>", "terminal_scroll_page_down"},
     {"<wheel-up>", "terminal_scroll_up"},
@@ -75,6 +80,9 @@ constexpr ui::Binding kTerminalBindings[] = {
     {"<f6>", "focus_next_panel"},
     {"shift-<f6>", "focus_prev_panel"},
     {"ctrl-`", "toggle_terminal_panel"},
+    // Ctrl-\ as the alternate spelling (the user's C-\ report): layouts that
+    // do not deliver the grave keycode still toggle.
+    {"ctrl-\\", "toggle_terminal_panel"},
 };
 
 } // namespace
@@ -93,12 +101,7 @@ Terminal_view::~Terminal_view() {
 void Terminal_view::ensure_engine() {
   if (engine_)
     return;
-  engine_ = Engine::create([flag = wake_enabled_] {
-    // librio's PTY IO thread: only schedule a UI wakeup. A hidden terminal's
-    // output must not spin the event loop, so the panel gates the push.
-    if (flag->load(std::memory_order_relaxed))
-      sdl::push_wakeup();
-  });
+  engine_ = Engine::create();
   if (engine_)
     engine_->set_palette(palette_);
 }
@@ -162,21 +165,11 @@ bool Terminal_view::running() {
 // -- input -------------------------------------------------------------------
 
 ui::Key_result Terminal_view::on_key(const otter::key::Key &key) {
-  if (!surface_) {
-    if (key.code == otter::key::kRet) {
-      restart();
-      return ui::Key_result::consumed;
-    }
+  if (!surface_)
     return ui::Key_result::not_consumed;
-  }
   poll_close();
-  if (exited_) {
-    if (key.code == otter::key::kRet) {
-      restart();
-      return ui::Key_result::consumed;
-    }
+  if (exited_)
     return ui::Key_result::not_consumed;
-  }
   if (otter::key::is_modifier_key(key.code))
     return ui::Key_result::not_consumed;
   surface_->selection_clear();
@@ -207,11 +200,24 @@ void Terminal_view::on_focus_changed(bool focused) {
 }
 
 void Terminal_view::on_visibility_changed(bool visible) {
-  wake_enabled_->store(visible, std::memory_order_relaxed);
+  visible_ = visible;
   if (visible && surface_) {
+    // Pull whatever accumulated while hidden; the App's visibility event
+    // already schedules this frame's draw.
     surface_->update();
-    sdl::push_wakeup();
+    static_cast<void>(engine_ && engine_->take_wake());
   }
+}
+
+bool Terminal_view::take_wake() {
+  return engine_ != nullptr && engine_->take_wake();
+}
+
+bool Terminal_view::take_exit() {
+  if (!surface_)
+    return false;
+  poll_close();
+  return exited_;
 }
 
 // -- pointer -----------------------------------------------------------------
@@ -350,17 +356,38 @@ void Terminal_view::bind_default_keys(const command::CommandRegistry &commands) 
 }
 
 void Terminal_view::apply_palette(const render::StyleTable &styles) {
-  palette_ = default_palette();
-  const auto set = [&](std::string_view name, Cell_color &out) {
-    const std::uint32_t id = styles.find(name);
-    if (id == render::StyleTable::kDefaultStyleId)
-      return;
-    const render::Style &style = styles.get(id);
-    out = {style.r, style.g, style.b, true};
+  const Palette fallback = default_palette();
+  palette_ = fallback;
+  const auto cell_of = [&](std::string_view name, const Cell_color &alternate) {
+    const render::Color color =
+        ui::resolve_color(&styles, name, {alternate.r, alternate.g,
+                                          alternate.b, 255});
+    return Cell_color{color.r, color.g, color.b, true};
   };
-  set("terminal.foreground", palette_.foreground);
-  set("terminal.background", palette_.background);
-  set("terminal.cursor", palette_.cursor);
+  // ANSI 0-7 take the EDITOR's syntax palette, so ls --color, git diff and
+  // prompt themes read like the surrounding code; 8-15 are their lightened
+  // variants (bright black is the line-number grey). This is the whole
+  // point of the theme hook: the terminal must not look like a different
+  // application.
+  palette_.ansi[0] = cell_of("comment", fallback.ansi[0]);
+  palette_.ansi[1] = cell_of("diag.error", fallback.ansi[1]);
+  palette_.ansi[2] = cell_of("string", fallback.ansi[2]);
+  palette_.ansi[3] = cell_of("type", fallback.ansi[3]);
+  palette_.ansi[4] = cell_of("function", fallback.ansi[4]);
+  palette_.ansi[5] = cell_of("keyword", fallback.ansi[5]);
+  palette_.ansi[6] = cell_of("operator", fallback.ansi[6]);
+  palette_.ansi[7] = cell_of("default", fallback.ansi[7]);
+  palette_.ansi[8] = cell_of("line.number", fallback.ansi[8]);
+  for (int i = 1; i <= 6; ++i) {
+    const Cell_color &base = palette_.ansi[i];
+    const render::Color bright =
+        lighten({base.r, base.g, base.b, 255});
+    palette_.ansi[8 + i] = {bright.r, bright.g, bright.b, true};
+  }
+  palette_.ansi[15] = {255, 255, 255, true};
+  palette_.foreground = palette_.ansi[7];
+  palette_.background = cell_of("terminal.background", fallback.background);
+  palette_.cursor = cell_of("terminal.cursor", palette_.foreground);
   selection_color_ =
       ui::resolve_color(&styles, "terminal.selection", selection_color_);
   status_color_ = ui::resolve_color(&styles, "terminal.status", status_color_);
@@ -373,7 +400,7 @@ void Terminal_view::apply_palette(const render::StyleTable &styles) {
 void Terminal_view::render(render::Backend &backend, const ui::Rect &rect,
                            const ui::Chrome &chrome) {
   const render::Color bg_default =
-      solid(palette_.background, {20, 20, 25, 255});
+      solid(palette_.background, {30, 30, 30, 255});
   const render::Color fg_default =
       solid(palette_.foreground, {208, 208, 208, 255});
   const render::Color selection_color = ui::resolve_color(
@@ -442,6 +469,23 @@ void Terminal_view::render(render::Backend &backend, const ui::Rect &rect,
     return true;
   };
 
+  // Text runs are batched per colour: a full-screen cell-by-cell draw_text
+  // was thousands of TTF text objects per frame (the "terminal feels
+  // laggy" cost), while monospace rows need one call per colour run. The
+  // run starts at the cell where its colour began and includes spaces, so
+  // the grid stays aligned.
+  std::string run;
+  run.reserve(static_cast<std::size_t>(columns) * 4 + 16);
+  render::Color run_fg{};
+  float run_x = rect.x;
+  bool run_visible = false;
+  const auto flush_run = [&](float y) {
+    if (!run.empty() && run_visible)
+      backend.draw_text(run_x, y, run, run_fg);
+    run.clear();
+    run_visible = false;
+  };
+
   for (int line = 0; line < lines; ++line) {
     const float y = rect.y + static_cast<float>(line) * line_h_;
     float x = rect.x;
@@ -461,13 +505,38 @@ void Terminal_view::render(render::Backend &backend, const ui::Rect &rect,
         bg = selection_color;
       if (is_selected || !same(bg, bg_default))
         backend.draw_rect(x, y, cell_w_, line_h_, bg);
-      const bool empty = cell.codepoint == 0 || cell.codepoint == ' ';
-      if ((cell.style & kStyleHidden) == 0 &&
-          (!empty || (cell.style & kCellHasCluster) != 0)) {
-        const std::string text = cell_text(static_cast<std::uint16_t>(line),
-                                           static_cast<std::uint16_t>(col));
-        if (text != " ")
-          backend.draw_text(x, y, text, fg);
+      if ((cell.style & kStyleHidden) != 0) {
+        flush_run(y);
+      } else {
+        if (run.empty() || !same(fg, run_fg)) {
+          flush_run(y);
+          run_fg = fg;
+          run_x = x;
+        }
+        if ((cell.style & kCellHasCluster) != 0) {
+          std::uint32_t codepoints[16];
+          const std::size_t count = std::min<std::size_t>(
+              surface_->cell_codepoints(static_cast<std::uint16_t>(line),
+                                        static_cast<std::uint16_t>(col),
+                                        codepoints, 16),
+              16);
+          for (std::size_t i = 0; i < count; ++i) {
+            char bytes[4];
+            const std::size_t n = encode_utf8(codepoints[i], bytes);
+            run.append(bytes, n);
+            if (codepoints[i] != ' ')
+              run_visible = true;
+          }
+        } else if (cell.codepoint != 0) {
+          // A wide glyph's continuation cell carries codepoint 0: the
+          // glyph already covers that column, so append nothing (the run's
+          // natural advance lands the next character correctly).
+          char bytes[4];
+          const std::size_t n = encode_utf8(cell.codepoint, bytes);
+          run.append(bytes, n);
+          if (cell.codepoint != ' ')
+            run_visible = true;
+        }
       }
       if ((cell.style & kStyleUnderline) != 0)
         backend.draw_rect(x, y + line_h_ - 1.0f, cell_w_, 1.0f, fg);
@@ -475,6 +544,7 @@ void Terminal_view::render(render::Backend &backend, const ui::Rect &rect,
         backend.draw_rect(x, y + line_h_ * 0.5f, cell_w_, 1.0f, fg);
       x += cell_w_;
     }
+    flush_run(y);
   }
 
   // Cursor: only while the view is not scrolled into history (librio
@@ -510,14 +580,6 @@ void Terminal_view::render(render::Backend &backend, const ui::Rect &rect,
     backend.draw_text(x, rect.y + 2.0f, tag, status_color);
   }
 
-  if (exited_) {
-    const char *hint = "process exited — Enter restarts";
-    const float width = backend.measure_text(hint) + 12.0f;
-    const float y = rect.y + rect.h - line_h_;
-    backend.draw_rect(rect.x, y, std::min(width, rect.w), line_h_,
-                      bg_default);
-    backend.draw_text(rect.x + 6.0f, y, hint, status_color);
-  }
   surface_->reset_dirty();
 }
 

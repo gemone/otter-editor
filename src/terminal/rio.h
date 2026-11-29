@@ -16,7 +16,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -172,18 +171,17 @@ class Surface;
 // reuses it.
 class Engine {
 public:
-  // `wake` runs on librio's IO thread when output arrived; it must only
-  // schedule a UI wakeup (the App pushes an SDL user event). One-shot:
-  // repeated callbacks coalesce until take_wake() runs.
-  static std::unique_ptr<Engine> create(std::function<void()> wake);
+  // The wakeup callback only sets a pending flag; the UI thread polls it
+  // with take_wake() on its own cadence (the App caps its wait while a
+  // visible terminal runs). No cross-thread SDL event is pushed.
+  static std::unique_ptr<Engine> create();
   ~Engine();
 
   Engine(const Engine &) = delete;
   Engine &operator=(const Engine &) = delete;
 
   // True exactly once per burst of IO-thread activity.
-  [[nodiscard]] bool take_wake();
-  // The id of a surface whose child closed since the last call (0 = none).
+  [[nodiscard]] bool take_wake();  // The id of a surface whose child closed since the last call (0 = none).
   [[nodiscard]] std::uint32_t take_closed();
 
   // Process-wide palette used to resolve named/indexed cell colors.

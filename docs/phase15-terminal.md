@@ -16,7 +16,9 @@
   光标键或鼠标报告。
 - 选区与剪贴板：拖拽按字符、双击选词、三击选行；`ctrl-shift-c` 复制、
   `ctrl-shift-v` 粘贴（bracketed paste 由 librio 处理）。
-- 进程退出提示 + `Enter` 重启；`otter.terminal.*` 与默认键位。
+- 进程退出：shell 正常退出（`Ctrl-D`、`exit`、崩溃）时**直接关闭面板**并把焦点交回
+  编辑器，不再显示"process exited — Enter restarts"；下次 `Ctrl-\`` 重新拉起新 shell。
+  `M-x terminal_restart` 仍可原地重启。
 
 不做（阶段 16）：终端内搜索、程序鼠标上报、主题/字体自定义、多终端、超链接。
 
@@ -67,25 +69,32 @@ style bit、光标形状、键 tag 用 `static_assert` 钉住 librio 的常量�
   `on_text_input`；`text_editing` 对想要文本的面板保留 preedit 状态（用于
   抑制组合期间的原始键），但不绘制组合串。
 - `sync_text_input`：`wants_text_input()` 的面板同样打开 SDL 文本输入（IME）。
-- 唤醒：librio 的 IO 线程回调只置原子并调 `sdl::push_wakeup()`（新增的
-  `SDL_RegisterEvents` 用户事件）；隐藏时由面板的可见标志拦截，避免后台输出
-  唤醒 UI。`App` 的 wait 超时保持 250ms，输出延迟由唤醒事件压到一帧。
+- 唤醒：librio 的 IO 线程只置一个原子标志（不碰 SDL/App）；面板可见时 App 的
+  wait 上限压到 **16ms** 并在每轮 `take_wake()`，隐藏时完全不轮询（显示时补一次
+  update）。这样输出延迟 ≤ 一帧、重绘频率封顶 ~60fps，不会"每个 PTY chunk 一次
+  全窗重绘"。
+- 文本绘制按**颜色分段批量**：一行通常 1–5 次 `draw_text`（之前逐格一次，
+  80×24 可达上千次 TTF 文本对象，是终端卡顿的主因）；空白/默认背景格并入
+  分段字符串保持等宽对齐。
 - 布局：`make_default_panel_layout` 变
   `row{ files, column{ editor(3), terminal(1), output(1) } }`；terminal 与
   output 默认隐藏，隐藏叶不占空间。会话只持久化 tab，不受影响。
 - 面板键层（Lua `default_keys.lua` + C++ 孪生）：`<esc>`、`ctrl-shift-c/v`、
-  `shift-<pgup>/<pgdn>`、滚轮、`ctrl-<tab>`/`ctrl-shift-<tab>`、`<f6>`/
-  `shift-<f6>`、`ctrl-`` 切换。**其余键全部进入 shell**：Ctrl-W 保留
-  字删除（设计稿的 `tab_close` 行是陷阱，未采用）。
+  `ctrl-shift-w`（终止 shell + 隐藏）、`shift-<pgup>/<pgdn>`、滚轮、
+  `ctrl-<tab>`/`ctrl-shift-<tab>`、`<f6>`/`shift-<f6>`、`ctrl-`` 与 `ctrl-\`
+  两个切换拼写。**其余键全部进入 shell**：Ctrl-W 保留字删除（设计稿的
+  `tab_close` 行是陷阱，未采用）。
 - 状态栏：终端聚焦时显示 `TERM` 段。
 
 ## 5. 渲染与颜色
 
 - 后端只有实色 `draw_text`，没有字体样式：粗体用提亮、dim 用压暗、下划线/
   删除线用 1px 实线、反显交换 fg/bg；斜体不合成（等宽字体无 italic face）。
-- 调色板：xterm 16 色 + 主题覆盖 `terminal.foreground/background/cursor/
-  selection/status`（`default_theme` 与 `dark.json` 可省略，省略即内置值）。
-  `rio_set_colors` 是进程级，引擎创建/主题应用时各设一次。
+- 调色板：ANSI 0–7 直接映射**编辑器的语法色**（comment / diag.error / string /
+  type / function / keyword / operator / default），8–15 为提亮版（bright
+  black = 行号灰）；背景 = 编辑器清屏色 `#1e1e1e`，光标/选区走主题
+  `terminal.cursor/selection`。`rio_set_colors` 是进程级，引擎创建/主题应用时
+  各设一次。这样 `ls --color`、git diff、提示符与代码着色同一套视觉。
 - 回看时右上角显示 `[+N]`；光标按 DECSCUSR 形状绘制，滚动历史中隐藏。
 - 进程退出：最后屏保留，底部提示 `process exited — Enter restarts`。
 
@@ -107,7 +116,7 @@ copy/paste/scroll_up/down/page_up/page_down`，均可重绑。
 - `tests/terminal_test.cpp`：键/mod/UTF-8 映射（默认跑）；真实 PTY 冒烟
   （`OTTER_TERMINAL=1`，librio spawn `/bin/sh`/`cmd.exe` 后读回 `hello`）。
 - `tests/terminal_app_test.cpp`：内置面板存在且隐藏（默认跑）；open/close/
-  toggle 生命周期与焦点（`OTTER_TERMINAL=1`）。
+  toggle 生命周期、焦点、`Ctrl-\`` 切换、shell 退出自动关面板（`OTTER_TERMINAL=1`）。
 - `otter.lua` 类型面由 manifest 生成（`xmake gen-lua-types`）。
 - 三平台全量测试 + 两个 gated 套件在三个车道各跑一次。
 

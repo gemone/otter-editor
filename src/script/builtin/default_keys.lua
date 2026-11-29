@@ -55,6 +55,9 @@ otter.panel.bind("terminal", {
   ["<esc>"] = "focus_editor",
   ["ctrl-shift-c"] = "terminal_copy",
   ["ctrl-shift-v"] = "terminal_paste",
+  -- The explicit "kill the shell" chord: the toggle and Esc keep the
+  -- process alive, this one terminates it.
+  ["ctrl-shift-w"] = "terminal_close",
   ["shift-<pgup>"] = "terminal_scroll_page_up",
   ["shift-<pgdn>"] = "terminal_scroll_page_down",
   ["<wheel-up>"] = "terminal_scroll_up",
@@ -64,6 +67,7 @@ otter.panel.bind("terminal", {
   ["<f6>"] = "focus_next_panel",
   ["shift-<f6>"] = "focus_prev_panel",
   ["ctrl-`"] = "toggle_terminal_panel",
+  ["ctrl-\\"] = "toggle_terminal_panel",
 })
 otter.state.keys("mx", {
   ["<up>"] = "mx_prev",

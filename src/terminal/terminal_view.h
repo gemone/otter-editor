@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -81,6 +80,18 @@ public:
   void clear_selection();
   [[nodiscard]] std::string selection_text() const;
 
+  // The App's poll hook: true when new output (or an exit) arrived since the
+  // last call, and true while a visible surface should be polled at the
+  // fast cadence. A hidden terminal is never polled — its VT state buffers
+  // and the show path pulls once.
+  [[nodiscard]] bool take_wake();
+  // True once when the shell exited (Ctrl-D, `exit`, a crash). The App
+  // closes the panel in response — a dead terminal is not a modal prompt.
+  [[nodiscard]] bool take_exit();
+  [[nodiscard]] bool needs_poll() const {
+    return surface_ != nullptr && !exited_ && visible_;
+  }
+
   // Process-wide palette (theme foreground/background/cursor/selection).
   void apply_palette(const render::StyleTable &styles);
 
@@ -99,10 +110,7 @@ private:
   keymap::Keymap keymap_;
 
   // Destruction order: the surface (which references the engine) dies
-  // before the engine. The visible flag is shared with the engine's wake
-  // callback so a hidden terminal's output does not wake the UI loop.
-  std::shared_ptr<std::atomic<bool>> wake_enabled_ =
-      std::make_shared<std::atomic<bool>>(false);
+  // before the engine.
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<Surface> surface_;
 
@@ -112,6 +120,7 @@ private:
   bool exited_ = false;
   bool dragging_ = false;
   bool focused_ = false;
+  bool visible_ = false;
 
   // Geometry from the last render pass; the pointer and the resize logic
   // read the same numbers the cells were laid out with.

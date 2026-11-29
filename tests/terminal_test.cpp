@@ -74,7 +74,7 @@ TEST_CASE("a real PTY child renders its output") {
     MESSAGE("skipped: set OTTER_TERMINAL=1 to run the PTY smoke test");
     return;
   }
-  auto engine = Engine::create([] {});
+  auto engine = Engine::create();
   REQUIRE(engine != nullptr);
   REQUIRE(engine->valid());
 

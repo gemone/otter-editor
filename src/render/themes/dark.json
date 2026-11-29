@@ -36,7 +36,7 @@
     "icon.binary": { "fg": "#8c8c8c" },
     "icon.unknown": { "fg": "#787878" },
     "terminal.foreground": { "fg": "#d0d0d0" },
-    "terminal.background": { "fg": "#141419" },
+    "terminal.background": { "fg": "#1e1e1e" },
     "terminal.cursor": { "fg": "#d0d0d0" },
     "terminal.selection": { "fg": "#4060c878" },
     "terminal.status": { "fg": "#aaaaaa" }

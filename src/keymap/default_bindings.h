@@ -85,7 +85,10 @@ inline constexpr Default_binding k_default_bindings[] = {
     // chord (files keeps Ctrl-Shift-B).
     {"base", "ctrl-shift-o", "toggle_output_panel"},
     // The terminal toggle uses the VS Code chord; no Emacs binding owns it.
+    // Ctrl-\ is the second spelling (layouts that do not deliver the grave
+    // keycode still toggle).
     {"base", "ctrl-`", "toggle_terminal_panel"},
+    {"base", "ctrl-\\", "toggle_terminal_panel"},
     {"base", "ctrl-n", "move_line_down"},
     {"base", "ctrl-p", "move_line_up"},
     // Ctrl-P stays Emacs move_line_up (same reasoning as Ctrl-B below): the

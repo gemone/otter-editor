@@ -6,7 +6,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 
 #include "app/app.h"
 #include "app_helper.h"
@@ -42,6 +44,46 @@ TEST_CASE("open starts and focuses the shell; close terminates it") {
   CHECK(app.terminal_close());
   CHECK_FALSE(app.terminal_running());
   CHECK_FALSE(app.focus_manager().find("terminal")->visible());
+}
+
+TEST_CASE("ctrl-backtick toggles the terminal from the editor") {
+  if (std::getenv("OTTER_TERMINAL") == nullptr) {
+    MESSAGE("skipped: set OTTER_TERMINAL=1 to run the terminal wiring test");
+    return;
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  // The US-layout chord: SDL reports the grave keycode (0x60) + ctrl.
+  otter::sdl::push_raw_key('`', /*shift=*/false, /*ctrl=*/true);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  auto *panel = app.focus_manager().find("terminal");
+  REQUIRE(panel != nullptr);
+  CHECK(panel->visible());
+  CHECK(app.terminal_running());
+}
+
+TEST_CASE("a shell that exits closes the terminal panel") {
+  if (std::getenv("OTTER_TERMINAL") == nullptr) {
+    MESSAGE("skipped: set OTTER_TERMINAL=1 to run the terminal wiring test");
+    return;
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  std::thread driver([] {
+    otter::sdl::push_raw_key('`', /*shift=*/false, /*ctrl=*/true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    // Typed into the focused terminal: the shell's own exit command.
+    otter::sdl::push_text_input("exit\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    otter::sdl::push_quit();
+  });
+  REQUIRE(app.run() == 0);
+  driver.join();
+  auto *panel = app.focus_manager().find("terminal");
+  REQUIRE(panel != nullptr);
+  CHECK_FALSE(panel->visible());
+  CHECK_FALSE(app.terminal_running());
 }
 
 TEST_CASE("the toggle keeps a hidden shell running") {

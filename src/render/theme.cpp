@@ -104,7 +104,7 @@ ThemeDef default_theme() {
       // and the selection wash. A theme that omits them keeps the terminal's
       // xterm-flavored defaults.
       {"terminal.foreground", rgb(208, 208, 208)},
-      {"terminal.background", rgb(20, 20, 25)},
+      {"terminal.background", rgb(30, 30, 30)},
       {"terminal.cursor", rgb(208, 208, 208)},
       {"terminal.selection", rgba(64, 96, 200, 120)},
       {"terminal.status", rgb(170, 170, 170)},

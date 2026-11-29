@@ -1055,6 +1055,11 @@ int App::run() {
                                           std::clamp<long long>(left, 1, 250)));
         }
       }
+      // While the terminal is visible, poll it at the redraw cadence: its
+      // IO thread only sets a flag, so this timeout is what turns PTY output
+      // into a frame (<= ~16 ms latency, never one redraw per chunk).
+      if (terminal_view_ != nullptr && terminal_view_->needs_poll())
+        wait_ms = std::min(wait_ms, 16u);
       waiting = sdl::wait(wait_ms);
       if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
         static auto last_report = std::chrono::steady_clock::now();
@@ -1111,6 +1116,18 @@ int App::run() {
       }
       if (!quit_requested_ && service_timers())
         dirty = true;
+      // The terminal's IO thread only flags output; sample it here so a
+      // poll timeout still paints the frame it was armed for.
+      if (!quit_requested_ && terminal_view_ != nullptr &&
+          terminal_view_->take_wake())
+        dirty = true;
+      // A shell that exited (Ctrl-D, `exit`) closes its panel: no dead
+      // terminal and no restart prompt. The next open starts a new one.
+      if (!quit_requested_ && terminal_view_ != nullptr &&
+          terminal_view_->take_exit()) {
+        static_cast<void>(terminal_close());
+        dirty = true;
+      }
       // One idle iteration: queue work runs only when no event was waiting
       // (so the user's input never sits behind a paste slice), then the bulk
       // jobs are sampled every iteration so a completion toast cannot miss
@@ -1263,6 +1280,12 @@ void App::pump_frame_for_test() {
   // when nothing marks the frame dirty — the session-save side effect
   // must not be load-bearing.
   (void)service_timers();
+  if (terminal_view_ != nullptr && terminal_view_->take_wake())
+    dirty = true;
+  if (terminal_view_ != nullptr && terminal_view_->take_exit()) {
+    static_cast<void>(terminal_close());
+    dirty = true;
+  }
   (void)pump_idle(false);
   reap_dead_panels(); // the run() reap, mirrored on the test seam
   if (layout_dirty_) {
@@ -8390,7 +8413,6 @@ void App::handle_event(const sdl::Event &event) {
     end_block_drag(true);
     return;
   case sdl::Event_type::window:
-  case sdl::Event_type::wakeup: // a cross-thread nudge: the loop redraws
   case sdl::Event_type::other:
     return;
   }
@@ -8406,7 +8428,10 @@ bool App::terminal_open() {
   if (!set_panel_visible(terminal_container_->id(), true))
     return false;
   focus_manager_.set_focus(terminal_container_->id());
-  if (!terminal_view_->started()) {
+  // A hidden panel may hold a DEAD surface (the shell exited while hidden):
+  // running() polls librio's close latch, so the open path restarts it.
+  if (!terminal_view_->running()) {
+    terminal_view_->stop();
     if (!terminal_view_->start(workspace_root_string())) {
       if (!terminal_view_->last_error().empty())
         show_status_notice(terminal_view_->last_error());
@@ -8419,8 +8444,15 @@ bool App::terminal_open() {
 bool App::terminal_close() {
   if (terminal_container_ == nullptr || terminal_view_ == nullptr)
     return false;
+  const bool was_focused =
+      focus_manager_.focus() == terminal_container_ && terminal_container_->visible();
   terminal_view_->stop();
-  return set_panel_visible(terminal_container_->id(), false);
+  const bool hidden = set_panel_visible(terminal_container_->id(), false);
+  // A closed terminal hands the keyboard back to the editor, not to the
+  // next visible panel in registration order (which is the sidebar).
+  if (was_focused && editor_container_ != nullptr)
+    focus_manager_.set_focus(editor_container_->id());
+  return hidden;
 }
 
 bool App::terminal_running() {

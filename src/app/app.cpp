@@ -1105,15 +1105,24 @@ int App::run() {
                                           std::clamp<long long>(left, 1, 250)));
         }
       }
-      // A frame held back by the pacing budget wakes at its due time.
+      // A frame held back by the pacing budget is PERSISTENT state: the
+      // state change that asked for it must survive until it is painted,
+      // even if the next iteration's own event scan sees nothing new. Wake
+      // at the due time; once it has passed with nothing to draw the hold
+      // is stale and is dropped (the clamp would otherwise tick forever).
       if (frame_pending_) {
-        const auto left =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                next_frame_due_ - std::chrono::steady_clock::now())
-                .count();
-        wait_ms = std::min(
-            wait_ms,
-            static_cast<unsigned>(std::clamp<long long>(left, 1, 250)));
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_frame_due_) {
+          // Due: paint on this iteration even if `dirty` is false.
+        } else {
+          const auto left =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  next_frame_due_ - now)
+                  .count();
+          wait_ms = std::min(
+              wait_ms,
+              static_cast<unsigned>(std::clamp<long long>(left, 1, 250)));
+        }
       }
       // While the terminal is visible, poll it at the redraw cadence: its
       // IO thread only sets a flag, so this timeout is what turns PTY output
@@ -1204,7 +1213,8 @@ int App::run() {
         layout_dirty_ = false;
         dirty = true;
       }
-      if (!quit_requested_ && dirty) {
+      const bool want_draw = dirty || frame_pending_;
+      if (!quit_requested_ && want_draw) {
         const bool bulk = tab().editor.paste_active();
         const auto now = std::chrono::steady_clock::now();
         const auto frame_gap = std::chrono::microseconds(1'000'000 / frame_hz_);

@@ -3387,14 +3387,20 @@ void App::open_references_band(std::vector<lsp::Ref_location> refs,
   if (!pending)
     rebuild_refs_rows();
   clear_superseded_redirect("references");
+  if (pending) {
+    // A pending band is a status strip, not a picker: the keyboard stays
+    // with the editor (typing must not freeze behind the server roundtrip).
+    // The references state enters when the results land.
+    lsp_ui_dirty_ = true;
+    return;
+  }
   if (auto switched = states_.switch_to("references"); !switched) {
     log_.warning("references switch failed: " +
                  keymap::state::message(switched.error()));
     references_band_.reset();
     return;
   }
-  if (!pending)
-    refresh_references_peek();
+  refresh_references_peek();
   lsp_ui_dirty_ = true;
 }
 
@@ -3406,12 +3412,16 @@ void App::rebuild_refs_rows() {
   band.rows.reserve(band.refs.size());
   band.row_styles.clear();
   band.row_styles.reserve(band.refs.size());
+  band.enrich_cursor = 0;
   std::filesystem::path base;
   try {
     base = std::filesystem::current_path();
   } catch (const std::system_error &) {
     base.clear();
   }
+  // Cheap rows only: path:line. Snippets and their syntax colors arrive a
+  // couple per service tick (enrich_ref_rows), so no frame ever reads disk
+  // or parses for the whole list at once.
   for (const lsp::Ref_location &ref : band.refs) {
     const std::filesystem::path path = platform::uri_to_path(ref.uri);
     std::string label;
@@ -3429,31 +3439,49 @@ void App::rebuild_refs_rows() {
       label = "<unrepresentable path>";
     }
     label += ':' + std::to_string(ref.start.line + 1);
+    band.rows.push_back(std::move(label));
+    band.row_styles.emplace_back();
+  }
+}
 
-    Refs_band::Row_style style;
+void App::enrich_ref_rows(std::size_t budget) {
+  if (!references_band_)
+    return;
+  Refs_band &band = *references_band_;
+  while (budget-- > 0 && band.enrich_cursor < band.refs.size()) {
+    const std::size_t index = band.enrich_cursor++;
+    if (index >= band.rows.size() || index >= band.row_styles.size())
+      continue;
+    Refs_band::Row_style &style = band.row_styles[index];
+    if (style.snippet_at != 0)
+      continue; // already enriched (or attempted)
     std::vector<std::string> window;
     std::size_t highlight = 0;
-    if (build_ref_window(ref, window, highlight) &&
-        highlight < window.size()) {
-      label += "  ";
-      style.snippet_at = label.size();
-      label += window[highlight];
-      // The same scratch parse colors the tail: the window around the hit
-      // is what the grammar needs for a sane parse.
-      std::string text;
-      for (std::size_t i = 0; i < window.size(); ++i) {
-        if (i == highlight)
-          style.from = text.size();
-        text += window[i];
-        text += '\n';
-      }
-      style.to = style.from + window[highlight].size();
-      style.segments =
-          syntax_segments(text, syntax::language_for_path(path.string()));
+    if (!build_ref_window(band.refs[index], window, highlight) ||
+        highlight >= window.size())
+      continue;
+    band.rows[index] += "  ";
+    style.snippet_at = band.rows[index].size();
+    band.rows[index] += window[highlight];
+    // The same scratch parse colors the tail: the window around the hit is
+    // what the grammar needs for a sane parse.
+    std::string text;
+    for (std::size_t i = 0; i < window.size(); ++i) {
+      if (i == highlight)
+        style.from = text.size();
+      text += window[i];
+      text += '\n';
     }
-    band.rows.push_back(std::move(label));
-    band.row_styles.push_back(std::move(style));
+    style.to = style.from + window[highlight].size();
+    style.segments = syntax_segments(
+        text, syntax::language_for_path(
+                  platform::uri_to_path(band.refs[index].uri).string()));
+    // The peek mirrors the selected row's label: keep its title current as
+    // the row gains its snippet.
+    if (index == band.selected && references_peek_)
+      references_peek_->title = band.rows[index];
   }
+  lsp_ui_dirty_ = true;
 }
 
 void App::fill_references_band(std::vector<lsp::Ref_location> refs,
@@ -3467,7 +3495,14 @@ void App::fill_references_band(std::vector<lsp::Ref_location> refs,
     band.revision = tab().doc.revision();
     band.selected = 0;
     band.pending = false;
-    rebuild_refs_rows();
+    rebuild_refs_rows(); // cheap path:line labels; snippets enrich per tick
+    clear_superseded_redirect("references");
+    if (auto switched = states_.switch_to("references"); !switched) {
+      log_.warning("references switch failed: " +
+                   keymap::state::message(switched.error()));
+      references_band_.reset();
+      return;
+    }
     refresh_references_peek();
     lsp_ui_dirty_ = true;
     return;
@@ -10123,6 +10158,22 @@ bool App::service_timers() {
   if (pending_jump_) {
     service_pending_jump();
     dirty = true;
+  }
+  if (references_band_) {
+    // Rows enrich a couple per tick (window read + scratch parse each): the
+    // list fills in visibly instead of stalling one frame on IO.
+    if (!references_band_->pending &&
+        references_band_->enrich_cursor < references_band_->refs.size()) {
+      enrich_ref_rows(2);
+      dirty = true;
+    }
+    // A pending band dies when its requesting bytes move: the landing will
+    // drop (stamp judge), so the strip must not linger.
+    if (references_band_->pending &&
+        references_band_->revision != tab().doc.revision()) {
+      references_close();
+      dirty = true;
+    }
   }
   // 300 ms of stillness over a new byte asks the server for hover text.
   if (mouse_present_ && !hover_panel_ && !completion_panel_ && !echo_active() &&

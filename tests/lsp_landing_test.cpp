@@ -266,8 +266,11 @@ TEST_CASE("references land as a band; a same-file hit jumps; stale lists drop") 
   app.land_lsp_response(refs, stamp);
   REQUIRE(app.references_band_open());
   CHECK(app.references_band_size() == 2);
-  // Rows carry the relative-path:line label and, for open targets, the line.
+  // Rows start as cheap path:line labels; the snippets (and their syntax
+  // colors) enrich a couple per service tick, so no frame blocks on IO.
   CHECK(app.references_band_row(0).find(":1") != std::string::npos);
+  CHECK(app.references_band_row(1).find("gamma") == std::string::npos);
+  app.service_frame_for_test(); // two rows enriched
   CHECK(app.references_band_row(1).find("gamma") != std::string::npos);
 
   // The peek floats the selected hit's window (open targets read through

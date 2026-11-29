@@ -2215,6 +2215,10 @@ private:
       std::size_t snippet_at = 0; // byte offset in rows[i] of the snippet
     };
     std::vector<Row_style> row_styles;
+    // Rows gain their snippet + colors incrementally (a couple per service
+    // tick): filling must never read disk or parse for the whole list in
+    // one frame.
+    std::size_t enrich_cursor = 0;
     std::size_t selected = 0;
     std::uint64_t revision = 0; // requesting doc's revision at open
     std::string request_uri;    // same-file detection at jump time
@@ -2334,6 +2338,7 @@ private:
   void fill_references_band(std::vector<lsp::Ref_location> refs,
                             std::string request_uri);
   void rebuild_refs_rows();
+  void enrich_ref_rows(std::size_t budget);
   std::vector<render::Segment> syntax_segments(std::string_view text,
                                                std::string_view lang);
   // The +-4-line window around a hit (open tab slice, disk fallback) plus

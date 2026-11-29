@@ -75,7 +75,11 @@ int main(int argc, char **argv) {
   if (tabs_mode) {
     // Distinct paths: opening an already-open file switches to its tab.
     for (int i = 1; i < tab_count; ++i) {
-      const std::string copy = path + ".tab" + std::to_string(i);
+      // Copies live under the temp dir, never beside the source tree.
+      const std::string copy = (std::filesystem::temp_directory_path() /
+                                ("otter_bench_tab" + std::to_string(i) +
+                                 std::filesystem::path(path).extension().string()))
+                                   .string();
       std::error_code ec;
       std::filesystem::copy_file(path, copy,
                                  std::filesystem::copy_options::overwrite_existing,

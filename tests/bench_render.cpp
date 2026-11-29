@@ -44,6 +44,11 @@ int main(int argc, char **argv) {
   set_env("OTTER_RENDER_STATS", "1");
 
   const std::string path = argc > 1 ? argv[1] : "src/app/app.cpp";
+  std::fprintf(stderr, "[bench] stats_env=%s video=%s\n",
+               std::getenv("OTTER_RENDER_STATS") != nullptr ? "on" : "off",
+               std::getenv("SDL_VIDEODRIVER") != nullptr
+                   ? std::getenv("SDL_VIDEODRIVER")
+                   : "(default)");
   otter::app::App app;
   if (!app.load_file(path)) {
     std::fprintf(stderr, "bench_render: cannot open %s\n", path.c_str());

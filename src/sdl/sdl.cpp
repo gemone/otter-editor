@@ -744,7 +744,23 @@ float Font::measure_text(std::string_view text) const {
 
 Result<Text_engine> Text_engine::create(const Renderer &renderer) {
   Text_engine engine;
-  engine.engine_ = TTF_CreateRendererTextEngine(renderer.renderer_);
+  // The glyph atlas holds every rasterized glyph; SDL_ttf's default 1024²
+  // fills under a full-screen editor with CJK/emoji fallbacks, and an
+  // overflowing atlas adds a second texture — which splits every text draw
+  // into one geometry call per atlas. 2048² is still a 16 MiB streaming
+  // texture and comfortably holds the whole working set. Falls back to the
+  // plain constructor when the property is unsupported.
+  SDL_PropertiesID props = SDL_CreateProperties();
+  if (props != 0) {
+    SDL_SetNumberProperty(
+        props, TTF_PROP_RENDERER_TEXT_ENGINE_ATLAS_TEXTURE_SIZE, 2048);
+    SDL_SetPointerProperty(props, TTF_PROP_RENDERER_TEXT_ENGINE_RENDERER,
+                           renderer.renderer_);
+    engine.engine_ = TTF_CreateRendererTextEngineWithProperties(props);
+    SDL_DestroyProperties(props);
+  }
+  if (!engine.engine_)
+    engine.engine_ = TTF_CreateRendererTextEngine(renderer.renderer_);
   if (!engine.engine_)
     return std::unexpected(
         sdl_error(Error_code::text_engine, "TTF_CreateRendererTextEngine"));

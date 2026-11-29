@@ -1245,6 +1245,16 @@ private:
   // rasterizer cannot afford a full window at that rate — the badge and
   // the view update at ~10 fps while the queue gets the freed time.
   std::chrono::steady_clock::time_point last_bulk_draw_{};
+  // Frame pacing: a dirty loop may not draw more often than this budget
+  // (default 120 Hz; OTTER_FRAME_HZ overrides). A burst that keeps
+  // re-dirtying the loop — bulk-job progress, wheel auto-repeat, a fast
+  // typist — coalesces into one frame per budget instead of one fully
+  // repainted window per iteration. `frame_pending_` survives the
+  // iteration and clamps the next wait so the deferred frame lands on
+  // time rather than after an idle 250 ms.
+  unsigned frame_hz_ = 120;
+  std::chrono::steady_clock::time_point next_frame_due_{};
+  bool frame_pending_ = false;
   // Shape maintenance throttle: its depth probe walks every node, so it
   // must never run per idle tick (a replay's 1 MiB sub-edits re-arm it).
   std::chrono::steady_clock::time_point last_shape_check_{};

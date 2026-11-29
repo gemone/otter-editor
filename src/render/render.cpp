@@ -20,26 +20,6 @@ Text_stats text_stats() { return g_text_stats; }
 
 void note_segment() { ++g_text_stats.segments; }
 
-namespace {
-std::uint32_t pack_color(Color color) {
-  return (static_cast<std::uint32_t>(color.r) << 24) |
-         (static_cast<std::uint32_t>(color.g) << 16) |
-         (static_cast<std::uint32_t>(color.b) << 8) |
-         static_cast<std::uint32_t>(color.a);
-}
-} // namespace
-
-std::size_t TextRenderer::Draw_hash::operator()(const Draw_view &view) const {
-  std::size_t h = std::hash<std::string_view>{}(view.text);
-  h ^= static_cast<std::size_t>(view.color) + 0x9e3779b97f4a7c15ULL +
-       (h << 6) + (h >> 2);
-  return h;
-}
-
-std::size_t TextRenderer::Draw_hash::operator()(const Draw_key &key) const {
-  return (*this)(Draw_view{key.text, key.color});
-}
-
 // Internal to this translation unit: nothing outside names it.
 class FallbackBackend final : public Backend {
 public:
@@ -112,8 +92,7 @@ TextRenderer::create(sdl::Renderer renderer, const std::string &font_path,
 bool TextRenderer::draw_text(float x, float y, std::string_view text,
                              Color color) {
   ++g_text_stats.draw_calls;
-  const std::uint32_t packed = pack_color(color);
-  auto it = draw_cache_.find(Draw_view{text, packed});
+  auto it = draw_cache_.find(Draw_view{text});
   if (it == draw_cache_.end()) {
     ++g_text_stats.draw_misses;
     auto created = sdl::Text::create(engine_, font_, text);
@@ -121,22 +100,27 @@ bool TextRenderer::draw_text(float x, float y, std::string_view text,
       log_.warning(sdl::message(created.error()));
       return false;
     }
-    std::unique_ptr<sdl::Text> shaped = std::move(*created);
-    if (auto colored = shaped->set_color({color.r, color.g, color.b, color.a});
-        !colored) {
-      log_.warning(sdl::message(colored.error()));
-      return false;
-    }
     // ~256 B is the per-handle overhead on top of the string itself; the
     // byte cap is an estimate, not an exact TTF allocation.
     const std::size_t bytes = text.size() + 256;
     draw_bytes_ += bytes;
-    Draw_key key{std::string(text), packed};
-    it = draw_cache_.emplace(std::move(key), Draw_entry{std::move(shaped), bytes})
+    Draw_key key{std::string(text)};
+    it = draw_cache_
+             .emplace(std::move(key),
+                      Draw_entry{std::move(*created), bytes})
              .first;
     if (draw_cache_.size() > kDrawCacheEntries ||
         draw_bytes_ > kDrawCacheBytes)
       evict_draw();
+  }
+  // The colour is per draw, not part of the shape: setting it never dirties
+  // the text layout, and it keeps one shaped run shared across every syntax
+  // colour the same token appears in.
+  if (auto colored = it->second.text->set_color(
+          {color.r, color.g, color.b, color.a});
+      !colored) {
+    log_.warning(sdl::message(colored.error()));
+    return false;
   }
   it->second.text->draw(x, y);
   return true;

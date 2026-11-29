@@ -506,6 +506,17 @@ render::Color App::message_color(Severity severity) const {
 }
 
 App::App() {
+  // Frame-pacing budget: 120 Hz by default (the project's smoothness
+  // target); OTTER_FRAME_HZ tunes it, clamped to a sane 30..240 band so a
+  // typo cannot turn the loop into a spin or a slideshow.
+  if (const auto hz = platform::env_var("OTTER_FRAME_HZ"); hz && !hz->empty()) {
+    try {
+      const long parsed = std::stol(*hz);
+      frame_hz_ = static_cast<unsigned>(std::clamp<long>(parsed, 30, 240));
+    } catch (const std::exception &) {
+      log_.warning("OTTER_FRAME_HZ is not a number: " + *hz);
+    }
+  }
   // The session gate reads ONCE here (the process environment is stable
   // during a session; every later save/restore path stays branch-cheap) —
   // the SDL dummy-driver static cache uses the same one-read pattern.
@@ -1078,6 +1089,16 @@ int App::run() {
                                           std::clamp<long long>(left, 1, 250)));
         }
       }
+      // A frame held back by the pacing budget wakes at its due time.
+      if (frame_pending_) {
+        const auto left =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                next_frame_due_ - std::chrono::steady_clock::now())
+                .count();
+        wait_ms = std::min(
+            wait_ms,
+            static_cast<unsigned>(std::clamp<long long>(left, 1, 250)));
+      }
       // While the terminal is visible, poll it at the redraw cadence: its
       // IO thread only sets a flag, so this timeout is what turns PTY output
       // into a frame (<= ~16 ms latency, never one redraw per chunk).
@@ -1170,11 +1191,22 @@ int App::run() {
       if (!quit_requested_ && dirty) {
         const bool bulk = tab().editor.paste_active();
         const auto now = std::chrono::steady_clock::now();
-        if (!bulk || now - last_bulk_draw_ >= std::chrono::milliseconds(100)) {
+        const auto frame_gap = std::chrono::microseconds(1'000'000 / frame_hz_);
+        if (now < next_frame_due_) {
+          // Within the current frame budget: hold the frame. The next
+          // iteration's wait is clamped to the remaining time below, so
+          // the frame lands on schedule instead of after an idle sleep.
+          frame_pending_ = true;
+        } else if (!bulk ||
+                   now - last_bulk_draw_ >= std::chrono::milliseconds(100)) {
           last_bulk_draw_ = now;
+          next_frame_due_ = now + frame_gap;
+          frame_pending_ = false;
           draw();
         } else {
-          dirty = true; // keep the pending frame for the next draw window
+          // A bulk paste streams slices; its repaint keeps the 100 ms
+          // cadence (a full redraw per slice would eat the paste budget).
+          frame_pending_ = true;
         }
       }
     } catch (const std::exception &error) {

@@ -83,33 +83,36 @@ public:
 private:
   TextRenderer(sdl::Font font, sdl::Text_engine engine);
 
-  // A cached sdl::Text bakes BOTH the string and its colour, so the key is
-  // (UTF-8 text, packed RGBA). Transparent lookup probes the map with a
-  // string_view + colour, without allocating a temporary key.
+  // A cached sdl::Text bakes the STRING only; the colour is a per-draw
+  // attribute (TTF_SetTextColor writes four floats and does not dirty the
+  // layout), so one shaped run serves every syntax colour it appears in.
+  // Transparent lookup probes the map with a string_view, no temp key.
   struct Draw_view {
     std::string_view text;
-    std::uint32_t color = 0;
   };
   struct Draw_key {
     std::string text;
-    std::uint32_t color = 0;
     bool operator==(const Draw_key &) const = default;
   };
   struct Draw_hash {
     using is_transparent = void;
-    std::size_t operator()(const Draw_key &key) const;
-    std::size_t operator()(const Draw_view &view) const;
+    std::size_t operator()(const Draw_key &key) const {
+      return std::hash<std::string_view>{}(key.text);
+    }
+    std::size_t operator()(const Draw_view &view) const {
+      return std::hash<std::string_view>{}(view.text);
+    }
   };
   struct Draw_eq {
     using is_transparent = void;
     bool operator()(const Draw_key &a, const Draw_key &b) const {
-      return a.color == b.color && a.text == b.text;
+      return a.text == b.text;
     }
     bool operator()(const Draw_key &a, const Draw_view &b) const {
-      return a.color == b.color && a.text == b.text;
+      return a.text == b.text;
     }
     bool operator()(const Draw_view &a, const Draw_key &b) const {
-      return a.color == b.color && a.text == b.text;
+      return a.text == b.text;
     }
   };
   struct Draw_entry {

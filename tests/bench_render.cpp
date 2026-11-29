@@ -43,8 +43,14 @@ int main(int argc, char **argv) {
   set_env("OTTER_NO_CONFIG", "1");
   set_env("OTTER_RENDER_STATS", "1");
 
-  const std::string path = argc > 1 ? argv[1] : "src/app/app.cpp";
-  std::fprintf(stderr, "[bench] stats_env=%s video=%s\n",
+  // Modes: default = wheel scroll; `edit <path>` = typing burst at a fast
+  // human rate (25 chars/s) into the opened file, the CPU number behind the
+  // "editing stays under 5%" target.
+  const bool edit_mode = argc > 1 && std::string(argv[1]) == "edit";
+  const std::string path =
+      argc > (edit_mode ? 2 : 1) ? argv[edit_mode ? 2 : 1] : "src/app/app.cpp";
+  std::fprintf(stderr, "[bench] mode=%s stats_env=%s video=%s\n",
+               edit_mode ? "edit" : "scroll",
                std::getenv("OTTER_RENDER_STATS") != nullptr ? "on" : "off",
                std::getenv("SDL_VIDEODRIVER") != nullptr
                    ? std::getenv("SDL_VIDEODRIVER")
@@ -54,19 +60,41 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "bench_render: cannot open %s\n", path.c_str());
     return 1;
   }
-  // Full-width editor: the scroll workload should not include the sidebar.
+  // Full-width editor: the workload should not include the sidebar.
   app.set_panel_visible("files", false);
 
   const std::clock_t cpu_begin = std::clock();
-  std::thread driver([] {
+  std::thread driver([edit_mode] {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // Typing drives the INSERT state: the built-in normal state would treat
+    // a bare letter as a vim command and swallow its text.
+    if (edit_mode)
+      otter::sdl::push_raw_key('i', /*shift=*/false, /*ctrl=*/false);
     const auto end =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    // A printable press is a key_down plus the platform's text event (SDL
+    // pairs them); typing moves the caret down a line first so each key
+    // inserts into the middle of the buffer, not just at one point.
     while (std::chrono::steady_clock::now() < end) {
-      otter::sdl::push_wheel(-1.0f); // one notch down (3 body lines)
-      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      if (edit_mode) {
+        otter::sdl::push_raw_key('x', /*shift=*/false, /*ctrl=*/false);
+        otter::sdl::push_text_input("x");
+      } else {
+        otter::sdl::push_wheel(-1.0f); // one notch down (3 body lines)
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
     }
-    otter::sdl::push_quit();
+    // A dirty buffer (edit mode) turns a quit event into the save-changes
+    // card; the discard path (M-x quit_forget) is the test suites' own
+    // escape and quits without a card.
+    if (edit_mode) {
+      otter::sdl::push_raw_key('x', /*shift=*/false, /*ctrl=*/false,
+                               /*alt=*/true);
+      otter::sdl::push_text_input("quit_forget");
+      otter::sdl::push_key(otter::sdl::Key::enter);
+    } else {
+      otter::sdl::push_quit();
+    }
   });
   const int rc = app.run();
   driver.join();

@@ -104,6 +104,8 @@ OTTER_RENDER_STATS=1 ./build/linux/x86_64/release/otter                    # 实
 | span 缓存 margin 4096→1024 + 批量填充 | 编辑时 syn_query ~0.48→~0.09 ms/帧 |
 | 捕获色透明查找 | 每 span 一次免分配查找 |
 | 显示刷新率自适应（窗口/显示器事件重查） | 60Hz 屏不再按 120Hz 驱动 |
+| 属性树 append/reserve（去掉 O(n²) 去重扫描） | 大文件滚动 prep 2.9→0.85 ms |
+| 大文件重解析延迟到打字停顿（stale 期暂停着色） | 3.5 MB 文件 126 键：解析 126 次→1 次，编辑 CPU 5.4s→0.47s |
 
 待做（按预期收益排序）：
 

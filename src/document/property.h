@@ -35,8 +35,22 @@ struct PropertySpan {
 class PropertyIntervalTree {
 public:
   // Empty spans are ignored. Re-inserting the same source over the same
-  // byte range replaces the earlier span (same-source refresh).
+  // byte range replaces the earlier span (same-source refresh). `insert`
+  // pays a linear same-source/same-range scan for that contract; a caller
+  // building a FRESH per-frame tree with provably unique spans should use
+  // append() instead (see its comment).
   void insert(PropertySpan span);
+
+  // Append a span with NO duplicate scan. The per-frame draw path builds a
+  // fresh tree from disjoint syntax/Lua/LSP spans: the O(n) scan in insert()
+  // made building it O(n^2) (measured as the dominant prep cost on a large
+  // file). Callers promise the span does not repeat a source+range already
+  // in the tree.
+  void append(PropertySpan span);
+
+  // Pre-size the flat storage for `spans` appends (avoids the vector's
+  // doubling reallocations while a frame's spans are pushed one by one).
+  void reserve(std::size_t spans);
 
   void clear_source(std::string_view source);
   void clear_all();

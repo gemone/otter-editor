@@ -1278,6 +1278,9 @@ int App::run() {
             avg_ms(s.tabs_ns, s.frames), avg_ms(s.status_ns, s.frames),
             avg_ms(s.present_ns, s.frames), avg_ms(s.syntax_ns, s.frames),
             avg_ms(s.syntax_query_ns, s.frames), avg_ms(s.rules_ns, s.frames));
+    fprintf(stderr, "[syntax] parses=%llu parse_ms=%.1f\n",
+            static_cast<unsigned long long>(syntax_.parse_count()),
+            static_cast<double>(syntax_.parse_ns()) / 1e6);
     fprintf(stderr,
             "[text] draw=%llu draw_misses=%llu measure=%llu "
             "measure_misses=%llu segments=%llu\n",
@@ -5251,7 +5254,10 @@ void App::draw() {
       prop.priority = 10;
       prop.props.emplace("face",
                          render::capture_style(applied_theme_, span.scope));
-      properties.insert(std::move(prop));
+      // The query returns disjoint ranges over a fresh per-frame tree:
+      // append skips insert()'s O(n) duplicate scan (the O(n^2) build that
+      // showed up as the dominant prep cost on a large file).
+      properties.append(std::move(prop));
     }
   };
   if (visible_last_byte <= first_byte ||
@@ -5314,7 +5320,7 @@ void App::draw() {
       prop.source = "lsp:diag";
       prop.priority = 100;
       prop.props.emplace("face", diagnostic_face(applied_theme_, *diagnostic));
-      properties.insert(std::move(prop));
+      properties.append(std::move(prop));
     }
   }
   // Every selection paints its own range in the panel; the caret block may
@@ -10942,6 +10948,15 @@ bool App::service_timers() {
   for (const auto &t : tabs_)
     if (t->doc.poll_background_scan(idle))
       dirty = true; // a background tab's index builds while the user is away
+
+  // Deferred syntax reparse (see Syntax_engine::kDeferredParseBytes): a large
+  // heap document's edit only marks the tree stale, and the one full parse
+  // runs when typing pauses. The visible text stays uncolored until then,
+  // which is the deliberate trade for keeping a fast typist cheap.
+  if (idle && syntax_.stale() && syntax_.service_reparse(tab().doc)) {
+    search_highlights_dirty_ = true;
+    dirty = true;
+  }
 
   const bool want_panel = which_key_enabled_ && pending_keymap() != nullptr &&
                           now - pending_since_ >= which_key_delay_ms_;

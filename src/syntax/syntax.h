@@ -140,12 +140,30 @@ public:
   // Full parse invocations since construction (open, consume and
   // ensure_window funnel through parse(); the test seam reads the counter).
   [[nodiscard]] std::uint64_t parse_count() const { return parse_count_; }
+  // Wall time spent inside ts_parser_parse over this engine's lifetime.
+  // OTTER_RENDER_STATS prints it: a per-keystroke incremental reparse of a
+  // large heap document is the remaining edit-path cost.
+  [[nodiscard]] std::uint64_t parse_ns() const { return parse_ns_; }
 
   // Entries currently parked.
   [[nodiscard]] std::size_t cached() const { return entries_.size(); }
 
   // Fold one document change into the tree: ts_tree_edit + reparse.
   void consume(const document::Change &change, const document::Document &doc);
+
+  // Deferred reparse for large heap documents. An incremental parse of a
+  // multi-MiB document costs ~10-40 ms, so paying it per keystroke makes a
+  // fast typist the largest CPU consumer in the editor. Above
+  // kDeferredParseBytes consume() only marks the tree STALE; highlight_spans
+  // then returns nothing (the text draws uncolored) until the App calls
+  // service_reparse once typing pauses — one full parse per burst instead
+  // of one per key. Small documents and windowed (streamed) documents keep
+  // the immediate path.
+  static constexpr std::size_t kDeferredParseBytes = 256 * 1024;
+  [[nodiscard]] bool stale() const { return stale_; }
+  // Reparse from scratch when stale; no-op otherwise. Returns true when a
+  // parse actually ran (the caller schedules a redraw).
+  bool service_reparse(const document::Document &doc);
 
   // Streaming documents parse only a window around the viewport (a whole-
   // file parse of a 1GB buffer is not an option). Called once per frame
@@ -256,6 +274,7 @@ private:
   // The language of the active parse (park stamps it into the entry).
   std::string open_lang_;
   std::uint64_t parse_count_ = 0;
+  std::uint64_t parse_ns_ = 0;
   Grammar grammar_;
   TSParser *parser_ = nullptr;
   TSTree *tree_ = nullptr;
@@ -283,6 +302,9 @@ private:
   std::size_t span_from_ = 0;
   std::size_t span_to_ = 0;
   std::vector<Span> span_cache_;
+  // A deferred-reparse tree: edits arrived but the parse has not run yet, so
+  // offsets in tree_/span_cache_ predate them (see kDeferredParseBytes).
+  bool stale_ = false;
 };
 
 // File extension -> language id ("" = no grammar). Built-in table for now;

@@ -18,6 +18,14 @@ void PropertyIntervalTree::insert(PropertySpan span) {
   spans_.push_back(std::move(span));
 }
 
+void PropertyIntervalTree::append(PropertySpan span) {
+  if (span.empty())
+    return;
+  spans_.push_back(std::move(span));
+}
+
+void PropertyIntervalTree::reserve(std::size_t spans) { spans_.reserve(spans); }
+
 void PropertyIntervalTree::clear_source(std::string_view source) {
   std::erase_if(spans_, [source](const PropertySpan &span) {
     return span.source == source;

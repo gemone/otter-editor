@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #endif
 
+#include <chrono>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -273,6 +274,7 @@ void Syntax_engine::close() {
   capture_names_.clear();
   windowed_ = false;
   window_valid_ = false;
+  stale_ = false;
   window_start_byte_ = 0;
   window_end_byte_ = 0;
   ++generation_; // cached spans belonged to the old tree/query
@@ -392,6 +394,14 @@ void Syntax_engine::consume(const document::Change &c,
                             const document::Document &doc) {
   if (!active())
     return;
+  // Large documents (heap or streamed): defer the reparse to
+  // service_reparse (one parse per typing burst, not one per keystroke — an
+  // incremental parse at this size is 10-40 ms). Offsets in the tree now
+  // predate the edit, so highlights are suspended until the parse runs.
+  if (doc.byte_length() > kDeferredParseBytes) {
+    stale_ = true;
+    return;
+  }
 
   if (windowed_) {
     // Windowed trees only know their window. An edit after it leaves the
@@ -500,11 +510,48 @@ TSTree *Syntax_engine::parse(const document::Document &doc, TSTree *old) {
   };
 
   TSInput input{&payload, read, TSInputEncodingUTF8};
-  return ts_parser_parse(parser_, old, input);
+  const auto parse_begin = std::chrono::steady_clock::now();
+  TSTree *parsed = ts_parser_parse(parser_, old, input);
+  parse_ns_ += static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - parse_begin)
+          .count());
+  return parsed;
+}
+
+bool Syntax_engine::service_reparse(const document::Document &doc) {
+  if (!stale_ || parser_ == nullptr || query_ == nullptr)
+    return false;
+  if (windowed_) {
+    // A windowed tree is cheap to rebuild around the viewport; drop it and
+    // let the next ensure_window parse the current window. The draw path
+    // only calls ensure_window while !stale_, so this is the service point.
+    stale_ = false;
+    window_valid_ = false;
+    if (tree_ != nullptr) {
+      ts_tree_delete(tree_);
+      tree_ = nullptr;
+    }
+    ++generation_;
+    return true;
+  }
+  TSTree *next = parse(doc, nullptr);
+  if (next == nullptr) {
+    // Fail closed: keep the old tree but stop claiming it is current.
+    return false;
+  }
+  stale_ = false;
+  if (tree_ != nullptr)
+    ts_tree_delete(tree_);
+  tree_ = next;
+  ++generation_;
+  return true;
 }
 
 void Syntax_engine::ensure_window(std::size_t first_byte, std::size_t last_byte,
                                   const document::Document &doc) {
+  if (stale_)
+    return; // the draw path must not parse mid-typing (see consume)
   if (!windowed_ || parser_ == nullptr || !query_)
     return;
   if (window_valid_ && tree_ != nullptr && first_byte >= window_start_byte_ &&
@@ -633,7 +680,7 @@ bool Syntax_engine::load_query(std::string_view lang) {
 
 std::vector<Span> Syntax_engine::highlight_spans(std::size_t from,
                                                  std::size_t to) {
-  if (!query_ || !tree_ || from >= to)
+  if (!query_ || !tree_ || from >= to || stale_)
     return {};
   const std::size_t base = windowed_ ? window_start_byte_ : 0;
   if (windowed_) {

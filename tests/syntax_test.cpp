@@ -374,11 +374,17 @@ TEST_CASE("streamed documents parse only the viewport window") {
   CHECK(mid_end >= mid + 1000);
   CHECK(!engine.highlight_spans(mid, mid + 1000).empty());
 
-  // An edit inside the window folds incrementally; the visible range keeps
-  // its highlighting.
+  // An edit marks a large document's tree STALE instead of parsing per
+  // keystroke (the deferred-reparse contract): highlights are suspended —
+  // never served from offsets that predate the edit — until the service
+  // call runs, then the window re-parses and highlighting returns.
   doc.set_change_listener(
       [&](const otter::document::Change &c) { engine.consume(c, doc); });
   doc.insert(mid, "int inserted = 1;\n");
+  CHECK(engine.stale());
+  CHECK(engine.highlight_spans(mid, mid + 1000).empty());
+  REQUIRE(engine.service_reparse(doc));
+  CHECK_FALSE(engine.stale());
   engine.ensure_window(mid, mid + 1000, doc);
   CHECK(!engine.highlight_spans(mid, mid + 1000).empty());
 }

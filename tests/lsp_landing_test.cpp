@@ -323,6 +323,30 @@ TEST_CASE("the peek colors its window for a known language") {
   CHECK(app.references_peek_segment_count() > 0);
 }
 
+TEST_CASE("a same-file definition jump lands with the caret in view") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  std::string text;
+  for (int i = 0; i < 200; ++i)
+    text += "line " + std::to_string(i) + "\n";
+  const std::string a =
+      write_file("otter_lsp_def_jump_a.txt", text.c_str());
+  REQUIRE(app.load_file(a));
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  Tab::Lsp_latch definition;
+  definition.kind = Kind::definition;
+  definition.request_uri = otter::platform::path_to_uri(a);
+  definition.target_uri = otter::platform::path_to_uri(a);
+  definition.target_start = {150, 0};
+  definition.target_end = {150, 4};
+  app.land_lsp_response(definition, stamp);
+  CHECK(app.editor().cursor().line(app.document()) == 150);
+  // The landing pulls the viewport itself: a definition below the fold must
+  // show immediately, not on the next keypress.
+  CHECK(app.viewport().first_line() > 100);
+}
+
 TEST_CASE("a cross-file references jump lands with the caret in view") {
   REQUIRE(g_env);
   App app;

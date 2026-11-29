@@ -5553,6 +5553,10 @@ void App::jump_to_lsp_location(const std::string &request_uri,
   if (same_file) {
     tab().editor.select_range(lsp::from_lsp_position(tab().doc, start),
                               lsp::from_lsp_position(tab().doc, end));
+    // Landings run outside the command path (the response handler ticks
+    // inside service_timers): without this pull a same-file jump moves the
+    // caret off-screen and only shows on the next keypress.
+    editor_view_->ensure_caret_visible();
     record_nav_point();
     lsp_ui_dirty_ = true;
     return;
@@ -9983,6 +9987,14 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
 
 bool App::service_timers() {
   bool dirty = false;
+  // The service paths relocate the caret OUTSIDE the command path (LSP
+  // landings, drained jumps), where execute's post-command caret pull
+  // never runs. Without a pull at this seam a jump's caret moves off-screen
+  // and the jump only becomes visible on the next keypress. One snapshot/
+  // compare around the whole service body covers every such path (the
+  // user-driven moves between ticks were already pulled by execute).
+  const std::uint64_t caret_tab = tab().id;
+  const std::size_t caret_byte = tab().editor.cursor().byte();
   // Messages tick every loop iteration: the countdown freezes while a modal
   // popup or the command line owns the keyboard, or a bulk paste/replace/replay
   // owns the editor (including pending line-index work).
@@ -10180,6 +10192,10 @@ bool App::service_timers() {
       now - last_mouse_move_ms_ >= 300 && mouse_byte_ != last_hover_byte_) {
     last_hover_byte_ = mouse_byte_;
     request_hover_at(mouse_byte_, hover_x_, hover_y_);
+  }
+  if (tab().id != caret_tab || tab().editor.cursor().byte() != caret_byte) {
+    editor_view_->ensure_caret_visible();
+    dirty = true;
   }
   return dirty;
 }

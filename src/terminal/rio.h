@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -171,10 +172,10 @@ class Surface;
 // reuses it.
 class Engine {
 public:
-  // The wakeup callback only sets a pending flag; the UI thread polls it
-  // with take_wake() on its own cadence (the App caps its wait while a
-  // visible terminal runs). No cross-thread SDL event is pushed.
-  static std::unique_ptr<Engine> create();
+  // `wake` runs on librio's IO thread when output arrived; it must only
+  // schedule a UI wakeup (the terminal view pushes an SDL user event). The
+  // engine keeps at most one wake in flight: take_wake() re-arms it.
+  static std::unique_ptr<Engine> create(std::function<void()> wake);
   ~Engine();
 
   Engine(const Engine &) = delete;

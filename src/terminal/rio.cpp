@@ -16,7 +16,11 @@ namespace otter::terminal {
 // points here for the engine's whole life.
 struct Engine::Impl {
   rio_engine_t *handle = nullptr;
+  std::function<void()> wake;
   std::atomic<bool> wake_pending{false};
+  // One wake in flight: the IO thread pushes a UI event only on the
+  // transition, so a flood of output costs one event per drained frame.
+  std::atomic<bool> wake_inflight{false};
   std::atomic<std::uint32_t> closed{0};
 };
 
@@ -85,9 +89,12 @@ std::uint32_t rio_tag(Key_tag tag) {
 // this app never builds escape sequences itself.
 void call_wakeup(void *userdata, rio_surface_id_t /*surface*/) {
   auto *engine = static_cast<Engine::Impl *>(userdata);
-  // The UI thread polls this on its own cadence; the IO thread never
-  // touches SDL or any App state.
   engine->wake_pending.store(true, std::memory_order_relaxed);
+  // Coalesce: only the first callback of an undrained burst pushes a UI
+  // event (SDL_PushEvent is thread-safe; everything else stays atomic).
+  if (!engine->wake_inflight.exchange(true, std::memory_order_acq_rel) &&
+      engine->wake)
+    engine->wake();
 }
 
 void call_closed(void *userdata, rio_surface_id_t surface) {
@@ -225,9 +232,10 @@ std::size_t encode_utf8(std::uint32_t codepoint, char out[4]) {
 
 // -- Engine ------------------------------------------------------------------
 
-std::unique_ptr<Engine> Engine::create() {
+std::unique_ptr<Engine> Engine::create(std::function<void()> wake) {
   auto engine = std::unique_ptr<Engine>(new Engine());
   engine->impl_ = std::make_unique<Impl>();
+  engine->impl_->wake = std::move(wake);
   rio_runtime_config_s config = {};
   config.userdata = engine->impl_.get();
   config.wakeup_cb = &call_wakeup;
@@ -244,6 +252,8 @@ Engine::~Engine() {
 }
 
 bool Engine::take_wake() {
+  // Re-arms the in-flight handshake: the next IO burst pushes again.
+  impl_->wake_inflight.store(false, std::memory_order_release);
   return impl_->wake_pending.exchange(false, std::memory_order_relaxed);
 }
 

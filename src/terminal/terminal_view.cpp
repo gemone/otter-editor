@@ -101,7 +101,13 @@ Terminal_view::~Terminal_view() {
 void Terminal_view::ensure_engine() {
   if (engine_)
     return;
-  engine_ = Engine::create();
+  // The PTY reader runs on librio's IO thread: it may only flip an atomic
+  // and push one SDL user event (thread-safe, coalesced by the engine). A
+  // hidden panel's output is not pushed — the show path pulls once.
+  engine_ = Engine::create([this] {
+    if (visible_)
+      sdl::push_wakeup();
+  });
   if (engine_)
     engine_->set_palette(palette_);
 }

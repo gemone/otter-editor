@@ -84,13 +84,11 @@ public:
   // last call, and true while a visible surface should be polled at the
   // fast cadence. A hidden terminal is never polled — its VT state buffers
   // and the show path pulls once.
+  // Arms the next IO-thread wake again and reports whether output arrived.
   [[nodiscard]] bool take_wake();
   // True once when the shell exited (Ctrl-D, `exit`, a crash). The App
   // closes the panel in response — a dead terminal is not a modal prompt.
   [[nodiscard]] bool take_exit();
-  [[nodiscard]] bool needs_poll() const {
-    return surface_ != nullptr && !exited_ && visible_;
-  }
 
   // Process-wide palette (theme foreground/background/cursor/selection).
   void apply_palette(const render::StyleTable &styles);

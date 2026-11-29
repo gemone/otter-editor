@@ -25,6 +25,7 @@
 #include "log/log.h"
 #include "platform/config.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -252,9 +253,30 @@ void fold_super_into_ctrl(Event &e) {
 // queue is empty outside tests, so the translator reads the global state.
 namespace {
 std::deque<std::uint8_t> g_test_mouse_mods;
+
+// The SDL user-event type for cross-thread wakeups (0 = not registered yet).
+std::atomic<std::uint32_t> g_wake_event{0};
+
+std::uint32_t wake_event_type() {
+  std::uint32_t type = g_wake_event.load(std::memory_order_relaxed);
+  if (type != 0)
+    return type;
+  const std::uint32_t registered = SDL_RegisterEvents(1);
+  if (registered == static_cast<std::uint32_t>(-1))
+    return 0;
+  std::uint32_t expected = 0;
+  if (g_wake_event.compare_exchange_strong(expected, registered))
+    return registered;
+  return expected; // another thread won the registration race
+}
 } // namespace
 
 bool translate(const SDL_Event &in, Event &out) {
+  if (const std::uint32_t wake = wake_event_type();
+      wake != 0 && in.type == wake) {
+    out.type = Event_type::wakeup;
+    return true;
+  }
   switch (in.type) {
   // A layout or input-method switch changes what shift produces; the
   // character map rebuilds on the next shift-only press.
@@ -389,6 +411,16 @@ std::optional<Event> poll() {
       return out;
   }
   return std::nullopt;
+}
+
+bool push_wakeup() {
+  const std::uint32_t type = wake_event_type();
+  if (type == 0)
+    return false; // SDL not initialized yet: the producer keeps polling
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = type;
+  return SDL_PushEvent(&event);
 }
 
 void push_text_input(std::string_view text) {

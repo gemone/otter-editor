@@ -81,6 +81,10 @@ enum class Event_type {
   mouse_button,
   mouse_motion,
   mouse_leave,
+  // A cross-thread "new output arrived" nudge (the terminal's PTY reader).
+  // Carries no payload; the producer keeps at most one in flight, so a flood
+  // of output coalesces into one wake per drained frame.
+  wakeup,
   other
 };
 
@@ -147,6 +151,12 @@ struct Event {
 
 // Next translated event, or nullopt when the queue is empty.
 std::optional<Event> poll();
+
+// Wake a sleeping event loop from ANOTHER thread (SDL_PushEvent is
+// documented thread-safe). The caller owns the one-in-flight handshake: it
+// pushes only on the transition into "outstanding" and re-arms after the UI
+// thread drained. Safe before SDL_Init (returns false).
+bool push_wakeup();
 
 // Block up to `timeout_ms` (0 = forever) for the next event; nullopt on
 // timeout. The idle path of the render loop sleeps here instead of

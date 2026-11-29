@@ -50,8 +50,11 @@ int main(int argc, char **argv) {
   // the file first, so the per-frame tab-strip work is part of the frame.
   const bool edit_mode = argc > 1 && std::string(argv[1]) == "edit";
   const bool tabs_mode = argc > 1 && std::string(argv[1]) == "tabs";
+  // `idle` = open the terminal panel and do NOTHING for 5 s: the cost of an
+  // idle session with a live shell (the 16 ms PTY poll is the only wakeup).
+  const bool idle_mode = argc > 1 && std::string(argv[1]) == "idle";
   int tab_count = 1;
-  int path_arg = edit_mode ? 2 : 1;
+  int path_arg = (edit_mode || idle_mode) ? 2 : 1;
   if (tabs_mode) {
     tab_count = argc > 2 ? std::atoi(argv[2]) : 8;
     path_arg = 3;
@@ -72,6 +75,10 @@ int main(int argc, char **argv) {
   }
   // Full-width editor: the workload should not include the sidebar.
   app.set_panel_visible("files", false);
+  if (idle_mode) {
+    if (!app.terminal_open())
+      std::fprintf(stderr, "bench_render: terminal unavailable\n");
+  }
   if (tabs_mode) {
     // Distinct paths: opening an already-open file switches to its tab.
     for (int i = 1; i < tab_count; ++i) {
@@ -91,7 +98,7 @@ int main(int argc, char **argv) {
   }
 
   const std::clock_t cpu_begin = std::clock();
-  std::thread driver([edit_mode] {
+  std::thread driver([edit_mode, idle_mode] {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     // Typing drives the INSERT state: the built-in normal state would treat
     // a bare letter as a vim command and swallow its text.
@@ -103,6 +110,10 @@ int main(int argc, char **argv) {
     // pairs them); typing moves the caret down a line first so each key
     // inserts into the middle of the buffer, not just at one point.
     while (std::chrono::steady_clock::now() < end) {
+      if (idle_mode) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        continue;
+      }
       if (edit_mode) {
         otter::sdl::push_raw_key('x', /*shift=*/false, /*ctrl=*/false);
         otter::sdl::push_text_input("x");

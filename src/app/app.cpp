@@ -921,6 +921,7 @@ struct Render_stats {
   std::uint64_t status_ns = 0;
   std::uint64_t present_ns = 0;
   std::uint64_t max_draw_ns = 0;
+  std::uint64_t pump_ns = 0;
   // Inside prep: the syntax query + property build, and the Lua rule pass.
   std::uint64_t syntax_ns = 0;
   std::uint64_t syntax_query_ns = 0;
@@ -1128,11 +1129,9 @@ int App::run() {
               static_cast<unsigned>(std::clamp<long long>(left, 1, 250)));
         }
       }
-      // While the terminal is visible, poll it at the redraw cadence: its
-      // IO thread only sets a flag, so this timeout is what turns PTY output
-      // into a frame (<= ~16 ms latency, never one redraw per chunk).
-      if (terminal_view_ != nullptr && terminal_view_->needs_poll())
-        wait_ms = std::min(wait_ms, 16u);
+      // A visible terminal needs no poll timeout: its IO thread pushes one
+      // SDL wakeup per undrained burst (Event_type::wakeup), so an idle
+      // session with a live shell sleeps the full idle timeout.
       waiting = sdl::wait(wait_ms);
       if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
         static auto last_report = std::chrono::steady_clock::now();
@@ -1205,7 +1204,17 @@ int App::run() {
       // (so the user's input never sits behind a paste slice), then the bulk
       // jobs are sampled every iteration so a completion toast cannot miss
       // one that ends between two (throttled) redraws.
-      dirty = pump_idle(waiting.has_value()) || dirty;
+      {
+        const bool stats_on = render_stats_enabled();
+        const auto idle_begin = stats_on ? std::chrono::steady_clock::now()
+                                        : std::chrono::steady_clock::time_point{};
+        dirty = pump_idle(waiting.has_value()) || dirty;
+        if (stats_on)
+          g_render_stats.pump_ns += static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - idle_begin)
+                  .count());
+      }
       // Destroyed panels park until this seam: the reap sits after all
       // event/idle work (so any Lua callback that destroyed its own panel
       // has long returned) and before layout/draw touch the tree.
@@ -1283,7 +1292,9 @@ int App::run() {
             avg_ms(s.tabs_ns, s.frames), avg_ms(s.status_ns, s.frames),
             avg_ms(s.present_ns, s.frames), avg_ms(s.syntax_ns, s.frames),
             avg_ms(s.syntax_query_ns, s.frames), avg_ms(s.rules_ns, s.frames));
-    fprintf(stderr, "[syntax] parses=%llu parse_ms=%.1f spans=%llu span_build_ms=%.2f window_ms=%.2f\n",
+    fprintf(stderr, "[pump] pump_ms_total=%.1f\n", static_cast<double>(s.pump_ns) / 1e6);
+    fprintf(stderr,
+            "[syntax] parses=%llu parse_ms=%.1f spans=%llu span_build_ms=%.2f window_ms=%.2f\n",
             static_cast<unsigned long long>(syntax_.parse_count()),
             static_cast<double>(syntax_.parse_ns()) / 1e6,
             static_cast<unsigned long long>(s.spans_built),
@@ -8621,6 +8632,7 @@ void App::handle_event(const sdl::Event &event) {
         frame_hz_ = static_cast<unsigned>(std::clamp(refresh, 30, 240));
     }
     return;
+  case sdl::Event_type::wakeup: // terminal output: the loop redraws
   case sdl::Event_type::other:
     return;
   }

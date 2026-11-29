@@ -73,8 +73,14 @@ TEST_CASE("a shell that exits closes the terminal panel") {
   std::thread driver([] {
     otter::sdl::push_raw_key('`', /*shift=*/false, /*ctrl=*/true);
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    // Typed into the focused terminal: the shell's own exit command.
+    // Typed into the focused terminal: the shell's own exit command. A
+    // ConPTY passes the text verbatim, and Windows shells treat only CR as
+    // Enter — a bare LF would sit unsubmitted in the line editor.
+#ifdef _WIN32
+    otter::sdl::push_text_input("exit\r");
+#else
     otter::sdl::push_text_input("exit\n");
+#endif
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
     otter::sdl::push_quit();
   });

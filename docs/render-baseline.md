@@ -30,9 +30,9 @@ src/sdl/*          唯一的 SDL 翻译单元；窗口/事件/渲染器/纹理
 - perf 在本机沙箱内不可用（`perf record` 无法打开事件），因此以 phase 计时 +
   进程 CPU + 计数为主。
 
-## 3. 基线（Linux，Wayland 真实合成器，1280×800，60 notch/s × 5s）
+## 3. 基线（同名 bench、同一文件，60 notch/s × 5s）
 
-同一提交、同一文件（`src/app/app.cpp`）对比三档实现（CPU 为进程总秒数）：
+Linux（Wayland 真实合成器，1280×800）：
 
 | 实现 | paint/帧 | present/帧 | CPU 5s |
 |---|---|---|---|
@@ -40,13 +40,28 @@ src/sdl/*          唯一的 SDL 翻译单元；窗口/事件/渲染器/纹理
 | + 文本 shape/measure 缓存 | 0.6–1.8 ms | 同左 | 1.0–2.7 s |
 | + 渲染器默认 GPU | 0.57–0.62 ms | 0.34–0.40 ms | **0.54–0.59 s** |
 
+macOS（arm64，真实窗口）：
+
+| 后端 | paint/帧 | present/帧 | CPU 5s |
+|---|---|---|---|
+| gpu（Metal） | 0.30–0.32 ms | 0.15 ms | **0.30–0.31 s** |
+| software | 0.41 ms | 1.01 ms | 0.55 s |
+
+Windows（QEMU VM，无可用 GPU 驱动 → 策略链回退 software）：
+
+| 后端 | paint/帧 | present/帧 | 进程 CPU |
+|---|---|---|---|
+| software（回退） | 0.85 ms | 1.96 ms | 5.4 s（VM CPU 约为宿主 1/2 速度） |
+
 结论：
 1. **滚动 CPU 的大头是 `present`**：SDL3 软件渲染器每帧整窗
    `SDL_UpdateWindowSurface`；滚动时整块编辑器都在变，脏区无法省掉这次像素搬运。
 2. 文本 shape/measure 缓存把每帧 ~70k 次 `TTF_SetTextString` 降到 ~2k 次
    （命中率 97%），paint 段降低约 40–60%。
-3. 换成 SDL3 GPU 后端后 present 降到 ~0.35 ms/帧，滚动 CPU 约为软件路径的
+3. 默认 GPU 后端后 present 降到 0.15–0.4 ms/帧，滚动 CPU 约为软件路径的
    1/4–1/5。
+4. Windows VM 没有可用的 gpu/vulkan/opengl 驱动，策略链如实回退 software；
+   真实 Windows 桌面应命中 GPU 后端（启动日志 `renderer: <name>` 可确认）。
 
 ## 4. 复测
 

@@ -255,21 +255,6 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"references", "<mouse-left>", "references_click"},
     {"references", "<mouse-double>", "references_accept"},
 
-    // ---- rename: the confirm file list (Enter applies, Esc cancels) -------
-    {"rename", "<up>", "rename_prev"},
-    {"rename", "<down>", "rename_next"},
-    {"rename", "<wheel-up>", "rename_prev"},
-    {"rename", "<wheel-down>", "rename_next"},
-    {"rename", "ctrl-n", "rename_next"},
-    {"rename", "ctrl-p", "rename_prev"},
-    {"rename", "<ret>", "rename_apply"},
-    {"rename", "y", "rename_apply"},
-    {"rename", "<esc>", "rename_cancel"},
-    {"rename", "ctrl-g", "rename_cancel"},
-    {"rename", "n", "rename_cancel"},
-    {"rename", "<mouse-left>", "rename_click"},
-    {"rename", "<mouse-double>", "rename_apply"},
-
     // ---- browser: the file manager (C-x C-f / C-x C-d) --------------------
     // The same echo-line vocabulary; Up/Down move the listing selection,
     // Enter descends/opens, Backspace erases the filter then climbs out.

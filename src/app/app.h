@@ -975,36 +975,6 @@ public:
   std::size_t references_peek_segment_count() const {
     return references_peek_ ? references_peek_->segments.size() : 0;
   }
-  // Test seam: the dialog's state without a window.
-  bool rename_dialog_open() const { return rename_dialog_.has_value(); }
-  std::size_t rename_dialog_selected() const {
-    return rename_dialog_ ? rename_dialog_->selected : 0;
-  }
-  std::string rename_preview_title(std::size_t index = 0) const {
-    return rename_preview_ && index < rename_preview_->size()
-               ? (*rename_preview_)[index].title
-               : std::string{};
-  }
-  std::size_t rename_preview_rows() const {
-    return rename_preview_ ? rename_preview_->size() : 0;
-  }
-  std::string rename_preview_text(std::size_t index = 0) const {
-    return rename_preview_ && index < rename_preview_->size()
-               ? (*rename_preview_)[index].text
-               : std::string{};
-  }
-  std::pair<std::size_t, std::size_t>
-  rename_preview_first_changed(std::size_t index = 0) const {
-    return rename_preview_ && index < rename_preview_->size() &&
-                   !(*rename_preview_)[index].changed.empty()
-               ? (*rename_preview_)[index].changed.front()
-               : std::pair<std::size_t, std::size_t>{0, 0};
-  }
-  std::string rename_dialog_row(std::size_t index) const {
-    return rename_dialog_ && index < rename_dialog_->rows.size()
-               ? rename_dialog_->rows[index]
-               : std::string{};
-  }
   std::string references_band_row(std::size_t index) const {
     return references_band_ && index < references_band_->rows.size()
                ? references_band_->rows[index]
@@ -2235,6 +2205,12 @@ private:
   // hits), and closes on Esc, a superseding surface, or a revision drift
   // of the requesting document.
   struct Refs_band {
+    // gR reuses this surface: in rename mode the rows are every occurrence
+    // the WorkspaceEdit rewrites, Enter applies (references_accept
+    // dispatches), and the peek shows the selected occurrence with the new
+    // name spliced in — the list, peek and pointer behave exactly like grr.
+    enum class Mode : std::uint8_t { references, rename };
+    Mode mode = Mode::references;
     std::vector<lsp::Ref_location> refs;
     std::vector<std::string> rows; // "relpath:line  text" labels
     // Per-row syntax coloring for the snippet tail of the label (parallel
@@ -2257,6 +2233,11 @@ private:
     // and takes its rows when the response lands; Esc while pending
     // invalidates the in-flight response through the generation.
     bool pending = false;
+    // Rename payload: the edits Enter applies, the new name the header and
+    // the peek show, and the distinct-file count for the header.
+    std::vector<lsp::File_edits> edits;
+    std::string rename_to;
+    std::size_t file_count = 0;
   };
   std::optional<Refs_band> references_band_;
   // The peek window for the selected hit: the target file's lines around
@@ -2272,6 +2253,11 @@ private:
     // unopened files get highlighting too.
     std::vector<render::Segment> segments;
     std::vector<std::pair<std::size_t, std::size_t>> line_ranges;
+    // Rename mode: byte range of the new name inside the highlighted line
+    // (drawn green) — shows where on the line the change lands.
+    bool has_hit = false;
+    std::size_t hit_from = 0;
+    std::size_t hit_to = 0;
   };
   std::optional<Refs_peek> references_peek_;
   void refresh_references_peek();
@@ -2385,41 +2371,15 @@ private:
   std::uint64_t references_pending_gen_ = 0;
   void draw_references_band(float line_h);
   void apply_workspace_edits(const std::vector<lsp::File_edits> &files);
-  // The rename confirms first: a card lists the affected files and their
-  // change counts; the Apply row is what edits buffers and writes disk.
+  // gR confirms on the references surface (mode=rename): the rows ARE the
+  // occurrences, the peek shows the new name in place, Enter applies.
   void open_rename_confirm(std::vector<lsp::File_edits> edits,
-                           std::string new_name);
-  // The rename confirm is a file-list dialog like the references band:
-  // Up/Down/pointer pick a file, the preview panel follows the selection
-  // with its changed lines (syntax-colored), Enter applies, Esc cancels.
-  struct Rename_dialog {
-    std::vector<lsp::File_edits> edits;
-    std::vector<std::string> rows; // "path (N edits, open|disk)  line:col"
-    std::size_t selected = 0;
-    std::string new_name;
-  };
-  std::optional<Rename_dialog> rename_dialog_;
-  void rename_move(int delta);
-  void rename_click();
+                           std::string new_name, std::uint64_t revision);
   void rename_apply();
   void rename_cancel();
-  void draw_rename_band(float line_h);
-  void refresh_rename_preview();
-  // Workspace-rooted display path for the rename surfaces ("src/app/app.h"
-  // rather than a bare filename that two directories could share).
-  std::string rename_display_path(const std::filesystem::path &path) const;
-  // The rename confirm shows the changed lines, syntax-colored, in a
-  // preview panel next to the card (the scratch segment pipeline).
-  struct Rename_preview_row {
-    std::string title; // "path:line:col"
-    std::string text;  // the changed line, plain (fallback when uncolored)
-    std::vector<render::Segment> segments;
-    // Byte ranges of `text` the rename rewrote: drawn in the hit colour so
-    // the position of the change on the line is visible, not just the line.
-    std::vector<std::pair<std::size_t, std::size_t>> changed;
-  };
-  std::optional<std::vector<Rename_preview_row>> rename_preview_;
-  void draw_rename_preview(float line_h);
+  // Builds the band storage and enters the references state (superseding
+  // any other open surface). Shared by the grr fill and the gR confirm.
+  bool enter_references_band(Refs_band band);
   // One rename's complete undo record: open tabs revert through their own
   // journals (the recorded revisions pin validity), tabless files carry
   // their full pre and post content. A plain undo/redo consumes the txn

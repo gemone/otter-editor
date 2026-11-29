@@ -683,7 +683,10 @@ void Syntax_engine::rebuild_span_cache(std::size_t from, std::size_t to) {
                                  static_cast<uint32_t>(to));
   ts_query_cursor_exec(cursor_, query_, ts_tree_root_node(tree_));
 
-  // last-write-wins style map over the range, then compress into spans
+  // last-write-wins style map over the range, then compress into spans.
+  // The fill is a bulk store per capture (a per-byte assignment loop was a
+  // measurable slice of the post-edit re-query cost); the LAST capture to
+  // cover a byte wins, exactly as the element-wise version did.
   const std::size_t n = to - from;
   std::vector<int32_t> style(n, -1);
   TSQueryMatch match;
@@ -694,8 +697,10 @@ void Syntax_engine::rebuild_span_cache(std::size_t from, std::size_t to) {
                                         static_cast<uint32_t>(from));
       const auto e =
           std::min<uint32_t>(ts_node_end_byte(node), static_cast<uint32_t>(to));
-      for (auto b = s; b < e; ++b)
-        style[b - from] = static_cast<int32_t>(match.captures[c].index);
+      if (s >= e)
+        continue;
+      std::fill(style.begin() + (s - from), style.begin() + (e - from),
+                static_cast<int32_t>(match.captures[c].index));
     }
   }
   for (std::size_t b = 0; b < n;) {

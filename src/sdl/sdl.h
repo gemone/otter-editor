@@ -233,6 +233,11 @@ public:
 
   void set_title(std::string_view title);
 
+  // The current display mode's refresh rate for the display this window is
+  // on (0 when the platform cannot say). The App paces frames to it instead
+  // of hard-coding a rate; re-query when a window/display event arrives.
+  [[nodiscard]] int display_refresh_hz() const;
+
   // Enable keyboard text input (incl. IME composition) for this window.
   void start_text_input();
   // Disable it: modal states own the alphabet, so the IME must not see keys.

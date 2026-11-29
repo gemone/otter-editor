@@ -507,12 +507,15 @@ render::Color App::message_color(Severity severity) const {
 
 App::App() {
   // Frame-pacing budget: 120 Hz by default (the project's smoothness
-  // target); OTTER_FRAME_HZ tunes it, clamped to a sane 30..240 band so a
-  // typo cannot turn the loop into a spin or a slideshow.
+  // target). OTTER_FRAME_HZ pins it explicitly; otherwise run() adopts the
+  // display's own refresh rate once the window exists (a 60 Hz panel should
+  // not be driven at 120). Clamped to 30..240 so a typo cannot turn the loop
+  // into a spin or a slideshow.
   if (const auto hz = platform::env_var("OTTER_FRAME_HZ"); hz && !hz->empty()) {
     try {
       const long parsed = std::stol(*hz);
       frame_hz_ = static_cast<unsigned>(std::clamp<long>(parsed, 30, 240));
+      frame_hz_explicit_ = true;
     } catch (const std::exception &) {
       log_.warning("OTTER_FRAME_HZ is not a number: " + *hz);
     }
@@ -917,6 +920,9 @@ struct Render_stats {
   std::uint64_t tabs_ns = 0;
   std::uint64_t status_ns = 0;
   std::uint64_t present_ns = 0;
+  // Inside prep: the syntax query + property build, and the Lua rule pass.
+  std::uint64_t syntax_ns = 0;
+  std::uint64_t rules_ns = 0;
 };
 Render_stats g_render_stats;
 
@@ -945,6 +951,15 @@ int App::run() {
   if (!window)
     return startup_failed(window.error());
   window_ = std::move(*window);
+  // Pace frames to the panel actually in use (unless OTTER_FRAME_HZ pinned
+  // a rate). A 60 Hz display driven at 120 only burns CPU; a 144/165 Hz one
+  // gets the smoother cadence it can show. Display-change window events
+  // refresh this again below.
+  if (!frame_hz_explicit_) {
+    const int refresh = window_->display_refresh_hz();
+    if (refresh > 0)
+      frame_hz_ = static_cast<unsigned>(std::clamp(refresh, 30, 240));
+  }
 
   auto font_path = default_font_path();
   if (!font_path)
@@ -1246,10 +1261,12 @@ int App::run() {
             static_cast<unsigned long long>(s.geometry_calls),
             avg_ms(s.geometry_ns, s.geometry_calls));
     fprintf(stderr,
-            "[phase] prep=%.2f paint=%.2f tabs=%.2f status=%.2f present=%.2f\n",
+            "[phase] prep=%.2f paint=%.2f tabs=%.2f status=%.2f present=%.2f "
+            "syntax=%.2f rules=%.2f\n",
             avg_ms(s.prep_ns, s.frames), avg_ms(s.paint_ns, s.frames),
             avg_ms(s.tabs_ns, s.frames), avg_ms(s.status_ns, s.frames),
-            avg_ms(s.present_ns, s.frames));
+            avg_ms(s.present_ns, s.frames), avg_ms(s.syntax_ns, s.frames),
+            avg_ms(s.rules_ns, s.frames));
     fprintf(stderr,
             "[text] draw=%llu draw_misses=%llu measure=%llu "
             "measure_misses=%llu segments=%llu\n",
@@ -5194,6 +5211,14 @@ void App::draw() {
   // Render properties: syntax now; LSP diagnostics (priority 100) will use
   // the same tree later. Rebuilt per frame by design.
   document::PropertyIntervalTree properties;
+  // Sub-phase timing for the prep stage (OTTER_RENDER_STATS): the syntax
+  // query, the per-span property build and the Lua rule pass are the three
+  // candidates when `prep` dominates a frame.
+  const auto prep_mark = [render_stats] {
+    return render_stats ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
+  };
+  auto prep_syntax_begin = prep_mark();
   const auto add_syntax_spans = [&](std::size_t from, std::size_t to) {
     // Windowed parsing: only a streamed document needs this (heap documents
     // were parsed whole at open); it is a no-op inside the current window.
@@ -5240,9 +5265,22 @@ void App::draw() {
   // Script rules (rulings 2/3) join between syntax and diagnostics: one
   // 50 ms budgeted pass; failures log rate-limited and never break the
   // frame. Collected spans enter as lua-rule (priority 10) properties.
+  const auto prep_rules_begin = prep_mark();
+  if (render_stats && prep_syntax_begin != std::chrono::steady_clock::time_point{}) {
+    g_render_stats.syntax_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            prep_rules_begin - prep_syntax_begin)
+            .count());
+  }
   if (script_ != nullptr)
     script_->run_visible_rules(tab().doc, first_byte, visible_last_byte,
                                properties);
+  if (render_stats && prep_rules_begin != std::chrono::steady_clock::time_point{}) {
+    g_render_stats.rules_ns += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - prep_rules_begin)
+            .count());
+  }
   // LSP diagnostics (priority 100) paint over syntax colors. A zero-width
   // range (e.g. "expected ;") gets one byte so it stays visible.
   const std::string lsp_uri = lsp_.uri_for(tab().doc);
@@ -8521,6 +8559,14 @@ void App::handle_event(const sdl::Event &event) {
     end_block_drag(true);
     return;
   case sdl::Event_type::window:
+    // A resize/display change may have moved the window to a panel with a
+    // different refresh rate: re-adopt it (an explicit OTTER_FRAME_HZ wins).
+    if (!frame_hz_explicit_ && window_) {
+      const int refresh = window_->display_refresh_hz();
+      if (refresh > 0)
+        frame_hz_ = static_cast<unsigned>(std::clamp(refresh, 30, 240));
+    }
+    return;
   case sdl::Event_type::other:
     return;
   }

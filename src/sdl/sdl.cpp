@@ -620,6 +620,16 @@ void Window::set_title(std::string_view title) {
   SDL_SetWindowTitle(window_, std::string(title).c_str());
 }
 
+int Window::display_refresh_hz() const {
+  const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+  if (display == 0)
+    return 0;
+  const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(display);
+  if (mode == nullptr || mode->refresh_rate <= 0.0f)
+    return 0;
+  return static_cast<int>(mode->refresh_rate + 0.5f);
+}
+
 void File_dialog::callback(void *userdata, const char *const *filelist, int) {
   // canceled -> an empty list; error -> a null list: both mean "no path"
   std::string path;

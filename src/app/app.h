@@ -1253,6 +1253,7 @@ private:
   // iteration and clamps the next wait so the deferred frame lands on
   // time rather than after an idle 250 ms.
   unsigned frame_hz_ = 120;
+  bool frame_hz_explicit_ = false;
   std::chrono::steady_clock::time_point next_frame_due_{};
   bool frame_pending_ = false;
   // Shape maintenance throttle: its depth probe walks every node, so it

@@ -91,7 +91,31 @@ OTTER_BENCH_REAL=1 OTTER_RENDERER=software ./build/.../bench_render ...   # 对�
 OTTER_RENDER_STATS=1 ./build/linux/x86_64/release/otter                    # 实际使用
 ```
 
-## 5. 未做的部分（后续阶段）
+## 5. 优化点清单（按实测收益排序）
+
+已完成：
+
+| 项 | 收益（Linux/GPU，实测） |
+|---|---|
+| 文本按字符串缓存 shape，颜色 per-draw | reshape 70k→2k 次/5s；paint ~1.6→0.6 ms |
+| 默认 GPU 后端（策略链 + dummy 强制 software） | present 3.5→0.35 ms；滚动 CPU ~29%→~11% |
+| 帧限频 120Hz（`OTTER_FRAME_HZ`，延迟帧持久化到绘出） | 事件速率不再等于重绘速率；编辑 CPU ~7%→~5% |
+| 图集 2048² | 避免 CJK/emoji 回退触发多图集拆分 |
+| span 缓存 margin 4096→1024 + 批量填充 | 编辑时 syn_query ~0.48→~0.09 ms/帧 |
+| 捕获色透明查找 | 每 span 一次免分配查找 |
+| 显示刷新率自适应（窗口/显示器事件重查） | 60Hz 屏不再按 120Hz 驱动 |
+
+待做（按预期收益排序）：
+
+1. **行级保留缓存**（S3）：按 (doc revision, syntax generation, layout, theme, decor) 缓存每视觉行的展开文本与 segments；滚动时只构建新进入视口的行。当前 paint 0.1–0.3 ms，收益中等，但能压低大文件滚动。
+2. **矩形/文本分层绘制**（研究结论 1）：GPU 后端只合并相邻同材质几何命令；把所有实心矩形批量在前、文本在后可把每帧 draw call 从数百降到个位数。需要 Backend 增加"延迟矩形批次"，注意光标/选区覆盖层的顺序语义。
+3. **脏区合成（S4）**：GPU 下 present 已 ~0.35 ms，收益主要在减少绘制调用；`SDL_SetRenderTarget` 会 flush 且 present 前禁止，必须自带 frame texture。
+4. **语法增量重查询**：编辑后只查询 changed ranges ∩ 可视窗口（现在整窗重查）。
+5. **面板懒加载缓存**：tag bar 每帧重建 items（含 per-tab measure_text、可选 Lua ask）；多标签/多面板项目下可缓存为 (tabs, widths, theme) 键控。
+6. **流式文档滚动**：行索引前向扫描在持续输入时可能落后（后台扫描只在 idle 跑），可提高扫描优先级。
+7. **vsync 模式**：可选 `SDL_SetRenderVSync(1)` 让 present 自行阻塞（低延迟模式仍用显式 pacing）。
+
+## 6. 未做的部分（后续阶段）
 
 - 行级保留缓存（滚动只重绘新暴露的行）与带 padding 的语法/属性窗口。
 - 脏区合成：在 GPU 后端下收益主要来自减少绘制调用，而非 present；

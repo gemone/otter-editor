@@ -975,6 +975,24 @@ public:
   std::size_t references_peek_segment_count() const {
     return references_peek_ ? references_peek_->segments.size() : 0;
   }
+  // Test seam: the dialog's state without a window.
+  bool rename_dialog_open() const { return rename_dialog_.has_value(); }
+  std::size_t rename_dialog_selected() const {
+    return rename_dialog_ ? rename_dialog_->selected : 0;
+  }
+  std::string rename_preview_title(std::size_t index = 0) const {
+    return rename_preview_ && index < rename_preview_->size()
+               ? (*rename_preview_)[index].title
+               : std::string{};
+  }
+  std::size_t rename_preview_rows() const {
+    return rename_preview_ ? rename_preview_->size() : 0;
+  }
+  std::string rename_dialog_row(std::size_t index) const {
+    return rename_dialog_ && index < rename_dialog_->rows.size()
+               ? rename_dialog_->rows[index]
+               : std::string{};
+  }
   std::string references_band_row(std::size_t index) const {
     return references_band_ && index < references_band_->rows.size()
                ? references_band_->rows[index]
@@ -2357,8 +2375,24 @@ private:
   // change counts; the Apply row is what edits buffers and writes disk.
   void open_rename_confirm(std::vector<lsp::File_edits> edits,
                            std::string new_name);
+  // The rename confirm is a file-list dialog like the references band:
+  // Up/Down/pointer pick a file, the preview panel follows the selection
+  // with its changed lines (syntax-colored), Enter applies, Esc cancels.
+  struct Rename_dialog {
+    std::vector<lsp::File_edits> edits;
+    std::vector<std::string> rows; // "name (N edits, open|disk)"
+    std::size_t selected = 0;
+    std::string new_name;
+  };
+  std::optional<Rename_dialog> rename_dialog_;
+  void rename_move(int delta);
+  void rename_click();
+  void rename_apply();
+  void rename_cancel();
+  void draw_rename_band(float line_h);
+  void refresh_rename_preview();
   // The rename confirm shows the changed lines, syntax-colored, in a
-  // preview panel under the card (the scratch segment pipeline).
+  // preview panel next to the card (the scratch segment pipeline).
   struct Rename_preview_row {
     std::string title; // "name:line"
     std::vector<render::Segment> segments;

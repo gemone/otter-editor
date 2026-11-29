@@ -160,6 +160,23 @@ otter.state.keys("references", {
   ["<mouse-double>"] = "references_accept",
 })
 
+-- -- rename: the confirm dialog (pick a file, preview follows) --------------
+otter.state.keys("rename", {
+  ["<up>"] = "rename_prev",
+  ["<down>"] = "rename_next",
+  ["<wheel-up>"] = "rename_prev",
+  ["<wheel-down>"] = "rename_next",
+  ["ctrl-n"] = "rename_next",
+  ["ctrl-p"] = "rename_prev",
+  ["<ret>"] = "rename_apply",
+  ["y"] = "rename_apply",
+  ["<esc>"] = "rename_cancel",
+  ["ctrl-g"] = "rename_cancel",
+  ["n"] = "rename_cancel",
+  ["<mouse-left>"] = "rename_click",
+  ["<mouse-double>"] = "rename_apply",
+})
+
 -- -- browser: the file manager (C-x C-f / C-x C-d) --------------------------
 otter.state.keys("browser", {
   ["<up>"] = "browser_prev",

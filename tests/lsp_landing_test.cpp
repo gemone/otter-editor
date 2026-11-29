@@ -449,8 +449,8 @@ TEST_CASE("a rename is one undo across files, and redo re-applies") {
       {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
-  REQUIRE(app.popup_count() == 1); // the rename confirms before touching anything
-  otter::test::run_command(app, "popup_accept"); // the Apply row
+  REQUIRE(app.rename_dialog_open()); // the rename confirms before touching anything
+  otter::test::run_command(app, "rename_apply");
   REQUIRE(app.document().text_in_range(0, app.document().byte_length()) ==
           "zulu one\n");
 
@@ -491,8 +491,8 @@ TEST_CASE("an edit after the rename falls back to the tab's own history") {
       {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
-  REQUIRE(app.popup_count() == 1); // the rename confirms before touching anything
-  otter::test::run_command(app, "popup_accept"); // the Apply row
+  REQUIRE(app.rename_dialog_open()); // the rename confirms before touching anything
+  otter::test::run_command(app, "rename_apply");
   // An edit invalidates the transaction: undo reverts the EDIT, and the
   // rename (and its disk file) stay as applied.
   REQUIRE(app.editor().on_text_input("X"));
@@ -503,6 +503,38 @@ TEST_CASE("an edit after the rename falls back to the tab's own history") {
   std::ostringstream buffer;
   buffer << in.rdbuf();
   CHECK(buffer.str() == "zulu gamma\n");
+}
+
+TEST_CASE("the rename dialog lists files and the preview follows the selection") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_lsp_rdlg_a.txt", "alpha one\n");
+  const std::string c = write_file("otter_lsp_rdlg_c.txt", "alpha gamma\n");
+  REQUIRE(app.load_file(a));
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  Tab::Lsp_latch rename;
+  rename.kind = Kind::rename;
+  rename.rename_to = "zulu";
+  rename.workspace_edits = {
+      {otter::platform::path_to_uri(a), {{{0, 0}, {0, 5}, "zulu"}}},
+      {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
+  };
+  app.land_lsp_response(rename, stamp);
+  REQUIRE(app.rename_dialog_open());
+  CHECK(app.rename_dialog_row(0).find("open") != std::string::npos);
+  CHECK(app.rename_dialog_row(1).find("disk") != std::string::npos);
+  // The preview follows the selection, with the rename already applied.
+  REQUIRE(app.rename_preview_rows() >= 1);
+  CHECK(app.rename_preview_title().find("rdlg_a.txt:1") != std::string::npos);
+  otter::test::run_command(app, "rename_next");
+  CHECK(app.rename_dialog_selected() == 1);
+  CHECK(app.rename_preview_title().find("rdlg_c.txt:1") != std::string::npos);
+  // Enter (rename_apply) is the confirm.
+  otter::test::run_command(app, "rename_apply");
+  CHECK_FALSE(app.rename_dialog_open());
+  CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
+        "zulu one\n");
 }
 
 TEST_CASE("rename writes files no tab holds") {
@@ -522,8 +554,8 @@ TEST_CASE("rename writes files no tab holds") {
       {otter::platform::path_to_uri(c), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
-  REQUIRE(app.popup_count() == 1); // the rename confirms before touching anything
-  otter::test::run_command(app, "popup_accept"); // the Apply row
+  REQUIRE(app.rename_dialog_open()); // the rename confirms before touching anything
+  otter::test::run_command(app, "rename_apply");
   // The open tab renamed in place; the tabless file renamed on disk via the
   // atomic write — and no tab appeared for it.
   CHECK(app.document().text_in_range(0, app.document().byte_length()) ==
@@ -556,8 +588,8 @@ TEST_CASE("rename applies to open tabs as one undo record per file") {
       {otter::platform::path_to_uri(b), {{{0, 0}, {0, 5}, "zulu"}}},
   };
   app.land_lsp_response(rename, stamp);
-  REQUIRE(app.popup_count() == 1); // the rename confirms before touching anything
-  otter::test::run_command(app, "popup_accept"); // the Apply row
+  REQUIRE(app.rename_dialog_open()); // the rename confirms before touching anything
+  otter::test::run_command(app, "rename_apply");
   CHECK(ta->doc.text_in_range(0, ta->doc.byte_length()) ==
         "zulu one\nzulu two\n");
   CHECK(app.document().text_in_range(0, app.document().byte_length()) ==

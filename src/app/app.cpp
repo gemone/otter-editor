@@ -3120,7 +3120,8 @@ void App::clear_superseded_redirect(std::string_view target) {
   // predates the prompt/popup/fuzzy triad. Only these names are cleared; a
   // mode or plugin state is legitimately something to return to.
   if (active == "mx" || active == "prompt" || active == "popup" ||
-      active == "fuzzy" || active == "browser" || active == "references")
+      active == "fuzzy" || active == "browser" || active == "references" ||
+      active == "rename")
     // Return to the state the redirect was opened FROM (normal/visual), not
     // to none: clearing to none would silently turn a modal config into
     // plain insert after the popup closes.
@@ -3155,6 +3156,11 @@ float App::band_height() const {
                                       std::size_t{12});
     const float extra = references_band_->pending ? 2.0f : 1.0f;
     return (static_cast<float>(rows) + extra) * line_h + 10.0f;
+  }
+  if (rename_dialog_) {
+    const std::size_t rows =
+        std::min(rename_dialog_->rows.size(), std::size_t{12});
+    return (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
   }
   return 0.0f;
 }
@@ -5311,11 +5317,12 @@ void App::draw() {
   const bool modal_card_waiting =
       popup_modal_active() && popups_.front().defer_while_redirect &&
       echo_active() && states_.active_name() != "popup";
-  if (popup_modal_active() && !modal_card_waiting) {
+  if (popup_modal_active() && !modal_card_waiting)
     draw_popup(line_h);
+  else if (rename_dialog_) {
     draw_rename_preview(line_h);
-  }
-  else if (references_band_) {
+    draw_rename_band(line_h);
+  } else if (references_band_) {
     draw_references_peek(line_h);
     draw_references_band(line_h);
   }
@@ -5733,139 +5740,239 @@ void App::replace_smart() {
 
 void App::open_rename_confirm(std::vector<lsp::File_edits> edits,
                               std::string new_name) {
-  std::size_t files_n = 0;
-  std::size_t edit_n = 0;
-  std::size_t open_n = 0;
-  std::size_t disk_n = 0;
-  std::string body = "Rename to \"" + new_name + "\"\n";
-  for (const lsp::File_edits &file : edits) {
+  Rename_dialog dialog;
+  dialog.new_name = std::move(new_name);
+  dialog.edits = std::move(edits);
+  for (const lsp::File_edits &file : dialog.edits) {
     if (file.edits.empty())
       continue;
-    ++files_n;
-    edit_n += file.edits.size();
     const std::filesystem::path path = platform::uri_to_path(file.uri);
     const bool open =
         !path.empty() && find_tab_by_path(path.string()) != nullptr;
-    open ? ++open_n : ++disk_n;
-    if (files_n <= 8) {
-      std::string name;
-      try {
-        name = path.filename().string();
-      } catch (const std::system_error &) {
-        name = "?";
-      }
-      body += "  " + name + " (" + std::to_string(file.edits.size()) +
-              (open ? ", open" : ", on disk") + ")\n";
-    }
-  }
-  if (files_n > 8)
-    body += "  +" + std::to_string(files_n - 8) + " more\n";
-  body += std::to_string(edit_n) + " edit(s) in " + std::to_string(files_n) +
-          " file(s): " + std::to_string(open_n) + " open buffer(s), " +
-          std::to_string(disk_n) + " written to disk";
-  // Preview rows: the changed line per file with the rename applied,
-  // syntax-colored. Capped (4 files x 3 lines) — a preview, not a diff.
-  std::vector<Rename_preview_row> preview;
-  for (const lsp::File_edits &file : edits) {
-    if (preview.size() >= 10)
-      break;
-    if (file.edits.empty())
-      continue;
-    const std::filesystem::path path = platform::uri_to_path(file.uri);
-    const Tab *target =
-        path.empty() ? nullptr : find_tab_by_path(path.string());
-    const std::string lang =
-        path.empty() ? std::string{}
-                     : std::string(syntax::language_for_path(path.string()));
-    std::string file_name;
+    std::string name;
     try {
-      file_name = path.filename().string();
+      name = path.filename().string();
     } catch (const std::system_error &) {
-      file_name = "?";
+      name = "?";
     }
-    std::size_t per_file = 0;
-    // Group the file's edits by their start line (a rename usually hits
-    // one line once; several hits on one line splice together).
-    for (std::size_t e = 0; e < file.edits.size() && per_file < 3; ++e) {
-      const std::uint32_t line = file.edits[e].start.line;
-      if (e > 0 && file.edits[e - 1].start.line == line)
-        continue; // the first edit of each line builds the row
-      std::string line_text;
-      bool have_line = false;
-      if (target != nullptr) {
-        try {
-          const std::size_t from = target->doc.line_col_to_offset(line, 0);
-          const std::size_t to = std::min(
-              target->doc.byte_length(), from + (8u << 10));
-          line_text = target->doc.text_in_range(from, to);
+    dialog.rows.push_back(name + " (" + std::to_string(file.edits.size()) +
+                          (open ? " edits, open)" : " edits, disk)"));
+  }
+  if (dialog.rows.empty())
+    return;
+  // Supersede any open dialog, like the other surfaces.
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  discard_popups();
+  completion_panel_.reset();
+  hover_panel_.reset();
+  cancel_pending();
+  clear_preedit();
+  const std::string active = states_.active_name();
+  if (active == "fuzzy" || active == "browser" || active == "references" ||
+      active == "rename")
+    switch_state_back();
+  fuzzy_.reset();
+  browser_.reset();
+  rename_dialog_ = std::move(dialog);
+  refresh_rename_preview();
+  clear_superseded_redirect("rename");
+  if (auto switched = states_.switch_to("rename"); !switched) {
+    log_.warning("rename switch failed: " +
+                 keymap::state::message(switched.error()));
+    rename_dialog_.reset();
+    rename_preview_.reset();
+    return;
+  }
+  // The landing runs in the service tick (no key dirtied this frame):
+  // without the flag the dialog waits for the next keypress to render.
+  lsp_ui_dirty_ = true;
+}
+
+void App::refresh_rename_preview() {
+  rename_preview_.reset();
+  if (!rename_dialog_ || rename_dialog_->rows.empty())
+    return;
+  // Every row in `rows` covers exactly one File_edits (empty ones skipped
+  // at build time), so the selected index maps through to the file.
+  std::vector<const lsp::File_edits *> files;
+  for (const lsp::File_edits &file : rename_dialog_->edits)
+    if (!file.edits.empty())
+      files.push_back(&file);
+  if (rename_dialog_->selected >= files.size())
+    return;
+  const lsp::File_edits &file = *files[rename_dialog_->selected];
+  const std::filesystem::path path = platform::uri_to_path(file.uri);
+  const Tab *target =
+      path.empty() ? nullptr : find_tab_by_path(path.string());
+  const std::string lang =
+      path.empty() ? std::string{}
+                   : std::string(syntax::language_for_path(path.string()));
+  std::string file_name;
+  try {
+    file_name = path.filename().string();
+  } catch (const std::system_error &) {
+    file_name = "?";
+  }
+  std::vector<Rename_preview_row> preview;
+  std::size_t per_file = 0;
+  for (std::size_t e = 0; e < file.edits.size() && per_file < 8; ++e) {
+    const std::uint32_t line = file.edits[e].start.line;
+    if (e > 0 && file.edits[e - 1].start.line == line)
+      continue; // one row per changed line
+    std::string line_text;
+    bool have_line = false;
+    if (target != nullptr) {
+      try {
+        const std::size_t from = target->doc.line_col_to_offset(line, 0);
+        const std::size_t to =
+            std::min(target->doc.byte_length(), from + (8u << 10));
+        line_text = target->doc.text_in_range(from, to);
+        have_line = true;
+      } catch (const std::exception &) {
+        have_line = false;
+      }
+    } else if (!path.empty()) {
+      std::ifstream in(path, std::ios::binary);
+      std::string text;
+      std::uint32_t current = 0;
+      while (current <= line && std::getline(in, text)) {
+        if (current == line) {
+          line_text = text;
           have_line = true;
-        } catch (const std::exception &) {
-          have_line = false;
         }
-      } else if (!path.empty()) {
-        std::ifstream in(path, std::ios::binary);
-        std::string text;
-        std::uint32_t current = 0;
-        while (current <= line && std::getline(in, text)) {
-          if (current == line) {
-            line_text = text;
-            have_line = true;
-          }
-          ++current;
-        }
+        ++current;
       }
-      if (!have_line)
-        continue;
-      const std::size_t nl = line_text.find('\n');
-      const std::size_t line_len =
-          nl == std::string::npos ? line_text.size() : nl;
-      line_text.resize(line_len);
-      // Splice this line's edits, bottom-up.
-      std::vector<std::pair<std::size_t, std::pair<std::size_t, std::string>>>
-          line_splices;
-      for (const lsp::File_edits::Edit &edit : file.edits) {
-        if (edit.start.line != line)
-          continue;
-        std::size_t begin =
-            lsp::from_lsp_position(std::string_view(line_text), edit.start);
-        std::size_t end =
-            lsp::from_lsp_position(std::string_view(line_text), edit.end);
-        if (end < begin)
-          std::swap(begin, end);
-        begin = std::min(begin, line_text.size());
-        end = std::min(end, line_text.size());
-        line_splices.push_back({begin, {end, edit.new_text}});
-      }
-      std::sort(line_splices.begin(), line_splices.end(),
-                [](const auto &a, const auto &b) {
-                  return a.first > b.first;
-                });
-      for (const auto &[begin, rest] : line_splices)
-        line_text.replace(begin, rest.first - begin, rest.second);
-      Rename_preview_row row;
-      row.title = file_name + ":" + std::to_string(line + 1);
-      row.segments = syntax_segments(line_text, lang);
-      row.from = 0;
-      row.to = line_text.size();
-      preview.push_back(std::move(row));
-      ++per_file;
     }
+    if (!have_line)
+      continue;
+    const std::size_t nl = line_text.find('\n');
+    line_text.resize(nl == std::string::npos ? line_text.size() : nl);
+    std::vector<std::pair<std::size_t, std::pair<std::size_t, std::string>>>
+        line_splices;
+    for (const lsp::File_edits::Edit &edit : file.edits) {
+      if (edit.start.line != line)
+        continue;
+      std::size_t begin =
+          lsp::from_lsp_position(std::string_view(line_text), edit.start);
+      std::size_t end =
+          lsp::from_lsp_position(std::string_view(line_text), edit.end);
+      if (end < begin)
+        std::swap(begin, end);
+      begin = std::min(begin, line_text.size());
+      end = std::min(end, line_text.size());
+      line_splices.push_back({begin, {end, edit.new_text}});
+    }
+    std::sort(line_splices.begin(), line_splices.end(),
+              [](const auto &a, const auto &b) {
+                return a.first > b.first;
+              });
+    for (const auto &[begin, rest] : line_splices)
+      line_text.replace(begin, rest.first - begin, rest.second);
+    Rename_preview_row row;
+    row.title = file_name + ":" + std::to_string(line + 1);
+    row.segments = syntax_segments(line_text, lang);
+    row.from = 0;
+    row.to = line_text.size();
+    preview.push_back(std::move(row));
+    ++per_file;
   }
   rename_preview_ =
       preview.empty() ? std::nullopt
                       : std::optional<std::vector<Rename_preview_row>>(
                             std::move(preview));
-  Popup_action apply_row(
-      "Apply", [this, edits = std::move(edits)]() mutable {
-        apply_workspace_edits(edits);
-        rename_preview_.reset();
-      });
-  apply_row.key = "y";
-  Popup_action cancel_row("Cancel", [this] { rename_preview_.reset(); });
-  cancel_row.key = "n";
-  open_action_popup("Rename", body,
-                    {std::move(apply_row), std::move(cancel_row)},
-                    Severity::info);
+}
+
+void App::rename_move(int delta) {
+  if (!rename_dialog_ || rename_dialog_->rows.empty())
+    return;
+  const std::size_t count = rename_dialog_->rows.size();
+  if (delta >= 0)
+    rename_dialog_->selected =
+        (rename_dialog_->selected + static_cast<std::size_t>(delta)) % count;
+  else
+    rename_dialog_->selected =
+        (rename_dialog_->selected + count -
+         (static_cast<std::size_t>(-delta) % count)) %
+        count;
+  refresh_rename_preview();
+  lsp_ui_dirty_ = true;
+}
+
+void App::rename_click() {
+  if (!rename_dialog_ || rename_dialog_->rows.empty() || backend_ == nullptr)
+    return;
+  const float line_h = backend_->line_height();
+  if (line_h <= 0.0f)
+    return;
+  const float band_top = layout_.status_top - band_height();
+  const float rows_top = band_top + 5.0f + line_h + 2.0f;
+  if (pointer_y_ < rows_top)
+    return;
+  const std::size_t visible =
+      std::min(rename_dialog_->rows.size(), std::size_t{12});
+  if (visible == 0)
+    return;
+  const auto row =
+      static_cast<std::size_t>((pointer_y_ - rows_top) / line_h);
+  if (row >= visible)
+    return;
+  const std::size_t first = rename_dialog_->selected >= visible
+                                ? rename_dialog_->selected - visible + 1
+                                : 0;
+  const std::size_t index = first + row;
+  if (index >= rename_dialog_->rows.size())
+    return;
+  rename_dialog_->selected = index;
+  refresh_rename_preview();
+  lsp_ui_dirty_ = true;
+}
+
+void App::rename_apply() {
+  if (!rename_dialog_)
+    return;
+  std::vector<lsp::File_edits> edits = std::move(rename_dialog_->edits);
+  rename_dialog_.reset();
+  rename_preview_.reset();
+  if (states_.active_name() == "rename")
+    switch_state_back();
+  apply_workspace_edits(edits);
+}
+
+void App::rename_cancel() {
+  rename_dialog_.reset();
+  rename_preview_.reset();
+  if (states_.active_name() == "rename")
+    switch_state_back();
+}
+
+void App::draw_rename_band(float line_h) {
+  if (!rename_dialog_)
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  const std::size_t rows =
+      std::min(rename_dialog_->rows.size(), std::size_t{12});
+  const float y = draw_band(static_cast<float>(rows + 1) * line_h + 10.0f);
+  const float text_y = y + 5.0f;
+  const std::string header =
+      "Rename to \"" + rename_dialog_->new_name + "\" (" +
+      std::to_string(rename_dialog_->rows.size()) +
+      " files) — Enter applies, Esc cancels";
+  backend_->draw_text(kMargin, text_y, header, kStatusFg);
+  const std::size_t selected = rename_dialog_->selected;
+  const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    const std::size_t index = first_row + i;
+    const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    if (index == selected)
+      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+    backend_->draw_text(kMargin, row_y, rename_dialog_->rows[index],
+                        index == selected ? kLineNoCurFg : kStatusFg);
+  }
 }
 
 void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files) {
@@ -9673,6 +9780,32 @@ void App::setup_keymap() {
     log_.error("references state registration failed: " +
                keymap::state::message(added.error()));
 
+  // -- rename confirm: a file list with a live preview -----------------------
+  add_command("rename_next", "Rename: select the next file", "rename",
+              [this] { rename_move(1); });
+  add_command("rename_prev", "Rename: select the previous file", "rename",
+              [this] { rename_move(-1); });
+  add_command("rename_click", "Rename: select the file under the pointer",
+              "rename", [this] { rename_click(); });
+  add_command("rename_apply", "Rename: apply to every listed file", "rename",
+              [this] { rename_apply(); });
+  add_command("rename_cancel", "Rename: dismiss without changing anything",
+              "rename", [this] { rename_cancel(); });
+  keymap::state::State rename_state;
+  rename_state.name = "rename";
+  rename_state.display_name = "RENAME";
+  rename_state.text_input_policy =
+      keymap::state::Text_input_policy::redirect;
+  rename_state.on_exit = keymap::state::as_hook([this] {
+    rename_dialog_.reset();
+    rename_preview_.reset();
+  });
+  rename_state.on_text_input =
+      keymap::state::as_text_hook([](std::string_view) {});
+  if (auto added = states_.register_state(std::move(rename_state)); !added)
+    log_.error("rename state registration failed: " +
+               keymap::state::message(added.error()));
+
   // -- file manager commands and state ---------------------------------------
   // Same redirect contract as the fuzzy finder: the popup owns the keyboard,
   // and every command guards on browser_ because an overridden binding may
@@ -10503,10 +10636,6 @@ bool App::service_timers() {
   }
   if (pending_jump_) {
     service_pending_jump();
-    dirty = true;
-  }
-  if (rename_preview_ && !popup_modal_active()) {
-    rename_preview_.reset();
     dirty = true;
   }
   if (references_band_) {

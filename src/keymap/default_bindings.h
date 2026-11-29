@@ -252,6 +252,8 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"references", "<ret>", "references_accept"},
     {"references", "<esc>", "references_cancel"},
     {"references", "ctrl-g", "references_cancel"},
+    {"references", "<mouse-left>", "references_click"},
+    {"references", "<mouse-double>", "references_accept"},
 
     // ---- browser: the file manager (C-x C-f / C-x C-d) --------------------
     // The same echo-line vocabulary; Up/Down move the listing selection,

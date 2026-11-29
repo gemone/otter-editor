@@ -3526,6 +3526,35 @@ void App::references_move(int delta) {
   lsp_ui_dirty_ = true;
 }
 
+void App::references_click() {
+  if (!references_band_ || references_band_->pending || backend_ == nullptr)
+    return;
+  const float line_h = backend_->line_height();
+  if (line_h <= 0.0f)
+    return;
+  const float band_top = layout_.status_top - band_height();
+  const float rows_top = band_top + 5.0f + line_h + 2.0f; // below the header
+  if (pointer_y_ < rows_top)
+    return; // the header row carries no selection
+  const std::size_t visible =
+      std::min(references_band_->refs.size(), std::size_t{12});
+  if (visible == 0)
+    return;
+  const auto row =
+      static_cast<std::size_t>((pointer_y_ - rows_top) / line_h);
+  if (row >= visible)
+    return;
+  const std::size_t first = references_band_->selected >= visible
+                                ? references_band_->selected - visible + 1
+                                : 0;
+  const std::size_t index = first + row;
+  if (index >= references_band_->refs.size())
+    return;
+  references_band_->selected = index;
+  refresh_references_peek();
+  lsp_ui_dirty_ = true;
+}
+
 void App::references_accept() {
   if (!references_band_ || references_band_->refs.empty())
     return;
@@ -7973,6 +8002,8 @@ void App::handle_event(const sdl::Event &event) {
     // echo-line state (M-x) yields before the caret lands
     if (echo_active())
       switch_state_back();
+    pointer_x_ = event.mouse_x;
+    pointer_y_ = event.mouse_y;
     mouse_byte_ = byte_at(event.mouse_x, event.mouse_y);
     // Pointer gestures are pseudo-keys in the same keymap as keyboard
     // chords: <mouse-left>, <mouse-double>, <mouse-triple>. The default
@@ -9429,6 +9460,9 @@ void App::setup_keymap() {
               "references", [this] { references_move(-1); });
   add_command("references_accept", "References: jump to the selected hit",
               "references", [this] { references_accept(); });
+  add_command("references_click",
+              "References: select the row under the pointer", "references",
+              [this] { references_click(); });
   add_command("references_cancel", "References: dismiss the list", "references",
               [this] { references_close(); });
 

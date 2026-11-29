@@ -924,6 +924,7 @@ public:
   // band's unit tests drive the list without a window; the key layer is
   // covered by the binding rows).
   void references_move(int delta);
+  void references_click(); // a band press selects the row under the pointer
   void references_accept();
   void references_close();
   // Fuzzy finder popup state (tests assert the redirect + ranking pipeline

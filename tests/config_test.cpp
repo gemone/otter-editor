@@ -689,6 +689,8 @@ error("intentional failure")
   CHECK(refs_state_cmd("<down>") == "references_next");
   CHECK(refs_state_cmd("<ret>") == "references_accept");
   CHECK(refs_state_cmd("<esc>") == "references_cancel");
+  CHECK(refs_state_cmd("<mouse-left>") == "references_click");
+  CHECK(refs_state_cmd("<mouse-double>") == "references_accept");
 
   // Restore the suite's baseline escapes.
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");

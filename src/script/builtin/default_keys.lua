@@ -155,6 +155,9 @@ otter.state.keys("references", {
   ["<ret>"] = "references_accept",
   ["<esc>"] = "references_cancel",
   ["ctrl-g"] = "references_cancel",
+  -- A press selects the row under the pointer; a double press is Enter.
+  ["<mouse-left>"] = "references_click",
+  ["<mouse-double>"] = "references_accept",
 })
 
 -- -- browser: the file manager (C-x C-f / C-x C-d) --------------------------

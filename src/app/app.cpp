@@ -920,9 +920,13 @@ struct Render_stats {
   std::uint64_t tabs_ns = 0;
   std::uint64_t status_ns = 0;
   std::uint64_t present_ns = 0;
+  std::uint64_t max_draw_ns = 0;
   // Inside prep: the syntax query + property build, and the Lua rule pass.
   std::uint64_t syntax_ns = 0;
   std::uint64_t syntax_query_ns = 0;
+  std::uint64_t span_build_ns = 0;
+  std::uint64_t window_ns = 0;
+  std::uint64_t spans_built = 0;
   std::uint64_t rules_ns = 0;
 };
 Render_stats g_render_stats;
@@ -1264,10 +1268,11 @@ int App::run() {
                               static_cast<double>(count) / 1e6;
     };
     fprintf(stderr,
-            "[render] frames=%llu draw_ms_avg=%.2f draw_ms_total=%.1f "
-            "geom_calls=%llu geom_ms_avg=%.3f\n",
+            "[render] frames=%llu draw_ms_avg=%.2f draw_ms_max=%.2f "
+            "draw_ms_total=%.1f geom_calls=%llu geom_ms_avg=%.3f\n",
             static_cast<unsigned long long>(s.frames),
             avg_ms(s.draw_ns, s.frames),
+            static_cast<double>(s.max_draw_ns) / 1e6,
             static_cast<double>(s.draw_ns) / 1e6,
             static_cast<unsigned long long>(s.geometry_calls),
             avg_ms(s.geometry_ns, s.geometry_calls));
@@ -1278,9 +1283,12 @@ int App::run() {
             avg_ms(s.tabs_ns, s.frames), avg_ms(s.status_ns, s.frames),
             avg_ms(s.present_ns, s.frames), avg_ms(s.syntax_ns, s.frames),
             avg_ms(s.syntax_query_ns, s.frames), avg_ms(s.rules_ns, s.frames));
-    fprintf(stderr, "[syntax] parses=%llu parse_ms=%.1f\n",
+    fprintf(stderr, "[syntax] parses=%llu parse_ms=%.1f spans=%llu span_build_ms=%.2f window_ms=%.2f\n",
             static_cast<unsigned long long>(syntax_.parse_count()),
-            static_cast<double>(syntax_.parse_ns()) / 1e6);
+            static_cast<double>(syntax_.parse_ns()) / 1e6,
+            static_cast<unsigned long long>(s.spans_built),
+            static_cast<double>(s.span_build_ns) / 1e6,
+            static_cast<double>(s.window_ns) / 1e6);
     fprintf(stderr,
             "[text] draw=%llu draw_misses=%llu measure=%llu "
             "measure_misses=%llu segments=%llu\n",
@@ -5233,10 +5241,19 @@ void App::draw() {
                         : std::chrono::steady_clock::time_point{};
   };
   auto prep_syntax_begin = prep_mark();
+  auto span_build_begin = prep_syntax_begin;
   const auto add_syntax_spans = [&](std::size_t from, std::size_t to) {
     // Windowed parsing: only a streamed document needs this (heap documents
     // were parsed whole at open); it is a no-op inside the current window.
+    const auto window_begin =
+        render_stats ? std::chrono::steady_clock::now()
+                     : std::chrono::steady_clock::time_point{};
     syntax_.ensure_window(from, to, tab().doc);
+    if (render_stats)
+      g_render_stats.window_ns += static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - window_begin)
+              .count());
     const auto query_begin =
         render_stats ? std::chrono::steady_clock::now()
                      : std::chrono::steady_clock::time_point{};
@@ -5246,6 +5263,10 @@ void App::draw() {
           std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now() - query_begin)
               .count());
+    if (render_stats) {
+      span_build_begin = std::chrono::steady_clock::now();
+      g_render_stats.spans_built += spans.size();
+    }
     for (const syntax::Span &span : spans) {
       document::PropertySpan prop;
       prop.start_byte = span.start_byte;
@@ -5259,6 +5280,11 @@ void App::draw() {
       // showed up as the dominant prep cost on a large file).
       properties.append(std::move(prop));
     }
+    if (render_stats)
+      g_render_stats.span_build_ns += static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - span_build_begin)
+              .count());
   };
   if (visible_last_byte <= first_byte ||
       visible_last_byte - first_byte <= kLineDrawBytes * visible) {
@@ -5650,7 +5676,9 @@ void App::draw() {
           std::chrono::duration_cast<std::chrono::nanoseconds>(to - from)
               .count());
     };
-    g_render_stats.draw_ns += ns(stats_begin, phase_present);
+    const std::uint64_t frame_ns = ns(stats_begin, phase_present);
+    g_render_stats.draw_ns += frame_ns;
+    g_render_stats.max_draw_ns = std::max(g_render_stats.max_draw_ns, frame_ns);
     g_render_stats.prep_ns += ns(stats_begin, phase_prep);
     g_render_stats.paint_ns += ns(phase_prep, phase_paint);
     g_render_stats.tabs_ns += ns(phase_paint, phase_tabs);

@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <ctime>
 #include <string>
@@ -45,12 +46,21 @@ int main(int argc, char **argv) {
 
   // Modes: default = wheel scroll; `edit <path>` = typing burst at a fast
   // human rate (25 chars/s) into the opened file, the CPU number behind the
-  // "editing stays under 5%" target.
+  // "editing stays under 5%" target; `tabs <n> <path>` = open n copies of
+  // the file first, so the per-frame tab-strip work is part of the frame.
   const bool edit_mode = argc > 1 && std::string(argv[1]) == "edit";
+  const bool tabs_mode = argc > 1 && std::string(argv[1]) == "tabs";
+  int tab_count = 1;
+  int path_arg = edit_mode ? 2 : 1;
+  if (tabs_mode) {
+    tab_count = argc > 2 ? std::atoi(argv[2]) : 8;
+    path_arg = 3;
+  }
   const std::string path =
-      argc > (edit_mode ? 2 : 1) ? argv[edit_mode ? 2 : 1] : "src/app/app.cpp";
-  std::fprintf(stderr, "[bench] mode=%s stats_env=%s video=%s\n",
-               edit_mode ? "edit" : "scroll",
+      argc > path_arg ? argv[path_arg] : "src/app/app.cpp";
+  std::fprintf(stderr, "[bench] mode=%s tabs=%d stats_env=%s video=%s\n",
+               edit_mode ? "edit" : (tabs_mode ? "tabs" : "scroll"),
+               tab_count,
                std::getenv("OTTER_RENDER_STATS") != nullptr ? "on" : "off",
                std::getenv("SDL_VIDEODRIVER") != nullptr
                    ? std::getenv("SDL_VIDEODRIVER")
@@ -62,6 +72,19 @@ int main(int argc, char **argv) {
   }
   // Full-width editor: the workload should not include the sidebar.
   app.set_panel_visible("files", false);
+  if (tabs_mode) {
+    // Distinct paths: opening an already-open file switches to its tab.
+    for (int i = 1; i < tab_count; ++i) {
+      const std::string copy = path + ".tab" + std::to_string(i);
+      std::error_code ec;
+      std::filesystem::copy_file(path, copy,
+                                 std::filesystem::copy_options::overwrite_existing,
+                                 ec);
+      if (ec || !app.load_file(copy))
+        std::fprintf(stderr, "bench_render: tab %d failed\n", i);
+    }
+    std::fprintf(stderr, "[bench] open_tabs=%zu\n", app.tab_count());
+  }
 
   const std::clock_t cpu_begin = std::clock();
   std::thread driver([edit_mode] {

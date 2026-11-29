@@ -2357,6 +2357,16 @@ private:
   // change counts; the Apply row is what edits buffers and writes disk.
   void open_rename_confirm(std::vector<lsp::File_edits> edits,
                            std::string new_name);
+  // The rename confirm shows the changed lines, syntax-colored, in a
+  // preview panel under the card (the scratch segment pipeline).
+  struct Rename_preview_row {
+    std::string title; // "name:line"
+    std::vector<render::Segment> segments;
+    std::size_t from = 0;
+    std::size_t to = 0;
+  };
+  std::optional<std::vector<Rename_preview_row>> rename_preview_;
+  void draw_rename_preview(float line_h);
   // One rename's complete undo record: open tabs revert through their own
   // journals (the recorded revisions pin validity), tabless files carry
   // their full pre and post content. A plain undo/redo consumes the txn

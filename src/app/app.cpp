@@ -1308,6 +1308,13 @@ int App::run() {
             static_cast<unsigned long long>(text.measure_calls),
             static_cast<unsigned long long>(text.measure_misses),
             static_cast<unsigned long long>(text.segments));
+    fprintf(stderr, "[calls] per_frame rect=%.0f text=%.0f\n",
+            s.frames == 0 ? 0.0
+                          : static_cast<double>(text.rect_calls) /
+                                static_cast<double>(s.frames),
+            s.frames == 0 ? 0.0
+                          : static_cast<double>(text.draw_calls) /
+                                static_cast<double>(s.frames));
   }
   return 0;
 }

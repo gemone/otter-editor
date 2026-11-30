@@ -165,6 +165,10 @@ struct Text_stats {
   std::uint64_t measure_calls = 0;
   std::uint64_t measure_misses = 0;
   std::uint64_t segments = 0;
+  // Backend submission counts per frame (a GPU backend merges only
+  // CONSECUTIVE same-material draws, so interleaving rects and text is what
+  // decides the real draw-call count).
+  std::uint64_t rect_calls = 0;
 };
 Text_stats text_stats();
 // Segment construction counter (render/segment.cpp), folded into Text_stats.

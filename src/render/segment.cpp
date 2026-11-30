@@ -82,9 +82,23 @@ build_segments(std::string_view text, std::size_t line_start_byte,
         best_cover(props, line_start_byte + from, line_start_byte + to);
     if (invisible(prop))
       continue;
+    const std::uint32_t style_id = face_of(prop, styles);
+    // Coalesce with the previous run when the resolved STYLE is the same AND
+    // the bytes are contiguous: two adjacent property boundaries that resolve
+    // to one face (nested captures, a rule span inside a syntax span) cost
+    // one draw call, not two. The contiguity check is load-bearing — an
+    // invisible run in between is SKIPPED, and merging across its gap would
+    // shift the rest of the line left.
+    if (!out.empty() && out.back().style_id == style_id &&
+        out.back().doc_offset + out.back().text.size() ==
+            line_start_byte + from) {
+      out.back().text.append(text.substr(from, to - from));
+      note_segment();
+      continue;
+    }
     Segment segment;
     segment.text = std::string(text.substr(from, to - from));
-    segment.style_id = face_of(prop, styles);
+    segment.style_id = style_id;
     segment.doc_offset = line_start_byte + from;
     note_segment();
     out.push_back(std::move(segment));

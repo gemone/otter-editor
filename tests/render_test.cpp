@@ -129,15 +129,44 @@ TEST_CASE("build_segments: coverage, overlaps, invisibility, clamping") {
     const auto resolved = build_segments(text, kLine, props, &styles);
     REQUIRE(resolved.size() == 3);
     CHECK(resolved[1].style_id == warn);
-    // Without a table the name is inert; an unknown name resolves to the
-    // default style either way.
+    // Without a table the name is inert, so every run resolves to the default
+    // style and the whole contiguous line coalesces into ONE draw (see the
+    // segment builder's same-style/contiguous merge).
     const auto bare = build_segments(text, kLine, props);
-    REQUIRE(bare.size() == 3);
-    CHECK(bare[1].style_id == StyleTable::kDefaultStyleId);
+    REQUIRE(bare.size() == 1);
+    CHECK(bare[0].style_id == StyleTable::kDefaultStyleId);
+    CHECK(bare[0].text == "abcdef");
     StyleTable empty;
     const auto missing = build_segments(text, kLine, props, &empty);
-    REQUIRE(missing.size() == 3);
-    CHECK(missing[1].style_id == StyleTable::kDefaultStyleId);
+    REQUIRE(missing.size() == 1);
+    CHECK(missing[0].style_id == StyleTable::kDefaultStyleId);
+  }
+
+  SUBCASE("same-style runs coalesce unless an invisible gap separates them") {
+    // Two syntax spans that resolve to the SAME face: one draw, not two.
+    PropertyIntervalTree same;
+    same.insert(prop(100, 102, 3, 10, "syntax"));
+    same.insert(prop(102, 104, 3, 10, "syntax"));
+    const auto merged =
+        build_segments(text, kLine, line_props(same, kLine, kLine + 6));
+    REQUIRE(merged.size() == 2); // "abcd" + "ef"
+    CHECK(merged[0].text == "abcd");
+    CHECK(merged[0].doc_offset == kLine);
+
+    // ...but a hidden run in the middle must NOT be bridged: the bytes after
+    // it would slide left and the line would misalign.
+    PropertyIntervalTree gapped;
+    gapped.insert(prop(100, 102, 3, 10, "syntax"));
+    PropertySpan hidden = prop(102, 104, 0);
+    hidden.props.emplace("invisible", true);
+    gapped.insert(std::move(hidden));
+    gapped.insert(prop(104, 106, 3, 10, "syntax"));
+    const auto split =
+        build_segments(text, kLine, line_props(gapped, kLine, kLine + 6));
+    REQUIRE(split.size() == 2);
+    CHECK(split[0].text == "ab");
+    CHECK(split[1].text == "ef");
+    CHECK(split[1].doc_offset == kLine + 4);
   }
 
   SUBCASE("properties outside the line are clamped or ignored") {

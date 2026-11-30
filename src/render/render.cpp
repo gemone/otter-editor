@@ -33,6 +33,7 @@ public:
   }
 
   void draw_rect(float x, float y, float w, float h, Color c) override {
+    ++g_text_stats.rect_calls;
     renderer_.set_draw_color({c.r, c.g, c.b, c.a});
     renderer_.fill_rect({x, y, w, h});
   }

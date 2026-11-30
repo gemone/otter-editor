@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -118,7 +119,10 @@ private:
   bool exited_ = false;
   bool dragging_ = false;
   bool focused_ = false;
-  bool visible_ = false;
+  // Read by the PTY reader (its wake lambda decides whether to push a UI
+  // event) and written by the UI thread: atomic, so the cross-thread read
+  // is well-defined rather than a benign-looking race.
+  std::atomic<bool> visible_{false};
 
   // Geometry from the last render pass; the pointer and the resize logic
   // read the same numbers the cells were laid out with.

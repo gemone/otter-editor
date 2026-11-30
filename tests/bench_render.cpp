@@ -73,8 +73,10 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "bench_render: cannot open %s\n", path.c_str());
     return 1;
   }
-  // Full-width editor: the workload should not include the sidebar.
-  app.set_panel_visible("files", false);
+  // Full-width editor by default; OTTER_BENCH_FILES=1 keeps the sidebar so
+  // a "large project" run also pays the file-tree panel's per-frame work.
+  if (std::getenv("OTTER_BENCH_FILES") == nullptr)
+    app.set_panel_visible("files", false);
   if (idle_mode) {
     if (!app.terminal_open())
       std::fprintf(stderr, "bench_render: terminal unavailable\n");

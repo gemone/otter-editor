@@ -375,14 +375,19 @@ TEST_CASE("streamed documents parse only the viewport window") {
   CHECK(!engine.highlight_spans(mid, mid + 1000).empty());
 
   // An edit marks a large document's tree STALE instead of parsing per
-  // keystroke (the deferred-reparse contract): highlights are suspended —
-  // never served from offsets that predate the edit — until the service
-  // call runs, then the window re-parses and highlighting returns.
+  // keystroke (the deferred-reparse contract). Bytes BEFORE the edit never
+  // change, so their highlighting is still served — the visible screen keeps
+  // its colors while the user types further down — and only the edited tail
+  // is blank until the service call re-parses.
   doc.set_change_listener(
       [&](const otter::document::Change &c) { engine.consume(c, doc); });
   doc.insert(mid, "int inserted = 1;\n");
   CHECK(engine.stale());
+  CHECK(engine.stale_from() == mid);
   CHECK(engine.highlight_spans(mid, mid + 1000).empty());
+  // The window's own prefix (before the edit) keeps its highlighting: the
+  // bytes never changed, so the stale tree still describes them.
+  CHECK_FALSE(engine.highlight_spans(mid - 600, mid - 100).empty());
   REQUIRE(engine.service_reparse(doc));
   CHECK_FALSE(engine.stale());
   engine.ensure_window(mid, mid + 1000, doc);

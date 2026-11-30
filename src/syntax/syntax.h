@@ -151,16 +151,20 @@ public:
   // Fold one document change into the tree: ts_tree_edit + reparse.
   void consume(const document::Change &change, const document::Document &doc);
 
-  // Deferred reparse for large heap documents. An incremental parse of a
-  // multi-MiB document costs ~10-40 ms, so paying it per keystroke makes a
-  // fast typist the largest CPU consumer in the editor. Above
-  // kDeferredParseBytes consume() only marks the tree STALE; highlight_spans
-  // then returns nothing (the text draws uncolored) until the App calls
-  // service_reparse once typing pauses — one full parse per burst instead
-  // of one per key. Small documents and windowed (streamed) documents keep
-  // the immediate path.
+  // Deferred reparse for large documents. An incremental parse at this size
+  // costs 10-40 ms, so paying it per keystroke makes a fast typist the
+  // largest CPU consumer in the editor. Above kDeferredParseBytes consume()
+  // only records where the tree went stale; highlight_spans then serves the
+  // text BEFORE that point (an edit never changes earlier bytes) and stays
+  // blank after it, until the App calls service_reparse once typing pauses —
+  // one full parse per burst instead of one per key. Small documents keep
+  // the immediate incremental path.
   static constexpr std::size_t kDeferredParseBytes = 256 * 1024;
   [[nodiscard]] bool stale() const { return stale_; }
+  // First byte offset whose highlighting the stale tree can no longer
+  // vouch for (kNoLimit when not stale).
+  static constexpr std::size_t kNoLimit = static_cast<std::size_t>(-1);
+  [[nodiscard]] std::size_t stale_from() const { return stale_from_; }
   // Reparse from scratch when stale; no-op otherwise. Returns true when a
   // parse actually ran (the caller schedules a redraw).
   bool service_reparse(const document::Document &doc);
@@ -303,8 +307,9 @@ private:
   std::size_t span_to_ = 0;
   std::vector<Span> span_cache_;
   // A deferred-reparse tree: edits arrived but the parse has not run yet, so
-  // offsets in tree_/span_cache_ predate them (see kDeferredParseBytes).
+  // offsets at or past stale_from_ predate them (see kDeferredParseBytes).
   bool stale_ = false;
+  std::size_t stale_from_ = kNoLimit;
 };
 
 // File extension -> language id ("" = no grammar). Built-in table for now;

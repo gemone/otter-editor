@@ -396,9 +396,14 @@ void Syntax_engine::consume(const document::Change &c,
     return;
   // Large documents (heap or streamed): defer the reparse to
   // service_reparse (one parse per typing burst, not one per keystroke — an
-  // incremental parse at this size is 10-40 ms). Offsets in the tree now
-  // predate the edit, so highlights are suspended until the parse runs.
+  // incremental parse at this size is 10-40 ms). Bytes before the edit are
+  // unchanged, so highlighting up to that point stays valid; offsets at or
+  // past it do not, and the draw path clips there.
   if (doc.byte_length() > kDeferredParseBytes) {
+    // An already-stale tree keeps the EARLIEST point it can no longer vouch
+    // for (later edits only shrink the valid prefix).
+    stale_from_ =
+        stale_ ? std::min(stale_from_, c.byte_offset) : c.byte_offset;
     stale_ = true;
     return;
   }
@@ -688,8 +693,17 @@ bool Syntax_engine::load_query(std::string_view lang) {
 
 std::vector<Span> Syntax_engine::highlight_spans(std::size_t from,
                                                  std::size_t to) {
-  if (!query_ || !tree_ || from >= to || stale_)
+  if (!query_ || !tree_ || from >= to)
     return {};
+  // A stale tree (deferred reparse) still vouches for bytes BEFORE the first
+  // edit of the burst: those never change, so the visible screen keeps its
+  // colors while the user types further down. Past that point the spans are
+  // dropped rather than shifted.
+  if (stale_) {
+    to = std::min(to, stale_from_);
+    if (from >= to)
+      return {};
+  }
   const std::size_t base = windowed_ ? window_start_byte_ : 0;
   if (windowed_) {
     from = std::max(from, window_start_byte_);

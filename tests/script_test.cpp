@@ -3305,8 +3305,8 @@ TEST_CASE("otter.editor.configure sets the text padding") {
   };
 
   const auto defaults = app.editor_panel().padding();
-  CHECK(defaults.top == 40.0f);
-  CHECK(defaults.bottom == 10.0f);
+  CHECK(defaults.top == 8.0f);
+  CHECK(defaults.bottom == 4.0f);
   CHECK(defaults.left == 40.0f);
   CHECK(defaults.right == 0.0f);
 

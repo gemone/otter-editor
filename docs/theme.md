@@ -47,7 +47,8 @@
 | `panel.border.width` | 1 | 0–4 | 面板接缝粗细；`0` 隐藏接缝，`2–4` 向面板内侧加粗（布局预留不变，内容不位移） |
 | `panel.files.indent` | 12 | ≥0 | 文件树每层缩进（像素） |
 | `panel.output.pad` | 4 | ≥0 | 输出面板左侧内边距 |
-| `panel.editor.padding` | 内置 | ≥0 | 编辑器正文四边内边距（设置后统一四边；不设则用内置值） |
+| `panel.editor.padding` | — | ≥0 | 编辑器正文四边内边距（统一四边） |
+| `panel.editor.padding.top` / `.bottom` / `.left` / `.right` | 8 / 4 / 40 / 0 | ≥0 | 单边覆盖，优先于统一值 |
 
 ## 3. 自定义示例
 

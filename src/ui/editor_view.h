@@ -42,8 +42,12 @@ namespace otter::ui {
 // the right inset narrows the wrap column. Defaults are the pre-configuration
 // pixels (otter.editor.configure can change them).
 struct Editor_padding {
-  float top = kMargin;
-  float bottom = kBottomPad;
+  // The tab strip already separates the body from the chrome above, so the
+  // text needs only a small breathing space (the old 40 px kMargin left a
+  // conspicuous blank band). Themes can override every edge through
+  // panel.editor.padding / panel.editor.padding.<edge>.
+  float top = 8.0f;
+  float bottom = 4.0f;
   float left = kMargin;
   float right = 0.0f;
 };

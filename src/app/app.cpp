@@ -9043,6 +9043,16 @@ void App::update_geometry() {
       padding.left = all;
       padding.right = all;
     }
+    // Per-edge overrides (panel.editor.padding.top, ...); each falls back to
+    // the all-edges value above, then to the built-in default.
+    padding.top = render::chrome_metric(applied_theme_, "panel", "editor",
+                                        "padding.top", padding.top);
+    padding.bottom = render::chrome_metric(applied_theme_, "panel", "editor",
+                                           "padding.bottom", padding.bottom);
+    padding.left = render::chrome_metric(applied_theme_, "panel", "editor",
+                                         "padding.left", padding.left);
+    padding.right = render::chrome_metric(applied_theme_, "panel", "editor",
+                                          "padding.right", padding.right);
     editor_view_->set_padding(padding);
     editor_view_->update_metrics(*backend_, editor_body_rect());
   }

@@ -25,6 +25,7 @@
 #include "platform/file_lock.h"
 #include "platform/uri.h"
 #include "render/render.h"
+#include "ui/tab_bar.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/rollback.h"
@@ -234,6 +235,16 @@ void check_files_split(const otter::ui::Rect &files,
 } // namespace
 
 // -- progress badges (pure sampler) -----------------------------------------
+
+namespace {
+// The y of the editor body's FIRST text row, derived from the real chrome
+// (tab strip + the editor's current top padding) instead of a magic number:
+// these coordinate-based tests must keep meaning "row 0" when the padding is
+// retuned.
+float first_row_y(otter::app::App &app) {
+  return otter::ui::kTabBarHeight + app.editor_panel().padding().top + 5.0f;
+}
+} // namespace
 
 TEST_CASE("progress badges: each job alone, and the 1 MiB paste suffix") {
   using otter::app::Progress_readings;
@@ -490,7 +501,7 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   otter::sdl::push_wheel(-10.5f); // 10.5 units * 3 lines = 31.5 -> 31 down
-  otter::sdl::push_mouse_button(35.0f, 73.0f);
+  otter::sdl::push_mouse_button(35.0f, first_row_y(app));
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(app.viewport().first_line() == 31);
@@ -502,7 +513,7 @@ TEST_CASE("mouse click places the caret in the scrolled view") {
   otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
   otter::sdl::push_wheel(-10.5f);
-  otter::sdl::push_mouse_button(2000.0f, 73.0f);
+  otter::sdl::push_mouse_button(2000.0f, first_row_y(app2));
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(app2.editor().cursor().line(app2.document()) == 31);
@@ -541,9 +552,9 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   otter::test::hide_files_panel(app);
   REQUIRE(app.load_file(path));
   const std::size_t before = app.document().byte_length();
-  otter::sdl::push_mouse_button(35.0f, 73.0f);
-  otter::sdl::push_mouse_motion(2000.0f, 73.0f);
-  otter::sdl::push_mouse_button(35.0f, 73.0f, 1, false);
+  otter::sdl::push_mouse_button(35.0f, first_row_y(app));
+  otter::sdl::push_mouse_motion(2000.0f, first_row_y(app));
+  otter::sdl::push_mouse_button(35.0f, first_row_y(app), 1, false);
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   CHECK(app.editor().selection_range().first == 0);
@@ -554,7 +565,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   App app2;
   otter::test::hide_files_panel(app2);
   REQUIRE(app2.load_file(path));
-  otter::sdl::push_mouse_button(2000.0f, 73.0f, 3);
+  otter::sdl::push_mouse_button(2000.0f, first_row_y(app2), 3);
   otter::sdl::push_quit();
   REQUIRE(app2.run() == 0);
   CHECK(app2.editor().selection_range().first == 0);
@@ -564,7 +575,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   App app3;
   otter::test::hide_files_panel(app3);
   REQUIRE(app3.load_file(path));
-  otter::sdl::push_mouse_button(2000.0f, 73.0f, 2);
+  otter::sdl::push_mouse_button(2000.0f, first_row_y(app3), 2);
   otter::sdl::push_quit();
   REQUIRE(app3.run() == 0);
   CHECK(app3.editor().selection_range().first == 8); // "baz"
@@ -574,7 +585,7 @@ TEST_CASE("mouse selection: drag, double click, triple click, shift keys") {
   App app4;
   otter::test::hide_files_panel(app4);
   REQUIRE(app4.load_file(path));
-  otter::sdl::push_mouse_button(35.0f, 73.0f); // caret (0,0)
+  otter::sdl::push_mouse_button(35.0f, first_row_y(app4)); // caret (0,0)
   otter::sdl::push_key(Key::down, /*shift=*/true);
   otter::sdl::push_quit();
   REQUIRE(app4.run() == 0);
@@ -3756,7 +3767,7 @@ TEST_CASE(
   CHECK(focus.focus()->id() == "files");
 
   // The focused panel owns the pointer: the press must not move the body.
-  otter::sdl::push_mouse_button(35.0f, 73.0f);
+  otter::sdl::push_mouse_button(35.0f, first_row_y(app));
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
@@ -4074,7 +4085,7 @@ TEST_CASE(
   // First press focuses files (no caret move), second (560 >= 256) focuses
   // the editor and places the caret exactly as a body click always has.
   otter::sdl::push_mouse_button(100.0f, 50.0f);
-  otter::sdl::push_mouse_button(560.0f, 73.0f);
+  otter::sdl::push_mouse_button(560.0f, first_row_y(app));
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 

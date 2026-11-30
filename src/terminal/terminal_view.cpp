@@ -104,8 +104,9 @@ void Terminal_view::ensure_engine() {
   // The PTY reader runs on librio's IO thread: it may only flip an atomic
   // and push one SDL user event (thread-safe, coalesced by the engine). A
   // hidden panel's output is not pushed — the show path pulls once.
-  engine_ = Engine::create([this] {
-    if (visible_.load(std::memory_order_relaxed))
+  engine_ = Engine::create([flag = wake_enabled_] {
+    // By value: the flag outlives the engine (see the member comment).
+    if (flag->load(std::memory_order_relaxed))
       sdl::push_wakeup();
   });
   if (engine_)
@@ -206,7 +207,7 @@ void Terminal_view::on_focus_changed(bool focused) {
 }
 
 void Terminal_view::on_visibility_changed(bool visible) {
-  visible_.store(visible, std::memory_order_relaxed);
+  wake_enabled_->store(visible, std::memory_order_relaxed);
   if (visible && surface_) {
     // Pull whatever accumulated while hidden; the App's visibility event
     // already schedules this frame's draw.

@@ -5702,6 +5702,21 @@ void App::draw() {
     g_render_stats.tabs_ns += ns(phase_paint, phase_tabs);
     g_render_stats.status_ns += ns(phase_tabs, phase_status);
     g_render_stats.present_ns += ns(phase_status, phase_present);
+    // A frame past the 120 Hz budget is a visible hitch: name the phase that
+    // caused it and the window it happened over, so a jank report is
+    // actionable instead of a single max number.
+    if (frame_ns > 8'000'000) {
+      const auto ms = [&](std::uint64_t v) {
+        return static_cast<double>(v) / 1e6;
+      };
+      fprintf(stderr,
+              "[slow] total=%.1f prep=%.1f paint=%.1f tabs=%.1f status=%.1f "
+              "present=%.1f first_line=%zu rows=%zu\n",
+              ms(frame_ns), ms(ns(stats_begin, phase_prep)),
+              ms(ns(phase_prep, phase_paint)), ms(ns(phase_paint, phase_tabs)),
+              ms(ns(phase_tabs, phase_status)), ms(ns(phase_status, phase_present)),
+              first_line, visible);
+    }
   }
 }
 

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -108,6 +109,12 @@ private:
 
   keymap::Keymap keymap_;
 
+  // Shared with the PTY reader's wake lambda and declared BEFORE the engine
+  // on purpose: the engine destructor joins the IO thread, and the lambda
+  // must still see a live flag while that join runs (capturing `this` would
+  // read a member that reverse-order destruction had already torn down).
+  std::shared_ptr<std::atomic<bool>> wake_enabled_ =
+      std::make_shared<std::atomic<bool>>(false);
   // Destruction order: the surface (which references the engine) dies
   // before the engine.
   std::unique_ptr<Engine> engine_;
@@ -119,10 +126,6 @@ private:
   bool exited_ = false;
   bool dragging_ = false;
   bool focused_ = false;
-  // Read by the PTY reader (its wake lambda decides whether to push a UI
-  // event) and written by the UI thread: atomic, so the cross-thread read
-  // is well-defined rather than a benign-looking race.
-  std::atomic<bool> visible_{false};
 
   // Geometry from the last render pass; the pointer and the resize logic
   // read the same numbers the cells were laid out with.

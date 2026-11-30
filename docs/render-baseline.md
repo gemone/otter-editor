@@ -81,6 +81,15 @@ Windows（QEMU VM，无可用 GPU 驱动 → 策略链回退 software）：
 4. Windows VM 没有可用的 gpu/vulkan/opengl 驱动，策略链如实回退 software；
    真实 Windows 桌面应命中 GPU 后端（启动日志 `renderer: <name>` 可确认）。
 
+### 已知卡顿上限
+
+- **68 MB 文件跨窗解析**：流式文档每离开 128 KiB 窗口一次，会在 `prep` 段花 ~20–26 ms 重解析
+  （`[slow]` 行会指名）。这是当前唯一超过 8.3 ms 预算的常规路径；按正常滚动速度约每分钟一次。
+  彻底消除需要把窗口解析放到后台线程（tree-sitter 树可脱离源文本查询，但需快照拷贝与代际
+  校验），风险高于收益，**暂不做**，已列为后续候选。
+- `OTTER_RENDER_STATS=1` 会对任何超预算帧打印 `[slow] total=… prep=… paint=… present=… first_line=… rows=…`，
+  卡顿报告可直接定位阶段。
+
 ## 4. 复测
 
 ```sh

@@ -133,6 +133,16 @@ int main(int argc, char **argv) {
     } else {
       otter::sdl::push_quit();
     }
+    // Safety net: if the app swallowed the request (an unexpected card, a
+    // chord that opened a dialog), keep asking instead of leaving a headless
+    // process behind (a stray bench was found still running days later).
+    for (int i = 0; i < 60; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      otter::sdl::push_quit();
+      otter::sdl::push_key(otter::sdl::Key::escape); // close any card
+      otter::sdl::push_key(otter::sdl::Key::enter);  // then accept [y/N]
+      otter::sdl::push_key(otter::sdl::Key::enter);
+    }
   });
   const int rc = app.run();
   driver.join();

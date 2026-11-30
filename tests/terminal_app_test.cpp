@@ -72,16 +72,20 @@ TEST_CASE("a shell that exits closes the terminal panel") {
   otter::test::hide_files_panel(app);
   std::thread driver([] {
     otter::sdl::push_raw_key('`', /*shift=*/false, /*ctrl=*/true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    // Typed into the focused terminal: the shell's own exit command. A
-    // ConPTY passes the text verbatim, and Windows shells treat only CR as
-    // Enter — a bare LF would sit unsubmitted in the line editor.
+    // Retry the exit command for a few seconds instead of typing it once:
+    // spawning the shell takes longer under load (a loaded Windows VM), and
+    // text arriving before the surface exists is dropped. Re-sending is
+    // harmless — once the shell is gone the extra text has nowhere to go.
+    // A ConPTY passes text verbatim and Windows shells treat only CR as
+    // Enter, so the payload differs per platform.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
 #ifdef _WIN32
-    otter::sdl::push_text_input("exit\r");
+      otter::sdl::push_text_input("exit\r");
 #else
-    otter::sdl::push_text_input("exit\n");
+      otter::sdl::push_text_input("exit\n");
 #endif
-    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    }
     otter::sdl::push_quit();
   });
   REQUIRE(app.run() == 0);

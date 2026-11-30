@@ -93,6 +93,10 @@ OTTER_RENDER_STATS=1 ./build/linux/x86_64/release/otter                    # 实
 
 ## 5. 优化点清单（按实测收益排序）
 
+**侧边栏基线（`OTTER_BENCH_FILES=1`，仓库文件树 + 8 标签，5s）**：滚动 draw 1.3–2.3 ms（paint 0.6–0.8 ms，
+文件树每行 icon 测量 + 名称截断 + depth 计算），CPU 0.48–0.51 s（~9%）；编辑 CPU 0.32–0.41 s（~6–7%），
+仍在 8.3 ms 帧预算内。首帧 max 17–74 ms 是文件树首次列目录/clangd 索引的一次性开销。
+
 **大文件基线（68 MB / 90 万行 C++，`bench_render`）**：滚动 draw 平均 0.70 ms、最大 27.7 ms（首帧窗口解析）、
 CPU 0.16 s / 5.3 s（3%）；编辑 0.26 s（4.8%），一次打字突发只重解析 1 次；RSS ≈ 103 MB。
 

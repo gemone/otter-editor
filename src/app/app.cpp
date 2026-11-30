@@ -5402,7 +5402,7 @@ void App::draw() {
     search_highlights_dirty_ = true;
   if (search_highlights_dirty_)
     refresh_search_highlights();
-  const ui::Chrome chrome{&applied_theme_.styles};
+  const ui::Chrome chrome{&applied_theme_.styles, &applied_theme_};
   // A copy: a render slot can destroy the panel being painted, and the
   // destroy rebuilds layout_.panels mid-loop (the remove_leaf recompute), so
   // the range-for would read destroyed elements for the rest of the frame —
@@ -5463,11 +5463,24 @@ void App::draw() {
                                           ui::kPanelFocusAccent));
   }
   // Panel seams paint AFTER the panels (so no panel overpaints them) and
-  // BEFORE the status bar and overlays (which stay on top). Every 1px seam in
-  // a frame shares panel.separator.
-  const render::Color seam_color = separator_color();
-  for (const ui::Rect &seam : layout_.separators)
-    backend_->draw_rect(seam.x, seam.y, seam.w, seam.h, seam_color);
+  // BEFORE the status bar and overlays (which stay on top). The colour is
+  // `panel.border` (falling back to panel.separator's old meaning) and the
+  // thickness is the `panel.border.width` metric: 0 removes the seams, 2..4
+  // grow them inward from the seam's leading edge (the layout still reserves
+  // the same space, so content never shifts).
+  const render::Color seam_color = render::chrome_color(
+      &applied_theme_.styles, "panel", {}, "border", separator_color());
+  const float seam_width = std::clamp(
+      render::chrome_metric(applied_theme_, "panel", {}, "border.width", 1.0f),
+      0.0f, 4.0f);
+  for (const ui::Rect &seam : layout_.separators) {
+    if (seam_width <= 0.0f)
+      break;
+    const float grow = seam_width - 1.0f;
+    const bool vertical = seam.w <= seam.h;
+    backend_->draw_rect(seam.x, seam.y, vertical ? seam.w + grow : seam.w,
+                        vertical ? seam.h : seam.h + grow, seam_color);
+  }
   // A seam sits on the FOLLOWING child's leading pixel, so it would clip the
   // editor's own scrollbar corner; repaint the overlay bars above the seams.
   if (editor_container_->visible())
@@ -9018,8 +9031,21 @@ void App::update_geometry() {
   // place and let the next visible pass refresh them. The rect is the same
   // shrunk one draw() renders with, so the byte mapping and the painted
   // origin cannot disagree about the strip offset.
-  if (!editor_container_->rect().empty())
+  if (!editor_container_->rect().empty()) {
+    // Panel padding is a theme metric (panel.editor.padding, all four edges);
+    // absent, the Editor_view's built-in padding stands.
+    ui::Editor_padding padding;
+    const float all = render::chrome_metric(applied_theme_, "panel", "editor",
+                                            "padding", -1.0f);
+    if (all >= 0.0f) {
+      padding.top = all;
+      padding.bottom = all;
+      padding.left = all;
+      padding.right = all;
+    }
+    editor_view_->set_padding(padding);
     editor_view_->update_metrics(*backend_, editor_body_rect());
+  }
   // The sidebar derives its row count from the same rect pass; a resize is
   // what re-reveals the selection (wheel scrolling must survive redraws).
   if (file_tree_view_ != nullptr && !file_tree_container_->rect().empty())

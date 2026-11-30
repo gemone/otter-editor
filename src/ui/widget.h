@@ -17,6 +17,7 @@
 namespace otter::render {
 class Backend;
 class StyleTable;
+struct Applied_theme;
 } // namespace otter::render
 
 namespace otter::keymap {
@@ -58,6 +59,10 @@ inline std::string_view kind_name(Widget_kind kind) {
 // Panel owns a Widget: putting it with the container would force a cycle.
 struct Chrome {
   const render::StyleTable *styles = nullptr;
+  // The applied theme also carries the numeric chrome knobs (paddings,
+  // indents). Null in tests/fakes, where the widgets' built-in defaults
+  // apply; a forward-declared pointer keeps this header dependency-free.
+  const render::Applied_theme *theme = nullptr;
 };
 
 // What a widget did with a key its panel's key layer did not match. Only

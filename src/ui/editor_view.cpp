@@ -2,6 +2,8 @@
 
 #include "ui/editor_view.h"
 
+#include "render/theme.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -165,14 +167,17 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       resolve_color(styles, "line.number", kLineNoFg);
   const render::Color line_number_current_fg =
       resolve_color(styles, "line.number.current", kLineNoCurFg);
-  const render::Color separator_fg =
-      resolve_color(styles, "panel.separator", kSeparator);
+  const render::Color separator_fg = chrome_color(
+      styles, "panel", "editor", "gutter.border",
+      resolve_color(styles, "panel.separator", kSeparator));
+  const render::Color gutter_bg = chrome_color(
+      styles, "panel", "editor", "gutter.background", kPanelBg);
   const render::Color search_bg =
       resolve_color(styles, "search.match", kSearchMatchBg);
   scrollbar_track_ = resolve_color(styles, "scrollbar.track", separator_fg);
   scrollbar_thumb_ = resolve_color(styles, "scrollbar.thumb", kLineNoFg);
 
-  backend.draw_rect(rect.x, rect.y, gutter_width_, rect.h, kPanelBg);
+  backend.draw_rect(rect.x, rect.y, gutter_width_, rect.h, gutter_bg);
   backend.draw_rect(rect.x + gutter_width_, rect.y, 1.0f, rect.h, separator_fg);
 
   // the caret line's band on every visual row it occupies (text area only —

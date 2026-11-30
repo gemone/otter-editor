@@ -251,6 +251,38 @@ TEST_CASE("theme: shipped dark.json carries the icon and chrome styles") {
     CHECK(theme.styles.count(std::string(style)) == 1);
 }
 
+TEST_CASE("theme: panel chrome resolves per panel, then shared, then fallback") {
+  // chrome_color/chrome_metric are the panel-chrome entry points: a widget
+  // asks for "panel.<id>.<key>, then panel.<key>, then its built-in
+  // constant", so one panel can be restyled without disturbing the rest.
+  ThemeDef theme;
+  theme.styles = {
+      {"panel.background", {10, 11, 12, 255}},
+      {"panel.files.background", {20, 21, 22, 255}},
+  };
+  theme.metrics = {{"panel.border.width", 3.0f},
+                   {"panel.files.border.width", 2.0f}};
+  Applied_theme applied;
+  apply_theme(theme, applied);
+
+  const Color fallback{9, 9, 9, 255};
+  // Per-panel key wins.
+  CHECK(chrome_color(&applied.styles, "panel", "files", "background", fallback) ==
+        Color{20, 21, 22, 255});
+  // A panel without its own key takes the shared one.
+  CHECK(chrome_color(&applied.styles, "panel", "output", "background", fallback) ==
+        Color{10, 11, 12, 255});
+  // An absent key falls through to the widget's constant.
+  CHECK(chrome_color(&applied.styles, "panel", "output", "text", fallback) ==
+        fallback);
+  CHECK(chrome_color(nullptr, "panel", "files", "background", fallback) ==
+        fallback);
+
+  CHECK(chrome_metric(applied, "panel", "files", "border.width", 1.0f) == 2.0f);
+  CHECK(chrome_metric(applied, "panel", "", "border.width", 1.0f) == 3.0f);
+  CHECK(chrome_metric(applied, "panel", "", "missing", 7.0f) == 7.0f);
+}
+
 TEST_CASE("theme: message.* resolves by key and falls back when omitted") {
   // The App resolves the toast/notice colours through ui::resolve_color with
   // the pre-theme palette as the fallback; this is the same contract.

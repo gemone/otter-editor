@@ -28,6 +28,8 @@ template <class T> using Result = std::expected<T, Error>;
 
 struct Color {
   std::uint8_t r, g, b, a;
+
+  bool operator==(const Color &other) const = default;
 };
 
 // The one Style -> Color conversion every chrome surface uses; duplicating

@@ -1,5 +1,7 @@
 #include "ui/output_view.h"
 
+#include "render/theme.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <string_view>
@@ -31,10 +33,12 @@ constexpr std::size_t kMaxRenderBytes = 4096;
 Output_view::Output_view(std::size_t cap) : cap_(cap) {}
 
 void Output_view::render(render::Backend &backend, const Rect &rect,
-                         const Chrome & /*chrome*/) {
+                         const Chrome &chrome) {
   // Always paint the background: an empty log is still a panel, and a toggle
   // must not leave whatever was underneath showing through.
-  backend.draw_rect(rect.x, rect.y, rect.w, rect.h, kPanelBg);
+  backend.draw_rect(rect.x, rect.y, rect.w, rect.h,
+                    chrome_color(chrome.styles, "panel", "output", "background",
+                                 kPanelBg));
   const float line_height = backend.line_height();
   const Measure metrics = measure(rect, line_height);
   viewport_rows_ = metrics.viewport_rows;
@@ -47,7 +51,9 @@ void Output_view::render(render::Backend &backend, const Rect &rect,
   // Reserve the ellipsis's own advance so a truncated line still fits the
   // panel including the glyph that marks it truncated.
   const float ellipsis_width = backend.measure_text(kEllipsis);
-  const float x = rect.x + kOutputPad;
+  const float pad =
+      chrome_metric(chrome.theme, "panel", "output", "pad", kOutputPad);
+  const float x = rect.x + pad;
   const float available = rect.x + rect.w - x;
   if (available <= 0.0f)
     return;
@@ -64,7 +70,9 @@ void Output_view::render(render::Backend &backend, const Rect &rect,
     // An empty (or fully-clipped-away) line has nothing to paint.
     if (fitted.prefix.empty() && !fitted.truncated)
       continue;
-    backend.draw_text(x, y, fitted.prefix, kLineNoCurFg);
+    backend.draw_text(x, y, fitted.prefix,
+                      chrome_color(chrome.styles, "panel", "output", "text",
+                                   kLineNoCurFg));
     // The ellipsis only fits when it is at least as narrow as the whole slot;
     // otherwise the line is simply clipped to nothing.
     if (fitted.truncated && ellipsis_width <= available)

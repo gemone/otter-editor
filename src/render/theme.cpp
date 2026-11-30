@@ -168,6 +168,14 @@ bool load_theme(const std::string &path, ThemeDef &out) {
         if (style.is_string())
           theme.captures.emplace(capture, style.get<std::string>());
     }
+    // Numeric chrome knobs: panel border widths, paddings. Only numbers are
+    // accepted; a malformed entry is ignored rather than failing the theme.
+    if (const auto it = json.find("metrics");
+        it != json.end() && it->is_object()) {
+      for (const auto &[name, node] : it->items())
+        if (node.is_number())
+          theme.metrics.emplace(name, node.get<float>());
+    }
   } catch (const nlohmann::json::exception &) {
     return false;
   }
@@ -178,6 +186,7 @@ bool load_theme(const std::string &path, ThemeDef &out) {
 void apply_theme(const ThemeDef &theme, Applied_theme &out) {
   out.styles.clear();
   out.captures.clear();
+  out.metrics = theme.metrics;
 
   std::unordered_map<std::string, std::uint32_t> ids;
   ids.emplace("default", StyleTable::kDefaultStyleId);

@@ -1,5 +1,7 @@
 #include "ui/file_tree_view.h"
 
+#include "render/theme.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
@@ -28,9 +30,11 @@ constexpr float kIndent = 12.0f;
 // line numbers used to share one colour, which made the panels blend.
 render::Color selection_color(const render::StyleTable *styles) {
   // Inner call supplies the legacy name's colour as the outer tree.selection
-  // fallback, so the precedence stays exact with one lookup per name.
+  // fallback, so the precedence stays exact with one lookup per name. The
+  // per-panel key (panel.files.selection) then wins over both.
   const render::Color legacy = resolve_color(styles, "selection", kSelectionBg);
-  return resolve_color(styles, "tree.selection", legacy);
+  return chrome_color(styles, "panel", "files", "selection",
+                      resolve_color(styles, "tree.selection", legacy));
 }
 
 // Row names resolve tree.text. With no theme the pre-theme row colour keeps
@@ -41,7 +45,8 @@ render::Color row_text_color(const render::StyleTable *styles) {
     return kLineNoCurFg;
   const render::Color theme_default =
       render::color_of(styles->get(render::StyleTable::kDefaultStyleId));
-  return resolve_color(styles, "tree.text", theme_default);
+  return chrome_color(styles, "panel", "files", "text",
+                      resolve_color(styles, "tree.text", theme_default));
 }
 
 // Icons name their style ("icon.source") so a theme switch only changes what
@@ -85,7 +90,9 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
                             const Chrome &chrome) {
   // An empty tree paints only the background: no placeholder text (the
   // status line already says what happened on a failed root).
-  backend.draw_rect(rect.x, rect.y, rect.w, rect.h, kPanelBg);
+  backend.draw_rect(rect.x, rect.y, rect.w, rect.h,
+                    chrome_color(chrome.styles, "panel", "files", "background",
+                                 kPanelBg));
   line_height_ = backend.line_height();
   Measure metrics = measure(rect, line_height_);
   viewport_rows_ = metrics.viewport_rows;
@@ -115,6 +122,8 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
   // A fixed two-cell icon column plus a one-cell gap: measuring "M" keeps
   // the layout in the font's own advance, and the doubled width reserves room
   // for glyphs a fallback font draws narrower or wider than one cell.
+  const float indent_step =
+      chrome_metric(chrome.theme, "panel", "files", "indent", kIndent);
   const float cell_width = backend.measure_text("M");
   const float icon_width = 2.0f * cell_width;
   const float gap = cell_width;
@@ -152,7 +161,7 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
     if (selected && *selected == i)
       backend.draw_rect(rect.x, y, rect.w, line_height_, selection);
     const std::size_t depth = depth_of(node.path, base);
-    const float indent = rect.x + static_cast<float>(depth) * kIndent;
+    const float indent = rect.x + static_cast<float>(depth) * indent_step;
     // The backend has no clip rect: a row indented past the right edge must
     // not paint over the neighbouring panel. The selection band above is the
     // only visible part of such a row, which is correct.

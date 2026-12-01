@@ -145,8 +145,9 @@ OTTER_RENDER_STATS=1 ./build/linux/x86_64/release/otter                    # 实
 CPU 滚动 0.19 s（~3.8%）、编辑 0.15 s（~3.0%）、8 标签 0.17 s；空闲 5 s 内仅 5 帧。
 首帧 max 5–6 ms 是一次性开销（文件树首次列目录/窗口初始化）。
 
-**大文件基线（68 MB / 90 万行 C++，`bench_render`）**：滚动 draw 平均 0.70 ms、最大 27.7 ms（首帧窗口解析）、
-CPU 0.16 s / 5.3 s（3%）；编辑 0.26 s（4.8%），一次打字突发只重解析 1 次；RSS ≈ 103 MB。
+**大文件基线（2026-12-02 复测：68 MB / 220 万行 C++，`bench_render`，GPU，侧边栏）**：
+滚动 draw 平均 0.57 ms、最大 7.77 ms（16 KiB 窗口换窗解析，2.4 ms 一次）、CPU 0.16 s（3.2%）、
+RSS 58 MB；编辑 0.48 ms、CPU 0.13 s（2.6%），一次打字突发只重解析 1 次。
 
 已完成：
 
@@ -169,7 +170,10 @@ CPU 0.16 s / 5.3 s（3%）；编辑 0.26 s（4.8%），一次打字突发只重�
 
 待做（按预期收益排序）：
 
-1. **行级保留缓存**（S3）：按 (doc revision, syntax generation, layout, theme, decor) 缓存每视觉行的展开文本与 segments；滚动时只构建新进入视口的行。当前 paint 0.1–0.3 ms，收益中等，但能压低大文件滚动。
+1. ~~**行级保留缓存**（S3）~~：**实测否决（2026-12-02）**。缓存每视觉行的展开文本与 segments 只能省下
+   `paint` 中约一半的逐行构建；当前 paint 全量只有 0.17–0.32 ms（大文件 68 MB 为 0.20 ms），
+   最多再省 ~0.1 ms/帧（120 Hz ≈ 1% CPU），却要引入 (doc revision, syntax generation, wrap, theme,
+   行号宽…) 的失效面。收益/风险不划算，不做。
 2. **矩形/文本分层绘制**（研究结论 1）：GPU 后端只合并相邻同材质几何命令；把所有实心矩形批量在前、文本在后可把每帧 draw call 从数百降到个位数。需要 Backend 增加"延迟矩形批次"，注意光标/选区覆盖层的顺序语义。
 3. **脏区合成（S4）**：GPU 下 present 已 ~0.35 ms，收益主要在减少绘制调用；`SDL_SetRenderTarget` 会 flush 且 present 前禁止，必须自带 frame texture。
 4. **语法增量重查询**：编辑后只查询 changed ranges ∩ 可视窗口（现在整窗重查）。

@@ -18,14 +18,17 @@ void Search_engine::stop() {
   if (workers_.empty() && !running_.load(std::memory_order_relaxed))
     return;
   generation_.fetch_add(1, std::memory_order_relaxed);
+  // A plain `stopping_` flag under the queue mutex, not std::stop_token:
+  // libstdc++'s condition_variable_any/stop_token wait has a deadlock window
+  // (workers stuck on the CV's internal mutex while the UI thread joins), seen
+  // intermittently in the app tests. The classic predicate loop is simpler.
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
+    stopping_ = true;
     pending_.clear();
     pending_meta_.clear();
   }
   queue_cv_.notify_all();
-  for (std::jthread &worker : workers_)
-    worker.request_stop();
   for (std::jthread &worker : workers_)
     if (worker.joinable())
       worker.join();
@@ -74,6 +77,7 @@ void Search_engine::start(const Search_query &query, std::size_t total) {
   chunk_captures_.resize(chunks);
   running_.store(true, std::memory_order_relaxed);
   if (workers_.empty()) {
+    stopping_ = false; // a previous stop() retired the old pool
     const std::size_t workers =
         worker_count_ != 0
             ? worker_count_
@@ -84,15 +88,15 @@ void Search_engine::start(const Search_query &query, std::size_t total) {
 
 void Search_engine::spawn_workers(std::size_t count) {
   for (std::size_t i = 0; i < count; ++i)
-    workers_.emplace_back([this](std::stop_token stop) {
+    workers_.emplace_back([this] {
       for (;;) {
         Pending_meta meta;
         std::string bytes;
         {
           std::unique_lock<std::mutex> lock(queue_mutex_);
-          queue_cv_.wait(lock, stop,
-                         [this] { return !pending_.empty(); });
-          if (stop.stop_requested())
+          queue_cv_.wait(lock,
+                         [this] { return stopping_ || !pending_.empty(); });
+          if (stopping_)
             return;
           meta = pending_meta_.front();
           pending_meta_.pop_front();

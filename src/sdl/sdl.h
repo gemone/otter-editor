@@ -17,6 +17,7 @@
 // Opaque SDL/TTF handles (defined by the SDL headers included in sdl.cpp).
 struct SDL_Window;
 struct SDL_Renderer;
+struct SDL_Texture;
 struct TTF_Font;
 struct TTF_TextEngine;
 struct TTF_Text;
@@ -212,6 +213,32 @@ struct FRect {
   float x, y, w, h;
 };
 
+// An offscreen render target owned by the caller. While bound, the renderer
+// draws into it; the frame then reaches the window through draw_texture +
+// present. The App uses it to keep a persistent frame between dirty-rect
+// passes (the backbuffer is undefined after present).
+class Texture {
+public:
+  Texture() = default;
+  Texture(Texture &&other) noexcept;
+  Texture &operator=(Texture &&other) noexcept;
+  ~Texture();
+  Texture(const Texture &) = delete;
+  Texture &operator=(const Texture &) = delete;
+
+  [[nodiscard]] bool valid() const { return texture_ != nullptr; }
+  [[nodiscard]] std::pair<int, int> size() const { return {width_, height_}; }
+
+private:
+  friend class Renderer;
+  Texture(SDL_Texture *texture, int width, int height);
+  void release() noexcept;
+
+  SDL_Texture *texture_ = nullptr;
+  int width_ = 0;
+  int height_ = 0;
+};
+
 // Non-owning handle to the renderer owned by Window.
 class Renderer {
 public:
@@ -219,6 +246,20 @@ public:
   void clear();
   void fill_rect(const FRect &rect);
   void present();
+
+  // Offscreen targets. `create_target` allocates a window-sized ARGB target
+  // (SDL3's software and GPU backends both support it); bind it to redirect
+  // drawing, then draw_texture it back onto the window before present.
+  [[nodiscard]] Result<Texture> create_target(int width, int height);
+  bool set_target(Texture *texture); // nullptr restores the window
+  void draw_texture(const Texture &texture, float x, float y);
+  // The window's render output size (differs from the client size on HiDPI).
+  [[nodiscard]] std::pair<int, int> output_size() const;
+
+  // Restrict subsequent drawing to `rect` (window space), the primitive a
+  // dirty-region pass needs so a panel cannot paint outside its band.
+  void set_clip(const FRect &rect);
+  void clear_clip();
 
 private:
   friend class Window;

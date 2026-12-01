@@ -8,6 +8,7 @@
 #include <expected>
 #include <memory>
 #include <string>
+#include <utility>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -38,6 +39,24 @@ inline Color color_of(const Style &style) {
   return {style.r, style.g, style.b, style.a};
 }
 
+// An offscreen frame target. Backends that can render to a texture expose
+// one (SDL's software and GPU renderers both do); backends without support
+// return null and the App draws straight to the window.
+class Target {
+public:
+  virtual ~Target() = default;
+  Target(const Target &) = delete;
+  Target &operator=(const Target &) = delete;
+  Target(Target &&) = delete;
+  Target &operator=(Target &&) = delete;
+
+  [[nodiscard]] virtual int width() const = 0;
+  [[nodiscard]] virtual int height() const = 0;
+
+protected:
+  Target() = default;
+};
+
 class Backend {
 public:
   virtual ~Backend() = default;
@@ -54,6 +73,21 @@ public:
   virtual float line_height() const = 0;
   virtual float text_ascent() const = 0;
   virtual float measure_text(std::string_view text) const = 0;
+
+  // Incremental-rendering primitives. A backend that cannot render offscreen
+  // leaves these defaults: create_target returns null and the App falls back
+  // to one full-window pass (so every existing test fake keeps working).
+  [[nodiscard]] virtual std::unique_ptr<Target> create_target(int /*width*/,
+                                                              int /*height*/) {
+    return nullptr;
+  }
+  virtual bool bind_target(Target * /*target*/) { return false; }
+  virtual void draw_target(Target & /*target*/, float /*x*/, float /*y*/) {}
+  // Clip subsequent drawing to this window-space rect (empty disables).
+  virtual void set_clip(float /*x*/, float /*y*/, float /*w*/, float /*h*/) {}
+  virtual void clear_clip() {}
+  // The drawable output size; on HiDPI it differs from the client size.
+  [[nodiscard]] virtual std::pair<int, int> output_size() const { return {0, 0}; }
 
 protected:
   Backend() = default;

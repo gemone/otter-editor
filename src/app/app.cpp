@@ -922,6 +922,7 @@ struct Render_stats {
   std::uint64_t present_ns = 0;
   std::uint64_t max_draw_ns = 0;
   std::uint64_t pump_ns = 0;
+  std::uint64_t terminal_only_frames = 0;
   // Inside prep: the syntax query + property build, and the Lua rule pass.
   std::uint64_t syntax_ns = 0;
   std::uint64_t syntax_query_ns = 0;
@@ -1157,6 +1158,11 @@ int App::run() {
       // (resize events refresh it again below)
       update_geometry();
       dirty = false;
+      // Classify this iteration's dirty source: when the ONLY thing that
+      // changed is terminal output, draw() repaints just the terminal rect
+      // inside the frame target instead of the whole window.
+      bool saw_terminal_wake = false;
+      bool other_dirty = false;
       // file-dialog answers arrive here: async callback -> main loop
       if (const auto chosen = dialog_.poll()) {
         if (dialog_intent_ == Dialog_intent::open)
@@ -1165,6 +1171,7 @@ int App::run() {
           save_file_as(*chosen);
         dialog_intent_ = Dialog_intent::none;
         dirty = true;
+        other_dirty = true;
       }
       while (waiting) {
         // A visibility toggle earlier in this same drain left the panel rects
@@ -1175,7 +1182,12 @@ int App::run() {
           update_geometry();
           layout_dirty_ = false;
           dirty = true;
+          other_dirty = true;
         }
+        if (waiting->type == sdl::Event_type::wakeup)
+          saw_terminal_wake = true;
+        else
+          other_dirty = true;
         handle_event(*waiting);
         // the state-change hook already ended the typing run; keep the policy
         // sync as a cheap net for in-place policy edits
@@ -1186,19 +1198,24 @@ int App::run() {
           break;
         waiting = sdl::poll();
       }
-      if (!quit_requested_ && service_timers())
+      if (!quit_requested_ && service_timers()) {
         dirty = true;
+        other_dirty = true;
+      }
       // The terminal's IO thread only flags output; sample it here so a
       // poll timeout still paints the frame it was armed for.
       if (!quit_requested_ && terminal_view_ != nullptr &&
-          terminal_view_->take_wake())
+          terminal_view_->take_wake()) {
         dirty = true;
+        saw_terminal_wake = true;
+      }
       // A shell that exited (Ctrl-D, `exit`) closes its panel: no dead
       // terminal and no restart prompt. The next open starts a new one.
       if (!quit_requested_ && terminal_view_ != nullptr &&
           terminal_view_->take_exit()) {
         static_cast<void>(terminal_close());
         dirty = true;
+        other_dirty = true;
       }
       // One idle iteration: queue work runs only when no event was waiting
       // (so the user's input never sits behind a paste slice), then the bulk
@@ -1208,7 +1225,10 @@ int App::run() {
         const bool stats_on = render_stats_enabled();
         const auto idle_begin = stats_on ? std::chrono::steady_clock::now()
                                         : std::chrono::steady_clock::time_point{};
-        dirty = pump_idle(waiting.has_value()) || dirty;
+        if (pump_idle(waiting.has_value())) {
+        dirty = true;
+        other_dirty = true;
+      }
         if (stats_on)
           g_render_stats.pump_ns += static_cast<std::uint64_t>(
               std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1225,6 +1245,17 @@ int App::run() {
         update_geometry();
         layout_dirty_ = false;
         dirty = true;
+        other_dirty = true;
+      }
+      if (dirty) {
+        // Panels/dialogs on top can overlap the terminal rect; repainting
+        // only that rect would then erase them, so they force a full frame.
+        const bool overlays = echo_active() || popup_count() > 0 || fuzzy_ ||
+                              browser_ || hover_panel_ || completion_panel_;
+        frame_terminal_only_ =
+            frame_target_ != nullptr && saw_terminal_wake && !other_dirty &&
+            !overlays && terminal_container_ != nullptr &&
+            terminal_container_->visible();
       }
       const bool want_draw = dirty || frame_pending_;
       if (!quit_requested_ && want_draw) {
@@ -1292,7 +1323,9 @@ int App::run() {
             avg_ms(s.tabs_ns, s.frames), avg_ms(s.status_ns, s.frames),
             avg_ms(s.present_ns, s.frames), avg_ms(s.syntax_ns, s.frames),
             avg_ms(s.syntax_query_ns, s.frames), avg_ms(s.rules_ns, s.frames));
-    fprintf(stderr, "[pump] pump_ms_total=%.1f\n", static_cast<double>(s.pump_ns) / 1e6);
+    fprintf(stderr, "[pump] pump_ms_total=%.1f terminal_only_frames=%llu\n",
+            static_cast<double>(s.pump_ns) / 1e6,
+            static_cast<unsigned long long>(s.terminal_only_frames));
     fprintf(stderr,
             "[syntax] parses=%llu parse_ms=%.1f spans=%llu span_build_ms=%.2f window_ms=%.2f\n",
             static_cast<unsigned long long>(syntax_.parse_count()),
@@ -5204,6 +5237,28 @@ void App::clear_preedit() {
 }
 
 void App::draw() {
+  // Incremental composition: while a frame target exists the whole frame is
+  // painted into it and copies back once at the end. `terminal_only` (set by
+  // the run loop when the only dirty source was terminal output) narrows the
+  // pass to the terminal's rect; everything outside it keeps last frame's
+  // pixels. Without a target — or when binding fails — the direct-to-window
+  // path runs exactly as before.
+  // A terminal opened before run() (the benchmark and Lua both do) cannot
+  // create the target yet — no window/backend exist. Create it lazily on the
+  // first frame that actually shows the terminal.
+  if (frame_target_ == nullptr && terminal_container_ != nullptr &&
+      terminal_container_->visible())
+    static_cast<void>(ensure_frame_target());
+  bool use_target = frame_target_ != nullptr;
+  const bool terminal_only = use_target && frame_terminal_only_;
+  if (render_stats_enabled() && terminal_only)
+    ++g_render_stats.terminal_only_frames;
+  frame_terminal_only_ = false;
+  if (use_target) {
+    static_cast<void>(ensure_frame_target());
+    use_target =
+        frame_target_ != nullptr && backend_->bind_target(frame_target_.get());
+  }
   const bool render_stats = render_stats_enabled();
   const auto stats_begin =
       render_stats ? std::chrono::steady_clock::now()
@@ -5384,7 +5439,14 @@ void App::draw() {
     queue_script_hook("on_selection_change");
   }
 
-  backend_->clear({30, 30, 30, 255});
+  if (use_target && terminal_only && terminal_container_ != nullptr) {
+    const ui::Rect &r = terminal_container_->rect();
+    backend_->set_clip(r.x, r.y, r.w, r.h);
+    backend_->draw_rect(r.x, r.y, r.w, r.h, {30, 30, 30, 255});
+    backend_->clear_clip();
+  } else {
+    backend_->clear({30, 30, 30, 255});
+  }
   const auto phase_prep = std::chrono::steady_clock::now();
 
   // Panels paint in the layout's PRE-ORDER (first painted first, so the
@@ -5413,6 +5475,9 @@ void App::draw() {
     ui::Panel *panel = focus_manager_.find(entry.id);
     if (panel == nullptr)
       continue;
+    // A terminal-only frame leaves every other panel's pixels untouched.
+    if (terminal_only && panel != terminal_container_)
+      continue;
     // Paint from the panel's own rect (the single geometry source), not the
     // ordered list's copy: the editor's byte mapping and scrollbar math read
     // that rect anyway. The body starts BELOW the tab strip: render and
@@ -5428,7 +5493,7 @@ void App::draw() {
   // The tab strip paints after the panels (it covers the body's first rows)
   // and before the seams/overlays: rebuilt from the live tabs_ every frame,
   // the same on-demand geometry the press handler hit-tests.
-  if (editor_container_->visible()) {
+  if (editor_container_->visible() && !terminal_only) {
     const std::vector<ui::Tab_bar_item> items = tab_bar_items();
     // The strip's colors resolve through the shared chrome convention —
     // editor_view resolves its keys the same way — so a theme can override
@@ -5698,6 +5763,10 @@ void App::draw() {
   if (script_ != nullptr)
     static_cast<void>(script_->emit_hook(
         "on_after_render", std::span<const std::string>(mode_stack)));
+  if (use_target) {
+    backend_->bind_target(nullptr);
+    backend_->draw_target(*frame_target_, 0.0f, 0.0f);
+  }
   backend_->present();
   const auto phase_present = std::chrono::steady_clock::now();
   if (render_stats) {
@@ -8677,12 +8746,41 @@ ui::Output_view &App::output_panel() { return *output_view_; }
 
 // -- terminal ----------------------------------------------------------------
 
+bool App::ensure_frame_target() {
+  if (backend_ == nullptr || window_ == nullptr)
+    return false;
+  // A/B switch (benchmarks and bug reports): force the direct-to-window path.
+  if (std::getenv("OTTER_NO_FRAME_TARGET") != nullptr)
+    return false;
+  // The app draws in WINDOW coordinates (update_geometry uses size()), so the
+  // frame target must match that space exactly — an output-size target would
+  // mismatch when the renderer's pixel ratio differs from the window size.
+  const int width = window_->size().first;
+  const int height = window_->size().second;
+  if (frame_target_ && frame_target_w_ == width && frame_target_h_ == height)
+    return true;
+  frame_target_ = backend_->create_target(width, height);
+  frame_target_w_ = frame_target_ ? width : 0;
+  frame_target_h_ = frame_target_ ? height : 0;
+  if (frame_target_)
+    log_.info("frame target: " + std::to_string(width) + "x" +
+              std::to_string(height));
+  else
+    log_.info("frame target unsupported; drawing direct to the window");
+  return frame_target_ != nullptr;
+}
+
 bool App::terminal_open() {
   if (terminal_container_ == nullptr || terminal_view_ == nullptr)
     return false;
   if (!set_panel_visible(terminal_container_->id(), true))
     return false;
   focus_manager_.set_focus(terminal_container_->id());
+  // The visible terminal is the one layout whose frames are frequently
+  // region-small (a chunk of output changes nothing else): compose through
+  // an offscreen target so such a frame repaints only the terminal rect.
+  // Backends without target support simply keep the direct path.
+  static_cast<void>(ensure_frame_target());
   // A hidden panel may hold a DEAD surface (the shell exited while hidden):
   // running() polls librio's close latch, so the open path restarts it.
   if (!terminal_view_->running()) {
@@ -8703,6 +8801,11 @@ bool App::terminal_close() {
       focus_manager_.focus() == terminal_container_ && terminal_container_->visible();
   terminal_view_->stop();
   const bool hidden = set_panel_visible(terminal_container_->id(), false);
+  // No visible terminal, no small-region frames: drop the target so the
+  // normal direct-to-window path (and its zero copy cost) resumes.
+  frame_target_.reset();
+  frame_target_w_ = 0;
+  frame_target_h_ = 0;
   // A closed terminal hands the keyboard back to the editor, not to the
   // next visible panel in registration order (which is the sidebar).
   if (was_focused && editor_container_ != nullptr)

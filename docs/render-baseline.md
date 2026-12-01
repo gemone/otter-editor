@@ -90,6 +90,29 @@ Windows（QEMU VM，无可用 GPU 驱动 → 策略链回退 software）：
 - `OTTER_RENDER_STATS=1` 会对任何超预算帧打印 `[slow] total=… prep=… paint=… present=… first_line=… rows=…`，
   卡顿报告可直接定位阶段。
 
+## 3.5 增量合成（第一版）
+
+**分层**：SDL 的离屏能力（`sdl::Texture` / `Renderer::create_target/set_target/draw_texture/set_clip`）
+只暴露为 `render::Backend` 的 target 原语；控件仍只认识 `Backend` 的绘制方法，测试 fake 用默认
+实现（返回 null = 直接画窗口），不需要改动。
+
+**策略**：终端可见时 App 在离屏 target 上合成整帧；当一帧的**唯一**脏源是终端输出（事件排水里
+没有别的脏、无弹层、终端可见），只清终端矩形并只画终端面板，其余像素保留上一帧，最后把 target
+拷贝回窗口。其它情况整帧重画（保证正确性：状态栏/标签栏/弹层都不做细粒度脏区推断）。
+
+**实测**（终端持续输出 5 s，GPU 后端，`bench_render term`）：
+
+| 路径 | draw/帧 | terminal-only 帧 | CPU |
+|---|---|---|---|
+| 直接画窗口（`OTTER_NO_FRAME_TARGET=1`） | 1.06–1.08 ms | 0 | 0.33 s |
+| 增量合成 | 0.88–0.99 ms | 32–37 / 36–41 | 0.33–0.35 s |
+
+draw 降低约 15%；CPU 持平是因为终端自身的逐格渲染才是该场景的大头。价值在于架构就位：
+下一步把"仅编辑器变化"（侧边栏可见时的编辑）也纳入区域判定，预计能省掉文件树每帧 ~0.5 ms。
+
+**已知约束**：target 是窗口尺寸（绘制坐标系）；终端关闭即释放；`OTTER_NO_FRAME_TARGET=1`
+强制直接路径用于 A/B 或排障。
+
 ## 4. 复测
 
 ```sh

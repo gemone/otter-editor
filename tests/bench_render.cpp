@@ -53,8 +53,12 @@ int main(int argc, char **argv) {
   // `idle` = open the terminal panel and do NOTHING for 5 s: the cost of an
   // idle session with a live shell (the 16 ms PTY poll is the only wakeup).
   const bool idle_mode = argc > 1 && std::string(argv[1]) == "idle";
+  // `term` = open the terminal and stream a lot of output for 5 s: the
+  // incremental-composition path (terminal-only frames repaint just the
+  // terminal rect). OTTER_NO_FRAME_TARGET=1 is the direct-path baseline.
+  const bool term_mode = argc > 1 && std::string(argv[1]) == "term";
   int tab_count = 1;
-  int path_arg = (edit_mode || idle_mode) ? 2 : 1;
+  int path_arg = (edit_mode || idle_mode || term_mode) ? 2 : 1;
   if (tabs_mode) {
     tab_count = argc > 2 ? std::atoi(argv[2]) : 8;
     path_arg = 3;
@@ -62,7 +66,8 @@ int main(int argc, char **argv) {
   const std::string path =
       argc > path_arg ? argv[path_arg] : "src/app/app.cpp";
   std::fprintf(stderr, "[bench] mode=%s tabs=%d stats_env=%s video=%s\n",
-               edit_mode ? "edit" : (tabs_mode ? "tabs" : "scroll"),
+               edit_mode ? "edit"
+                   : (tabs_mode ? "tabs" : (idle_mode ? "idle" : (term_mode ? "term" : "scroll"))),
                tab_count,
                std::getenv("OTTER_RENDER_STATS") != nullptr ? "on" : "off",
                std::getenv("SDL_VIDEODRIVER") != nullptr
@@ -77,6 +82,13 @@ int main(int argc, char **argv) {
   // a "large project" run also pays the file-tree panel's per-frame work.
   if (std::getenv("OTTER_BENCH_FILES") == nullptr)
     app.set_panel_visible("files", false);
+  if (term_mode) {
+    if (!app.terminal_open())
+      std::fprintf(stderr, "bench_render: terminal unavailable\n");
+    else
+      app.terminal_send(
+          "for i in $(seq 1 200000); do echo \"line $i padding padding\"; done\n");
+  }
   if (idle_mode) {
     if (!app.terminal_open())
       std::fprintf(stderr, "bench_render: terminal unavailable\n");
@@ -100,7 +112,7 @@ int main(int argc, char **argv) {
   }
 
   const std::clock_t cpu_begin = std::clock();
-  std::thread driver([edit_mode, idle_mode] {
+  std::thread driver([edit_mode, idle_mode, term_mode] {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     // Typing drives the INSERT state: the built-in normal state would treat
     // a bare letter as a vim command and swallow its text.
@@ -112,7 +124,7 @@ int main(int argc, char **argv) {
     // pairs them); typing moves the caret down a line first so each key
     // inserts into the middle of the buffer, not just at one point.
     while (std::chrono::steady_clock::now() < end) {
-      if (idle_mode) {
+      if (idle_mode || term_mode) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         continue;
       }

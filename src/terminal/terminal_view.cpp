@@ -150,6 +150,11 @@ bool Terminal_view::restart() {
 }
 
 void Terminal_view::stop() {
+  // A child that is still streaming (a build, `yes`) must not make the
+  // surface free wait on a live writer: hang up its process group first so
+  // the PTY reaches EOF. No-op after the child was reaped.
+  if (surface_)
+    static_cast<void>(surface_->hangup());
   surface_.reset();
   exited_ = false;
   dragging_ = false;

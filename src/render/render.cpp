@@ -23,6 +23,14 @@ void note_segment() { ++g_text_stats.segments; }
 // Internal to this translation unit: nothing outside names it.
 class FallbackBackend final : public Backend {
 public:
+  class Sdl_target final : public Target {
+  public:
+    explicit Sdl_target(sdl::Texture texture) : texture_(std::move(texture)) {}
+    int width() const override { return texture_.size().first; }
+    int height() const override { return texture_.size().second; }
+    sdl::Texture texture_;
+  };
+
   FallbackBackend(sdl::Renderer renderer,
                   std::unique_ptr<TextRenderer> text_renderer)
       : renderer_(renderer), text_renderer_(std::move(text_renderer)) {}
@@ -43,6 +51,28 @@ public:
   }
 
   void present() override { renderer_.present(); }
+
+  std::unique_ptr<Target> create_target(int width, int height) override {
+    auto texture = renderer_.create_target(width, height);
+    if (!texture)
+      return nullptr;
+    return std::make_unique<Sdl_target>(std::move(*texture));
+  }
+  bool bind_target(Target *target) override {
+    return renderer_.set_target(
+        target == nullptr ? nullptr
+                          : &static_cast<Sdl_target *>(target)->texture_);
+  }
+  void draw_target(Target &target, float x, float y) override {
+    renderer_.draw_texture(static_cast<Sdl_target &>(target).texture_, x, y);
+  }
+  void set_clip(float x, float y, float w, float h) override {
+    renderer_.set_clip({x, y, w, h});
+  }
+  void clear_clip() override { renderer_.clear_clip(); }
+  std::pair<int, int> output_size() const override {
+    return renderer_.output_size();
+  }
 
   float line_height() const override { return text_renderer_->line_height(); }
 

@@ -581,6 +581,78 @@ void Renderer::fill_rect(const FRect &rect) {
 
 void Renderer::present() { SDL_RenderPresent(renderer_); }
 
+Result<Texture> Renderer::create_target(int width, int height) {
+  SDL_Texture *texture =
+      SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ARGB8888,
+                        SDL_TEXTUREACCESS_TARGET, width, height);
+  if (texture == nullptr)
+    return std::unexpected(
+        sdl_error(Error_code::window, "SDL_CreateTexture(TARGET)"));
+  // Opaque composite: the frame texture is the whole window, so blending it
+  // back would double-apply alpha.
+  SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
+  return Texture(texture, width, height);
+}
+
+bool Renderer::set_target(Texture *texture) {
+  return SDL_SetRenderTarget(renderer_,
+                             texture == nullptr ? nullptr : texture->texture_);
+}
+
+void Renderer::draw_texture(const Texture &texture, float x, float y) {
+  const SDL_FRect dst{x, y, static_cast<float>(texture.width_),
+                      static_cast<float>(texture.height_)};
+  SDL_RenderTexture(renderer_, texture.texture_, nullptr, &dst);
+}
+
+std::pair<int, int> Renderer::output_size() const {
+  int width = 0;
+  int height = 0;
+  if (!SDL_GetRenderOutputSize(renderer_, &width, &height))
+    return {0, 0};
+  return {width, height};
+}
+
+void Renderer::set_clip(const FRect &rect) {
+  const SDL_Rect clip{static_cast<int>(rect.x), static_cast<int>(rect.y),
+                      static_cast<int>(rect.w), static_cast<int>(rect.h)};
+  SDL_SetRenderClipRect(renderer_, &clip);
+}
+
+void Renderer::clear_clip() { SDL_SetRenderClipRect(renderer_, nullptr); }
+
+Texture::Texture(SDL_Texture *texture, int width, int height)
+    : texture_(texture), width_(width), height_(height) {}
+
+Texture::Texture(Texture &&other) noexcept
+    : texture_(other.texture_), width_(other.width_), height_(other.height_) {
+  other.texture_ = nullptr;
+  other.width_ = 0;
+  other.height_ = 0;
+}
+
+Texture &Texture::operator=(Texture &&other) noexcept {
+  if (this != &other) {
+    release();
+    texture_ = other.texture_;
+    width_ = other.width_;
+    height_ = other.height_;
+    other.texture_ = nullptr;
+    other.width_ = 0;
+    other.height_ = 0;
+  }
+  return *this;
+}
+
+void Texture::release() noexcept {
+  if (texture_ != nullptr) {
+    SDL_DestroyTexture(texture_);
+    texture_ = nullptr;
+  }
+}
+
+Texture::~Texture() { release(); }
+
 Renderer::Renderer(SDL_Renderer *renderer) : renderer_(renderer) {
   // translucent fills (selection background); opaque colors are unchanged
   SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);

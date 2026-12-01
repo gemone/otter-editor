@@ -461,6 +461,9 @@ public:
   // until the first open. These are also the Lua surface
   // (otter.terminal.open/close/running/send/spawn).
   bool terminal_open();
+  // (Re)creates the offscreen frame target at the current output size; false
+  // when the backend cannot render offscreen (direct path stays in use).
+  bool ensure_frame_target();
   bool terminal_close();
   bool terminal_running();
   bool terminal_send(std::string_view text);
@@ -1878,6 +1881,18 @@ private:
   // Declared after window_: the backend borrows the renderer owned by
   // Window and must be destroyed before it.
   std::unique_ptr<render::Backend> backend_;
+  // Incremental frame composition (render/Backend target). While the
+  // terminal is visible the frame is composed in an offscreen target, so a
+  // frame caused ONLY by terminal output repaints just the terminal rect and
+  // leaves every other panel's pixels untouched. Other layouts keep drawing
+  // straight to the window: the target costs one texture copy per frame and
+  // only pays for itself when a frame's dirty region is small.
+  std::unique_ptr<render::Target> frame_target_;
+  int frame_target_w_ = 0;
+  int frame_target_h_ = 0;
+  // Set by the run loop when this frame's only dirty source is terminal
+  // output (see the event drain); consume-once, reset before each draw.
+  bool frame_terminal_only_ = false;
   // The open buffers. Declared before the view state: panels/views borrow
   // the active tab's objects, so the tabs must outlive focus_manager_'s
   // panels (declared later, destroyed first). The first tab exists from the

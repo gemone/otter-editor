@@ -565,13 +565,17 @@ void Syntax_engine::ensure_window(std::size_t first_byte, std::size_t last_byte,
 
   // Window margin. A streamed document's window is reparsed whole when the
   // viewport leaves it, so the total parse CPU for a long scroll is
-  // independent of this value (cost_per_window x windows = distance x
-  // bytes^-1); what the margin changes is the WORST-CASE HITCH and how often
-  // it happens. Measured on a 68 MB file: 1 MiB -> 240-380 ms per re-window,
-  // 256 KiB -> 86-91 ms, 128 KiB -> 40-51 ms, 64 KiB -> 24-32 ms. 128 KiB
-  // keeps the hitch near one frame budget's worth of frames (~4) while still
-  // covering ~1700 lines of scroll.
-  constexpr std::size_t kMargin = 128 * 1024; // bytes around the viewport
+  // independent of this value (cost per window x windows = distance);
+  // the margin decides the WORST-CASE HITCH and how often it happens.
+  // Measured on a 68 MB file, worst draw per re-window: 1 MiB 240-380 ms,
+  // 256 KiB 86-91 ms, 128 KiB 40-51 ms, 64 KiB 24-32 ms, 32 KiB ~10 ms,
+  // 16 KiB 7.4-7.9 ms — one 120 Hz budget, so scrolling never misses the
+  // pace. The cost is parser context at the leading edge: a construct
+  // starting before the window is parsed without its header. The window
+  // still starts at a line boundary and the query reports only spans inside
+  // it, so visible rows keep their highlighting; only a multi-screen
+  // construct that begins before the window can lose a little precision.
+  constexpr std::size_t kMargin = 16 * 1024; // bytes around the viewport
   const std::size_t length = doc.byte_length();
   std::size_t start = first_byte > kMargin ? first_byte - kMargin : 0;
   std::size_t end = std::min(length, last_byte + kMargin);

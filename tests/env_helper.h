@@ -114,6 +114,11 @@ inline bool headless_app_env(const char *data_dir_name) {
   set_env_var("SDL_AUDIODRIVER", "dummy");
   set_env_var("OTTER_NO_CONFIG", "1");
   set_env_var("OTTER_NO_PLUGIN", "1");
+  // Test runs must not fill the harness's output pipe: a chatty suite whose
+  // output the runner has not drained yet deadlocks on the 64 KiB pipe buffer
+  // (the save-failure cases log every retry). Behaviour is asserted through
+  // notices/state, never through log text.
+  set_env_var("OTTER_LOG_LEVEL", "none");
   // The session file's restore and save are off in tests: no suite touches
   // the developer's real config dir, and a pre-existing session file must
   // not reshape a suite's expected tab list. session_test opts out.

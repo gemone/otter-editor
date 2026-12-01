@@ -405,6 +405,54 @@ TEST_CASE("engine: starting a new query cancels the old one") {
   CHECK(snapshot.matches[0].start == start);
 }
 
+// Regression (2026-12-01): stop() joined workers parked in a libstdc++
+// condition_variable_any + stop_token wait, which could deadlock the app
+// suite under load. The pool now latches `stopping_` under the queue mutex
+// and start() clears it before spawning again. This drives the REAL pool
+// (not inline_scan) through stop/start cycles and checks every restarted
+// pool still scans.
+TEST_CASE("engine: the worker pool restarts after stop without hanging") {
+  std::string text(Search_engine::kChunk_bytes + 64, '.');
+  text.replace(10, 5, "beta");  // chunk 0
+  text.replace(Search_engine::kChunk_bytes + 10, 5, "gamma"); // chunk 1
+
+  Search_engine engine;
+  engine.set_worker_count(2);
+  for (int round = 0; round < 20; ++round) {
+    // Alternate the needle between the two chunks: a stale pool result
+    // would surface the other chunk's term instead.
+    const bool first_chunk = round % 2 == 0;
+    Search_query query;
+    query.text = first_chunk ? "beta" : "gamma";
+    engine.stop(); // retire the pool; start() must clear the stop latch
+    engine.start(query, text.size());
+    const std::size_t chunks = engine.chunk_count();
+    const std::size_t overlap = engine.overlap();
+    for (std::size_t k = 0; k < chunks; ++k) {
+      const std::size_t start = k * Search_engine::kChunk_bytes;
+      const std::size_t end = engine.chunk_end(k);
+      const std::size_t window_start = start > overlap ? start - overlap : 0;
+      const std::size_t window_end = std::min(end + overlap, text.size());
+      engine.feed(
+          std::string(text.substr(window_start, window_end - window_start)),
+          start, end, window_start, k, /*inline_scan=*/false);
+    }
+    Search_engine::Snapshot snapshot;
+    for (int i = 0; i < 4000 && !snapshot.complete; ++i) {
+      engine.poll(snapshot);
+      if (snapshot.complete)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(snapshot.complete);
+    REQUIRE(snapshot.count == 1);
+    REQUIRE(snapshot.matches.size() == 1);
+    CHECK(snapshot.matches[0].start ==
+          (first_chunk ? std::size_t{10} : Search_engine::kChunk_bytes + 10));
+  }
+  engine.stop();
+}
+
 TEST_CASE("engine: an invalid regex reports the error and never runs") {
   Search_engine engine;
   Search_query query;

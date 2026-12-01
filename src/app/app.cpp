@@ -921,6 +921,12 @@ struct Render_stats {
   std::uint64_t status_ns = 0;
   std::uint64_t present_ns = 0;
   std::uint64_t max_draw_ns = 0;
+  // Frame-time histogram for the plan's P95 acceptance metric (max alone
+  // hides the distribution): 0.1 ms buckets up to 51.2 ms; anything slower
+  // lands in the overflow count and the max covers it.
+  static constexpr std::uint32_t kFrameHistBuckets = 512;
+  std::uint32_t frame_hist[kFrameHistBuckets] = {};
+  std::uint32_t frame_hist_overflow = 0;
   std::uint64_t pump_ns = 0;
   std::uint64_t terminal_only_frames = 0;
   // Inside prep: the syntax query + property build, and the Lua rule pass.
@@ -1316,6 +1322,25 @@ int App::run() {
             static_cast<double>(s.draw_ns) / 1e6,
             static_cast<unsigned long long>(s.geometry_calls),
             avg_ms(s.geometry_ns, s.geometry_calls));
+    // Frame percentiles from the histogram: bucket i covers [i, i+1) tenths
+    // of a millisecond, so the reported value is that bucket's upper edge.
+    const auto percentile_ms = [&s](double p) {
+      if (s.frames == 0)
+        return 0.0;
+      const auto target = std::max<std::uint64_t>(
+          1, static_cast<std::uint64_t>(
+                 p * static_cast<double>(s.frames) + 0.5));
+      std::uint64_t seen = 0;
+      for (std::uint32_t i = 0; i < Render_stats::kFrameHistBuckets; ++i) {
+        seen += s.frame_hist[i];
+        if (seen >= target)
+          return static_cast<double>(i + 1) * 0.1;
+      }
+      return static_cast<double>(s.max_draw_ns) / 1e6;
+    };
+    fprintf(stderr, "[frame] p50=%.2f p95=%.2f p99=%.2f overflow=%u\n",
+            percentile_ms(0.50), percentile_ms(0.95), percentile_ms(0.99),
+            static_cast<unsigned>(s.frame_hist_overflow));
     fprintf(stderr,
             "[phase] prep=%.2f paint=%.2f tabs=%.2f status=%.2f present=%.2f "
             "syntax=%.2f syn_query=%.2f rules=%.2f\n",
@@ -5779,6 +5804,13 @@ void App::draw() {
     const std::uint64_t frame_ns = ns(stats_begin, phase_present);
     g_render_stats.draw_ns += frame_ns;
     g_render_stats.max_draw_ns = std::max(g_render_stats.max_draw_ns, frame_ns);
+    {
+      const std::uint64_t bucket = frame_ns / 100'000; // 0.1 ms
+      if (bucket < Render_stats::kFrameHistBuckets)
+        ++g_render_stats.frame_hist[bucket];
+      else
+        ++g_render_stats.frame_hist_overflow;
+    }
     g_render_stats.prep_ns += ns(stats_begin, phase_prep);
     g_render_stats.paint_ns += ns(phase_prep, phase_paint);
     g_render_stats.tabs_ns += ns(phase_paint, phase_tabs);

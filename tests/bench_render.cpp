@@ -111,15 +111,24 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "[bench] open_tabs=%zu\n", app.tab_count());
   }
 
+  // OTTER_BENCH_SECONDS stretches the driven window: an idle run long
+  // enough to amortize startup is the CPU evidence for the "idle stays
+  // near zero" target (frame count alone cannot show it).
+  int bench_seconds = 5;
+  if (const char *raw = std::getenv("OTTER_BENCH_SECONDS"); raw != nullptr) {
+    const int parsed = std::atoi(raw);
+    if (parsed > 0)
+      bench_seconds = parsed;
+  }
   const std::clock_t cpu_begin = std::clock();
-  std::thread driver([edit_mode, idle_mode, term_mode] {
+  std::thread driver([edit_mode, idle_mode, term_mode, bench_seconds] {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     // Typing drives the INSERT state: the built-in normal state would treat
     // a bare letter as a vim command and swallow its text.
     if (edit_mode)
       otter::sdl::push_raw_key('i', /*shift=*/false, /*ctrl=*/false);
-    const auto end =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto end = std::chrono::steady_clock::now() +
+                     std::chrono::seconds(bench_seconds);
     // A printable press is a key_down plus the platform's text event (SDL
     // pairs them); typing moves the caret down a line first so each key
     // inserts into the middle of the buffer, not just at one point.

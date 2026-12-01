@@ -571,10 +571,12 @@ void Syntax_engine::ensure_window(std::size_t first_byte, std::size_t last_byte,
   // 256 KiB 86-91 ms, 128 KiB 40-51 ms, 64 KiB 24-32 ms, 32 KiB ~10 ms,
   // 16 KiB 7.4-7.9 ms — one 120 Hz budget, so scrolling never misses the
   // pace. The cost is parser context at the leading edge: a construct
-  // starting before the window is parsed without its header. The window
-  // still starts at a line boundary and the query reports only spans inside
-  // it, so visible rows keep their highlighting; only a multi-screen
-  // construct that begins before the window can lose a little precision.
+  // starting before the window is parsed without its header. The window is
+  // snapped out to a whole line when that costs at most one margin; a single
+  // line longer than the margin starts mid-line on purpose (parsing it whole
+  // would stall the frame). The query reports only spans inside the window,
+  // so visible rows keep their highlighting; only a multi-screen construct
+  // that begins before the window can lose a little precision.
   constexpr std::size_t kMargin = 16 * 1024; // bytes around the viewport
   const std::size_t length = doc.byte_length();
   std::size_t start = first_byte > kMargin ? first_byte - kMargin : 0;

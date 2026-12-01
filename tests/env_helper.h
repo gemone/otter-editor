@@ -105,10 +105,13 @@ inline void unset_env_var(const char *name) {
 
 // The headless App environment, shared by the app-level suites: SDL dummy
 // drivers, no user config or plugin (modal cases load the plugin
-// explicitly), and a fresh OTTER_DATA_DIR per suite — undo journals must
-// never land in the developer's real data dir, and every run starts clean
-// (a leftover journal could replay old edits). Meant for a namespace-scope
-// initializer: `const bool g_env = headless_app_env("...");`.
+// explicitly), quiet logging, no session file, and a fresh OTTER_DATA_DIR
+// per suite — undo journals must never land in the developer's real data
+// dir, and every run starts clean (a leftover journal could replay old
+// edits). An OTTER_LOG_LEVEL already in the environment wins over the
+// default `none`, so ASan triage can still read `startup failed:` lines
+// (docs/asan-lane.md). Meant for a namespace-scope initializer:
+// `const bool g_env = headless_app_env("...");`.
 inline bool headless_app_env(const char *data_dir_name) {
   set_env_var("SDL_VIDEODRIVER", "dummy");
   set_env_var("SDL_AUDIODRIVER", "dummy");
@@ -117,8 +120,11 @@ inline bool headless_app_env(const char *data_dir_name) {
   // Test runs must not fill the harness's output pipe: a chatty suite whose
   // output the runner has not drained yet deadlocks on the 64 KiB pipe buffer
   // (the save-failure cases log every retry). Behaviour is asserted through
-  // notices/state, never through log text.
-  set_env_var("OTTER_LOG_LEVEL", "none");
+  // notices/state, never through log text. An explicit OTTER_LOG_LEVEL in
+  // the environment still wins: docs/asan-lane.md triage greps stderr for
+  // `startup failed:` lines, which `none` would swallow.
+  if (std::getenv("OTTER_LOG_LEVEL") == nullptr)
+    set_env_var("OTTER_LOG_LEVEL", "none");
   // The session file's restore and save are off in tests: no suite touches
   // the developer's real config dir, and a pre-existing session file must
   // not reshape a suite's expected tab list. session_test opts out.

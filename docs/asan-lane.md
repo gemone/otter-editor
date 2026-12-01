@@ -52,7 +52,10 @@ UAF）。
 
 ## 现状（2026-11-28 分类，Linux/clang 本地证据）
 
-- **test_app：无 lane 产物。** 规划阶段预言的 4 个 save-in-flight 用例（app_test.cpp:985,
+- **test_app：无 lane 产物。** 套件默认以 `OTTER_LOG_LEVEL=none` 运行
+  （tests/env_helper.h 防止日志灌满测试管道的 64 KiB 缓冲），复现 `startup failed:` 一类
+  日志证据时须显式 `OTTER_LOG_LEVEL=debug xmake test ...` —— 环境里已设置的值优先于
+  helper 的默认 `none`。规划阶段预言的 4 个 save-in-flight 用例（app_test.cpp:985,
   1033, 1076, 1514 的 `app.run()==1` + stderr `startup failed:`）在本机不复现：两轮
   全量运行 292/292 全绿、exit=0，日志中无任何 `startup failed:` 行。结论：按证据分类为
   未复现（而非环境外因），CI 不加 doctest 排除；若 macos-26 runner 复现，按原计划补

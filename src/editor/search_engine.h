@@ -146,7 +146,7 @@ private:
   void scan_chunk(Pending_meta meta, std::string bytes);
 
   std::mutex queue_mutex_;
-  std::condition_variable_any queue_cv_;
+  std::condition_variable queue_cv_;
   std::deque<std::string> pending_;
   std::deque<Pending_meta> pending_meta_;
 
@@ -154,8 +154,9 @@ private:
   std::deque<Done_chunk> done_;
 
   std::vector<std::jthread> workers_;
-  // Guarded by queue_mutex_: stop() raises it and wakes the pool; spawn
-  // resets it for the next job. (No std::stop_token; see stop().)
+  // Guarded by queue_mutex_: stop() raises it and wakes the pool; start()
+  // clears it under the same mutex before spawning the next pool. (No
+  // std::stop_token; see stop().)
   bool stopping_ = false;
   std::atomic<std::uint64_t> generation_{0};
   std::atomic<bool> running_{false};

@@ -77,7 +77,13 @@ void Search_engine::start(const Search_query &query, std::size_t total) {
   chunk_captures_.resize(chunks);
   running_.store(true, std::memory_order_relaxed);
   if (workers_.empty()) {
-    stopping_ = false; // a previous stop() retired the old pool
+    // A previous stop() retired the pool; clear its latch under the same
+    // mutex the workers read it behind (no worker exists yet, but the
+    // documented invariant stays true and the ordering is explicit).
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      stopping_ = false;
+    }
     const std::size_t workers =
         worker_count_ != 0
             ? worker_count_

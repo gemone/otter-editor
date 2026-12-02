@@ -3941,16 +3941,26 @@ end))lua");
     render_pass();
     CHECK(text_at(10.0f) == "alpha.txt");
 
-    // (e) A long answer is re-fit from the FINAL text: the row is depth 0,
-    // so available = 300 px - icon(2 cells = 2) - gap(1) = 297 px on the
-    // byte-width backend, and exactly the first 297 bytes draw.
+    // (e) A long answer is re-fit from the FINAL text and gains an ellipsis:
+    // the row is depth 0, so available = 300 px - icon(2 cells = 2) -
+    // gap(1) = 297 px on the byte-width backend; the ellipsis costs 3 bytes,
+    // leaving 294 bytes of the answer plus the marker.
     view.safe_script(R"lua(otter.slot.register("filetree.render", function()
   return string.rep("x", 400)
 end))lua");
     render_pass();
-    const std::string drawn = text_at(10.0f);
-    CHECK(drawn.size() == 297);
-    CHECK(drawn.find_first_not_of('x') == std::string::npos);
+    bool saw_ellipsis = false;
+    std::size_t prefix_bytes = 0;
+    for (const auto &run : backend.texts) {
+      if (run.y != 10.0f)
+        continue;
+      if (run.text == "\xe2\x80\xa6")
+        saw_ellipsis = true;
+      else if (!run.text.empty() && run.text.front() == 'x')
+        prefix_bytes = run.text.size();
+    }
+    CHECK(saw_ellipsis);
+    CHECK(prefix_bytes == 294);
   }
 
   // (f) reload() sweeps the slot registry: defaults return wholesale (and

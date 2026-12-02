@@ -31,6 +31,7 @@ public:
     float x;
     float y;
     std::string text;
+    otter::render::Color color;
   };
 
   void clear(otter::render::Color) override {}
@@ -39,8 +40,8 @@ public:
     rects.push_back({x, y, w, h});
   }
   void draw_text(float x, float y, std::string_view text,
-                 otter::render::Color) override {
-    texts.push_back({x, y, std::string(text)});
+                 otter::render::Color color) override {
+    texts.push_back({x, y, std::string(text), color});
   }
   void present() override {}
   float line_height() const override { return line_height_; }
@@ -271,4 +272,25 @@ TEST_CASE("text_fit: ellipsize reports truncation and reserves its glyph") {
       otter::ui::text_fit::ellipsize("a汉", 3.0f, 1.0f, byte_width);
   CHECK(unicode.truncated);
   CHECK(unicode.prefix == "a");
+}
+
+TEST_CASE("output: severity-tagged rows use distinct colours") {
+  Output_view panel;
+  for (const char *line :
+       {"[ERROR] e", "[WARNING] w", "[INFO] i", "[DEBUG] d", "plain"})
+    panel.append(line);
+  Recording_backend backend;
+  panel.render(backend, otter::ui::Rect{0.0f, 0.0f, 400.0f, 50.0f},
+               otter::ui::Chrome{});
+  const auto colour_of = [&](std::string_view prefix) {
+    for (const Recording_backend::Text_run &run : backend.texts)
+      if (run.text.rfind(prefix, 0) == 0)
+        return run.color;
+    return otter::render::Color{0, 0, 0, 0};
+  };
+  const otter::render::Color plain = colour_of("plain");
+  CHECK(colour_of("[ERROR]") != plain);
+  CHECK(colour_of("[WARNING]") != plain);
+  CHECK(colour_of("[INFO]") != plain);
+  CHECK(colour_of("[DEBUG]") != plain);
 }

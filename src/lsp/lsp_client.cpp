@@ -19,6 +19,18 @@ bool enabled(const nlohmann::json &caps, const char *key) {
 }
 
 nlohmann::json initialize_params(const std::string &root_uri) {
+  // Built outside the return literal: the nested literal-support shape is
+  // deep enough that inline brace counting has already cost one review.
+  const nlohmann::json code_action_caps = {
+      {"dynamicRegistration", false},
+      {"codeActionLiteralSupport",
+       {{"codeActionKind",
+         {{"valueSet",
+           {"quickfix", "refactor", "refactor.extract", "refactor.inline",
+            "refactor.rewrite", "source", "source.organizeImports",
+            "source.fixAll"}}}}}},
+      {"isPreferredSupport", true},
+      {"disabledSupport", true}};
   return {
       {"processId", nullptr},
       {"clientInfo", {{"name", "otter"}, {"version", "0.1"}}},
@@ -49,6 +61,16 @@ nlohmann::json initialize_params(const std::string &root_uri) {
            {{"dynamicRegistration", false}, {"contentFormat", {"plaintext"}}}},
           {"definition",
            {{"dynamicRegistration", false}, {"linkSupport", true}}},
+          {"references", {{"dynamicRegistration", false}}},
+          {"rename", {{"dynamicRegistration", false}}},
+          {"formatting", {{"dynamicRegistration", false}}},
+          {"rangeFormatting", {{"dynamicRegistration", false}}},
+          {"codeAction", code_action_caps},
+          {"signatureHelp",
+           {{"dynamicRegistration", false},
+            {"signatureInformation",
+             {{"documentationFormat", {"plaintext"}},
+              {"parameterInformation", {{"labelOffsetSupport", true}}}}}}},
           {"diagnostic",
            {{"dynamicRegistration", false},
             {"relatedDocumentSupport", false}}}}}}}};
@@ -91,6 +113,25 @@ bool LspClient::start(const std::string &command, std::vector<std::string> args,
           capabilities_.definition = enabled(*caps, "definitionProvider");
           capabilities_.references = enabled(*caps, "referencesProvider");
           capabilities_.rename = enabled(*caps, "renameProvider");
+          capabilities_.formatting =
+              enabled(*caps, "documentFormattingProvider");
+          capabilities_.formatting_range =
+              enabled(*caps, "documentRangeFormattingProvider");
+          capabilities_.code_action = enabled(*caps, "codeActionProvider");
+          capabilities_.signature_help =
+              enabled(*caps, "signatureHelpProvider");
+          capabilities_.signature_triggers.clear();
+          if (const auto sig = caps->find("signatureHelpProvider");
+              sig != caps->end() && sig->is_object()) {
+            if (const auto triggers = sig->find("triggerCharacters");
+                triggers != sig->end() && triggers->is_array()) {
+              for (const auto &trigger : *triggers) {
+                if (trigger.is_string() && !trigger.get<std::string>().empty())
+                  capabilities_.signature_triggers.push_back(
+                      trigger.get<std::string>());
+              }
+            }
+          }
           capabilities_.diagnostic_pull = enabled(*caps, "diagnosticProvider");
         }
         send_notification("initialized", nlohmann::json::object());

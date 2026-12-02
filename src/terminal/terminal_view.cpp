@@ -423,6 +423,10 @@ void Terminal_view::render(render::Backend &backend, const ui::Rect &rect,
       solid(palette_.cursor, fg_default);
 
   backend.draw_rect(rect.x, rect.y, rect.w, rect.h, bg_default);
+  // The grid assumes a uniform cell advance; a fallback glyph wider than
+  // `cell_w_` (emoji, a CJK in the last column) must not paint into the
+  // neighbouring panel.
+  backend.set_clip(rect.x, rect.y, rect.w, rect.h);
   cell_w_ = std::max(1.0f, backend.measure_text("M"));
   line_h_ = std::max(1.0f, backend.line_height());
   const int cols = std::max(1, static_cast<int>(rect.w / cell_w_));
@@ -434,6 +438,7 @@ void Terminal_view::render(render::Backend &backend, const ui::Rect &rect,
     backend.draw_text(rect.x + 6.0f, rect.y + 4.0f, hint, status_color);
     cols_ = cols;
     rows_ = rows;
+    backend.clear_clip();
     return;
   }
 
@@ -593,6 +598,7 @@ void Terminal_view::render(render::Backend &backend, const ui::Rect &rect,
   }
 
   surface_->reset_dirty();
+  backend.clear_clip();
 }
 
 } // namespace otter::terminal

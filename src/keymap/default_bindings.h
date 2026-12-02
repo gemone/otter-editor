@@ -52,6 +52,8 @@ inline constexpr Default_binding k_default_bindings[] = {
     {"base", "<f12>", "lsp_goto_definition"},
     {"base", "ctrl-shift-h", "lsp_hover"},
     {"base", "alt-<left>", "lsp_nav_back"},
+    {"base", "ctrl-shift-i", "lsp_format"},
+    {"base", "ctrl-.", "lsp_code_action"},
 
     // ---- base: pointer gestures (ordinary keymap entries, rebindable) ----
     {"base", "<mouse-left>", "mouse_click"},

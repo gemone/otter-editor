@@ -934,12 +934,36 @@ TEST_CASE("the strip lays at most 10 tabs and width truncates before the "
   CHECK(capped.entries.back().index == 9);
   CHECK(capped.entries.back().tab.x == 12.0f + 80.0f * 9.0f);
   CHECK(capped.truncated);
+  CHECK_FALSE(capped.overflow_before);
+  CHECK(capped.overflow_after);
 
   // a 300 px strip fits three of the same tabs: fit beats the cap
   const ui::Rect narrow{0.0f, 0.0f, 300.0f, 696.0f};
   const ui::Tab_bar_geometry fitted = ui::compute_tab_bar(narrow, many);
   CHECK(fitted.entries.size() == 3);
   CHECK(fitted.truncated);
+  CHECK_FALSE(fitted.overflow_before);
+  CHECK(fitted.overflow_after);
+
+  // The ACTIVE tab never scrolls out: with the 13th tab active the window
+  // slides forward so its row is laid (and a leading "…" marks the hidden
+  // prefix).
+  std::vector<ui::Tab_bar_item> with_active = many;
+  with_active[12].active = true;
+  const ui::Tab_bar_geometry scrolled =
+      ui::compute_tab_bar(narrow, with_active);
+  REQUIRE(!scrolled.entries.empty());
+  CHECK(scrolled.entries.front().index > 0);
+  bool active_visible = false;
+  for (const ui::Tab_bar_entry &entry : scrolled.entries)
+    if (entry.index == 12)
+      active_visible = true;
+  CHECK(active_visible);
+  CHECK(scrolled.truncated);
+  // The window followed the active tab: the prefix hides earlier tabs, but
+  // the LAST tab is on screen, so no trailing "…" may paint.
+  CHECK(scrolled.overflow_before);
+  CHECK_FALSE(scrolled.overflow_after);
 }
 
 // A deterministic stand-in for the font (output_view_test precedent):

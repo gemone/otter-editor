@@ -3,6 +3,7 @@
 #include "render/theme.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <string_view>
 #include <utility>
@@ -27,6 +28,35 @@ constexpr float kOutputPad = 4.0f;
 // budget the editor draws with before fitting, so one pathological line cannot
 // turn a frame into an unbounded text-measuring pass.
 constexpr std::size_t kMaxRenderBytes = 4096;
+
+bool starts_with_nocase(std::string_view text, std::string_view prefix) {
+  if (text.size() < prefix.size())
+    return false;
+  for (std::size_t i = 0; i < prefix.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(text[i])) !=
+        std::tolower(static_cast<unsigned char>(prefix[i])))
+      return false;
+  }
+  return true;
+}
+
+// Log lines carry a level tag at the start ("[WARNING] ...", "error: ...").
+// Colour the row by it so the output panel reads like a log instead of one
+// undifferentiated block; untagged lines keep the plain text colour.
+render::Color output_line_color(const render::StyleTable *styles,
+                                std::string_view line) {
+  if (starts_with_nocase(line, "[error]") || starts_with_nocase(line, "error:"))
+    return resolve_color(styles, "diag.error", {224, 108, 117, 255});
+  if (starts_with_nocase(line, "[warning]") ||
+      starts_with_nocase(line, "warning:"))
+    return resolve_color(styles, "diag.warning", {229, 192, 123, 255});
+  if (starts_with_nocase(line, "[info]"))
+    return resolve_color(styles, "diag.info", {97, 175, 239, 255});
+  if (starts_with_nocase(line, "[debug]") ||
+      starts_with_nocase(line, "[trace]"))
+    return resolve_color(styles, "line.number", {120, 120, 120, 255});
+  return chrome_color(styles, "panel", "output", "text", kLineNoCurFg);
+}
 
 } // namespace
 
@@ -70,14 +100,12 @@ void Output_view::render(render::Backend &backend, const Rect &rect,
     // An empty (or fully-clipped-away) line has nothing to paint.
     if (fitted.prefix.empty() && !fitted.truncated)
       continue;
-    backend.draw_text(x, y, fitted.prefix,
-                      chrome_color(chrome.styles, "panel", "output", "text",
-                                   kLineNoCurFg));
+    const render::Color colour = output_line_color(chrome.styles, lines_[i]);
+    backend.draw_text(x, y, fitted.prefix, colour);
     // The ellipsis only fits when it is at least as narrow as the whole slot;
     // otherwise the line is simply clipped to nothing.
     if (fitted.truncated && ellipsis_width <= available)
-      backend.draw_text(x + measure_text(fitted.prefix), y, kEllipsis,
-                        kLineNoCurFg);
+      backend.draw_text(x + measure_text(fitted.prefix), y, kEllipsis, colour);
   }
 }
 

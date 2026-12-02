@@ -28,6 +28,13 @@ struct ServerCapabilities {
   bool definition = false;
   bool references = false;
   bool rename = false;
+  bool formatting = false;
+  bool formatting_range = false;
+  bool code_action = false;
+  bool signature_help = false;
+  // Characters that re-trigger signature help while typing (the provider's
+  // triggerCharacters; empty when the server advertised none).
+  std::vector<std::string> signature_triggers;
   bool diagnostic_push = true;
   bool diagnostic_pull = false;
 };

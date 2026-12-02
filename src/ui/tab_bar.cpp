@@ -22,27 +22,90 @@ Tab_bar_geometry compute_tab_bar(Rect container,
 
   // The cap applies BEFORE the width stop: with 15 short tabs on a wide
   // strip, exactly kTabMaxVisible lay and the rest stay behind the "…".
-  const std::size_t capped = std::min(items.size(), kTabMaxVisible);
-  out.entries.reserve(capped);
   const float right = out.strip.x + out.strip.w;
-  float cursor = out.strip.x + kTabPad;
-  for (std::size_t i = 0; i < capped; ++i) {
-    const Tab_bar_item &item = items[i];
-    const float w = std::clamp(item.width + 2.0f * kTabPad + kTabCloseZone,
-                               kTabMinWidth, kTabMaxWidth);
-    // Stop at the first tab that does not fully fit: laying a clipped
-    // tab would put its × zone outside the strip.
-    if (cursor + w > right)
+  // Room a leading "…" takes when the window starts past the first tab.
+  constexpr float kOverflowReserve = 18.0f;
+  const auto layout_from = [&](std::size_t start) {
+    std::vector<Tab_bar_entry> entries;
+    entries.reserve(kTabMaxVisible);
+    float cursor =
+        out.strip.x + kTabPad + (start > 0 ? kOverflowReserve : 0.0f);
+    for (std::size_t i = start;
+         i < items.size() && entries.size() < kTabMaxVisible; ++i) {
+      const Tab_bar_item &item = items[i];
+      const float w = std::clamp(item.width + 2.0f * kTabPad + kTabCloseZone,
+                                 kTabMinWidth, kTabMaxWidth);
+      // Stop at the first tab that does not fully fit: laying a clipped
+      // tab would put its × zone outside the strip.
+      if (cursor + w > right)
+        break;
+      Tab_bar_entry entry;
+      entry.index = i;
+      entry.tab = Rect{cursor, out.strip.y, w, out.strip.h};
+      entry.close = Rect{cursor + w - kTabCloseZone, out.strip.y, kTabCloseZone,
+                         out.strip.h};
+      entries.push_back(entry);
+      cursor += w;
+    }
+    return entries;
+  };
+  const auto width_of = [&](std::size_t index) {
+    return std::clamp(items[index].width + 2.0f * kTabPad + kTabCloseZone,
+                      kTabMinWidth, kTabMaxWidth);
+  };
+  out.entries = layout_from(0);
+  // The ACTIVE tab must stay on screen: with more tabs than the strip can
+  // show, build the window starting AT the active row, then prepend earlier
+  // rows while they still fit. Keyboard switching always reveals its target,
+  // and a press can reach it.
+  std::size_t active_index = items.size();
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (items[i].active) {
+      active_index = i;
       break;
-    Tab_bar_entry entry;
-    entry.index = i;
-    entry.tab = Rect{cursor, out.strip.y, w, out.strip.h};
-    entry.close = Rect{cursor + w - kTabCloseZone, out.strip.y, kTabCloseZone,
-                       out.strip.h};
-    out.entries.push_back(entry);
-    cursor += w;
+    }
   }
-  out.truncated = out.entries.size() < items.size();
+  if (active_index < items.size()) {
+    const auto visible = [&] {
+      for (const Tab_bar_entry &entry : out.entries)
+        if (entry.index == active_index)
+          return true;
+      return false;
+    };
+    if (!visible()) {
+      out.entries = layout_from(active_index);
+      std::size_t start = active_index;
+      while (!out.entries.empty() && out.entries.size() < kTabMaxVisible &&
+             start > 0) {
+        const float previous_w = width_of(start - 1);
+        const float base =
+            out.strip.x + kTabPad + (start - 1 > 0 ? kOverflowReserve : 0.0f);
+        const float shift = base + previous_w - out.entries.front().tab.x;
+        const float last_right =
+            out.entries.back().tab.x + out.entries.back().tab.w + shift;
+        if (last_right > right)
+          break;
+        for (Tab_bar_entry &entry : out.entries) {
+          entry.tab.x += shift;
+          entry.close.x += shift;
+        }
+        Tab_bar_entry previous;
+        previous.index = start - 1;
+        previous.tab = Rect{base, out.strip.y, previous_w, out.strip.h};
+        previous.close = Rect{base + previous_w - kTabCloseZone, out.strip.y,
+                              kTabCloseZone, out.strip.h};
+        out.entries.insert(out.entries.begin(), previous);
+        --start;
+      }
+    }
+  }
+  out.overflow_before = !out.entries.empty() && out.entries.front().index > 0;
+  out.overflow_after =
+      !out.entries.empty() && out.entries.back().index + 1 < items.size();
+  // Too narrow for even the active tab: nothing is laid, and neither side
+  // gets a marker (there is no stranger tab to point at).
+  out.truncated = (out.entries.empty() && !items.empty()) ||
+                  out.overflow_before || out.overflow_after;
   return out;
 }
 
@@ -92,6 +155,12 @@ void draw_tab_bar(render::Backend &backend, const Tab_bar_geometry &geo,
   constexpr std::string_view ellipsis = "\xe2\x80\xa6"; // U+2026 ELLIPSIS
   const float close_w = backend.measure_text(close_glyph);
   const float bullet_w = backend.measure_text(bullet);
+  // A leading "…" marks tabs scrolled out of view on the left (the active
+  // tab is always inside the window, so a long tab list follows it).
+  if (geo.overflow_before) {
+    backend.draw_text(geo.strip.x + kTabPad, text_y, ellipsis,
+                      palette.title_fg);
+  }
   for (const Tab_bar_entry &entry : geo.entries) {
     const Tab_bar_item &item = items[entry.index];
     // The title's room: the tab minus both pads and the × zone. A dirty tab
@@ -125,7 +194,7 @@ void draw_tab_bar(render::Backend &backend, const Tab_bar_geometry &geo,
                       item.modified ? palette.dirty_fg : palette.title_fg);
   }
   // Truncation ellipsis: after the last laid tab, only while it fits.
-  if (geo.truncated) {
+  if (geo.overflow_after) {
     const float ex = geo.entries.empty() ? geo.strip.x + kTabPad
                                          : geo.entries.back().tab.x +
                                                geo.entries.back().tab.w + 4.0f;

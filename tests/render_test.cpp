@@ -5,10 +5,12 @@
 
 #include "document/property.h"
 #include "platform/config.h"
+#include "render/markdown.h"
 #include "render/segment.h"
 #include "render/style.h"
 #include "render/theme.h"
 #include "ui/metrics.h"
+#include "ui/text_fit.h"
 
 #include <filesystem>
 #include <fstream>
@@ -393,4 +395,109 @@ TEST_CASE("theme: mistyped JSON fields are rejected, not thrown") {
 
   std::error_code ec;
   std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("markdown: headings, inline emphasis, code and links become runs") {
+  const auto lines = parse_markdown(
+      "# Title **bold** and `code`\n\nA [link](https://example.com) end\n");
+  REQUIRE(lines.size() == 3);
+  REQUIRE_FALSE(lines[0].runs.empty());
+  CHECK(lines[0].runs.front().style == "markup.heading");
+  CHECK(lines[0].runs.front().bold);
+  bool saw_code = false;
+  for (const auto &run : lines[0].runs) {
+    if (run.style == "markup.code") {
+      saw_code = true;
+      CHECK(run.text == "code");
+    }
+  }
+  CHECK(saw_code);
+  CHECK(lines[1].runs.empty()); // blank line
+  bool saw_link = false;
+  for (const auto &run : lines[2].runs) {
+    if (run.style == "markup.link") {
+      saw_link = true;
+      CHECK(run.text == "link");
+      CHECK(run.underline);
+    }
+  }
+  CHECK(saw_link);
+}
+
+TEST_CASE("markdown: fences, lists, quotes and rules") {
+  const auto lines =
+      parse_markdown("```cpp\nint x = 1;\n```\n- one\n1. two\n> quote\n---\n");
+  REQUIRE(lines.size() == 5);
+  REQUIRE(lines[0].runs.size() == 1);
+  CHECK(lines[0].runs[0].style == "markup.code");
+  CHECK(lines[0].runs[0].text == "int x = 1;");
+  CHECK(lines[1].runs[0].style == "markup.list");
+  CHECK(lines[1].runs[0].text == "• ");
+  CHECK(lines[2].runs[0].text == "1. ");
+  CHECK(lines[3].runs[0].style == "markup.quote");
+  CHECK(lines[4].runs[0].style == "markup.rule");
+}
+
+TEST_CASE("markdown: snake_case stays literal and unmatched markers survive") {
+  const auto lines = parse_markdown("foo_bar_baz and *unclosed\n");
+  REQUIRE(lines.size() == 1);
+  std::string joined;
+  for (const auto &run : lines[0].runs)
+    joined += run.text;
+  CHECK(joined == "foo_bar_baz and *unclosed");
+}
+
+TEST_CASE("markdown: emphasis flags, strike and escapes") {
+  const auto lines =
+      parse_markdown("**b** *i* __B__ _I_ ~~s~~ \\*lit\\* <b>tag</b> x <y>");
+  REQUIRE(lines.size() == 1);
+  std::vector<Markdown_run> runs = lines[0].runs;
+  const auto find_run = [&](std::string_view text) -> const Markdown_run * {
+    for (const Markdown_run &run : runs)
+      if (run.text == text)
+        return &run;
+    return nullptr;
+  };
+  const Markdown_run *bold = find_run("b");
+  REQUIRE(bold != nullptr);
+  CHECK(bold->bold);
+  CHECK_FALSE(bold->italic);
+  const Markdown_run *italic = find_run("i");
+  REQUIRE(italic != nullptr);
+  CHECK(italic->italic);
+  CHECK_FALSE(italic->bold);
+  const Markdown_run *bold2 = find_run("B");
+  REQUIRE(bold2 != nullptr);
+  CHECK(bold2->bold);
+  const Markdown_run *italic2 = find_run("I");
+  REQUIRE(italic2 != nullptr);
+  CHECK(italic2->italic);
+  const Markdown_run *strike = find_run("s");
+  REQUIRE(strike != nullptr);
+  CHECK(strike->strike);
+  std::string joined;
+  for (const Markdown_run &run : runs)
+    joined += run.text;
+  CHECK(joined.find("*lit*") != std::string::npos);
+  CHECK(joined.find("tag") != std::string::npos);
+  CHECK(joined.find("<y>") != std::string::npos); // unknown tag stays literal
+}
+
+TEST_CASE("text_fit: horizontal scroll window keeps the caret visible") {
+  const auto measure = [](std::string_view text) {
+    return static_cast<float>(text.size());
+  };
+  const std::string text = "abcdefghij";
+  // Window of 5 px, 3 for "...": only two bytes before the caret fit.
+  CHECK(otter::ui::text_fit::scroll_window_start(text, 8, 5.0f, 3.0f,
+                                                 measure) == 6);
+  CHECK(otter::ui::text_fit::scroll_window_start(text, 0, 5.0f, 3.0f,
+                                                 measure) == 0);
+  // UTF-8 boundaries: "a中b" is 5 bytes (中 spans 1..3). A byte-wise walk
+  // could land inside the code point; the window must start on its lead
+  // byte instead.
+  const std::string cjk = "a\xe4\xb8\xad"
+                          "b";
+  CHECK(otter::ui::text_fit::scroll_window_start(cjk, 5, 7.0f, 3.0f, measure) ==
+        1);
 }

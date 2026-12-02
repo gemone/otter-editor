@@ -356,6 +356,12 @@ public:
   // not a requirement.
   void add_fallback(const std::string &path);
 
+  // Synthetic emphasis (markup surfaces). Applies to this face and every
+  // registered fallback; SDL_ttf requires fallbacks to share the face's
+  // style, and style is not inherited. A later fallback picks up style_ on
+  // add. TTF_SetFontStyle returns void, so there is no failure to report.
+  void set_style(bool bold, bool italic);
+
   float line_height() const;
   float ascent() const;
 
@@ -369,6 +375,9 @@ private:
   TTF_Font *font_ = nullptr;
   std::vector<TTF_Font *> fallbacks_;
   float pixel_size_ = 0.0f;
+  // 1 = bold, 2 = italic; mirrors TTF_STYLE_* bits so a fallback added
+  // later can be styled the same way.
+  std::uint8_t style_ = 0;
 };
 
 class Text_engine {

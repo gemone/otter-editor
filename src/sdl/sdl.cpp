@@ -795,9 +795,10 @@ Result<Font> Font::create(const std::string &path, float pixel_size) {
 
 Font::Font(Font &&other) noexcept
     : font_(other.font_), fallbacks_(std::move(other.fallbacks_)),
-      pixel_size_(other.pixel_size_) {
+      pixel_size_(other.pixel_size_), style_(other.style_) {
   other.font_ = nullptr;
   other.fallbacks_.clear();
+  other.style_ = 0;
 }
 
 Font &Font::operator=(Font &&other) noexcept {
@@ -806,8 +807,10 @@ Font &Font::operator=(Font &&other) noexcept {
     font_ = other.font_;
     fallbacks_ = std::move(other.fallbacks_);
     pixel_size_ = other.pixel_size_;
+    style_ = other.style_;
     other.font_ = nullptr;
     other.fallbacks_.clear();
+    other.style_ = 0;
   }
   return *this;
 }
@@ -840,7 +843,30 @@ void Font::add_fallback(const std::string &path) {
     TTF_CloseFont(fb);
     return;
   }
+  // SDL_ttf does not inherit the primary face's style into a fallback.
+  if (style_ != 0) {
+    int flags = 0;
+    if ((style_ & 1) != 0)
+      flags |= TTF_STYLE_BOLD;
+    if ((style_ & 2) != 0)
+      flags |= TTF_STYLE_ITALIC;
+    TTF_SetFontStyle(fb, flags);
+  }
   fallbacks_.push_back(fb);
+}
+
+void Font::set_style(bool bold, bool italic) {
+  style_ = static_cast<std::uint8_t>((bold ? 1 : 0) | (italic ? 2 : 0));
+  int flags = 0;
+  if (bold)
+    flags |= TTF_STYLE_BOLD;
+  if (italic)
+    flags |= TTF_STYLE_ITALIC;
+  if (font_)
+    TTF_SetFontStyle(font_, flags);
+  for (TTF_Font *fallback : fallbacks_)
+    if (fallback)
+      TTF_SetFontStyle(fallback, flags);
 }
 
 float Font::line_height() const { return TTF_GetFontHeight(font_); }

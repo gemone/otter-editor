@@ -1,7 +1,7 @@
-// Width fitting for a single text run. The render backend has no clip rect,
-// so drawing past a panel's edge would paint over its neighbour; every
-// single-line panel narrows its text here first. Kept header-only and
-// measure-callback driven so the arithmetic is unit-testable without a font.
+// Width fitting for a single text run. Panels clip as a backstop, but a
+// clipped glyph still wastes work and loses the "…": every single-line
+// surface narrows its text here first. Kept header-only and measure-callback
+// driven so the arithmetic is unit-testable without a font.
 
 #pragma once
 
@@ -55,6 +55,30 @@ inline std::string_view fit_prefix(std::string_view text, float max_width,
       high = mid;
   }
   return text.substr(0, utf8_floor(text, low));
+}
+
+// The byte offset a horizontally scrolled edit line should start drawing
+// from: the earliest UTF-8 boundary such that [start, caret) plus the
+// leading "..." marker fits `max_width`. The full text already fits returns
+// 0; a caret at 0 also returns 0. Width is measured through `measure`, so
+// callers can pass a styled (bold/italic) measurer.
+template <class Measure>
+inline std::size_t scroll_window_start(std::string_view text, std::size_t caret,
+                                       float max_width, float ellipsis_width,
+                                       Measure &&measure) {
+  if (caret > text.size())
+    caret = text.size();
+  if (max_width <= ellipsis_width || caret == 0)
+    return 0;
+  std::size_t at = caret;
+  while (at > 0) {
+    const std::size_t previous = utf8_floor(text, at - 1);
+    if (measure(text.substr(previous, caret - previous)) + ellipsis_width >
+        max_width)
+      break;
+    at = previous;
+  }
+  return at;
 }
 
 // fit_prefix plus the decision to append an ellipsis: `truncated` is true

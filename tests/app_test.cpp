@@ -9886,3 +9886,58 @@ TEST_CASE("an edit landing on a parked tab cold-reparses exactly once") {
   const auto spans = app.syntax_spans(0, app.document().byte_length());
   CHECK(!spans.empty());
 }
+
+// -- macros ------------------------------------------------------------------
+
+TEST_CASE("macro book records, names and drops the stop key") {
+  otter::app::Macro_book book;
+  CHECK_FALSE(book.recording());
+  book.start("");
+  CHECK(book.recording());
+  CHECK(book.recording_name() == "default");
+  book.record_key(otter::key::Key{'A', otter::key::mod_shift});
+  book.record_text("XY");
+  book.record_key(otter::key::Key{otter::key::kEsc, otter::key::mod_none});
+  book.record_key(otter::key::Key{'q', otter::key::mod_none}); // stop marker
+  book.stop();
+  CHECK_FALSE(book.recording());
+  const auto *events = book.find("default");
+  REQUIRE(events != nullptr);
+  REQUIRE(events->size() == 3);
+  CHECK((*events)[0].kind == otter::app::Macro_event::Kind::key);
+  CHECK((*events)[0].key.code == 'A');
+  CHECK((*events)[1].kind == otter::app::Macro_event::Kind::text);
+  CHECK((*events)[1].text == "XY");
+  CHECK((*events)[2].key.code == otter::key::kEsc);
+  CHECK(book.last() == "default");
+  CHECK(book.names() == std::vector<std::string>{"default"});
+  book.clear();
+  CHECK(book.names().empty());
+  CHECK(book.last().empty());
+}
+
+TEST_CASE("modal plugin: q records, @ replays through the normal dispatch") {
+  REQUIRE(g_dummy_env);
+  const std::string path = otter::test::temp_path("otter_macro_test.txt");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "one\n";
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.load_plugin(plugin_path()));
+
+  otter::sdl::push_raw_key('q');                 // start recording
+  otter::sdl::push_raw_key('a', /*shift=*/true); // append -> insert mode
+  otter::sdl::push_text_input("XY");
+  otter::sdl::push_raw_key(0x1B); // Esc -> normal
+  otter::sdl::push_raw_key('q');  // stop recording
+  otter::sdl::push_raw_key('@');  // replay
+  push_save();
+  push_quit_cmd();
+  REQUIRE(app.run() == 0);
+
+  CHECK(text_of(app.document()) == "oneXYXY\n");
+  CHECK_FALSE(app.macro_recording());
+}

@@ -30,6 +30,7 @@
 #include "ui/metrics.h"
 #include "ui/output_view.h"
 #include "ui/placeholder_view.h"
+#include "ui/text_fit.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -417,6 +418,82 @@ std::string fit_status_text(const render::Backend &backend,
       return std::string(prefix) + std::string(kEllipsis);
   }
   return {};
+}
+
+// ---- markdown surfaces ---------------------------------------------------
+
+// A style name resolves through the theme; a theme that predates the
+// markup.* keys (or a plain-text run with no style) keeps a readable
+// fallback per role.
+render::Color markup_color(const render::StyleTable *styles,
+                           std::string_view style, render::Color base) {
+  if (style.empty())
+    return base;
+  render::Color fallback = base;
+  if (style == "markup.heading" || style == "markup.link")
+    fallback = kNoticeFg;
+  else if (style == "markup.code" || style == "markup.list")
+    fallback = kLineNoCurFg;
+  else if (style == "markup.quote" || style == "markup.rule")
+    fallback = kLineNoFg;
+  return ui::resolve_color(styles, style, fallback);
+}
+
+// Draw one parsed Markdown line at (x, y), fitting the tail to `width`.
+// Emphasis goes through draw_text_styled (bold/italic faces); links also
+// paint the underline the backend cannot express on a text run.
+void draw_markdown_line(render::Backend &backend,
+                        const render::StyleTable *styles, float x, float y,
+                        float line_h, float width,
+                        const render::Markdown_line &line) {
+  if (width <= 0.0f)
+    return;
+  float run_x = x;
+  const float limit = x + width;
+  const auto measure = [&](std::string_view text, bool bold, bool italic) {
+    return backend.measure_text_styled(text, bold, italic);
+  };
+  for (const render::Markdown_run &run : line.runs) {
+    if (run_x >= limit)
+      break;
+    const render::Color colour = markup_color(styles, run.style, kStatusFg);
+    std::string_view part = run.text;
+    const float run_w = measure(part, run.bold, run.italic);
+    std::string fitted_storage;
+    if (run_w > limit - run_x) {
+      const float ellipsis_w = measure("...", run.bold, run.italic);
+      const auto fit = ui::text_fit::ellipsize(
+          part, limit - run_x, ellipsis_w,
+          [&](std::string_view s) { return measure(s, run.bold, run.italic); });
+      if (fit.prefix.empty() && !fit.truncated)
+        break;
+      fitted_storage = std::string(fit.prefix);
+      if (fit.truncated)
+        fitted_storage += "...";
+      part = fitted_storage;
+    }
+    backend.draw_text_styled(run_x, y, part, colour, run.bold, run.italic);
+    const float drawn_w = measure(part, run.bold, run.italic);
+    if (run.underline)
+      backend.draw_rect(run_x, y + line_h - 1.0f, drawn_w, 1.0f, colour);
+    if (run.strike)
+      backend.draw_rect(run_x, y + line_h * 0.5f, drawn_w, 1.0f, colour);
+    if (run_w > limit - run_x)
+      break; // the rest of this line is clipped anyway
+    run_x += drawn_w;
+  }
+}
+
+// Build a hover tooltip with its Markdown runs parsed once (the panel is
+// re-drawn for as long as the tooltip lives; parsing per frame would be
+// wasted work).
+App::Hover_panel make_hover_panel(std::string text, float x, float y) {
+  App::Hover_panel panel;
+  panel.markdown = render::parse_markdown(text);
+  panel.text = std::move(text);
+  panel.x = x;
+  panel.y = y;
+  return panel;
 }
 
 // LuaLS fallback configuration (the configpath restart): workspace.library
@@ -1093,7 +1170,7 @@ int App::run() {
       const bool jobs_running =
           save_ != nullptr || any_tab_busy() || tab().editor.paste_active() ||
           replace_all_active() || notifications_.current() != nullptr ||
-          (search_query_ && search_engine_.running()) ||
+          (search_query_ && search_engine_.running()) || macro_playing_ ||
           // Queued input is work: without this the loop can sleep the idle
           // 250 ms after a bulk job drains before replaying what was typed.
           !paste_queue_.empty();
@@ -1180,6 +1257,11 @@ int App::run() {
         other_dirty = true;
       }
       while (waiting) {
+        // Macro playback advances one bounded slice per drained event too:
+        // input arriving during a replay must neither starve it nor make a
+        // queued quit race ahead of the macro's own effect on the buffer.
+        if (macro_playing_ && !quit_requested_)
+          macro_tick();
         // A visibility toggle earlier in this same drain left the panel rects
         // stale; recompute before the next event so its pointer hit test sees
         // the layout the user will actually be looking at (not the slot from
@@ -1427,6 +1509,11 @@ bool App::idle_services() {
       else
         handle_text_input(std::get<std::string>(entry));
     }
+    dirty = true;
+  } else if (macro_playing_) {
+    // Macro playback slices through the same normal dispatch paths, a
+    // bounded number of events per idle tick.
+    macro_tick();
     dirty = true;
   }
   return dirty;
@@ -1725,10 +1812,12 @@ void App::drop_buffer_surfaces() {
   // judged per-tab by identity + revision (land_lsp_response) and cannot
   // reach the new document, so only the panels — which belong to the old
   // buffer too — reset here.
-  completion_panel_.reset();
-  hover_panel_.reset();
+  close_lsp_panels();
   completion_request_ = 0;
   hover_request_ = 0;
+  format_request_ = 0;
+  code_action_request_ = 0;
+  signature_request_ = 0;
   pending_scroll_ = 0.0f;
 }
 
@@ -2907,8 +2996,7 @@ void App::open_prompt(Prompt prompt) {
   // An LSP popup (completion list, hover tooltip) is consulted BEFORE the
   // redirect layer in dispatch_key; left open it could eat the prompt's
   // Esc/Enter. A dialog owns the keyboard: drop them.
-  completion_panel_.reset();
-  hover_panel_.reset();
+  close_lsp_panels();
   prompt_ = std::move(prompt);
   // A half-typed chord (or a stale which-key) must not survive the switch.
   cancel_pending();
@@ -2924,6 +3012,9 @@ void App::open_prompt(Prompt prompt) {
 }
 
 void App::open_popup(Popup popup) {
+  // Parse the static body once, here (the sole queue entry): the draw path
+  // then only walks runs. The stored body bytes are untouched.
+  popup.markdown = render::parse_markdown(popup.body);
   // An ACTION card never supersedes a live prompt/M-x/picker: an async
   // failure (the save retry is the first caller) must not kill a half-typed
   // command line. It queues and the existing promote path takes over once
@@ -2953,8 +3044,7 @@ void App::open_popup(Popup popup) {
       outgoing.cancel();
   }
   fuzzy_.reset();
-  completion_panel_.reset();
-  hover_panel_.reset();
+  close_lsp_panels();
   const bool live = popup_modal_active();
   popups_.push_back(std::move(popup));
   if (live)
@@ -3450,12 +3540,31 @@ void App::draw_edit_line(float x, float y, float line_h,
       std::min(preedit_cursor_, preedit_.size());
   const std::string before(text.substr(0, caret));
   const std::string after(text.substr(caret));
-  backend_->draw_text(x, y, std::string(prefix) + before + preedit_ + after,
-                      kNoticeFg);
+  const std::string composed = std::string(prefix) + before + preedit_ + after;
+  const std::size_t caret_at = prefix.size() + caret + caret_in_preedit;
+  // A query longer than the row scrolls horizontally: keep the caret at the
+  // right edge instead of letting the line (and the caret anchor) run past
+  // the window. The leading "..." marks the hidden prefix.
+  const float right = static_cast<float>(window_->size().first) - kMargin;
+  const float avail = right - x;
+  std::size_t start = 0;
+  bool scrolled = false;
+  if (avail > 0.0f && backend_->measure_text(composed) > avail) {
+    const float ellipsis_w = backend_->measure_text("...");
+    start = ui::text_fit::scroll_window_start(
+        composed, caret_at, avail, ellipsis_w,
+        [&](std::string_view text) { return backend_->measure_text(text); });
+    scrolled = true;
+  }
+  const std::string shown =
+      (scrolled ? std::string("...") : std::string{}) + composed.substr(start);
+  backend_->draw_text(x, y, shown, kNoticeFg);
   // The caret bar sits at the byte offset, never just at the end; the same
   // prefix measure also anchors the IME candidates.
-  const float caret_x = backend_->measure_text(
-      std::string(prefix) + before + preedit_.substr(0, caret_in_preedit));
+  const float caret_x =
+      (scrolled ? backend_->measure_text("...") : 0.0f) +
+      backend_->measure_text(
+          std::string_view(composed).substr(start, caret_at - start));
   backend_->draw_rect(x + caret_x, y, 2.0f, line_h, {235, 235, 120, 255});
   window_->set_text_input_area(static_cast<int>(x + caret_x),
                                static_cast<int>(y), 2,
@@ -3482,8 +3591,7 @@ void App::open_fuzzy() {
   discard_popups();
   // An LSP popup is consulted BEFORE the redirect layer in dispatch_key and
   // would steal Esc/Up/Down/Enter; the finder owns the keyboard now.
-  completion_panel_.reset();
-  hover_panel_.reset();
+  close_lsp_panels();
   cancel_pending();
   clear_preedit();
 
@@ -3606,7 +3714,9 @@ void App::draw_fuzzy(float line_h) {
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
-    backend_->draw_text(kMargin, row_y, fuzzy_->results[index].path,
+    backend_->draw_text(kMargin, row_y,
+                        fit_status_text(*backend_, fuzzy_->results[index].path,
+                                        win_w - 2.0f * kMargin),
                         index == selected ? kLineNoCurFg : kStatusFg);
   }
   if (fuzzy_->results.size() > rows) {
@@ -3637,8 +3747,7 @@ void App::enter_references_band(Refs_band band) {
       outgoing.cancel();
   }
   discard_popups();
-  completion_panel_.reset();
-  hover_panel_.reset();
+  close_lsp_panels();
   cancel_pending();
   clear_preedit();
   const std::string active = states_.active_name();
@@ -3898,8 +4007,14 @@ void App::draw_references_band(float line_h) {
   if (!references_band_)
     return;
   const float win_w = static_cast<float>(window_->size().first);
+  // Header + rows must fit above the status bar (a short window shrinks the
+  // list instead of painting its top off-screen).
+  const std::size_t height_rows = std::max<std::size_t>(
+      1, static_cast<std::size_t>(std::max(0.0f, layout_.status_top - 10.0f) /
+                                  line_h) -
+             1);
   const std::size_t rows =
-      std::min(references_band_->refs.size(), std::size_t{12});
+      std::min({references_band_->refs.size(), std::size_t{12}, height_rows});
   const std::size_t band_rows = rows + 1;
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
   const float text_y = y + 5.0f;
@@ -3915,9 +4030,15 @@ void App::draw_references_band(float line_h) {
     header = "References (" +
              std::to_string(references_band_->refs.size()) + ")";
   }
-  backend_->draw_text(kMargin, text_y, header, kStatusFg);
-  if (references_band_->pending)
+  backend_->draw_text(
+      kMargin, text_y,
+      fit_status_text(*backend_, header, win_w - 2.0f * kMargin), kStatusFg);
+  backend_->set_clip(0.0f, y, win_w,
+                     static_cast<float>(band_rows) * line_h + 10.0f);
+  if (references_band_->pending) {
+    backend_->clear_clip();
     return;
+  }
   const std::size_t selected = references_band_->selected;
   const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
   for (std::size_t i = 0; i < rows; ++i) {
@@ -3942,6 +4063,7 @@ void App::draw_references_band(float line_h) {
     draw_segments(kMargin + backend_->measure_text(prefix), row_y,
                   style->segments, style->from, style->to, base);
   }
+  backend_->clear_clip();
 }
 
 std::vector<render::Segment> App::syntax_segments(std::string_view text,
@@ -4099,6 +4221,7 @@ void App::draw_references_peek(float line_h) {
   const std::string title = fit_status_text(
       *backend_, references_peek_->title, width - 2.0f * kMargin);
   backend_->draw_text(kMargin * 2.0f, y + 5.0f, title, kStatusFg);
+  backend_->set_clip(kMargin, y, width, height);
   for (std::size_t i = 0; i < references_peek_->lines.size(); ++i) {
     const float row_y = y + 5.0f + static_cast<float>(i + 1) * line_h + 2.0f;
     if (i == references_peek_->highlight)
@@ -4139,6 +4262,7 @@ void App::draw_references_peek(float line_h) {
     draw_segments(kMargin * 2.0f, row_y, references_peek_->segments, from, to,
                   base);
   }
+  backend_->clear_clip();
 }
 
 // -- internal file manager (C-x C-f / C-x C-d / workspace switch) ------------
@@ -4190,8 +4314,7 @@ void App::open_browser(const std::filesystem::path &dir, Browser_mode mode) {
   if (fuzzy_) {
     fuzzy_.reset();
   }
-  completion_panel_.reset();
-  hover_panel_.reset();
+  close_lsp_panels();
   cancel_pending();
   clear_preedit();
 
@@ -4428,8 +4551,10 @@ void App::draw_browser(float line_h) {
     std::string label = entry.name;
     if (entry.is_dir)
       label += "/";
-    backend_->draw_text(kMargin, row_y, label,
-                        index == selected ? kLineNoCurFg : kStatusFg);
+    backend_->draw_text(
+        kMargin, row_y,
+        fit_status_text(*backend_, label, win_w - 2.0f * kMargin),
+        index == selected ? kLineNoCurFg : kStatusFg);
   }
   if (browser_->visible.size() > rows) {
     const std::string more =
@@ -5617,11 +5742,19 @@ void App::draw() {
                             (st.line_count_complete ? " lines" : "+ lines");
   float left = kMargin;
   float total_w = 0.0f;
+  float right_reserve = 0.0f;
   // Draw one left-aligned status segment and advance past it: the built-in
-  // segments and the job badges share this spacing.
+  // segments and the job badges share this spacing. Each segment is fitted
+  // to the lane that is actually free (window edge minus the right-aligned
+  // line count), so a long tab name or mode badge ellipsizes instead of
+  // painting under the count or off-window.
   const auto segment = [&](std::string_view text, render::Color colour) {
-    backend_->draw_text(left, status_y, text, colour);
-    left += backend_->measure_text(text) + 24.0f;
+    const float room = window_width - kMargin - right_reserve - left - 24.0f;
+    const std::string fitted =
+        room > 0.0f ? fit_status_text(*backend_, text, room) : std::string{};
+    if (!fitted.empty())
+      backend_->draw_text(left, status_y, fitted, colour);
+    left += backend_->measure_text(fitted) + 24.0f;
   };
   constexpr float kNoticePadding = 16.0f;
   // Live job progress (save, cut, replay, paste): one sampler owns the
@@ -5653,6 +5786,10 @@ void App::draw() {
     drawn_statusline_ = statusline;
   } else {
     drawn_statusline_.clear();
+    const std::string total_shown =
+        fit_status_text(*backend_, total, window_width - 2.0f * kMargin);
+    total_w = backend_->measure_text(total_shown);
+    right_reserve = total_w;
     const std::string pos = "Ln " + std::to_string(st.cursor_line + 1) +
                             ", Col " + std::to_string(st.cursor_char_col + 1);
     segment(pos, kStatusFg);
@@ -5675,14 +5812,18 @@ void App::draw() {
                           : std::string_view(active->display_name),
               kLineNoCurFg);
     }
+    // Macro recording badge: a persistent state, so it rides the passive
+    // segment lane next to the mode name instead of the one-shot notice.
+    if (macro_book_.recording())
+      segment("REC", kNoticeFg);
     // tab segment (stage 14 F3): the active tab's name, its dirty bullet
     // and the 1-based position. Passive: it advances `left` like the mode
     // badge, and the notice lane's gap math below ellipsizes around it. The
     // Lua statusline slot owns the whole line when live (ruling 9), so the
     // built-in segment is drawn only in this branch.
     segment(tab_status_text(), kLineNoCurFg);
-    total_w = backend_->measure_text(total);
-    backend_->draw_text(window_width - kMargin - total_w, status_y, total,
+    total_w = backend_->measure_text(total_shown);
+    backend_->draw_text(window_width - kMargin - total_w, status_y, total_shown,
                         kStatusFg);
   }
   // The job badges, in the sampler's order (save, cut, replay, paste): a
@@ -5890,11 +6031,13 @@ void App::land_lsp_response(Tab::Lsp_latch latch, const Lsp_stamp &stamp) {
   Tab *const t = lsp_stamp_tab(stamp);
   if (t == nullptr)
     return;
-  // Completion re-checks its request-time caret at every landing moment:
-  // arrows move the caret without bumping the revision, and the switch-in
-  // promotion (promote_lsp_landing) runs the same rule. A mismatch drops
-  // the response — the prefix it would replace no longer matches.
-  if (latch.kind == Tab::Lsp_latch::Kind::completion &&
+  // Completion and signature help re-check their request-time caret at
+  // every landing moment: arrows move the caret without bumping the
+  // revision, and the switch-in promotion (promote_lsp_landing) runs the
+  // same rule. A mismatch drops the response — the prefix it would replace
+  // no longer matches, or the signature belongs to another argument slot.
+  if ((latch.kind == Tab::Lsp_latch::Kind::completion ||
+       latch.kind == Tab::Lsp_latch::Kind::signature) &&
       t->editor.cursor().byte() != latch.caret)
     return;
   if (t != &tab()) {
@@ -5923,9 +6066,11 @@ void App::promote_lsp_landing(Tab &t) {
   // stale latch drops instead of landing on the reloaded bytes.
   if (t.doc.revision() != latch.revision)
     return;
-  // Completion also re-checks the caret (land_lsp_response's rule): a
-  // caret that moved while the tab sat in the background drops the latch.
-  if (latch.kind == Tab::Lsp_latch::Kind::completion &&
+  // Completion and signature help also re-check the caret
+  // (land_lsp_response's rule): a caret that moved while the tab sat in the
+  // background drops the latch.
+  if ((latch.kind == Tab::Lsp_latch::Kind::completion ||
+       latch.kind == Tab::Lsp_latch::Kind::signature) &&
       t.editor.cursor().byte() != latch.caret)
     return;
   run_lsp_landing(latch);
@@ -5945,7 +6090,7 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
         status_notice_ = "No hover information";
       return;
     }
-    hover_panel_ = Hover_panel{text, x, y};
+    hover_panel_ = make_hover_panel(text, x, y);
     lsp_ui_dirty_ = true;
     return;
   }
@@ -5999,6 +6144,54 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
     }
     open_rename_confirm(latch.workspace_edits, latch.rename_to,
                         latch.rename_from, latch.revision);
+    return;
+  }
+  case Tab::Lsp_latch::Kind::format: {
+    if (latch.workspace_edits.empty() ||
+        latch.workspace_edits.front().edits.empty()) {
+      status_notice_ = "Already formatted";
+      lsp_ui_dirty_ = true;
+      return;
+    }
+    // TextEdit[] positions are UTF-16 against the request-time bytes. The
+    // landing judge already pinned the tab to that revision, so converting
+    // against the live doc is safe.
+    std::vector<editor::Text_replacement> rows;
+    rows.reserve(latch.workspace_edits.front().edits.size());
+    for (const lsp::File_edits::Edit &edit :
+         latch.workspace_edits.front().edits) {
+      std::size_t begin = lsp::from_lsp_position(tab().doc, edit.start);
+      std::size_t end = lsp::from_lsp_position(tab().doc, edit.end);
+      if (end < begin)
+        std::swap(begin, end);
+      rows.push_back(editor::Text_replacement{begin, end, edit.new_text});
+    }
+    if (tab().editor.apply_replacements(std::move(rows), "lsp-format"))
+      status_notice_ = "Formatted";
+    else
+      status_notice_ = "Format failed (stale or overlapping edits)";
+    lsp_ui_dirty_ = true;
+    return;
+  }
+  case Tab::Lsp_latch::Kind::code_action: {
+    if (latch.code_actions.empty()) {
+      status_notice_ = "No code actions";
+      lsp_ui_dirty_ = true;
+      return;
+    }
+    Code_action_panel panel;
+    panel.items = latch.code_actions;
+    panel.revision = latch.revision;
+    code_action_panel_ = std::move(panel);
+    lsp_ui_dirty_ = true;
+    return;
+  }
+  case Tab::Lsp_latch::Kind::signature: {
+    if (latch.signature_text.empty())
+      signature_panel_.reset();
+    else
+      signature_panel_ = Signature_panel{latch.signature_text};
+    lsp_ui_dirty_ = true;
     return;
   }
   }
@@ -6204,6 +6397,336 @@ void App::request_rename_prompt() {
   open_prompt(std::move(prompt));
 }
 
+void App::lsp_rename_named(std::string new_name) {
+  if (new_name.empty())
+    return;
+  const std::string old_name =
+      tab().editor.word_at(tab().editor.cursor().byte());
+  lsp_rename(std::move(new_name), old_name);
+}
+
+void App::lsp_format_selection_or_document() { lsp_request_format(); }
+
+void App::lsp_code_actions() { lsp_request_code_actions(); }
+
+void App::lsp_signature_help() { lsp_request_signature_help(true); }
+
+void App::lsp_request_format() {
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      (!client->capabilities().formatting &&
+       !client->capabilities().formatting_range)) {
+    status_notice_ = "No formatting support for this file";
+    return;
+  }
+  const std::string uri = lsp_.uri_for(tab().doc);
+  if (uri.empty())
+    return;
+  // A selection narrows the request when the server has rangeFormatting;
+  // otherwise a full-document server formats everything. A range-only server
+  // with no selection has nothing it can do.
+  const bool range =
+      tab().editor.has_selection() && client->capabilities().formatting_range;
+  if (!range && !client->capabilities().formatting) {
+    status_notice_ = "Select a range to format";
+    return;
+  }
+  nlohmann::json params = {
+      {"textDocument", {{"uri", uri}}},
+      {"options",
+       {{"tabSize", editor_panel().tab_width()}, {"insertSpaces", true}}},
+  };
+  if (range) {
+    const auto [first, second] = tab().editor.selection_range();
+    const lsp::Position start = lsp::to_lsp_position(tab().doc, first);
+    const lsp::Position end = lsp::to_lsp_position(tab().doc, second);
+    params["range"] = {
+        {"start", {{"line", start.line}, {"character", start.character}}},
+        {"end", {{"line", end.line}, {"character", end.character}}},
+    };
+  }
+  if (format_request_ != 0)
+    client->cancel(format_request_);
+  const Lsp_stamp stamp = lsp_stamp();
+  const char *method =
+      range ? "textDocument/rangeFormatting" : "textDocument/formatting";
+  format_request_ = client->request(
+      method, params,
+      [this, uri, stamp](const nlohmann::json &result) {
+        if (stamp.tab_id == tab().id)
+          format_request_ = 0;
+        Tab::Lsp_latch latch;
+        latch.kind = Tab::Lsp_latch::Kind::format;
+        latch.request_uri = uri;
+        lsp::File_edits file;
+        file.uri = uri;
+        file.edits = lsp::parse_text_edits(result);
+        latch.workspace_edits.push_back(std::move(file));
+        land_lsp_response(std::move(latch), stamp);
+      },
+      std::chrono::seconds(5));
+}
+
+void App::lsp_request_code_actions() {
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      !client->capabilities().code_action) {
+    status_notice_ = "No code actions for this file";
+    return;
+  }
+  const std::string uri = lsp_.uri_for(tab().doc);
+  if (uri.empty())
+    return;
+  std::size_t begin = tab().editor.cursor().byte();
+  std::size_t end = begin;
+  if (tab().editor.has_selection())
+    std::tie(begin, end) = tab().editor.selection_range();
+  const lsp::Position start = lsp::to_lsp_position(tab().doc, begin);
+  const lsp::Position finish = lsp::to_lsp_position(tab().doc, end);
+  // Diagnostics overlapping the range ride the context: quickfixes are
+  // resolved against these, not against the server's own stale copy.
+  nlohmann::json diagnostics = nlohmann::json::array();
+  for (const lsp::Diagnostic *diagnostic :
+       lsp_.diagnostics().query(uri, begin, end)) {
+    const lsp::Position diagnostic_start = lsp::to_lsp_position(
+        tab().doc, std::min(diagnostic->start_byte, tab().doc.byte_length()));
+    const lsp::Position diagnostic_end = lsp::to_lsp_position(
+        tab().doc, std::min(diagnostic->end_byte, tab().doc.byte_length()));
+    nlohmann::json row = {
+        {"range",
+         {{"start",
+           {{"line", diagnostic_start.line},
+            {"character", diagnostic_start.character}}},
+          {"end",
+           {{"line", diagnostic_end.line},
+            {"character", diagnostic_end.character}}}}},
+        {"severity", static_cast<int>(diagnostic->severity)},
+        {"message", diagnostic->message},
+        {"source", diagnostic->source},
+    };
+    if (!diagnostic->code.empty())
+      row["code"] = diagnostic->code;
+    diagnostics.push_back(std::move(row));
+  }
+  const nlohmann::json params = {
+      {"textDocument", {{"uri", uri}}},
+      {"range",
+       {{"start", {{"line", start.line}, {"character", start.character}}},
+        {"end", {{"line", finish.line}, {"character", finish.character}}}}},
+      {"context",
+       {{"triggerKind", 1}, {"diagnostics", std::move(diagnostics)}}},
+  };
+  if (code_action_request_ != 0)
+    client->cancel(code_action_request_);
+  const Lsp_stamp stamp = lsp_stamp();
+  code_action_request_ = client->request(
+      "textDocument/codeAction", params,
+      [this, uri, stamp](const nlohmann::json &result) {
+        if (stamp.tab_id == tab().id)
+          code_action_request_ = 0;
+        Tab::Lsp_latch latch;
+        latch.kind = Tab::Lsp_latch::Kind::code_action;
+        latch.request_uri = uri;
+        latch.revision = stamp.revision;
+        latch.code_actions = lsp::parse_code_actions(result);
+        land_lsp_response(std::move(latch), stamp);
+      },
+      std::chrono::seconds(5));
+}
+
+void App::lsp_request_signature_help(bool announce) {
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized ||
+      !client->capabilities().signature_help) {
+    if (announce)
+      status_notice_ = "No signature help for this file";
+    return;
+  }
+  const std::string uri = lsp_.uri_for(tab().doc);
+  if (uri.empty())
+    return;
+  const std::size_t caret = tab().editor.cursor().byte();
+  const lsp::Position pos = lsp::to_lsp_position(tab().doc, caret);
+  const nlohmann::json params = {
+      {"textDocument", {{"uri", uri}}},
+      {"position", {{"line", pos.line}, {"character", pos.character}}},
+  };
+  if (signature_request_ != 0)
+    client->cancel(signature_request_);
+  const Lsp_stamp stamp = lsp_stamp();
+  signature_request_ = client->request(
+      "textDocument/signatureHelp", params,
+      [this, caret, stamp](const nlohmann::json &result) {
+        if (stamp.tab_id == tab().id)
+          signature_request_ = 0;
+        Tab::Lsp_latch latch;
+        latch.kind = Tab::Lsp_latch::Kind::signature;
+        latch.caret = caret;
+        latch.signature_text = lsp::signature_help_text(result);
+        land_lsp_response(std::move(latch), stamp);
+      },
+      std::chrono::seconds(5));
+}
+
+void App::lsp_confirm_code_action() {
+  if (!code_action_panel_)
+    return;
+  const Code_action_panel panel = std::move(*code_action_panel_);
+  code_action_panel_.reset();
+  if (panel.selected >= panel.items.size())
+    return;
+  // The edits were resolved against the opening revision; anything typed
+  // since makes every range suspect.
+  if (tab().doc.revision() != panel.revision) {
+    status_notice_ = "Code action is stale — try again";
+    return;
+  }
+  apply_code_action(panel.items[panel.selected]);
+}
+
+void App::apply_code_action(const lsp::Code_action &action) {
+  // An edit batch that applied nothing (drifted/overlapping) must not run
+  // the server command on top of a partially expected change.
+  if (!action.edit.empty() &&
+      !apply_workspace_edits(action.edit, /*old_name=*/{},
+                             /*code_action=*/true))
+    return;
+  if (action.command.empty())
+    return;
+  lsp::LspClient *client = lsp_.client_for(tab().doc);
+  if (client == nullptr ||
+      client->state() != lsp::LspClient::State::initialized)
+    return;
+  nlohmann::json arguments = nlohmann::json::array();
+  if (!action.arguments.empty()) {
+    auto parsed = nlohmann::json::parse(action.arguments, nullptr, false);
+    if (parsed.is_array())
+      arguments = std::move(parsed);
+  }
+  // Fire-and-forget: the server runs the command (clangd's applyFix edits
+  // usually arrive as this command's response through workspace/applyEdit,
+  // which this client does not implement — the literal `edit` path above
+  // already covered those).
+  client->request(
+      "workspace/executeCommand",
+      {{"command", action.command}, {"arguments", std::move(arguments)}},
+      [](const nlohmann::json &) {}, std::chrono::seconds(5));
+}
+
+void App::macro_record_key(const key::Key &k) {
+  if (!macro_playing_)
+    macro_book_.record_key(k);
+}
+
+void App::macro_record_text(const std::string &text) {
+  if (!macro_playing_)
+    macro_book_.record_text(text);
+}
+
+void App::macro_toggle_recording() {
+  if (macro_book_.recording()) {
+    const std::string name = macro_book_.recording_name();
+    macro_book_.stop();
+    status_notice_ = macro_book_.find(name) != nullptr
+                         ? "Macro '" + name + "' recorded"
+                         : "Macro discarded (no input)";
+    return;
+  }
+  macro_book_.start("default");
+  status_notice_ = "Recording macro 'default' — q stops";
+}
+
+void App::macro_start_recording(std::string name) {
+  macro_book_.start(std::move(name));
+  status_notice_ = "Recording macro '" + macro_book_.recording_name() + "'";
+}
+
+void App::macro_stop_recording() {
+  if (macro_book_.recording())
+    macro_book_.stop();
+  else
+    status_notice_ = "Not recording";
+}
+
+bool App::macro_play(std::string name, std::size_t repeat) {
+  if (macro_book_.recording()) {
+    status_notice_ = "Stop recording first";
+    return false;
+  }
+  // A macro replayed from inside a macro (its own events contain @) must
+  // not replace the live playback: that is an unbounded self-replay, not a
+  // second macro.
+  if (macro_playing_) {
+    status_notice_ = "A macro is already playing";
+    return false;
+  }
+  if (name.empty())
+    name = macro_book_.last();
+  const std::vector<Macro_event> *events = macro_book_.find(name);
+  if (events == nullptr || events->empty()) {
+    status_notice_ =
+        name.empty() ? "No macro to play" : "No macro named '" + name + "'";
+    return false;
+  }
+  macro_playback_ = *events;
+  macro_playback_index_ = 0;
+  macro_playback_repeat_ = std::max<std::size_t>(repeat, 1);
+  macro_playback_name_ = std::move(name);
+  macro_book_.set_last(macro_playback_name_);
+  macro_playing_ = true;
+  status_notice_ = "Playing macro '" + macro_playback_name_ + "'";
+  return true;
+}
+
+void App::macro_play_last() { static_cast<void>(macro_play({}, 1)); }
+
+void App::macro_repeat_last() {
+  static_cast<void>(macro_play(macro_playback_name_, 1));
+}
+
+void App::macro_stop_playback() {
+  macro_playing_ = false;
+  macro_playback_.clear();
+  macro_playback_index_ = 0;
+  macro_playback_repeat_ = 0;
+}
+
+bool App::macro_tick() {
+  if (!macro_playing_ || macro_playback_.empty())
+    return false;
+  std::size_t budget = kMacro_tick_events;
+  while (budget-- > 0 && macro_playing_) {
+    if (macro_playback_index_ >= macro_playback_.size()) {
+      if (macro_playback_repeat_ > 1) {
+        --macro_playback_repeat_;
+        macro_playback_index_ = 0;
+      } else {
+        macro_stop_playback();
+        break;
+      }
+    }
+    const Macro_event event = macro_playback_[macro_playback_index_++];
+    if (event.kind == Macro_event::Kind::key)
+      dispatch_key(event.key);
+    else
+      handle_text_input(event.text);
+    if (quit_requested_)
+      macro_stop_playback();
+  }
+  return true;
+}
+
+std::vector<std::string> App::macro_names() const {
+  return macro_book_.names();
+}
+
+void App::macro_clear() { macro_book_.clear(); }
+
+bool App::macro_recording() const { return macro_book_.recording(); }
+
 // gR: LSP rename when the buffer has a rename-capable server, the search
 // replace flow otherwise (the pre-edit "replace" behavior, unchanged).
 void App::replace_smart() {
@@ -6268,8 +6791,8 @@ void App::rename_apply() {
 
 void App::rename_cancel() { references_close(); }
 
-void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
-                                std::string_view old_name) {
+bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
+                                std::string_view old_name, bool code_action) {
   std::size_t renamed = 0;
   std::size_t failed = 0;
   // The complete record of this rename: one plain undo/redo reverts or
@@ -6384,13 +6907,25 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
         continue;
       }
     }
-    std::vector<std::pair<std::size_t, std::size_t>> ranges;
-    ranges.reserve(file.edits.size());
-    for (const lsp::File_edits::Edit &edit : file.edits)
-      ranges.emplace_back(lsp::from_lsp_position(target->doc, edit.start),
-                          lsp::from_lsp_position(target->doc, edit.end));
-    static_cast<void>(target->editor.replace_ranges(
-        ranges, file.edits.front().new_text, "rename"));
+    // A rename carries one identical text everywhere, but a general
+    // WorkspaceEdit (a code action) carries one text per edit: the batch
+    // replacement API handles both in ONE undo record per file. Ranges are
+    // pre-edit; a drifted buffer was refused above.
+    std::vector<editor::Text_replacement> rows;
+    rows.reserve(file.edits.size());
+    for (const lsp::File_edits::Edit &edit : file.edits) {
+      std::size_t begin = lsp::from_lsp_position(target->doc, edit.start);
+      std::size_t end = lsp::from_lsp_position(target->doc, edit.end);
+      if (end < begin)
+        std::swap(begin, end);
+      rows.push_back(editor::Text_replacement{begin, end, edit.new_text});
+    }
+    if (!target->editor.apply_replacements(
+            std::move(rows), old_name.empty() ? "lsp-edit" : "rename")) {
+      // Overlapping or out-of-bounds rows: the batch was dropped whole.
+      ++failed;
+      continue;
+    }
     txn.parts.push_back(Rename_txn::Part{path.string(), true, target->id,
                                          target->doc.revision(), {}, {}});
     ++renamed;
@@ -6398,20 +6933,27 @@ void App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
       lsp_ui_dirty_ = true;
   }
   if (renamed == 0) {
-    status_notice_ =
-        failed > 0 ? "Rename failed" : "Rename found nothing to change";
-    return;
+    if (code_action)
+      status_notice_ = failed > 0 ? "Code action failed" : "Nothing to apply";
+    else
+      status_notice_ =
+          failed > 0 ? "Rename failed" : "Rename found nothing to change";
+    return false;
   }
-  // The record stack is LIFO and bounded; the oldest rename beyond the cap
+  // The record stack is LIFO and bounded; the oldest record beyond the cap
   // loses only its one-key undo (its open tabs keep their own journals).
   constexpr std::size_t kRename_txn_cap = 8;
   if (rename_txns_.size() >= kRename_txn_cap)
     rename_txns_.pop_front();
   rename_txns_.push_back(std::move(txn));
-  status_notice_ = "Renamed " + std::to_string(renamed) + " file(s)";
+  status_notice_ =
+      code_action
+          ? "Applied code action to " + std::to_string(renamed) + " file(s)"
+          : "Renamed " + std::to_string(renamed) + " file(s)";
   if (failed > 0)
     status_notice_ += " (" + std::to_string(failed) + " failed)";
   lsp_ui_dirty_ = true;
+  return true;
 }
 
 bool App::consume_rename_txn(bool forward) {
@@ -7890,7 +8432,7 @@ void App::lsp_hover_or_diagnostic() {
   }
   if (diagnostics.size() > shown)
     text += "\n\n+ " + std::to_string(diagnostics.size() - shown) + " more";
-  hover_panel_ = Hover_panel{std::move(text), -1.0f, -1.0f};
+  hover_panel_ = make_hover_panel(std::move(text), -1.0f, -1.0f);
   lsp_ui_dirty_ = true;
 }
 
@@ -7901,7 +8443,7 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
   // to the LSP pipeline below, which behaves exactly as before.
   if (script_ != nullptr) {
     if (auto content = script_->hover_content(tab().doc, byte)) {
-      hover_panel_ = Hover_panel{std::move(*content), x, y};
+      hover_panel_ = make_hover_panel(std::move(*content), x, y);
       lsp_ui_dirty_ = true;
       return;
     }
@@ -7956,12 +8498,53 @@ bool App::completion_has_item(std::string_view text) const {
   return false;
 }
 
+void App::close_lsp_panels() {
+  completion_panel_.reset();
+  hover_panel_.reset();
+  signature_panel_.reset();
+  code_action_panel_.reset();
+}
+
 bool App::handle_lsp_popup_key(const key::Key &k) {
   if (hover_panel_) {
     const bool escape = k.code == key::kEsc && k.mods == key::mod_none;
     hover_panel_.reset(); // any key dismisses the tooltip
     if (escape)
       return true;
+  }
+  // Signature help survives typing (it refreshes on trigger characters);
+  // only Esc closes it.
+  if (signature_panel_ && k.code == key::kEsc && k.mods == key::mod_none) {
+    signature_panel_.reset();
+    return true;
+  }
+  if (code_action_panel_) {
+    if (k.code == key::kEsc && k.mods == key::mod_none) {
+      code_action_panel_.reset();
+      return true;
+    }
+    const bool ctrl = (k.mods & key::mod_ctrl) != 0;
+    const std::size_t count = code_action_panel_->items.size();
+    if (count == 0) {
+      code_action_panel_.reset();
+      return false;
+    }
+    if (k.code == key::kUp || (ctrl && k.code == 'p')) {
+      code_action_panel_->selected =
+          (code_action_panel_->selected + count - 1) % count;
+      return true;
+    }
+    if (k.code == key::kDown || (ctrl && k.code == 'n')) {
+      code_action_panel_->selected = (code_action_panel_->selected + 1) % count;
+      return true;
+    }
+    if (k.code == key::kRet) {
+      lsp_confirm_code_action();
+      return true;
+    }
+    // Any other key dismisses the list and keeps its normal meaning.
+    code_action_panel_.reset();
+    return false;
   }
   if (!completion_panel_)
     return false;
@@ -8023,41 +8606,76 @@ void App::draw_lsp_panels(float line_h) {
   if (const auto &caret = editor_view_->caret_rect(); caret.has_value())
     caret_y = caret->y + caret->h;
 
-  if (hover_panel_) {
-    const std::string &text = hover_panel_->text;
-    std::vector<std::string> lines;
-    std::size_t start = 0;
-    while (start <= text.size()) {
-      const std::size_t end = text.find('\n', start);
-      lines.push_back(text.substr(
-          start, end == std::string::npos ? std::string::npos : end - start));
-      if (end == std::string::npos)
-        break;
-      start = end + 1;
-    }
-    const std::size_t rows = std::min(lines.size(), std::size_t{12});
-    float text_w = 0.0f;
-    for (std::size_t i = 0; i < rows; ++i)
-      text_w = std::max(text_w, backend_->measure_text(lines[i]));
-    const float panel_w = std::min(max_w, text_w + 24.0f);
-    const float panel_h = static_cast<float>(rows) * line_h + 12.0f;
-    float y = caret_y;
-    float x = editor_view_->text_left();
-    if (hover_panel_->x >= 0.0f) {
-      x = hover_panel_->x + 14.0f;
-      y = hover_panel_->y + 18.0f;
-    }
-    if (y + panel_h > layout_.status_top)
-      y = std::max(kMargin, caret_y - panel_h - line_h);
-    y = std::min(y, std::max(kMargin, layout_.status_top - panel_h));
-    x = std::min(std::max(kMargin, x), win_w - panel_w - kMargin);
-    backend_->draw_rect(x, y, panel_w, panel_h, frame);
-    backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
-                        kPanelBg);
-    for (std::size_t i = 0; i < rows; ++i)
-      backend_->draw_text(x + 12.0f, y + 6.0f + static_cast<float>(i) * line_h,
-                          lines[i], kStatusFg);
-  }
+  const auto draw_tooltip =
+      [&](const std::string &text,
+          const std::vector<render::Markdown_line> *markdown, float anchor_x,
+          float anchor_y) {
+        std::vector<std::string> plain_lines;
+        std::size_t rows = 0;
+        float text_w = 0.0f;
+        if (markdown != nullptr) {
+          rows = std::min(markdown->size(), std::size_t{12});
+          for (std::size_t i = 0; i < rows; ++i) {
+            float line_w = 0.0f;
+            for (const render::Markdown_run &run : (*markdown)[i].runs)
+              line_w +=
+                  backend_->measure_text_styled(run.text, run.bold, run.italic);
+            text_w = std::max(text_w, line_w);
+          }
+        } else {
+          std::size_t start = 0;
+          while (start <= text.size()) {
+            const std::size_t end = text.find('\n', start);
+            plain_lines.push_back(text.substr(start, end == std::string::npos
+                                                         ? std::string::npos
+                                                         : end - start));
+            if (end == std::string::npos)
+              break;
+            start = end + 1;
+          }
+          rows = std::min(plain_lines.size(), std::size_t{12});
+          for (std::size_t i = 0; i < rows; ++i)
+            text_w = std::max(text_w, backend_->measure_text(plain_lines[i]));
+        }
+        const float panel_w = std::min(max_w, text_w + 24.0f);
+        const float panel_h = static_cast<float>(rows) * line_h + 12.0f;
+        float y = caret_y;
+        float x = editor_view_->text_left();
+        if (anchor_x >= 0.0f) {
+          x = anchor_x + 14.0f;
+          y = anchor_y + 18.0f;
+        }
+        if (y + panel_h > layout_.status_top)
+          y = std::max(kMargin, caret_y - panel_h - line_h);
+        y = std::min(y, std::max(kMargin, layout_.status_top - panel_h));
+        x = std::min(std::max(kMargin, x), win_w - panel_w - kMargin);
+        backend_->draw_rect(x, y, panel_w, panel_h, frame);
+        backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
+                            kPanelBg);
+        // Backstop: a line that still measures wide (a fallback glyph, a fit
+        // race) is clipped to the card instead of painting over the editor.
+        backend_->set_clip(x, y, panel_w, panel_h);
+        if (markdown != nullptr) {
+          for (std::size_t i = 0; i < rows; ++i) {
+            draw_markdown_line(*backend_, &applied_theme_.styles, x + 12.0f,
+                               y + 6.0f + static_cast<float>(i) * line_h,
+                               line_h, panel_w - 24.0f, (*markdown)[i]);
+          }
+        } else {
+          for (std::size_t i = 0; i < rows; ++i)
+            backend_->draw_text(
+                x + 12.0f, y + 6.0f + static_cast<float>(i) * line_h,
+                fit_status_text(*backend_, plain_lines[i], panel_w - 24.0f),
+                kStatusFg);
+        }
+        backend_->clear_clip();
+      };
+
+  if (hover_panel_)
+    draw_tooltip(hover_panel_->text, &hover_panel_->markdown, hover_panel_->x,
+                 hover_panel_->y);
+  if (signature_panel_)
+    draw_tooltip(signature_panel_->text, nullptr, -1.0f, -1.0f);
 
   if (completion_panel_) {
     const auto &items = completion_panel_->items;
@@ -8083,6 +8701,7 @@ void App::draw_lsp_panels(float line_h) {
     backend_->draw_rect(x, y, panel_w, panel_h, frame);
     backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
                         kPanelBg);
+    backend_->set_clip(x, y, panel_w, panel_h);
     for (std::size_t i = 0; i < rows; ++i) {
       const std::size_t index = first_item + i;
       const auto &item = items[index];
@@ -8090,13 +8709,67 @@ void App::draw_lsp_panels(float line_h) {
       if (index == selected)
         backend_->draw_rect(x + 1.0f, row_y, panel_w - 2.0f, line_h,
                             kCurrentLineBg);
-      const float label_w = backend_->measure_text(item.label);
-      backend_->draw_text(x + 12.0f, row_y, item.label,
+      const std::string label =
+          fit_status_text(*backend_, item.label, panel_w - 24.0f);
+      const float label_w = backend_->measure_text(label);
+      backend_->draw_text(x + 12.0f, row_y, label,
                           index == selected ? kLineNoCurFg : kStatusFg);
-      if (!item.detail.empty())
-        backend_->draw_text(x + 12.0f + label_w + 16.0f, row_y, item.detail,
+      const float detail_room = panel_w - 24.0f - label_w - 16.0f;
+      if (!item.detail.empty() && detail_room > 0.0f)
+        backend_->draw_text(
+            x + 12.0f + label_w + 16.0f, row_y,
+            fit_status_text(*backend_, item.detail, detail_room), kLineNoFg);
+    }
+    backend_->clear_clip();
+  }
+
+  if (code_action_panel_) {
+    const auto &items = code_action_panel_->items;
+    const std::size_t rows = std::min(items.size(), std::size_t{8});
+    const std::size_t selected = code_action_panel_->selected;
+    const std::size_t first_item = selected >= rows ? selected - rows + 1 : 0;
+    float list_w = 0.0f;
+    for (std::size_t i = 0; i < rows; ++i) {
+      const auto &item = items[first_item + i];
+      float w = backend_->measure_text(item.title);
+      if (!item.kind.empty())
+        w += 16.0f + backend_->measure_text(item.kind);
+      list_w = std::max(list_w, w);
+    }
+    const float panel_w = std::min(560.0f, std::max(240.0f, list_w + 24.0f));
+    const float panel_h = static_cast<float>(rows) * line_h + 8.0f;
+    float y = caret_y;
+    if (y + panel_h > layout_.status_top)
+      y = std::max(kMargin, caret_y - panel_h - line_h);
+    const float x = std::min(std::max(kMargin, editor_view_->text_left() +
+                                                   editor_view_->caret_width()),
+                             win_w - panel_w - kMargin);
+    backend_->draw_rect(x, y, panel_w, panel_h, frame);
+    backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
+                        kPanelBg);
+    backend_->set_clip(x, y, panel_w, panel_h);
+    for (std::size_t i = 0; i < rows; ++i) {
+      const std::size_t index = first_item + i;
+      const auto &item = items[index];
+      const float row_y = y + 4.0f + static_cast<float>(i) * line_h;
+      if (index == selected)
+        backend_->draw_rect(x + 1.0f, row_y, panel_w - 2.0f, line_h,
+                            kCurrentLineBg);
+      const std::string kind =
+          fit_status_text(*backend_, item.kind, panel_w - 24.0f);
+      const float kind_w = backend_->measure_text(kind);
+      const float title_room =
+          panel_w - 24.0f - (kind.empty() ? 0.0f : kind_w + 16.0f);
+      const std::string title =
+          fit_status_text(*backend_, item.title, title_room);
+      const float label_w = backend_->measure_text(title);
+      backend_->draw_text(x + 12.0f, row_y, title,
+                          index == selected ? kLineNoCurFg : kStatusFg);
+      if (!kind.empty())
+        backend_->draw_text(x + 12.0f + label_w + 16.0f, row_y, kind,
                             kLineNoFg);
     }
+    backend_->clear_clip();
   }
 }
 
@@ -8110,18 +8783,9 @@ void App::draw_popup(float line_h) {
   const float win_w = static_cast<float>(window_->size().first);
   const float panel_w = std::min(kOverlayWidth, win_w - 2.0f * kMargin);
 
-  // Body lines: keep explicit newlines, and reserve one row for an empty
-  // body so a title-only card still has a readable shape.
-  std::vector<std::string> body;
-  std::size_t start = 0;
-  while (true) {
-    const std::size_t nl = popup.body.find('\n', start);
-    body.push_back(popup.body.substr(
-        start, nl == std::string::npos ? std::string::npos : nl - start));
-    if (nl == std::string::npos)
-      break;
-    start = nl + 1;
-  }
+  // The body was parsed once at open_popup; an empty body still parses to
+  // one blank line, so a title-only card keeps its reserved row.
+  const std::size_t body_count = popup.markdown.size();
   // The card must stay on screen: cap the body rows to what fits above the
   // status bar (a long body is clipped, not spilled over the editor). A
   // modal card also reserves its action rows and hint row; a non-modal one
@@ -8133,11 +8797,10 @@ void App::draw_popup(float line_h) {
   const float extra_rows =
       (popup.modal ? 2.0f : 1.0f) + static_cast<float>(window.rows.size());
   const auto max_rows = static_cast<std::size_t>(popup_drawn_body_lines(
-      body.size(), popup.modal, window, line_h, layout_.status_top));
-  if (body.size() > max_rows)
-    body.resize(max_rows);
+      body_count, popup.modal, window, line_h, layout_.status_top));
+  const std::size_t shown_body = std::min(body_count, max_rows);
   const float panel_h =
-      (static_cast<float>(body.size()) + extra_rows) * line_h + 14.0f;
+      (static_cast<float>(shown_body) + extra_rows) * line_h + 14.0f;
   // The pointer anchor draws around the CAPTURED anchor (the context menu's
   // anchor_x/anchor_y — the pointer at open; motion since never moves the
   // card): clamp the card inside the content band like popup_origin_at
@@ -8184,16 +8847,17 @@ void App::draw_popup(float line_h) {
   backend_->draw_rect(panel_x + 1.0f, title_y + line_h + 1.0f, panel_w - 2.0f,
                       1.0f, frame);
   const float body_y = title_y + line_h + 4.0f;
-  for (std::size_t i = 0; i < body.size(); ++i)
-    backend_->draw_text(text_x, body_y + static_cast<float>(i) * line_h,
-                        fit_status_text(*backend_, body[i], text_w), kStatusFg);
+  for (std::size_t i = 0; i < shown_body; ++i)
+    draw_markdown_line(*backend_, &applied_theme_.styles, text_x,
+                       body_y + static_cast<float>(i) * line_h, line_h, text_w,
+                       popup.markdown[i]);
   // Action window: optional "↑ more", the visible action rows (numbered by
   // their ABSOLUTE slot), optional "↓ more", then the hint. The selected row
   // mirrors the mx-panel style (kCurrentLineBg across the card's inner
   // width). It sits between the body and the hint so a long body is clipped,
   // never the choices.
   const std::size_t selected = selected_action(popup);
-  float row_y = body_y + static_cast<float>(body.size()) * line_h + 2.0f;
+  float row_y = body_y + static_cast<float>(shown_body) * line_h + 2.0f;
   std::size_t row = 0;
   if (window.more_above) {
     backend_->draw_text(text_x, row_y,
@@ -8246,25 +8910,14 @@ void App::draw_mx_panel(float line_h) {
   backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, frame);
   backend_->draw_rect(panel_x + 1.0f, panel_y + 1.0f, panel_w - 2.0f,
                       panel_h - 2.0f, kPanelBg);
+  backend_->set_clip(panel_x, panel_y, panel_w, panel_h);
 
   // Compose the query with the IME preedit at the caret (same as the prompt
   // and the editor) so a CJK composition is visible before it commits.
-  const std::string query_before = mx_.query.substr(0, mx_.caret);
-  const std::string query_after = mx_.query.substr(mx_.caret);
-  const std::string query_line = "M-x " + query_before + preedit_ + query_after;
+  // draw_edit_line also scrolls a query longer than the card horizontally,
+  // keeping the caret (and the IME anchor) in view.
   const float query_y = panel_y + 6.0f;
-  backend_->draw_text(text_x, query_y, query_line, kNoticeFg);
-  // the palette owns the caret and the IME anchor while mx is up; the
-  // bar sits AT the caret's byte offset, not just at the end
-  const std::size_t caret_in_preedit =
-      std::min(preedit_cursor_, preedit_.size());
-  const float prefix_w = backend_->measure_text(
-      "M-x " + query_before + preedit_.substr(0, caret_in_preedit));
-  backend_->draw_rect(text_x + prefix_w, query_y, 2.0f, line_h,
-                      {235, 235, 120, 255});
-  window_->set_text_input_area(static_cast<int>(text_x + prefix_w),
-                               static_cast<int>(query_y), 2,
-                               static_cast<int>(backend_->text_ascent()));
+  draw_edit_line(text_x, query_y, line_h, "M-x ", mx_.query, mx_.caret);
   // a hairline under the query separates input from the candidates
   backend_->draw_rect(panel_x + 1.0f, query_y + line_h + 1.0f, panel_w - 2.0f,
                       1.0f, frame);
@@ -8277,15 +8930,22 @@ void App::draw_mx_panel(float line_h) {
     const command::Command *cmd = commands_.get(mx_.filtered[i].id);
     if (cmd == nullptr)
       continue;
-    const float name_w = mx_.filtered[i].name_width;
     if (i == mx_.selected)
       backend_->draw_rect(panel_x + 1.0f, y, panel_w - 2.0f, line_h,
                           kCurrentLineBg);
-    backend_->draw_text(text_x, y, cmd->name,
+    const float name_room = panel_w - 2.0f * kOverlayPad - 16.0f;
+    const std::string name = fit_status_text(*backend_, cmd->name, name_room);
+    const float name_w = backend_->measure_text(name);
+    backend_->draw_text(text_x, y, name,
                         i == mx_.selected ? kLineNoCurFg : kStatusFg);
+    const float desc_x = text_x + name_w + 16.0f;
+    const float desc_room = panel_x + panel_w - kOverlayPad - desc_x;
+    if (desc_room <= 0.0f)
+      continue;
     const std::string desc =
         "  " + (cmd->description.empty() ? cmd->name : cmd->description);
-    backend_->draw_text(text_x + name_w + 16.0f, y, desc, kLineNoFg);
+    backend_->draw_text(desc_x, y, fit_status_text(*backend_, desc, desc_room),
+                        kLineNoFg);
   }
   if (mx_.filtered.empty()) {
     backend_->draw_text(text_x, query_y + line_h + 2.0f, "no match", kLineNoFg);
@@ -8297,6 +8957,7 @@ void App::draw_mx_panel(float line_h) {
     backend_->draw_text(panel_x + panel_w - more_w - 10.0f, query_y, more,
                         kLineNoFg);
   }
+  backend_->clear_clip();
 }
 
 void App::draw_which_key(float line_h) {
@@ -8315,13 +8976,22 @@ void App::draw_which_key(float line_h) {
   cands.erase(std::remove_if(cands.begin(), cands.end(), hidden), cands.end());
   if (cands.empty())
     return;
-  const float panel_h = static_cast<float>(cands.size()) * line_h + 8.0f;
+  // Cap the card to the rows that fit between the top edge and the status
+  // bar: a prefix with dozens of candidates must not start above the window.
+  const std::size_t max_rows = std::max<std::size_t>(
+      1, static_cast<std::size_t>(
+             std::max(0.0f, layout_.status_top - 4.0f - kMargin) / line_h));
+  const std::size_t shown = std::min(cands.size(), max_rows);
+  const float panel_h = static_cast<float>(shown) * line_h + 8.0f;
   const float panel_y = layout_.status_top - panel_h - 4.0f;
+  const float win_w = static_cast<float>(window_->size().first);
+  const float panel_w = std::min(380.0f, win_w - 2.0f * kMargin);
   // The candidate card's top hairline uses the themed chrome edge.
   const render::Color edge = separator_color();
-  backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, panel_h, kPanelBg);
-  backend_->draw_rect(kMargin - 8.0f, panel_y, 380.0f, 1.0f, edge);
-  for (std::size_t i = 0; i < cands.size(); ++i) {
+  backend_->draw_rect(kMargin - 8.0f, panel_y, panel_w, panel_h, kPanelBg);
+  backend_->draw_rect(kMargin - 8.0f, panel_y, panel_w, 1.0f, edge);
+  backend_->set_clip(kMargin - 8.0f, panel_y, panel_w, panel_h);
+  for (std::size_t i = 0; i < shown; ++i) {
     const float y = panel_y + 4.0f + static_cast<float>(i) * line_h;
     const std::string key_str = key::format_key(cands[i].next_key); // once
     backend_->draw_text(kMargin, y, key_str, kNoticeFg);
@@ -8333,8 +9003,13 @@ void App::draw_which_key(float line_h) {
       label = "… (" + std::to_string(cands[i].deeper_count) + " more)";
     }
     const float key_w = backend_->measure_text(key_str); // reuses key_str
-    backend_->draw_text(kMargin + key_w + 16.0f, y, label, kStatusFg);
+    const float label_room = panel_w - key_w - 16.0f - 8.0f;
+    if (label_room > 0.0f)
+      backend_->draw_text(kMargin + key_w + 16.0f, y,
+                          fit_status_text(*backend_, label, label_room),
+                          kStatusFg);
   }
+  backend_->clear_clip();
 }
 
 void App::handle_event(const sdl::Event &event) {
@@ -8344,12 +9019,20 @@ void App::handle_event(const sdl::Event &event) {
     // window X: same guarded path as the quit command
     request_quit();
     return;
-  case sdl::Event_type::key_down:
+  case sdl::Event_type::key_down: {
     // a bare key means the IME no longer owns the keyboard: any composition
     // it was showing is stale (the IME consumes composing keys itself)
     clear_preedit();
-    dispatch_key(key::Key{event.key_code, event.key_mods});
+    const key::Key k{event.key_code, event.key_mods};
+    // Esc while a macro plays is the user interrupting it, not part of the
+    // macro; the key still dispatches afterwards (it may cancel a pending
+    // sequence as usual).
+    if (macro_playing_ && k.code == key::kEsc && k.mods == key::mod_none)
+      macro_stop_playback();
+    macro_record_key(k);
+    dispatch_key(k);
     return;
+  }
   case sdl::Event_type::text_editing: {
     // A focused panel that wants text (the terminal) keeps the composition
     // state so its key events can be suppressed while the IME owns the
@@ -8378,6 +9061,9 @@ void App::handle_event(const sdl::Event &event) {
     return;
   }
   case sdl::Event_type::text_input: {
+    // Raw user text, recorded even when the dispatcher later swallows it:
+    // playback reproduces the same state, so the same text dies again.
+    macro_record_text(event.text);
     if (std::getenv("OTTER_DEBUG_INPUT") != nullptr)
       fprintf(stderr, "[tevent] '%s' pending=%d swallow=%d composed=%d\n",
               event.text.c_str(), static_cast<int>(pending_keymap() != nullptr),
@@ -8502,8 +9188,7 @@ void App::handle_event(const sdl::Event &event) {
     // drag that follows still has to know whether it extends or starts over.
     press_extend_ = event.key_shift;
     clear_preedit();           // clicking cancels an IME composition
-    completion_panel_.reset(); // a click leaves any LSP panel
-    hover_panel_.reset();
+    close_lsp_panels();        // a click leaves any LSP panel
 
     // A non-modal card closes on any press inside it (the pointer is its
     // second dismissal, beside Esc; it owns no keyboard, so there is no
@@ -9346,6 +10031,18 @@ void App::setup_keymap() {
   add_command("lsp_hover_or_diagnostic",
               "Show the diagnostic at the cursor, else hover (K)", "lsp",
               [this] { lsp_hover_or_diagnostic(); });
+  add_command("lsp_format", "Format the document or the selected range (LSP)",
+              "lsp", [this] { lsp_request_format(); });
+  add_command("lsp_code_action", "Show the code actions at the cursor (LSP)",
+              "lsp", [this] { lsp_request_code_actions(); });
+  add_command("lsp_signature_help", "Show signature help (LSP)", "lsp",
+              [this] { lsp_request_signature_help(/*announce=*/true); });
+  add_command("macro_toggle_recording", "Start or stop recording a macro (q)",
+              "macro", [this] { macro_toggle_recording(); });
+  add_command("macro_play_last", "Play the last recorded macro (@)", "macro",
+              [this] { macro_play_last(); });
+  add_command("macro_repeat_last", "Replay the last macro", "macro",
+              [this] { macro_repeat_last(); });
   add_command(
       "open_recent", "Switch to the most recent other file", "file", [this] {
         const std::string current = canon_path_or_same(tab().session.path());
@@ -10745,6 +11442,11 @@ void App::handle_text_input(const std::string &text) {
                 ? static_cast<int>(dbg_state->text_input_policy)
                 : -1);
   }
+  // An IME commit while the code-action picker is up means the user is
+  // typing, not choosing: close the picker before the text lands (an
+  // invisible list over a moving buffer is worse than no list).
+  if (code_action_panel_)
+    code_action_panel_.reset();
   // A streaming bulk edit (a progressive paste, a history replay) owns the
   // document: typed text queues and replays exactly once after it drains,
   // alongside the key-backed commands execute() already queues. A streaming
@@ -10762,6 +11464,18 @@ void App::handle_text_input(const std::string &text) {
   case keymap::state::Text_input_policy::insert:
     tab().editor.on_text_input(text);
     editor_view_->ensure_caret_visible();
+    // Signature help re-requests on the server's trigger characters
+    // ("(" and "," for clangd) after the text has landed.
+    if (lsp::LspClient *client = lsp_.client_for(tab().doc);
+        client != nullptr && client->capabilities().signature_help) {
+      for (const std::string &trigger :
+           client->capabilities().signature_triggers) {
+        if (!trigger.empty() && text.find(trigger) != std::string::npos) {
+          lsp_request_signature_help();
+          break;
+        }
+      }
+    }
     return;
   case keymap::state::Text_input_policy::swallow:
     return;

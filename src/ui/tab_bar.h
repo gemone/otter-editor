@@ -53,7 +53,12 @@ struct Tab_bar_entry {
 struct Tab_bar_geometry {
   Rect strip; // the full bar: {container.x, container.y, w, kTabBarHeight}
   std::vector<Tab_bar_entry> entries;
-  bool truncated = false; // laid < items; the "…" paints only if room remains
+  // Items hidden on each side. The window follows the ACTIVE tab, so both
+  // can be true; each side draws its own "…" marker and `truncated` is just
+  // their union (kept for older callers/tests).
+  bool overflow_before = false;
+  bool overflow_after = false;
+  bool truncated = false; // overflow_before || overflow_after
 };
 
 // Lay the strip out left to right in `container` (the editor panel's rect;
@@ -94,9 +99,9 @@ struct Tab_bar_palette {
 };
 
 // Paint the strip: background, per-tab background/title/bullet/×, the active
-// tab's bottom accent and the truncation ellipsis. Long titles ellipsize to
-// their tab's content width (the Backend has no clip rect; an unpainted
-// prefix would overdraw the × zone and the neighbouring tab).
+// tab's bottom accent and the side ellipses (overflow_before/after). Long
+// titles ellipsize to their tab's content width (the Backend has no clip rect;
+// an unpainted prefix would overdraw the × zone and the neighbouring tab).
 void draw_tab_bar(render::Backend &backend, const Tab_bar_geometry &geo,
                   const std::vector<Tab_bar_item> &items,
                   const Tab_bar_palette &palette);

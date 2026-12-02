@@ -8,7 +8,7 @@ src/render/*       Backend 实现 + TextRenderer（TTF 文本）
 src/sdl/*          唯一的 SDL 翻译单元；窗口/事件/渲染器/纹理
 ```
 
-- 控件永远通过 `render::Backend::clear/draw_rect/draw_text/present/measure_text`
+- 控件永远通过 `render::Backend::clear/draw_rect/draw_text/draw_text_styled/present/measure_text/measure_text_styled`
   绘制；换渲染核心（SDL 软件 / SDL GPU / 未来自研）只改 `src/sdl` 与
   `src/render` 的工厂，**不触碰任何 Widget**。
 - 渲染后端选择在 `src/sdl/sdl.cpp` 的 `Window::create` 内是**策略**：
@@ -32,7 +32,7 @@ src/sdl/*          唯一的 SDL 翻译单元；窗口/事件/渲染器/纹理
 
 ## 3. 基线（同名 bench、同一文件，5s）
 
-**2026-11-30（帧限频 + 文本缓存按字符串共享 + 2048² 图集）**：本机 Wayland 真实合成器、
+**2026-11-30（帧限频 + 文本缓存按字符串/样式共享 + 2048² 图集）**：本机 Wayland 真实合成器、
 GPU 后端、`bench_render` 两个模式：
 
 | 模式 | 帧数 | draw/帧 | prep | paint | present | 进程 CPU |
@@ -43,7 +43,8 @@ GPU 后端、`bench_render` 两个模式：
 
 - 帧限频：dirty 帧不得超过 `OTTER_FRAME_HZ`（默认 120）预算；被推迟的帧会把下一次
   wait 收紧到剩余时间。120 帧预算 8.3 ms，实测 draw 0.5–1.3 ms，余量充足。
-- 文本缓存现在只按**字符串**键控，颜色每帧 `TTF_SetTextColor`（不触发重新 layout），
+- 文本缓存按 **(字符串, 样式位)** 键控（普通/粗/斜/粗斜四个字体面），颜色每帧
+  `TTF_SetTextColor`（不触发重新 layout），
   同一 token 的不同语法色共享一份 shape；图集按 2048² 创建，避免 CJK/emoji 回退把
   glyph 挤进第二个图集导致每次文本绘制拆成多次 draw call。
 - 编辑源码时 `prep`（语法 span + 属性树构建）是剩余大头，纯文本 0.02 ms 对比源码
@@ -159,7 +160,7 @@ p99 2.20 ms，编辑 p50 0.80 / **p95 1.00** / p99 2.50 ms——均远低于计�
 
 | 项 | 收益（Linux/GPU，实测） |
 |---|---|
-| 文本按字符串缓存 shape，颜色 per-draw | reshape 70k→2k 次/5s；paint ~1.6→0.6 ms |
+| 文本按 (字符串, 样式位) 缓存 shape，颜色 per-draw | reshape 70k→2k 次/5s；paint ~1.6→0.6 ms |
 | 默认 GPU 后端（策略链 + dummy 强制 software） | present 3.5→0.35 ms；滚动 CPU ~29%→~11% |
 | 帧限频 120Hz（`OTTER_FRAME_HZ`，延迟帧持久化到绘出） | 事件速率不再等于重绘速率；编辑 CPU ~7%→~5% |
 | 图集 2048² | 避免 CJK/emoji 回退触发多图集拆分 |
@@ -199,5 +200,8 @@ p99 2.20 ms，编辑 p50 0.80 / **p95 1.00** / p99 2.50 ms——均远低于计�
   反方向（16 KiB 窗口换"无卡顿"），prep 全程 ≤0.10 ms/帧。
 - 脏区合成：在 GPU 后端下收益主要来自减少绘制调用，而非 present；
   是否值得做以 phase 数据为准（当前 paint 已 < 0.7 ms）。
+- **clip 是兜底**：`Backend::set_clip/clear_clip` 自阶段 17 起被编辑器正文、终端、
+  引用带/peek 与浮层卡片使用；单行面板仍先用 `text_fit`/`fit_status_text` 截断，
+  clip 只拦“仍量宽”的 fallback 字形或竞态，不替代省略号。
 - `present()` 之后 backbuffer 内容未定义，任何增量合成都必须自带 frame
   texture，不能依赖 backbuffer 保留。

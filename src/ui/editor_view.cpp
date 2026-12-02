@@ -144,6 +144,9 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
   // (geometry runs before the event batch, draw after) the member could
   // otherwise lag the rect the text is drawn against.
   rect_ = rect;
+  // Wrap-off rows can be longer than the panel: clip the whole pass to the
+  // editor rect so the overflow never paints into the neighbour.
+  backend.set_clip(rect.x, rect.y, rect.w, rect.h);
   const float line_h = line_h_;
   const editor::Cursor &cur = editor_->cursor();
   const auto selections = editor_->selections();
@@ -457,6 +460,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
   // panel seams (render_overlay), so a seam on the editor's leading pixel
   // cannot clip the bar's own corner.
   paint_scrollbars(backend);
+  backend.clear_clip();
 }
 
 void Editor_view::paint_scrollbars(render::Backend &backend) {

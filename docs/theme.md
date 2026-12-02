@@ -39,6 +39,7 @@
 | `panel.focus` | 焦点面板的 2px 顶边 |
 | `tab.*` | 标签栏（`tab.strip.bg`、`tab.active.bg`、`tab.title`、…） |
 | `terminal.*` | 终端 16 色/前景/背景/光标/选区（见 phase15-terminal.md） |
+| `markup.heading` / `.code` / `.link` / `.quote` / `.list` / `.rule` | LSP hover/诊断与消息卡里的 Markdown 富文本；省略时用绘制侧兜底色。粗/斜体/删除线由解析器标志施加（独立字体面 + 删除线），不另设颜色键 |
 
 数值键（`metrics`）：
 
@@ -75,6 +76,8 @@
 ## 4. 约定
 
 - 键名是**开放集合**：新增面板或新样式时沿用 `panel.<面板>.<键>` 命名，控件只依赖
-  `render::chrome_color` 的“专属 → 共享 → 内置”回退，不接受硬编码颜色。
+  `render::chrome_color` 的“专属 → 共享 → 内置”回退，不接受硬编码颜色。与面板无关的
+  **语义调色板组**（`diag.*` 诊断、`markup.*` Markdown）是顶层命名空间，不属于
+  `panel.*`；它们同样按“主题有则用、无则回退”。
 - 每个面板的专属键必须能在缺失时无缝回退，主题作者可以只覆盖想改的那一项。
 - 颜色值建议遵循现有对比度（`tree.text` 与 `line.number` 不共用同一灰度，避免面板混在一起）。

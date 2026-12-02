@@ -36,6 +36,8 @@ otter.keymap.bind("ctrl-alt-<down>", "add_cursor_below")
 otter.keymap.bind("<f12>", "lsp_goto_definition")
 otter.keymap.bind("ctrl-shift-h", "lsp_hover")
 otter.keymap.bind("alt-<left>", "lsp_nav_back")
+otter.keymap.bind("ctrl-shift-i", "lsp_format")
+otter.keymap.bind("ctrl-.", "lsp_code_action")
 
 -- Pointer gestures.
 otter.keymap.bind("<mouse-left>", "mouse_click")

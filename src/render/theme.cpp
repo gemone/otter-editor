@@ -108,6 +108,15 @@ ThemeDef default_theme() {
       {"terminal.cursor", rgb(208, 208, 208)},
       {"terminal.selection", rgba(64, 96, 200, 120)},
       {"terminal.status", rgb(170, 170, 170)},
+      // Markdown surfaces (LSP hover/diagnostics, message cards). The parser
+      // emits these names per run; a theme that omits one keeps the inline
+      // fallback colours the drawer passes.
+      {"markup.heading", rgb(198, 120, 221)},
+      {"markup.code", rgb(152, 195, 121)},
+      {"markup.link", rgb(97, 175, 239)},
+      {"markup.quote", rgb(92, 110, 125)},
+      {"markup.list", rgb(86, 182, 194)},
+      {"markup.rule", rgb(92, 110, 125)},
   };
   // Diagnostics underline their range (the renderer draws the line when
   // the style asks for it); themes/dark.json carries the same flags.

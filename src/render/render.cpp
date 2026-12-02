@@ -49,6 +49,10 @@ public:
   void draw_text(float x, float y, std::string_view text, Color c) override {
     text_renderer_->draw_text(x, y, text, c);
   }
+  void draw_text_styled(float x, float y, std::string_view text, Color c,
+                        bool bold, bool italic) override {
+    text_renderer_->draw_text_styled(x, y, text, c, bold, italic);
+  }
 
   void present() override { renderer_.present(); }
 
@@ -81,6 +85,10 @@ public:
   float measure_text(std::string_view text) const override {
     return text_renderer_->measure_text(text);
   }
+  float measure_text_styled(std::string_view text, bool bold,
+                            bool italic) const override {
+    return text_renderer_->measure_text_styled(text, bold, italic);
+  }
 
 private:
   sdl::Renderer renderer_;
@@ -98,8 +106,12 @@ BackendFactory::create(sdl::Renderer renderer, const std::string &font_path,
       new FallbackBackend(renderer, std::move(*text)));
 }
 
-TextRenderer::TextRenderer(sdl::Font font, sdl::Text_engine engine)
-    : font_(std::move(font)), engine_(std::move(engine)) {}
+TextRenderer::TextRenderer(sdl::Font font, sdl::Text_engine engine,
+                           std::string font_path, float pixel_size,
+                           std::vector<std::string> fallback_paths)
+    : font_(std::move(font)), engine_(std::move(engine)),
+      font_path_(std::move(font_path)), pixel_size_(pixel_size),
+      fallback_paths_(std::move(fallback_paths)) {}
 
 Result<std::unique_ptr<TextRenderer>>
 TextRenderer::create(sdl::Renderer renderer, const std::string &font_path,
@@ -111,22 +123,49 @@ TextRenderer::create(sdl::Renderer renderer, const std::string &font_path,
   auto engine = sdl::Text_engine::create(renderer);
   if (!engine)
     return std::unexpected(engine.error());
-  auto text_renderer = std::unique_ptr<TextRenderer>(
-      new TextRenderer(std::move(*font), std::move(*engine)));
-  for (const std::string &path : fallback_font_paths) {
+  for (const std::string &path : fallback_font_paths)
     if (!path.empty())
-      text_renderer->font_.add_fallback(path);
-  }
+      (*font).add_fallback(path);
+  auto text_renderer = std::unique_ptr<TextRenderer>(
+      new TextRenderer(std::move(*font), std::move(*engine), font_path,
+                       pixel_size, fallback_font_paths));
   return text_renderer;
+}
+
+const sdl::Font &TextRenderer::styled_font(std::uint8_t style) const {
+  if (style == 0)
+    return font_;
+  std::optional<sdl::Font> &slot =
+      style == 3 ? bold_italic_font_ : (style == 1 ? bold_font_ : italic_font_);
+  if (slot)
+    return *slot;
+  auto created = sdl::Font::create(font_path_, pixel_size_);
+  if (!created)
+    return font_; // no second handle: colour/underline still differentiate
+  sdl::Font font = std::move(*created);
+  for (const std::string &path : fallback_paths_)
+    if (!path.empty())
+      font.add_fallback(path);
+  font.set_style(/*bold=*/(style & 1) != 0, /*italic=*/(style & 2) != 0);
+  slot.emplace(std::move(font));
+  return *slot;
 }
 
 bool TextRenderer::draw_text(float x, float y, std::string_view text,
                              Color color) {
+  return draw_text_styled(x, y, text, color, false, false);
+}
+
+bool TextRenderer::draw_text_styled(float x, float y, std::string_view text,
+                                    Color color, bool bold, bool italic) {
   ++g_text_stats.draw_calls;
-  auto it = draw_cache_.find(Draw_view{text});
+  const std::uint8_t style =
+      static_cast<std::uint8_t>((bold ? 1 : 0) | (italic ? 2 : 0));
+  const sdl::Font &font = styled_font(style);
+  auto it = draw_cache_.find(Draw_view{text, style});
   if (it == draw_cache_.end()) {
     ++g_text_stats.draw_misses;
-    auto created = sdl::Text::create(engine_, font_, text);
+    auto created = sdl::Text::create(engine_, font, text);
     if (!created) {
       log_.warning(sdl::message(created.error()));
       return false;
@@ -140,7 +179,7 @@ bool TextRenderer::draw_text(float x, float y, std::string_view text,
     // byte cap is an estimate, not an exact TTF allocation.
     const std::size_t bytes = text.size() + 256;
     draw_bytes_ += bytes;
-    Draw_key key{std::string(text)};
+    Draw_key key{std::string(text), style};
     it = draw_cache_
              .emplace(std::move(key),
                       Draw_entry{std::move(*created), bytes})
@@ -174,15 +213,23 @@ float TextRenderer::line_height() const { return font_.line_height(); }
 float TextRenderer::text_ascent() const { return font_.ascent(); }
 
 float TextRenderer::measure_text(std::string_view text) const {
+  return measure_text_styled(text, /*bold=*/false, /*italic=*/false);
+}
+
+float TextRenderer::measure_text_styled(std::string_view text, bool bold,
+                                        bool italic) const {
   ++g_text_stats.measure_calls;
-  auto it = measure_cache_.find(text);
+  const std::uint8_t style =
+      static_cast<std::uint8_t>((bold ? 1 : 0) | (italic ? 2 : 0));
+  auto it = measure_cache_.find(Draw_view{text, style});
   if (it != measure_cache_.end())
     return it->second;
   ++g_text_stats.measure_misses;
-  const float width = font_.measure_text(text);
+  const sdl::Font &font = styled_font(style);
+  const float width = font.measure_text(text);
   if (measure_cache_.size() >= kMeasureCacheEntries)
     measure_cache_.erase(measure_cache_.begin());
-  measure_cache_.emplace(std::string(text), width);
+  measure_cache_.emplace(Draw_key{std::string(text), style}, width);
   return width;
 }
 

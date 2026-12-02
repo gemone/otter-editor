@@ -38,6 +38,7 @@
 #include "lsp/completion.h"
 #include "lsp/features.h"
 #include "lsp/position.h"
+#include "render/markdown.h"
 #include "render/segment.h"
 #include "ui/layout.h"
 
@@ -293,6 +294,9 @@ struct Popup {
   // The confirm hint (action cards derive theirs per frame from the
   // highlighted label and the action count).
   std::string hint;
+  // Body parsed once at open_popup (the body is static while the card lives).
+  // Stored bytes stay plain; drawing interprets the runs as Markdown.
+  std::vector<render::Markdown_line> markdown;
 };
 
 // -- fuzzy file finder ----------------------------------------------------
@@ -346,8 +350,28 @@ struct Lsp_completion_panel {
 
 struct Hover_panel {
   std::string text;
+  // The same content parsed into styled runs (Markdown from LSP docs and
+  // diagnostics). Empty only when `text` is empty.
+  std::vector<render::Markdown_line> markdown;
   float x = -1.0f; // < 0: place next to the caret (keyboard request)
   float y = -1.0f;
+};
+
+// Signature help: a hover-shaped box that survives typing (unlike the hover
+// tooltip, which any key dismisses): it refreshes on trigger characters and
+// clears on Esc or an empty response.
+struct Signature_panel {
+  std::string text;
+};
+
+// The code-action picker (Ctrl+.): a scrollable list modeled on the
+// completion panel — Up/Down move, Enter applies, Esc closes, any other key
+// closes and keeps its normal meaning. `revision` is the document revision
+// the edits were resolved against; a drifted buffer drops the action.
+struct Code_action_panel {
+  std::vector<lsp::Code_action> items;
+  std::size_t selected = 0;
+  std::uint64_t revision = 0;
 };
 
 // A cross-file jump is deferred out of the LSP response callback (which

@@ -7,10 +7,11 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string>
-#include <utility>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "render/style.h"
@@ -69,10 +70,23 @@ public:
   virtual void clear(Color) = 0;
   virtual void draw_rect(float x, float y, float w, float h, Color) = 0;
   virtual void draw_text(float x, float y, std::string_view text, Color) = 0;
+  // Synthetic emphasis for markup surfaces (Markdown bold/italic). A
+  // backend without font variants falls back to the plain draw, so every
+  // test fake keeps compiling unchanged.
+  virtual void draw_text_styled(float x, float y, std::string_view text,
+                                Color color, bool /*bold*/, bool /*italic*/) {
+    draw_text(x, y, text, color);
+  }
   virtual void present() = 0;
   virtual float line_height() const = 0;
   virtual float text_ascent() const = 0;
   virtual float measure_text(std::string_view text) const = 0;
+  // The advance width of `text` in the bold/italic face. Backends without
+  // styled faces forward to the plain measure.
+  virtual float measure_text_styled(std::string_view text, bool /*bold*/,
+                                    bool /*italic*/) const {
+    return measure_text(text);
+  }
 
   // Incremental-rendering primitives. A backend that cannot render offscreen
   // leaves these defaults: create_target returns null and the App falls back
@@ -109,6 +123,13 @@ public:
   // the same lines and segments every frame, and only a cache miss re-shapes.
   // Returns false if drawing failed (logged once per failure).
   bool draw_text(float x, float y, std::string_view text, Color color);
+  // `bold`/`italic` choose a separate font face (synthetic emphasis). The
+  // shape cache is keyed by style too, so the same text can exist in both
+  // faces at once.
+  bool draw_text_styled(float x, float y, std::string_view text, Color color,
+                        bool bold, bool italic);
+  float measure_text_styled(std::string_view text, bool bold,
+                            bool italic) const;
 
   float line_height() const;
   float text_ascent() const;
@@ -117,7 +138,11 @@ public:
   float measure_text(std::string_view text) const;
 
 private:
-  TextRenderer(sdl::Font font, sdl::Text_engine engine);
+  TextRenderer(sdl::Font font, sdl::Text_engine engine, std::string font_path,
+               float pixel_size, std::vector<std::string> fallback_paths);
+  // The face for a style bitmask (1 bold, 2 italic, 3 both), created on
+  // demand; a failed creation falls back to the regular face.
+  const sdl::Font &styled_font(std::uint8_t style) const;
 
   // A cached sdl::Text bakes the STRING only; the colour is a per-draw
   // attribute (TTF_SetTextColor writes four floats and does not dirty the
@@ -125,49 +150,40 @@ private:
   // Transparent lookup probes the map with a string_view, no temp key.
   struct Draw_view {
     std::string_view text;
+    std::uint8_t style = 0; // 1 = bold, 2 = italic
   };
   struct Draw_key {
     std::string text;
+    std::uint8_t style = 0;
     bool operator==(const Draw_key &) const = default;
   };
   struct Draw_hash {
     using is_transparent = void;
     std::size_t operator()(const Draw_key &key) const {
-      return std::hash<std::string_view>{}(key.text);
+      return std::hash<std::string_view>{}(key.text) ^
+             (static_cast<std::size_t>(key.style) * 0x9e3779b97f4a7c15ULL);
     }
     std::size_t operator()(const Draw_view &view) const {
-      return std::hash<std::string_view>{}(view.text);
+      return std::hash<std::string_view>{}(view.text) ^
+             (static_cast<std::size_t>(view.style) * 0x9e3779b97f4a7c15ULL);
     }
   };
   struct Draw_eq {
     using is_transparent = void;
     bool operator()(const Draw_key &a, const Draw_key &b) const {
-      return a.text == b.text;
+      return a.text == b.text && a.style == b.style;
     }
     bool operator()(const Draw_key &a, const Draw_view &b) const {
-      return a.text == b.text;
+      return a.text == b.text && a.style == b.style;
     }
     bool operator()(const Draw_view &a, const Draw_key &b) const {
-      return a.text == b.text;
+      return a.text == b.text && a.style == b.style;
     }
   };
   struct Draw_entry {
     std::unique_ptr<sdl::Text> text;
     std::size_t bytes = 0;
   };
-  struct Str_hash {
-    using is_transparent = void;
-    std::size_t operator()(std::string_view text) const {
-      return std::hash<std::string_view>{}(text);
-    }
-  };
-  struct Str_eq {
-    using is_transparent = void;
-    bool operator()(std::string_view a, std::string_view b) const {
-      return a == b;
-    }
-  };
-
   // Bounded caches: arbitrary (unordered) eviction when over either cap.
   // The working set is the visible screen plus a few frames; the caps only
   // exist so a pathological document cannot grow memory without bound.
@@ -178,10 +194,21 @@ private:
   void evict_draw();
 
   sdl::Font font_;
+  // Separate faces for markup emphasis; absent when the platform's TTF
+  // cannot open a second handle, in which case styled draws use the regular
+  // face (colour/underline still differentiate the run).
+  // Created on first styled draw: most frames use the regular face only,
+  // and each extra handle carries its own fallback fonts.
+  mutable std::optional<sdl::Font> bold_font_;
+  mutable std::optional<sdl::Font> italic_font_;
+  mutable std::optional<sdl::Font> bold_italic_font_;
+  std::string font_path_;
+  float pixel_size_ = 0.0f;
+  std::vector<std::string> fallback_paths_;
   sdl::Text_engine engine_;
   std::unordered_map<Draw_key, Draw_entry, Draw_hash, Draw_eq> draw_cache_;
   std::size_t draw_bytes_ = 0;
-  mutable std::unordered_map<std::string, float, Str_hash, Str_eq>
+  mutable std::unordered_map<Draw_key, float, Draw_hash, Draw_eq>
       measure_cache_;
 };
 

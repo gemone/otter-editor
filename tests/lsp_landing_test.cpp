@@ -90,6 +90,72 @@ TEST_CASE("an active tab lands the response immediately") {
   CHECK(t->editor.cursor().byte() == 4);
 }
 
+TEST_CASE("format, code-action and signature latches land on the active tab") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a =
+      write_file("otter_lsp_landing_edit.txt", "hello world\n");
+  REQUIRE(app.load_file(a));
+  Tab *const t = app.find_tab_by_path(a);
+  REQUIRE(t != nullptr);
+  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const auto text = [&] {
+    return app.document().text_in_range(0, app.document().byte_length());
+  };
+
+  // Formatting: one TextEdit applied as one undo group.
+  Tab::Lsp_latch format;
+  format.kind = Kind::format;
+  otter::lsp::File_edits file;
+  otter::lsp::File_edits::Edit edit;
+  edit.start = {0, 6};
+  edit.end = {0, 11};
+  edit.new_text = "there";
+  file.edits.push_back(edit);
+  format.workspace_edits.push_back(file);
+  app.land_lsp_response(format, stamp);
+  CHECK(text() == "hello there\n");
+  REQUIRE(t->editor.undo());
+  CHECK(text() == "hello world\n");
+
+  // Code actions: the picker opens with the parsed rows, carrying the
+  // request-time revision for the apply check.
+  const App::Lsp_stamp after_undo = app.lsp_stamp();
+  Tab::Lsp_latch code_action;
+  code_action.kind = Kind::code_action;
+  code_action.revision = after_undo.revision;
+  otter::lsp::Code_action action;
+  action.title = "Add include";
+  action.kind = "quickfix";
+  action.command = "clangd.applyFix";
+  code_action.code_actions.push_back(action);
+  app.land_lsp_response(code_action, after_undo);
+  CHECK(app.code_action_popup_open());
+  CHECK(app.code_action_popup_size() == 1);
+
+  // Signature help: a non-empty response opens the sticky tooltip; an empty
+  // one closes it.
+  Tab::Lsp_latch signature;
+  signature.kind = Kind::signature;
+  signature.caret = t->editor.cursor().byte();
+  signature.signature_text = "foo(int x)";
+  const App::Lsp_stamp signature_stamp = app.lsp_stamp();
+  app.land_lsp_response(signature, signature_stamp);
+  CHECK(app.signature_popup_open());
+  CHECK(app.signature_popup_text() == "foo(int x)");
+  // A moved caret drops the response (arrows bump no revision): the panel
+  // keeps the old text instead of showing another argument slot's signature.
+  signature.caret += 1;
+  signature.signature_text = "stale(int y)";
+  app.land_lsp_response(signature, app.lsp_stamp());
+  CHECK(app.signature_popup_text() == "foo(int x)");
+  signature.caret -= 1; // back on the request caret: the empty answer lands
+  signature.signature_text.clear();
+  app.land_lsp_response(signature, app.lsp_stamp());
+  CHECK_FALSE(app.signature_popup_open());
+}
+
 TEST_CASE("a background tab latches and switch-in promotes exactly once") {
   REQUIRE(g_env);
   App app;

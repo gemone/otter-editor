@@ -203,4 +203,135 @@ std::vector<File_edits> parse_workspace_edit(const nlohmann::json &result) {
   return out;
 }
 
+std::vector<File_edits::Edit> parse_text_edits(const nlohmann::json &result) {
+  File_edits file;
+  append_text_edits(result, file);
+  return std::move(file.edits);
+}
+
+std::vector<Code_action> parse_code_actions(const nlohmann::json &result) {
+  std::vector<Code_action> out;
+  if (!result.is_array())
+    return out;
+  constexpr std::size_t kMaxActions = 64;
+  for (const auto &node : result) {
+    if (!node.is_object())
+      continue;
+    if (out.size() >= kMaxActions)
+      break;
+    // LSP spells a disabled action `{reason: string}`; older/nonstandard
+    // servers send a bool. Either form is skipped, and neither may throw.
+    if (const auto disabled = node.find("disabled"); disabled != node.end()) {
+      if (disabled->is_boolean() && disabled->get<bool>())
+        continue;
+      if (disabled->is_object())
+        continue;
+    }
+    Code_action action;
+    if (const auto title = node.find("title");
+        title != node.end() && title->is_string())
+      action.title = title->get<std::string>();
+    if (action.title.empty())
+      continue;
+    if (const auto kind = node.find("kind");
+        kind != node.end() && kind->is_string())
+      action.kind = kind->get<std::string>();
+    if (const auto edit = node.find("edit"); edit != node.end())
+      action.edit = parse_workspace_edit(*edit);
+    if (const auto command = node.find("command"); command != node.end()) {
+      if (command->is_string()) {
+        // A bare Command[] entry: the id is the whole payload and its
+        // arguments live on the row itself.
+        action.command = command->get<std::string>();
+        if (const auto args = node.find("arguments");
+            args != node.end() && args->is_array())
+          action.arguments = args->dump();
+      } else if (command->is_object()) {
+        if (const auto id = command->find("command");
+            id != command->end() && id->is_string())
+          action.command = id->get<std::string>();
+        if (const auto args = command->find("arguments");
+            args != command->end() && args->is_array())
+          action.arguments = args->dump();
+      }
+    }
+    if (action.edit.empty() && action.command.empty())
+      continue; // nothing to run: never show a dead row
+    out.push_back(std::move(action));
+  }
+  return out;
+}
+
+std::string signature_help_text(const nlohmann::json &result) {
+  if (!result.is_object())
+    return {};
+  const auto signatures = result.find("signatures");
+  if (signatures == result.end() || !signatures->is_array() ||
+      signatures->empty())
+    return {};
+  const auto read_index = [](const nlohmann::json &node,
+                             const char *key) -> std::size_t {
+    const auto value = node.find(key);
+    if (value == node.end() || !value->is_number_integer())
+      return 0;
+    const long long index = value->get<long long>();
+    return index > 0 ? static_cast<std::size_t>(index) : 0;
+  };
+  std::size_t active = read_index(result, "activeSignature");
+  if (active >= signatures->size())
+    active = 0;
+  const nlohmann::json &signature = (*signatures)[active];
+  if (!signature.is_object())
+    return {};
+  std::string label;
+  if (const auto text = signature.find("label");
+      text != signature.end() && text->is_string())
+    label = text->get<std::string>();
+  if (label.empty())
+    return {};
+  // The response-level activeParameter wins over the signature's own one.
+  std::size_t active_parameter = read_index(result, "activeParameter");
+  if (result.find("activeParameter") == result.end())
+    active_parameter = read_index(signature, "activeParameter");
+  std::string text = label;
+  const auto parameters = signature.find("parameters");
+  if (parameters == signature.end() || !parameters->is_array() ||
+      parameters->empty())
+    return text;
+  text += "\n  ";
+  for (std::size_t i = 0; i < parameters->size(); ++i) {
+    const nlohmann::json &parameter = (*parameters)[i];
+    std::string parameter_label;
+    if (parameter.is_object()) {
+      const auto value = parameter.find("label");
+      if (value != parameter.end()) {
+        if (value->is_string()) {
+          parameter_label = value->get<std::string>();
+        } else if (value->is_array() && value->size() == 2 &&
+                   (*value)[0].is_number_integer() &&
+                   (*value)[1].is_number_integer()) {
+          // [start, end] offsets into the signature label.
+          const long long begin_value = (*value)[0].get<long long>();
+          const long long end_value = (*value)[1].get<long long>();
+          if (begin_value >= 0 && end_value > begin_value &&
+              static_cast<std::size_t>(end_value) <= label.size()) {
+            parameter_label =
+                label.substr(static_cast<std::size_t>(begin_value),
+                             static_cast<std::size_t>(end_value - begin_value));
+          }
+        }
+      }
+    }
+    if (parameter_label.empty())
+      parameter_label = "?";
+    if (i != 0)
+      text += ", ";
+    if (i == active_parameter)
+      text += "[" + parameter_label + "]";
+    else
+      text += parameter_label;
+  }
+  return text;
+}
+
 } // namespace otter::lsp

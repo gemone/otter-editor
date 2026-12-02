@@ -44,7 +44,8 @@ inline constexpr std::size_t kHistory_view = 20;
 
 // The `M-x messages` card: a plain-text snapshot of the history, newest
 // first, capped to kHistory_view entries. Pure so the tests pin the exact
-// bytes shown.
+// bytes stored; the popup drawer interprets the body as Markdown when it
+// renders (plain log lines are unchanged).
 struct Messages_card {
   std::string title;
   std::string body;

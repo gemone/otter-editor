@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (199 rows at this revision: 184 dotted declarations + 15 doc: rows) by
+-- (209 rows at this revision: 194 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -47,6 +47,7 @@ otter.language = {}
 otter.layout = {}
 otter.log = {}
 otter.lsp = {}
+otter.macro = {}
 otter.mode = {}
 otter.mx = {}
 otter.output = {}
@@ -1012,6 +1013,47 @@ function otter.lsp.error_count(path) end
 ---@param path string
 ---@return integer
 function otter.lsp.warning_count(path) end
+
+---Rename the symbol at the cursor (opens the gR confirmation band).
+---@param new_name string
+function otter.lsp.rename(new_name) end
+
+---Format the document, or the primary selection when one is active.
+function otter.lsp.format() end
+
+---Show the code actions available at the cursor/selection.
+function otter.lsp.code_action() end
+
+---Show signature help at the cursor.
+function otter.lsp.signature_help() end
+
+-- otter.macro: record raw key/text input and replay it by name. Recording
+-- captures what the user typed, not the commands those keys ran, so replay
+-- is state-sensitive exactly like a Vim register macro.
+
+---Start recording into a named macro (empty = "default").
+---@param name string
+function otter.macro.start_recording(name) end
+
+---Stop the current recording.
+function otter.macro.stop_recording() end
+
+---Play a macro by name (empty = the most recent one); true when it started.
+---@param name string
+---@param repeat integer
+---@return boolean
+function otter.macro.play(name, repeat) end
+
+---The recorded macro names.
+---@return table
+function otter.macro.list() end
+
+---Drop every macro.
+function otter.macro.clear() end
+
+---Whether a macro is currently being recorded.
+---@return boolean
+function otter.macro.is_recording() end
 
 -- otter.mode: mode registration (ruling 5).
 

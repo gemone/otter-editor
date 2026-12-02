@@ -1026,6 +1026,79 @@ TEST_CASE("references and workspace-edit response shapes") {
   CHECK(otter::lsp::parse_workspace_edit(nlohmann::json()).empty());
 }
 
+TEST_CASE("editing capabilities and signature trigger characters") {
+  auto transport = std::make_unique<FakeTransport>();
+  FakeTransport *fake = transport.get();
+  otter::lsp::LspClient client(std::move(transport));
+  REQUIRE(client.start("fake-server", {}, "/tmp", "file:///tmp", "cpp"));
+  const std::string initialize = frame_payload(fake->sent[0]);
+  // The client advertises the features it knows how to consume.
+  CHECK(initialize.find("\"formatting\"") != std::string::npos);
+  CHECK(initialize.find("\"rangeFormatting\"") != std::string::npos);
+  CHECK(initialize.find("\"codeActionLiteralSupport\"") != std::string::npos);
+  CHECK(initialize.find("\"signatureHelp\"") != std::string::npos);
+
+  fake->push(R"({"jsonrpc":"2.0","id":1,"result":{"capabilities":{
+    "documentFormattingProvider":true,
+    "documentRangeFormattingProvider":{"workDoneProgress":false},
+    "codeActionProvider":{"codeActionKinds":["quickfix"]},
+    "signatureHelpProvider":{"triggerCharacters":["(",":"]}}}})");
+  client.tick();
+  CHECK(client.state() == otter::lsp::LspClient::State::initialized);
+  CHECK(client.capabilities().formatting);
+  CHECK(client.capabilities().formatting_range);
+  CHECK(client.capabilities().code_action);
+  CHECK(client.capabilities().signature_help);
+  REQUIRE(client.capabilities().signature_triggers.size() == 2);
+  CHECK(client.capabilities().signature_triggers[0] == "(");
+  CHECK(client.capabilities().signature_triggers[1] == ":");
+}
+
+TEST_CASE("formatting, code actions and signature help response shapes") {
+  using otter::lsp::Position;
+  auto edits = otter::lsp::parse_text_edits(nlohmann::json::parse(
+      R"([{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"int"},{"range":{"start":{"line":2,"character":0},"end":{"line":2,"character":1}},"newText":"  x"}])"));
+  REQUIRE(edits.size() == 2);
+  CHECK(edits[0].start == Position{0, 0});
+  CHECK(edits[0].new_text == "int");
+  CHECK(edits[1].new_text == "  x");
+  CHECK(otter::lsp::parse_text_edits(nlohmann::json()).empty());
+
+  auto actions = otter::lsp::parse_code_actions(nlohmann::json::parse(R"([
+    {"title":"Add include","kind":"quickfix","edit":{"changes":{"file:///a.cpp":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"#include <vector>\n"}]}}},
+    {"title":"Run fix","command":{"title":"Run fix","command":"clangd.applyFix","arguments":[{"id":7}]}},
+    {"title":"Bare","command":"server.command","arguments":["--flag"]},
+    {"title":"Disabled","disabled":true,"command":"x"},
+    {"title":"Disabled object","disabled":{"reason":"unsupported"},"command":"x"},
+    {"title":"Empty"}
+  ])"));
+  REQUIRE(actions.size() == 3);
+  CHECK(actions[0].title == "Add include");
+  CHECK(actions[0].kind == "quickfix");
+  REQUIRE(actions[0].edit.size() == 1);
+  CHECK(actions[0].edit[0].edits.size() == 1);
+  CHECK(actions[1].command == "clangd.applyFix");
+  CHECK(actions[1].arguments == R"([{"id":7}])");
+  CHECK(actions[2].command == "server.command");
+  CHECK(actions[2].arguments == R"(["--flag"])");
+  CHECK(actions[2].edit.empty());
+  CHECK(otter::lsp::parse_code_actions(nlohmann::json()).empty());
+
+  auto signature = otter::lsp::signature_help_text(nlohmann::json::parse(
+      R"j({"signatures":[{"label":"foo(int x)","parameters":[{"label":"x"},{"label":[4,9]}]}],"activeSignature":0,"activeParameter":1})j"));
+  CHECK(signature.find("foo(int x)") != std::string::npos);
+  CHECK(signature.find("x, [int x]") != std::string::npos);
+  // An out-of-range activeSignature falls back to the first one; no
+  // signatures at all is an empty tooltip.
+  auto fallback = otter::lsp::signature_help_text(nlohmann::json::parse(
+      R"j({"signatures":[{"label":"ok()"}],"activeSignature":9})j"));
+  CHECK(fallback == "ok()");
+  CHECK(otter::lsp::signature_help_text(
+            nlohmann::json::parse(R"({"signatures":[]})"))
+            .empty());
+  CHECK(otter::lsp::signature_help_text(nlohmann::json()).empty());
+}
+
 TEST_CASE("clients key by (server, workspace root)") {
   FakeTransport *fake = nullptr;
   otter::lsp::LspManager manager([&fake] {

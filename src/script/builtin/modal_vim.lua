@@ -172,6 +172,12 @@ otter.state.define("normal", {
   },
   D = cut_with("extend_line_end"),
   y = { y = "yank_line" },
+
+  -- Macros: v1 records raw key/text input into the "default" register and
+  -- replays it. q toggles recording (a second q ends it); @ plays the most
+  -- recently recorded/played macro, @@ (macro_repeat_last) replays it.
+  q = "macro_toggle_recording",
+  ["@"] = "macro_play_last",
   Y = "yank_line",
   p = "paste_after",
   P = "paste_before",

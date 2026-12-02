@@ -21,8 +21,9 @@
 #include <utility>
 #include <vector>
 
-#include "app/notifications.h"
 #include "app/app_state.h"
+#include "app/macro.h"
+#include "app/notifications.h"
 #include "app/tab.h"
 #include "command/command.h"
 #include "document/document.h"
@@ -216,6 +217,8 @@ public:
   using Browser_popup = detail::Browser_popup;
   using Lsp_completion_panel = detail::Lsp_completion_panel;
   using Hover_panel = detail::Hover_panel;
+  using Signature_panel = detail::Signature_panel;
+  using Code_action_panel = detail::Code_action_panel;
   using Pending_jump = detail::Pending_jump;
   using Refs_band = detail::Refs_band;
   using Refs_peek = detail::Refs_peek;
@@ -863,6 +866,29 @@ public:
   std::string hover_popup_text() const {
     return hover_panel_ ? hover_panel_->text : std::string{};
   }
+  bool signature_popup_open() const { return signature_panel_.has_value(); }
+  std::string signature_popup_text() const {
+    return signature_panel_ ? signature_panel_->text : std::string{};
+  }
+  bool code_action_popup_open() const { return code_action_panel_.has_value(); }
+  std::size_t code_action_popup_size() const {
+    return code_action_panel_ ? code_action_panel_->items.size() : 0;
+  }
+
+  // -- script-facing LSP editing surface (otter.lsp.*) ----------------------
+  // Fire-and-forget: the responses land through the normal latch/landing
+  // path, so a script call is exactly a keypress with no return value.
+  void lsp_rename_named(std::string new_name);
+  void lsp_format_selection_or_document();
+  void lsp_code_actions();
+  void lsp_signature_help();
+  // -- script-facing macro surface (otter.macro.*) --------------------------
+  void macro_start_recording(std::string name);
+  void macro_stop_recording();
+  bool macro_play(std::string name, std::size_t repeat);
+  std::vector<std::string> macro_names() const;
+  void macro_clear();
+  bool macro_recording() const;
 
   // The judge inputs of the active tab: its identity plus the exact bytes
   // (Document::revision()) the request was made on.
@@ -1970,10 +1996,26 @@ private:
   std::optional<Lsp_completion_panel> completion_panel_;
 
   std::optional<Hover_panel> hover_panel_;
+  std::optional<Signature_panel> signature_panel_;
+  std::optional<Code_action_panel> code_action_panel_;
   std::uint64_t completion_request_ = 0;
   std::uint64_t hover_request_ = 0;
   std::uint64_t references_request_ = 0;
   std::uint64_t rename_request_ = 0;
+  std::uint64_t format_request_ = 0;
+  std::uint64_t code_action_request_ = 0;
+  std::uint64_t signature_request_ = 0;
+  // Macro recording/playback. Recording happens at handle_event's raw
+  // boundary; playback re-dispatches through the normal key/text paths from
+  // idle_services and the event drain (bounded events per slice so a long
+  // macro cannot stall a frame).
+  static constexpr std::size_t kMacro_tick_events = 10;
+  Macro_book macro_book_;
+  std::vector<Macro_event> macro_playback_;
+  std::size_t macro_playback_index_ = 0;
+  std::size_t macro_playback_repeat_ = 0; // remaining repeats (>0 while live)
+  std::string macro_playback_name_;
+  bool macro_playing_ = false;
   // An async LSP response changed UI state: the next service_timers asks
   // for a redraw.
   bool lsp_ui_dirty_ = false;
@@ -2078,6 +2120,21 @@ private:
   void lsp_goto_definition();
   void lsp_find_references();
   void lsp_rename(std::string new_name, std::string old_name);
+  void lsp_request_format();
+  void lsp_request_code_actions();
+  void lsp_request_signature_help(bool announce = false);
+  void lsp_confirm_code_action();
+  void apply_code_action(const lsp::Code_action &action);
+  void macro_toggle_recording();
+  void macro_play_last();
+  void macro_repeat_last();
+  // One slice of playback: at most kMacro_tick_events events.
+  bool macro_tick();
+  void macro_stop_playback();
+  // The raw key/text recording hooks (handle_event's boundary only: replay
+  // and paste-queue re-dispatch must not record again).
+  void macro_record_key(const key::Key &k);
+  void macro_record_text(const std::string &text);
   void request_rename_prompt();
   void replace_smart();
   void open_references_band(std::vector<lsp::Ref_location> refs,
@@ -2104,8 +2161,11 @@ private:
   // `old_name` or that file is skipped (a drifted buffer never gets a
   // silently partial rewrite). Files that were rewritten are recorded as
   // one transaction.
-  void apply_workspace_edits(const std::vector<lsp::File_edits> &files,
-                             std::string_view old_name);
+  // True when at least one file was rewritten; false when the batch was
+  // empty, stale, or rejected whole.
+  bool apply_workspace_edits(const std::vector<lsp::File_edits> &files,
+                             std::string_view old_name,
+                             bool code_action = false);
   // gR confirms on the references surface (mode=rename): the rows ARE the
   // occurrences, the peek shows the new name in place, Enter applies.
   void open_rename_confirm(std::vector<lsp::File_edits> edits,
@@ -2134,6 +2194,9 @@ private:
   void lsp_hover_or_diagnostic();
   void request_hover_at(std::size_t byte, float x, float y);
   void lsp_confirm_completion();
+  // Every App-owned LSP surface (they belong to the old buffer/redirect):
+  // one call so a new surface cannot forget one.
+  void close_lsp_panels();
   bool handle_lsp_popup_key(const key::Key &k);
   void draw_lsp_panels(float line_h);
   std::size_t completion_prefix_start() const;

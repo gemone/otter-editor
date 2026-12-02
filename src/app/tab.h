@@ -101,6 +101,9 @@ public:
       definition,
       references,
       rename,
+      format,
+      code_action,
+      signature,
     };
     // Defaulted so a default-constructed latch is never indeterminate (the
     // landing switch reads kind unconditionally).
@@ -144,6 +147,14 @@ public:
     // edited in place and tabless files are rewritten on disk, both
     // recorded as one transaction for undo/redo.
     std::vector<lsp::File_edits> workspace_edits;
+    // Formatting: the same per-uri shape (always the requesting document).
+    // The landing converts the edits to byte replacements and applies them
+    // as one undo group.
+    // Signature help: the rendered tooltip text; the request-time caret
+    // rides `caret`, so a moved caret drops the response like completion.
+    std::string signature_text;
+    // Code actions: the picker rows, parsed into the nlohmann-free shape.
+    std::vector<lsp::Code_action> code_actions;
   };
   std::optional<Lsp_latch> lsp_latch;
 };

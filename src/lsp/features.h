@@ -54,4 +54,28 @@ struct File_edits {
 // same-file edits applied in the order given when ranges overlap.
 std::vector<File_edits> parse_workspace_edit(const nlohmann::json &result);
 
+// A bare TextEdit[] response (textDocument/formatting and
+// rangeFormatting). Null / non-array results are empty.
+std::vector<File_edits::Edit> parse_text_edits(const nlohmann::json &result);
+
+// One row of the code-action picker. Both response shapes are normalized: a
+// CodeAction keeps its title/kind/edit and may also carry a server command;
+// a bare Command (servers that ignore literal support) becomes a row with
+// only `command`. `arguments` is serialized JSON so the payload stays
+// nlohmann-free where it is stored (Tab::Lsp_latch).
+struct Code_action {
+  std::string title;
+  std::string kind;
+  std::vector<File_edits> edit; // empty when the action only runs a command
+  std::string command;          // workspace/executeCommand id
+  std::string arguments;        // JSON array text; empty when none
+};
+
+std::vector<Code_action> parse_code_actions(const nlohmann::json &result);
+
+// The signature-help tooltip as plain text: the active signature's label,
+// then its parameters with the active one bracketed. Empty when there is
+// nothing to show.
+std::string signature_help_text(const nlohmann::json &result);
+
 } // namespace otter::lsp

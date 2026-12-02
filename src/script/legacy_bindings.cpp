@@ -858,6 +858,77 @@ void Legacy_bindings::bind_all(sol::state &lua) {
                              platform::path_to_uri(path));
                        });
   record_api_entry(manifest, "lsp.warning_count", "path:string", "integer");
+  // Editing features. Fire-and-forget: the response lands through the same
+  // latch/landing pipeline a keypress uses, so there is no return value.
+  lsp_api.set_function("rename", [app](const std::string &new_name) {
+    if (app == nullptr)
+      throw std::invalid_argument("otter.lsp needs an editor session");
+    app->lsp_rename_named(new_name);
+  });
+  record_api_entry(manifest, "lsp.rename", "new_name:string", "");
+  lsp_api.set_function("format", [app] {
+    if (app == nullptr)
+      throw std::invalid_argument("otter.lsp needs an editor session");
+    app->lsp_format_selection_or_document();
+  });
+  record_api_entry(manifest, "lsp.format", "", "");
+  lsp_api.set_function("code_action", [app] {
+    if (app == nullptr)
+      throw std::invalid_argument("otter.lsp needs an editor session");
+    app->lsp_code_actions();
+  });
+  record_api_entry(manifest, "lsp.code_action", "", "");
+  lsp_api.set_function("signature_help", [app] {
+    if (app == nullptr)
+      throw std::invalid_argument("otter.lsp needs an editor session");
+    app->lsp_signature_help();
+  });
+  record_api_entry(manifest, "lsp.signature_help", "", "");
+
+  // otter.macro: record raw key/text input, replay by name.
+  sol::table macro_api = otter["macro"].get_or_create<sol::table>();
+  macro_api.set_function("start_recording", [app](const std::string &name) {
+    if (app == nullptr)
+      throw std::invalid_argument("otter.macro needs an editor session");
+    app->macro_start_recording(name);
+  });
+  record_api_entry(manifest, "macro.start_recording", "name:string", "");
+  macro_api.set_function("stop_recording", [app] {
+    if (app == nullptr)
+      throw std::invalid_argument("otter.macro needs an editor session");
+    app->macro_stop_recording();
+  });
+  record_api_entry(manifest, "macro.stop_recording", "", "");
+  macro_api.set_function("play", [app](const std::string &name,
+                                       long long repeat) {
+    if (app == nullptr)
+      throw std::invalid_argument("otter.macro needs an editor session");
+    // Lua numbers arrive signed; a negative/zero count means once.
+    return app->macro_play(name,
+                           static_cast<std::size_t>(repeat > 0 ? repeat : 1));
+  });
+  record_api_entry(manifest, "macro.play", "name:string, repeat:integer",
+                   "boolean");
+  macro_api.set_function("list", [&lua, app] {
+    sol::table out = sol::state_view(lua.lua_state()).create_table();
+    if (app == nullptr)
+      return out;
+    int index = 1;
+    for (std::string &name : app->macro_names())
+      out[index++] = std::move(name);
+    return out;
+  });
+  record_api_entry(manifest, "macro.list", "", "table");
+  macro_api.set_function("clear", [app] {
+    if (app == nullptr)
+      throw std::invalid_argument("otter.macro needs an editor session");
+    app->macro_clear();
+  });
+  record_api_entry(manifest, "macro.clear", "", "");
+  macro_api.set_function("is_recording", [app] -> bool {
+    return app != nullptr && app->macro_recording();
+  });
+  record_api_entry(manifest, "macro.is_recording", "", "boolean");
 
   // otter.event — soft-forwarded to the hooks registry (ruling 4):
   // on(name, fn) = hooks.add({name, ""}, fn); off(name) = clear(name).

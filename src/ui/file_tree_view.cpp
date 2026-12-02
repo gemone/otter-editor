@@ -206,9 +206,14 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
         else
           label = row.name; // the ask may have freed the node; use the copy
       }
-      backend.draw_text(
-          name_left, y,
-          text_fit::fit_prefix(label, available, 0.0f, measure_text), name);
+      const std::string_view ellipsis = "\xe2\x80\xa6";
+      const float ellipsis_width = backend.measure_text(ellipsis);
+      const auto fitted =
+          text_fit::ellipsize(label, available, ellipsis_width, measure_text);
+      backend.draw_text(name_left, y, fitted.prefix, name);
+      if (fitted.truncated)
+        backend.draw_text(name_left + measure_text(fitted.prefix), y, ellipsis,
+                          name);
     }
   }
   if (asks)

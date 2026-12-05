@@ -16,7 +16,6 @@
 #include "document/document.h"
 #include "editor/display_map.h"
 #include "editor/editor.h"
-#include "editor/viewport.h"
 #include "file/file.h"
 #include "lsp/completion.h"
 #include "lsp/features.h"
@@ -32,13 +31,16 @@ public:
   Tab &operator=(const Tab &) = delete;
 
   // The tab's state bundle, open to App (App routes everything through the
-  // active tab). Declaration order is destruction order: viewport/editor die
-  // before the doc they reference; session lives longest (its dtor is
+  // active tab). Declaration order is destruction order: the editor dies
+  // before the doc it references; session lives longest (its dtor is
   // trivial).
+  // Buffer-level state only. The line cache, scroll anchor mirror, wrap
+  // cache and caret slots are per VIEW (ui::Editor_view / editor::Editor
+  // view slots), so the same buffer can be shown by more than one viewport
+  // (stage-16 foundation).
   file::File_session session;
   document::Document doc;
   editor::Editor editor{doc};
-  editor::Viewport viewport{doc};
 
   // What the watcher saw on disk while this tab was in the background. The
   // live prompt flow only runs for the active tab, so the event latches here
@@ -51,6 +53,13 @@ public:
   // back to Editor_view::attach; a replaced buffer (open, reload) starts at
   // the top.
   editor::Visual_row scroll;
+
+  // A session restore created this clean untitled tab for a SAVED untitled
+  // row. open_tab's placeholder rule (a clean untitled active tab is
+  // replaced by the opened file) must skip it until the restore finishes,
+  // or the next path row would consume the saved slot and shift the tab
+  // list. Cleared once the restore completes.
+  bool restored_placeholder = false;
 
   // One completion tracker per bulk job. They live with the buffer because a
   // cut can finish while its tab is in the background: sampling the ACTIVE
@@ -65,16 +74,16 @@ public:
   // to the buffer's own journal, whichever tab is active by then.
   std::string history_deferred_dir;
 
-  // A close the user confirmed with Save on this tab's dirty-close card,
-  // set when Save is answered so the save it started can close the tab in
-  // its completion (service_save reads it off the outcome's own owner tab —
-  // no App-held pointer, so a different tab's completion can never close
-  // this one). Lifecycle: it SURVIVES a failed write — this tab's next
-  // successful save closes it (spec-sanctioned even when that save is a
-  // later manual one); clears on a revision drift, on unsaved bytes after
-  // the write, and on busy state after the write (each with a notice);
-  // clears when a fresh close card opens for this tab (a new decision
-  // supersedes the old); dies with the tab automatically.
+  // A close the user confirmed with Save on this tab's dirty-close card:
+  // set when Save is answered so the save it started can close the tab in its
+  // completion (service_save reads it off the outcome's own owner tab — no
+  // App-held pointer, so a different tab's completion can never close this
+  // one). Lifecycle: it SURVIVES a failed write — this tab's next successful
+  // save closes it (spec-sanctioned even when that save is a later manual one);
+  // clears on a revision drift, on unsaved bytes after the write, and on busy
+  // state after the write (each with a notice); clears when a fresh close card
+  // opens for this tab (a new decision supersedes the old); dies with the tab
+  // automatically.
   bool close_after_save = false;
 
   // Monotonic per-tab identity, stamped by App::append_tab. The veto ask's

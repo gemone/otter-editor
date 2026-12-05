@@ -56,10 +56,35 @@ struct Session_tab {
   std::uint64_t scroll_line = 0;
 };
 
-// The whole session.
+// One node of the saved panel layout (stage 16 persists the PaneLayout tree).
+// A leaf names a registered panel id; a split carries a direction ("row" =
+// left-to-right, "column" = top-to-bottom) and weighted children.
+struct Session_layout {
+  enum class Kind : std::uint8_t { leaf, split };
+  Kind kind = Kind::leaf;
+  std::string panel_id;  // leaf
+  std::string direction; // split: "row" | "column"
+  float weight = 1.0f;
+  std::vector<Session_layout> children;
+};
+
+// One editor pane: its id, active tab index and tab list. A buffer path may
+// appear in more than one pane (shared Buffer, independent view).
+struct Session_pane {
+  std::string id;
+  std::vector<Session_tab> tabs;
+  std::size_t active_tab = 0;
+};
+
+// The whole session. Version 3 writes the pane layout; version 2 files (the
+// flat `tabs` row) still parse and restore as one pane.
 struct Session_data {
-  int version = 2;
+  int version = 3;
   std::string workspace_root;
+  Session_layout layout;
+  std::vector<Session_pane> panes;
+  std::string focused_pane;
+  // v2 compatibility: populated only when parsing a version-2 file.
   std::size_t last_active_tab = 0;
   std::vector<Session_tab> tabs;
 };
@@ -74,8 +99,8 @@ std::string session_file_for_root(const std::string &root);
 std::string serialize_session(const Session_data &data);
 
 // nullopt on any parse error: garbage bytes, a non-object root, a missing
-// "tabs" array, or a version other than 2 (no v1 writer ever shipped — the
-// gate blocks a mistaken or hand-made file rather than parsing it as
+// tab list/layout, or a version other than 2 or 3 (no v1 writer ever shipped
+// — the gate blocks a mistaken or hand-made file rather than parsing it as
 // session data) all mean "start fresh". Structurally sound entries with a
 // bad field keep that field's default (an empty-path row restores as a
 // fresh untitled tab), so one hand-edited row cannot sink the whole

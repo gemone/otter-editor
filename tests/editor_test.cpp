@@ -3476,3 +3476,100 @@ TEST_CASE("multi-cursor progressive paste replaces every selection") {
     CHECK(got == text);
   }
 }
+
+TEST_CASE("per-view caret slots are independent") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("hello world");
+  CHECK(editor.view_count() == 1);
+  CHECK(editor.active_view() == 0);
+
+  // A new view inherits the current selections (a split starts at the caret)
+  // and becomes the active one.
+  const Editor::View_id second = editor.create_view();
+  CHECK(second == 1);
+  CHECK(editor.active_view() == 1);
+  CHECK(editor.cursor(1).byte() == editor.cursor(0).byte());
+
+  CHECK(editor.select_range(0, 5));
+  CHECK(editor.cursor(1).byte() == 5);
+  CHECK(editor.cursor(0).byte() == 11); // the home view never moved
+
+  // Commands act on the active view only; switching back preserves both.
+  editor.set_active_view(0);
+  CHECK(editor.cursor().byte() == 11);
+  CHECK(editor.select_range(0, 1));
+  CHECK(editor.cursor(0).byte() == 1);
+  CHECK(editor.cursor(1).byte() == 5);
+
+  // Out-of-range ids are ignored, and an unknown slot reads safely (its
+  // caret is the byte-0 default, never the active caret).
+  editor.set_active_view(99);
+  CHECK(editor.active_view() == 0);
+  CHECK(editor.selections(99).empty());
+  CHECK(editor.cursor(99).byte() == 0);
+
+  // Slot 0 is the permanent home view; destroying the active later slot
+  // falls back to it. The slot id stays stable (a tombstone — its entry
+  // remains, emptied — so later ids never shift onto other live panes).
+  CHECK_FALSE(editor.destroy_view(0));
+  editor.set_active_view(1);
+  CHECK(editor.destroy_view(1));
+  CHECK(editor.active_view() == 0);
+  CHECK(editor.view_count() == 2);
+  CHECK(editor.selections(1).empty());
+  CHECK(editor.cursor(1).byte() == 0);
+  // A pane reusing the id starts at the home caret, never the dead view's
+  // state.
+  editor.ensure_view(1);
+  CHECK(editor.cursor(1).byte() == editor.cursor(0).byte());
+}
+
+TEST_CASE("reset drops every view slot's caret") {
+  Document doc;
+  Editor editor(doc);
+  editor.on_text_input("abcdef");
+  editor.create_view();
+  editor.select_range(2, 4);
+  editor.set_active_view(0);
+  editor.select_range(0, 1);
+
+  editor.reset(); // the document is being replaced wholesale
+  CHECK(editor.view_count() == 2);
+  CHECK(editor.active_view() == 0);
+  CHECK(editor.cursor(0).byte() == 0);
+  CHECK(editor.cursor(1).byte() == 0);
+}
+
+TEST_CASE("a streaming paste keeps its originating view slot") {
+  const std::string dir =
+      otter::test::fresh_temp_dir("otter_paste_slot_affinity");
+  Document doc;
+  doc.insert(0, "head\n");
+  Editor editor(doc);
+  REQUIRE(editor.open_history(dir, otter::history::sha256_hex("head\n")));
+  const std::string big(2u << 20, 'p');
+  doc.insert(5, big);
+  editor.on_click(5, false);
+  CHECK(editor.select_range(5, 5 + big.size()));
+  CHECK(editor.delete_selection()); // streamed cut -> register holds a ref
+  editor.wait_pending_edits();
+
+  // A second view starts at 0; the paste starts from view 0.
+  editor.create_view();
+  REQUIRE(editor.select_range(0, 0));
+  editor.set_active_view(0);
+  REQUIRE(editor.paste_unnamed());
+  CHECK(editor.paste_active());
+
+  // Focus moves to the other pane of the same buffer mid-paste.
+  editor.set_active_view(1);
+  while (editor.paste_active())
+    editor.advance_paste();
+
+  // The bytes and caret landed in the ORIGINATING view; the focused slot
+  // never absorbed the stream.
+  CHECK(editor.cursor(0).byte() > 0);
+  CHECK(editor.cursor(1).byte() == 0);
+  CHECK(editor.document().byte_length() == 5 + big.size());
+}

@@ -8328,7 +8328,12 @@ TEST_CASE("select mode feeds multi-cursor edits") {
   push_alt_x();
   otter::sdl::push_text_input("search_select_all");
   otter::sdl::push_key(Key::enter);
-  otter::sdl::push_ctrl_key('w'); // base cut_selection on every selection
+  // C-w is vim's window prefix in normal mode now, so the multi-selection
+  // cut goes through its command directly (the base C-w chord still cuts in
+  // insert/visual states).
+  push_alt_x();
+  otter::sdl::push_text_input("cut_selection");
+  otter::sdl::push_key(Key::enter);
   push_save();
   push_quit_cmd();
   REQUIRE(app.run() == 0);

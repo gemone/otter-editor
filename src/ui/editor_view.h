@@ -1,7 +1,9 @@
 // The editor body: gutter, current-line band, wrapped visual rows, text,
-// selection backgrounds, IME preedit and carets. A widget over state it does
-// not own: Document/Editor/Viewport stay in App, so the body can be rendered
-// from a rect without taking over the application shell.
+// selection backgrounds, IME preedit and carets. The body borrows the
+// active tab's Document/Editor but OWNS its viewport (line cache, scroll
+// mirror, visible-row geometry), so a second body can hold an independent
+// view over the same buffer. Change fan-out to more than one body and the
+// rest of the pane wiring remain stage-16 work.
 //
 // Vertical scrolling is a visual-row concern now: Display_map owns the
 // anchor, the view mirrors it onto Viewport::first_line so the rest of the
@@ -105,7 +107,7 @@ public:
   std::uint32_t tab_width() const { return tab_width_; }
 
   Editor_view(const document::Document &doc, const editor::Editor &editor,
-              editor::Viewport &viewport);
+              std::size_t view_slot = 0);
 
   // Rebind the body to another tab's buffer: the pointers move and every
   // per-buffer cache (wrap, caret geometry, drag state) resets, the same
@@ -114,7 +116,16 @@ public:
   // last shown; a replaced buffer passes a fresh one). Padding and wrap
   // rules are view configuration and survive.
   void attach(const document::Document &doc, const editor::Editor &editor,
-              editor::Viewport &viewport, editor::Visual_row scroll = {});
+              std::size_t view_slot, editor::Visual_row scroll = {});
+
+  // True when this view is already attached to exactly this (doc, editor,
+  // slot). Safe as an "already bound" skip key because every Tab owns its
+  // own Document/Editor pair — a shared buffer is the SAME Tab* in several
+  // panes, so pointer equality identifies the buffer view.
+  bool is_bound_to(const document::Document &doc, const editor::Editor &editor,
+                   std::size_t view_slot) const {
+    return doc_ == &doc && editor_ == &editor && view_slot_ == view_slot;
+  }
 
   Widget_kind kind() const override { return Widget_kind::editor; }
   void render(render::Backend &backend, const Rect &rect,
@@ -162,8 +173,12 @@ public:
   void on_document_change(const document::Change &change); // wrap cache only
   // The top row shown now: what a tab switch hands back to attach().
   editor::Visual_row scroll_anchor() const { return display_.anchor(); }
+  // Mirror an anchor onto this body (ViewportGroup synchronized scrolling).
+  void set_scroll_anchor(editor::Visual_row anchor);
 
   void set_frame(Frame frame) { frame_ = frame; }
+  // This body's line cache (the App reads first_line/line_text through it).
+  editor::Viewport &viewport() { return viewport_; }
   // Primary caret bar after the last render; nullopt when not drawn
   // (scrolled out of view, or an echo line owns the keyboard).
   const std::optional<Rect> &caret_rect() const { return caret_rect_; }
@@ -251,7 +266,16 @@ private:
   // and are dropped there).
   const document::Document *doc_ = nullptr;
   const editor::Editor *editor_ = nullptr;
-  editor::Viewport *viewport_ = nullptr;
+  // The body OWNS its viewport (stage-16 foundation): the line-text cache,
+  // the first_line mirror and the visible-row geometry are per-view state,
+  // not per-buffer. Declared before display_ (the map borrows it). mutable:
+  // const row queries fill the lazy line cache, exactly like the old
+  // pointer member allowed through a const Editor_view.
+  mutable editor::Viewport viewport_;
+  // Which of the editor's per-view cursor slots this body paints. The
+  // stage-16 pane model gives every pane its own slot; the single body
+  // uses slot 0.
+  std::size_t view_slot_ = 0;
   editor::Display_map display_;                  // owns the anchor + wrap cache
   std::vector<editor::Visual_row> rows_scratch_; // reused per frame
 

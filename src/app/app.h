@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -192,10 +193,10 @@ struct Throttle {
 enum class Tab_origin { startup, user_open, user_new, refill, restore };
 
 class App {
+  struct Editor_pane; // pane record, defined with the view state below
   static const otter::log::Logger log_;
 
 public:
-
   // Implementation state aggregates live in app/app_state.h (split out
   // of this header); the aliases preserve every App:: spelling.
   using Tree_watch_diff = detail::Tree_watch_diff;
@@ -295,8 +296,14 @@ public:
   // Every tab keeps its own cursor, scroll, selection, undo journal and
   // view state; switching rebinds the shared surfaces (editor body, syntax
   // parse, LSP panels) to the new active buffer in O(1).
-  std::size_t tab_count() const { return tabs_.size(); }
-  std::size_t active_tab_index() const { return active_tab_; }
+  std::size_t tab_count() const {
+    Editor_pane *pane = focused_editor_pane();
+    return pane != nullptr ? pane->tabs.size() : tabs_.size();
+  }
+  std::size_t active_tab_index() const {
+    Editor_pane *pane = focused_editor_pane();
+    return pane != nullptr ? pane->active_tab : 0;
+  }
   // The tab holding `path`, or null. Compared by file identity, so a
   // relative path, a symlink or an 8.3 alias still finds the tab.
   Tab *find_tab_by_path(const std::string &path) const;
@@ -359,6 +366,9 @@ public:
   // bar's click geometry can never disagree about a label, and tests read
   // the final labels straight off it.
   std::vector<ui::Tab_bar_item> tab_bar_items() const;
+  // The same strip data for one pane's own tab list (each split pane draws
+  // its own bar).
+  std::vector<ui::Tab_bar_item> tab_bar_items(const Editor_pane &pane) const;
   // The tab bar (stage 14 F3). A tab's title is the basename of its session
   // path, "Untitled" when there is none (no Untitled-N numbering: the strip
   // order IS the identity). tab_status_text is the status bar's passive
@@ -426,10 +436,36 @@ public:
   // Text state (status display and tests read through these).
   document::Document &document() { return tab().doc; }
   editor::Editor &editor() { return tab().editor; }
-  editor::Viewport &viewport() { return tab().viewport; }
-  // The editor body content; tests and the shell query its scrollbar hit test
-  // and geometry. It owns no document state of its own.
+  // The active editor view's line cache (out-of-line: app.h must not pull
+  // ui/editor_view.h).
+  editor::Viewport &viewport();
+  // The PRIMARY editor body (the pane that anchors the shell; with splits
+  // the focused pane's body is active_editor_view()/editor_panel_at()).
+  // Tests and the shell query its scrollbar hit test and geometry. It owns
+  // no document state of its own.
   ui::Editor_view &editor_panel() { return *editor_view_; }
+  // Apply a view configuration change to EVERY pane's view: the Lua knobs
+  // and the toggle commands address the same set, so the two entry paths
+  // cannot drift (new panes inherit the primary body's config at creation).
+  void for_each_pane_view(const std::function<void(ui::Editor_view &)> &fn);
+  // How many editor panes the split view currently shows (test seam).
+  std::size_t editor_pane_count() const { return editor_panes_.size(); }
+  // One pane's body by registration order (test seam / future Lua).
+  ui::Editor_view &editor_panel_at(std::size_t index) {
+    return *editor_panes_.at(index)->view;
+  }
+  // Total parked per-pane scroll anchors across all panes (test seam): the
+  // per-tab maps must shed entries when their tab dies — ids are never
+  // reused, so residue here grows without bound.
+  std::size_t parked_anchor_count() const;
+  // Move a tab between panes (the drag-and-drop model): `index` is
+  // pane-relative in the FOCUSED pane; `at` is the destination insertion
+  // index (clamped). Moving into the same pane reorders it.
+  // Drag-to-edge split: split the focused pane and move `tab` into the new
+  // pane (public for the drag tests; the drop path calls it after arming).
+  void split_with_tab(Tab *tab, ui::Split_direction direction, bool new_first);
+  bool move_tab_to_pane(std::size_t index, std::string_view target_pane,
+                        std::size_t at);
   // The file sidebar's model (the content widget is a view over it). Tests and
   // the future Lua binding re-root it; set_root reads the top level
   // immediately and a missing/unreadable path leaves the tree empty.
@@ -603,9 +639,6 @@ public:
   void start_replace_all(std::string replacement);
   void service_replace_all();
   void cancel_replace_all();
-  // The first visible line the current highlights were computed for: the
-  // viewport-window scan refreshes when scrolling moves it.
-  std::size_t search_highlight_first_line_ = static_cast<std::size_t>(-1);
   void service_search_nav();
   void cancel_search_nav();
   // Match highlights repaint when new results land or the query changes.
@@ -1143,7 +1176,6 @@ public:
   void set_popup_exit_guard(bool guard) { popup_dismissing_ = guard; }
 
 private:
-
   void handle_event(const sdl::Event &event);
   // Queues a mergeable hook (ruling 4: no arguments, at most once per
   // frame — the engine's tick fires the queued set). Null-safe: a
@@ -1442,6 +1474,13 @@ private:
   // The outgoing tab keeps its scroll anchor, and leaving it ends its
   // typing run (a switch is an explicit action, like a click or an undo).
   void park_active_tab();
+  // The shared tab-destruction tail: watcher + reopen entry (gated), the
+  // buffer-identity close, the syntax window cache, the parked scroll
+  // anchors (tab ids are never reused), the live parse when this tab owned
+  // it, and the registry erase. Every path that destroys a Tab funnels
+  // through here so a future per-tab resource cannot be missed in one copy.
+  void destroy_tab_entry(Tab &tab, bool record_recently_closed,
+                         bool close_live_parse, bool remove_registry);
   // Make tab `index` active: the active-tab surfaces drop and rebind to
   // tab(), then a latched external change resolves, then a latched LSP
   // response promotes (judged post-resolve, so a watcher reload wins over
@@ -1509,12 +1548,16 @@ private:
   // the lsp/script close side, the erase and the neighbour activation.
   // Guards stay in close_tab, so both the direct seam and the confirmed
   // close (which re-validated its own guards at card time) share one body.
-  bool teardown_tab(std::size_t index);
+  bool teardown_tab(std::uint64_t tab_id);
   // A close cannot touch this tab yet: the ACTIVE tab adds its streaming
   // edit (a paste or replay drives the shared surfaces) to a background
   // tab's cut job or save. The refusal notice is the caller's (all the
   // close paths say the same thing, other guards say different things).
   bool close_blocked(std::size_t index) const;
+  // Id-based variant for answers that outlive focus (the close card's
+  // Don't save): the streaming gate applies only when the FOCUSED pane
+  // shows the tab; a background pane's copy has no stream to drain.
+  bool close_blocked_by_id(std::uint64_t tab_id) const;
   // The active editor streams an edit (a progressive paste, a history
   // replay, or the input queued behind one): leaving the buffer would
   // replay its queued keys into the next one, so the open family refuses.
@@ -1534,6 +1577,10 @@ private:
   // index in — one index_of_tab walk per action, no second lookup on the
   // retry path. False = do not start_save; refusals post their own notice.
   bool activate_for_save(std::size_t index);
+  // The same validation keyed by tab id: the owner pane is resolved from
+  // the id and focused before its tab activates (a card answered after the
+  // focus moved must not activate a tab of the WRONG pane).
+  bool activate_for_save_by_id(std::uint64_t tab_id);
   // The last tab's teardown and tab_new share one shape: a fresh untitled
   // tab takes over and every surface rebinds to it.
   void open_fresh_tab(Tab_origin origin);
@@ -1925,26 +1972,34 @@ private:
   // constructor on; the list never empties (closing the last tab opens a
   // fresh untitled one).
   std::vector<std::unique_ptr<Tab>> tabs_;
-  std::size_t active_tab_ = 0;
   // The tab strip's layout: computed on demand — draw() and the press
-  // handler each rebuild it from tabs_ right before they use it, so no
-  // member holds frame-to-event geometry that a resize or a close landing
-  // between draw and press could make stale (a stale positional index would
-  // name a different tab). The items half is public (see its own comment).
-  ui::Tab_bar_geometry tab_bar_geometry() const;
+  // handler each rebuild it from the pane's tabs right before they use it,
+  // so no member holds frame-to-event geometry that a resize or a close
+  // landing between draw and press could make stale (a stale positional
+  // index would name a different tab). The items half is public (see its
+  // own comment).
   // The editor panel rect minus the tab strip: the one rect the body draws
   // and maps bytes in, so render and update_metrics cannot drift.
-  ui::Rect editor_body_rect() const;
   // Closed FILE tabs in the watch_key form (load_file accepts it directly).
   // RecencyLog keeps the oldest entry first, the newest at the back, and
   // its dedupe is GLOBAL: any re-close moves the path to the newest slot,
   // so reopen never sees a duplicate path. Capped at 10; session-scoped
   // (no persistence); untitled never recorded.
   history::RecencyLog<std::string> recently_closed_{10};
-  // The active tab. The list never empties once the constructor has run,
-  // so this is only unsafe before the first tab exists.
-  Tab &tab() { return *tabs_[active_tab_]; }
-  const Tab &tab() const { return *tabs_[active_tab_]; }
+  // The FOCUSED pane's active tab. Before the first pane exists (the
+  // constructor's initial buffer) the registry's first tab stands in.
+  Tab &tab() {
+    Editor_pane *pane = focused_editor_pane();
+    if (pane != nullptr && pane->tab() != nullptr)
+      return *pane->tab();
+    return *tabs_.front();
+  }
+  const Tab &tab() const {
+    Editor_pane *pane = focused_editor_pane();
+    if (pane != nullptr && pane->tab() != nullptr)
+      return *pane->tab();
+    return *tabs_.front();
+  }
   // The sidebar model. Declared BEFORE the panel registry: the registered
   // file tree panel borrows it, so the panel (destroyed with focus_manager_
   // first) never outlives the tree.
@@ -1971,6 +2026,154 @@ private:
   std::vector<std::unique_ptr<ui::Panel>> panel_graveyard_;
   // The graveyard's only drain; see panel_graveyard_ for the invariant.
   void reap_dead_panels();
+  // -- editor panes (C-w s / C-w v split view) ------------------------------
+  // One visible editor body. The Panel owns the widget; the pane record is
+  // App's routing handle (focus -> tab, focus -> view slot, per-tab scroll).
+  struct Editor_pane {
+    std::string id;                 // panel id ("editor", "editor-2", ...)
+    ui::Panel *container = nullptr; // owned by focus_manager_
+    ui::Editor_view *view = nullptr;
+    editor::Editor::View_id view_slot = 0; // slot in the shown buffer
+    // Stable pane number for per-pane caches (the syntax window cache keys
+    // on (pane_no, tab id): two panes of one buffer scroll independently
+    // and must not thrash one entry).
+    std::uint64_t pane_no = 0;
+    // This pane's tab list (stage 16: every pane owns one). A Tab* names a
+    // buffer in the global registry; the same buffer may appear in several
+    // panes, each with its own active entry.
+    std::vector<Tab *> tabs;
+    std::size_t active_tab = 0;
+    // The pane's saved anchor per tab (a split that survives switches).
+    std::unordered_map<std::uint64_t, editor::Visual_row> scroll_by_tab;
+    // First painted line of the current search-highlight ranges; the draw
+    // pass marks the highlights dirty when a pane scrolls away from it.
+    std::size_t search_highlight_first_line = static_cast<std::size_t>(-1);
+    Tab *tab() const { return tabs.empty() ? nullptr : tabs[active_tab]; }
+  };
+  std::vector<std::unique_ptr<Editor_pane>> editor_panes_;
+  // The pane that owns the keyboard/last had it (focus may sit on a
+  // non-editor panel; editor commands then still target this pane).
+  Editor_pane *focused_pane_ = nullptr;
+  // The pane that received the current pointer gesture (drag/press mapping
+  // must not follow the pointer into a different pane).
+  Editor_pane *mouse_pane_ = nullptr;
+  // The body a scrollbar gesture started on (drag/release must stay there).
+  ui::Editor_view *scrollbar_view_ = nullptr;
+  // Split-created ids are never reused: "editor-2", "editor-3", ...
+  std::uint32_t next_editor_pane_serial_ = 2;
+  // Stable pane numbers for the per-pane syntax cache.
+  std::uint64_t next_pane_no_ = 0;
+  // Editor view slots: closed panes return their id to the free list, so
+  // per-tab slot entries stay bounded by the pane cap instead of growing
+  // with every split/close cycle. A reused id starts as a tombstone and
+  // refills from the split parent (copy_view_state) or slot 0 (ensure_view).
+  editor::Editor::View_id next_view_slot_ = 1;
+  std::vector<editor::Editor::View_id> free_view_slots_;
+
+  Editor_pane *pane_for_panel(ui::Panel *panel) const;
+  Editor_pane *pane_at(float x, float y) const;
+  // The pane tab index naming `tab_id` in the focused pane (or any pane when
+  // the focused one does not hold it).
+  std::optional<std::size_t> pane_index_of_tab(std::uint64_t tab_id) const;
+  // The pane currently listing `tab_id` (id-based: card answers and async
+  // completions outlive focus moves, and a pane-relative index only
+  // addresses the focused pane's list).
+  Editor_pane *pane_for_tab(std::uint64_t tab_id) const;
+  Editor_pane *focused_editor_pane() const;
+  Editor_pane &primary_pane() const;
+  ui::Editor_view &active_editor_view();
+  // Rebind every pane to `tab()` (attach + view-slot ensure).
+  void rebind_editor_panes(bool force = false);
+  // Save every pane's anchor under the outgoing tab's id.
+  void park_editor_panes();
+  // Focus moved: remember the pane and make its view slot the editor's
+  // active one (commands and text input target it), moving the single live
+  // syntax parse when the pane shows another buffer.
+  void sync_editor_focus();
+  // The slot-only half: used by the tab rebind, which owns the one syntax
+  // reopen itself (calling the full sync there would parse twice).
+  void sync_focused_pane_slot();
+  void split_editor_pane(ui::Split_direction direction, bool new_first = false);
+  // Closed panes return their view slot to the free list (bounds the
+  // per-tab slot arena); fresh panes take the next unused id.
+  editor::Editor::View_id allocate_pane_view_slot();
+  // Drop every pane's cached syntax spans for `tab_id` (the per-pane cache
+  // keys on (pane_no, tab id)).
+  void invalidate_syntax_cache(std::uint64_t tab_id);
+  // Tab drag state: armed on a strip press, dragging after the motion
+  // threshold, resolved on release (reorder / cross-pane move / edge split).
+  struct Tab_drag {
+    bool armed = false;
+    bool dragging = false;
+    std::uint64_t tab_id = 0;
+    float press_x = 0.0f;
+    float press_y = 0.0f;
+    // The pane whose strip armed the drag: release and preview resolve the
+    // SOURCE from this id, not from wherever keyboard focus sits mid-drag.
+    std::string pane_id;
+  };
+  Tab_drag tab_drag_;
+  // ViewportGroup (optional): mirror the focused pane's scroll anchor onto
+  // every other visible pane showing the SAME buffer.
+  bool viewport_sync_ = false;
+  // True while draw() runs: render-phase Lua (tabbar.render, visible rules)
+  // must not close panes/tabs — the draw loops hold raw pane/tab pointers.
+  // Closes funnel through close_focused_editor_pane/teardown_tab, which
+  // refuse while this latch is set.
+  bool render_phase_ = false;
+  void sync_viewport_group();
+  void after_view_scroll() {
+    if (viewport_sync_)
+      sync_viewport_group();
+  }
+  // Where a live tab drag would land (reorder / move / edge split) and the
+  // region to preview while the pointer is over it.
+  struct Tab_drop_target {
+    enum class Kind {
+      none,
+      reorder,
+      move,
+      split_left,
+      split_right,
+      split_up,
+      split_down
+    };
+    Kind kind = Kind::none;
+    Editor_pane *pane = nullptr;
+    ui::Rect preview;
+    std::size_t index = 0; // reorder insertion (original list)
+  };
+  Tab_drop_target tab_drop_target_at(float x, float y) const;
+  void draw_tab_drop_preview(render::Backend &backend);
+  void drop_tab_drag(float x, float y);
+  // Register an extra editor pane for session restore (no layout placement —
+  // the restored layout tree names it). `slot` is the pane's view slot.
+  Editor_pane *create_editor_pane(const std::string &id,
+                                  editor::Editor::View_id slot);
+  // Shared construction tail: view + primary-body config + panel + record.
+  // Returns nullptr when panel registration fails; the caller rolls back its
+  // own split/seed bookkeeping (layout leaf, view slot).
+  Editor_pane *build_editor_pane(const std::string &id,
+                                 editor::Editor::View_id slot,
+                                 document::Document &doc,
+                                 editor::Editor &editor);
+  // Copy the primary body's five view configuration knobs onto a new pane's
+  // view (single source, so split- and restore-created panes cannot drift).
+  void clone_view_config(ui::Editor_view &dst);
+  // An emptied pane either refills (primary / last pane) or closes. Both
+  // drag-out paths and teardown route through this seam so the primary is
+  // never left without a tab.
+  void refill_or_close_emptied_pane(Editor_pane &pane);
+  void close_focused_editor_pane();
+  void focus_next_editor_pane();
+  enum class Pane_focus_dir { left, right, up, down };
+  // Spatial focus: the nearest pane whose centre lies in `dir` from the
+  // focused pane's centre (cross-axis distance weighted, so a pane straight
+  // left beats a closer diagonal one).
+  void focus_editor_pane_dir(Pane_focus_dir dir);
+  ui::Rect editor_body_rect(const Editor_pane &pane) const;
+  ui::Tab_bar_geometry tab_bar_geometry(const Editor_pane &pane) const;
+
   ui::Panel *editor_container_ = nullptr;
   ui::Panel *file_tree_container_ = nullptr;
   ui::Panel *output_container_ = nullptr;
@@ -1984,6 +2187,32 @@ private:
   // undo an explicit hide.
   bool output_auto_shown_ = false;
   syntax::Syntax_engine syntax_;
+  // The tab whose buffer the single live syntax parse currently belongs to;
+  // focus moves between panes with different buffers park/reopen through it.
+  Tab *syntax_tab_ = nullptr;
+  // Per-buffer memo of the visible window's syntax spans (theme-independent,
+  // so the per-frame style pass can reuse them without touching the engine).
+  struct Syntax_cache_key {
+    std::uint64_t pane_no;
+    std::uint64_t tab_id;
+    bool operator==(const Syntax_cache_key &) const = default;
+  };
+  struct Syntax_cache_key_hash {
+    std::size_t operator()(const Syntax_cache_key &k) const noexcept {
+      return static_cast<std::size_t>(k.pane_no * 0x9E3779B97F4A7C15ull ^
+                                      k.tab_id);
+    }
+  };
+  struct Syntax_window_cache {
+    std::uint64_t revision = 0;
+    std::size_t first_byte = 0;
+    std::size_t last_byte = 0;
+    std::size_t visible_rows = 0;
+    std::vector<syntax::Span> spans;
+  };
+  std::unordered_map<Syntax_cache_key, Syntax_window_cache,
+                     Syntax_cache_key_hash>
+      syntax_cache_;
   // Language servers: opened documents are synced on every edit and the
   // main loop polls for diagnostics.
   lsp::LspManager lsp_;
@@ -2186,8 +2415,8 @@ private:
   // (forward=true) in full; false leaves the command to the tab history.
   bool consume_rename_txn(bool forward);
   void jump_to_lsp_location(const std::string &request_uri,
-                            const std::string &target_uri,
-                            lsp::Position start, lsp::Position end);
+                            const std::string &target_uri, lsp::Position start,
+                            lsp::Position end);
   void lsp_request_hover();
   // K: show the diagnostic covering the caret (or the cursor line), and
   // fall back to hover when the line is clean.

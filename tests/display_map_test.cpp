@@ -412,3 +412,40 @@ TEST_CASE("expand_whitespace: listchars markers") {
   CHECK(expand_whitespace("a  ", true, 0, 4, trail_only).text ==
         "a\xC2\xB7\xC2\xB7");
 }
+
+TEST_CASE("two viewports over one document scroll independently") {
+  Document doc;
+  doc.set_text("a\nb\nc\nd\ne\nf\ng\nh\n");
+  otter::editor::Viewport first(doc);
+  otter::editor::Viewport second(doc);
+  first.set_geometry(3);
+  second.set_geometry(2);
+  CHECK(first.first_line() == 0);
+  CHECK(second.first_line() == 0);
+
+  first.set_first_line(4);
+  CHECK(first.first_line() == 4);
+  CHECK(second.first_line() == 0); // the other window never moved
+
+  second.ensure_cursor_visible(7);
+  CHECK(second.first_line() == 6); // 7 - (2 - 1)
+  CHECK(first.first_line() == 4);
+  CHECK(first.line_text(1) == "b");
+  CHECK(second.line_text(1) == "b");
+}
+
+TEST_CASE("viewport rebind drops the old document's cache") {
+  Document old_doc;
+  old_doc.set_text("old-a\nold-b\n");
+  Document new_doc;
+  new_doc.set_text("new-a\nnew-b\nnew-c\n");
+
+  otter::editor::Viewport view(old_doc);
+  CHECK(view.line_text(0) == "old-a");
+  view.set_first_line(1);
+
+  view.rebind(new_doc);
+  CHECK(view.first_line() == 0);
+  CHECK(view.line_text(0) == "new-a");
+  CHECK(view.line_text(2) == "new-c");
+}

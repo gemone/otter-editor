@@ -202,9 +202,9 @@ public:
   // rows are refused exactly like select_ranges; the carets that would
   // have multiplied collapse before the call returns (only the primary
   // survives, at its range start). Returns false when nothing was edited.
-  bool replace_ranges(
-      const std::vector<std::pair<std::size_t, std::size_t>> &ranges,
-      std::string_view text, std::string_view tag);
+  bool
+  replace_ranges(const std::vector<std::pair<std::size_t, std::size_t>> &ranges,
+                 std::string_view text, std::string_view tag);
 
   // The word run around a byte as text (the double-click classifier decides
   // boundaries; rename prefills from it). Empty on a separator byte.
@@ -439,11 +439,50 @@ public:
 
   document::Document &document() { return doc_; }
   const document::Document &document() const { return doc_; }
-  // The primary caret (index 0).
-  const Cursor &cursor() const { return selections_.front().caret; }
-  // Every selection, primary first.
-  std::span<const Selection> selections() const { return selections_; }
-  std::size_t cursor_count() const { return selections_.size(); }
+  // The primary caret of the ACTIVE view (index 0).
+  const Cursor &cursor() const { return active_selections().front().caret; }
+  // Every selection of the active view, primary first.
+  std::span<const Selection> selections() const { return active_selections(); }
+  std::size_t cursor_count() const { return active_selections().size(); }
+
+  // -- per-view cursor state (stage-16 foundation) -------------------------
+  // A view is one pane's viewport. Each owns its caret/selection set; the
+  // buffer-level engine (journal, registers, pending jobs) is shared and
+  // always operates on the ACTIVE view. Slot 0 is the default/single-pane
+  // view. Slot ids are STABLE: destroy_view leaves a tombstone (its entry
+  // stays, emptied) so later ids never shift onto other live panes, and
+  // ensure_view refills a tombstone when a new pane reuses the id.
+  using View_id = std::size_t;
+  std::size_t view_count() const { return views_.size(); }
+  // A new view inherits the active view's selections (a split starts at
+  // the current caret) and becomes active.
+  View_id create_view();
+  // Make sure slot `id` exists (a pane showing this tab for the first time,
+  // or refilling a tombstone a closed pane left): a missing or tombstoned
+  // slot is filled from slot 0. Does NOT change the active slot.
+  void ensure_view(View_id id);
+  // Copy one slot's state onto another (a split whose pane reuses a slot
+  // id must not resurrect the dead pane's caret). `to` is created if
+  // missing; `from` must exist.
+  void copy_view_state(View_id from, View_id to);
+  // Slot 0 cannot be destroyed (every buffer keeps a home view); destroying
+  // the active slot falls back to slot 0 and leaves a tombstone — later ids
+  // never shift.
+  bool destroy_view(View_id id);
+  // Out-of-range ids are ignored (the active view stays).
+  void set_active_view(View_id id);
+  View_id active_view() const { return active_view_; }
+  // Read-only selections of another slot; empty for an unknown id (the
+  // renderer's non-focused panes read their own slot through this).
+  std::span<const Selection> selections(View_id id) const;
+  // Caret of another slot; the byte-0 default for an unknown/stale id
+  // (matching the empty selections set, never another view's caret).
+  const Cursor &cursor(View_id id) const;
+  // Shift every INACTIVE view's carets/anchors across one document change
+  // (stage 16 §6.2: a second pane showing the same buffer keeps its cursor
+  // coherent while another pane edits). The active slot is already updated
+  // by the edit path; this never touches it.
+  void adjust_inactive_views(const document::Change &change);
 
   // Display snapshot (cursor line/col, line count and cursor count;
   // 1-based rendering is the caller's job).
@@ -465,8 +504,20 @@ private:
     std::size_t caret = 0;
   };
 
-  Selection &primary() { return selections_.front(); }
-  const Selection &primary() const { return selections_.front(); }
+  // One view's caret/selection set. Pixels, wrap and line caches live in
+  // the UI view (Editor_view/Display_map); this table holds the part the
+  // editing engine owns.
+  struct View_state {
+    std::vector<Selection> selections{Selection{}};
+  };
+  std::vector<Selection> &active_selections() {
+    return views_[active_view_].selections;
+  }
+  const std::vector<Selection> &active_selections() const {
+    return views_[active_view_].selections;
+  }
+  Selection &primary() { return active_selections().front(); }
+  const Selection &primary() const { return active_selections().front(); }
 
   // Install an opened journal and replay it to its head state.
   history::Result<void>
@@ -529,8 +580,26 @@ private:
   void close_group(bool boundary = true);
 
   document::Document &doc_;
-  // Primary first; never empty.
-  std::vector<Selection> selections_{Selection{}};
+  // One selection set per view; active_view_ is the slot commands and
+  // edits act on. At least slot 0, and every entry stays non-empty.
+  std::vector<View_state> views_{View_state{}};
+  View_id active_view_ = 0;
+  // A progressive paste or history replay writes THIS view. Focus may move
+  // to another pane of the same buffer while the job streams; the guards
+  // switch active_view_ for the duration of each advance/finish and restore
+  // the focused slot afterwards.
+  std::optional<View_id> stream_view_;
+  struct Stream_view_guard {
+    Editor &editor;
+    View_id saved;
+    explicit Stream_view_guard(Editor &e) : editor(e), saved(e.active_view_) {
+      if (e.stream_view_)
+        e.active_view_ = *e.stream_view_;
+    }
+    ~Stream_view_guard() { editor.active_view_ = saved; }
+    Stream_view_guard(const Stream_view_guard &) = delete;
+    Stream_view_guard &operator=(const Stream_view_guard &) = delete;
+  };
   // Vim-shaped register set: unnamed, "0, "1-"9, "- (session state).
   std::array<Register, 12> registers_;
   // Register writers (the apply_edits "delete" hook calls the second

@@ -133,7 +133,8 @@ TEST_CASE("the emitted active-tab index survives untitled tabs left of the "
     otter::test::hide_files_panel(app);
     app.restore_session();
     // Raw index 2 would activate c; the emitted index (1) reactivates b.
-    CHECK(app.tab_count() == 3);
+    // v3 preserves the saved untitled row: a, untitled, b, c.
+    CHECK(app.tab_count() == 4);
     CHECK(app.session_path() == b);
   }
 }
@@ -251,7 +252,7 @@ TEST_CASE("a session file of another version starts fresh") {
   // Rewind the version: no v1 writer ever shipped, so a v1 file can only
   // be hand-made or a future-writer bug — parse refuses it whole.
   std::string bytes = read_file(file);
-  const std::string gate = "\"version\": 2";
+  const std::string gate = "\"version\": 3";
   const std::size_t at = bytes.find(gate);
   REQUIRE(at != std::string::npos);
   bytes.replace(at, gate.size(), "\"version\": 1");
@@ -609,5 +610,139 @@ TEST_CASE("otter.session round-trips from Lua") {
     CHECK(lua_bool(view, "return otter.session.clear()"));
     CHECK_FALSE(std::filesystem::exists(app.session_file_path()));
     CHECK_FALSE(lua_bool(view, "return otter.session.restore()"));
+  }
+}
+
+TEST_CASE("v3 restores panes, per-pane tabs and a shared buffer") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_panes_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  const std::string b = write_in(root, "b.txt", "beta\n");
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    otter::test::run_command(app, "window_split_right");
+    REQUIRE(app.load_file(b));                    // right pane: [a, b]
+    otter::test::run_command(app, "window_next"); // left pane
+    REQUIRE(app.load_file(b));                    // second view of b: [a, b]
+    CHECK(app.editor_pane_count() == 2);
+    CHECK(app.tab_count() == 2);
+    CHECK(app.save_session());
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    CHECK(app.restore_session() >= 2);
+    CHECK(app.editor_pane_count() == 2);
+    // Focus was saved on the left pane (active b).
+    CHECK(app.tab_count() == 2);
+    CHECK(app.session_path() == b);
+    const auto *shared = &app.document();
+    otter::test::run_command(app, "window_next"); // right pane
+    CHECK(app.tab_count() == 2);
+    CHECK(app.session_path() == b);
+    // The same Buffer path in both panes restores as one shared Document.
+    CHECK(&app.document() == shared);
+  }
+}
+
+TEST_CASE("an invalid v3 layout degrades to a single-pane restore") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_degrade_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  std::string bbody;
+  for (int i = 0; i < 30; ++i)
+    bbody += "beta " + std::to_string(i) + "\n";
+  const std::string b = write_in(root, "b.txt", bbody.c_str());
+  const std::string session_file = [&] {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    otter::test::run_command(app, "window_split_right");
+    REQUIRE(app.load_file(b));
+    app.editor_panel_at(1).scroll_rows(3); // saved scroll for the b row
+    REQUIRE(app.save_session());
+    return app.session_file_path();
+  }();
+  {
+    // Rewrite the layout tree to name a pane the file never lists: the
+    // restore must not leave invisible leftover panes.
+    std::ifstream in(session_file);
+    REQUIRE(in);
+    std::string body((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    // The first "editor-2" after the "layout" key is the layout's leaf;
+    // renaming it breaks the tree, while focused_pane stays intact.
+    const auto layout_at = body.find("\"layout\"");
+    REQUIRE(layout_at != std::string::npos);
+    const std::string needle = "\"editor-2\"";
+    const auto at = body.find(needle, layout_at);
+    REQUIRE(at != std::string::npos);
+    body.replace(at, needle.size(), "\"editor-9\"");
+    std::ofstream out(session_file, std::ios::binary | std::ios::trunc);
+    REQUIRE(out);
+    out << body;
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    // Every tab row still restores, into the primary pane.
+    CHECK(app.restore_session() >= 2);
+    CHECK(app.editor_pane_count() == 1);
+    CHECK(app.tab_count() >= 2);
+    CHECK(app.session_path() == b);
+    // The degraded rows keep their saved view state (D5): b lands in the
+    // primary pane at its saved scroll, not at byte 0.
+    CHECK(app.editor_panel_at(0).first_line() == 3);
+  }
+}
+
+TEST_CASE("a deeply nested session layout degrades instead of overflowing") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_deep_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  const std::string session_file = [&] {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.save_session());
+    return app.session_file_path();
+  }();
+  {
+    // Rewrite the layout tree into a 100-deep split chain: parse_layout
+    // must cap its recursion instead of overflowing the stack, and the
+    // restore must degrade to the single-pane layout.
+    std::ifstream in(session_file);
+    REQUIRE(in);
+    std::string body((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    const auto layout_at = body.find("\"layout\"");
+    REQUIRE(layout_at != std::string::npos);
+    const std::string open_item =
+        "{\"type\":\"split\",\"dir\":\"row\",\"weight\":0.5,\"children\":[";
+    const std::string close_item =
+        ",{\"type\":\"leaf\",\"panel\":\"editor\",\"weight\":0.5}]}";
+    std::string chain;
+    std::string closers;
+    for (int i = 0; i < 100; ++i) {
+      chain += open_item;
+      closers = close_item + closers;
+    }
+    body = body.substr(0, layout_at + 9) + chain + body.substr(layout_at + 9);
+    const auto panes_at = body.find("\"panes\"", layout_at);
+    REQUIRE(panes_at != std::string::npos);
+    const auto comma_at = body.rfind(',', panes_at);
+    REQUIRE(comma_at != std::string::npos);
+    body.insert(comma_at, closers);
+    std::ofstream out(session_file, std::ios::binary | std::ios::trunc);
+    REQUIRE(out);
+    out << body;
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    CHECK(app.restore_session() >= 1);
+    CHECK(app.editor_pane_count() == 1);
   }
 }

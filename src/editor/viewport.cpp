@@ -8,8 +8,13 @@ namespace {
 constexpr std::size_t kWindow = 128; // cached lines around the viewport
 }
 
-Viewport::Viewport(const document::Document &doc) : doc_(doc) {
+Viewport::Viewport(const document::Document &doc) : doc_(&doc) {
   entries_.resize(kWindow);
+}
+
+void Viewport::rebind(const document::Document &doc) {
+  doc_ = &doc;
+  drop_all();
 }
 
 void Viewport::reset_window(std::size_t line) {
@@ -81,9 +86,9 @@ void Viewport::clamp_window_end() {
   // The window fits when its last row exists. Only a window running past
   // EOF needs the true total, and the failed line_exists scan has already
   // reached EOF, so line_count() is free.
-  if (doc_.line_exists(first_line_ + visible_rows_ - 1))
+  if (doc_->line_exists(first_line_ + visible_rows_ - 1))
     return;
-  const std::size_t total = doc_.line_count();
+  const std::size_t total = doc_->line_count();
   first_line_ = total >= visible_rows_ ? total - visible_rows_ : 0;
 }
 
@@ -126,21 +131,21 @@ Viewport::Entry &Viewport::fetch(std::size_t line) {
     const Entry &prev = entries_[index > 0 ? index - 1 : index];
     e.byte_start = index > 0 && prev.valid && prev.next_start != Entry::npos
                        ? prev.next_start
-                       : doc_.byte_offset_of_line(line);
+                       : doc_->byte_offset_of_line(line);
     // The next line's existence is known for free inside the line index;
     // only the incomplete frontier needs the (bounded) scan of line_exists.
     const bool has_next =
-        line + 1 < doc_.known_line_count() ||
-        (!doc_.line_index_complete() && doc_.line_exists(line + 1));
+        line + 1 < doc_->known_line_count() ||
+        (!doc_->line_index_complete() && doc_->line_exists(line + 1));
     const std::size_t next_start =
-        has_next ? doc_.byte_offset_of_line(line + 1) : doc_.byte_length();
+        has_next ? doc_->byte_offset_of_line(line + 1) : doc_->byte_length();
     e.next_start = has_next ? next_start : Entry::npos;
     // Slice a bounded prefix instead of materializing the whole line: the
     // end is the line's own end (the newline or EOF), never the next line.
     std::size_t line_end = next_start;
     if (has_next && line_end > e.byte_start)
       --line_end; // drop the '\n' (same end as Document::line_at)
-    e.text = doc_.text_in_range(
+    e.text = doc_->text_in_range(
         e.byte_start, std::min(line_end, e.byte_start + kLineTextCap));
     e.valid = true;
   }
@@ -156,7 +161,7 @@ std::size_t Viewport::line_offset(std::size_t line) {
 }
 
 bool Viewport::line_exists(std::size_t line) const {
-  return doc_.line_exists(line);
+  return doc_->line_exists(line);
 }
 
 } // namespace otter::editor

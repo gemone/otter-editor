@@ -82,7 +82,57 @@ void Layout_node::collapse_to_survivor() {
   if (children_.size() != 1)
     return;
   Layout_node survivor = std::move(children_.front());
+  // The survivor takes the SPLIT's place in the parent, so it inherits the
+  // split's weight — otherwise closing one pane would silently shrink the
+  // remaining one against its siblings.
+  survivor.weight_ = weight_;
   *this = std::move(survivor);
+}
+
+std::size_t Layout_node::depth() const {
+  if (is_leaf())
+    return 0;
+  std::size_t deepest = 0;
+  for (const Layout_node &child : children_)
+    deepest = std::max(deepest, child.depth());
+  return deepest + 1;
+}
+
+bool Layout_node::split_leaf(std::string_view panel_id, std::string new_id,
+                             Split_direction direction, bool new_first) {
+  const auto make_replacement = [&] {
+    Layout_node original = leaf(std::string(panel_id), 1.0f);
+    Layout_node fresh = leaf(new_id, 1.0f);
+    std::vector<Layout_node> children;
+    if (new_first) {
+      children.push_back(std::move(fresh));
+      children.push_back(std::move(original));
+    } else {
+      children.push_back(std::move(original));
+      children.push_back(std::move(fresh));
+    }
+    return split(direction, std::move(children));
+  };
+  if (is_leaf()) {
+    if (panel_id_ != panel_id)
+      return false;
+    Layout_node replacement = make_replacement();
+    replacement.weight_ = weight_;
+    *this = std::move(replacement);
+    return true;
+  }
+  for (Layout_node &child : children_) {
+    if (child.is_leaf() && child.panel_id_ == panel_id) {
+      Layout_node replacement = make_replacement();
+      replacement.weight_ = child.weight_;
+      child = std::move(replacement);
+      return true;
+    }
+    if (!child.is_leaf() &&
+        child.split_leaf(panel_id, new_id, direction, new_first))
+      return true;
+  }
+  return false;
 }
 
 bool Layout_node::remove_leaf(std::string_view panel_id) {

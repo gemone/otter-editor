@@ -359,3 +359,58 @@ TEST_CASE("seam_at reaches seams inside a nested split") {
   CHECK(hit.after_index == 1);
   CHECK(hit.before.h == 100.0f);
 }
+
+TEST_CASE("split_leaf grows a leaf into a two-pane split") {
+  Layout_node tree = Layout_node::split(
+      Split_direction::row, {leaf("files", 1.0f), leaf("editor", 3.0f)});
+  REQUIRE(tree.split_leaf("editor", "editor-2", Split_direction::row));
+
+  std::unordered_map<std::string, Rect> rects;
+  tree.compute_rects({0.0f, 0.0f, 800.0f, 600.0f}, all_visible, rects);
+  CHECK(rect_of(rects, "files").w == 200.0f);
+  CHECK(rect_of(rects, "editor").x == 200.0f);
+  CHECK(rect_of(rects, "editor").w == 300.0f);
+  CHECK(rect_of(rects, "editor-2").x == 500.0f);
+  CHECK(rect_of(rects, "editor-2").w == 300.0f);
+  CHECK(rect_of(rects, "editor").h == 600.0f);
+
+  // Closing the new pane collapses the split back to the original leaf.
+  REQUIRE(tree.remove_leaf("editor-2"));
+  rects.clear();
+  tree.compute_rects({0.0f, 0.0f, 800.0f, 600.0f}, all_visible, rects);
+  CHECK(rect_of(rects, "editor").w == 600.0f);
+  CHECK_FALSE(tree.split_leaf("nope", "x", Split_direction::column));
+}
+
+TEST_CASE("split_leaf handles a root leaf and a stacked direction") {
+  Layout_node tree = leaf("editor", 1.0f);
+  REQUIRE(tree.split_leaf("editor", "editor-2", Split_direction::column));
+
+  std::unordered_map<std::string, Rect> rects;
+  tree.compute_rects({0.0f, 0.0f, 400.0f, 200.0f}, all_visible, rects);
+  CHECK(rect_of(rects, "editor").h == 100.0f);
+  CHECK(rect_of(rects, "editor-2").y == 100.0f);
+  CHECK(rect_of(rects, "editor-2").h == 100.0f);
+  CHECK(rect_of(rects, "editor").w == 400.0f);
+}
+
+TEST_CASE("split_leaf new_first puts the new pane before the original") {
+  Layout_node tree = leaf("editor", 1.0f);
+  REQUIRE(tree.split_leaf("editor", "editor-2", Split_direction::row,
+                          /*new_first=*/true));
+  std::unordered_map<std::string, Rect> rects;
+  tree.compute_rects({0.0f, 0.0f, 400.0f, 100.0f}, all_visible, rects);
+  CHECK(rect_of(rects, "editor-2").x == 0.0f);
+  CHECK(rect_of(rects, "editor-2").w == 200.0f);
+  CHECK(rect_of(rects, "editor").x == 200.0f);
+  CHECK(rect_of(rects, "editor").w == 200.0f);
+}
+
+TEST_CASE("split nesting depth counts split levels") {
+  Layout_node tree = leaf("editor", 1.0f);
+  CHECK(tree.depth() == 0);
+  REQUIRE(tree.split_leaf("editor", "editor-2", Split_direction::row));
+  CHECK(tree.depth() == 1);
+  REQUIRE(tree.split_leaf("editor-2", "editor-3", Split_direction::column));
+  CHECK(tree.depth() == 2);
+}

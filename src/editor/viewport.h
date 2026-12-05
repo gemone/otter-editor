@@ -1,8 +1,10 @@
-// Window-level cache of the visible lines' text and start byte offsets.
-// line_at()/byte_offset_of_line() walk the rope; the viewport stores a
-// sliding window of lines and invalidates from the first affected line on
-// edits (tail invalidation — the 50-line-chunk precision from the design
-// notes is a later step).
+// Per-view cache of the visible lines' text and start byte offsets. The
+// owning view (ui::Editor_view) may rebind it to another document; the
+// sliding window and the first_line scroll mirror are view state, never
+// buffer state. document::Document::line_at()/byte_offset_of_line() walk
+// the rope; this cache invalidates from the first affected line on edits
+// (tail invalidation — the 50-line-chunk precision from the design notes
+// is a later step).
 
 #pragma once
 
@@ -23,6 +25,10 @@ public:
   static constexpr std::size_t kLineTextCap = 16384;
 
   explicit Viewport(const document::Document &doc);
+
+  // Bind this viewport to another document (a tab switch): the cache and
+  // scroll position belong to the old bytes and are dropped.
+  void rebind(const document::Document &doc);
 
   // Fold a document change into the cache: everything from the change's
   // first line on is dropped (line shifts are handled by refetch). Never
@@ -95,7 +101,7 @@ private:
   // document never scans more than the window needs.
   void clamp_window_end();
 
-  const document::Document &doc_;
+  const document::Document *doc_ = nullptr;
   std::size_t base_ = 0; // line number of entries_[0]
   std::vector<Entry> entries_;
   std::size_t first_line_ = 0;

@@ -235,7 +235,8 @@ void Editor_bindings::bind_all(sol::state &lua) {
         if (!read("top", next.top) || !read("bottom", next.bottom) ||
             !read("left", next.left) || !read("right", next.right))
           return false;
-        app->editor_panel().set_padding(next);
+        app->for_each_pane_view(
+            [&](ui::Editor_view &view) { view.set_padding(next); });
         return true;
       });
   record_api_entry(manifest, "editor.configure", "options?:table", "boolean");

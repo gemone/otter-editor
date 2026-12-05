@@ -188,10 +188,9 @@ ui::Layout_node make_default_panel_layout() {
   // 75/25 editor/output shape; showing the terminal grows the column to
   // thirds without moving the sidebar's 4:1 share.
   ui::Layout_node column = ui::Layout_node::split(
-      ui::Split_direction::column,
-      {ui::Layout_node::leaf("editor", 3.0f),
-       ui::Layout_node::leaf("terminal", 1.0f),
-       ui::Layout_node::leaf("output", 1.0f)});
+      ui::Split_direction::column, {ui::Layout_node::leaf("editor", 3.0f),
+                                    ui::Layout_node::leaf("terminal", 1.0f),
+                                    ui::Layout_node::leaf("output", 1.0f)});
   column.set_weight(4.0f);
   return ui::Layout_node::split(
       ui::Split_direction::row,
@@ -652,14 +651,30 @@ App::App() {
   // script-agnostic; App owns the slot walk, the frame budget scope and
   // the mode-stack copy.
   install_filetree_asks(*file_tree_view_);
-  // The editor body is a view over the active tab's state (doc, editor,
-  // viewport); the first tab already exists, and attach() rebinds the body
-  // on every later switch.
-  auto editor_view = std::make_unique<ui::Editor_view>(tab().doc, tab().editor,
-                                                       tab().viewport);
+  // The editor body is a view over the active tab's buffer; it owns its
+  // own viewport (line cache, scroll mirror, visible-row geometry), so the
+  // same buffer can later be shown by a second body. attach() rebinds the
+  // body on every later switch.
+  auto editor_view = std::make_unique<ui::Editor_view>(tab().doc, tab().editor);
   editor_view_ = editor_view.get();
   editor_container_ = focus_manager_.register_panel(
       std::make_unique<ui::Panel>("editor", std::move(editor_view)));
+  // The first pane: the body already exists, so only the routing record is
+  // new. Every split appends another record + Panel; the primary stays the
+  // panel existing tests and Lua call editor_panel() on.
+  {
+    auto pane = std::make_unique<Editor_pane>();
+    pane->id = "editor";
+    pane->container = editor_container_;
+    pane->view = editor_view_;
+    pane->view_slot = 0;
+    // The constructor's initial buffer(s) all belong to the first pane.
+    for (const auto &tab : tabs_)
+      pane->tabs.push_back(tab.get());
+    pane->active_tab = pane->tabs.empty() ? 0 : pane->tabs.size() - 1;
+    focused_pane_ = pane.get();
+    editor_panes_.push_back(std::move(pane));
+  }
   // The output log starts HIDDEN, so it reserves no space and is never
   // focused. The first append_output shows it without stealing focus;
   // toggle_output_panel and a future otter.output binding drive it
@@ -696,6 +711,7 @@ App::App() {
     clear_preedit();
     cancel_pending();
     sync_text_input();
+    sync_editor_focus();
   });
 
   if (auto instance = sdl::Instance::create())
@@ -812,6 +828,837 @@ App::App() {
   // load_file's find-by-identity.
 }
 
+editor::Viewport &App::viewport() {
+  // The body owns the live line cache; no caller runs before the panel
+  // exists (constructor-end restore and tests both follow construction).
+  return editor_view_->viewport();
+}
+
+// -- editor panes (C-w s / C-w v) -------------------------------------------
+
+App::Editor_pane *App::pane_for_panel(ui::Panel *panel) const {
+  if (panel == nullptr)
+    return nullptr;
+  for (const auto &pane : editor_panes_)
+    if (pane->container == panel)
+      return pane.get();
+  return nullptr;
+}
+
+App::Editor_pane *App::pane_at(float x, float y) const {
+  return pane_for_panel(panel_at(x, y));
+}
+
+std::optional<std::size_t> App::pane_index_of_tab(std::uint64_t tab_id) const {
+  const auto find_in =
+      [tab_id](const Editor_pane *pane) -> std::optional<std::size_t> {
+    if (pane == nullptr)
+      return std::nullopt;
+    for (std::size_t i = 0; i < pane->tabs.size(); ++i)
+      if (pane->tabs[i]->id == tab_id)
+        return i;
+    return std::nullopt;
+  };
+  if (auto found = find_in(focused_editor_pane()))
+    return found;
+  for (const auto &pane : editor_panes_)
+    if (auto found = find_in(pane.get()))
+      return found;
+  return std::nullopt;
+}
+
+App::Editor_pane *App::focused_editor_pane() const {
+  if (Editor_pane *pane = pane_for_panel(focus_manager_.focus()))
+    return pane;
+  // Focus sits on a non-editor panel: the last focused editor still owns
+  // the body commands (scroll keys, IME anchors) they address.
+  if (focused_pane_ != nullptr)
+    return focused_pane_;
+  return editor_panes_.empty() ? nullptr : editor_panes_.front().get();
+}
+
+App::Editor_pane &App::primary_pane() const { return *editor_panes_.front(); }
+
+ui::Editor_view &App::active_editor_view() {
+  Editor_pane *pane = focused_editor_pane();
+  return *(pane != nullptr ? pane->view : editor_view_);
+}
+
+void App::sync_focused_pane_slot() {
+  Editor_pane *pane = pane_for_panel(focus_manager_.focus());
+  if (pane == nullptr)
+    return;
+  focused_pane_ = pane;
+  if (Tab *tab = pane->tab())
+    tab->editor.set_active_view(pane->view_slot);
+}
+
+void App::sync_editor_focus() {
+  Editor_pane *pane = pane_for_panel(focus_manager_.focus());
+  if (pane == nullptr)
+    return;
+  focused_pane_ = pane;
+  Tab *next = pane->tab();
+  if (next == nullptr)
+    return;
+  next->editor.set_active_view(pane->view_slot);
+  if (next == syntax_tab_)
+    return;
+  // Focus moved to a pane showing another buffer: the single live parse moves
+  // with it (per-pane syntax windows are stage-16 follow-up work).
+  if (syntax_tab_ != nullptr)
+    syntax_.park(syntax_tab_->id, syntax_tab_->doc);
+  syntax_tab_ = next;
+  open_syntax_for(*next);
+  if (script_)
+    script_->set_focused_doc(&next->doc);
+  update_title();
+  search_highlights_dirty_ = true;
+  layout_dirty_ = true;
+}
+
+void App::rebind_editor_panes(bool force) {
+  for (auto &pane : editor_panes_) {
+    Tab *t = pane->tab();
+    if (t == nullptr)
+      continue;
+    // An already-bound pane keeps its live state: attach() drops the
+    // line/wrap caches and resets the scroll to the parked anchor, which
+    // would throw away a sibling pane's position even when nothing changed
+    // for it. finish_buffer_swap and session restore pass force=true (the
+    // same Document streams new bytes; restored anchors must land even
+    // though the open pass already attached the view).
+    if (!force && pane->view->is_bound_to(t->doc, t->editor, pane->view_slot))
+      continue;
+    // A pane's slot id is per VIEW and per TAB: the tab may never have
+    // shown this pane, so the slot is created from its home caret here.
+    t->editor.ensure_view(pane->view_slot);
+    editor::Visual_row anchor{};
+    if (pane->view_slot == 0) {
+      // Slot 0 is the buffer's home view; its anchor is the tab's single
+      // session anchor (park_active_tab keeps it current, and the session
+      // restore writes it before this attach).
+      anchor = t->scroll;
+    } else if (auto it = pane->scroll_by_tab.find(t->id);
+               it != pane->scroll_by_tab.end()) {
+      anchor = it->second;
+    }
+    pane->view->attach(t->doc, t->editor, pane->view_slot, anchor);
+    pane->search_highlight_first_line = static_cast<std::size_t>(-1);
+  }
+  sync_focused_pane_slot();
+}
+
+void App::park_editor_panes() {
+  for (auto &pane : editor_panes_) {
+    if (Tab *t = pane->tab())
+      pane->scroll_by_tab[t->id] = pane->view->scroll_anchor();
+  }
+}
+
+void App::for_each_pane_view(const std::function<void(ui::Editor_view &)> &fn) {
+  for (const auto &pane : editor_panes_)
+    fn(*pane->view);
+}
+
+void App::clone_view_config(ui::Editor_view &dst) {
+  dst.set_padding(editor_view_->padding());
+  dst.set_wrap_enabled(editor_view_->wrap_enabled());
+  dst.set_tab_width(editor_view_->tab_width());
+  dst.set_whitespace(editor_view_->whitespace());
+  dst.set_caret_style(editor_view_->caret_style());
+}
+
+App::Editor_pane *App::build_editor_pane(const std::string &id,
+                                         editor::Editor::View_id slot,
+                                         document::Document &doc,
+                                         editor::Editor &editor) {
+  auto view = std::make_unique<ui::Editor_view>(doc, editor, slot);
+  ui::Editor_view *view_ptr = view.get();
+  clone_view_config(*view_ptr);
+  auto panel = std::make_unique<ui::Panel>(id, std::move(view));
+  ui::Panel *container = focus_manager_.register_panel(std::move(panel));
+  if (container == nullptr)
+    return nullptr; // caller rolls back its own split/seed bookkeeping
+  auto pane = std::make_unique<Editor_pane>();
+  pane->id = id;
+  pane->pane_no = ++next_pane_no_;
+  pane->container = container;
+  pane->view = view_ptr;
+  pane->view_slot = slot;
+  editor_panes_.push_back(std::move(pane));
+  return editor_panes_.back().get();
+}
+
+App::Editor_pane *App::create_editor_pane(const std::string &id,
+                                          editor::Editor::View_id slot) {
+  Tab *seed = tabs_.empty() ? nullptr : tabs_.front().get();
+  if (seed == nullptr) {
+    free_view_slots_.push_back(slot);
+    return nullptr;
+  }
+  Editor_pane *pane = build_editor_pane(id, slot, seed->doc, seed->editor);
+  if (pane == nullptr) {
+    // Duplicate id (otter.session.restore run twice): the Panel died inside
+    // register_panel; refuse and return the slot to the free list instead of
+    // burning the id (a high orphan slot inflates every shown tab's views_).
+    status_notice_ = "A pane with this id already exists";
+    free_view_slots_.push_back(slot);
+    return nullptr;
+  }
+  return pane;
+}
+
+void App::split_editor_pane(ui::Split_direction direction, bool new_first) {
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot split panes while the frame is drawing";
+    return;
+  }
+  Editor_pane *source = focused_editor_pane();
+  if (source == nullptr)
+    return;
+  constexpr std::size_t kMaxEditorPanes = 16;
+  if (editor_panes_.size() >= kMaxEditorPanes) {
+    status_notice_ = "Too many editor panes";
+    return;
+  }
+  constexpr std::size_t kMaxSplitDepth = 8;
+  if (panel_layout_.depth() >= kMaxSplitDepth) {
+    status_notice_ = "Split nesting too deep";
+    return;
+  }
+  // Minimum usable pane before the split: 20 characters wide (side by side)
+  // or four text rows (stacked). A window that cannot host two usable panes
+  // refuses instead of squeezing both into unusable slivers.
+  const ui::Rect &rect = source->container->rect();
+  // An empty rect means the layout has not run yet (a command issued before
+  // the first geometry pass): allow the split and let the next pass size it.
+  if (!rect.empty() && direction == ui::Split_direction::row &&
+      rect.w < 160.0f) {
+    status_notice_ = "Window too narrow to split";
+    return;
+  }
+  const float row_h = backend_ != nullptr ? backend_->line_height() : 16.0f;
+  if (!rect.empty() && direction == ui::Split_direction::column &&
+      rect.h < 4.0f * row_h) {
+    status_notice_ = "Window too short to split";
+    return;
+  }
+
+  // The layout split FIRST: the id comes from a monotonic serial, so a
+  // duplicate registration cannot follow a successful split, and a failed
+  // split leaves no half-built pane to roll back.
+  const std::string id = "editor-" + std::to_string(next_editor_pane_serial_++);
+  if (!panel_layout_.split_leaf(source->id, id, direction, new_first)) {
+    status_notice_ = "Cannot split this editor pane";
+    return;
+  }
+  // The slot comes from the free list (a closed pane's id is reused); the
+  // copied tab list below re-clones the state so a reused id cannot
+  // resurrect a dead pane's caret.
+  const editor::Editor::View_id slot = allocate_pane_view_slot();
+  Tab &t = tab();
+  // View configuration is a view setting: the new pane starts with the
+  // primary body's current padding/wrap/markers (the Lua knobs address the
+  // primary body, so panes created later inherit its configuration).
+  Editor_pane *pane = build_editor_pane(id, slot, t.doc, t.editor);
+  if (pane == nullptr) {
+    // Unreachable with the serial id, but a failed registration must roll
+    // the layout split back instead of leaving a leaf without a panel.
+    static_cast<void>(panel_layout_.remove_leaf(id));
+    free_view_slots_.push_back(slot);
+    status_notice_ = "Cannot split this editor pane";
+    return;
+  }
+  // The new pane opens the SAME tab list at the same active entry (a split
+  // duplicates the current view; per-pane navigation diverges afterwards).
+  pane->tabs = source->tabs;
+  pane->active_tab = source->active_tab;
+  // Every tab in the copied list starts the reused slot from the SOURCE
+  // pane's current view state (a stale tombstone must not resurface).
+  for (Tab *shown : pane->tabs)
+    shown->editor.copy_view_state(source->view_slot, slot);
+  // The new pane shows the same top row as the source (spec: inherit the
+  // current cursor and scroll position).
+  pane->scroll_by_tab[t.id] = source->view->scroll_anchor();
+  layout_dirty_ = true;
+  search_highlights_dirty_ = true;
+  // Focus moves to the new pane: the hook makes its slot the active one
+  // (already active here) and the keyboard follows.
+  focus_manager_.set_focus(id);
+  status_notice_ = direction == ui::Split_direction::row
+                       ? (new_first ? "Split left" : "Split right")
+                       : (new_first ? "Split up" : "Split down");
+}
+
+void App::close_focused_editor_pane() {
+  if (render_phase_) {
+    status_notice_ = "Cannot close a pane while the frame is drawing";
+    return;
+  }
+  Editor_pane *pane = focused_editor_pane();
+  if (pane == nullptr || editor_panes_.size() <= 1) {
+    status_notice_ = "Cannot close the last editor pane";
+    return;
+  }
+  if (pane->view_slot == 0) {
+    // The primary pane anchors the shell: editor_view_/editor_container_
+    // and the session's home pane point at it and nothing re-seats them,
+    // so closing it would leave every one of those reads dangling.
+    status_notice_ = "Cannot close the primary editor pane";
+    return;
+  }
+  std::size_t index = 0;
+  for (std::size_t i = 0; i < editor_panes_.size(); ++i)
+    if (editor_panes_[i].get() == pane) {
+      index = i;
+      break;
+    }
+  Editor_pane *neighbour =
+      editor_panes_[index + 1 < editor_panes_.size() ? index + 1 : index - 1]
+          .get();
+  // A pane close drops the pane's tabs. Refuse when that would silently
+  // throw away bytes no other pane shows: the user must close those tabs
+  // through the normal dirty-close card first.
+  const std::vector<Tab *> closing_tabs = pane->tabs;
+  const auto held_elsewhere = [&](const Tab *tab) {
+    for (const auto &candidate : editor_panes_) {
+      if (candidate.get() == pane)
+        continue;
+      for (Tab *held : candidate->tabs)
+        if (held == tab)
+          return true;
+    }
+    return false;
+  };
+  for (Tab *tab : closing_tabs) {
+    if (held_elsewhere(tab))
+      continue;
+    if (unsaved(*tab) || tab->editor.has_pending_edit_job() ||
+        save_in_flight_for(*tab)) {
+      status_notice_ = "Pane has unsaved tabs — close them first";
+      return;
+    }
+  }
+  // The pane record dies with the vector erase below; capture everything the
+  // cleanup needs first — including the keep/drop classification, so no
+  // step after the erase compares against the dangling `pane` pointer.
+  const std::string pane_id = pane->id;
+  const editor::Editor::View_id freed_slot = pane->view_slot;
+  const std::uint64_t dead_pane_no = pane->pane_no;
+  ui::Editor_view *dead_view = pane->view;
+  std::vector<Tab *> dying_tabs;
+  for (Tab *tab : closing_tabs)
+    if (!held_elsewhere(tab))
+      dying_tabs.push_back(tab);
+  // Move focus BEFORE the panel dies: unregister would otherwise migrate it
+  // to an arbitrary visible panel.
+  focus_manager_.set_focus(neighbour->id);
+  panel_layout_.remove_leaf(pane_id);
+  std::unique_ptr<ui::Panel> dead = focus_manager_.unregister_panel(pane_id);
+  editor_panes_.erase(editor_panes_.begin() +
+                      static_cast<std::ptrdiff_t>(index));
+  free_view_slots_.push_back(freed_slot);
+  if (focused_pane_ == pane)
+    focused_pane_ = neighbour;
+  if (mouse_pane_ == pane)
+    mouse_pane_ = nullptr;
+  if (scrollbar_view_ == dead_view)
+    scrollbar_view_ = nullptr;
+  // Buffers only this pane showed die with it (a shared buffer survives in
+  // the panes that still show it). destroy_tab_entry carries the full
+  // identity cleanup (watcher/reopen, buffer close, caches, anchors, live
+  // parse, registry erase) so this copy cannot drift from teardown_tab's.
+  for (Tab *tab : dying_tabs)
+    destroy_tab_entry(*tab, /*record_recently_closed=*/true,
+                      /*close_live_parse=*/true, /*remove_registry=*/true);
+  // Closed panes' cache rows key on a pane_no that is never reused, so no
+  // invalidation path can ever match them again: drop them here.
+  for (auto it = syntax_cache_.begin(); it != syntax_cache_.end();) {
+    if (it->first.pane_no == dead_pane_no)
+      it = syntax_cache_.erase(it);
+    else
+      ++it;
+  }
+  // The command may run inside a Lua callback: park the panel and let the
+  // frame seam destroy it outside every script entry point.
+  if (dead)
+    panel_graveyard_.push_back(std::move(dead));
+  if (tabs_.empty())
+    open_fresh_tab(Tab_origin::refill);
+  save_session();
+  layout_dirty_ = true;
+  search_highlights_dirty_ = true;
+  status_notice_ = "Pane closed";
+}
+
+App::Editor_pane *App::pane_for_tab(std::uint64_t tab_id) const {
+  for (const auto &pane : editor_panes_)
+    for (Tab *tab : pane->tabs)
+      if (tab->id == tab_id)
+        return pane.get();
+  return nullptr;
+}
+
+editor::Editor::View_id App::allocate_pane_view_slot() {
+  // Closed panes return their slot to the free list (bounded arena); a
+  // reused id is a tombstone in every tab's editor until the next
+  // ensure_view/copy_view_state refills it.
+  if (!free_view_slots_.empty()) {
+    const editor::Editor::View_id slot = free_view_slots_.back();
+    free_view_slots_.pop_back();
+    return slot;
+  }
+  return next_view_slot_++;
+}
+
+void App::invalidate_syntax_cache(std::uint64_t tab_id) {
+  for (const auto &pane : editor_panes_)
+    syntax_cache_.erase({pane->pane_no, tab_id});
+}
+
+std::size_t App::parked_anchor_count() const {
+  std::size_t total = 0;
+  for (const auto &pane : editor_panes_)
+    total += pane->scroll_by_tab.size();
+  return total;
+}
+
+void App::sync_viewport_group() {
+  Editor_pane *src = focused_editor_pane();
+  if (src == nullptr || src->tab() == nullptr || src->container == nullptr)
+    return;
+  const editor::Visual_row anchor = src->view->scroll_anchor();
+  for (const auto &pane : editor_panes_) {
+    if (pane.get() == src || pane->container == nullptr ||
+        !pane->container->visible() || pane->container->rect().empty() ||
+        pane->tab() != src->tab())
+      continue;
+    pane->view->set_scroll_anchor(anchor);
+    pane->scroll_by_tab[src->tab()->id] = anchor;
+  }
+}
+
+void App::focus_next_editor_pane() {
+  if (editor_panes_.size() <= 1)
+    return;
+  Editor_pane *current = focused_editor_pane();
+  std::size_t index = 0;
+  for (std::size_t i = 0; i < editor_panes_.size(); ++i)
+    if (editor_panes_[i].get() == current) {
+      index = i;
+      break;
+    }
+  const std::size_t next = (index + 1) % editor_panes_.size();
+  focus_manager_.set_focus(editor_panes_[next]->id);
+}
+
+bool App::move_tab_to_pane(std::size_t index, std::string_view target_pane,
+                           std::size_t at) {
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot move tabs while the frame is drawing";
+    return false;
+  }
+  Editor_pane *src = focused_editor_pane();
+  if (src == nullptr || index >= src->tabs.size())
+    return false;
+  Editor_pane *dst = nullptr;
+  for (const auto &pane : editor_panes_)
+    if (pane->id == target_pane) {
+      dst = pane.get();
+      break;
+    }
+  if (dst == nullptr)
+    return false;
+  Tab *tab = src->tabs[index];
+  // Park the outgoing anchors before the lists move (a drag drop counts
+  // as an explicit switch; the outgoing tab keeps its parked position).
+  park_active_tab();
+  if (dst == src) {
+    // Same pane: reorder. `at` is the insertion index AFTER removal.
+    src->tabs.erase(src->tabs.begin() + static_cast<std::ptrdiff_t>(index));
+    at = std::min(at, src->tabs.size());
+    src->tabs.insert(src->tabs.begin() + static_cast<std::ptrdiff_t>(at), tab);
+    // activate_tab owns the flip AND the outgoing parse park (setting the
+    // index here first would make the outgoing equal the incoming and skip
+    // the park).
+    activate_tab(at); // full surface rewiring (syntax/LSP/hooks)
+    note_session_change();
+    return true;
+  }
+  // Remove from the source pane (a shared buffer stays alive in the panes
+  // that still show it).
+  src->tabs.erase(src->tabs.begin() + static_cast<std::ptrdiff_t>(index));
+  if (src->tabs.empty()) {
+    src->active_tab = 0;
+  } else if (index < src->active_tab) {
+    --src->active_tab;
+  } else if (index == src->active_tab) {
+    src->active_tab = std::min(index, src->tabs.size() - 1);
+  }
+  // A destination that already shows the buffer just activates that view;
+  // otherwise the tab is inserted at the drop index.
+  std::size_t dst_index = dst->tabs.size();
+  for (std::size_t i = 0; i < dst->tabs.size(); ++i)
+    if (dst->tabs[i] == tab) {
+      dst_index = i;
+      break;
+    }
+  if (dst_index == dst->tabs.size()) {
+    dst_index = std::min(at, dst->tabs.size());
+    dst->tabs.insert(dst->tabs.begin() + static_cast<std::ptrdiff_t>(dst_index),
+                     tab);
+  }
+  dst->active_tab = dst_index;
+  if (src->tabs.empty()) {
+    // The source ran out of tabs: refill (primary/last pane) or close it.
+    refill_or_close_emptied_pane(*src);
+  }
+  focus_manager_.set_focus(dst->id);
+  if (!dst->tabs.empty())
+    activate_tab(std::min(dst->active_tab, dst->tabs.size() - 1));
+  note_session_change();
+  return true;
+}
+
+// An emptied pane either refills (primary or last pane: the shell anchors
+// editor_view_/editor_container_/session home on them) or closes. Both
+// drag-out paths route through this seam so the primary pane is never left
+// without a live tab.
+void App::refill_or_close_emptied_pane(Editor_pane &pane) {
+  focus_manager_.set_focus(pane.id);
+  if (pane.view_slot == 0 || editor_panes_.size() == 1) {
+    // The primary pane never closes: a fresh untitled buffer takes over.
+    open_fresh_tab(Tab_origin::refill);
+    return;
+  }
+  close_focused_editor_pane();
+}
+
+void App::split_with_tab(Tab *tab, ui::Split_direction direction,
+                         bool new_first) {
+  Editor_pane *src = focused_editor_pane();
+  if (src == nullptr || tab == nullptr)
+    return;
+  std::size_t index = src->tabs.size();
+  for (std::size_t i = 0; i < src->tabs.size(); ++i)
+    if (src->tabs[i] == tab) {
+      index = i;
+      break;
+    }
+  if (index == src->tabs.size())
+    return;
+  // Park before the split copies the lists (the outgoing tab keeps its
+  // live anchor; the split itself must not scroll anything).
+  park_active_tab();
+  const std::size_t before = editor_panes_.size();
+  split_editor_pane(direction, new_first);
+  if (editor_panes_.size() <= before)
+    return; // refused (size/depth)
+  Editor_pane *dst = focused_editor_pane();
+  if (dst == nullptr || dst == src)
+    return;
+  // The split copied src's list; the new pane keeps only the dragged tab.
+  src->tabs.erase(src->tabs.begin() + static_cast<std::ptrdiff_t>(index));
+  if (src->tabs.empty()) {
+    src->active_tab = 0;
+  } else if (index < src->active_tab) {
+    --src->active_tab;
+  } else if (index == src->active_tab) {
+    src->active_tab = std::min(index, src->tabs.size() - 1);
+  }
+  dst->tabs = {tab};
+  dst->active_tab = 0;
+  // The split copied the whole list and cloned every tab's view state into
+  // the new slot; the new pane keeps only the dragged tab. Tombstone the
+  // orphans' cloned slot entries so a later slot reuse cannot resurrect a
+  // stale caret from this drag (destroy_view leaves an empty slot that
+  // ensure_view refills from the home state).
+  for (Tab *orphan : src->tabs)
+    if (orphan != tab)
+      orphan->editor.destroy_view(dst->view_slot);
+  if (src->tabs.empty()) {
+    // The source ran out of tabs: refill (primary/last pane) or close it.
+    refill_or_close_emptied_pane(*src);
+  }
+  focus_manager_.set_focus(dst->id);
+  activate_tab(0);
+  note_session_change();
+}
+
+App::Tab_drop_target App::tab_drop_target_at(float x, float y) const {
+  Tab_drop_target out;
+  if (!tab_drag_.armed || !tab_drag_.dragging)
+    return out;
+  Editor_pane *src = nullptr;
+  for (const auto &candidate : editor_panes_)
+    if (candidate->id == tab_drag_.pane_id)
+      src = candidate.get();
+  if (src == nullptr)
+    return out; // the arming pane died mid-drag
+  Editor_pane *target = pane_at(x, y);
+  if (src == nullptr || target == nullptr || target->container == nullptr)
+    return out;
+  const ui::Rect &rect = target->container->rect();
+  if (rect.empty() || !rect.contains(x, y))
+    return out;
+  const float strip_h = std::min(rect.h, ui::kTabBarHeight);
+  const bool on_strip = y < rect.y + strip_h;
+  out.pane = target;
+  if (target == src) {
+    if (!on_strip)
+      return out; // a same-pane drop outside the strip is a no-op
+    // Reorder: insert before the first tab whose centre is right of x.
+    std::size_t at = src->tabs.size();
+    float line_x = rect.x;
+    const ui::Tab_bar_geometry geo = tab_bar_geometry(*src);
+    for (const ui::Tab_bar_entry &entry : geo.entries) {
+      if (x < entry.tab.x + entry.tab.w * 0.5f) {
+        at = entry.index;
+        line_x = entry.tab.x;
+        break;
+      }
+      line_x = entry.tab.x + entry.tab.w;
+    }
+    out.kind = Tab_drop_target::Kind::reorder;
+    out.index = at;
+    out.preview = ui::Rect{line_x - 1.0f, rect.y, 2.0f, strip_h};
+    return out;
+  }
+  if (on_strip) {
+    out.kind = Tab_drop_target::Kind::move;
+    out.preview = rect;
+    return out;
+  }
+  // Another pane's body: the outer 20% of an edge creates a split with the
+  // dragged tab; the middle moves the tab into the target pane.
+  const float fx = (x - rect.x) / rect.w;
+  const float fy = (y - rect.y) / rect.h;
+  constexpr float kEdge = 0.2f;
+  if (fx <= kEdge) {
+    out.kind = Tab_drop_target::Kind::split_left;
+    out.preview = ui::Rect{rect.x, rect.y, rect.w * 0.5f, rect.h};
+  } else if (fx >= 1.0f - kEdge) {
+    out.kind = Tab_drop_target::Kind::split_right;
+    out.preview =
+        ui::Rect{rect.x + rect.w * 0.5f, rect.y, rect.w * 0.5f, rect.h};
+  } else if (fy <= kEdge) {
+    out.kind = Tab_drop_target::Kind::split_up;
+    out.preview = ui::Rect{rect.x, rect.y, rect.w, rect.h * 0.5f};
+  } else if (fy >= 1.0f - kEdge) {
+    out.kind = Tab_drop_target::Kind::split_down;
+    out.preview =
+        ui::Rect{rect.x, rect.y + rect.h * 0.5f, rect.w, rect.h * 0.5f};
+  } else {
+    out.kind = Tab_drop_target::Kind::move;
+    out.preview = rect;
+  }
+  return out;
+}
+
+void App::draw_tab_drop_preview(render::Backend &backend) {
+  const Tab_drop_target target = tab_drop_target_at(pointer_x_, pointer_y_);
+  if (target.kind == Tab_drop_target::Kind::none)
+    return;
+  const render::Color accent = ui::resolve_color(
+      &applied_theme_.styles, "panel.focus", ui::kPanelFocusAccent);
+  if (target.kind == Tab_drop_target::Kind::reorder) {
+    backend.draw_rect(target.preview.x, target.preview.y, target.preview.w,
+                      target.preview.h, accent);
+    return;
+  }
+  // A translucent wash plus a 2px outline marks the move/split landing area.
+  backend.draw_rect(target.preview.x, target.preview.y, target.preview.w,
+                    target.preview.h,
+                    render::Color{accent.r, accent.g, accent.b, 48});
+  constexpr float kBorder = 2.0f;
+  backend.draw_rect(target.preview.x, target.preview.y, target.preview.w,
+                    kBorder, accent);
+  backend.draw_rect(target.preview.x,
+                    target.preview.y + target.preview.h - kBorder,
+                    target.preview.w, kBorder, accent);
+  backend.draw_rect(target.preview.x, target.preview.y, kBorder,
+                    target.preview.h, accent);
+  backend.draw_rect(target.preview.x + target.preview.w - kBorder,
+                    target.preview.y, kBorder, target.preview.h, accent);
+}
+
+void App::drop_tab_drag(float x, float y) {
+  if (!tab_drag_.armed)
+    return;
+  Editor_pane *src = nullptr;
+  for (const auto &candidate : editor_panes_)
+    if (candidate->id == tab_drag_.pane_id)
+      src = candidate.get();
+  if (src == nullptr)
+    return; // the arming pane died mid-drag: the drag is void
+  if (src == nullptr)
+    return;
+  std::size_t index = src->tabs.size();
+  for (std::size_t i = 0; i < src->tabs.size(); ++i)
+    if (src->tabs[i]->id == tab_drag_.tab_id) {
+      index = i;
+      break;
+    }
+  if (index == src->tabs.size())
+    return;
+  Tab *tab = src->tabs[index];
+  const Tab_drop_target target = tab_drop_target_at(x, y);
+  switch (target.kind) {
+  case Tab_drop_target::Kind::none:
+    return;
+  case Tab_drop_target::Kind::reorder: {
+    std::size_t at = target.index;
+    if (at > index)
+      --at; // original-list insertion -> after-removal index
+    move_tab_to_pane(index, src->id, at);
+    return;
+  }
+  case Tab_drop_target::Kind::move:
+    move_tab_to_pane(index, target.pane->id, target.pane->tabs.size());
+    return;
+  case Tab_drop_target::Kind::split_left:
+    split_with_tab(tab, ui::Split_direction::row, /*new_first=*/true);
+    return;
+  case Tab_drop_target::Kind::split_right:
+    split_with_tab(tab, ui::Split_direction::row, /*new_first=*/false);
+    return;
+  case Tab_drop_target::Kind::split_up:
+    split_with_tab(tab, ui::Split_direction::column, /*new_first=*/true);
+    return;
+  case Tab_drop_target::Kind::split_down:
+    split_with_tab(tab, ui::Split_direction::column, /*new_first=*/false);
+    return;
+  }
+}
+
+void App::focus_editor_pane_dir(Pane_focus_dir dir) {
+  Editor_pane *source = focused_editor_pane();
+  if (source == nullptr || source->container == nullptr)
+    return;
+  const ui::Rect &from = source->container->rect();
+  if (from.empty())
+    return;
+  const float from_cx = from.x + from.w * 0.5f;
+  const float from_cy = from.y + from.h * 0.5f;
+  Editor_pane *best = nullptr;
+  float best_score = 0.0f;
+  for (const auto &pane : editor_panes_) {
+    if (pane.get() == source || pane->container == nullptr ||
+        !pane->container->visible() || pane->container->rect().empty())
+      continue;
+    const ui::Rect &rect = pane->container->rect();
+    const float cx = rect.x + rect.w * 0.5f;
+    const float cy = rect.y + rect.h * 0.5f;
+    bool in_dir = false;
+    float primary = 0.0f;
+    switch (dir) {
+    case Pane_focus_dir::left:
+      in_dir = cx < from_cx;
+      primary = from_cx - cx;
+      break;
+    case Pane_focus_dir::right:
+      in_dir = cx > from_cx;
+      primary = cx - from_cx;
+      break;
+    case Pane_focus_dir::up:
+      in_dir = cy < from_cy;
+      primary = from_cy - cy;
+      break;
+    case Pane_focus_dir::down:
+      in_dir = cy > from_cy;
+      primary = cy - from_cy;
+      break;
+    }
+    if (!in_dir || primary <= 1.0f)
+      continue;
+    const float cross =
+        dir == Pane_focus_dir::left || dir == Pane_focus_dir::right
+            ? std::abs(cy - from_cy)
+            : std::abs(cx - from_cx);
+    // Straight-ahead beats diagonal: the cross-axis distance weighs double.
+    const float score = primary + 2.0f * cross;
+    if (best == nullptr || score < best_score) {
+      best = pane.get();
+      best_score = score;
+    }
+  }
+  if (best != nullptr)
+    focus_manager_.set_focus(best->id);
+}
+
 void App::wire_tab(Tab &t) {
   t.editor.set_journal_payload_cache_bytes(history_cache_bytes_);
   // (B3, ruling 7) The indent ask-point answers along the focused mode
@@ -822,18 +1669,25 @@ void App::wire_tab(Tab &t) {
     return script_ == nullptr ? -1
                               : script_->indent_columns(*doc, line, prev_line);
   });
-  // The listener names its own tab by address. The active-tab-only
-  // surfaces (the editor body's wrap cache, the single syntax parse, the
-  // active search) are guarded; the per-buffer ones (its viewport cache,
-  // the LSP didChange) always run, so a background tab's cut job finishing
-  // keeps its own state coherent.
+  // The listener names its own tab by address. The editor body's caches
+  // belong to the ACTIVE view and are guarded; the per-buffer pieces (the
+  // LSP didChange and the mergeable hook) always run. A background tab has
+  // no line cache of its own any more: the next attach() rebinds the body
+  // and drops the old window, so there is nothing to invalidate here.
   t.doc.set_change_listener([this, &t](const document::Change &c) {
+    // Other views of this buffer (split panes) ride the change: their byte
+    // cursors shift with the edit while the active view is already updated
+    // by the edit path.
+    t.editor.adjust_inactive_views(c);
+    invalidate_syntax_cache(t.id); // the cached spans describe old bytes
     const bool active = &t == &tab();
-    t.viewport.on_change(c);
     if (active) {
-      // The editor view owns the wrap cache over the same viewport; both see
-      // the edit before anything queries line text again.
-      editor_view_->on_document_change(c);
+      // Every pane showing this tab owns a line cache and a wrap cache over
+      // the same document; all of them see the edit before anything queries
+      // line text again.
+      for (const auto &pane : editor_panes_)
+        if (pane->tab() == &t)
+          pane->view->on_document_change(c);
       syntax_.consume(c, t.doc);
     }
     lsp_.on_document_changed(t.doc);
@@ -954,7 +1808,7 @@ bool App::save_in_flight_for(const Tab &t) const {
 }
 
 bool App::reload_blocked() const {
-  return tab_busy(active_tab_) || active_streaming_edit();
+  return tab_busy(active_tab_index()) || active_streaming_edit();
 }
 
 // A close cannot touch this tab yet: the ACTIVE tab adds its streaming edit
@@ -962,7 +1816,7 @@ bool App::reload_blocked() const {
 // job or save. Byte-for-byte the guard close_tab and the discard answer
 // applied inline before this helper existed.
 bool App::close_blocked(std::size_t index) const {
-  return index == active_tab_ ? reload_blocked() : tab_busy(index);
+  return index == active_tab_index() ? reload_blocked() : tab_busy(index);
 }
 
 App::~App() {
@@ -1208,9 +2062,8 @@ int App::run() {
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   next_frame_due_ - now)
                   .count();
-          wait_ms = std::min(
-              wait_ms,
-              static_cast<unsigned>(std::clamp<long long>(left, 1, 250)));
+          wait_ms = std::min(wait_ms, static_cast<unsigned>(
+                                          std::clamp<long long>(left, 1, 250)));
         }
       }
       // A visible terminal needs no poll timeout: its IO thread pushes one
@@ -1311,12 +2164,13 @@ int App::run() {
       // one that ends between two (throttled) redraws.
       {
         const bool stats_on = render_stats_enabled();
-        const auto idle_begin = stats_on ? std::chrono::steady_clock::now()
-                                        : std::chrono::steady_clock::time_point{};
+        const auto idle_begin = stats_on
+                                    ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
         if (pump_idle(waiting.has_value())) {
-        dirty = true;
-        other_dirty = true;
-      }
+          dirty = true;
+          other_dirty = true;
+        }
         if (stats_on)
           g_render_stats.pump_ns += static_cast<std::uint64_t>(
               std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1340,10 +2194,10 @@ int App::run() {
         // only that rect would then erase them, so they force a full frame.
         const bool overlays = echo_active() || popup_count() > 0 || fuzzy_ ||
                               browser_ || hover_panel_ || completion_panel_;
-        frame_terminal_only_ =
-            frame_target_ != nullptr && saw_terminal_wake && !other_dirty &&
-            !overlays && terminal_container_ != nullptr &&
-            terminal_container_->visible();
+        frame_terminal_only_ = frame_target_ != nullptr && saw_terminal_wake &&
+                               !other_dirty && !overlays &&
+                               terminal_container_ != nullptr &&
+                               terminal_container_->visible();
       }
       const bool want_draw = dirty || frame_pending_;
       if (!quit_requested_ && want_draw) {
@@ -1410,8 +2264,8 @@ int App::run() {
       if (s.frames == 0)
         return 0.0;
       const auto target = std::max<std::uint64_t>(
-          1, static_cast<std::uint64_t>(
-                 p * static_cast<double>(s.frames) + 0.5));
+          1,
+          static_cast<std::uint64_t>(p * static_cast<double>(s.frames) + 0.5));
       std::uint64_t seen = 0;
       for (std::uint32_t i = 0; i < Render_stats::kFrameHistBuckets; ++i) {
         seen += s.frame_hist[i];
@@ -1434,7 +2288,8 @@ int App::run() {
             static_cast<double>(s.pump_ns) / 1e6,
             static_cast<unsigned long long>(s.terminal_only_frames));
     fprintf(stderr,
-            "[syntax] parses=%llu parse_ms=%.1f spans=%llu span_build_ms=%.2f window_ms=%.2f\n",
+            "[syntax] parses=%llu parse_ms=%.1f spans=%llu span_build_ms=%.2f "
+            "window_ms=%.2f\n",
             static_cast<unsigned long long>(syntax_.parse_count()),
             static_cast<double>(syntax_.parse_ns()) / 1e6,
             static_cast<unsigned long long>(s.spans_built),
@@ -1590,14 +2445,26 @@ bool App::load_file(const std::string &path) {
   // save is no obstacle: each keeps writing its own buffer.
   if (refuse_if_streaming())
     return false;
-  // A file already open switches to its tab; otherwise the file opens in a
-  // NEW tab. Opening never discards the active buffer, so the
-  // single-document unsaved-changes refusal is gone (that guard belongs to
-  // closing a tab). A refused switch reports as a failed open, so a pending
-  // jump never applies its position to the buffer still showing.
-  if (const Tab *found = find_tab_by_path(path))
-    if (const auto index = index_of_tab(found->id))
-      return *index == active_tab_ || switch_tab(*index);
+  // A file already open in THIS pane switches to its tab; one open only in
+  // another pane opens a second view here (stage 16: the same buffer may be
+  // shown by several panes); otherwise the file opens in a NEW tab.
+  if (const Tab *found = find_tab_by_path(path)) {
+    Editor_pane *pane = focused_editor_pane();
+    for (std::size_t i = 0; i < pane->tabs.size(); ++i) {
+      if (pane->tabs[i]->id == found->id)
+        return i == pane->active_tab || switch_tab(i);
+    }
+    // Not in this pane: add the existing buffer as a second view here.
+    Tab *shared = find_tab_by_id(found->id);
+    if (shared == nullptr)
+      return false;
+    pane->tabs.push_back(shared);
+    // The outgoing active tab parks before the second view activates
+    // (this direct activate_tab bypasses the switch_tab park).
+    park_active_tab();
+    activate_tab(pane->tabs.size() - 1);
+    return true;
+  }
   return open_tab(path);
 }
 
@@ -1659,13 +2526,18 @@ bool App::open_tab(const std::string &path) {
   // outgoing tab keeps its place and the new tab becomes active BEFORE the
   // open flow runs: every accessor and hook in it resolves to the new
   // buffer. The scratch session carries the heap read's path adoption.
-  const bool placeholder = !tab().session.has_path() && !doc_dirty();
+  const bool pane_empty = focused_editor_pane()->tabs.empty();
+  const bool placeholder = !pane_empty && !tab().restored_placeholder &&
+                           !tab().session.has_path() && !doc_dirty();
   if (!placeholder) {
-    park_active_tab();
-    // The outgoing tab's parse survives the swap: switching back to this
-    // tab resumes it instead of reparsing (finish_buffer_swap's close()
-    // would otherwise discard it).
-    syntax_.park(tab().id, tab().doc);
+    // An empty pane has no outgoing buffer to park: append straight in.
+    if (!pane_empty) {
+      park_active_tab();
+      // The outgoing tab's parse survives the swap: switching back to this
+      // tab resumes it instead of reparsing (finish_buffer_swap's close()
+      // would otherwise discard it).
+      syntax_.park(tab().id, tab().doc);
+    }
     append_tab();
   }
   tab().session = std::move(session);
@@ -1697,7 +2569,12 @@ void App::finish_buffer_swap(
   // ever exists on a background tab, and this runs for the active one).
   t.lsp_latch.reset();
   // The scroll position and the caches over the old bytes go with them.
-  t.viewport.drop_all();
+  for (const auto &pane : editor_panes_) {
+    pane->view->viewport().drop_all();
+    // Only THIS tab's anchor dies with its bytes; the other tabs' saved
+    // anchors must survive a buffer swap.
+    pane->scroll_by_tab.erase(t.id);
+  }
   t.scroll = {};
   t.editor.reset();
   // the old grammar must not parse the new content while set_text streams
@@ -1707,6 +2584,7 @@ void App::finish_buffer_swap(
   // longer on screen), so the entry goes with it.
   syntax_.close();
   syntax_.evict(t.id);
+  invalidate_syntax_cache(t.id);
   // For a buffer being replaced this is the close side for the outgoing
   // body — the B1 lifecycle, before the bytes are replaced. A brand-new
   // tab's document was never opened, so the pair is a no-op there.
@@ -1715,7 +2593,7 @@ void App::finish_buffer_swap(
   // The body rebinds to this tab BEFORE the bytes land (attach drops the
   // old buffer's anchor and wrap cache), so the change listener's
   // on_document_change sees the right buffer while set_text streams.
-  editor_view_->attach(t.doc, t.editor, t.viewport, t.scroll);
+  rebind_editor_panes(/*force=*/true);
 
   if (mapped) {
     t.session.adopt(path);
@@ -1828,7 +2706,15 @@ void App::open_syntax_for(Tab &t) {
   // live parse on paths that never park it (buffer swap, the fresh-tab
   // rebind); a switch parked it in activate_tab already, so this is a no-op
   // there.
+  // A live parse for this same tab is already the view state: closing and
+  // re-parsing the whole buffer for zero visible change hitches the frame
+  // (drag reorder/split drop lands here). finish_buffer_swap closes without
+  // nulling syntax_tab_, so a swapped buffer still fails active() and
+  // reopens for the streamed bytes.
+  if (syntax_tab_ == &t && syntax_.active())
+    return;
   syntax_.close();
+  syntax_tab_ = &t;
   if (!t.session.has_path())
     return;
   const auto lang = syntax::language_for_path(t.session.path());
@@ -1851,15 +2737,25 @@ Tab &App::append_tab() {
   // The monotonic identity the veto ask's re-validation re-locates by
   // (see Tab::id — pointer identity breaks on allocator reuse).
   tabs_.back()->id = ++next_tab_id_;
-  active_tab_ = tabs_.size() - 1;
-  wire_tab(tab());
-  return tab();
+  Tab *created = tabs_.back().get();
+  // The first construction happens before any pane exists; the primary
+  // pane adopts the initial registry entry when it is created.
+  if (Editor_pane *pane = focused_editor_pane()) {
+    pane->tabs.push_back(created);
+    pane->active_tab = pane->tabs.size() - 1;
+  }
+  wire_tab(*created);
+  return *created;
 }
 
 void App::park_active_tab() {
-  tab().scroll = editor_view_->scroll_anchor();
-  // Leaving a tab is an explicit action: it ends the typing run, exactly
-  // like a click or an undo.
+  // Every pane's anchor belongs to the outgoing tab. Tab::scroll mirrors
+  // the FOCUSED pane's anchor (session doc §4): with panes open the
+  // primary usually shows another buffer, and the v2/single-pane compat
+  // consumers of Tab::scroll read this value back on the next activation.
+  park_editor_panes();
+  if (Editor_pane *pane = focused_editor_pane())
+    tab().scroll = pane->view->scroll_anchor();
   tab().editor.end_typing_run();
 }
 
@@ -1871,7 +2767,7 @@ void App::rebind_active_surfaces() {
   drop_buffer_surfaces();
 
   Tab &t = tab();
-  editor_view_->attach(t.doc, t.editor, t.viewport, t.scroll);
+  rebind_editor_panes();
   open_syntax_for(t);
   if (script_)
     script_->set_focused_doc(&t.doc);
@@ -1881,26 +2777,26 @@ void App::rebind_active_surfaces() {
 }
 
 void App::activate_tab(std::size_t index) {
-  if (index >= tabs_.size())
+  Editor_pane *pane = focused_editor_pane();
+  if (pane == nullptr || index >= pane->tabs.size())
     return;
-  // Park the OUTGOING tab's parse before the id flips: the cache keys by
-  // tab id, so the move must read the tab that is still active — by its own
-  // slot, NOT through tab(): teardown's neighbour activation arrives while
-  // active_tab_ may already sit past the erase (or on the incoming index),
-  // where tabs_[active_tab_] is a dead or wrong slot. Every closing path
-  // keeps dying buffers out of the cache (teardown evicts and closes the
-  // dying parse first), so a park here only ever captures a live parse of a
-  // surviving tab.
-  if (active_tab_ < tabs_.size() && active_tab_ != index)
-    syntax_.park(tabs_[active_tab_]->id, tabs_[active_tab_]->doc);
-  active_tab_ = index;
+  Tab *incoming = pane->tabs[index];
+  // No early "same index" return: the close path removes the active entry
+  // and its neighbour can land on the SAME numeric index, yet the pane's
+  // attached buffer is the dead one — the rebind below is what re-attaches
+  // the surfaces, so it must always run.
+  // Park the OUTGOING tab's parse before the pane's active entry flips: the
+  // cache keys by tab id, so read the still-current pane tab.
+  if (Tab *outgoing = pane->tab(); outgoing != nullptr && outgoing != incoming)
+    syntax_.park(outgoing->id, outgoing->doc);
+  pane->active_tab = index;
   rebind_active_surfaces();
   static_cast<void>(resolve_external_change());
   // Strictly after resolve_external_change: a watcher reload already
   // bumped the revision by now, so the promotion judges the POST-resolve
   // state and a latched response predating the reload drops instead of
   // landing on the reloaded bytes.
-  promote_lsp_landing(tab());
+  promote_lsp_landing(*incoming);
   note_session_change();
 }
 
@@ -1925,14 +2821,16 @@ bool App::refuse_if_streaming() {
 }
 
 bool App::switch_tab(std::size_t index) {
-  if (index >= tabs_.size() || index == active_tab_)
+  Editor_pane *pane = focused_editor_pane();
+  if (pane == nullptr || index >= pane->tabs.size() ||
+      index == pane->active_tab)
     return false;
   if (active_streaming_edit()) {
     status_notice_ = "Finishing the edit... switch again when it drains";
     return false;
   }
   park_active_tab();
-  const std::size_t old_index = active_tab_;
+  const std::size_t old_index = pane->active_tab;
   activate_tab(index);
   // The switched hook fires at the END of switch_tab only — never from
   // activate_tab, whose callers include the close path (a close that
@@ -1993,7 +2891,8 @@ void App::note_tab_opened(Tab_origin origin, std::string_view path) {
 }
 
 bool App::close_tab(std::size_t index) {
-  if (index >= tabs_.size())
+  Editor_pane *pane = focused_editor_pane();
+  if (pane == nullptr || index >= pane->tabs.size())
     return false;
   // Busy BEFORE dirty: the card must not offer Save on a tab whose cut job
   // or save has to finish anyway (the answer could land long after the
@@ -2010,7 +2909,8 @@ bool App::close_tab(std::size_t index) {
   // untitled replacement can land at the recycled address, where a
   // pointer match would close the WRONG tab; the re-entrancy test caught
   // exactly that).
-  const std::uint64_t target_id = tabs_[index]->id;
+  const std::uint64_t target_id = pane->tabs[index]->id;
+  const std::string closing_pane_id = pane->id;
   // The script veto sits AFTER busy so a veto can never mask a mechanical
   // refusal, and BEFORE the unsaved check/card so the user never answers a
   // close a script will refuse anyway. Card-confirmed closes do not pass
@@ -2033,13 +2933,21 @@ bool App::close_tab(std::size_t index) {
     // otter.tab.close — THIS one (the nested close completed the whole
     // teardown while this frame still runs; continuing would operate on a
     // dead tab and tear it down twice) or a lower-indexed one (index now
-    // names a different tab). Re-locate the target BY ID and run every
-    // remaining step on the fresh index; if the id is gone, the nested
-    // close already handled it — return false quietly (nothing refused;
-    // the close simply happened inside the hook).
+    // names a different tab). Re-locate the target BY ID in this pane and
+    // run every remaining step on the fresh index; if the id is gone, the
+    // nested close already handled it.
+    // The ask ran Lua: a handler may have closed THIS pane itself, which
+    // would leave `pane` dangling — re-resolve by id before its tab list.
+    Editor_pane *ask_pane = nullptr;
+    for (const auto &candidate : editor_panes_)
+      if (candidate->id == closing_pane_id)
+        ask_pane = candidate.get();
+    if (ask_pane == nullptr)
+      return false; // the pane (and its tabs) closed inside the ask
+    pane = ask_pane;
     std::optional<std::size_t> fresh;
-    for (std::size_t i = 0; i < tabs_.size(); ++i)
-      if (tabs_[i]->id == target_id)
+    for (std::size_t i = 0; i < pane->tabs.size(); ++i)
+      if (pane->tabs[i]->id == target_id)
         fresh = i;
     if (!fresh)
       return false;
@@ -2049,9 +2957,9 @@ bool App::close_tab(std::size_t index) {
   // the already-closing tab inside the closed hook would recurse
   // teardown → hook → teardown forever. Refused quietly; a handler closing
   // a DIFFERENT tab still nests cleanly.
-  if (tab_closing_ == tabs_[index].get())
+  if (tab_closing_ == pane->tabs[index])
     return false;
-  Tab &t = *tabs_[index];
+  Tab &t = *pane->tabs[index];
   if (unsaved(t)) {
     // An untitled dirty tab has no file to save onto (the card's Save would
     // have nothing to write; the save-as flow is a deliberate scope cut),
@@ -2063,7 +2971,7 @@ bool App::close_tab(std::size_t index) {
     open_close_confirm(t);
     return false;
   }
-  return teardown_tab(index);
+  return teardown_tab(target_id);
 }
 
 // The buffer-identity close side shared by finish_buffer_swap (a replaced
@@ -2082,8 +2990,77 @@ void App::close_document(document::Document &doc) {
 // silently re-route a confirmed Don't save back into the card. The
 // recently-closed entry lands BEFORE the erase, while session.path() is
 // still alive.
-bool App::teardown_tab(std::size_t index) {
-  Tab &t = *tabs_[index];
+// The shared tab-destruction tail: watcher + reopen entry (gated), the
+// buffer-identity close, the syntax window cache, the parked scroll anchors
+// (tab ids are never reused, so a dead id's anchor is dead weight), the
+// live parse when this tab owned it, and the registry erase. Every path
+// that destroys a Tab funnels through here so a future per-tab resource
+// cannot be missed in one copy.
+void App::destroy_tab_entry(Tab &tab, bool record_recently_closed,
+                            bool close_live_parse, bool remove_registry) {
+  if (record_recently_closed && tab.session.has_path()) {
+    const std::string key =
+        watch_key(std::filesystem::path(tab.session.path()));
+    if (!key.empty()) {
+      recently_closed_.touch(key);
+      unwatch_key(key);
+    }
+  }
+  // The buffer-identity close (LSP didClose, Lua doc handles inert)
+  // runs only when the LAST view of the buffer dies: a tab another
+  // pane still shows keeps its open-document identity (hover,
+  // goto-def, diagnostics and the Lua doc handles stay live for the
+  // surviving pane).
+  if (remove_registry)
+    close_document(tab.doc);
+  syntax_.evict(tab.id);
+  invalidate_syntax_cache(tab.id);
+  for (const auto &candidate : editor_panes_)
+    candidate->scroll_by_tab.erase(tab.id);
+  if (syntax_tab_ == &tab) {
+    if (close_live_parse)
+      syntax_.close();
+    syntax_tab_ = nullptr;
+  }
+  if (remove_registry) {
+    for (std::size_t i = 0; i < tabs_.size(); ++i)
+      if (tabs_[i].get() == &tab) {
+        tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+  }
+}
+bool App::teardown_tab(std::uint64_t tab_id) {
+  Tab *found = find_tab_by_id(tab_id);
+  if (found == nullptr)
+    return false;
+  if (render_phase_) {
+    status_notice_ = "Cannot close a tab while the frame is drawing";
+    return false;
+  }
+  // The pane that owns this close: the focused one when it lists the tab,
+  // otherwise the first pane that does (a card can answer after focus moved).
+  Editor_pane *pane = nullptr;
+  std::size_t index = 0;
+  const auto locate = [&](Editor_pane *candidate) {
+    if (candidate == nullptr)
+      return false;
+    for (std::size_t i = 0; i < candidate->tabs.size(); ++i)
+      if (candidate->tabs[i]->id == tab_id) {
+        pane = candidate;
+        index = i;
+        return true;
+      }
+    return false;
+  };
+  if (!locate(focused_editor_pane())) {
+    for (const auto &candidate : editor_panes_)
+      if (locate(candidate.get()))
+        break;
+  }
+  if (pane == nullptr)
+    return false;
+  Tab &t = *found;
   // The dying tab's identity for the post-hook re-location (same shape as
   // close_tab's post-ask re-validation): the hook runs Lua while this tab
   // is still listed, so a handler can close a LOWER-indexed tab through
@@ -2108,47 +3085,82 @@ bool App::teardown_tab(std::size_t index) {
   // close the dying tab again are refused by close_tab's tab_closing_
   // latch (same-tab re-entry would recurse teardown → hook → teardown).
   tab_closing_ = &t;
+  const std::string teardown_pane_id = pane->id;
   static_cast<void>(emit_script_hook(*this, "on_tab_closed", tab_path(index)));
   tab_closing_ = nullptr;
-  // Re-locate after the hook ran Lua (see dying_id). The latch guarantees
-  // the dying tab itself survived, so the id is always found — the guard
-  // keeps a future path that can break that invariant from erasing blind.
+  // Re-locate after the hook ran Lua (see dying_id): a handler may have
+  // closed THIS pane (window_close), which would leave `pane` dangling.
+  Editor_pane *hook_pane = nullptr;
+  for (const auto &candidate : editor_panes_)
+    if (candidate->id == teardown_pane_id)
+      hook_pane = candidate.get();
+  if (hook_pane == nullptr)
+    return true; // the pane closed with its tabs; the teardown completed
+  pane = hook_pane;
   std::optional<std::size_t> erase_at;
-  for (std::size_t i = 0; i < tabs_.size(); ++i)
-    if (tabs_[i]->id == dying_id)
+  for (std::size_t i = 0; i < pane->tabs.size(); ++i)
+    if (pane->tabs[i]->id == dying_id)
       erase_at = i;
   if (!erase_at)
-    return false; // unreachable while the latch holds; refuse defensively
-  index = *erase_at;
-  // Buffer-identity teardown BEFORE the tab's objects die (see
-  // close_document).
-  close_document(t.doc);
-  const bool was_active = index == active_tab_;
-  // The dying tab's cached parse dies with it. When the active tab is the
-  // one going away, the live parse closes here too: otherwise the engine
-  // would still hold the erased tab's tree when activate_tab parks the
-  // neighbor, and the move would file the DEAD tab's parse under the
-  // neighbor's id.
-  syntax_.evict(t.id);
-  if (index == active_tab_)
-    syntax_.close();
-  // A streamed buffer releases its mapping here, so a file an earlier save
-  // renamed aside may be removable now (stale ones too).
-  tabs_.erase(tabs_.begin() + index);
-  try_remove_aside();
-  if (tabs_.empty()) {
-    // The list never empties: a fresh untitled buffer takes over. This is
-    // a refill, not a user open — the opened hook stays quiet.
-    open_fresh_tab(Tab_origin::refill);
-  } else if (was_active) {
-    // The neighbor takes the keyboard (the closing index clamps to the
-    // last tab).
-    activate_tab(std::min(index, tabs_.size() - 1));
-  } else if (index < active_tab_) {
-    // A tab before the active one closed: the active tab keeps its
-    // surfaces, only its index moves down.
-    --active_tab_;
+    return false;    // unreachable while the latch holds; refuse defensively
+  index = *erase_at; // re-seated after the hook re-location (nested closes
+                     // shift it)
+  bool held_elsewhere = false;
+  for (const auto &candidate : editor_panes_) {
+    if (candidate.get() == pane)
+      continue;
+    for (Tab *tab : candidate->tabs)
+      if (tab->id == dying_id)
+        held_elsewhere = true;
   }
+  // Buffer-identity teardown BEFORE the tab's objects die (see
+  // close_document). held_elsewhere was computed above (the scan skips the
+  // owner pane, hoisted out of the registry erase's reach); it only decides
+  // the registry erase inside the helper.
+  const bool was_active = index == pane->active_tab;
+  destroy_tab_entry(t, /*record_recently_closed=*/false,
+                    /*close_live_parse=*/was_active &&
+                        pane == focused_editor_pane(),
+                    /*remove_registry=*/!held_elsewhere);
+  // A pane close removes the VIEW; the buffer survives while another pane
+  // still shows it (stage 16: closing a tab belongs to the pane).
+  pane->tabs.erase(pane->tabs.begin() + static_cast<std::ptrdiff_t>(index));
+  if (pane->tabs.empty())
+    pane->active_tab = 0;
+  else if (index < pane->active_tab)
+    --pane->active_tab;
+  else if (was_active)
+    pane->active_tab = std::min(index, pane->tabs.size() - 1);
+  try_remove_aside();
+
+  if (pane->tabs.empty()) {
+    if (pane->view_slot == 0) {
+      // The primary pane never empties and never closes (it anchors the
+      // shell): a fresh untitled buffer takes over even while other panes
+      // are open, so the pane always keeps a live tab to show.
+      focus_manager_.set_focus(pane->id);
+      open_fresh_tab(Tab_origin::refill);
+      save_session();
+      return true;
+    }
+    if (editor_panes_.size() > 1) {
+      // Stage 16: a pane's last tab closes the pane.
+      focus_manager_.set_focus(pane->id);
+      close_focused_editor_pane();
+      save_session();
+      return true;
+    }
+    // The one pane never empties: a fresh untitled buffer takes over (a
+    // refill, not a user open — the opened hook stays quiet).
+    focus_manager_.set_focus(pane->id);
+    open_fresh_tab(Tab_origin::refill);
+  } else if (was_active && pane == focused_editor_pane()) {
+    // The neighbour takes the keyboard (the closing index clamps to the
+    // last tab).
+    activate_tab(pane->active_tab);
+  }
+  if (tabs_.empty())
+    open_fresh_tab(Tab_origin::refill);
   // A close writes the session immediately: no service tick runs between a
   // close and a crash, and the next launch would otherwise reopen the tab
   // the user just closed.
@@ -2198,25 +3210,50 @@ bool App::activate_for_save(std::size_t index) {
     status_notice_ = kSaving_in_progress_notice;
     return false;
   }
-  if (index == active_tab_ && active_streaming_edit()) {
+  if (index == active_tab_index() && active_streaming_edit()) {
     status_notice_ = "Finishing the edit... save again when it drains";
     return false;
   }
-  if (index != active_tab_ && !switch_tab(index))
+  if (index != active_tab_index() && !switch_tab(index))
     return false; // refused: switch_tab already said why
   return true;
 }
 
-// Save first, close when it lands: the confirmed intent rides ON the tab
-// (close_after_save) and service_save consumes it once the outcome is
-// known. Don't save closes now (the sibling below). Both relocate the owner
-// by its captured id — the card outlived the stack frame that opened it.
+// The Save/Don't-save card can be answered after the focus moved, so its
+// two actions resolve the owner BY TAB ID (the index-based helpers above
+// address the focused pane's list — the wrong list once focus changed).
+bool App::activate_for_save_by_id(std::uint64_t tab_id) {
+  Tab *t = find_tab_by_id(tab_id);
+  Editor_pane *owner = pane_for_tab(tab_id);
+  if (t == nullptr || owner == nullptr)
+    return false;
+  if (t->editor.has_pending_edit_job() || save_ || save_in_flight_for(*t)) {
+    status_notice_ = kSaving_in_progress_notice;
+    return false;
+  }
+  std::size_t index = 0;
+  for (std::size_t i = 0; i < owner->tabs.size(); ++i)
+    if (owner->tabs[i]->id == tab_id)
+      index = i;
+  if (owner == focused_editor_pane() && index == owner->active_tab &&
+      active_streaming_edit()) {
+    status_notice_ = "Finishing the edit... save again when it drains";
+    return false;
+  }
+  if (owner != focused_editor_pane())
+    focus_manager_.set_focus(owner->id);
+  if (owner->active_tab != index && !switch_tab(index))
+    return false; // refused: switch_tab already said why
+  return true;
+}
+
+// The card's Save answer (the confirmed intent rides ON the tab —
+// close_after_save — and service_save consumes it once the outcome is
+// known; activate_for_save_by_id may switch tabs and run user Lua, so the
+// owner is re-located by its id after the switch).
 void App::close_confirm_save(std::uint64_t owner_id) {
-  const auto index = index_of_tab(owner_id);
-  if (!index)
-    return; // gone: the card answer is inert
-  if (!activate_for_save(*index))
-    return;
+  if (!activate_for_save_by_id(owner_id))
+    return; // gone or refused: the card answer is inert
   // activate_for_save may switch tabs, and switch_tab runs on_tab_switched
   // (user Lua), which can close the owner: re-locate it by its monotonic id
   // before touching it again.
@@ -2241,25 +3278,48 @@ void App::close_confirm_save(std::uint64_t owner_id) {
 // race — a queued-ahead retry-save card answered while ours waited promotes
 // this card onto a tab that just gained an in-flight save.
 void App::close_confirm_discard(std::uint64_t owner_id) {
-  const auto index = index_of_tab(owner_id);
-  if (!index)
-    return;
-  if (close_blocked(*index)) {
+  // The busy gate is id-based: a card answered after the focus moved must
+  // check the OWNER tab, not whichever tab the focused pane lists at that
+  // (pane-relative) index.
+  if (close_blocked_by_id(owner_id)) {
     status_notice_ = kBusy_close_notice;
     return;
   }
-  static_cast<void>(teardown_tab(*index));
+  static_cast<void>(teardown_tab(owner_id));
+}
+
+bool App::close_blocked_by_id(std::uint64_t tab_id) const {
+  const Tab *t = find_tab_by_id(tab_id);
+  if (t == nullptr)
+    return false;
+  if (t->editor.has_pending_edit_job() || save_in_flight_for(*t))
+    return true;
+  // The streaming gate only applies to the buffer the FOCUSED pane shows:
+  // a streaming paste drives the active view's surfaces; a background
+  // pane's copy of the buffer has no stream to drain.
+  const Editor_pane *focused = focused_editor_pane();
+  if (focused != nullptr && focused->tab() != nullptr &&
+      focused->tab()->id == tab_id)
+    return active_streaming_edit();
+  return false;
 }
 
 // -- tab commands (stage 14 F2): the layer the keys and M-x run ------------
 
 void App::tab_next() {
-  static_cast<void>(switch_tab((active_tab_ + 1) % tabs_.size()));
+  const std::size_t count = focused_editor_pane()->tabs.size();
+  if (count == 0)
+    return;
+  static_cast<void>(
+      switch_tab((focused_editor_pane()->active_tab + 1) % count));
 }
 
 void App::tab_prev() {
+  const std::size_t count = focused_editor_pane()->tabs.size();
+  if (count == 0)
+    return;
   static_cast<void>(
-      switch_tab((active_tab_ + tabs_.size() - 1) % tabs_.size()));
+      switch_tab((focused_editor_pane()->active_tab + count - 1) % count));
 }
 
 bool App::tab_new() {
@@ -2273,7 +3333,9 @@ bool App::tab_new() {
   return true;
 }
 
-void App::tab_close() { static_cast<void>(close_tab(active_tab_)); }
+void App::tab_close() {
+  static_cast<void>(close_tab(focused_editor_pane()->active_tab));
+}
 
 bool App::tab_reopen() {
   // Refuse BEFORE popping: a refused open keeps its entry so the next
@@ -2304,33 +3366,34 @@ bool App::any_history_broken() const {
 }
 
 const document::Document &App::tab_document(std::size_t index) const {
-  return tabs_.at(index)->doc;
+  return focused_editor_pane()->tabs.at(index)->doc;
 }
 
 document::Document &App::tab_document_mutable(std::size_t index) {
-  return tabs_.at(index)->doc;
+  return focused_editor_pane()->tabs.at(index)->doc;
 }
 
 bool App::tab_dirty(std::size_t index) const {
-  return unsaved(*tabs_.at(index));
+  return unsaved(*focused_editor_pane()->tabs.at(index));
 }
 
 bool App::tab_busy(std::size_t index) const {
-  const Tab &t = *tabs_.at(index);
+  const Tab &t = *focused_editor_pane()->tabs.at(index);
   return t.editor.has_pending_edit_job() || save_in_flight_for(t);
 }
 
 std::string App::tab_path(std::size_t index) const {
-  const Tab &t = *tabs_.at(index);
+  const Tab &t = *focused_editor_pane()->tabs.at(index);
   return t.session.has_path() ? t.session.path() : std::string{};
 }
 
 std::pair<std::size_t, std::size_t> App::tab_cursor(std::size_t index) const {
   // 1-based for the Lua info rows (the doc methods count from 0, but the
   // info surface spells caret positions 1-based like the status bar).
-  const editor::Cursor &caret = tabs_.at(index)->editor.cursor();
-  const document::Document &doc = tabs_.at(index)->doc;
-  return {caret.line(doc) + 1, caret.char_col(doc) + 1};
+  const Editor_pane *pane = focused_editor_pane();
+  const Tab &t = *pane->tabs.at(index);
+  const editor::Cursor &caret = t.editor.cursor(pane->view_slot);
+  return {caret.line(t.doc) + 1, caret.char_col(t.doc) + 1};
 }
 
 // -- tab bar (stage 14 F3): the strip's data and the status segment --------
@@ -2339,64 +3402,56 @@ std::string App::tab_display_name(std::size_t index) const {
   // The session owns the naming rules (both separators, Windows
   // non-representable names, "Untitled"); this method is a thin test seam
   // over it. A bad index throws, same contract as tab_document.
-  return tabs_.at(index)->session.display_name();
+  return focused_editor_pane()->tabs.at(index)->session.display_name();
 }
 
 std::string App::tab_status_text() const {
   // The status bar's passive segment: "<name>[ •] <i+1>/<n>", 1-based, the
-  // bullet marking unsaved bytes. Pure over (tabs_, active_tab_), so tests
-  // assert it directly.
-  return tab_display_name(active_tab_) +
-         (tab_dirty(active_tab_) ? " • " : " ") +
-         std::to_string(active_tab_ + 1) + "/" + std::to_string(tabs_.size());
+  // bullet marking unsaved bytes. Pane-relative (the focused pane's list).
+  const std::size_t index = active_tab_index();
+  return tab_display_name(index) + (tab_dirty(index) ? " • " : " ") +
+         std::to_string(index + 1) + "/" + std::to_string(tab_count());
 }
 
 std::vector<ui::Tab_bar_item> App::tab_bar_items() const {
+  return tab_bar_items(*focused_editor_pane());
+}
+
+std::vector<ui::Tab_bar_item>
+App::tab_bar_items(const Editor_pane &pane) const {
   // Snapshot the iteration bound at loop start: the per-tab ask runs Lua
   // (up to the frame budget each), and a handler may open/close tabs
-  // mid-loop — a re-read tabs_.size() could shrink under the loop (an
-  // index past the live size is UB), and a shifted list would silently
-  // retarget the item at a different tab. The live size is re-checked per
-  // iteration; the loop stops rather than read past the snapshot.
-  const std::size_t count = tabs_.size();
+  // mid-loop — a re-read size could shrink under the loop (an index past
+  // the live size is UB), and a shifted list would silently retarget the
+  // item at a different tab. The live size is re-checked per iteration.
+  const std::size_t count = pane.tabs.size();
   std::vector<ui::Tab_bar_item> items;
   items.reserve(count);
   // No-slot fast path: one name-only registry scan per rebuild — the
   // common case (nothing registered tabbar.render) costs zero Lua work
-  // per frame; before this, the loop entered Lua up to kTabMaxVisible
-  // times per frame just to receive empty answers back.
+  // per frame.
   const bool ask_labels =
       script_ != nullptr && script_->has_slot("tabbar.render");
-  // One focused-mode-stack copy per rebuild, not per tab (the ask walks
-  // it; copying inside label_for would be one vector copy per visible
-  // tab per frame).
+  const bool focused_pane = &pane == focused_editor_pane();
+  // One focused-mode-stack copy per rebuild, not per tab.
   const std::vector<std::string> mode_stack =
       ask_labels ? script_->focused_mode_stack() : std::vector<std::string>{};
-  // One frame-wide memory-guard scope for the whole ask loop (see
-  // MemoryGuard::begin_frame): the worst case is ONE 20 ms stall per
-  // rebuild instead of kTabMaxVisible × 20 ms.
+  // One frame-wide memory-guard scope for the whole ask loop.
   if (ask_labels)
     script_->memory_guard().begin_frame(script::MemoryGuard::kTabBarTimeout);
   for (std::size_t i = 0; i < count; ++i) {
-    // A mid-ask close shrank the live list under the snapshot: stop
-    // rather than index past it.
-    if (i >= tabs_.size())
+    if (i >= pane.tabs.size())
       break;
-    const Tab &t = *tabs_[i];
+    const Tab &t = *pane.tabs[i];
     ui::Tab_bar_item item;
-    item.name = tab_display_name(i);
+    item.name = t.session.display_name();
     item.modified = unsaved(t);
-    item.active = i == active_tab_;
-    // tabbar.render replaces the per-tab LABEL TEXT only; the bar's
-    // chrome (palette, the x zone, the bullet, click zones, truncation)
-    // stays built-in. The ask rides here — not draw — so the press path
-    // and the paint can never disagree about a label; a non-empty answer
-    // is re-measured from the FINAL text so the x zone and the ellipsis
-    // stay aligned. Capped at the kTabMaxVisible tabs the strip can lay:
-    // items behind the "…" never paint a title, so asking the slot for
-    // them would be per-frame cost for nothing. Once the frame budget is
-    // spent, the remaining tabs keep their built-in titles.
-    if (ask_labels && i < ui::kTabMaxVisible &&
+    item.active = i == pane.active_tab;
+    // tabbar.render replaces the per-tab LABEL TEXT only. The slot's
+    // material reads the FOCUSED pane's list, so only that pane asks; a
+    // secondary pane keeps its built-in titles rather than risk a label
+    // from another list.
+    if (ask_labels && focused_pane && i < ui::kTabMaxVisible &&
         !script_->memory_guard().frame_exhausted())
       label_for(i, item, mode_stack);
     item.width = backend_->measure_text(item.name);
@@ -2421,7 +3476,7 @@ script::Tabbar_material App::tabbar_material(std::size_t index) const {
   const auto [line, col] = tab_cursor(index);
   row.cursor_line = line;
   row.cursor_col = col;
-  row.is_active = index == active_tab_;
+  row.is_active = index == active_tab_index();
   row.is_untitled = row.path.empty();
   return row;
 }
@@ -2492,17 +3547,14 @@ void App::install_filetree_asks(ui::File_tree_view &view) {
       [this](const ui::Filetree_row &row) { return filetree_decorate(row); });
 }
 
-ui::Tab_bar_geometry App::tab_bar_geometry() const {
-  // No member cache: the geometry is rebuilt from the live tabs_ at every
-  // use, so a resize or a close landing between draw and a press can never
-  // redirect the press to a different tab through stale rects.
-  return ui::compute_tab_bar(editor_container_->rect(), tab_bar_items());
+ui::Tab_bar_geometry App::tab_bar_geometry(const Editor_pane &pane) const {
+  return ui::compute_tab_bar(pane.container->rect(), tab_bar_items(pane));
 }
 
-ui::Rect App::editor_body_rect() const {
+ui::Rect App::editor_body_rect(const Editor_pane &pane) const {
   // The strip takes layout space at the panel's top; min() keeps a panel
   // shorter than the strip from yielding a negative body height.
-  const ui::Rect &panel = editor_container_->rect();
+  const ui::Rect &panel = pane.container->rect();
   const float strip = std::min(panel.h, ui::kTabBarHeight);
   return ui::Rect{panel.x, panel.y + strip, panel.w, panel.h - strip};
 }
@@ -2535,9 +3587,8 @@ bool App::open_path(const std::filesystem::path &path) {
   // browsing; the next click or wheel must stay in the panel). Every other
   // activation path (fuzzy, file ops, open_recent) hands the keyboard back.
   if (!tree_click_open_) {
-    if (ui::Panel *editor =
-            focus_manager_.find_by_kind(ui::Widget_kind::editor))
-      focus_manager_.set_focus(editor->id());
+    if (Editor_pane *editor = focused_editor_pane())
+      focus_manager_.set_focus(editor->container->id());
   }
   return true;
 }
@@ -2734,7 +3785,10 @@ bool App::adopt_external_content(const std::string &path) {
     return false;
   finish_buffer_swap(path, std::move(content), std::move(mapped));
   t.editor.select_range(saved_byte, saved_byte);
-  t.viewport.ensure_cursor_visible(t.editor.cursor().line(t.doc));
+  if (Editor_pane *focused = focused_editor_pane())
+    if (Tab *focused_tab = focused->tab())
+      focused->view->viewport().ensure_cursor_visible(
+          focused_tab->editor.cursor().line(focused_tab->doc));
   return true;
 }
 
@@ -3512,8 +4566,8 @@ float App::band_height() const {
     return static_cast<float>(band_rows) * line_h + 10.0f;
   }
   if (references_band_) {
-    const std::size_t rows = std::min(references_band_->refs.size(),
-                                      std::size_t{12});
+    const std::size_t rows =
+        std::min(references_band_->refs.size(), std::size_t{12});
     const float extra = references_band_->pending ? 2.0f : 1.0f;
     return (static_cast<float>(rows) + extra) * line_h + 10.0f;
   }
@@ -3668,8 +4722,8 @@ void App::fuzzy_accept_selected() {
       switch_state_off();
     }
   }
-  if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
-    focus_manager_.set_focus(editor->id());
+  if (Editor_pane *editor = focused_editor_pane())
+    focus_manager_.set_focus(editor->container->id());
 }
 
 void App::draw_fuzzy(float line_h) {
@@ -3940,8 +4994,7 @@ void App::references_click() {
       std::min(references_band_->refs.size(), std::size_t{12});
   if (visible == 0)
     return;
-  const auto row =
-      static_cast<std::size_t>((pointer_y_ - rows_top) / line_h);
+  const auto row = static_cast<std::size_t>((pointer_y_ - rows_top) / line_h);
   if (row >= visible)
     return;
   const std::size_t first = references_band_->selected >= visible
@@ -4027,8 +5080,8 @@ void App::draw_references_band(float line_h) {
   } else if (references_band_->pending) {
     header = "References (searching…)";
   } else {
-    header = "References (" +
-             std::to_string(references_band_->refs.size()) + ")";
+    header =
+        "References (" + std::to_string(references_band_->refs.size()) + ")";
   }
   backend_->draw_text(
       kMargin, text_y,
@@ -4046,8 +5099,7 @@ void App::draw_references_band(float line_h) {
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
-    const render::Color base =
-        index == selected ? kLineNoCurFg : kStatusFg;
+    const render::Color base = index == selected ? kLineNoCurFg : kStatusFg;
     const Refs_band::Row_style *style =
         index < references_band_->row_styles.size()
             ? &references_band_->row_styles[index]
@@ -4097,8 +5149,7 @@ std::vector<render::Segment> App::syntax_segments(std::string_view text,
 
 float App::draw_segments(float x, float y,
                          const std::vector<render::Segment> &segments,
-                         std::size_t from, std::size_t to,
-                         render::Color base) {
+                         std::size_t from, std::size_t to, render::Color base) {
   for (const render::Segment &segment : segments) {
     const std::size_t seg_start = segment.doc_offset;
     const std::size_t seg_end = seg_start + segment.text.size();
@@ -4127,8 +5178,7 @@ bool App::build_ref_window(const lsp::Ref_location &ref,
   const std::size_t begin = line > 4 ? line - 4 : 0;
   highlight = line - begin;
   const std::filesystem::path path = platform::uri_to_path(ref.uri);
-  const Tab *target =
-      path.empty() ? nullptr : find_tab_by_path(path.string());
+  const Tab *target = path.empty() ? nullptr : find_tab_by_path(path.string());
   bool sliced = false;
   if (target != nullptr) {
     // Open tab: one bounded slice (the rope throws on an out-of-range
@@ -4218,17 +5268,16 @@ void App::draw_references_peek(float line_h) {
   const float y = std::max(0.0f, band_top - height - 4.0f);
   backend_->draw_rect(kMargin, y, width, height, kPanelBg);
   backend_->draw_rect(kMargin, y, width, 1.0f, separator_color());
-  const std::string title = fit_status_text(
-      *backend_, references_peek_->title, width - 2.0f * kMargin);
+  const std::string title = fit_status_text(*backend_, references_peek_->title,
+                                            width - 2.0f * kMargin);
   backend_->draw_text(kMargin * 2.0f, y + 5.0f, title, kStatusFg);
   backend_->set_clip(kMargin, y, width, height);
   for (std::size_t i = 0; i < references_peek_->lines.size(); ++i) {
     const float row_y = y + 5.0f + static_cast<float>(i + 1) * line_h + 2.0f;
     if (i == references_peek_->highlight)
       backend_->draw_rect(kMargin, row_y, width, line_h, kCurrentLineBg);
-    const render::Color base = i == references_peek_->highlight
-                                   ? kLineNoCurFg
-                                   : kStatusFg;
+    const render::Color base =
+        i == references_peek_->highlight ? kLineNoCurFg : kStatusFg;
     if (references_peek_->segments.empty() ||
         i >= references_peek_->line_ranges.size()) {
       backend_->draw_text(kMargin * 2.0f, row_y, references_peek_->lines[i],
@@ -4243,18 +5292,16 @@ void App::draw_references_peek(float line_h) {
           from + std::min(references_peek_->hit_from, line_bytes);
       const std::size_t hit_end =
           from + std::min(references_peek_->hit_to, line_bytes);
-      float x = draw_segments(kMargin * 2.0f, row_y,
-                              references_peek_->segments, from, hit_begin,
-                              base);
-      const std::string_view hit(
-          references_peek_->lines[i].data() + (hit_begin - from),
-          hit_end - hit_begin);
+      float x = draw_segments(kMargin * 2.0f, row_y, references_peek_->segments,
+                              from, hit_begin, base);
+      const std::string_view hit(references_peek_->lines[i].data() +
+                                     (hit_begin - from),
+                                 hit_end - hit_begin);
       // Themed like the editor's match highlight (§3.4): the fallback is
       // only for a theme that omits the style.
-      backend_->draw_text(
-          x, row_y, hit,
-          ui::resolve_color(&applied_theme_.styles, "search.match",
-                            kRenameHitFg));
+      backend_->draw_text(x, row_y, hit,
+                          ui::resolve_color(&applied_theme_.styles,
+                                            "search.match", kRenameHitFg));
       x += backend_->measure_text(hit);
       draw_segments(x, row_y, references_peek_->segments, hit_end, to, base);
       continue;
@@ -4428,8 +5475,8 @@ void App::browser_enter() {
       switch_state_off();
     }
   }
-  if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
-    focus_manager_.set_focus(editor->id());
+  if (Editor_pane *editor = focused_editor_pane())
+    focus_manager_.set_focus(editor->container->id());
 }
 
 void App::browser_choose() {
@@ -4459,8 +5506,8 @@ void App::browser_choose() {
                        path_string(dir).value_or("<unrepresentable path>") +
                        " as the workspace");
   }
-  if (ui::Panel *editor = focus_manager_.find_by_kind(ui::Widget_kind::editor))
-    focus_manager_.set_focus(editor->id());
+  if (Editor_pane *editor = focused_editor_pane())
+    focus_manager_.set_focus(editor->container->id());
 }
 
 void App::browser_up() {
@@ -5094,12 +6141,11 @@ bool App::service_save() {
                         // dismissal here; everything else is
                         // the shared activate-before-save
                         // validation.
-                        const auto index = index_of_tab(owner_id);
-                        if (!index) {
+                        if (!index_of_tab(owner_id)) {
                           notifications_.dismiss(message_id);
                           return;
                         }
-                        if (!activate_for_save(*index))
+                        if (!activate_for_save_by_id(owner_id))
                           return; // refused: the error stays up
                         // Only a retry that actually started
                         // consumes the failure it answers; a
@@ -5206,13 +6252,14 @@ bool App::service_save() {
         // state instead of silently dropping the confirmed close.
         owner_tab.close_after_save = false;
         post_message(Severity::warn, std::string(kUnsaved_close_notice));
-      } else if (tab_busy(*index)) {
+      } else if (owner_tab.editor.has_pending_edit_job() ||
+                 save_in_flight_for(owner_tab)) {
         // A cut job still writes the owner after the save: keep the tab
         // until it drains.
         owner_tab.close_after_save = false;
         post_message(Severity::warn, std::string(kBusy_close_notice));
       } else {
-        static_cast<void>(teardown_tab(*index));
+        static_cast<void>(teardown_tab(owner_id));
       }
     }
   }
@@ -5344,8 +6391,7 @@ void App::sync_text_input() {
       (active->text_input_policy ==
            keymap::state::Text_input_policy::redirect &&
        active->on_text_input);
-  const bool want =
-      panel_wants_text || (!panel_owns_keyboard() && wants_text);
+  const bool want = panel_wants_text || (!panel_owns_keyboard() && wants_text);
   if (want == text_input_on_)
     return;
   text_input_on_ = want;
@@ -5387,6 +6433,15 @@ void App::clear_preedit() {
 }
 
 void App::draw() {
+  // Render-phase latch: the draw loops hold raw pane/tab pointers, so any
+  // close landing inside a render-phase Lua ask (tabbar.render, visible
+  // rules) would free them mid-frame. Closes funnel through the two seams
+  // below, which refuse while the latch is set.
+  struct Render_phase_guard {
+    bool &flag;
+    explicit Render_phase_guard(bool &f) : flag(f) { f = true; }
+    ~Render_phase_guard() { flag = false; }
+  } render_phase_guard{render_phase_};
   // Incremental composition: while a frame target exists the whole frame is
   // painted into it and copies back once at the end. `terminal_only` (set by
   // the run loop when the only dirty source was terminal output) narrows the
@@ -5410,18 +6465,60 @@ void App::draw() {
         frame_target_ != nullptr && backend_->bind_target(frame_target_.get());
   }
   const bool render_stats = render_stats_enabled();
-  const auto stats_begin =
-      render_stats ? std::chrono::steady_clock::now()
-                   : std::chrono::steady_clock::time_point{};
+  const auto stats_begin = render_stats
+                               ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
   const float line_h = backend_->line_height();
   // The editor body reports the document-line span it draws. Visual rows are
   // the scroll unit, so a wrapped window must not feed a row count into the
   // property pass or the visible-range edge below (wrapping would inflate
-  // the range, not shrink it).
-  const std::size_t first_line = editor_view_->first_line();
-  const std::size_t last_line = editor_view_->last_visible_line();
-  const std::size_t visible =
-      last_line >= first_line ? last_line - first_line + 1 : 0;
+  // the range, not shrink it). Split panes each draw their own window: the
+  // property pass covers every visible pane, while the script edge and the
+  // status readouts follow the FOCUSED pane.
+  struct Pane_span {
+    Editor_pane *pane = nullptr;
+    std::size_t first_line = 0;
+    std::size_t last_line = 0;
+    std::size_t visible = 0;
+    std::size_t first_byte = 0;
+    std::size_t last_byte = 0;
+  };
+  const auto span_of = [this](Editor_pane &pane) {
+    Pane_span span;
+    span.pane = &pane;
+    span.first_line = pane.view->first_line();
+    span.last_line = pane.view->last_visible_line();
+    span.visible = span.last_line >= span.first_line
+                       ? span.last_line - span.first_line + 1
+                       : 0;
+    span.first_byte = pane.view->viewport().line_offset(span.first_line);
+    if (pane.tab() == nullptr)
+      return span; // zero span: an emptied pane must not deref a null tab
+    const std::size_t vis_last = span.first_line + span.visible;
+    const document::Document &doc = pane.tab()->doc;
+    span.last_byte = doc.line_exists(vis_last)
+                         ? doc.byte_offset_of_line(vis_last)
+                         : doc.byte_length();
+    return span;
+  };
+  std::vector<Pane_span> pane_spans;
+  for (const auto &pane : editor_panes_) {
+    if (pane->container == nullptr || !pane->container->visible() ||
+        pane->container->rect().empty() || pane->tab() == nullptr)
+      continue;
+    pane_spans.push_back(span_of(*pane));
+  }
+  // The focused window (or the primary body when the focus sits elsewhere)
+  // drives the script range edge and the stats line.
+  const Pane_span focus_span = [&] {
+    if (Editor_pane *focused = focused_editor_pane())
+      if (focused->tab() != nullptr)
+        return span_of(*focused);
+    return span_of(primary_pane());
+  }();
+  const std::size_t first_line = focus_span.first_line;
+  const std::size_t last_line = focus_span.last_line;
+  const std::size_t visible = focus_span.visible;
   const bool echo_mode = echo_active();
 
   // The render chain lives here (ruling 15): on_before_render fires at
@@ -5441,21 +6538,29 @@ void App::draw() {
     queue_script_hook("on_visible_range_changed");
   }
 
-  // Highlight every drawn row. A document whose visible lines fit the
-  // per-row draw prefix is one query; otherwise the drawn prefixes are
-  // queried per contiguous run, so the rows below the budget keep their
-  // colors and a pathological line's skipped middle is never parsed or
-  // highlighted. (Back-to-back runs may re-window the parser once each;
-  // only a file with multi-KiB lines pays that.)
-  const std::size_t vis_last = first_line + visible;
-  const std::size_t first_byte = tab().viewport.line_offset(first_line);
-  const std::size_t visible_last_byte =
-      tab().doc.line_exists(vis_last) ? tab().doc.byte_offset_of_line(vis_last)
-                                      : tab().doc.byte_length();
-
-  // Render properties: syntax now; LSP diagnostics (priority 100) will use
-  // the same tree later. Rebuilt per frame by design.
-  document::PropertyIntervalTree properties;
+  // Render properties are per pane: every visible pane gets its own
+  // window's syntax/Lua/LSP spans from its own buffer. The single
+  // Syntax_engine is switched between the distinct visible buffers (parked
+  // trees resume) and left on the focused tab afterwards.
+  const auto load_syntax = [this](Tab &t) {
+    if (syntax_tab_ == &t)
+      return;
+    if (syntax_tab_ != nullptr)
+      syntax_.park(syntax_tab_->id, syntax_tab_->doc);
+    syntax_tab_ = &t;
+    if (!t.session.has_path())
+      return;
+    const auto lang = syntax::language_for_path(t.session.path());
+    if (lang.empty())
+      return;
+    if (!syntax_.resume(t.id, t.doc, lang)) {
+      if (auto opened = syntax_.open(lang, t.doc); !opened)
+        log_.warning("syntax highlighting unavailable: " +
+                     syntax::message(opened.error()));
+    }
+  };
+  std::unordered_map<Editor_pane *, document::PropertyIntervalTree>
+      pane_properties;
   // Sub-phase timing for the prep stage (OTTER_RENDER_STATS): the syntax
   // query, the per-span property build and the Lua rule pass are the three
   // candidates when `prep` dominates a frame.
@@ -5463,115 +6568,154 @@ void App::draw() {
     return render_stats ? std::chrono::steady_clock::now()
                         : std::chrono::steady_clock::time_point{};
   };
-  auto prep_syntax_begin = prep_mark();
+  const auto prep_syntax_begin = prep_mark();
   auto span_build_begin = prep_syntax_begin;
-  const auto add_syntax_spans = [&](std::size_t from, std::size_t to) {
+  const auto collect_syntax = [&](Tab &t, std::size_t from, std::size_t to,
+                                  std::vector<syntax::Span> &out) {
     // Windowed parsing: only a streamed document needs this (heap documents
     // were parsed whole at open); it is a no-op inside the current window.
-    const auto window_begin =
-        render_stats ? std::chrono::steady_clock::now()
-                     : std::chrono::steady_clock::time_point{};
-    syntax_.ensure_window(from, to, tab().doc);
+    const auto window_begin = render_stats
+                                  ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
+    syntax_.ensure_window(from, to, t.doc);
     if (render_stats)
       g_render_stats.window_ns += static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now() - window_begin)
               .count());
-    const auto query_begin =
-        render_stats ? std::chrono::steady_clock::now()
-                     : std::chrono::steady_clock::time_point{};
-    const std::vector<syntax::Span> spans = syntax_.highlight_spans(from, to);
+    const auto query_begin = render_stats
+                                 ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
+    std::vector<syntax::Span> spans = syntax_.highlight_spans(from, to);
     if (render_stats)
       g_render_stats.syntax_query_ns += static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now() - query_begin)
               .count());
-    if (render_stats) {
-      span_build_begin = std::chrono::steady_clock::now();
+    if (render_stats)
       g_render_stats.spans_built += spans.size();
+    out.insert(out.end(), std::make_move_iterator(spans.begin()),
+               std::make_move_iterator(spans.end()));
+  };
+  for (const Pane_span &span : pane_spans) {
+    Tab *pane_tab = span.pane->tab();
+    if (pane_tab == nullptr)
+      continue;
+    document::PropertyIntervalTree &properties = pane_properties[span.pane];
+    const std::size_t visible_rows = span.visible;
+    const std::uint64_t revision = pane_tab->doc.revision();
+    const Syntax_cache_key cache_key{span.pane->pane_no, pane_tab->id};
+    auto cache_it = syntax_cache_.find(cache_key);
+    const bool cache_hit = cache_it != syntax_cache_.end() &&
+                           cache_it->second.revision == revision &&
+                           cache_it->second.first_byte == span.first_byte &&
+                           cache_it->second.last_byte == span.last_byte &&
+                           cache_it->second.visible_rows == visible_rows;
+    const std::vector<syntax::Span> *pane_syntax = nullptr;
+    if (cache_hit) {
+      pane_syntax = &cache_it->second.spans;
+    } else {
+      load_syntax(*pane_tab);
+      std::vector<syntax::Span> fresh;
+      if (span.last_byte <= span.first_byte ||
+          span.last_byte - span.first_byte <= kLineDrawBytes * visible_rows) {
+        collect_syntax(*pane_tab, span.first_byte, span.last_byte, fresh);
+      } else {
+        // A line drawn whole extends the run through its '\n'; a truncated
+        // line closes the run before its skipped middle, and the next whole
+        // line opens a new one.
+        std::size_t run_from = span.first_byte;
+        bool run_open = true;
+        for (std::size_t i = 0; i < visible_rows; ++i) {
+          const std::size_t line = span.first_line + i;
+          const std::size_t ls = span.pane->view->viewport().line_offset(line);
+          const std::size_t line_bytes =
+              span.pane->view->viewport().line_text(line).size();
+          if (line_bytes <= kLineDrawBytes) {
+            if (!run_open) {
+              run_from = ls;
+              run_open = true;
+            }
+            continue;
+          }
+          if (!run_open)
+            run_from = ls;
+          collect_syntax(*pane_tab, run_from, ls + kLineDrawBytes, fresh);
+          run_open = false;
+        }
+        if (run_open)
+          collect_syntax(*pane_tab, run_from, span.last_byte, fresh);
+      }
+      Syntax_window_cache entry;
+      entry.revision = revision;
+      entry.first_byte = span.first_byte;
+      entry.last_byte = span.last_byte;
+      entry.visible_rows = visible_rows;
+      entry.spans = std::move(fresh);
+      Syntax_window_cache &slot = syntax_cache_[cache_key];
+      slot = std::move(entry);
+      pane_syntax = &slot.spans;
     }
-    for (const syntax::Span &span : spans) {
+    span_build_begin = prep_mark();
+    for (const syntax::Span &syntax_span : *pane_syntax) {
       document::PropertySpan prop;
-      prop.start_byte = span.start_byte;
-      prop.end_byte = span.end_byte;
+      prop.start_byte = syntax_span.start_byte;
+      prop.end_byte = syntax_span.end_byte;
       prop.source = "tree-sitter";
       prop.priority = 10;
-      prop.props.emplace("face",
-                         render::capture_style(applied_theme_, span.scope));
-      // The query returns disjoint ranges over a fresh per-frame tree:
-      // append skips insert()'s O(n) duplicate scan (the O(n^2) build that
-      // showed up as the dominant prep cost on a large file).
+      prop.props.emplace(
+          "face", render::capture_style(applied_theme_, syntax_span.scope));
       properties.append(std::move(prop));
     }
-    if (render_stats)
+    if (render_stats &&
+        span_build_begin != std::chrono::steady_clock::time_point{}) {
       g_render_stats.span_build_ns += static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now() - span_build_begin)
               .count());
-  };
-  if (visible_last_byte <= first_byte ||
-      visible_last_byte - first_byte <= kLineDrawBytes * visible) {
-    add_syntax_spans(first_byte, visible_last_byte);
-  } else {
-    // A line drawn whole extends the run through its '\n'; a truncated line
-    // closes the run before its skipped middle, and the next whole line
-    // opens a new one.
-    std::size_t run_from = first_byte;
-    bool run_open = true;
-    for (std::size_t i = 0; i < visible; ++i) {
-      const std::size_t line = first_line + i;
-      const std::size_t ls = tab().viewport.line_offset(line);
-      const std::size_t line_bytes = tab().viewport.line_text(line).size();
-      if (line_bytes <= kLineDrawBytes) {
-        if (!run_open) {
-          run_from = ls;
-          run_open = true;
-        }
-        continue;
-      }
-      if (!run_open)
-        run_from = ls;
-      add_syntax_spans(run_from, ls + kLineDrawBytes);
-      run_open = false;
     }
-    if (run_open)
-      add_syntax_spans(run_from, visible_last_byte);
+    // Script rules (rulings 2/3) join between syntax and diagnostics: one
+    // budgeted pass per pane; failures log rate-limited and never break the
+    // frame.
+    const auto prep_rules_begin = prep_mark();
+    if (script_ != nullptr)
+      script_->run_visible_rules(pane_tab->doc, span.first_byte, span.last_byte,
+                                 properties);
+    if (render_stats &&
+        prep_rules_begin != std::chrono::steady_clock::time_point{}) {
+      g_render_stats.rules_ns += static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - prep_rules_begin)
+              .count());
+    }
+    // LSP diagnostics (priority 100) paint over syntax colors. A zero-width
+    // range (e.g. "expected ;") gets one byte so it stays visible.
+    const std::string lsp_uri = lsp_.uri_for(pane_tab->doc);
+    if (!lsp_uri.empty()) {
+      for (const lsp::Diagnostic *diagnostic :
+           lsp_.diagnostics().query(lsp_uri, span.first_byte, span.last_byte)) {
+        document::PropertySpan prop;
+        prop.start_byte = diagnostic->start_byte;
+        prop.end_byte =
+            std::max(diagnostic->end_byte, diagnostic->start_byte + 1);
+        prop.source = "lsp:diag";
+        prop.priority = 100;
+        prop.props.emplace("face",
+                           diagnostic_face(applied_theme_, *diagnostic));
+        properties.append(std::move(prop));
+      }
+    }
   }
-  // Script rules (rulings 2/3) join between syntax and diagnostics: one
-  // 50 ms budgeted pass; failures log rate-limited and never break the
-  // frame. Collected spans enter as lua-rule (priority 10) properties.
-  const auto prep_rules_begin = prep_mark();
-  if (render_stats && prep_syntax_begin != std::chrono::steady_clock::time_point{}) {
+  if (render_stats &&
+      prep_syntax_begin != std::chrono::steady_clock::time_point{}) {
     g_render_stats.syntax_ns += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
-            prep_rules_begin - prep_syntax_begin)
+            std::chrono::steady_clock::now() - prep_syntax_begin)
             .count());
   }
-  if (script_ != nullptr)
-    script_->run_visible_rules(tab().doc, first_byte, visible_last_byte,
-                               properties);
-  if (render_stats && prep_rules_begin != std::chrono::steady_clock::time_point{}) {
-    g_render_stats.rules_ns += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - prep_rules_begin)
-            .count());
-  }
-  // LSP diagnostics (priority 100) paint over syntax colors. A zero-width
-  // range (e.g. "expected ;") gets one byte so it stays visible.
-  const std::string lsp_uri = lsp_.uri_for(tab().doc);
-  if (!lsp_uri.empty()) {
-    for (const lsp::Diagnostic *diagnostic :
-         lsp_.diagnostics().query(lsp_uri, first_byte, visible_last_byte)) {
-      document::PropertySpan prop;
-      prop.start_byte = diagnostic->start_byte;
-      prop.end_byte =
-          std::max(diagnostic->end_byte, diagnostic->start_byte + 1);
-      prop.source = "lsp:diag";
-      prop.priority = 100;
-      prop.props.emplace("face", diagnostic_face(applied_theme_, *diagnostic));
-      properties.append(std::move(prop));
-    }
-  }
+  // Leave the engine on the focused buffer for commands and the next frame.
+  if (syntax_tab_ != &tab())
+    load_syntax(tab());
   // Every selection paints its own range in the panel; the caret block may
   // be scrolled out of view while a selection is not. The signature edge
   // below only needs the integer fields.
@@ -5605,13 +6749,20 @@ void App::draw() {
   // preedit and carets), and App supplies only the per-frame state it owns
   // (theme, property tree, composition, echo) through Chrome. Hidden leaves
   // are absent from the list entirely, so nothing paints outside its slot.
-  editor_view_->set_frame(
-      {echo_mode, preedit_, preedit_cursor_, preedit_sel_end_});
+  for (const auto &pane : editor_panes_)
+    pane->view->set_frame(
+        {echo_mode, preedit_, preedit_cursor_, preedit_sel_end_});
   // Highlights are viewport-scoped: a scroll invalidates them even when the
-  // query and the document did not change.
-  if (search_query_ && editor_view_ != nullptr &&
-      editor_view_->first_line() != search_highlight_first_line_)
-    search_highlights_dirty_ = true;
+  // query and the document did not change. Every pane tracks its own first
+  // painted line.
+  if (search_query_) {
+    for (const auto &pane : editor_panes_) {
+      if (pane->container == nullptr || !pane->container->visible())
+        continue;
+      if (pane->view->first_line() != pane->search_highlight_first_line)
+        search_highlights_dirty_ = true;
+    }
+  }
   if (search_highlights_dirty_)
     refresh_search_highlights();
   const ui::Chrome chrome{&applied_theme_.styles, &applied_theme_};
@@ -5633,8 +6784,12 @@ void App::draw() {
     // that rect anyway. The body starts BELOW the tab strip: render and
     // update_metrics get the same shrunk rect (editor_body_rect), so the
     // cached row origin and the byte mapping stay one frame in step.
-    if (panel == editor_container_) {
-      editor_view_->render(*backend_, editor_body_rect(), chrome, &properties);
+    if (Editor_pane *pane = pane_for_panel(panel)) {
+      // Each pane renders from its own buffer's property tree (built above).
+      const document::PropertyIntervalTree *props = nullptr;
+      if (auto it = pane_properties.find(pane); it != pane_properties.end())
+        props = &it->second;
+      pane->view->render(*backend_, editor_body_rect(*pane), chrome, props);
     } else {
       panel->render(*backend_, panel->rect(), chrome);
     }
@@ -5643,8 +6798,7 @@ void App::draw() {
   // The tab strip paints after the panels (it covers the body's first rows)
   // and before the seams/overlays: rebuilt from the live tabs_ every frame,
   // the same on-demand geometry the press handler hit-tests.
-  if (editor_container_->visible() && !terminal_only) {
-    const std::vector<ui::Tab_bar_item> items = tab_bar_items();
+  if (!terminal_only) {
     // The strip's colors resolve through the shared chrome convention —
     // editor_view resolves its keys the same way — so a theme can override
     // the strip; none of the keys has a default entry, so an old theme
@@ -5660,9 +6814,16 @@ void App::draw() {
                           ui::kLineNoCurFg),
         ui::resolve_color(&applied_theme_.styles, "message.warn", kNoticeFg),
     };
-    ui::draw_tab_bar(*backend_,
-                     ui::compute_tab_bar(editor_container_->rect(), items),
-                     items, strip_palette);
+    // Every visible pane draws its OWN strip from its own tab list.
+    for (const auto &pane : editor_panes_) {
+      if (pane->container == nullptr || !pane->container->visible() ||
+          pane->container->rect().empty())
+        continue;
+      const std::vector<ui::Tab_bar_item> items = tab_bar_items(*pane);
+      ui::draw_tab_bar(*backend_,
+                       ui::compute_tab_bar(pane->container->rect(), items),
+                       items, strip_palette);
+    }
   }
   if (search_highlights_dirty_)
     refresh_search_highlights();
@@ -5670,7 +6831,7 @@ void App::draw() {
   // The focused non-editor panel paints a 2px accent on its top edge: the
   // visible half of click-to-focus (the keyboard follows it too).
   if (ui::Panel *focused = focus_manager_.focus();
-      focused != nullptr && focused != editor_container_ &&
+      focused != nullptr && pane_for_panel(focused) == nullptr &&
       focused->visible() && !focused->rect().empty()) {
     const ui::Rect &rect = focused->rect();
     backend_->draw_rect(rect.x, rect.y, rect.w, 2.0f,
@@ -5696,18 +6857,24 @@ void App::draw() {
     backend_->draw_rect(seam.x, seam.y, vertical ? seam.w + grow : seam.w,
                         vertical ? seam.h : seam.h + grow, seam_color);
   }
+  // A live tab drag paints its landing preview above the panels/seams.
+  if (tab_drag_.dragging)
+    draw_tab_drop_preview(*backend_);
   // A seam sits on the FOLLOWING child's leading pixel, so it would clip the
   // editor's own scrollbar corner; repaint the overlay bars above the seams.
-  if (editor_container_->visible())
-    editor_view_->render_overlay(*backend_);
+  for (const auto &pane : editor_panes_) {
+    if (pane->container != nullptr && pane->container->visible())
+      pane->view->render_overlay(*backend_);
+  }
   if (!echo_mode) {
+    ui::Editor_view &caret_view = active_editor_view();
     // The mergeable cursor hook rides the panel's caret-cache edge.
-    if (editor_view_->caret_moved())
+    if (caret_view.caret_moved())
       queue_script_hook("on_cursor_move");
     // IME candidates anchor at the rect's bottom edge (SDL maps the area to
     // the XIM spot at y + h); ending the rect at the text baseline removes
     // the descent + line-gap offset.
-    if (const auto &caret = editor_view_->caret_rect(); caret.has_value())
+    if (const auto &caret = caret_view.caret_rect(); caret.has_value())
       window_->set_text_input_area(static_cast<int>(caret->x),
                                    static_cast<int>(caret->y), 2,
                                    static_cast<int>(backend_->text_ascent()));
@@ -5897,8 +7064,7 @@ void App::draw() {
   else if (references_band_) {
     draw_references_peek(line_h);
     draw_references_band(line_h);
-  }
-  else if (fuzzy_)
+  } else if (fuzzy_)
     draw_fuzzy(line_h);
   else if (browser_)
     draw_browser(line_h);
@@ -5969,8 +7135,8 @@ void App::draw() {
               "present=%.1f first_line=%zu rows=%zu\n",
               ms(frame_ns), ms(ns(stats_begin, phase_prep)),
               ms(ns(phase_prep, phase_paint)), ms(ns(phase_paint, phase_tabs)),
-              ms(ns(phase_tabs, phase_status)), ms(ns(phase_status, phase_present)),
-              first_line, visible);
+              ms(ns(phase_tabs, phase_status)),
+              ms(ns(phase_status, phase_present)), first_line, visible);
     }
   }
 }
@@ -6116,8 +7282,7 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
   case Tab::Lsp_latch::Kind::references: {
     // A response whose generation moved (Esc cancelled the pending band, a
     // newer grr superseded it) lands nowhere.
-    if (latch.request_gen != 0 &&
-        latch.request_gen != references_pending_gen_)
+    if (latch.request_gen != 0 && latch.request_gen != references_pending_gen_)
       return;
     if (latch.refs.empty()) {
       if (references_band_ && references_band_->pending)
@@ -6273,9 +7438,8 @@ void App::jump_to_lsp_location(const std::string &request_uri,
   bool same_file = target_uri == request_uri;
   if (!same_file && tab().session.has_path()) {
     std::error_code ec;
-    same_file = std::filesystem::equivalent(
-                    platform::uri_to_path(target_uri), tab().session.path(),
-                    ec) &&
+    same_file = std::filesystem::equivalent(platform::uri_to_path(target_uri),
+                                            tab().session.path(), ec) &&
                 !ec;
   }
   if (same_file) {
@@ -6284,7 +7448,7 @@ void App::jump_to_lsp_location(const std::string &request_uri,
     // Landings run outside the command path (the response handler ticks
     // inside service_timers): without this pull a same-file jump moves the
     // caret off-screen and only shows on the next keypress.
-    editor_view_->ensure_caret_visible();
+    active_editor_view().ensure_caret_visible();
     record_nav_point();
     lsp_ui_dirty_ = true;
     return;
@@ -6861,10 +8025,9 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
         end = std::min(end, content.size());
         splices.push_back(Splice{begin, end, edit.new_text});
       }
-      std::sort(splices.begin(), splices.end(),
-                [](const Splice &a, const Splice &b) {
-                  return a.begin > b.begin;
-                });
+      std::sort(
+          splices.begin(), splices.end(),
+          [](const Splice &a, const Splice &b) { return a.begin > b.begin; });
       for (const Splice &splice : splices)
         content.replace(splice.begin, splice.end - splice.begin, splice.text);
       const std::string pre = [&] {
@@ -6873,13 +8036,12 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
         buffer << in2.rdbuf();
         return buffer.str();
       }();
-      if (auto written = file::write_atomic(path.string(), content);
-          !written) {
+      if (auto written = file::write_atomic(path.string(), content); !written) {
         ++failed;
         continue;
       }
-      txn.parts.push_back(Rename_txn::Part{path.string(), false, 0, 0, pre,
-                                           content});
+      txn.parts.push_back(
+          Rename_txn::Part{path.string(), false, 0, 0, pre, content});
       ++renamed;
       continue;
     }
@@ -6926,8 +8088,8 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
       ++failed;
       continue;
     }
-    txn.parts.push_back(Rename_txn::Part{path.string(), true, target->id,
-                                         target->doc.revision(), {}, {}});
+    txn.parts.push_back(Rename_txn::Part{
+        path.string(), true, target->id, target->doc.revision(), {}, {}});
     ++renamed;
     if (target == &tab())
       lsp_ui_dirty_ = true;
@@ -7001,8 +8163,7 @@ bool App::consume_rename_txn(bool forward) {
         txn.applied ? part.pre_content : part.post_content;
     // A failed disk write leaves that file on the other side: count it and
     // say so rather than reporting a clean revert/re-apply.
-    if (auto written = file::write_atomic(part.path, target_content);
-        !written)
+    if (auto written = file::write_atomic(part.path, target_content); !written)
       ++failed;
   }
   txn.applied = !txn.applied;
@@ -7293,28 +8454,11 @@ void App::select_search_match(const editor::Search_match &match) {
 
 void App::refresh_search_highlights() {
   search_highlights_dirty_ = false;
-  if (editor_view_ == nullptr)
+  if (editor_panes_.empty())
     return;
-  std::vector<ui::Editor_view::Search_range> ranges;
-  if (search_query_ && tab().doc.byte_length() != 0) {
-    // Only the visible window is painted — a few KiB of text per refresh.
-    // The stored match list is irrelevant here, so highlights stay correct
-    // in files whose match count runs past kMatch_cap, and scrolling
-    // refreshes them like every other painted window.
-    const std::size_t first_line = editor_view_->first_line();
-    const std::size_t last_line = editor_view_->last_visible_line();
-    search_highlight_first_line_ = first_line;
-    const std::size_t known = tab().doc.known_line_count();
-    const std::size_t length = tab().doc.byte_length();
-    const std::size_t first = tab().viewport.line_offset(first_line);
-    const std::size_t last = last_line + 1 < known
-                                 ? tab().viewport.line_offset(last_line + 1)
-                                 : length;
-    const std::size_t margin = std::max<std::size_t>(search_query_->size(), 1);
-    const std::size_t lo = first > margin ? first - margin : 0;
-    const std::size_t hi = std::min(length, last + margin);
-    const std::string slice = tab().doc.text_in_range(lo, hi);
-    std::vector<editor::Search_match> found;
+  const std::size_t length = tab().doc.byte_length();
+  // Compile the highlight program once for every pane's window.
+  if (search_query_ && length != 0) {
     if (!highlight_program_.valid() ||
         highlight_program_query_ != *search_query_ ||
         highlight_program_regex_ != search_regex_) {
@@ -7325,26 +8469,55 @@ void App::refresh_search_highlights() {
       highlight_program_query_ = *search_query_;
       highlight_program_regex_ = search_regex_;
     }
-    const editor::Regex_program &program = highlight_program_;
-    if (program.valid()) {
-      editor::Regex_window_result window = editor::scan_regex_window(
-          program, slice, search_whole_word_, /*bol=*/lo == 0,
-          /*eol=*/hi >= length, std::chrono::milliseconds(search_timeout_ms_));
-      found = std::move(window.matches);
-    }
-    constexpr std::size_t kMaxHighlights = 10000;
-    for (const editor::Search_match &match : found) {
-      const std::size_t start = lo + match.start;
-      if (start < first || start >= last)
-        continue; // a match starting in the view is the view's to paint
-      ranges.push_back({start, lo + match.end});
-      if (ranges.size() >= kMaxHighlights)
-        break;
-    }
   }
-  editor_view_->set_search_highlights(std::move(ranges));
-  if (search_query_)
-    search_highlight_first_line_ = editor_view_->first_line();
+  for (const auto &pane : editor_panes_) {
+    std::vector<ui::Editor_view::Search_range> ranges;
+    Tab *pane_tab = pane->tab();
+    const std::size_t pane_length =
+        pane_tab != nullptr ? pane_tab->doc.byte_length() : 0;
+    const bool painted =
+        search_query_ && pane_length != 0 && pane->container != nullptr &&
+        pane->container->visible() && !pane->container->rect().empty();
+    if (painted) {
+      // Only the visible window is painted — a few KiB of text per pane per
+      // refresh. Each pane reads its OWN buffer (panes may show different
+      // tabs); the stored match list is irrelevant here, so highlights stay
+      // correct in files whose match count runs past kMatch_cap.
+      const document::Document &doc = pane_tab->doc;
+      editor::Viewport &vp = pane->view->viewport();
+      const std::size_t first_line = pane->view->first_line();
+      const std::size_t last_line = pane->view->last_visible_line();
+      const std::size_t known = doc.known_line_count();
+      const std::size_t first = vp.line_offset(first_line);
+      const std::size_t last =
+          last_line + 1 < known ? vp.line_offset(last_line + 1) : pane_length;
+      const std::size_t margin =
+          std::max<std::size_t>(search_query_->size(), 1);
+      const std::size_t lo = first > margin ? first - margin : 0;
+      const std::size_t hi = std::min(pane_length, last + margin);
+      const std::string slice = doc.text_in_range(lo, hi);
+      std::vector<editor::Search_match> found;
+      if (highlight_program_.valid()) {
+        editor::Regex_window_result window = editor::scan_regex_window(
+            highlight_program_, slice, search_whole_word_, /*bol=*/lo == 0,
+            /*eol=*/hi >= pane_length,
+            std::chrono::milliseconds(search_timeout_ms_));
+        found = std::move(window.matches);
+      }
+      constexpr std::size_t kMaxHighlights = 10000;
+      for (const editor::Search_match &match : found) {
+        const std::size_t start = lo + match.start;
+        if (start < first || start >= last)
+          continue; // a match starting in the view is the view's to paint
+        ranges.push_back({start, lo + match.end});
+        if (ranges.size() >= kMaxHighlights)
+          break;
+      }
+    }
+    pane->view->set_search_highlights(std::move(ranges));
+    pane->search_highlight_first_line =
+        painted ? pane->view->first_line() : static_cast<std::size_t>(-1);
+  }
 }
 
 namespace {
@@ -8095,39 +9268,60 @@ bool App::save_session() {
 // seam would let a preempted tick record a LATER stamp than the gate was
 // evaluated against, and the next due() would wait an extra window for
 // nothing.
+namespace {
+Session_layout session_layout_of(const ui::Layout_node &node) {
+  Session_layout out;
+  out.weight = node.weight();
+  if (node.is_leaf()) {
+    out.kind = Session_layout::Kind::leaf;
+    out.panel_id = node.panel_id();
+    return out;
+  }
+  out.kind = Session_layout::Kind::split;
+  out.direction =
+      node.direction() == ui::Split_direction::row ? "row" : "column";
+  for (const ui::Layout_node &child : node.children())
+    out.children.push_back(session_layout_of(child));
+  return out;
+}
+} // namespace
+
 bool App::write_session_file(std::uint64_t now_ms) {
   Session_data data;
   data.workspace_root = workspace_root_string();
-  // The EMITTED index of the active tab: untitled tabs are skipped below,
-  // so the raw active_tab_ would point past the emitted row when untitled
-  // tabs sit left of the active one (restore maps last_active_tab through
-  // the emitted list).
-  std::size_t emitted = 0;
-  for (const auto &t : tabs_) {
-    // Untitled tabs carry no re-openable identity: nothing to restore, so
-    // nothing is emitted.
-    if (!t->session.has_path())
-      continue;
-    if (t.get() == &tab())
-      data.last_active_tab = emitted;
-    ++emitted;
-    Session_tab &entry = data.tabs.emplace_back();
-    entry.path = t->session.path();
-    const editor::Cursor &caret = t->editor.cursor();
-    entry.cursor.byte_offset = caret.byte();
-    entry.cursor.line = static_cast<std::uint32_t>(caret.line(t->doc));
-    entry.cursor.char_col = static_cast<std::uint32_t>(caret.char_col(t->doc));
-    entry.has_selection = t->editor.has_selection();
-    if (entry.has_selection) {
-      const auto [first, second] = t->editor.selection_range();
-      entry.sel_start = first;
-      entry.sel_end = second;
+  data.focused_pane =
+      focused_editor_pane() != nullptr ? focused_editor_pane()->id : "editor";
+  data.layout = session_layout_of(panel_layout_);
+  for (const auto &pane : editor_panes_) {
+    Session_pane saved;
+    saved.id = pane->id;
+    saved.active_tab = pane->active_tab;
+    for (Tab *t : pane->tabs) {
+      Session_tab entry;
+      entry.path = t->session.path(); // empty = untitled (restored fresh)
+      const editor::Cursor &caret = t->editor.cursor(pane->view_slot);
+      entry.cursor.byte_offset = caret.byte();
+      entry.cursor.line = static_cast<std::uint32_t>(caret.line(t->doc));
+      entry.cursor.char_col =
+          static_cast<std::uint32_t>(caret.char_col(t->doc));
+      const auto selections = t->editor.selections(pane->view_slot);
+      if (!selections.empty() && !selections.front().empty(t->doc)) {
+        entry.has_selection = true;
+        const auto [first, second] = selections.front().range(t->doc);
+        entry.sel_start = first;
+        entry.sel_end = second;
+      }
+      // The live anchor for the pane's shown tab; a background tab in this
+      // pane has its parked anchor in scroll_by_tab.
+      if (pane->tab() == t) {
+        entry.scroll_line = pane->view->scroll_anchor().line;
+      } else if (auto it = pane->scroll_by_tab.find(t->id);
+                 it != pane->scroll_by_tab.end()) {
+        entry.scroll_line = it->second.line;
+      }
+      saved.tabs.push_back(std::move(entry));
     }
-    // The parked anchor of a background tab. The ACTIVE tab's live scroll
-    // lives in the view (Tab::scroll is written only when a tab parks), so
-    // read the same source park_active_tab uses for it.
-    entry.scroll_line = (t.get() == &tab()) ? editor_view_->scroll_anchor().line
-                                            : t->scroll.line;
+    data.panes.push_back(std::move(saved));
   }
   const std::string file = session_file_path();
   if (file.empty()) {
@@ -8153,6 +9347,46 @@ bool App::write_session_file(std::uint64_t now_ms) {
 // restored tab count (0 on every early return and when no row produced a
 // tab — see app.h).
 std::size_t App::restore_session() {
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
+  if (render_phase_) {
+    status_notice_ = "Cannot restore a session while the frame is drawing";
+    return 0;
+  }
   if (!session_enabled_)
     return 0;
   const std::string file = session_file_path();
@@ -8166,6 +9400,219 @@ std::size_t App::restore_session() {
     log_.warning("session: corrupt or truncated; starting fresh");
     return 0;
   }
+  if (data->version == 3) {
+    restoring_session_ = true;
+    // 1. Validate the saved layout BEFORE recreating any pane: every leaf
+    // must name the primary or an editor- pane the file lists. An invalid
+    // tree degrades to a single-pane restore (every row lands in the
+    // primary) instead of leaving invisible, unplaceable leftovers.
+    std::unordered_map<std::string, Editor_pane *> pane_by_id;
+    pane_by_id[primary_pane().id] = &primary_pane();
+    std::unordered_set<std::string> placeable{primary_pane().id};
+    for (const Session_pane &saved : data->panes)
+      if (!saved.id.empty() && saved.id.rfind("editor-", 0) == 0)
+        placeable.insert(saved.id);
+    const std::function<bool(const Session_layout &)> valid_layout =
+        [&](const Session_layout &node) {
+          if (node.kind == Session_layout::Kind::leaf)
+            // Built-in panels (files/terminal/output) already exist in the
+            // fresh app; editor- panes are validated against the file's
+            // own list.
+            return !node.panel_id.empty() &&
+                   (placeable.count(node.panel_id) != 0 ||
+                    focus_manager_.find(node.panel_id) != nullptr);
+          if (node.children.size() < 2)
+            return false;
+          for (const Session_layout &child : node.children)
+            if (!valid_layout(child))
+              return false;
+          return true;
+        };
+    const bool layout_ok = valid_layout(data->layout);
+    std::uint32_t max_serial = 1;
+    if (layout_ok) {
+      // 2. Recreate the extra editor panes (slots from the free list; at
+      // startup it is empty, so the ids are the fresh sequential ones).
+      for (const Session_pane &saved : data->panes) {
+        if (saved.id.empty() || pane_by_id.count(saved.id) != 0)
+          continue;
+        if (saved.id.rfind("editor-", 0) != 0)
+          continue;
+        if (Editor_pane *created =
+                create_editor_pane(saved.id, allocate_pane_view_slot()))
+          pane_by_id[saved.id] = created;
+        try {
+          max_serial = std::max(
+              max_serial,
+              static_cast<std::uint32_t>(std::stoul(saved.id.substr(7))));
+        } catch (const std::exception &) {
+        }
+      }
+    }
+    next_editor_pane_serial_ =
+        std::max(next_editor_pane_serial_, max_serial + 1);
+
+    // 2b. Apply the panel layout (validated above; every leaf names a pane
+    // that now exists).
+    if (layout_ok) {
+      const std::function<ui::Layout_node(const Session_layout &)> convert =
+          [&](const Session_layout &node) {
+            if (node.kind == Session_layout::Kind::leaf)
+              return ui::Layout_node::leaf(node.panel_id, node.weight);
+            std::vector<ui::Layout_node> children;
+            children.reserve(node.children.size());
+            for (const Session_layout &child : node.children)
+              children.push_back(convert(child));
+            ui::Layout_node out = ui::Layout_node::split(
+                node.direction == "column" ? ui::Split_direction::column
+                                           : ui::Split_direction::row,
+                std::move(children));
+            out.set_weight(node.weight);
+            return out;
+          };
+      panel_layout_ = convert(data->layout);
+      layout_dirty_ = true;
+      recompute_layout_rects();
+    }
+
+    // 3. Open each pane's tabs. A clean untitled seed is kept so open_tab's
+    // placeholder rule can replace it; an unused seed is dropped afterwards
+    // (a first path already open in another pane appends a second view and
+    // leaves the seed behind).
+    std::unordered_set<std::string> consumed_rows;
+    for (const Session_pane &saved : data->panes) {
+      if (saved.id.empty() || !consumed_rows.insert(saved.id).second)
+        continue; // duplicate id in the file: the first row wins
+      auto found = pane_by_id.find(saved.id);
+      // A pane the layout could not host restores into the primary pane:
+      // its tabs must be visible, not silent invisible leftovers.
+      Editor_pane *pane =
+          found != pane_by_id.end() ? found->second : &primary_pane();
+      focus_manager_.set_focus(pane->id);
+      if (pane->tabs.empty())
+        open_fresh_tab(Tab_origin::restore);
+      Tab *seed = pane->tabs.empty() ? nullptr : pane->tabs.front();
+      if (seed == nullptr || seed->session.has_path()) {
+        open_fresh_tab(Tab_origin::restore);
+        seed = pane->tabs.back();
+      }
+      bool seed_consumed = false;
+      for (const Session_tab &row : saved.tabs) {
+        if (row.path.empty()) {
+          if (!seed_consumed && seed != nullptr && !seed->session.has_path()) {
+            seed->restored_placeholder = true; // the seed IS this row
+            seed_consumed = true;
+          } else {
+            open_fresh_tab(Tab_origin::restore);
+            if (!pane->tabs.empty())
+              pane->tabs.back()->restored_placeholder = true;
+          }
+          continue;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::path(row.path), ec)) {
+          log_.info("session: missing, skipped: " + row.path);
+          continue;
+        }
+        if (!load_file(row.path))
+          continue;
+        if (seed != nullptr && seed->session.has_path())
+          seed_consumed = true; // open_tab replaced the clean placeholder
+      }
+      if (seed != nullptr && !seed_consumed && !seed->session.has_path() &&
+          pane->tabs.size() > 1 && !unsaved(*seed)) {
+        for (std::size_t i = 0; i < pane->tabs.size(); ++i) {
+          if (pane->tabs[i] != seed)
+            continue;
+          pane->tabs.erase(pane->tabs.begin() + static_cast<std::ptrdiff_t>(i));
+          break;
+        }
+        // Drop the synthetic placeholder this pane no longer needs;
+        // destroy_tab_entry carries the full close-side cleanup (parse
+        // cache, LSP document state, syntax anchors, parked anchors).
+        destroy_tab_entry(*seed, /*record_recently_closed=*/false,
+                          /*close_live_parse=*/true, /*remove_registry=*/true);
+      }
+      // The saved index names the session's tab list, which never contains
+      // the synthetic seed: apply it AFTER the drop.
+      if (!pane->tabs.empty())
+        pane->active_tab = std::min(saved.active_tab, pane->tabs.size() - 1);
+    }
+
+    // 4. Per-pane cursor/selection/scroll (byte authority; clamp everything).
+    // Degraded layouts: rows whose saved pane was never created land on
+    // the primary pane (where pass 3 put their buffers) instead of being
+    // skipped; a duplicated saved id applies once.
+    std::vector<std::string> degraded_applied;
+    for (const Session_pane &saved : data->panes) {
+      auto found = pane_by_id.find(saved.id);
+      Editor_pane *pane = nullptr;
+      if (found != pane_by_id.end()) {
+        pane = found->second;
+      } else {
+        if (std::find(degraded_applied.begin(), degraded_applied.end(),
+                      saved.id) != degraded_applied.end())
+          continue;
+        degraded_applied.push_back(saved.id);
+        pane = &primary_pane();
+      }
+      std::size_t cursor_index = 0;
+      for (const Session_tab &row : saved.tabs) {
+        Tab *match = nullptr;
+        for (std::size_t i = cursor_index; i < pane->tabs.size(); ++i) {
+          Tab *candidate = pane->tabs[i];
+          if (candidate->session.path() == row.path) {
+            match = candidate;
+            cursor_index = i + 1;
+            break;
+          }
+        }
+        if (match == nullptr)
+          continue;
+        match->editor.ensure_view(pane->view_slot);
+        match->editor.set_active_view(pane->view_slot);
+        const std::size_t length = match->doc.byte_length();
+        const std::size_t byte = static_cast<std::size_t>(std::min(
+            row.cursor.byte_offset, static_cast<std::uint64_t>(length)));
+        static_cast<void>(match->editor.select_range(byte, byte));
+        if (row.has_selection) {
+          const std::size_t start = static_cast<std::size_t>(
+              std::min(row.sel_start, static_cast<std::uint64_t>(length)));
+          const std::size_t end = static_cast<std::size_t>(
+              std::min(row.sel_end, static_cast<std::uint64_t>(length)));
+          if (start <= end)
+            static_cast<void>(match->editor.select_range(start, end));
+        }
+        const std::size_t line = static_cast<std::size_t>(std::min(
+            row.scroll_line,
+            static_cast<std::uint64_t>(match->doc.known_line_count() - 1)));
+        pane->scroll_by_tab[match->id] = editor::Visual_row{line, 0};
+        if (pane->view_slot == 0)
+          match->scroll.line = line;
+      }
+    }
+
+    // 5. Focus and rebind. Restore-only placeholder protection ends here.
+    for (const auto &tab : tabs_)
+      tab->restored_placeholder = false;
+    Editor_pane *focus = nullptr;
+    if (auto it = pane_by_id.find(data->focused_pane); it != pane_by_id.end())
+      focus = it->second;
+    if (focus == nullptr)
+      focus = &primary_pane();
+    focus_manager_.set_focus(focus->id);
+    restoring_session_ = false;
+    // Restored anchors must land even though the passes above already
+    // attached every pane (is_bound_to would otherwise skip the rebind
+    // and keep the pre-restore scroll).
+    rebind_editor_panes(/*force=*/true);
+    rebind_active_surfaces();
+    session_throttle_ = {};
+    static_cast<void>(
+        emit_script_hook(*this, "on_session_restored", tabs_.size()));
+    return tabs_.size();
+  }
+
   // Pass 1. stored row index -> position in tabs_, recorded per PATH row;
   // an untitled row (hand-edited or older files may carry them) appends a
   // fresh untitled tab and maps through the surviving pathless tabs below.
@@ -8237,7 +9684,10 @@ std::size_t App::restore_session() {
   bool matched = false;
   for (const auto [stored, position] : opened) {
     if (stored == want) {
-      activate_tab(position);
+      if (const auto pane_index = pane_index_of_tab(tabs_[position]->id)) {
+        park_active_tab();
+        activate_tab(*pane_index);
+      }
       matched = true;
       break;
     }
@@ -8249,7 +9699,11 @@ std::size_t App::restore_session() {
     // unserved row keeps the last opened tab active — same as a skipped row.
     for (std::size_t r = 0; r < untitled_rows.size(); ++r) {
       if (untitled_rows[r] == want && r < untitled_positions.size()) {
-        activate_tab(untitled_positions[r]);
+        if (const auto pane_index =
+                pane_index_of_tab(tabs_[untitled_positions[r]]->id)) {
+          park_active_tab();
+          activate_tab(*pane_index);
+        }
         break;
       }
     }
@@ -8588,7 +10042,7 @@ void App::service_pending_jump() {
   // This landing runs outside the command path (execute's caret pull never
   // sees it): without the pull the file opens at its top and a target
   // below the fold reads as "the jump did not happen".
-  editor_view_->ensure_caret_visible();
+  active_editor_view().ensure_caret_visible();
   if (!jump.via_nav)
     record_nav_point(); // walking the timeline must not add new entries
 }
@@ -8603,7 +10057,7 @@ void App::draw_lsp_panels(float line_h) {
   // The popup anchors at the caret body's bottom edge; a caret scrolled out
   // of view falls back to the top margin exactly like the old cache did.
   float caret_y = kMargin;
-  if (const auto &caret = editor_view_->caret_rect(); caret.has_value())
+  if (const auto &caret = active_editor_view().caret_rect(); caret.has_value())
     caret_y = caret->y + caret->h;
 
   const auto draw_tooltip =
@@ -8640,7 +10094,7 @@ void App::draw_lsp_panels(float line_h) {
         const float panel_w = std::min(max_w, text_w + 24.0f);
         const float panel_h = static_cast<float>(rows) * line_h + 12.0f;
         float y = caret_y;
-        float x = editor_view_->text_left();
+        float x = active_editor_view().text_left();
         if (anchor_x >= 0.0f) {
           x = anchor_x + 14.0f;
           y = anchor_y + 18.0f;
@@ -8695,9 +10149,10 @@ void App::draw_lsp_panels(float line_h) {
     float y = caret_y;
     if (y + panel_h > layout_.status_top)
       y = std::max(kMargin, caret_y - panel_h - line_h);
-    const float x = std::min(std::max(kMargin, editor_view_->text_left() +
-                                                   editor_view_->caret_width()),
-                             win_w - panel_w - kMargin);
+    const float x =
+        std::min(std::max(kMargin, active_editor_view().text_left() +
+                                       active_editor_view().caret_width()),
+                 win_w - panel_w - kMargin);
     backend_->draw_rect(x, y, panel_w, panel_h, frame);
     backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
                         kPanelBg);
@@ -8741,9 +10196,10 @@ void App::draw_lsp_panels(float line_h) {
     float y = caret_y;
     if (y + panel_h > layout_.status_top)
       y = std::max(kMargin, caret_y - panel_h - line_h);
-    const float x = std::min(std::max(kMargin, editor_view_->text_left() +
-                                                   editor_view_->caret_width()),
-                             win_w - panel_w - kMargin);
+    const float x =
+        std::min(std::max(kMargin, active_editor_view().text_left() +
+                                       active_editor_view().caret_width()),
+                 win_w - panel_w - kMargin);
     backend_->draw_rect(x, y, panel_w, panel_h, frame);
     backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
                         kPanelBg);
@@ -9126,6 +10582,17 @@ void App::handle_event(const sdl::Event &event) {
       // drag's commit point).
       if (event.mouse_button == sdl::Mouse_button::right)
         return;
+      // Tab drag release: resolve the drop (reorder/move/edge split) and
+      // consume the release. A motionless press already switched on the
+      // press and falls through to the normal release path.
+      if (tab_drag_.armed) {
+        const bool dragged = tab_drag_.dragging;
+        if (dragged)
+          drop_tab_drag(event.mouse_x, event.mouse_y);
+        tab_drag_ = Tab_drag{};
+        if (dragged)
+          return;
+      }
       // A focused panel's widget may have captured the press (a terminal
       // selection drag); the release ends it before the body's drag state is
       // touched.
@@ -9178,6 +10645,8 @@ void App::handle_event(const sdl::Event &event) {
       dispatch_key(key::Key{key::kMouseRight, event.key_mods});
       return;
     }
+    // A new left press ends any previous tab-drag state.
+    tab_drag_ = Tab_drag{};
     // The left press consumes a live context menu too (run a row, or click
     // away to dismiss) — before the drag-arming machinery, so the dismissal
     // press never starts a gesture.
@@ -9187,8 +10656,8 @@ void App::handle_event(const sdl::Event &event) {
     // before on_click (popup, toast, status bar, a non-editor panel), yet a
     // drag that follows still has to know whether it extends or starts over.
     press_extend_ = event.key_shift;
-    clear_preedit();           // clicking cancels an IME composition
-    close_lsp_panels();        // a click leaves any LSP panel
+    clear_preedit();    // clicking cancels an IME composition
+    close_lsp_panels(); // a click leaves any LSP panel
 
     // A non-modal card closes on any press inside it (the pointer is its
     // second dismissal, beside Esc; it owns no keyboard, so there is no
@@ -9276,33 +10745,34 @@ void App::handle_event(const sdl::Event &event) {
       return;
     }
     focus_hit_panel(hit);
-    if (hit != editor_container_) {
+    Editor_pane *hit_pane = pane_for_panel(hit);
+    mouse_pane_ = hit_pane;
+    if (hit_pane == nullptr) {
       // The focused panel now owns the press: hand it RECT-LOCAL coordinates
       // so it can hit-test its own rows without knowing where it sits. The
       // file tree selects the row first and activates it (single click;
       // later clicks of a double/triple are its to ignore). The terminal
       // reads the count to pick character/word/line selection.
-      static_cast<void>(hit->on_mouse_press(event.mouse_x - hit->rect().x,
-                                            event.mouse_y - hit->rect().y,
-                                            event.mouse_clicks,
-                                            event.key_mods));
+      static_cast<void>(hit->on_mouse_press(
+          event.mouse_x - hit->rect().x, event.mouse_y - hit->rect().y,
+          event.mouse_clicks, event.key_mods));
       return;
     }
-    // A press in the editor continues below (tab strip, scrollbars, byte
+    // A press in an editor pane continues below (tab strip, scrollbars, byte
     // mapping, pseudo-key dispatch); focus_hit_panel already handed the
-    // keyboard back.
+    // keyboard back and sync_editor_focus made this pane's view slot live.
 
     // The tab strip owns the panel's top kTabBarHeight px; hit-test it
     // before the scrollbars and the caret mapping so a click on chrome
     // never reaches byte_at. The geometry is rebuilt HERE from the live
     // tabs_, not read back from the last draw: a resize or a close landing
     // between draw and press cannot redirect the click to another tab.
-    if (editor_container_->visible()) {
+    if (hit_pane->container->visible()) {
       // A tabbar.render handler running inside the geometry rebuild can
       // open or close tabs mid-ask; a hit computed against that snapshot
       // would target a shifted list, so a live-size change voids the click.
-      const std::size_t listed = tabs_.size();
-      const ui::Tab_bar_geometry geo = tab_bar_geometry();
+      const std::size_t listed = hit_pane->tabs.size();
+      const ui::Tab_bar_geometry geo = tab_bar_geometry(*hit_pane);
       if (geo.strip.contains(event.mouse_x, event.mouse_y)) {
         // A press inside the strip's band is the strip's — a tab hit acts,
         // the remainder (the "…" zone included) is a deliberate no-op, and
@@ -9312,13 +10782,28 @@ void App::handle_event(const sdl::Event &event) {
                 ui::tab_bar_hit(geo, event.mouse_x, event.mouse_y)) {
           if (echo_active())
             switch_state_back();
-          if (tabs_.size() != listed) {
+          if (hit_pane->tabs.size() != listed) {
             return; // the rebuild mutated the list; the hit is ambiguous
           }
-          if (hit->close)
+          if (hit->close) {
             static_cast<void>(close_tab(hit->index));
-          else
+          } else {
+            const std::string strip_pane_id = hit_pane->id;
             static_cast<void>(switch_tab(hit->index));
+            // The switch ran on_tab_switched (user Lua): a handler may have
+            // closed this pane — re-resolve by id before its tab list.
+            Editor_pane *armed = nullptr;
+            for (const auto &candidate : editor_panes_)
+              if (candidate->id == strip_pane_id)
+                armed = candidate.get();
+            // Arm a drag: a press that moves is a tab drag, a release
+            // without motion stays the plain click above.
+            if (armed != nullptr && hit->index < armed->tabs.size()) {
+              tab_drag_ = Tab_drag{true, false, armed->tabs[hit->index]->id,
+                                   event.mouse_x, event.mouse_y};
+              tab_drag_.pane_id = strip_pane_id;
+            }
+          }
         }
         return;
       }
@@ -9328,7 +10813,7 @@ void App::handle_event(const sdl::Event &event) {
     // bar's pseudo key instead of <mouse-left>, so the pointer bindings
     // never see it. The keymap stays the single dispatch path.
     const ui::Scroll_axis axis =
-        editor_view_->scrollbar_hit(event.mouse_x, event.mouse_y);
+        hit_pane->view->scrollbar_hit(event.mouse_x, event.mouse_y);
     if (axis != ui::Scroll_axis::none && !surface_owns_pointer) {
       if (echo_active())
         switch_state_back();
@@ -9381,6 +10866,19 @@ void App::handle_event(const sdl::Event &event) {
       drag_seam(event.mouse_x, event.mouse_y);
       return;
     }
+    // A tab drag owns the pointer until release; a click that never moves
+    // stays a plain tab click. Motion state is App-owned: Wayland motion
+    // carries no reliable button mask (the seam drag's precedent).
+    if (tab_drag_.armed) {
+      if (!tab_drag_.dragging &&
+          (std::abs(event.mouse_x - tab_drag_.press_x) > 4.0f ||
+           std::abs(event.mouse_y - tab_drag_.press_y) > 4.0f))
+        tab_drag_.dragging = true;
+      if (tab_drag_.dragging) {
+        hover_panel_.reset();
+        return;
+      }
+    }
     if (event.mouse_down) {
       // drag: the press set the anchor; the caret follows the pointer and
       // extends the selection (the binding is <mouse-drag>) — unless a
@@ -9390,8 +10888,8 @@ void App::handle_event(const sdl::Event &event) {
       // its own selection; a body drag would move a caret the user cannot
       // see (behind the panel).
       if (ui::Panel *owner = keyboard_panel()) {
-        static_cast<void>(owner->on_mouse_drag(event.mouse_x - owner->rect().x,
-                                               event.mouse_y - owner->rect().y));
+        static_cast<void>(owner->on_mouse_drag(
+            event.mouse_x - owner->rect().x, event.mouse_y - owner->rect().y));
         return;
       }
       if (dragging_axis_ != ui::Scroll_axis::none) {
@@ -9437,6 +10935,7 @@ void App::handle_event(const sdl::Event &event) {
   case sdl::Event_type::mouse_leave:
     mouse_present_ = false;
     hover_panel_.reset();
+    tab_drag_ = Tab_drag{};
     end_seam_drag();
     // A release outside the window never arrives; drop the drag so the
     // next press starts clean. The block drag commits: whatever the rect
@@ -9514,8 +11013,8 @@ bool App::terminal_open() {
 bool App::terminal_close() {
   if (terminal_container_ == nullptr || terminal_view_ == nullptr)
     return false;
-  const bool was_focused =
-      focus_manager_.focus() == terminal_container_ && terminal_container_->visible();
+  const bool was_focused = focus_manager_.focus() == terminal_container_ &&
+                           terminal_container_->visible();
   terminal_view_->stop();
   const bool hidden = set_panel_visible(terminal_container_->id(), false);
   // No visible terminal, no small-region frames: drop the target so the
@@ -9525,8 +11024,10 @@ bool App::terminal_close() {
   frame_target_h_ = 0;
   // A closed terminal hands the keyboard back to the editor, not to the
   // next visible panel in registration order (which is the sidebar).
-  if (was_focused && editor_container_ != nullptr)
-    focus_manager_.set_focus(editor_container_->id());
+  if (was_focused) {
+    if (Editor_pane *editor = focused_editor_pane())
+      focus_manager_.set_focus(editor->container->id());
+  }
   return hidden;
 }
 
@@ -9626,9 +11127,14 @@ std::filesystem::path App::workspace_start() const {
 }
 
 std::size_t App::byte_at(float x, float y) {
-  // The panel maps through the same visual rows it drew; the gutter and
-  // gap clamps and the UTF-8 walk live there now.
-  return editor_view_->byte_at(x, y);
+  // A gesture maps through the pane it started in; a bare query (hover)
+  // follows the pointer's pane. Never silently fall through to another
+  // pane's geometry.
+  if (mouse_pane_ != nullptr && mouse_pane_->tab() == &tab())
+    return mouse_pane_->view->byte_at(x, y);
+  if (Editor_pane *pane = pane_at(x, y))
+    return pane->view->byte_at(x, y);
+  return active_editor_view().byte_at(x, y);
 }
 
 ui::Layout_node::Visible App::visible_panels() {
@@ -9776,10 +11282,11 @@ ui::Panel *App::hit_panel(float x, float y) {
 }
 
 void App::focus_hit_panel(ui::Panel *hit) {
-  if (hit == editor_container_) {
-    // A press in the editor hands the keyboard back and lets the caller
-    // continue (scrollbar, byte mapping, pseudo-key dispatch).
-    focus_manager_.set_focus(editor_container_->id());
+  if (pane_for_panel(hit) != nullptr) {
+    // A press in an editor pane hands the keyboard back and lets the caller
+    // continue (scrollbar, byte mapping, pseudo-key dispatch). The focus
+    // hook syncs that pane's view slot.
+    focus_manager_.set_focus(hit->id());
     return;
   }
   if (echo_active())
@@ -9793,15 +11300,19 @@ void App::focus_hit_panel(ui::Panel *hit) {
 
 void App::end_scrollbar_drag() {
   dragging_axis_ = ui::Scroll_axis::none;
-  editor_view_->scrollbar_release();
+  if (scrollbar_view_ != nullptr)
+    scrollbar_view_->scrollbar_release();
+  else
+    editor_view_->scrollbar_release();
+  scrollbar_view_ = nullptr;
 }
 
 void App::block_drag_to(float x, float y) {
   // The rect is re-materialized from scratch every tick: select_ranges
   // replaces the whole set (search select mode's contract), so shrinking
   // the drag shrinks the preview with it.
-  const auto ranges =
-      editor_view_->block_ranges(block_anchor_line_, block_anchor_col_, x, y);
+  const auto ranges = active_editor_view().block_ranges(
+      block_anchor_line_, block_anchor_col_, x, y);
   if (ranges.empty()) {
     // Nothing to show: drop any preview (and any selection the user had
     // before the block press) rather than paint a stale rect.
@@ -9831,9 +11342,9 @@ void App::end_block_drag(bool commit) {
 
 void App::update_geometry() {
   const bool render_stats = render_stats_enabled();
-  const auto stats_begin =
-      render_stats ? std::chrono::steady_clock::now()
-                   : std::chrono::steady_clock::time_point{};
+  const auto stats_begin = render_stats
+                               ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
   layout_.status_top =
       static_cast<float>(window_->size().second) - kStatusHeight;
   layout_width_ = static_cast<float>(window_->size().first);
@@ -9851,30 +11362,36 @@ void App::update_geometry() {
   // place and let the next visible pass refresh them. The rect is the same
   // shrunk one draw() renders with, so the byte mapping and the painted
   // origin cannot disagree about the strip offset.
-  if (!editor_container_->rect().empty()) {
-    // Panel padding is a theme metric (panel.editor.padding, all four edges);
-    // absent, the Editor_view's built-in padding stands.
-    ui::Editor_padding padding;
-    const float all = render::chrome_metric(applied_theme_, "panel", "editor",
-                                            "padding", -1.0f);
-    if (all >= 0.0f) {
-      padding.top = all;
-      padding.bottom = all;
-      padding.left = all;
-      padding.right = all;
-    }
-    // Per-edge overrides (panel.editor.padding.top, ...); each falls back to
-    // the all-edges value above, then to the built-in default.
-    padding.top = render::chrome_metric(applied_theme_, "panel", "editor",
-                                        "padding.top", padding.top);
-    padding.bottom = render::chrome_metric(applied_theme_, "panel", "editor",
-                                           "padding.bottom", padding.bottom);
-    padding.left = render::chrome_metric(applied_theme_, "panel", "editor",
-                                         "padding.left", padding.left);
-    padding.right = render::chrome_metric(applied_theme_, "panel", "editor",
-                                          "padding.right", padding.right);
-    editor_view_->set_padding(padding);
-    editor_view_->update_metrics(*backend_, editor_body_rect());
+  // Panel padding is a theme metric (panel.editor.padding, all four edges);
+  // absent, the Editor_view's built-in padding stands. Every pane shares the
+  // same view configuration; each derives its own rows/wrap from its rect.
+  ui::Editor_padding padding;
+  const float all = render::chrome_metric(applied_theme_, "panel", "editor",
+                                          "padding", -1.0f);
+  if (all >= 0.0f) {
+    padding.top = all;
+    padding.bottom = all;
+    padding.left = all;
+    padding.right = all;
+  }
+  // Per-edge overrides (panel.editor.padding.top, ...); each falls back to
+  // the all-edges value above, then to the built-in default.
+  padding.top = render::chrome_metric(applied_theme_, "panel", "editor",
+                                      "padding.top", padding.top);
+  padding.bottom = render::chrome_metric(applied_theme_, "panel", "editor",
+                                         "padding.bottom", padding.bottom);
+  padding.left = render::chrome_metric(applied_theme_, "panel", "editor",
+                                       "padding.left", padding.left);
+  padding.right = render::chrome_metric(applied_theme_, "panel", "editor",
+                                        "padding.right", padding.right);
+  for (const auto &pane : editor_panes_) {
+    pane->view->set_padding(padding);
+    // A hidden/absent pane has an empty rect — measuring it would derive
+    // overlays and byte mapping from a zero-sized body, so leave the last
+    // visible metrics in place and let the next visible pass refresh them.
+    if (pane->container == nullptr || pane->container->rect().empty())
+      continue;
+    pane->view->update_metrics(*backend_, editor_body_rect(*pane));
   }
   // The sidebar derives its row count from the same rect pass; a resize is
   // what re-reveals the selection (wheel scrolling must survive redraws).
@@ -10132,7 +11649,8 @@ void App::setup_keymap() {
                 const auto [line, col_byte] =
                     document().offset_to_line_col(mouse_byte_);
                 block_anchor_line_ = line;
-                const std::string_view text = viewport().line_text(line);
+                const std::string_view text =
+                    active_editor_view().viewport().line_text(line);
                 const std::uint8_t tab = static_cast<std::uint8_t>(
                     std::clamp(editor_panel().tab_width(), 1u, 32u));
                 block_anchor_col_ = editor::column_at_byte(
@@ -10187,13 +11705,46 @@ void App::setup_keymap() {
   // Category "panel": execute() must not drag the careted body into view
   // while the keyboard belongs to another panel.
   add_command("focus_editor", "Focus the editor body", "panel", [this] {
-    if (ui::Panel *panel = focus_manager_.find_by_kind(ui::Widget_kind::editor))
-      focus_manager_.set_focus(panel->id());
+    if (Editor_pane *panel = focused_editor_pane())
+      focus_manager_.set_focus(panel->container->id());
   });
   add_command("focus_next_panel", "Focus the next visible panel", "panel",
               [this] { focus_manager_.focus_next(); });
   add_command("focus_prev_panel", "Focus the previous visible panel", "panel",
               [this] { focus_manager_.focus_prev(); });
+  // -- editor panes: vim C-w s / C-w v --------------------------------------
+  // s = split the focused pane into stacked halves (vim :split), v = side by
+  // side (:vsplit). Every pane shows the active buffer; w cycles panes, q
+  // closes the focused one (slot 0 / the last pane is never closed).
+  add_command("window_split_right",
+              "Split the focused editor pane side by side", "panel",
+              [this] { split_editor_pane(ui::Split_direction::row); });
+  add_command("window_split_left",
+              "Split the focused editor pane, new pane on the left", "panel",
+              [this] {
+                split_editor_pane(ui::Split_direction::row, /*new_first=*/true);
+              });
+  add_command("window_split_down", "Split the focused editor pane stacked",
+              "panel",
+              [this] { split_editor_pane(ui::Split_direction::column); });
+  add_command("window_split_up",
+              "Split the focused editor pane, new pane above", "panel", [this] {
+                split_editor_pane(ui::Split_direction::column,
+                                  /*new_first=*/true);
+              });
+  add_command("window_next", "Focus the next editor pane", "panel",
+              [this] { focus_next_editor_pane(); });
+  add_command("window_focus_left", "Focus the editor pane to the left", "panel",
+              [this] { focus_editor_pane_dir(Pane_focus_dir::left); });
+  add_command("window_focus_right", "Focus the editor pane to the right",
+              "panel",
+              [this] { focus_editor_pane_dir(Pane_focus_dir::right); });
+  add_command("window_focus_up", "Focus the editor pane above", "panel",
+              [this] { focus_editor_pane_dir(Pane_focus_dir::up); });
+  add_command("window_focus_down", "Focus the editor pane below", "panel",
+              [this] { focus_editor_pane_dir(Pane_focus_dir::down); });
+  add_command("window_close", "Close the focused editor pane", "panel",
+              [this] { close_focused_editor_pane(); });
   // -- file tree list -------------------------------------------------------
   // Category "list": like "panel", execute() must not pull the editor caret
   // for a list move (the keyboard belongs to the sidebar). Every list
@@ -10338,8 +11889,8 @@ void App::setup_keymap() {
     if (terminal_view_ != nullptr)
       terminal_view_->copy_selection();
   });
-  add_command("terminal_paste", "Paste the clipboard into the terminal",
-              "list", [this] {
+  add_command("terminal_paste", "Paste the clipboard into the terminal", "list",
+              [this] {
                 if (terminal_view_ != nullptr)
                   terminal_view_->paste_clipboard();
               });
@@ -10363,28 +11914,41 @@ void App::setup_keymap() {
                 if (terminal_view_ != nullptr)
                   terminal_view_->scroll_page(-1);
               });
-  add_command("scroll_line_up", "Scroll the view up one line", "view",
-              [this] { editor_view_->scroll_rows(-1); });
+  add_command("scroll_line_up", "Scroll the view up one line", "view", [this] {
+    active_editor_view().scroll_rows(-1);
+    after_view_scroll();
+  });
   add_command("scroll_line_down", "Scroll the view down one line", "view",
-              [this] { editor_view_->scroll_rows(1); });
+              [this] {
+                active_editor_view().scroll_rows(1);
+                after_view_scroll();
+              });
   add_command("scroll_half_up", "Scroll the view half a page up", "view",
               [this] {
-                editor_view_->scroll_rows(
-                    -static_cast<int>(editor_view_->visible_rows() / 2));
+                active_editor_view().scroll_rows(
+                    -static_cast<int>(active_editor_view().visible_rows() / 2));
+                after_view_scroll();
               });
   add_command("scroll_half_down", "Scroll the view half a page down", "view",
               [this] {
-                editor_view_->scroll_rows(
-                    static_cast<int>(editor_view_->visible_rows() / 2));
+                active_editor_view().scroll_rows(
+                    static_cast<int>(active_editor_view().visible_rows() / 2));
+                after_view_scroll();
               });
   add_command("view_center", "Keep the cursor line centered in the view",
-              "view", [this] { editor_view_->center_on_caret(); });
+              "view", [this] {
+                active_editor_view().center_on_caret();
+                after_view_scroll();
+              });
   // -- overlay scrollbar (view commands own the scroll position) -------------
   // Both press commands differ only in the axis; the App-owned pointer state
-  // they jump to is read here.
+  // they jump to is read here. The bar gesture stays on the body it started
+  // in, even if focus moves mid-drag.
   auto press_bar = [this](ui::Scroll_axis axis) {
     dragging_axis_ = axis;
-    editor_view_->scrollbar_press(axis, pointer_x_, pointer_y_);
+    scrollbar_view_ = &active_editor_view();
+    scrollbar_view_->scrollbar_press(axis, pointer_x_, pointer_y_);
+    after_view_scroll();
   };
   add_command("scrollbar_press_vertical",
               "Jump the vertical bar thumb to the pointer", "view",
@@ -10396,25 +11960,50 @@ void App::setup_keymap() {
               [this] {
                 if (dragging_axis_ == ui::Scroll_axis::none)
                   return;
-                editor_view_->scrollbar_drag(pointer_x_, pointer_y_);
+                ui::Editor_view &view = scrollbar_view_ != nullptr
+                                            ? *scrollbar_view_
+                                            : active_editor_view();
+                view.scrollbar_drag(pointer_x_, pointer_y_);
+                after_view_scroll();
               });
   add_command("scrollbar_release", "End a scrollbar drag", "view",
               [this] { end_scrollbar_drag(); });
   // Horizontal keyboard scrolling (wrap off only); no default bindings,
   // but Lua can bind scroll_left/scroll_right/scroll_to_left.
   add_command("scroll_left", "Scroll left one column (no wrap)", "view",
-              [this] { editor_view_->scroll_columns(-1); });
+              [this] {
+                active_editor_view().scroll_columns(-1);
+                after_view_scroll();
+              });
   add_command("scroll_right", "Scroll right one column (no wrap)", "view",
-              [this] { editor_view_->scroll_columns(1); });
+              [this] {
+                active_editor_view().scroll_columns(1);
+                after_view_scroll();
+              });
   add_command("scroll_to_left", "Scroll back to column 0 (no wrap)", "view",
-              [this] { editor_view_->scroll_columns_to(0); });
+              [this] {
+                active_editor_view().scroll_columns_to(0);
+                after_view_scroll();
+              });
   // The horizontal bar only exists with soft wrap off, so this is the
   // reachable way in (M-x / Lua; intentionally no default chord). Setting
   // the flag is enough: update_geometry re-derives the wrap rules next frame
-  // and Display_map clamps left_column to 0 when wrapping comes back.
+  // and Display_map clamps left_column to 0 when wrapping comes back. The
+  // toggle applies to every pane so the split views stay consistent.
   add_command("toggle_wrap", "Toggle soft wrap", "view", [this] {
-    editor_view_->set_wrap_enabled(!editor_view_->wrap_enabled());
+    const bool enabled = !active_editor_view().wrap_enabled();
+    for_each_pane_view(
+        [&](ui::Editor_view &view) { view.set_wrap_enabled(enabled); });
   });
+  add_command("viewport_sync_toggle",
+              "Synchronize scrolling across panes of the same buffer", "view",
+              [this] {
+                viewport_sync_ = !viewport_sync_;
+                status_notice_ = viewport_sync_ ? "Pane scrolling synchronized"
+                                                : "Pane scrolling independent";
+                if (viewport_sync_)
+                  sync_viewport_group();
+              });
   add_command("delete_to_line_end",
               "Delete to end of line (join at end of line)", "edit",
               [this] { tab().editor.delete_to_line_end(); });
@@ -11039,8 +12628,7 @@ void App::setup_keymap() {
   keymap::state::State references;
   references.name = "references";
   references.display_name = "REFERENCES";
-  references.text_input_policy =
-      keymap::state::Text_input_policy::redirect;
+  references.text_input_policy = keymap::state::Text_input_policy::redirect;
   references.on_exit = keymap::state::as_hook([this] {
     references_band_.reset();
     references_peek_.reset();
@@ -11353,7 +12941,7 @@ void App::execute(command::CommandId id) {
       cmd != nullptr && (cmd->category == "view" || cmd->category == "panel" ||
                          cmd->category == "list");
   if (!no_caret_pull && !echo_active())
-    editor_view_->ensure_caret_visible();
+    active_editor_view().ensure_caret_visible();
   // Highlights are viewport-scoped: a command that moved the caret (and
   // pulled the view) invalidates them with the window they were painted
   // for. The scan is the visible slice only.
@@ -11462,8 +13050,11 @@ void App::handle_text_input(const std::string &text) {
       st ? st->text_input_policy : keymap::state::Text_input_policy::insert;
   switch (policy) {
   case keymap::state::Text_input_policy::insert:
+    // Text belongs to the focused pane's view slot (focus changes already
+    // sync it; this covers a tab rebind between the focus and the event).
+    sync_editor_focus();
     tab().editor.on_text_input(text);
-    editor_view_->ensure_caret_visible();
+    active_editor_view().ensure_caret_visible();
     // Signature help re-requests on the server's trigger characters
     // ("(" and "," for clangd) after the text has landed.
     if (lsp::LspClient *client = lsp_.client_for(tab().doc);
@@ -11960,7 +13551,7 @@ bool App::service_timers() {
     request_hover_at(mouse_byte_, hover_x_, hover_y_);
   }
   if (tab().id != caret_tab || tab().editor.cursor().byte() != caret_byte) {
-    editor_view_->ensure_caret_visible();
+    active_editor_view().ensure_caret_visible();
     dirty = true;
   }
   return dirty;

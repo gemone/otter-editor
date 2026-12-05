@@ -232,10 +232,96 @@ Editor::Editor(document::Document &doc) : doc_(doc) {
 
 Editor::~Editor() = default;
 
+Editor::View_id Editor::create_view() {
+  View_state next;
+  next.selections = active_selections();
+  views_.push_back(std::move(next));
+  active_view_ = views_.size() - 1;
+  return active_view_;
+}
+
+void Editor::ensure_view(View_id id) {
+  while (views_.size() <= id) {
+    View_state next;
+    // A tab a pane shows for the first time starts that pane at the
+    // buffer's home caret (slot 0), never at another pane's position.
+    next.selections = views_.front().selections;
+    views_.push_back(std::move(next));
+  }
+  // A slot id a closed pane left behind is a tombstone: the pane showing
+  // the tab again starts at the home caret, never a dead view's state.
+  if (views_[id].selections.empty())
+    views_[id].selections = views_.front().selections;
+}
+
+void Editor::copy_view_state(View_id from, View_id to) {
+  if (from >= views_.size())
+    return;
+  ensure_view(to);
+  views_[to] = views_[from];
+}
+
+bool Editor::destroy_view(View_id id) {
+  // Slot 0 is the buffer's home view; the engine always needs one set.
+  if (id == 0 || id >= views_.size())
+    return false;
+  // The slot arena keeps the id stable: the entry becomes a tombstone (its
+  // selections die) instead of shifting later ids onto other live panes.
+  views_[id].selections.clear();
+  if (active_view_ == id)
+    active_view_ = 0;
+  return true;
+}
+
+void Editor::set_active_view(View_id id) {
+  if (id < views_.size())
+    active_view_ = id;
+}
+
+std::span<const Selection> Editor::selections(View_id id) const {
+  if (id >= views_.size())
+    return {};
+  return views_[id].selections;
+}
+
+const Cursor &Editor::cursor(View_id id) const {
+  // Unknown/stale slots read as an empty selection set: the caret falls
+  // back to byte 0, never to another view's caret (a stale pane must not
+  // paint the active pane's position).
+  static const Cursor kNoView{};
+  if (id >= views_.size() || views_[id].selections.empty())
+    return kNoView;
+  return views_[id].selections.front().caret;
+}
+
+void Editor::adjust_inactive_views(const document::Change &change) {
+  const std::size_t offset = change.byte_offset;
+  const std::size_t old_len = change.old_len;
+  const std::size_t new_len = change.new_len;
+  const auto map_byte = [&](std::size_t byte) {
+    if (byte <= offset)
+      return byte; // before the edit (an insert AT the byte stays before it)
+    if (old_len != 0 && byte < offset + old_len)
+      return offset; // inside the replaced range: collapse to its start
+    return static_cast<std::size_t>(static_cast<std::ptrdiff_t>(byte) +
+                                    static_cast<std::ptrdiff_t>(new_len) -
+                                    static_cast<std::ptrdiff_t>(old_len));
+  };
+  for (std::size_t i = 0; i < views_.size(); ++i) {
+    if (i == active_view_)
+      continue;
+    for (Selection &sel : views_[i].selections) {
+      sel.caret.set_byte(map_byte(sel.caret.byte()));
+      sel.anchor.set_byte(map_byte(sel.anchor.byte()));
+      // The vertical-motion memory survives in character units; leaves it.
+    }
+  }
+}
+
 Editor_state Editor::state() const {
   return {primary().caret.line(doc_), primary().caret.char_col(doc_),
           doc_.known_line_count(), doc_.line_index_complete(),
-          selections_.size()};
+          active_selections().size()};
 }
 
 bool Editor::on_text_input(std::string_view text) {
@@ -245,9 +331,9 @@ bool Editor::on_text_input(std::string_view text) {
   // step; plain typing merges into the open group
   const bool breaks = text.find('\n') != std::string_view::npos;
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const auto [first, second] = selections_[i].range(doc_);
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const auto [first, second] = active_selections()[i].range(doc_);
     Edit_intent intent;
     intent.index = i;
     intent.start = first;
@@ -346,7 +432,7 @@ bool Editor::on_key_action(Key_action key, bool extend) {
   case Key_action::right: {
     close_group();
     const bool left = key == Key_action::left;
-    for (Selection &sel : selections_) {
+    for (Selection &sel : active_selections()) {
       begin_move(sel, extend);
       sel.desired_col = Selection::npos;
       if (left)
@@ -362,7 +448,7 @@ bool Editor::on_key_action(Key_action key, bool extend) {
   case Key_action::down: {
     close_group();
     const bool up = key == Key_action::up;
-    for (Selection &sel : selections_) {
+    for (Selection &sel : active_selections()) {
       begin_move(sel, extend);
       Cursor &c = sel.caret;
       const std::size_t line = c.line(doc_);
@@ -388,7 +474,7 @@ bool Editor::on_key_action(Key_action key, bool extend) {
   }
   case Key_action::home: {
     close_group();
-    for (Selection &sel : selections_) {
+    for (Selection &sel : active_selections()) {
       begin_move(sel, extend);
       place_cursor(sel.caret, doc_,
                    doc_.byte_offset_of_line(sel.caret.line(doc_)));
@@ -400,7 +486,7 @@ bool Editor::on_key_action(Key_action key, bool extend) {
   }
   case Key_action::end: {
     close_group();
-    for (Selection &sel : selections_) {
+    for (Selection &sel : active_selections()) {
       begin_move(sel, extend);
       const std::size_t line = sel.caret.line(doc_);
       place_cursor(sel.caret, doc_,
@@ -414,9 +500,9 @@ bool Editor::on_key_action(Key_action key, bool extend) {
 
   case Key_action::backspace: {
     std::vector<Edit_intent> intents;
-    intents.reserve(selections_.size());
-    for (std::size_t i = 0; i < selections_.size(); ++i) {
-      const Selection &sel = selections_[i];
+    intents.reserve(active_selections().size());
+    for (std::size_t i = 0; i < active_selections().size(); ++i) {
+      const Selection &sel = active_selections()[i];
       Edit_intent intent;
       intent.index = i;
       const auto [first, second] = sel.range(doc_);
@@ -452,9 +538,9 @@ bool Editor::on_key_action(Key_action key, bool extend) {
 
   case Key_action::del: {
     std::vector<Edit_intent> intents;
-    intents.reserve(selections_.size());
-    for (std::size_t i = 0; i < selections_.size(); ++i) {
-      const Selection &sel = selections_[i];
+    intents.reserve(active_selections().size());
+    for (std::size_t i = 0; i < active_selections().size(); ++i) {
+      const Selection &sel = active_selections()[i];
       Edit_intent intent;
       intent.index = i;
       const auto [first, second] = sel.range(doc_);
@@ -610,7 +696,7 @@ bool Editor::apply_replacements(std::vector<Text_replacement> rows,
   }
   const std::size_t length = doc_.byte_length();
   place_cursor(primary().caret, doc_, std::min(mapped, length));
-  for (Selection &sel : selections_)
+  for (Selection &sel : active_selections())
     collapse(sel);
   dedupe_selections();
   close_group();
@@ -618,7 +704,12 @@ bool Editor::apply_replacements(std::vector<Text_replacement> rows,
 }
 
 void Editor::reset() {
-  selections_.assign(1, Selection{});
+  // The bytes are being replaced wholesale: every view's caret would name
+  // stale positions, so every slot starts over (not just the active one).
+  for (View_state &view : views_)
+    view.selections.assign(1, Selection{});
+  active_view_ = 0;
+  stream_view_.reset();
   // the old document's history must never apply to the new content; a
   // caller attaching a file journal does so after the load
   journal_ = std::move(*history::UndoJournal::open( // memory
@@ -774,7 +865,7 @@ bool Editor::anchor_discarded() const {
 
 bool Editor::add_selection(Selection sel) {
   const auto [first, second] = sel.range(doc_);
-  for (const Selection &existing : selections_) {
+  for (const Selection &existing : active_selections()) {
     if (existing.caret == sel.caret)
       return false; // one caret per character
     const auto [start, end] = existing.range(doc_);
@@ -782,14 +873,14 @@ bool Editor::add_selection(Selection sel) {
     if (end > start && first < end && second > start)
       return false;
   }
-  selections_.push_back(std::move(sel));
+  active_selections().push_back(std::move(sel));
   return true;
 }
 
 void Editor::dedupe_selections() {
   std::vector<Selection> unique;
-  unique.reserve(selections_.size());
-  for (Selection &sel : selections_) {
+  unique.reserve(active_selections().size());
+  for (Selection &sel : active_selections()) {
     const bool duplicate =
         std::any_of(unique.begin(), unique.end(), [&sel](const Selection &u) {
           return u.caret == sel.caret;
@@ -797,16 +888,16 @@ void Editor::dedupe_selections() {
     if (!duplicate)
       unique.push_back(std::move(sel));
   }
-  selections_ = std::move(unique);
+  active_selections() = std::move(unique);
 }
 
 void Editor::drop_extras() {
-  if (selections_.size() > 1)
-    selections_.resize(1);
+  if (active_selections().size() > 1)
+    active_selections().resize(1);
 }
 
 bool Editor::overlaps_any(std::size_t first, std::size_t second) const {
-  for (const Selection &sel : selections_) {
+  for (const Selection &sel : active_selections()) {
     const auto [start, end] = sel.range(doc_);
     if (end > start && first < end && second > start)
       return true;
@@ -827,11 +918,11 @@ bool Editor::replace_ranges(
   if (ranges.empty() || !select_ranges(ranges))
     return false;
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const auto [first, second] = selections_[i].range(doc_);
-    intents.push_back(Edit_intent{i, first, second - first,
-                                  std::string(text), first});
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const auto [first, second] = active_selections()[i].range(doc_);
+    intents.push_back(
+        Edit_intent{i, first, second - first, std::string(text), first});
   }
   apply_edits(std::move(intents), tag, /*mergeable=*/false);
   close_group();
@@ -876,7 +967,7 @@ bool Editor::select_ranges(
   }
   if (built.empty())
     return false;
-  selections_ = std::move(built);
+  active_selections() = std::move(built);
   return true;
 }
 
@@ -893,7 +984,7 @@ bool Editor::add_cursor_above() {
   // Extend from the TOPMOST cursor: cloning the primary again would keep
   // proposing the same line and stop growing the set after one press.
   const Selection *edge = &primary();
-  for (const Selection &sel : selections_) {
+  for (const Selection &sel : active_selections()) {
     if (sel.caret.line(doc_) < edge->caret.line(doc_))
       edge = &sel;
   }
@@ -923,7 +1014,7 @@ bool Editor::add_cursor_below() {
   close_group();
   // Extend from the BOTTOMMOST cursor (the mirror of add_cursor_above).
   const Selection *edge = &primary();
-  for (const Selection &sel : selections_) {
+  for (const Selection &sel : active_selections()) {
     if (sel.caret.line(doc_) > edge->caret.line(doc_))
       edge = &sel;
   }
@@ -949,10 +1040,10 @@ bool Editor::add_cursor_below() {
 }
 
 bool Editor::remove_last_cursor() {
-  if (selections_.size() <= 1)
+  if (active_selections().size() <= 1)
     return false;
-  close_group();          // a cursor-set change is a user action boundary
-  selections_.pop_back(); // additions append; the primary is index 0
+  close_group(); // a cursor-set change is a user action boundary
+  active_selections().pop_back(); // additions append; the primary is index 0
   return true;
 }
 
@@ -961,7 +1052,7 @@ bool Editor::select_word_next() {
   // bare cursors turn into word selections first (each cursor's own word),
   // so add_cursor + Ctrl+Shift+D selects in every lane
   bool filled = false;
-  for (Selection &sel : selections_) {
+  for (Selection &sel : active_selections()) {
     if (!sel.empty(doc_))
       continue;
     const auto [first, second] = word_span_at(sel.caret.byte());
@@ -1002,7 +1093,7 @@ bool Editor::select_word_next() {
 }
 
 bool Editor::clear_extra_cursors() {
-  if (selections_.size() <= 1)
+  if (active_selections().size() <= 1)
     return false;
   close_group(); // a cursor-set change is a user action boundary
   drop_extras();
@@ -1055,14 +1146,14 @@ std::size_t Editor::word_forward_target(std::size_t from) const {
 
 bool Editor::move_word_forward(bool extend) {
   close_group();
-  for (Selection &sel : selections_)
+  for (Selection &sel : active_selections())
     move_to(sel, word_forward_target(sel.caret.byte()), extend);
   return true;
 }
 
 bool Editor::move_word_backward(bool extend) {
   close_group();
-  for (Selection &sel : selections_) {
+  for (Selection &sel : active_selections()) {
     std::size_t b = sel.caret.byte();
     if (b > 0) {
       --b;
@@ -1086,7 +1177,7 @@ bool Editor::move_word_backward(bool extend) {
 
 bool Editor::move_word_end(bool extend, bool inclusive) {
   close_group();
-  for (Selection &sel : selections_) {
+  for (Selection &sel : active_selections()) {
     std::size_t target = word_end_target(doc_, sel.caret.byte());
     if (inclusive && target < doc_.byte_length())
       target = doc_.next_char(target);
@@ -1097,7 +1188,7 @@ bool Editor::move_word_end(bool extend, bool inclusive) {
 
 bool Editor::move_line_smart_start(bool extend) {
   close_group();
-  for (Selection &sel : selections_)
+  for (Selection &sel : active_selections())
     move_to(sel, line_smart_start_of(doc_, sel.caret.line(doc_)), extend);
   return true;
 }
@@ -1110,11 +1201,12 @@ bool Editor::paste_before(std::string_view text) {
     return on_text_input(text); // char-wise: at the caret (before it)
   // line-wise: open a line ABOVE and paste; the caret rides its start
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
     Edit_intent intent;
     intent.index = i;
-    intent.start = doc_.byte_offset_of_line(selections_[i].caret.line(doc_));
+    intent.start =
+        doc_.byte_offset_of_line(active_selections()[i].caret.line(doc_));
     intent.ins = std::string(text);
     intent.caret = intent.start;
     intents.push_back(std::move(intent));
@@ -1127,9 +1219,9 @@ bool Editor::join_lines() {
   close_group();
   bool any = false;
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const Cursor &caret = selections_[i].caret;
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const Cursor &caret = active_selections()[i].caret;
     Edit_intent intent;
     intent.index = i;
     const std::size_t byte = caret.byte();
@@ -1168,7 +1260,7 @@ bool Editor::join_lines() {
 bool Editor::select_char_backward() {
   close_group();
   bool any = false;
-  for (Selection &sel : selections_) {
+  for (Selection &sel : active_selections()) {
     sel.linewise = false;
     const std::size_t byte = sel.caret.byte();
     const std::size_t line = sel.caret.line(doc_);
@@ -1185,7 +1277,7 @@ bool Editor::select_char_backward() {
 
 bool Editor::move_doc_start(bool extend) {
   close_group();
-  for (Selection &sel : selections_)
+  for (Selection &sel : active_selections())
     move_to(sel, 0, extend);
   return true;
 }
@@ -1199,7 +1291,7 @@ bool Editor::move_doc_end(bool extend) {
     // would force a synchronous scan of the unscanned remainder on the UI
     // thread (the sampled for_each_span stall).
     const std::size_t line = doc_.known_line_count() - 1;
-    for (Selection &sel : selections_) {
+    for (Selection &sel : active_selections()) {
       begin_move(sel, extend);
       sel.caret.set_byte(doc_.byte_offset_of_line(line));
       sel.desired_col = Selection::npos;
@@ -1208,16 +1300,16 @@ bool Editor::move_doc_end(bool extend) {
     }
     return true;
   }
-  for (Selection &sel : selections_)
+  for (Selection &sel : active_selections())
     move_to(sel, doc_.byte_length(), extend);
   return true;
 }
 
 bool Editor::delete_to_line_end() {
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const Selection &sel = selections_[i];
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const Selection &sel = active_selections()[i];
     Edit_intent intent;
     intent.index = i;
     const auto [first, second] = sel.range(doc_);
@@ -1246,9 +1338,9 @@ bool Editor::delete_to_line_end() {
 
 bool Editor::delete_line() {
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const Selection &sel = selections_[i];
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const Selection &sel = active_selections()[i];
     const std::size_t line = sel.caret.line(doc_);
     const bool has_next = doc_.line_exists(line + 1);
     auto [first, last] = line_span(doc_, line);
@@ -1275,9 +1367,9 @@ bool Editor::delete_line() {
 
 bool Editor::delete_word_forward() {
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const Selection &sel = selections_[i];
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const Selection &sel = active_selections()[i];
     Edit_intent intent;
     intent.index = i;
     const auto [first, second] = sel.range(doc_);
@@ -1308,11 +1400,13 @@ bool Editor::delete_word_forward() {
 std::string Editor::yank_line() {
   close_group(); // a copy is a cursor-adjacent action, not a typing burst
   std::string out;
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const auto [first, last] = line_span(doc_, selections_[i].caret.line(doc_));
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const auto [first, last] =
+        line_span(doc_, active_selections()[i].caret.line(doc_));
     out += doc_.text_in_range(first, last);
     // the last line carries no '\n'; keep the yanked lines apart
-    if (i + 1 < selections_.size() && (out.empty() || out.back() != '\n'))
+    if (i + 1 < active_selections().size() &&
+        (out.empty() || out.back() != '\n'))
       out += '\n';
   }
   write_yank_register(out, /*linewise=*/true);
@@ -1338,9 +1432,9 @@ bool Editor::paste_after(std::string_view text) {
     return on_text_input(text); // char-wise: replace selection at the caret
   // line-wise: open a line below and paste; the caret rides its start
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const std::size_t line = selections_[i].caret.line(doc_);
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const std::size_t line = active_selections()[i].caret.line(doc_);
     const bool last_line = !doc_.line_exists(line + 1);
     const std::size_t at =
         last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
@@ -1366,9 +1460,9 @@ bool Editor::delete_selection() {
   if (!has_selection())
     return false;
   std::vector<Edit_intent> intents;
-  intents.reserve(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    const auto [first, second] = selections_[i].range(doc_);
+  intents.reserve(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    const auto [first, second] = active_selections()[i].range(doc_);
     Edit_intent intent;
     intent.index = i;
     intent.start = first;
@@ -1382,7 +1476,7 @@ bool Editor::delete_selection() {
 
 bool Editor::select_line() {
   close_group(); // marking ends the typing burst
-  for (Selection &sel : selections_) {
+  for (Selection &sel : active_selections()) {
     sel.selecting = true;
     sel.linewise = true;
     sel.anchor.set_byte(doc_.byte_offset_of_line(sel.caret.line(doc_)));
@@ -1394,7 +1488,7 @@ bool Editor::select_line() {
 bool Editor::select_char_forward() {
   close_group(); // marking ends the typing burst
   bool any = false;
-  for (Selection &sel : selections_) {
+  for (Selection &sel : active_selections()) {
     sel.linewise = false;
     const std::size_t byte = sel.caret.byte();
     const std::size_t line = sel.caret.line(doc_);
@@ -1412,9 +1506,9 @@ bool Editor::select_char_forward() {
 }
 
 bool Editor::select_charwise() {
-  for (Selection &sel : selections_)
+  for (Selection &sel : active_selections())
     sel.linewise = false; // endpoints stay where they are
-  return std::any_of(selections_.begin(), selections_.end(),
+  return std::any_of(active_selections().begin(), active_selections().end(),
                      [](const Selection &sel) { return sel.selecting; });
 }
 
@@ -1435,7 +1529,7 @@ bool Editor::select_all() {
 }
 
 bool Editor::has_selection() const {
-  return std::any_of(selections_.begin(), selections_.end(),
+  return std::any_of(active_selections().begin(), active_selections().end(),
                      [this](const Selection &sel) { return !sel.empty(doc_); });
 }
 
@@ -1453,7 +1547,7 @@ void Editor::collapse(Selection &sel) {
 std::optional<std::string> Editor::copy_selection() const {
   std::string out;
   bool any = false;
-  for (const Selection &sel : selections_) {
+  for (const Selection &sel : active_selections()) {
     const auto [first, second] = sel.range(doc_);
     if (second <= first)
       continue;
@@ -1535,7 +1629,7 @@ bool Editor::clear_selection() {
   if (!has_selection())
     return false;
   close_group(); // a pointer-adjacent action, not part of a typing burst
-  for (Selection &sel : selections_)
+  for (Selection &sel : active_selections())
     collapse(sel);
   return true;
 }
@@ -1650,19 +1744,19 @@ bool Editor::begin_paste(bool linewise) {
     bool opener = false; // a "\n" opens the line at `at`
   };
   std::vector<Plan> plans;
-  plans.reserve(selections_.size());
-  std::vector<std::size_t> plan_of_selection(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
+  plans.reserve(active_selections().size());
+  std::vector<std::size_t> plan_of_selection(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
     Plan plan;
     if (linewise) {
-      const std::size_t line = selections_[i].caret.line(doc_);
+      const std::size_t line = active_selections()[i].caret.line(doc_);
       const bool last_line = !doc_.line_exists(line + 1);
       plan.at =
           last_line ? doc_.byte_length() : doc_.byte_offset_of_line(line + 1);
       plan.opener =
           last_line && doc_.byte_offset_of_line(line) < doc_.byte_length();
     } else {
-      const auto [first, second] = selections_[i].range(doc_);
+      const auto [first, second] = active_selections()[i].range(doc_);
       plan.at = first;
       plan.del = second - first;
     }
@@ -1725,15 +1819,18 @@ bool Editor::begin_paste(bool linewise) {
         sel_texts[i] =
             doc_.text_in_range(plans[i].at, plans[i].at + plans[i].del);
   }
-  std::vector<std::size_t> caret_bytes(selections_.size());
-  std::vector<std::size_t> anchor_bytes(selections_.size());
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    caret_bytes[i] = selections_[i].caret.byte();
-    anchor_bytes[i] = selections_[i].anchor.byte();
+  std::vector<std::size_t> caret_bytes(active_selections().size());
+  std::vector<std::size_t> anchor_bytes(active_selections().size());
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    caret_bytes[i] = active_selections()[i].caret.byte();
+    anchor_bytes[i] = active_selections()[i].anchor.byte();
   }
   paste_ = std::make_unique<Paste_state>();
+  // The job belongs to the view that started it, not to whatever pane has
+  // focus when a later slice lands.
+  stream_view_ = active_view_;
   paste_->cursor_before =
-      selections_.empty() ? doc_.byte_length() : caret_bytes.front();
+      active_selections().empty() ? doc_.byte_length() : caret_bytes.front();
   // First-frame mutations, largest point first: a lower insert or erase
   // never invalidates a higher plan's point.
   for (std::size_t i = plans.size(); i-- > 0;) {
@@ -1773,20 +1870,20 @@ bool Editor::begin_paste(bool linewise) {
     paste_capture_ready_ = false;
   }
   // Relocate the selections through the same shift.
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
     place_cursor(
-        selections_[i].caret, doc_,
+        active_selections()[i].caret, doc_,
         static_cast<std::size_t>(static_cast<std::int64_t>(caret_bytes[i]) +
                                  shift_below(caret_bytes[i])));
     place_cursor(
-        selections_[i].anchor, doc_,
+        active_selections()[i].anchor, doc_,
         static_cast<std::size_t>(static_cast<std::int64_t>(anchor_bytes[i]) +
                                  shift_below(anchor_bytes[i])));
   }
   // Track every selection position incrementally from here on. The BYTE is
   // the authority; line/col ride along only for the lane math below.
-  paste_->tracks.reserve(selections_.size());
-  for (const Selection &sel : selections_) {
+  paste_->tracks.reserve(active_selections().size());
+  for (const Selection &sel : active_selections()) {
     Paste_state::Selection_track track;
     track.caret.byte = sel.caret.byte();
     track.caret.line = sel.caret.line(doc_);
@@ -1816,6 +1913,7 @@ bool Editor::begin_paste(bool linewise) {
 void Editor::advance_paste() {
   if (paste_ == nullptr)
     return;
+  Stream_view_guard view_guard(*this);
   const auto apply = [this](const Chunk_queue::Slice &piece) {
     const std::uint64_t before = bulk_.inserted();
     // Slice shape (newlines / chars / tail) and its bytes. A payload slice
@@ -1913,27 +2011,27 @@ void Editor::advance_paste() {
     // instead of yanking the caret back to the paste point. Bytes compare
     // directly (the authority); a re-anchor re-derives line/col for the
     // lane math — once, for the overridden selection only.
-    for (std::size_t i = 0; i < selections_.size() && i < paste_->tracks.size();
-         ++i) {
+    for (std::size_t i = 0;
+         i < active_selections().size() && i < paste_->tracks.size(); ++i) {
       auto &track = paste_->tracks[i];
-      if (selections_[i].caret.byte() != track.caret.byte) {
-        track.caret.byte = selections_[i].caret.byte();
-        track.caret.line = selections_[i].caret.line(doc_);
-        track.caret.col = selections_[i].caret.char_col(doc_);
+      if (active_selections()[i].caret.byte() != track.caret.byte) {
+        track.caret.byte = active_selections()[i].caret.byte();
+        track.caret.line = active_selections()[i].caret.line(doc_);
+        track.caret.col = active_selections()[i].caret.char_col(doc_);
       }
-      if (selections_[i].anchor.byte() != track.anchor.byte) {
-        track.anchor.byte = selections_[i].anchor.byte();
-        track.anchor.line = selections_[i].anchor.line(doc_);
-        track.anchor.col = selections_[i].anchor.char_col(doc_);
+      if (active_selections()[i].anchor.byte() != track.anchor.byte) {
+        track.anchor.byte = active_selections()[i].anchor.byte();
+        track.anchor.line = active_selections()[i].anchor.line(doc_);
+        track.anchor.col = active_selections()[i].anchor.char_col(doc_);
       }
       const std::size_t k = paste_->lane_of_selection[i];
       map(track.caret, ats[k], pre_line[k], pre_col[k]);
       map(track.anchor, ats[k], pre_line[k], pre_col[k]);
     }
-    for (std::size_t i = 0; i < selections_.size() && i < paste_->tracks.size();
-         ++i) {
-      selections_[i].caret.set_byte(paste_->tracks[i].caret.byte);
-      selections_[i].anchor.set_byte(paste_->tracks[i].anchor.byte);
+    for (std::size_t i = 0;
+         i < active_selections().size() && i < paste_->tracks.size(); ++i) {
+      active_selections()[i].caret.set_byte(paste_->tracks[i].caret.byte);
+      active_selections()[i].anchor.set_byte(paste_->tracks[i].anchor.byte);
     }
     // Insert at every lane, HIGHEST first so the lower positions stay
     // valid while the slice is placed.
@@ -1958,6 +2056,7 @@ void Editor::advance_paste() {
 void Editor::finish_paste() {
   if (paste_ == nullptr)
     return;
+  Stream_view_guard view_guard(*this);
   bool any_change = bulk_.inserted() != 0;
   for (const Paste_state::Lane &lane : paste_->lanes)
     any_change = any_change || lane.del_len != 0 || lane.opener;
@@ -2026,6 +2125,7 @@ void Editor::finish_paste() {
   paste_->capture_parts.clear();
   paste_->capture_counts.clear();
   paste_.reset();
+  stream_view_.reset();
 }
 
 bool Editor::paste_parts(bool linewise) {
@@ -2095,7 +2195,7 @@ std::optional<std::string> Editor::yank_selection() {
   // them before anything materializes.
   std::vector<std::pair<std::size_t, std::size_t>> ranges;
   std::uint64_t total = 0;
-  for (const Selection &sel : selections_) {
+  for (const Selection &sel : active_selections()) {
     const auto [first, second] = sel.range(doc_);
     if (second > first) {
       ranges.emplace_back(first, second - first);
@@ -2103,7 +2203,7 @@ std::optional<std::string> Editor::yank_selection() {
     }
   }
   const bool linewise =
-      std::any_of(selections_.begin(), selections_.end(),
+      std::any_of(active_selections().begin(), active_selections().end(),
                   [](const Selection &sel) { return sel.linewise; });
   if (journal_ != nullptr && journal_->payload_spill_available() &&
       total > history::kInline_payload_max) {
@@ -2200,7 +2300,7 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
     runs.push_back(std::move(run));
   }
   begin_record(tag);
-  std::vector<std::size_t> carets(selections_.size(), Selection::npos);
+  std::vector<std::size_t> carets(active_selections().size(), Selection::npos);
   // The register hook runs only for explicit deletes ("delete" tag); the
   // runs apply in ascending order, so the parts line up in document
   // order. Runs above the inline cap stream into the journal's payload
@@ -2319,8 +2419,8 @@ void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
   if (job != nullptr)
     adopt_pending_job(std::move(job));
   const std::size_t length = doc_.byte_length();
-  for (std::size_t i = 0; i < selections_.size(); ++i) {
-    Selection &sel = selections_[i];
+  for (std::size_t i = 0; i < active_selections().size(); ++i) {
+    Selection &sel = active_selections()[i];
     const std::size_t at =
         carets[i] == Selection::npos ? sel.caret.byte() : carets[i];
     // clamp-only write-back (no boundary snap): the remap's carets are
@@ -2465,6 +2565,7 @@ bool Editor::undo() {
   history_replay_redo_ = false;
   history_cursor_before_ = cursor_before;
   history_replay_active_ = true;
+  stream_view_ = active_view_;
   advance_history_replay();
   return true;
 }
@@ -2506,6 +2607,7 @@ bool Editor::redo() {
   history_cursor_after_ = cursor_after;
   history_replay_redo_ = true;
   history_replay_active_ = true;
+  stream_view_ = active_view_;
   advance_history_replay();
   return true;
 }
@@ -2519,7 +2621,7 @@ std::string Editor::debug_memory() const {
       "%.1fMiB cap=%.1fMiB) sels=%zu",
       doc_.byte_length() / 1048576.0, st.nodes, st.max_depth, st.mapped_leaves,
       st.mapped_bytes / 1048576.0, st.heap_leaves, st.heap_bytes / 1048576.0,
-      st.heap_capacity / 1048576.0, selections_.size());
+      st.heap_capacity / 1048576.0, active_selections().size());
   std::string out = buf;
   if (journal_) {
     std::snprintf(buf, sizeof buf, " journal(entries=%zu payload=%.1fMiB)",
@@ -2557,6 +2659,7 @@ int Editor::history_replay_percent() const {
 void Editor::advance_history_replay() {
   if (!history_replay_active_)
     return;
+  Stream_view_guard view_guard(*this);
   // One frame through the shared bulk meter: the same ~12 ms work slot and
   // adaptive budget the paste uses. Insert sources never appear here, so
   // the sink stays empty; each Replay_step's finish() commits its head.
@@ -2576,6 +2679,7 @@ void Editor::advance_history_replay() {
   // carries the frames in between; this closes the window for storage).
   place_cursor(primary().anchor, doc_, primary().anchor.byte());
   collapse(primary());
+  stream_view_.reset();
 }
 
 // -- helpers -----------------------------------------------------------------

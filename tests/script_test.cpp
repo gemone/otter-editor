@@ -16,6 +16,7 @@
 #include "script/rule_registry.h"
 #include "script/script.h"
 #include "script/slot_registry.h"
+#include "sdl/sdl.h"
 #include "ui/editor_view.h"
 #include "ui/tab_bar.h"
 
@@ -3152,7 +3153,9 @@ TEST_CASE("otter.message.post opts.actions validation matrix") {
     REQUIRE_MESSAGE(r.valid(), failure);
     return r.get<sol::object>(0);
   };
-  const auto history_size = [&] { return app.notifications().history().size(); };
+  const auto history_size = [&] {
+    return app.notifications().history().size();
+  };
   const auto rows = [&] { return registry.size(); };
   const auto rejected = [&](const std::string &expression) {
     const std::size_t before_history = history_size();
@@ -4565,4 +4568,63 @@ TEST_CASE("otter.option.history_cache_bytes re-bounds running journals") {
       journal.read_payload(*ref2, [](std::string_view) { return true; });
   REQUIRE(back2.has_value());
   CHECK(journal.payload_cache_used() == 2 * 64 * 1024);
+}
+
+TEST_CASE("a tabbar.render handler cannot close a tab mid-frame") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  app.script()->memory_guard().set_count_budget_mode(true);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const std::string dir = otter::test::fresh_temp_dir("otter_tabbar_guard");
+  const std::string a = dir + "/guard_a.lua";
+  const std::string b = dir + "/guard_b.lua";
+  write_file(a, "x = 1\n");
+  write_file(b, "y = 2\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b)); // two clean tabs in the primary pane
+  view.safe_script(R"lua(
+    CLOSES = 0
+    otter.slot.register("tabbar.render", function()
+      if CLOSES == 0 then
+        CLOSES = 1
+        otter.tab.close(0)
+      end
+    end)
+  )lua");
+  otter::sdl::push_quit(); // the backend lives once run() started
+  REQUIRE(app.run() == 0);
+  app.pump_frame_for_test(); // the strip renders; the slot fires; refused
+  CHECK(app.tab_count() == 2);
+  CHECK(view["CLOSES"] == 1); // the handler did run (the close was refused)
+  app.pump_frame_for_test();  // second frame: no repeat close attempt
+  CHECK(app.tab_count() == 2);
+}
+
+TEST_CASE("the editor view knobs reach every pane") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  app.script()->memory_guard().set_count_budget_mode(true);
+  sol::state_view view(app.script()->lua_state()->raw());
+  const std::string dir = otter::test::fresh_temp_dir("otter_view_knobs");
+  const std::string a = dir + "/knobs_a.lua";
+  write_file(a, "x = 1\n");
+  REQUIRE(app.load_file(a));
+  // Two panes: the knobs must reach the split pane, not only the primary
+  // body (the toggle commands already address every pane; the Lua entry
+  // used to fork and only hit the primary).
+  app.split_with_tab(app.find_tab_by_path(a), otter::ui::Split_direction::row,
+                     false);
+  REQUIRE(app.editor_pane_count() == 2);
+  view.safe_script(R"lua(
+    otter.editor.set_wrap(true)
+    otter.editor.set_caret("underline")
+    otter.editor.set_tab_width(3)
+  )lua");
+  CHECK(app.editor_panel().wrap_enabled());
+  CHECK(app.editor_panel_at(1).wrap_enabled());
+  CHECK(app.editor_panel_at(1).caret_style() ==
+        otter::ui::Editor_view::Caret_style::underline);
+  CHECK(app.editor_panel_at(1).tab_width() == 3);
 }

@@ -520,7 +520,9 @@ void View_bindings::bind_all(sol::state &lua) {
         return warn_false("otter.editor.set_wrap", "no editor session");
       if (enabled.get_type() != sol::type::boolean)
         return warn_false("otter.editor.set_wrap", "set_wrap needs a boolean");
-      app->editor_panel().set_wrap_enabled(enabled.as<bool>());
+      app->for_each_pane_view([&](ui::Editor_view &view) {
+        view.set_wrap_enabled(enabled.as<bool>());
+      });
       return true;
     });
   });
@@ -556,7 +558,8 @@ void View_bindings::bind_all(sol::state &lua) {
         return warn_false("otter.editor.set_caret",
                           "unknown caret style '" + name + "'");
       }
-      app->editor_panel().set_caret_style(parsed);
+      app->for_each_pane_view(
+          [&](ui::Editor_view &view) { view.set_caret_style(parsed); });
       return true;
     });
   });
@@ -597,7 +600,9 @@ void View_bindings::bind_all(sol::state &lua) {
       if (static_cast<double>(columns) != value || columns < 1 || columns > 32)
         return warn_false("otter.editor.set_tab_width",
                           "tab width must be an integer in 1..32");
-      app->editor_panel().set_tab_width(static_cast<std::uint32_t>(columns));
+      app->for_each_pane_view([&](ui::Editor_view &view) {
+        view.set_tab_width(static_cast<std::uint32_t>(columns));
+      });
       return true;
     });
   });
@@ -677,7 +682,9 @@ void View_bindings::bind_all(sol::state &lua) {
         return warn_false("otter.editor.set_whitespace",
                           "set_whitespace needs a boolean or a table");
       }
-      app->editor_panel().set_whitespace(std::move(whitespace));
+      app->for_each_pane_view([&](ui::Editor_view &view) {
+        view.set_whitespace(std::move(whitespace));
+      });
       return true;
     });
   });

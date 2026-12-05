@@ -73,6 +73,18 @@ public:
   // id (an empty layout is not representable).
   bool remove_leaf(std::string_view panel_id);
 
+  // Replace the leaf naming `panel_id` with a two-child split holding the
+  // original panel and `new_id`. `new_first` places the new pane before the
+  // original (split left/up); otherwise after it (split right/down). The new
+  // split takes the leaf's weight; both children start at 1:1. False when the
+  // id is absent. Used by the editor's C-w s/v pane split.
+  bool split_leaf(std::string_view panel_id, std::string new_id,
+                  Split_direction direction, bool new_first = false);
+
+  // Split nesting depth (a leaf is 0, a split of leaves is 1). The editor's
+  // stage-16 pane split refuses to grow past its configured limit.
+  std::size_t depth() const;
+
   // Fill `out` with each visible leaf's rectangle. Hidden leaves do not
   // take part at all: the remaining siblings grow proportionally.
   using Visible = std::function<bool(std::string_view)>;

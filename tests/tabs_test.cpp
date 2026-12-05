@@ -34,9 +34,9 @@
 #include "script/script.h"
 #include "sdl/sdl.h"
 
-#include <SDL3/SDL_events.h>
 #include "ui/editor_view.h"
 #include "ui/tab_bar.h"
+#include <SDL3/SDL_events.h>
 
 #include <sol/sol.hpp>
 
@@ -1315,8 +1315,7 @@ TEST_CASE("a button event's padding byte never overrides the modifier state") {
   std::string text;
   for (int i = 0; i < 30; ++i)
     text += "line " + std::to_string(i) + "\n";
-  REQUIRE(app.load_file(
-      write_file("otter_tabs_padding.txt", text.c_str())));
+  REQUIRE(app.load_file(write_file("otter_tabs_padding.txt", text.c_str())));
   SDL_Event event;
   SDL_zero(event);
   event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
@@ -1330,4 +1329,336 @@ TEST_CASE("a button event's padding byte never overrides the modifier state") {
   push_quit_cmd();
   REQUIRE(app.run() == 0);
   CHECK(app.editor().cursor().line(app.document()) > 0);
+}
+
+TEST_CASE("vim C-w splits create and close editor panes") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(
+      write_file("otter_tabs_split.txt", "alpha\nbeta\ngamma\n")));
+  CHECK(app.editor_pane_count() == 1);
+  // Before the first geometry pass the rects are empty; the split must
+  // still register (the next layout pass sizes it).
+  run_command(app, "window_split_right");
+  CHECK(app.editor_pane_count() == 2);
+  run_command(app, "window_split_down");
+  CHECK(app.editor_pane_count() == 3);
+  run_command(app, "window_next");  // cycles onto the primary pane
+  run_command(app, "window_close"); // refused: it anchors the shell
+  CHECK(app.editor_pane_count() == 3);
+  run_command(app, "window_next"); // off the primary again
+  run_command(app, "window_close");
+  run_command(app, "window_close");
+  CHECK(app.editor_pane_count() == 1);
+  // Only the primary pane remains: closing it is refused.
+  run_command(app, "window_close");
+  CHECK(app.editor_pane_count() == 1);
+
+  // Placement (left/up) and spatial focus commands share the same model.
+  run_command(app, "window_split_left");
+  CHECK(app.editor_pane_count() == 2);
+  run_command(app, "window_split_up");
+  CHECK(app.editor_pane_count() == 3);
+  run_command(app, "window_focus_left");
+  run_command(app, "window_focus_down");
+  run_command(app, "window_focus_up");
+  run_command(app, "window_focus_right");
+  CHECK(app.editor_pane_count() == 3);
+  // The focus dance may have landed anywhere: step off the primary pane if
+  // a close is refused (the cycle always reaches a closable pane).
+  while (app.editor_pane_count() > 1) {
+    run_command(app, "window_next");
+    run_command(app, "window_close");
+  }
+  CHECK(app.editor_pane_count() == 1);
+}
+
+TEST_CASE("each pane owns its tab list; a shared buffer outlives one pane") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_pane_a.txt", "alpha\n");
+  const std::string b = write_file("otter_tabs_pane_b.txt", "beta\n");
+  REQUIRE(app.load_file(a));
+  run_command(app, "window_split_right");
+  CHECK(app.tab_count() == 1);
+  CHECK(text_of(app.document()) == "alpha\n");
+
+  // The right (focused) pane opens its own second tab.
+  REQUIRE(app.load_file(b));
+  CHECK(app.tab_count() == 2);
+  CHECK(app.active_tab_index() == 1);
+  CHECK(text_of(app.document()) == "beta\n");
+
+  // The left pane still lists only `a` and shows it.
+  run_command(app, "window_next");
+  CHECK(app.tab_count() == 1);
+  CHECK(text_of(app.document()) == "alpha\n");
+
+  // Opening `b` here adds a SECOND VIEW of the existing buffer.
+  REQUIRE(app.load_file(b));
+  CHECK(app.tab_count() == 2);
+  CHECK(text_of(app.document()) == "beta\n");
+  REQUIRE(app.editor().on_text_input("X"));
+
+  // Independent active tabs: switching the right pane to `a` leaves the
+  // left pane on `b`.
+  run_command(app, "window_next");
+  CHECK(app.tab_count() == 2);
+  REQUIRE(app.switch_tab(0));
+  CHECK(text_of(app.document()) == "alpha\n");
+  run_command(app, "window_next");
+  CHECK(text_of(app.document()) == "Xbeta\n");
+
+  // Closing the clean `a` on the left leaves the right pane's view of the
+  // same buffer alive (the dirty `b` stays active here).
+  REQUIRE(app.close_tab(0));
+  CHECK(app.tab_count() == 1);
+  CHECK(text_of(app.document()) == "Xbeta\n");
+  run_command(app, "window_next");
+  CHECK(text_of(app.document()) == "alpha\n"); // the shared `a` survived
+  REQUIRE(app.switch_tab(1));
+  CHECK(text_of(app.document()) == "Xbeta\n");
+}
+
+TEST_CASE("an edit in one pane shifts the other pane's caret") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_pane_shift.txt", "abcdef\n");
+  REQUIRE(app.load_file(a));
+  run_command(app, "window_split_right");
+  // The new (right) pane starts at the shared caret; park it at byte 6.
+  REQUIRE(app.editor().select_range(6, 6));
+  CHECK(app.editor().cursor().byte() == 6);
+  // Edit at byte 0 from the left pane: the right pane's caret shifts by 2.
+  run_command(app, "window_next");
+  REQUIRE(app.editor().select_range(0, 0));
+  REQUIRE(app.editor().on_text_input("XY"));
+  CHECK(app.editor().cursor().byte() == 2);
+  run_command(app, "window_next");
+  CHECK(app.editor().cursor().byte() == 8);
+}
+
+TEST_CASE("tabs reorder and move between panes") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_move_a.txt", "alpha\n");
+  const std::string b = write_file("otter_tabs_move_b.txt", "beta\n");
+  const std::string c = write_file("otter_tabs_move_c.txt", "gamma\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));              // left: [a, b]
+  run_command(app, "window_split_right"); // right: [a, b], focused
+  run_command(app, "window_next");        // left
+  REQUIRE(app.load_file(c));              // left: [a, b, c]
+
+  // Reorder inside the left pane: move `a` to the end.
+  REQUIRE(app.move_tab_to_pane(0, "editor", 2));
+  CHECK(app.tab_count() == 3);
+  CHECK(text_of(app.tab_document(0)) == "beta\n");
+  CHECK(text_of(app.tab_document(1)) == "gamma\n");
+  CHECK(text_of(app.tab_document(2)) == "alpha\n");
+
+  // Move `c` to the right pane (which does not list it yet). The drop
+  // focuses the destination pane.
+  REQUIRE(app.move_tab_to_pane(1, "editor-2", 2));
+  CHECK(app.tab_count() == 3); // right: [a, b, c]
+  CHECK(text_of(app.tab_document(0)) == "alpha\n");
+  CHECK(app.session_path() == c); // the moved tab is active in the target
+  run_command(app, "window_next");
+  CHECK(app.tab_count() == 2); // left: [b, a]
+  CHECK(text_of(app.tab_document(0)) == "beta\n");
+  CHECK(text_of(app.tab_document(1)) == "alpha\n");
+}
+
+TEST_CASE("viewport group mirrors scroll across panes of one buffer") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  std::string text;
+  for (int i = 0; i < 300; ++i)
+    text += "line " + std::to_string(i) + "\n";
+  REQUIRE(
+      app.load_file(write_file("otter_tabs_viewport_group.txt", text.c_str())));
+  run_command(app, "window_split_right"); // focus right, same buffer
+  run_command(app, "viewport_sync_toggle");
+  for (int i = 0; i < 5; ++i)
+    run_command(app, "scroll_line_down");
+  CHECK(app.editor_panel_at(1).first_line() > 0);
+  CHECK(app.editor_panel_at(0).first_line() ==
+        app.editor_panel_at(1).first_line());
+
+  run_command(app, "viewport_sync_toggle"); // off
+  run_command(app, "scroll_line_down");
+  CHECK(app.editor_panel_at(0).first_line() !=
+        app.editor_panel_at(1).first_line());
+}
+
+TEST_CASE("closing a tab sheds its parked scroll anchors") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string f1 = write_file("otter_tabs_anchor_shed_a.txt", "alpha\n");
+  const std::string f2 = write_file("otter_tabs_anchor_shed_b.txt", "beta\n");
+  REQUIRE(app.load_file(f1));
+  run_command(app, "window_split_right"); // B=[f1] (its anchor is seeded)
+  CHECK(app.parked_anchor_count() == 1);
+  REQUIRE(app.load_file(f2)); // the open parks every pane's f1 anchor
+  CHECK(app.parked_anchor_count() == 2);
+  run_command(app, "tab_switch:0"); // back to f1 in B; parks f2
+  CHECK(app.parked_anchor_count() == 3);
+  run_command(app, "tab_close"); // active f1 closes: both panes shed it
+  CHECK(app.parked_anchor_count() == 1);
+  run_command(app, "tab_close"); // f2's last view: B empties and closes
+  CHECK(app.parked_anchor_count() == 0);
+  CHECK(app.editor_pane_count() == 1);
+}
+
+TEST_CASE("closing a pane drops its tabs' watcher registrations") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_pane_watch_a.txt", "one\n");
+  const std::string b = write_file("otter_tabs_pane_watch_b.txt", "two\n");
+  REQUIRE(app.load_file(a));
+  const bool watching = !app.watched_path().empty();
+  run_command(app, "window_split_right"); // focus the secondary pane
+  REQUIRE(app.load_file(b));              // opens in the focused pane
+  if (watching) {
+    CHECK(std::string_view(app.watched_path())
+              .find("otter_tabs_pane_watch_b.txt") != std::string_view::npos);
+    run_command(app, "window_close"); // the pane's tabs lose their watch
+    CHECK(std::string_view(app.watched_path())
+              .find("otter_tabs_pane_watch_b.txt") == std::string_view::npos);
+  }
+}
+
+TEST_CASE("the close card answers the owner pane even after the focus moved") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_card_focus_a.txt", "alpha\n");
+  const std::string b = write_file("otter_tabs_card_focus_b.txt", "beta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.editor().on_text_input("X")); // dirty in the primary pane
+  run_command(app, "window_split_right");   // focus B (shares [a])
+  REQUIRE(app.load_file(b));                // B = [a, b], active b
+  run_command(app, "window_next");          // focus A, whose tab 0 is `a`
+  REQUIRE_FALSE(app.close_tab(0));          // the card
+  run_command(app, "window_next");          // the focus moves off the owner
+  app.popup_run_action(0);                  // Save, answered from pane B
+  push_quit_cmd(); // the loop lands the write, then the close, then quits
+  REQUIRE(app.run() == 0);
+  CHECK(read_file(a) == "Xalpha\n");
+  // `a` closed; the primary pane refilled and `b` still lives in B.
+  CHECK(app.editor_pane_count() == 2);
+  CHECK(app.tab_count() == 1); // the refilled primary owns the focus
+  CHECK(app.session_path().empty());
+  CHECK(app.find_tab_by_path(b) != nullptr); // b survived in pane B
+}
+
+TEST_CASE("closing a pane sheds its tabs' parked scroll anchors") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_pane_shed_a.txt", "alpha\n");
+  const std::string b = write_file("otter_tabs_pane_shed_b.txt", "beta\n");
+  REQUIRE(app.load_file(a));
+  run_command(app, "window_split_right"); // B = [a] (its anchor is seeded)
+  REQUIRE(app.load_file(b));              // opens in B; parks A's a-anchor
+  CHECK(app.parked_anchor_count() == 2);
+  run_command(app, "window_close"); // B closes; b dies (B was its last view)
+  // a still lives in A, so its parked anchor survives; b's anchor and B's
+  // whole map go with the pane.
+  CHECK(app.parked_anchor_count() == 1);
+  CHECK(app.editor_pane_count() == 1);
+}
+
+TEST_CASE("closing a tab keeps a sibling pane live scroll") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  std::string big;
+  for (int i = 0; i < 300; ++i)
+    big += "line " + std::to_string(i) + "\n";
+  const std::string a =
+      write_file("otter_tabs_sibling_scroll_a.txt", big.c_str());
+  const std::string b =
+      write_file("otter_tabs_sibling_scroll_b.txt", big.c_str());
+  REQUIRE(app.load_file(a));
+  run_command(app, "window_split_right"); // B = [a]
+  REQUIRE(app.load_file(b));              // B = [a, b], active b
+  app.editor_panel_at(1).scroll_rows(40);
+  run_command(app, "window_next"); // focus A
+  run_command(app, "tab_close");   // a closes in A (still shared with B)
+  // The rebind must skip the already-bound B view: its live scroll and
+  // caches survive instead of resetting to the split-time parked anchor.
+  CHECK(app.editor_panel_at(1).first_line() == 40);
+  CHECK(app.editor_pane_count() == 2);
+}
+
+TEST_CASE("the parked tab anchor mirrors the focused pane") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  std::string big;
+  for (int i = 0; i < 300; ++i)
+    big += "row " + std::to_string(i) + "\n";
+  const std::string a = write_file("otter_tabs_mirror_a.txt", big.c_str());
+  const std::string b = write_file("otter_tabs_mirror_b.txt", big.c_str());
+  REQUIRE(app.load_file(a));
+  run_command(app, "window_split_right"); // B = [a]
+  REQUIRE(app.load_file(b));              // B = [a, b], active b
+  app.editor_panel_at(1).scroll_rows(40);
+  run_command(app, "tab_switch:0"); // B switches to a; parks b with B's anchor
+  run_command(app, "window_next");  // focus A
+  REQUIRE(app.load_file(b));        // second view of b in A; slot 0 seeds
+                                    // from Tab::scroll
+  CHECK(app.editor_panel_at(0).first_line() == 40);
+}
+
+TEST_CASE("moving the primary pane only tab away refills it") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_primary_move_a.txt", "alpha\n");
+  REQUIRE(app.load_file(a));
+  run_command(app, "window_split_right"); // B = [a]
+  run_command(app, "window_next");        // focus the primary pane
+  // Moving the only tab out must refill the primary (the shell anchors
+  // editor_view_/editor_container_/session home on it), never leave it
+  // with a null active tab (the old code crashed draw() here).
+  REQUIRE(app.move_tab_to_pane(0, "editor-2", 0));
+  CHECK(app.editor_pane_count() == 2);
+  // The refilled primary owns the focus; its fresh tab attaches cleanly.
+  push_quit_cmd(); // the backend lives once run() started (pump needs it)
+  REQUIRE(app.run() == 0);
+  app.pump_frame_for_test(); // draw with the refilled primary: no crash
+  CHECK(app.editor_pane_count() == 2);
+  CHECK(app.editor_panel_at(0).first_line() == 0);
+}
+
+TEST_CASE("dragging a tab to a split tombstones the orphan slots") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_orphan_slot_a.txt", "alpha\n");
+  const std::string b = write_file("otter_tabs_orphan_slot_b.txt", "beta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));              // primary = [a, b], active b
+  run_command(app, "window_split_right"); // B = [a, b] (slots cloned)
+  run_command(app, "window_next");        // the drag arms on the PRIMARY
+  // Drag-to-edge split from the primary: the new pane keeps only b; the
+  // orphan tab a keeps a cloned entry at the NEW pane slot that must be
+  // tombstoned, not left carrying a live snapshot caret (a later slot
+  // reuse would resurrect the drag-time caret). B has a legitimate live
+  // slot-1 clone (it still shows a).
+  app.split_with_tab(app.find_tab_by_path(b), ui::Split_direction::row, false);
+  const otter::app::Tab *orphan = app.find_tab_by_path(a);
+  REQUIRE(orphan != nullptr);
+  CHECK(app.editor_pane_count() == 3);
+  CHECK(orphan->editor.selections(2).empty());
+  CHECK(orphan->editor.selections(1).empty() == false);
 }

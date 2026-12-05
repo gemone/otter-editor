@@ -105,9 +105,21 @@ otter.state.define("normal", {
   -- cut to line end, C-w cut the selection, M-w copy it. C-y/C-e keep their
   -- vim scroll meaning instead of paste/move-to-line-end.
   ["ctrl-k"] = function() end,
-  -- C-w keeps the cut (it only acts on an active selection, which is what
-  -- select mode uses); without a selection it is a no-op.
-  ["ctrl-w"] = "cut_selection",
+  -- C-w is vim's window prefix in normal mode: s splits stacked (:split),
+  -- v splits side by side (:vsplit), h/j/k/l move focus, w cycles panes,
+  -- q/c close the focused one. The base layer's C-w cut stays available in
+  -- insert/visual; normal mode cuts with x/d as usual.
+  ["ctrl-w"] = {
+    s = "window_split_down",
+    v = "window_split_right",
+    h = "window_focus_left",
+    j = "window_focus_down",
+    k = "window_focus_up",
+    l = "window_focus_right",
+    w = "window_next",
+    q = "window_close",
+    c = "window_close",
+  },
   ["alt-w"] = function() end,
   ["ctrl-y"] = "scroll_line_up",
   ["ctrl-e"] = "scroll_line_down",

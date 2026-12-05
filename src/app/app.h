@@ -945,9 +945,6 @@ public:
   bool browser_popup_open() const { return browser_.has_value(); }
   std::string browser_dir() const;
   std::string browser_selected() const;
-  std::string browser_filter() const {
-    return browser_ ? browser_->filter : std::string{};
-  }
   std::size_t browser_visible_size() const;
   // The references band (grr): list state without a window.
   bool references_band_open() const { return references_band_.has_value(); }

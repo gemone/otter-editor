@@ -132,7 +132,7 @@ void App::sync_editor_focus() {
   if (next == syntax_tab_)
     return;
   // Focus moved to a pane showing another buffer: the single live parse moves
-  // with it (per-pane syntax windows are stage-16 follow-up work).
+  // with it.
   if (syntax_tab_ != nullptr)
     syntax_.park(syntax_tab_->id, syntax_tab_->doc);
   syntax_tab_ = next;

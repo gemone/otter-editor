@@ -121,10 +121,10 @@ void App::sync_focused_pane_slot() {
 }
 
 void App::sync_editor_focus() {
-  Editor_pane *pane = pane_for_panel(focus_manager_.focus());
+  sync_focused_pane_slot(); // the slot-only half resolves the pane + view
+  Editor_pane *pane = focused_pane_;
   if (pane == nullptr)
     return;
-  focused_pane_ = pane;
   Tab *next = pane->tab();
   if (next == nullptr)
     return;
@@ -160,14 +160,12 @@ void App::rebind_editor_panes(bool force) {
     // A pane's slot id is per VIEW and per TAB: the tab may never have
     // shown this pane, so the slot is created from its home caret here.
     t->editor.ensure_view(pane->view_slot);
+    // Every slot reads its own pane's map (park_editor_panes keeps it
+    // current; the session restore writes it before this attach). No
+    // second scroll truth on the tab.
     editor::Visual_row anchor{};
-    if (pane->view_slot == 0) {
-      // Slot 0 is the buffer's home view; its anchor is the tab's single
-      // session anchor (park_active_tab keeps it current, and the session
-      // restore writes it before this attach).
-      anchor = t->scroll;
-    } else if (auto it = pane->scroll_by_tab.find(t->id);
-               it != pane->scroll_by_tab.end()) {
+    if (auto it = pane->scroll_by_tab.find(t->id);
+        it != pane->scroll_by_tab.end()) {
       anchor = it->second;
     }
     pane->view->attach(t->doc, t->editor, pane->view_slot, anchor);
@@ -316,7 +314,7 @@ void App::split_editor_pane(ui::Split_direction direction, bool new_first) {
   // The new pane opens the SAME tab list at the same active entry (a split
   // duplicates the current view; per-pane navigation diverges afterwards).
   pane->tabs = source->tabs;
-  pane->active_tab = source->active_tab;
+  pane->tabs.active = source->tabs.active;
   // Every tab in the copied list starts the reused slot from the SOURCE
   // pane's current view state (a stale tombstone must not resurface).
   for (Tab *shown : pane->tabs)
@@ -361,7 +359,7 @@ void App::close_focused_editor_pane() {
   // A pane close drops the pane's tabs. Refuse when that would silently
   // throw away bytes no other pane shows: the user must close those tabs
   // through the normal dirty-close card first.
-  const std::vector<Tab *> closing_tabs = pane->tabs;
+  const std::vector<Tab *> closing_tabs = pane->tabs.entries;
   const auto held_elsewhere = [&](const Tab *tab) {
     for (const auto &candidate : editor_panes_) {
       if (candidate.get() == pane)
@@ -532,48 +530,34 @@ bool App::move_tab_to_pane(std::size_t index, std::string_view target_pane,
   // as an explicit switch; the outgoing tab keeps its parked position).
   park_active_tab();
   if (dst == src) {
-    // Same pane: reorder. `at` is the insertion index AFTER removal.
-    src->tabs.erase(src->tabs.begin() + static_cast<std::ptrdiff_t>(index));
+    // Same pane: reorder. `at` is the insertion index AFTER removal; the
+    // moved tab becomes active (activate_tab owns the flip AND the
+    // outgoing parse park — setting the index first would make the
+    // outgoing equal the incoming and skip the park).
     at = std::min(at, src->tabs.size());
-    src->tabs.insert(src->tabs.begin() + static_cast<std::ptrdiff_t>(at), tab);
-    // activate_tab owns the flip AND the outgoing parse park (setting the
-    // index here first would make the outgoing equal the incoming and skip
-    // the park).
+    src->tabs.reorder(index, at);
     activate_tab(at); // full surface rewiring (syntax/LSP/hooks)
     note_session_change();
     return true;
   }
   // Remove from the source pane (a shared buffer stays alive in the panes
   // that still show it).
-  src->tabs.erase(src->tabs.begin() + static_cast<std::ptrdiff_t>(index));
-  if (src->tabs.empty()) {
-    src->active_tab = 0;
-  } else if (index < src->active_tab) {
-    --src->active_tab;
-  } else if (index == src->active_tab) {
-    src->active_tab = std::min(index, src->tabs.size() - 1);
-  }
+  src->tabs.erase_at(index);
   // A destination that already shows the buffer just activates that view;
-  // otherwise the tab is inserted at the drop index.
-  std::size_t dst_index = dst->tabs.size();
-  for (std::size_t i = 0; i < dst->tabs.size(); ++i)
-    if (dst->tabs[i] == tab) {
-      dst_index = i;
-      break;
-    }
-  if (dst_index == dst->tabs.size()) {
-    dst_index = std::min(at, dst->tabs.size());
-    dst->tabs.insert(dst->tabs.begin() + static_cast<std::ptrdiff_t>(dst_index),
-                     tab);
+  // otherwise the tab is inserted at the drop index (which selects it).
+  if (const std::size_t held = dst->tabs.index_of_ptr(tab);
+      held != Pane_tabs::npos) {
+    dst->tabs.active = held;
+  } else {
+    dst->tabs.insert_at(tab, at);
   }
-  dst->active_tab = dst_index;
   if (src->tabs.empty()) {
     // The source ran out of tabs: refill (primary/last pane) or close it.
     refill_or_close_emptied_pane(*src);
   }
   focus_manager_.set_focus(dst->id);
   if (!dst->tabs.empty())
-    activate_tab(std::min(dst->active_tab, dst->tabs.size() - 1));
+    activate_tab(std::min(dst->tabs.active, dst->tabs.size() - 1));
   note_session_change();
   return true;
 }
@@ -616,16 +600,8 @@ void App::split_with_tab(Tab *tab, ui::Split_direction direction,
   if (dst == nullptr || dst == src)
     return;
   // The split copied src's list; the new pane keeps only the dragged tab.
-  src->tabs.erase(src->tabs.begin() + static_cast<std::ptrdiff_t>(index));
-  if (src->tabs.empty()) {
-    src->active_tab = 0;
-  } else if (index < src->active_tab) {
-    --src->active_tab;
-  } else if (index == src->active_tab) {
-    src->active_tab = std::min(index, src->tabs.size() - 1);
-  }
-  dst->tabs = {tab};
-  dst->active_tab = 0;
+  src->tabs.erase_at(index);
+  dst->tabs.assign_single(tab);
   // The split copied the whole list and cloned every tab's view state into
   // the new slot; the new pane keeps only the dragged tab. Tombstone the
   // orphans' cloned slot entries so a later slot reuse cannot resurrect a
@@ -1019,13 +995,23 @@ bool App::load_file(const std::string &path) {
     Editor_pane *pane = focused_editor_pane();
     for (std::size_t i = 0; i < pane->tabs.size(); ++i) {
       if (pane->tabs[i]->id == found->id)
-        return i == pane->active_tab || switch_tab(i);
+        return i == pane->tabs.active || switch_tab(i);
     }
     // Not in this pane: add the existing buffer as a second view here.
     Tab *shared = find_tab_by_id(found->id);
     if (shared == nullptr)
       return false;
     pane->tabs.push_back(shared);
+    // Hand the buffer's last-seen anchor over: the map is per pane, so a
+    // view opened in another pane starts where the buffer was last seen.
+    if (!pane->scroll_by_tab.contains(shared->id))
+      for (const auto &holder : editor_panes_)
+        if (holder.get() != pane)
+          if (const auto it = holder->scroll_by_tab.find(shared->id);
+              it != holder->scroll_by_tab.end()) {
+            pane->scroll_by_tab[shared->id] = it->second;
+            break;
+          }
     // The outgoing active tab parks before the second view activates
     // (this direct activate_tab bypasses the switch_tab park).
     park_active_tab();
@@ -1142,7 +1128,6 @@ void App::finish_buffer_swap(
     // anchors must survive a buffer swap.
     pane->scroll_by_tab.erase(t.id);
   }
-  t.scroll = {};
   t.editor.reset();
   // the old grammar must not parse the new content while set_text streams
   // its change events; the extension-selected grammar opens afterwards.
@@ -1309,7 +1294,7 @@ Tab &App::append_tab() {
   // pane adopts the initial registry entry when it is created.
   if (Editor_pane *pane = focused_editor_pane()) {
     pane->tabs.push_back(created);
-    pane->active_tab = pane->tabs.size() - 1;
+    pane->tabs.active = pane->tabs.size() - 1;
   }
   wire_tab(*created);
   return *created;
@@ -1320,9 +1305,7 @@ void App::park_active_tab() {
   // the FOCUSED pane's anchor (session doc §4): with panes open the
   // primary usually shows another buffer, and the v2/single-pane compat
   // consumers of Tab::scroll read this value back on the next activation.
-  park_editor_panes();
-  if (Editor_pane *pane = focused_editor_pane())
-    tab().scroll = pane->view->scroll_anchor();
+  park_editor_panes(); // every pane's map carries the outgoing anchors
   tab().editor.end_typing_run();
 }
 
@@ -1356,7 +1339,7 @@ void App::activate_tab(std::size_t index) {
   // cache keys by tab id, so read the still-current pane tab.
   if (Tab *outgoing = pane->tab(); outgoing != nullptr && outgoing != incoming)
     syntax_.park(outgoing->id, outgoing->doc);
-  pane->active_tab = index;
+  pane->tabs.active = index;
   rebind_active_surfaces();
   static_cast<void>(resolve_external_change());
   // Strictly after resolve_external_change: a watcher reload already
@@ -1390,14 +1373,14 @@ bool App::refuse_if_streaming() {
 bool App::switch_tab(std::size_t index) {
   Editor_pane *pane = focused_editor_pane();
   if (pane == nullptr || index >= pane->tabs.size() ||
-      index == pane->active_tab)
+      index == pane->tabs.active)
     return false;
   if (active_streaming_edit()) {
     status_notice_ = "Finishing the edit... switch again when it drains";
     return false;
   }
   park_active_tab();
-  const std::size_t old_index = pane->active_tab;
+  const std::size_t old_index = pane->tabs.active;
   activate_tab(index);
   // The switched hook fires at the END of switch_tab only — never from
   // activate_tab, whose callers include the close path (a close that
@@ -1682,20 +1665,14 @@ bool App::teardown_tab(std::uint64_t tab_id) {
   // close_document). held_elsewhere was computed above (the scan skips the
   // owner pane, hoisted out of the registry erase's reach); it only decides
   // the registry erase inside the helper.
-  const bool was_active = index == pane->active_tab;
+  const bool was_active = index == pane->tabs.active;
   destroy_tab_entry(t, /*record_recently_closed=*/false,
                     /*close_live_parse=*/was_active &&
                         pane == focused_editor_pane(),
                     /*remove_registry=*/!held_elsewhere);
   // A pane close removes the VIEW; the buffer survives while another pane
   // still shows it (stage 16: closing a tab belongs to the pane).
-  pane->tabs.erase(pane->tabs.begin() + static_cast<std::ptrdiff_t>(index));
-  if (pane->tabs.empty())
-    pane->active_tab = 0;
-  else if (index < pane->active_tab)
-    --pane->active_tab;
-  else if (was_active)
-    pane->active_tab = std::min(index, pane->tabs.size() - 1);
+  pane->tabs.erase_at(index);
   try_remove_aside();
 
   if (pane->tabs.empty()) {
@@ -1722,7 +1699,7 @@ bool App::teardown_tab(std::uint64_t tab_id) {
   } else if (was_active && pane == focused_editor_pane()) {
     // The neighbour takes the keyboard (the closing index clamps to the
     // last tab).
-    activate_tab(pane->active_tab);
+    activate_tab(pane->tabs.active);
   }
   if (tabs_.empty())
     open_fresh_tab(Tab_origin::refill);
@@ -1800,14 +1777,14 @@ bool App::activate_for_save_by_id(std::uint64_t tab_id) {
   for (std::size_t i = 0; i < owner->tabs.size(); ++i)
     if (owner->tabs[i]->id == tab_id)
       index = i;
-  if (owner == focused_editor_pane() && index == owner->active_tab &&
+  if (owner == focused_editor_pane() && index == owner->tabs.active &&
       active_streaming_edit()) {
     status_notice_ = "Finishing the edit... save again when it drains";
     return false;
   }
   if (owner != focused_editor_pane())
     focus_manager_.set_focus(owner->id);
-  if (owner->active_tab != index && !switch_tab(index))
+  if (owner->tabs.active != index && !switch_tab(index))
     return false; // refused: switch_tab already said why
   return true;
 }
@@ -1876,7 +1853,7 @@ void App::tab_next() {
   if (count == 0)
     return;
   static_cast<void>(
-      switch_tab((focused_editor_pane()->active_tab + 1) % count));
+      switch_tab((focused_editor_pane()->tabs.active + 1) % count));
 }
 
 void App::tab_prev() {
@@ -1884,7 +1861,7 @@ void App::tab_prev() {
   if (count == 0)
     return;
   static_cast<void>(
-      switch_tab((focused_editor_pane()->active_tab + count - 1) % count));
+      switch_tab((focused_editor_pane()->tabs.active + count - 1) % count));
 }
 
 bool App::tab_new() {
@@ -1899,7 +1876,7 @@ bool App::tab_new() {
 }
 
 void App::tab_close() {
-  static_cast<void>(close_tab(focused_editor_pane()->active_tab));
+  static_cast<void>(close_tab(focused_editor_pane()->tabs.active));
 }
 
 bool App::tab_reopen() {
@@ -2011,7 +1988,7 @@ App::tab_bar_items(const Editor_pane &pane) const {
     ui::Tab_bar_item item;
     item.name = t.session.display_name();
     item.modified = unsaved(t);
-    item.active = i == pane.active_tab;
+    item.active = i == pane.tabs.active;
     // tabbar.render replaces the per-tab LABEL TEXT only. The slot's
     // material reads the FOCUSED pane's list, so only that pane asks; a
     // secondary pane keeps its built-in titles rather than risk a label

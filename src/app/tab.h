@@ -52,7 +52,6 @@ public:
   // The top row shown when this tab was last active. A switch-in hands it
   // back to Editor_view::attach; a replaced buffer (open, reload) starts at
   // the top.
-  editor::Visual_row scroll;
 
   // A session restore created this clean untitled tab for a SAVED untitled
   // row. open_tab's placeholder rule (a clean untitled active tab is

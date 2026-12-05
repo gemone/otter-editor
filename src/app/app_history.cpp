@@ -147,7 +147,7 @@ bool App::write_session_file(std::uint64_t now_ms) {
   for (const auto &pane : editor_panes_) {
     Session_pane saved;
     saved.id = pane->id;
-    saved.active_tab = pane->active_tab;
+    saved.active_tab = pane->tabs.active;
     for (Tab *t : pane->tabs) {
       Session_tab entry;
       entry.path = t->session.path(); // empty = untitled (restored fresh)
@@ -353,12 +353,7 @@ std::size_t App::restore_session() {
       }
       if (seed != nullptr && !seed_consumed && !seed->session.has_path() &&
           pane->tabs.size() > 1 && !unsaved(*seed)) {
-        for (std::size_t i = 0; i < pane->tabs.size(); ++i) {
-          if (pane->tabs[i] != seed)
-            continue;
-          pane->tabs.erase(pane->tabs.begin() + static_cast<std::ptrdiff_t>(i));
-          break;
-        }
+        pane->tabs.erase_ptr(seed);
         // Drop the synthetic placeholder this pane no longer needs;
         // destroy_tab_entry carries the full close-side cleanup (parse
         // cache, LSP document state, syntax anchors, parked anchors).
@@ -368,7 +363,7 @@ std::size_t App::restore_session() {
       // The saved index names the session's tab list, which never contains
       // the synthetic seed: apply it AFTER the drop.
       if (!pane->tabs.empty())
-        pane->active_tab = std::min(saved.active_tab, pane->tabs.size() - 1);
+        pane->tabs.active = std::min(saved.active_tab, pane->tabs.size() - 1);
     }
 
     // 4. Per-pane cursor/selection/scroll (byte authority; clamp everything).
@@ -419,8 +414,6 @@ std::size_t App::restore_session() {
             row.scroll_line,
             static_cast<std::uint64_t>(match->doc.known_line_count() - 1)));
         pane->scroll_by_tab[match->id] = editor::Visual_row{line, 0};
-        if (pane->view_slot == 0)
-          match->scroll.line = line;
       }
     }
 

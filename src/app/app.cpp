@@ -275,7 +275,7 @@ App::App() {
     // The constructor's initial buffer(s) all belong to the first pane.
     for (const auto &tab : tabs_)
       pane->tabs.push_back(tab.get());
-    pane->active_tab = pane->tabs.empty() ? 0 : pane->tabs.size() - 1;
+    pane->tabs.active = pane->tabs.empty() ? 0 : pane->tabs.size() - 1;
     focused_pane_ = pane.get();
     editor_panes_.push_back(std::move(pane));
   }

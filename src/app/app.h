@@ -26,6 +26,7 @@
 #include "app/macro.h"
 #include "app/notifications.h"
 #include "app/tab.h"
+#include "app/pane_tabs.h"
 #include "command/command.h"
 #include "document/document.h"
 #include "editor/editor.h"
@@ -277,7 +278,7 @@ public:
   }
   std::size_t active_tab_index() const {
     Editor_pane *pane = focused_editor_pane();
-    return pane != nullptr ? pane->active_tab : 0;
+    return pane != nullptr ? pane->tabs.active : 0;
   }
   // The tab holding `path`, or null. Compared by file identity, so a
   // relative path, a symlink or an 8.3 alias still finds the tab.
@@ -2016,14 +2017,13 @@ private:
     // This pane's tab list (stage 16: every pane owns one). A Tab* names a
     // buffer in the global registry; the same buffer may appear in several
     // panes, each with its own active entry.
-    std::vector<Tab *> tabs;
-    std::size_t active_tab = 0;
+    Pane_tabs tabs;
     // The pane's saved anchor per tab (a split that survives switches).
     std::unordered_map<std::uint64_t, editor::Visual_row> scroll_by_tab;
     // First painted line of the current search-highlight ranges; the draw
     // pass marks the highlights dirty when a pane scrolls away from it.
     std::size_t search_highlight_first_line = static_cast<std::size_t>(-1);
-    Tab *tab() const { return tabs.empty() ? nullptr : tabs[active_tab]; }
+    Tab *tab() const { return tabs.empty() ? nullptr : tabs.entries[tabs.active]; }
   };
   std::vector<std::unique_ptr<Editor_pane>> editor_panes_;
   // The pane that owns the keyboard/last had it (focus may sit on a

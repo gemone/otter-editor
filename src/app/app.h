@@ -615,6 +615,9 @@ public:
   void start_replace_all(std::string replacement);
   void service_replace_all();
   void cancel_replace_all();
+  // Esc's first job: a queued replace-all, a running replace or a running
+  // nav search is cancelled with its summary notice. True when one was.
+  bool cancel_streaming_jobs();
   void service_search_nav();
   void cancel_search_nav();
   // Match highlights repaint when new results land or the query changes.

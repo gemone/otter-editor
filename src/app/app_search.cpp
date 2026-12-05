@@ -53,6 +53,14 @@
 #include "app/app_internal.h"
 
 namespace otter::app {
+namespace {
+// The one progress percentage: done/total clamped, an empty total is done.
+int percent_of(std::size_t done, std::size_t total) {
+  return total == 0 ? 100
+                    : static_cast<int>(std::min(done, total) * 100 / total);
+}
+} // namespace
+
 using namespace detail;
 
 void App::notify_prompt_change() {
@@ -219,12 +227,10 @@ void App::service_search() {
     // Surface scan progress; a pending jump selects the nearest partial.
     if (search_scan_.error.empty() && !search_scan_.timed_out) {
       if (search_scan_.running) {
-        const int percent = search_scan_.total == 0
-                                ? 100
-                                : static_cast<int>(search_scan_.scanned * 100 /
-                                                   search_scan_.total);
-        status_notice_ = "Searching... " + std::to_string(search_scan_.count) +
-                         " hits (" + std::to_string(percent) + "%)";
+        status_notice_ =
+            "Searching... " + std::to_string(search_scan_.count) + " hits (" +
+            std::to_string(percent_of(search_scan_.scanned, search_scan_.total)) +
+            "%)";
       } else if (search_scan_.count != 0) {
         status_notice_ = std::to_string(search_scan_.count) + " hits";
         if (search_scan_.count > search_scan_.matches.size()) {
@@ -369,6 +375,28 @@ void App::start_replace_all(std::string replacement) {
   }
 }
 
+bool App::cancel_streaming_jobs() {
+  // Esc's first job: a queued replace-all belongs to its query (a new
+  // query or a cancel must not let it fire against different matches).
+  const bool replacing =
+      pending_replace_all_.has_value() || replace_all_active();
+  if (!replacing && !nav_job_.active)
+    return false;
+  pending_replace_all_.reset();
+  cancel_search_nav();
+  if (replace_all_active()) {
+    const std::size_t done = replace_all_job_.replaced;
+    const std::size_t steps = replace_all_job_.batches;
+    cancel_replace_all();
+    status_notice_ = "Replace cancelled after " + std::to_string(done) +
+                     " occurrences (" + std::to_string(steps) +
+                     " undo steps)";
+  } else {
+    status_notice_ = replacing ? "Replace all cancelled" : "Search cancelled";
+  }
+  return true;
+}
+
 void App::cancel_replace_all() {
   // A QUEUED replace-all belongs to the query that queued it: a new query,
   // a cancel or Esc must not let it fire against different matches later.
@@ -466,8 +494,7 @@ void App::service_replace_all() {
   if (rows.empty()) {
     replace_all_job_.cursor = w1;
     status_notice_ = "Replacing... " +
-                     std::to_string(length == 0 ? 100 : w1 * 100 / length) +
-                     "%";
+                     std::to_string(percent_of(w1, length)) + "%";
     return;
   }
   const std::size_t replaced_now = replaced_matches;
@@ -497,7 +524,7 @@ void App::service_replace_all() {
     return;
   }
   status_notice_ = "Replacing... " +
-                   std::to_string(replace_all_job_.cursor * 100 / now) + "%";
+                   std::to_string(percent_of(replace_all_job_.cursor, now)) + "%";
 }
 
 const std::vector<editor::Search_match> &App::search_matches() const {
@@ -807,10 +834,8 @@ void App::service_search_nav() {
     status_notice_ = "No matches: " + *search_query_;
     return;
   }
-  const int percent = static_cast<int>(
-      std::min<std::size_t>(nav_job_.swept, length) * 100 / length);
-  status_notice_ =
-      std::string(kSearching_notice) + " " + std::to_string(percent) + "%";
+  status_notice_ = std::string(kSearching_notice) + " " +
+                   std::to_string(percent_of(nav_job_.swept, length)) + "%";
 }
 
 void App::search_select_all() {

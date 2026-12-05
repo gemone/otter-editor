@@ -1837,26 +1837,11 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     popup_promote_pending_ = false;
     promote_queued_popup();
   }
-  // A queued replace-all is cancelled by Esc before any layer sees it: the
-  // waiting window has no prompt of its own.
-  if ((pending_replace_all_ || nav_job_.active || replace_all_active()) &&
-      k.code == key::kEsc) {
-    const bool replacing =
-        pending_replace_all_.has_value() || replace_all_active();
-    pending_replace_all_.reset();
-    cancel_search_nav();
-    if (replace_all_active()) {
-      const std::size_t done = replace_all_job_.replaced;
-      const std::size_t steps = replace_all_job_.batches;
-      cancel_replace_all();
-      status_notice_ = "Replace cancelled after " + std::to_string(done) +
-                       " occurrences (" + std::to_string(steps) +
-                       " undo steps)";
-    } else {
-      status_notice_ = replacing ? "Replace all cancelled" : "Search cancelled";
-    }
+  // A queued replace-all, a running replace or a running nav search is
+  // cancelled by Esc before any layer sees it: the waiting window has no
+  // prompt of its own.
+  if (k.code == key::kEsc && cancel_streaming_jobs())
     return;
-  }
   if (debug_input_) {
     const auto *dbg_state = states_.active();
     fprintf(stderr, "[key] code=%d mods=%d pending=%d policy=%d swallow=%d\n",

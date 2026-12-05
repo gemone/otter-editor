@@ -275,15 +275,14 @@ void App::refresh_search_highlights() {
   const std::size_t length = tab().doc.byte_length();
   // Compile the highlight program once for every pane's window.
   if (search_query_ && length != 0) {
-    if (!highlight_program_.valid() ||
-        highlight_program_query_ != *search_query_ ||
-        highlight_program_regex_ != search_regex_) {
+    if (!highlight_cache_ || highlight_cache_->query != *search_query_ ||
+        highlight_cache_->regex != search_regex_) {
       std::string error;
-      highlight_program_ = editor::compile_regex(
+      auto program = editor::compile_regex(
           *search_query_, editor::has_upper_ascii(*search_query_),
           /*literal=*/!search_regex_, error);
-      highlight_program_query_ = *search_query_;
-      highlight_program_regex_ = search_regex_;
+      highlight_cache_ = Cached_highlight{*search_query_, search_regex_,
+                                          std::move(program)};
     }
   }
   for (const auto &pane : editor_panes_) {
@@ -313,9 +312,10 @@ void App::refresh_search_highlights() {
       const std::size_t hi = std::min(pane_length, last + margin);
       const std::string slice = doc.text_in_range(lo, hi);
       std::vector<editor::Search_match> found;
-      if (highlight_program_.valid()) {
+      if (highlight_cache_) {
         editor::Regex_window_result window = editor::scan_regex_window(
-            highlight_program_, slice, search_whole_word_, /*bol=*/lo == 0,
+            highlight_cache_->program, slice, search_whole_word_,
+            /*bol=*/lo == 0,
             /*eol=*/hi >= pane_length,
             std::chrono::milliseconds(search_timeout_ms_));
         found = std::move(window.matches);
@@ -533,8 +533,12 @@ const std::vector<editor::Search_match> &App::search_matches() const {
     return kEmpty;
   // The engine's published snapshot is the only match source now: no
   // synchronous scan ever runs on the UI thread.
-  search_error_ = search_scan_.error;
-  search_timed_out_ = search_scan_.timed_out;
+  search_problem_ = !search_scan_.error.empty()
+                        ? search_scan_.error
+                        : (search_scan_.timed_out
+                               ? "Search timed out after " +
+                                     std::to_string(search_timeout_ms_) + " ms"
+                               : std::optional<std::string>{});
   return search_scan_.matches;
 }
 
@@ -546,16 +550,10 @@ const std::vector<editor::Regex_captures> &App::search_captures() const {
 }
 
 bool App::note_search_problem() {
-  if (!search_error_.empty()) {
-    status_notice_ = search_error_;
-    return true;
-  }
-  if (search_timed_out_) {
-    status_notice_ =
-        "Search timed out after " + std::to_string(search_timeout_ms_) + " ms";
-    return true;
-  }
-  return false;
+  if (!search_problem_)
+    return false;
+  status_notice_ = *search_problem_;
+  return true;
 }
 
 void App::toggle_whole_word_search() {

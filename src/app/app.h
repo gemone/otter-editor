@@ -554,8 +554,9 @@ public:
   std::size_t clipboard_max_bytes_ = 8u << 20; // 8 MiB cap on mirrored text
   std::size_t history_cache_bytes_ = 32u << 20;
 
-  mutable std::string search_error_;
-  mutable bool search_timed_out_ = false;
+  // The scan's last problem, with its notice pre-built at write time (the
+  // timeout text needs the timeout setting, which lives here too).
+  mutable std::optional<std::string> search_problem_;
   // The active query. Case sensitivity is DERIVED (smart case), so only the
   // query text itself is state worth keeping.
   std::optional<std::string> search_query_;
@@ -605,9 +606,14 @@ public:
   // edit frame, each scroll). Compilation is pure — the pattern's flags are
   // the only inputs — so the program is cached until the query or the regex
   // mode changes (whole-word is a scan-time filter, not a compile option).
-  std::optional<std::string> highlight_program_query_;
-  bool highlight_program_regex_ = false;
-  editor::Regex_program highlight_program_;
+  // The compiled highlight program together with the query it was built
+  // from — one optional instead of a cache key kept in sync by hand.
+  struct Cached_highlight {
+    std::string query;
+    bool regex = false;
+    editor::Regex_program program;
+  };
+  std::optional<Cached_highlight> highlight_cache_;
   // Live search debounce: typing arms a deadline instead of scanning per
   // keystroke; the service tick (or the post-event check) runs the query
   // when it expires. Enter submits immediately and drops the deadline.

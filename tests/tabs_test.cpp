@@ -1662,3 +1662,58 @@ TEST_CASE("dragging a tab to a split tombstones the orphan slots") {
   CHECK(orphan->editor.selections(2).empty());
   CHECK(orphan->editor.selections(1).empty() == false);
 }
+
+TEST_CASE("active-tab neighbour rules across reorder and cross-pane moves") {
+  REQUIRE(g_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string a = write_file("otter_tabs_pin_a.txt", "alpha\n");
+  const std::string b = write_file("otter_tabs_pin_b.txt", "beta\n");
+  const std::string c = write_file("otter_tabs_pin_c.txt", "gamma\n");
+  const std::string d = write_file("otter_tabs_pin_d.txt", "delta\n");
+  REQUIRE(app.load_file(a));
+  REQUIRE(app.load_file(b));
+  REQUIRE(app.load_file(c));              // left: [a, b, c], active c(2)
+  REQUIRE(app.load_file(d));              // left: [a, b, c, d], active d(3)
+  run_command(app, "tab_switch:1");       // active b
+
+  // 1. Same-pane reorder: the moved tab becomes active (the insertion
+  //    index wins). Move a(0) -> 3: [b, c, d, a], active a(3).
+  REQUIRE(app.move_tab_to_pane(0, "editor", 3));
+  CHECK(app.active_tab_index() == 3);
+  CHECK(text_of(app.tab_document(3)) == "alpha\n");
+
+  // 2. Moving the ACTIVE tab: it stays active wherever it lands.
+  //    Move a(3) -> 0: [a, b, c, d], active a(0).
+  REQUIRE(app.move_tab_to_pane(3, "editor", 0));
+  CHECK(app.active_tab_index() == 0);
+  CHECK(text_of(app.tab_document(0)) == "alpha\n");
+
+  // 3. Moving a background tab to the end still activates it.
+  //    Move b(1) -> 3: [a, c, d, b], active b(3).
+  REQUIRE(app.move_tab_to_pane(1, "editor", 3));
+  CHECK(app.active_tab_index() == 3);
+  CHECK(text_of(app.tab_document(3)) == "beta\n");
+
+  // 4. Cross-pane move of a BACKGROUND tab: the destination activates the
+  //    moved tab and takes the focus.
+  run_command(app, "window_split_right"); // right = [a, c, d, b] copy
+  run_command(app, "window_next");        // focus left
+  REQUIRE(app.move_tab_to_pane(1, "editor-2", 0)); // move c(1) to the right
+  // The right pane already lists c: the move just activates that view.
+  CHECK(app.active_tab_index() == 1);
+  CHECK(text_of(app.tab_document(1)) == "gamma\n");
+  // 5. Scroll round-trip through switches in this pane (the pin for the
+  //    anchor rules that Pane_tabs will own).
+  std::string big;
+  for (int i = 0; i < 200; ++i)
+    big += "row " + std::to_string(i) + "\n";
+  const std::string e = write_file("otter_tabs_pin_e.txt", big.c_str());
+  REQUIRE(app.load_file(e));              // focused pane gains e, active e
+  app.editor_panel_at(1).scroll_rows(40);
+  REQUIRE(app.editor_panel_at(1).first_line() == 40);
+  REQUIRE(app.switch_tab(0));             // away to the pane's first tab
+  CHECK(app.editor_panel_at(1).first_line() == 0);
+  REQUIRE(app.switch_tab(app.tab_count() - 1));
+  CHECK(app.editor_panel_at(1).first_line() == 40); // and back again
+}

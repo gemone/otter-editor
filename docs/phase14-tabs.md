@@ -92,12 +92,15 @@
 - 位置：`config_dir()/workspaces/<sha256(canonical workspace root)>.json`——**一个
   workspace 一个文件**，切换 workspace 不互相污染；文件名公式与 undo 目录同源
   （canonical 绝对路径 + sha256 短名）。
-- v2 JSON，缩进 2 + 尾换行（可手编、可 diff），**原子写**（`write_state_file`）。
-  顶层 `version`（门：只认 2，其余整文件拒绝）、`workspace_root`（仅供人工检查，恢复
-  不读它）、`last_active_tab`、`tabs[]`（每行 `path`、`cursor{byte_offset, line,
-  char_col}`、`selection{start_byte, end_byte, active}`、`scroll_line`）。
+- **v3 JSON**（阶段 16 起），缩进 2 + 尾换行（可手编、可 diff），**原子写**
+  （`write_state_file`）。顶层 `version`（门：接受 2/3，其余整文件拒绝）、
+  `workspace_root`（仅供人工检查，恢复不读它）、`focused_pane`、`layout`（panel
+  布局树：leaf/panel 或 split/dir/children/weight）、`panes[]`（`id`、`active_tab`、
+  `tabs[]`；每行 `path`、`cursor{byte_offset, line, char_col}`、
+  `selection{start_byte, end_byte, active}`、`scroll_line`）。v2 文件仍可解析并恢复为
+  单窗格。
 - **`byte_offset` 是恢复权威**，line/char_col 只是往返诊断（从重开的缓冲重新推导）。
-- untitled tab 不写出（无路径、无可重开身份）；手编的空路径行恢复成全新 untitled tab。
+- v3 也写出 untitled 行（空 `path`），恢复为新的 untitled tab；v2 从不写 untitled。
 
 ### 5.2 触发
 
@@ -196,9 +199,11 @@ ask 返回后 `close_tab`/`teardown_tab` 按**单调 `Tab::id`** 重新定位目
 
 ## 7. 不做与延后
 
-设计文档明确不做：
+设计文档当时明确不做（**阶段 16 已补齐前两项**）：
 
-- 拖动排序、split tabs、tab 预览、每 tab 颜色/图标。
+- 拖动排序、split tabs、tab 预览、每 tab 颜色/图标。拖动重排/跨窗格移动/边缘分屏与
+  PaneLayout 分屏均由阶段 16 落地（见 `docs/phase16-viewport.md` §5、§8）；tab 预览与
+  每 tab 颜色/图标仍不做。
 
 本阶段裁决延后：
 

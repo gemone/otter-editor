@@ -6,16 +6,21 @@
 ## 1. 分层与所有权
 
 ```
-Document ── Viewport（行文本缓存） ── Display_map（视觉行/锚点/横向偏移）
-                                          └ Editor_view（像素、绘制、命中）
+Document ── Editor（buffer 级：undo/寄存器/编辑引擎）
+                 └ Editor 的 view slots（每视图的光标/选区）
+Editor_view（视口级）── Viewport（行文本缓存）── Display_map（视觉行/锚点/横向偏移）
+                          └ 像素、绘制、命中
 Panel（id + rect + visible + unique_ptr<Widget>）
   ├ Editor_view     kind = editor
   ├ File_tree_view  kind = filetree
   ├ Output_view     kind = output
   └ Placeholder_view kind = placeholder
-App：文档、编辑器、Viewport、脚本引擎、LSP、状态栏、浮层（所有权不变）
+App：文档、编辑器、脚本引擎、LSP、状态栏、浮层
 Focus_manager：持有 Panel，决定焦点与切换顺序
 ```
+
+（阶段 16 前置重构：`Viewport`/`Display_map`/渲染缓存归 `Editor_view`，光标/选区按
+view slot 存在 `Editor`；详见 `docs/phase16-viewport.md`。）
 
 - **Panel 是容器**：只持有 id、矩形、可见性，并把绘制/键层/点击/焦点回调转发给内容。它不知道
   树、日志或文档。

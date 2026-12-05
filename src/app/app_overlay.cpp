@@ -1,0 +1,1398 @@
+#include "app/app.h"
+#include "app/progress.h"
+#include "app/session.h"
+#include "document/property.h"
+#include "editor/wrap.h"
+#include "file/file.h"
+#include "file/operations.h"
+#include "history/blake3.h"
+#include "history/linear_history.h"
+#include "history/paths.h"
+#include "history/payload_store.h"
+#include "history/transaction.h"
+#include "keymap/default_bindings.h"
+#include "log/log.h"
+#include "lsp/features.h"
+#include "lsp/position.h"
+#include "platform/config.h"
+#include "platform/heap.h"
+#include "platform/mmap.h"
+#include "platform/uri.h"
+#include "render/render.h"
+#include "script/loader.h"
+#include "script/mode_manager.h"
+#include "script/script.h"
+#include "terminal/terminal_view.h"
+#include "ui/bind_defaults.h"
+#include "ui/editor_view.h"
+#include "ui/file_tree_view.h"
+#include "ui/list_view.h"
+#include "ui/metrics.h"
+#include "ui/output_view.h"
+#include "ui/placeholder_view.h"
+#include "ui/text_fit.h"
+#include <cstdio>
+#include <cstdlib>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstddef>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include "app/app_internal.h"
+
+namespace otter::app {
+using namespace detail;
+
+namespace {
+
+std::string action_row_text(std::string_view tag, std::string_view label) {
+  return "[" + std::string(tag) + "] " + std::string(label);
+}
+
+
+// The filter is edited like the fuzzy query: byte offsets never split a UTF-8
+// sequence. `continuation(c)` is the keymap's lead-byte test.
+void erase_before_caret(std::string &text, std::size_t &caret,
+                        const auto &continuation) {
+  if (caret == 0 || caret > text.size())
+    return;
+  std::size_t b = caret - 1;
+  while (b > 0 && continuation(text[b]))
+    --b;
+  text.erase(b, caret - b);
+  caret = b;
+}
+
+} // namespace
+
+std::string popup_action_row(std::size_t slot, std::string_view label) {
+  return action_row_text(std::to_string(slot + 1), label);
+}
+
+std::string popup_action_key_rows(std::string_view key,
+                                  std::string_view label) {
+  return action_row_text(key, label);
+}
+
+std::string popup_action_hint(std::string_view label) {
+  return "Enter: " + std::string(label) + "  Esc dismiss";
+}
+
+std::string popup_action_hint(std::string_view label, std::size_t count) {
+  if (count > 1)
+    return "Enter: " + std::string(label) +
+           "  \xE2\x86\x91\xE2\x86\x93 select"
+           "  Esc dismiss";
+  return popup_action_hint(label);
+}
+
+Action_window popup_action_window(std::span<const Popup_action> actions,
+                                  std::size_t selected) {
+  Action_window window;
+  if (actions.empty())
+    return window;
+  window.visible = std::min(actions.size(), kPopupActionVisible);
+  // Keep the selection inside the window (the shared list-view rule, so the
+  // reveal edge cannot drift from the panels).
+  window.scroll =
+      ui::list_view::scroll_to_show(0, std::min(selected, actions.size() - 1),
+                                    actions.size(), window.visible);
+  window.more_above = window.scroll > 0;
+  window.more_below = window.scroll + window.visible < actions.size();
+  window.rows.reserve(window.visible + 2);
+  if (window.more_above)
+    window.rows.push_back("\xE2\x86\x91 more");
+  for (std::size_t i = window.scroll; i < window.scroll + window.visible; ++i) {
+    const Popup_action &action = actions[i];
+    // The number is the ABSOLUTE slot, so digits keep matching the rows the
+    // card renders even while the window is scrolled.
+    window.rows.push_back(
+        action.key.empty() ? popup_action_row(i, action.label)
+                           : popup_action_key_rows(action.key, action.label));
+  }
+  if (window.more_below)
+    window.rows.push_back("\xE2\x86\x93 more");
+  return window;
+}
+
+std::optional<Popup_anchor> parse_popup_anchor(std::string_view name) {
+  for (const Anchor_name &row : kAnchor_names)
+    if (row.name == name)
+      return row.anchor;
+  return std::nullopt;
+}
+
+std::string_view popup_anchor_name(Popup_anchor anchor) {
+  for (const Anchor_name &row : kAnchor_names)
+    if (row.anchor == anchor)
+      return row.name;
+  return "top-center";
+}
+
+// -- prompt / popup dialogs ------------------------------------------------
+
+void App::open_prompt(Prompt prompt) {
+  // A new dialog supersedes whatever is open. Route the outgoing dialog's
+  // decline/cancel EXPLICITLY and reset it first: switch_to() is idempotent
+  // ("prompt" over "prompt" skips on_exit), so relying on on_exit would drop
+  // the callback for a nested/Lua open. Resetting first also keeps on_exit
+  // from running it a second time when the states differ.
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  discard_popups();
+  // At most one redirect surface may be open; the fuzzy popup is superseded
+  // like the other dialog (its on_exit only clears the storage).
+  fuzzy_.reset();
+  // An LSP popup (completion list, hover tooltip) is consulted BEFORE the
+  // redirect layer in dispatch_key; left open it could eat the prompt's
+  // Esc/Enter. A dialog owns the keyboard: drop them.
+  close_lsp_panels();
+  prompt_ = std::move(prompt);
+  // A half-typed chord (or a stale which-key) must not survive the switch.
+  cancel_pending();
+  clear_preedit();
+  // The previous surface (if any) was already reset above; clear its STATE too
+  // so switch_to does not record an emptied dialog as the return target.
+  clear_superseded_redirect("prompt");
+  if (auto switched = states_.switch_to("prompt"); !switched) {
+    log_.warning("prompt switch failed: " +
+                 keymap::state::message(switched.error()));
+    prompt_.reset(); // never leave a dialog with no state to submit it
+  }
+}
+
+void App::open_popup(Popup popup) {
+  // Parse the static body once, here (the sole queue entry): the draw path
+  // then only walks runs. The stored body bytes are untouched.
+  popup.markdown = render::parse_markdown(popup.body);
+  // An ACTION card never supersedes a live prompt/M-x/picker: an async
+  // failure (the save retry is the first caller) must not kill a half-typed
+  // command line. It queues and the existing promote path takes over once
+  // the surface closes. A confirm card keeps the older supersede behavior.
+  if (popup.defer_while_redirect && echo_active()) {
+    popups_.push_back(std::move(popup));
+    popup_promote_pending_ = true;
+    return;
+  }
+  // A non-modal card joins the same queue but never takes the keyboard: no
+  // state switch, no focus/IME move. It draws as the front card until Esc or
+  // a click dismisses it. A modal queued behind a non-modal front waits too:
+  // that card still owns the one visible slot, and the modal takes the
+  // keyboard only once it is dismissed (promote_queued_popup).
+  if (!popup.modal || (!popups_.empty() && !popups_.front().modal)) {
+    popups_.push_back(std::move(popup));
+    return;
+  }
+  // A new dialog supersedes the OTHER redirect surfaces exactly like
+  // open_prompt does: their cancel/no runs once, then they are dropped. A
+  // live popup is not superseded — the new one queues behind it, so at most
+  // one popup is ever visible/keyed.
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  fuzzy_.reset();
+  close_lsp_panels();
+  const bool live = popup_modal_active();
+  popups_.push_back(std::move(popup));
+  if (live)
+    return; // "popup" already owns the keyboard; this one waits its turn
+  cancel_pending();
+  clear_preedit();
+  clear_superseded_redirect("popup");
+  if (auto switched = states_.switch_to("popup"); !switched) {
+    log_.warning("popup switch failed: " +
+                 keymap::state::message(switched.error()));
+    // Never leave a card with no state to dismiss it — but every queued
+    // card still gets its decline callback exactly once.
+    discard_popups();
+  }
+}
+
+void App::dismiss_top_popup() {
+  if (popups_.empty())
+    return;
+  Popup outgoing = std::move(popups_.front());
+  popups_.pop_front();
+  if (outgoing.no)
+    outgoing.no();
+  // The menu's one-shot rows go with the card (see erase_menu_rows).
+  erase_menu_rows(outgoing);
+  // The state is already gone on this path (Esc, C-g, a focus click): the
+  // next queued card must take the keyboard, or the remaining popups would
+  // draw without any way to answer them and freeze the toast countdown.
+  // Switching inside on_exit would transition mid-exit, so the next key
+  // dispatch (or the service tick) performs it.
+  if (popup_modal_active() && states_.active_name() != "popup")
+    popup_promote_pending_ = true;
+}
+
+void App::discard_popups() {
+  while (!popups_.empty())
+    dismiss_top_popup();
+}
+
+App::Popup App::take_front_popup() {
+  Popup outgoing = std::move(popups_.front());
+  popups_.pop_front();
+  // Leave the state BEFORE the callback (the popup_yes contract): the data is
+  // already out, and the flag keeps the state's on_exit from declining the
+  // popup that is now at the front.
+  if (outgoing.modal && states_.active_name() == "popup") {
+    popup_dismissing_ = true;
+    switch_state_back();
+    popup_dismissing_ = false;
+  }
+  return outgoing;
+}
+
+void App::popup_dismiss(bool accepted) {
+  if (popups_.empty())
+    return;
+  Popup outgoing = take_front_popup();
+  if (accepted) {
+    if (!outgoing.actions.empty()) {
+      run_action(outgoing, selected_action(outgoing));
+    } else if (outgoing.yes) {
+      outgoing.yes();
+    }
+  } else if (outgoing.no) {
+    outgoing.no();
+  }
+  // The menu's one-shot rows go with the card (see erase_menu_rows).
+  erase_menu_rows(outgoing);
+  // A queued modal becomes live: the front is the only card to show/key now.
+  promote_queued_popup();
+}
+
+void App::popup_run_action(std::size_t index) {
+  if (popups_.empty() || index >= popups_.front().actions.size())
+    return; // out of range (or no action at all): the card stays live
+  Popup outgoing = take_front_popup();
+  // Promote first so a queued card takes the keyboard even if the action
+  // opens another surface.
+  promote_queued_popup();
+  // Exactly once: the card is out of the deque before its callback runs.
+  run_action(outgoing, index);
+  // The menu's one-shot rows go with the card — AFTER the run (the run must
+  // still resolve its own ref), unlike the dismiss paths where the erase
+  // lands right after the pop.
+  erase_menu_rows(outgoing);
+}
+
+void App::run_action(const Popup &outgoing, std::size_t index) {
+  if (index >= outgoing.actions.size())
+    return;
+  const Popup_action &action = outgoing.actions[index];
+  if (action.lua_ref != 0 && script_ != nullptr) {
+    switch (script_->actions().run(action.lua_ref)) {
+    case script::ActionRegistry::Outcome::ran:
+      break;
+    case script::ActionRegistry::Outcome::stale_generation: // reload path
+    case script::ActionRegistry::Outcome::gone:             // rollback path
+      log_.warning("stale action on card: " + outgoing.title);
+      post_message(Severity::warn, std::string(kAction_unavailable_reloaded),
+                   Message_options{.source = "lua"});
+      break;
+    }
+    return;
+  }
+  if (action.run)
+    action.run();
+}
+
+// The body rows a card draws: the newline split count clipped to what fits
+// above the status bar (draw_popup's cap — the same 14px chrome rows and
+// extra_rows math). popup_row_at mirrors the SAME clip: without it a long
+// body would place the band at a different line than the drawer.
+std::size_t popup_drawn_body_lines(std::size_t split_lines, bool modal,
+                                   const Action_window &window, float line_h,
+                                   float status_top) {
+  const float extra_rows =
+      (modal ? 2.0f : 1.0f) + static_cast<float>(window.rows.size());
+  const float max_h = std::max(0.0f, status_top - kOverlayTop) - 14.0f;
+  const auto max_rows =
+      static_cast<std::size_t>(std::max(1.0f, max_h / line_h - extra_rows));
+  return std::min(split_lines, max_rows);
+}
+
+std::optional<std::size_t> App::popup_row_at(float x, float y) const {
+  if (popups_.empty() || !popup_rect_.contains(x, y))
+    return std::nullopt;
+  const Popup &card = popups_.front();
+  if (card.actions.empty())
+    return std::nullopt;
+  // The drawer's geometry: the title row sits at +6px, the body starts one
+  // line lower plus a 4px gap, and the action rows begin 2px below the
+  // body's last line (draw_popup). line_height is the render backend's
+  // measure — the same value the card was laid out with. kPopupBandPad is
+  // the 6+4+2 sum the drawer uses, and the body row count goes through the
+  // SHARED clip helper, so a clipped body cannot shift the band.
+  const float line_h = backend_ != nullptr ? backend_->line_height() : 0.0f;
+  if (line_h <= 0.0f)
+    return std::nullopt;
+  // The body's drawn rows: the same split (an empty body reserves one row)
+  // and the same clip the drawer applies.
+  std::size_t split_lines = 1;
+  for (const char c : card.body)
+    if (c == '\n')
+      ++split_lines;
+  const Action_window window =
+      popup_action_window(card.actions, card.action_selected);
+  const float band_top =
+      popup_rect_.y + kPopupBandPad +
+      static_cast<float>(1 + popup_drawn_body_lines(split_lines, card.modal,
+                                                    window, line_h,
+                                                    layout_.status_top)) *
+          line_h;
+  const float offset = y - band_top;
+  if (offset < 0.0f)
+    return std::nullopt;
+  std::size_t row = static_cast<std::size_t>(offset / line_h);
+  // Map the drawn row to its absolute slot: the "↑ more" indicator (when
+  // shown) occupies drawn row 0, then [scroll, scroll+visible) follows.
+  if (window.more_above && row == 0)
+    return std::nullopt;
+  if (window.more_above)
+    --row;
+  if (row >= window.visible)
+    return std::nullopt; // "↓ more" indicator, hint row, or past the band
+  return window.scroll + row;
+}
+
+bool App::consume_press_away_card(float x, float y) {
+  if (popups_.empty() || !popups_.front().dismiss_on_press_away)
+    return false; // no live context menu: nothing consumes the press here
+  if (const std::optional<std::size_t> row = popup_row_at(x, y)) {
+    popup_run_action(*row);
+    return true;
+  }
+  // A press away (or on the title/hint band): dismiss, and stop here so the
+  // same press can never reopen the menu.
+  popup_dismiss(false);
+  return true;
+}
+
+void App::erase_menu_rows(const Popup &card) {
+  if (!card.dismiss_on_press_away || script_ == nullptr)
+    return; // only a context menu's rows are one-shot
+  script::ActionRegistry &registry = script_->actions();
+  for (const Popup_action &action : card.actions)
+    if (action.lua_ref != 0)
+      registry.erase(action.lua_ref);
+}
+
+void App::prune_script_actions(bool announce) {
+  if (script_ == nullptr)
+    return; // no Lua refs can exist without the engine
+  script::ActionRegistry &registry = script_->actions();
+  const std::uint64_t generation = registry.generation();
+
+  // Every stale ref on a card counts: one card may mix a reloaded ref with
+  // one the rollback removed, and each reason gets its own warning.
+  bool any_reloaded = false;
+  bool any_removed = false;
+  const auto drop = [&](const Popup &card) {
+    bool reloaded = false;
+    bool removed = false;
+    for (const Popup_action &action : card.actions) {
+      if (action.lua_ref == 0 || registry.alive(action.lua_ref))
+        continue;
+      if (registry.generation_of(action.lua_ref) != generation)
+        reloaded = true;
+      else
+        removed = true;
+    }
+    if (!reloaded && !removed)
+      return false;
+    any_reloaded |= reloaded;
+    any_removed |= removed;
+    log_.warning("action card dropped: " + card.title + " (" +
+                 (reloaded ? "reloaded" : "removed") + ")");
+    return true;
+  };
+
+  // The front leaves through take_front_popup() so the "popup" state exits
+  // exactly as popup_dismiss does (its on_exit must not decline twice).
+  if (!popups_.empty() && drop(popups_.front())) {
+    Popup outgoing = take_front_popup();
+    // The dropped card's one-shot rows go with it (the erase validates the
+    // ref, so a ref this very prune already reported stale erases nothing).
+    erase_menu_rows(outgoing);
+  }
+  std::erase_if(popups_, [&](const Popup &card) {
+    const bool gone = drop(card);
+    if (gone)
+      erase_menu_rows(card);
+    return gone;
+  });
+
+  // At most one message per reason; the centre's dedup collapses repeats.
+  // A detection probe is quiet: its file body runs but always rolls back.
+  if (announce) {
+    if (any_reloaded)
+      post_message(Severity::warn, std::string(kAction_unavailable_reloaded),
+                   Message_options{.source = "lua"});
+    if (any_removed)
+      post_message(Severity::warn, std::string(kAction_unavailable_removed),
+                   Message_options{.source = "lua"});
+  }
+  // A live modal card must own the keyboard. This covers both a dropped
+  // front and a C++ card that survived the exit guard while restore put the
+  // baseline state back: without the re-arm it would be drawn but unkeyed.
+  if (!popups_.empty() && popup_modal_active() &&
+      states_.active_name() != "popup")
+    popup_promote_pending_ = true;
+  if (popups_.empty() && states_.active_name() == "popup")
+    switch_state_back();
+}
+
+std::size_t App::selected_action(const Popup &card) {
+  if (card.actions.empty())
+    return 0;
+  return std::min(card.action_selected, card.actions.size() - 1);
+}
+
+std::size_t App::popup_selected_action() const {
+  if (popups_.empty())
+    return 0;
+  return selected_action(popups_.front());
+}
+
+std::size_t App::popup_action_count() const {
+  return popups_.empty() ? 0 : popups_.front().actions.size();
+}
+
+bool App::handle_action_card_key(const key::Key &k) {
+  // Only the LIVE card owns the keyboard; a deferred card (opened mid-M-x or
+  // behind a prompt) must let the character reach that surface instead.
+  if (!popup_modal_active() || states_.active_name() != "popup")
+    return false;
+  if (k.mods != key::mod_none)
+    return false;
+  // A declared key is a printable (letters lowercase; punctuation may arrive
+  // shift-folded). Other keys keep their normal route, so digits never fight
+  // the slots.
+  if (k.code < 0x21 || k.code > 0x7E)
+    return false;
+  const Popup &card = popups_.front();
+  for (std::size_t i = 0; i < card.actions.size(); ++i) {
+    const Popup_action &action = card.actions[i];
+    if (!action.key.empty() &&
+        static_cast<unsigned char>(action.key.front()) == k.code) {
+      // Run first: closing the card switches states, and the switch's
+      // sync_text_input would clear a swallow armed before it. Arm after so
+      // the key's TEXT_INPUT cannot land in the document it returns to.
+      popup_run_action(i);
+      arm_swallow(k);
+      return true;
+    }
+  }
+  return false;
+}
+
+void App::move_action_selection(int delta) {
+  if (popups_.empty() || popups_.front().actions.size() <= 1)
+    return;
+  Popup &card = popups_.front();
+  const std::size_t count = card.actions.size();
+  const std::size_t current = std::min(card.action_selected, count - 1);
+  card.action_selected =
+      delta > 0 ? (current + 1) % count : (current + count - 1) % count;
+}
+
+void App::promote_queued_popup() {
+  // A non-modal front owns no keyboard, so there is nothing to promote and
+  // nothing to re-arm: the flag must not pin itself on such a queue.
+  if (!popup_modal_active())
+    return;
+  if (states_.active_name() == "popup")
+    return;
+  // Another redirect surface (prompt, M-x, a picker) still owns the keyboard
+  // — the user may be mid-typing. Switching to the card would run that
+  // surface's on_exit (dropping its query) and record it as the state to
+  // return to, so answering the card would land in a blank M-x/prompt.
+  // Wait for it to close: dispatch_key and the service tick retry this.
+  if (echo_active()) {
+    popup_promote_pending_ = true;
+    return;
+  }
+  if (auto switched = states_.switch_to("popup"); !switched)
+    log_.warning("popup switch failed: " +
+                 keymap::state::message(switched.error()));
+}
+
+bool App::popup_modal_active() const {
+  return !popups_.empty() && popups_.front().modal;
+}
+
+App::Popup App::make_card(std::string title, std::string body,
+                          Severity severity, bool modal) {
+  Popup popup;
+  popup.title = std::move(title);
+  popup.body = std::move(body);
+  popup.severity = severity;
+  popup.modal = modal;
+  return popup;
+}
+
+void App::open_modal_popup(std::string title, std::string body,
+                           bool default_yes, std::function<void()> yes,
+                           std::function<void()> no, Severity severity) {
+  Popup popup = make_card(std::move(title), std::move(body), severity, true);
+  // A confirm card keeps the centred default (a destructive question should
+  // not jump to a corner); message cards follow the configured anchor.
+  popup.anchor = Popup_anchor::top_center;
+  popup.default_yes = default_yes;
+  popup.yes = std::move(yes);
+  popup.no = std::move(no);
+  popup.hint = popup_confirm_hint(default_yes);
+  open_popup(std::move(popup));
+}
+
+void App::open_action_popup(std::string title, std::string body,
+                            std::vector<Popup_action> actions,
+                            Severity severity) {
+  if (actions.size() > kPopupActionSlots) {
+    log_.warning("action card truncated from " +
+                 std::to_string(actions.size()) + " to " +
+                 std::to_string(kPopupActionSlots) + " actions");
+    actions.resize(kPopupActionSlots);
+  }
+  Popup popup = make_card(std::move(title), std::move(body), severity, true);
+  popup.anchor = popup_anchor_;
+  // Actions require a decision: an action card is always modal and Enter
+  // accepts. The accept path runs the HIGHLIGHTED row (action_selected), so
+  // `yes` is not set for action cards — y/Enter share one code path.
+  popup.default_yes = true;
+  popup.defer_while_redirect = true;
+  popup.actions = std::move(actions);
+  // Only a confirm card keeps the stored hint; an action card derives it
+  // per frame from the highlighted row (action_selected moves).
+  if (popup.actions.empty())
+    popup.hint = popup_confirm_hint(popup.default_yes);
+  open_popup(std::move(popup));
+}
+
+void App::open_context_menu(std::string title,
+                            std::vector<Popup_action> actions) {
+  if (actions.empty())
+    return;
+  Popup popup = make_card(std::move(title), /*body=*/std::string{},
+                          Severity::info, /*modal=*/true);
+  // The context menu draws at the pointer CAPTURED NOW — the anchor goes on
+  // the card, so motion after open never moves it (the drawer reads
+  // anchor_x/anchor_y, not the live pointer). Otherwise identical to an
+  // action card (modal, Enter runs the highlighted row, defer-while-redirect,
+  // dismisses on any press away from its rows).
+  popup.anchor = Popup_anchor::pointer;
+  popup.anchor_x = pointer_x_;
+  popup.anchor_y = pointer_y_;
+  popup.dismiss_on_press_away = true;
+  popup.default_yes = true;
+  popup.defer_while_redirect = true;
+  popup.actions = std::move(actions);
+  open_popup(std::move(popup));
+}
+
+std::uint64_t App::post_lua_action_message(Severity severity, std::string text,
+                                           Message_options options,
+                                           std::vector<Script_action> actions) {
+  std::vector<Popup_action> rows;
+  rows.reserve(actions.size());
+  for (Script_action &action : actions) {
+    Popup_action row;
+    row.label = std::move(action.label);
+    row.key = std::move(action.key);
+    row.lua_ref = action.ref;
+    rows.push_back(std::move(row));
+  }
+  // title = the message text, body = its detail — the same shape the C++
+  // Save-failed card uses. Always modal (open_action_popup forces it) and
+  // deferring (it must not kill a half-typed prompt).
+  open_action_popup(text, options.detail, std::move(rows), severity);
+  return notifications_.record(severity, std::move(text), std::move(options));
+}
+
+void App::open_nonmodal_popup(std::string title, std::string body,
+                              Severity severity) {
+  Popup popup = make_card(std::move(title), std::move(body), severity, false);
+  popup.anchor = popup_anchor_;
+  open_popup(std::move(popup));
+}
+
+void App::clear_superseded_redirect(std::string_view target) {
+  const std::string &active = states_.active_name();
+  if (active.empty() || active == target)
+    return;
+  // "mx" is a redirect surface too (its echo line owns typing), even though it
+  // predates the prompt/popup/fuzzy triad. Only these names are cleared; a
+  // mode or plugin state is legitimately something to return to.
+  if (active == "mx" || active == "prompt" || active == "popup" ||
+      active == "fuzzy" || active == "browser" || active == "references")
+    // Return to the state the redirect was opened FROM (normal/visual), not
+    // to none: clearing to none would silently turn a modal config into
+    // plain insert after the popup closes.
+    switch_state_back();
+}
+
+render::Color App::separator_color() const {
+  // Every 1px chrome edge (panel seams, band tops, overlay frames) shares
+  // panel.separator; the legacy kSeparator keeps a theme that omits the name
+  // looking as before.
+  return ui::resolve_color(&applied_theme_.styles, "panel.separator",
+                           kSeparator);
+}
+
+// The band's height (the fuzzy popup only — the command line lives in the
+// status row), so update_geometry's content pass and draw_band's own
+// geometry can never disagree within a frame.
+float App::band_height() const {
+  if (backend_ == nullptr)
+    return 0.0f;
+  const float line_h = backend_->line_height();
+  // The prompt line renders IN the status row (a command line) and a modal
+  // popup owns its own card, so neither reserves a band: the editor keeps
+  // its height while they are up.
+  if (fuzzy_) {
+    const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
+    const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
+    return static_cast<float>(band_rows) * line_h + 10.0f;
+  }
+  if (references_band_) {
+    const std::size_t rows =
+        std::min(references_band_->refs.size(), std::size_t{12});
+    const float extra = references_band_->pending ? 2.0f : 1.0f;
+    return (static_cast<float>(rows) + extra) * line_h + 10.0f;
+  }
+  return 0.0f;
+}
+
+float App::draw_band(float height) {
+  const float win_w = static_cast<float>(window_->size().first);
+  // A full-width band immediately above the status bar: these surfaces are
+  // their own strip, never a floating card that could cover the tree. The
+  // clamp keeps a tall band (the fuzzy rows) on screen in a short window.
+  const float y = std::max(0.0f, layout_.status_top - height);
+  backend_->draw_rect(0.0f, y, win_w, height, kPanelBg);
+  backend_->draw_rect(0.0f, y, win_w, 1.0f, separator_color());
+  return y;
+}
+
+void App::draw_edit_line(float x, float y, float line_h,
+                         std::string_view prefix, std::string_view text,
+                         std::size_t caret) {
+  // The IME composition renders between the caret's neighbours, like the
+  // editor does; without it a CJK input is invisible until the commit arrives.
+  const std::size_t caret_in_preedit =
+      std::min(preedit_cursor_, preedit_.size());
+  const std::string before(text.substr(0, caret));
+  const std::string after(text.substr(caret));
+  const std::string composed = std::string(prefix) + before + preedit_ + after;
+  const std::size_t caret_at = prefix.size() + caret + caret_in_preedit;
+  // A query longer than the row scrolls horizontally: keep the caret at the
+  // right edge instead of letting the line (and the caret anchor) run past
+  // the window. The leading "..." marks the hidden prefix.
+  const float right = static_cast<float>(window_->size().first) - kMargin;
+  const float avail = right - x;
+  std::size_t start = 0;
+  bool scrolled = false;
+  if (avail > 0.0f && backend_->measure_text(composed) > avail) {
+    const float ellipsis_w = backend_->measure_text("...");
+    start = ui::text_fit::scroll_window_start(
+        composed, caret_at, avail, ellipsis_w,
+        [&](std::string_view text) { return backend_->measure_text(text); });
+    scrolled = true;
+  }
+  const std::string shown =
+      (scrolled ? std::string("...") : std::string{}) + composed.substr(start);
+  backend_->draw_text(x, y, shown, kNoticeFg);
+  // The caret bar sits at the byte offset, never just at the end; the same
+  // prefix measure also anchors the IME candidates.
+  const float caret_x =
+      (scrolled ? backend_->measure_text("...") : 0.0f) +
+      backend_->measure_text(
+          std::string_view(composed).substr(start, caret_at - start));
+  backend_->draw_rect(x + caret_x, y, 2.0f, line_h, {235, 235, 120, 255});
+  window_->set_text_input_area(static_cast<int>(x + caret_x),
+                               static_cast<int>(y), 2,
+                               static_cast<int>(backend_->text_ascent()));
+}
+
+// -- fuzzy file finder --------------------------------------------------------
+
+void App::open_fuzzy() {
+  const std::filesystem::path root = file_tree_.root();
+  if (root.empty()) {
+    show_status_notice("Fuzzy find: no file tree root");
+    return;
+  }
+  // Supersede an open dialog the same way open_prompt/open_popup do: route
+  // the outgoing cancel/no once, then switch states (whose on_exit no longer
+  // sees the storage).
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  discard_popups();
+  // An LSP popup is consulted BEFORE the redirect layer in dispatch_key and
+  // would steal Esc/Up/Down/Enter; the finder owns the keyboard now.
+  close_lsp_panels();
+  cancel_pending();
+  clear_preedit();
+
+  Fuzzy_popup popup;
+  popup.root = root;
+  fuzzy_ = std::move(popup);
+  // Rebuild when the root changed, no index exists yet, or a published index
+  // is empty (an empty tree that later gains files must not stay stale until
+  // restart). A rebuild while the popup is open is safe: the finder publishes
+  // an immutable snapshot under a generation guard, and service_timers
+  // refilters when the new generation lands. Skip while one is in flight so a
+  // second open does not cancel a scan that is already running.
+  if (!fuzzy_finder_.has_index() || fuzzy_finder_.root() != root ||
+      (!fuzzy_finder_.building() && fuzzy_finder_.index_size() == 0))
+    fuzzy_finder_.rebuild_index(root);
+  fuzzy_->index_seen = fuzzy_finder_.index_ready();
+  fuzzy_refilter();
+  // Same supersede rule as the dialogs: an open prompt/popup/M-x was reset
+  // above, so clear its state before switching (otherwise switch_back would
+  // return into the emptied surface). A mode state is left as the return.
+  clear_superseded_redirect("fuzzy");
+  if (auto switched = states_.switch_to("fuzzy"); !switched) {
+    log_.warning("fuzzy switch failed: " +
+                 keymap::state::message(switched.error()));
+    fuzzy_.reset(); // never leave storage with no state to dismiss it
+  } else {
+    // Capture the state to return to now, while it is still well defined.
+    fuzzy_->return_state = states_.previous_mode();
+  }
+}
+
+void App::fuzzy_refilter() {
+  if (!fuzzy_)
+    return;
+  // search() copies the published snapshot under its own mutex and scores
+  // outside it, so this stays synchronous and never blocks a rebuild. The
+  // popup renders plain paths, so it skips the offset pass.
+  fuzzy_->results = fuzzy_finder_.search(fuzzy_->query, 50, false);
+  fuzzy_->selected = 0;
+}
+
+void App::fuzzy_accept_selected() {
+  if (!fuzzy_ || fuzzy_->selected >= fuzzy_->results.size())
+    return;
+  const std::filesystem::path absolute =
+      fuzzy_->root /
+      std::filesystem::path(fuzzy_->results[fuzzy_->selected].path);
+  // Capture the exit target and path BEFORE load_file: its mode/open hooks may
+  // switch states, and the fuzzy state's on_exit clears fuzzy_ on the way out.
+  const std::string return_to = fuzzy_->return_state;
+  std::string narrow;
+  try {
+    narrow = absolute.string();
+  } catch (const std::system_error &) {
+    show_status_notice("Cannot open: unrepresentable path");
+    return;
+  }
+  // The existing load_file guard applies verbatim: dirty/saving/unreadable
+  // buffers refuse and leave their own notice, and the popup stays open so
+  // the user can pick another path.
+  if (!load_file(narrow))
+    return;
+  // Mirror mx_confirm's exit rule: leave the finder deterministically. Only
+  // unwind when it still owns the keyboard (a hook may already have moved to
+  // another state), and go to the state captured at open — switch_back()'s
+  // target could now be this emptied "fuzzy" surface.
+  fuzzy_.reset();
+  if (states_.active_name() == "fuzzy") {
+    if (return_to.empty()) {
+      switch_state_off();
+    } else if (auto switched = states_.switch_to(return_to); !switched) {
+      log_.warning("fuzzy return failed: " +
+                   keymap::state::message(switched.error()));
+      switch_state_off();
+    }
+  }
+  if (Editor_pane *editor = focused_editor_pane())
+    focus_manager_.set_focus(editor->container->id());
+}
+
+void App::draw_fuzzy(float line_h) {
+  if (!fuzzy_)
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  // One query line plus up to ten result rows, in the same full-width band
+  // above the status bar. With no results the "indexing.../no matches" line
+  // still needs a row of its own.
+  const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
+  const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
+  const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
+
+  // Query line: "Find in <root>: <before><preedit><after>". The root label is
+  // fitted so a deep root can never push the caret (and the IME anchor) off
+  // screen.
+  std::string root_label;
+  try {
+    root_label = fuzzy_->root.filename().string();
+    if (root_label.empty())
+      root_label = fuzzy_->root.generic_string();
+  } catch (const std::system_error &) {
+    root_label = "<unrepresentable root>";
+  }
+  const std::string label =
+      fit_status_text(*backend_, "Find in " + root_label + ": ", win_w * 0.5f);
+  const float text_y = y + 5.0f;
+  draw_edit_line(kMargin, text_y, line_h, label, fuzzy_->query, fuzzy_->caret);
+
+  if (rows == 0) {
+    // Distinguish a scan still running from a finished, empty answer.
+    const std::string message =
+        fuzzy_finder_.building() ? "indexing..." : "no matches";
+    backend_->draw_text(kMargin, text_y + line_h + 2.0f, message, kStatusFg);
+    return;
+  }
+  // Keep the selection inside the visible window (the list_view reveal rule).
+  const std::size_t selected = fuzzy_->selected;
+  const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    const std::size_t index = first_row + i;
+    const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    if (index == selected)
+      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+    backend_->draw_text(kMargin, row_y,
+                        fit_status_text(*backend_, fuzzy_->results[index].path,
+                                        win_w - 2.0f * kMargin),
+                        index == selected ? kLineNoCurFg : kStatusFg);
+  }
+  if (fuzzy_->results.size() > rows) {
+    const std::string more =
+        "+" + std::to_string(fuzzy_->results.size() - rows) + " more";
+    const float more_w = backend_->measure_text(more);
+    backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
+  }
+}
+
+void App::open_browser(const std::filesystem::path &dir, Browser_mode mode) {
+  // One redirect surface at a time: route the outgoing cancel/no exactly like
+  // open_fuzzy/open_prompt do, then switch states.
+  if (prompt_) {
+    Prompt outgoing = std::move(*prompt_);
+    prompt_.reset();
+    if (outgoing.cancel)
+      outgoing.cancel();
+  }
+  discard_popups();
+  if (fuzzy_) {
+    fuzzy_.reset();
+  }
+  close_lsp_panels();
+  cancel_pending();
+  clear_preedit();
+
+  Browser_popup popup;
+  popup.mode = mode;
+  if (!popup.model.set_dir(dir)) {
+    show_status_notice("Cannot open " +
+                       path_string(dir).value_or("<unrepresentable path>"));
+    return;
+  }
+  browser_ = std::move(popup);
+  browser_refilter();
+  clear_superseded_redirect("browser");
+  if (auto switched = states_.switch_to("browser"); !switched) {
+    log_.warning("browser switch failed: " +
+                 keymap::state::message(switched.error()));
+    browser_.reset();
+  } else {
+    browser_->return_state = states_.previous_mode();
+  }
+}
+
+void App::browser_refilter() {
+  if (!browser_)
+    return;
+  browser_->visible.clear();
+  const bool filtering = !browser_->filter.empty();
+  const bool dirs_only = browser_->mode != Browser_mode::open_file;
+  std::vector<Browser_hit> hits;
+  std::vector<const file::Browser_entry *> parents;
+  for (const file::Browser_entry &entry : browser_->model.entries()) {
+    if (entry.name == "..") {
+      // Unfiltered, ".." keeps its place at the top of the listing. While a
+      // filter is active it moves to the END, so selection 0 is the first
+      // real match and "type a name, Enter" acts on that entry instead of
+      // silently climbing out of the directory.
+      if (filtering)
+        parents.push_back(&entry);
+      else
+        browser_->visible.push_back(&entry);
+      continue;
+    }
+    // The directory modes list only what they act on: "open a directory" and
+    // the workspace chooser never offer files.
+    if (dirs_only && !entry.is_dir)
+      continue;
+    int score = 0;
+    if (filtering &&
+        !file::score_name(entry.name, browser_->filter, nullptr, &score))
+      continue;
+    hits.push_back({&entry, score});
+  }
+  // Directories first (they are the navigation), then the fuzzy ranking;
+  // a stable sort preserves the model's case-insensitive name order on ties
+  // and, with no filter, its entire order (every score is 0).
+  std::stable_sort(hits.begin(), hits.end(),
+                   [](const Browser_hit &a, const Browser_hit &b) {
+                     if (a.entry->is_dir != b.entry->is_dir)
+                       return a.entry->is_dir;
+                     return a.score > b.score;
+                   });
+  for (const Browser_hit &hit : hits)
+    browser_->visible.push_back(hit.entry);
+  browser_->visible.insert(browser_->visible.end(), parents.begin(),
+                           parents.end());
+  // Any filter change re-anchors the selection on the first match; the typed
+  // character is the intent, not where the selection happened to be.
+  browser_->selected = 0;
+}
+
+void App::browser_enter() {
+  if (!browser_ || browser_->visible.empty() ||
+      browser_->selected >= browser_->visible.size())
+    return;
+  const file::Browser_entry entry = *browser_->visible[browser_->selected];
+  if (entry.is_dir) {
+    if (!browser_->model.set_dir(entry.path)) {
+      show_status_notice("Cannot open " +
+                         path_string(entry.path).value_or(entry.name));
+      return;
+    }
+    browser_->filter.clear();
+    browser_->caret = 0;
+    browser_refilter();
+    return;
+  }
+  // Files only exist in the open-file listing; the directory modes never
+  // offer one (defensive: an entry list built before a mode change cannot
+  // open a file by accident).
+  if (browser_->mode != Browser_mode::open_file)
+    return;
+  // Capture the exit target and path BEFORE load_file: its mode/open hooks may
+  // switch states, and the browser state's on_exit clears browser_ on the way
+  // out. The popup stays open when the load is refused (dirty/saving/IO), so
+  // the user can pick another path.
+  const std::string return_to = browser_->return_state;
+  const std::optional<std::string> narrow = path_string(entry.path);
+  if (!narrow) {
+    show_status_notice("Cannot open: unrepresentable path");
+    return;
+  }
+  if (!load_file(*narrow))
+    return;
+  browser_.reset();
+  if (states_.active_name() == "browser") {
+    if (return_to.empty()) {
+      switch_state_off();
+    } else if (auto switched = states_.switch_to(return_to); !switched) {
+      log_.warning("browser return failed: " +
+                   keymap::state::message(switched.error()));
+      switch_state_off();
+    }
+  }
+  if (Editor_pane *editor = focused_editor_pane())
+    focus_manager_.set_focus(editor->container->id());
+}
+
+void App::browser_choose() {
+  if (!browser_ || browser_->mode != Browser_mode::choose_workspace)
+    return;
+  // The directory being VIEWED becomes the workspace: browsing is Enter, the
+  // explicit "use this one" is Ctrl-Enter.
+  const std::filesystem::path dir = browser_->model.dir();
+  const std::string return_to = browser_->return_state;
+  browser_.reset();
+  if (states_.active_name() == "browser") {
+    if (return_to.empty()) {
+      switch_state_off();
+    } else if (auto switched = states_.switch_to(return_to); !switched) {
+      log_.warning("browser return failed: " +
+                   keymap::state::message(switched.error()));
+      switch_state_off();
+    }
+  }
+  if (set_workspace(dir)) {
+    show_status_notice("Workspace: " +
+                       (workspace_root_string().empty()
+                            ? std::string("<unrepresentable path>")
+                            : workspace_root_string()));
+  } else {
+    show_status_notice("Cannot use " +
+                       path_string(dir).value_or("<unrepresentable path>") +
+                       " as the workspace");
+  }
+  if (Editor_pane *editor = focused_editor_pane())
+    focus_manager_.set_focus(editor->container->id());
+}
+
+void App::browser_up() {
+  if (!browser_)
+    return;
+  if (!browser_->model.up()) {
+    show_status_notice("Already at the filesystem root");
+    return;
+  }
+  browser_->filter.clear();
+  browser_->caret = 0;
+  browser_refilter();
+}
+
+void App::browser_backspace() {
+  if (!browser_)
+    return;
+  if (browser_->filter.empty()) {
+    // Nothing to erase: Backspace is the "climb out" key, so an empty
+    // directory is never a dead end.
+    browser_up();
+    return;
+  }
+  const auto continuation = [](char c) {
+    return (static_cast<unsigned char>(c) & 0xC0) == 0x80;
+  };
+  erase_before_caret(browser_->filter, browser_->caret, continuation);
+  browser_refilter();
+}
+
+std::string App::browser_dir() const {
+  if (!browser_)
+    return {};
+  return path_string(browser_->model.dir()).value_or("");
+}
+
+std::string App::browser_selected() const {
+  if (!browser_ || browser_->selected >= browser_->visible.size())
+    return {};
+  return browser_->visible[browser_->selected]->name;
+}
+
+std::size_t App::browser_visible_size() const {
+  return browser_ ? browser_->visible.size() : 0;
+}
+
+void App::draw_browser(float line_h) {
+  if (!browser_)
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  const std::size_t rows = std::min(browser_->visible.size(), std::size_t{12});
+  const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
+  const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
+
+  // Directory line: "<mode> <path>: <filter>" with the caret in the filter.
+  const char *prefix = "Open ";
+  if (browser_->mode == Browser_mode::open_directory)
+    prefix = "Directory ";
+  else if (browser_->mode == Browser_mode::choose_workspace)
+    prefix = "Workspace ";
+  const std::string dir_label =
+      fit_status_text(*backend_, prefix + browser_dir() + ": ", win_w * 0.6f);
+  const float text_y = y + 5.0f;
+  draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->filter,
+                 browser_->caret);
+  if (browser_->mode == Browser_mode::choose_workspace) {
+    // The confirmation key is the only non-obvious part of the chooser.
+    const std::string hint = "ctrl-enter: use this directory";
+    const float hint_w = backend_->measure_text(hint);
+    backend_->draw_text(win_w - kMargin - hint_w, text_y, hint, kStatusFg);
+  }
+
+  if (rows == 0) {
+    backend_->draw_text(kMargin, text_y + line_h + 2.0f,
+                        browser_->model.entries().empty() ? "empty directory"
+                                                          : "no matches",
+                        kStatusFg);
+    return;
+  }
+  const std::size_t selected = browser_->selected;
+  const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    const std::size_t index = first_row + i;
+    const file::Browser_entry &entry = *browser_->visible[index];
+    const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    if (index == selected)
+      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+    std::string label = entry.name;
+    if (entry.is_dir)
+      label += "/";
+    backend_->draw_text(
+        kMargin, row_y,
+        fit_status_text(*backend_, label, win_w - 2.0f * kMargin),
+        index == selected ? kLineNoCurFg : kStatusFg);
+  }
+  if (browser_->visible.size() > rows) {
+    const std::string more =
+        "+" + std::to_string(browser_->visible.size() - rows) + " more";
+    const float more_w = backend_->measure_text(more);
+    backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
+  }
+}
+
+void App::draw_popup(float line_h) {
+  popup_rect_ = {};
+  if (popups_.empty())
+    return;
+  const Popup &popup = popups_.front();
+  // The card's width is the palette's cap; its origin comes from the
+  // configured anchor (all popup cards share the one geometry helper).
+  const float win_w = static_cast<float>(window_->size().first);
+  const float panel_w = std::min(kOverlayWidth, win_w - 2.0f * kMargin);
+
+  // The body was parsed once at open_popup; an empty body still parses to
+  // one blank line, so a title-only card keeps its reserved row.
+  const std::size_t body_count = popup.markdown.size();
+  // The card must stay on screen: cap the body rows to what fits above the
+  // status bar (a long body is clipped, not spilled over the editor). A
+  // modal card also reserves its action rows and hint row; a non-modal one
+  // does not. The action window is derived per frame: the highlight moves.
+  // The cap goes through the shared clip helper (popup_row_at mirrors the
+  // identical computation).
+  const Action_window window =
+      popup_action_window(popup.actions, popup.action_selected);
+  const float extra_rows =
+      (popup.modal ? 2.0f : 1.0f) + static_cast<float>(window.rows.size());
+  const auto max_rows = static_cast<std::size_t>(popup_drawn_body_lines(
+      body_count, popup.modal, window, line_h, layout_.status_top));
+  const std::size_t shown_body = std::min(body_count, max_rows);
+  const float panel_h =
+      (static_cast<float>(shown_body) + extra_rows) * line_h + 14.0f;
+  // The pointer anchor draws around the CAPTURED anchor (the context menu's
+  // anchor_x/anchor_y — the pointer at open; motion since never moves the
+  // card): clamp the card inside the content band like popup_origin_at
+  // does, so a right-click near an edge keeps the card fully visible. The
+  // pure helper is untouched (its signature has no pointer), so the nine
+  // configured anchors keep their pinned geometry.
+  Popup_origin origin;
+  if (popup.anchor == Popup_anchor::pointer) {
+    origin.x = std::clamp(popup.anchor_x, kMargin,
+                          std::max(kMargin, win_w - panel_w - kMargin));
+    origin.y =
+        std::clamp(popup.anchor_y, kOverlayTop,
+                   std::max(kOverlayTop, layout_.status_top - panel_h - 4.0f));
+  } else {
+    origin = popup_origin_at(popup.anchor, win_w, layout_.status_top, panel_w,
+                             panel_h);
+  }
+  const float panel_x = origin.x;
+  const float panel_y = origin.y;
+  const float text_x = panel_x + kOverlayPad;
+  // Store the drawn card: a non-modal card closes on a press inside it.
+  popup_rect_ = {panel_x, panel_y, panel_w, panel_h};
+  // The message-centre theme keys (docs/notifications.md §6): a theme that
+  // omits them keeps the palette's exact pixels.
+  const render::Color frame = ui::resolve_color(
+      &applied_theme_.styles, "message.popup.border", separator_color());
+  const render::Color background =
+      ui::resolve_color(&applied_theme_.styles, "message.popup.bg", kPanelBg);
+
+  // 1px frame from two nested rects (as draw_mx_panel).
+  backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, frame);
+  backend_->draw_rect(panel_x + 1.0f, panel_y + 1.0f, panel_w - 2.0f,
+                      panel_h - 2.0f, background);
+
+  // TextRenderer does not clip: fit each line to the card's inner width so a
+  // long path or body line is ellipsized instead of painted over the editor.
+  const float text_w = panel_w - 2.0f * kOverlayPad;
+  const float title_y = panel_y + 6.0f;
+  backend_->draw_text(text_x, title_y,
+                      fit_status_text(*backend_, popup.title, text_w),
+                      message_color(popup.severity));
+  // A hairline under the title separates it from the body (the palette's
+  // input separator).
+  backend_->draw_rect(panel_x + 1.0f, title_y + line_h + 1.0f, panel_w - 2.0f,
+                      1.0f, frame);
+  const float body_y = title_y + line_h + 4.0f;
+  for (std::size_t i = 0; i < shown_body; ++i)
+    draw_markdown_line(*backend_, &applied_theme_.styles, text_x,
+                       body_y + static_cast<float>(i) * line_h, line_h, text_w,
+                       popup.markdown[i]);
+  // Action window: optional "↑ more", the visible action rows (numbered by
+  // their ABSOLUTE slot), optional "↓ more", then the hint. The selected row
+  // mirrors the mx-panel style (kCurrentLineBg across the card's inner
+  // width). It sits between the body and the hint so a long body is clipped,
+  // never the choices.
+  const std::size_t selected = selected_action(popup);
+  float row_y = body_y + static_cast<float>(shown_body) * line_h + 2.0f;
+  std::size_t row = 0;
+  if (window.more_above) {
+    backend_->draw_text(text_x, row_y,
+                        fit_status_text(*backend_, window.rows[row++], text_w),
+                        kLineNoFg);
+    row_y += line_h;
+  }
+  for (std::size_t i = 0; i < window.visible; ++i) {
+    const bool is_selected = window.scroll + i == selected;
+    if (is_selected)
+      backend_->draw_rect(panel_x + 1.0f, row_y, panel_w - 2.0f, line_h,
+                          kCurrentLineBg);
+    backend_->draw_text(text_x, row_y,
+                        fit_status_text(*backend_, window.rows[row++], text_w),
+                        is_selected ? kLineNoCurFg : kStatusFg);
+    row_y += line_h;
+  }
+  if (window.more_below) {
+    backend_->draw_text(text_x, row_y,
+                        fit_status_text(*backend_, window.rows[row++], text_w),
+                        kLineNoFg);
+    row_y += line_h;
+  }
+  // The hint names the visible default ([Y/n] vs [y/N]) and the universal
+  // exit, or the highlighted Enter action plus the navigation hint when the
+  // card has more than one. A non-modal card has no answer keys; it closes
+  // on Esc or a click.
+  if (popup.modal) {
+    const std::string hint =
+        popup.actions.empty() ? popup.hint
+                              : popup_action_hint(popup.actions[selected].label,
+                                                  popup.actions.size());
+    backend_->draw_text(text_x, row_y, fit_status_text(*backend_, hint, text_w),
+                        kLineNoFg);
+  }
+}
+
+void App::draw_mx_panel(float line_h) {
+  const float win_w = static_cast<float>(window_->size().first);
+  const float panel_w = std::min(kOverlayWidth, win_w - 2.0f * kMargin);
+  const float panel_x = (win_w - panel_w) / 2.0f;
+  const float panel_y = kOverlayTop;
+  const std::size_t rows = std::min(mx_.filtered.size(), mx_max_visible_);
+  const float panel_h = (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
+  const float text_x = panel_x + kOverlayPad;
+  // The palette's frame and input hairline share the themed chrome edge.
+  const render::Color frame = separator_color();
+
+  // 1px frame from two nested rects
+  backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, frame);
+  backend_->draw_rect(panel_x + 1.0f, panel_y + 1.0f, panel_w - 2.0f,
+                      panel_h - 2.0f, kPanelBg);
+  backend_->set_clip(panel_x, panel_y, panel_w, panel_h);
+
+  // Compose the query with the IME preedit at the caret (same as the prompt
+  // and the editor) so a CJK composition is visible before it commits.
+  // draw_edit_line also scrolls a query longer than the card horizontally,
+  // keeping the caret (and the IME anchor) in view.
+  const float query_y = panel_y + 6.0f;
+  draw_edit_line(text_x, query_y, line_h, "M-x ", mx_.query, mx_.caret);
+  // a hairline under the query separates input from the candidates
+  backend_->draw_rect(panel_x + 1.0f, query_y + line_h + 1.0f, panel_w - 2.0f,
+                      1.0f, frame);
+
+  for (std::size_t i = 0; i < rows; ++i) {
+    const float y = query_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    // Widths are measured at refilter; the command resolves by id so a
+    // candidate unregistered while the palette is open renders inert
+    // instead of dereferencing a dangling pointer.
+    const command::Command *cmd = commands_.get(mx_.filtered[i].id);
+    if (cmd == nullptr)
+      continue;
+    if (i == mx_.selected)
+      backend_->draw_rect(panel_x + 1.0f, y, panel_w - 2.0f, line_h,
+                          kCurrentLineBg);
+    const float name_room = panel_w - 2.0f * kOverlayPad - 16.0f;
+    const std::string name = fit_status_text(*backend_, cmd->name, name_room);
+    const float name_w = backend_->measure_text(name);
+    backend_->draw_text(text_x, y, name,
+                        i == mx_.selected ? kLineNoCurFg : kStatusFg);
+    const float desc_x = text_x + name_w + 16.0f;
+    const float desc_room = panel_x + panel_w - kOverlayPad - desc_x;
+    if (desc_room <= 0.0f)
+      continue;
+    const std::string desc =
+        "  " + (cmd->description.empty() ? cmd->name : cmd->description);
+    backend_->draw_text(desc_x, y, fit_status_text(*backend_, desc, desc_room),
+                        kLineNoFg);
+  }
+  if (mx_.filtered.empty()) {
+    backend_->draw_text(text_x, query_y + line_h + 2.0f, "no match", kLineNoFg);
+  } else if (mx_.filtered.size() > mx_max_visible_) {
+    const std::string more =
+        "+" + std::to_string(mx_.filtered.size() - mx_max_visible_) +
+        " more  (C-n/C-p)";
+    const float more_w = backend_->measure_text(more);
+    backend_->draw_text(panel_x + panel_w - more_w - 10.0f, query_y, more,
+                        kLineNoFg);
+  }
+  backend_->clear_clip();
+}
+
+void App::draw_which_key(float line_h) {
+  const keymap::Keymap *km = pending_keymap();
+  if (!km || !km->has_pending())
+    return;
+  auto cands = km->candidates(km->pending());
+  // commands can hide from the panel (visible_in_which_key=false); a
+  // prefix-only candidate has no command and always shows
+  const auto hidden = [this](const keymap::Keymap::Candidate &c) {
+    if (!c.command)
+      return false;
+    const command::Command *cmd = commands_.get(*c.command);
+    return cmd != nullptr && !cmd->visible_in_which_key;
+  };
+  cands.erase(std::remove_if(cands.begin(), cands.end(), hidden), cands.end());
+  if (cands.empty())
+    return;
+  // Cap the card to the rows that fit between the top edge and the status
+  // bar: a prefix with dozens of candidates must not start above the window.
+  const std::size_t max_rows = std::max<std::size_t>(
+      1, static_cast<std::size_t>(
+             std::max(0.0f, layout_.status_top - 4.0f - kMargin) / line_h));
+  const std::size_t shown = std::min(cands.size(), max_rows);
+  const float panel_h = static_cast<float>(shown) * line_h + 8.0f;
+  const float panel_y = layout_.status_top - panel_h - 4.0f;
+  const float win_w = static_cast<float>(window_->size().first);
+  const float panel_w = std::min(380.0f, win_w - 2.0f * kMargin);
+  // The candidate card's top hairline uses the themed chrome edge.
+  const render::Color edge = separator_color();
+  backend_->draw_rect(kMargin - 8.0f, panel_y, panel_w, panel_h, kPanelBg);
+  backend_->draw_rect(kMargin - 8.0f, panel_y, panel_w, 1.0f, edge);
+  backend_->set_clip(kMargin - 8.0f, panel_y, panel_w, panel_h);
+  for (std::size_t i = 0; i < shown; ++i) {
+    const float y = panel_y + 4.0f + static_cast<float>(i) * line_h;
+    const std::string key_str = key::format_key(cands[i].next_key); // once
+    backend_->draw_text(kMargin, y, key_str, kNoticeFg);
+    std::string label;
+    if (cands[i].command) {
+      const std::string &desc = commands_.description_of(*cands[i].command);
+      label = desc.empty() ? "command" : desc;
+    } else {
+      label = "… (" + std::to_string(cands[i].deeper_count) + " more)";
+    }
+    const float key_w = backend_->measure_text(key_str); // reuses key_str
+    const float label_room = panel_w - key_w - 16.0f - 8.0f;
+    if (label_room > 0.0f)
+      backend_->draw_text(kMargin + key_w + 16.0f, y,
+                          fit_status_text(*backend_, label, label_room),
+                          kStatusFg);
+  }
+  backend_->clear_clip();
+}
+
+} // namespace otter::app

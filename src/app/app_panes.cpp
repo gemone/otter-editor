@@ -1251,7 +1251,7 @@ void App::drop_buffer_surfaces() {
   pending_scroll_ = 0.0f;
 }
 
-void App::open_syntax_for(Tab &t) {
+void App::open_syntax_for(Tab &t, bool park_outgoing) {
   // One parse state: reopen for the buffer that is now visible (streamed
   // documents parse only a viewport window, so this stays cheap; heap
   // documents parse fully here). The close() disposes the OUTGOING buffer's
@@ -1265,7 +1265,14 @@ void App::open_syntax_for(Tab &t) {
   // reopens for the streamed bytes.
   if (syntax_tab_ == &t && syntax_.active())
     return;
-  syntax_.close();
+  if (park_outgoing) {
+    // The draw pass visits panes in turn: the outgoing pane's parse is
+    // parked, not disposed, so its pane resumes it next frame.
+    if (syntax_tab_ != nullptr)
+      syntax_.park(syntax_tab_->id, syntax_tab_->doc);
+  } else {
+    syntax_.close();
+  }
   syntax_tab_ = &t;
   if (!t.session.has_path())
     return;

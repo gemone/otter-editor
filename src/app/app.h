@@ -26,7 +26,9 @@
 #include "app/macro.h"
 #include "app/notifications.h"
 #include "app/tab.h"
+#include <array>
 #include "app/pane_tabs.h"
+#include "document/property.h"
 #include "command/command.h"
 #include "document/document.h"
 #include "editor/editor.h"
@@ -1445,7 +1447,7 @@ private:
                           std::shared_ptr<const platform::Mapped_file> mapped);
   // Open the single syntax parse for `t`'s buffer (the extension picks the
   // grammar; streamed documents parse only a viewport window).
-  void open_syntax_for(Tab &t);
+  void open_syntax_for(Tab &t, bool park_outgoing = false);
   // The ACTIVE buffer's transient surfaces: search, replace-all, the LSP
   // panels and every in-flight request (they answer for the old buffer).
   // Dropped before a buffer swap and before a switch alike.
@@ -2110,6 +2112,14 @@ private:
   bool debug_input_ = false;
   bool debug_mem_ = false;
   bool no_frame_target_ = false;
+  // Draw-scratch state reused every frame (zero prep allocations): the
+  // visible panes' spans and their per-frame property trees, indexed by
+  // position in the span list — the 16-pane cap bounds both arrays.
+  static constexpr std::size_t kMaxEditorPanes = 16;
+  // Per-frame property trees reused across frames (indexed by the span
+  // position in draw's local span array — the pane cap bounds both).
+  std::array<document::PropertyIntervalTree, kMaxEditorPanes>
+      property_scratch_;
   void sync_viewport_group();
   void after_view_scroll() {
     if (viewport_sync_)

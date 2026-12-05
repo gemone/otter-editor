@@ -227,21 +227,31 @@ void App::draw() {
                          : doc.byte_length();
     return span;
   };
-  std::vector<Pane_span> pane_spans;
+  // Zero prep allocations: the spans live on the stack (the pane cap
+  // bounds the count).
+  std::array<Pane_span, kMaxEditorPanes> spans;
+  std::size_t span_count = 0;
   for (const auto &pane : editor_panes_) {
     if (pane->container == nullptr || !pane->container->visible() ||
         pane->container->rect().empty() || pane->tab() == nullptr)
       continue;
-    pane_spans.push_back(span_of(*pane));
+    if (span_count >= kMaxEditorPanes)
+      break;
+    spans[span_count++] = span_of(*pane);
   }
   // The focused window (or the primary body when the focus sits elsewhere)
-  // drives the script range edge and the stats line.
-  const Pane_span focus_span = [&] {
-    if (Editor_pane *focused = focused_editor_pane())
-      if (focused->tab() != nullptr)
-        return span_of(*focused);
-    return span_of(primary_pane());
-  }();
+  // drives the script range edge and the stats line; reuse the built span
+  // when the focused pane is already on screen.
+  Pane_span focus_span;
+  bool focus_found = false;
+  for (std::size_t i = 0; i < span_count; ++i)
+    if (spans[i].pane == focused_editor_pane()) {
+      focus_span = spans[i];
+      focus_found = true;
+      break;
+    }
+  if (!focus_found)
+    focus_span = span_of(primary_pane());
   const std::size_t first_line = focus_span.first_line;
   const std::size_t last_line = focus_span.last_line;
   const std::size_t visible = focus_span.visible;
@@ -268,23 +278,6 @@ void App::draw() {
   // window's syntax/Lua/LSP spans from its own buffer. The single
   // Syntax_engine is switched between the distinct visible buffers (parked
   // trees resume) and left on the focused tab afterwards.
-  const auto load_syntax = [this](Tab &t) {
-    if (syntax_tab_ == &t)
-      return;
-    if (syntax_tab_ != nullptr)
-      syntax_.park(syntax_tab_->id, syntax_tab_->doc);
-    syntax_tab_ = &t;
-    if (!t.session.has_path())
-      return;
-    const auto lang = syntax::language_for_path(t.session.path());
-    if (lang.empty())
-      return;
-    if (!syntax_.resume(t.id, t.doc, lang)) {
-      if (auto opened = syntax_.open(lang, t.doc); !opened)
-        log_.warning("syntax highlighting unavailable: " +
-                     syntax::message(opened.error()));
-    }
-  };
   std::unordered_map<Editor_pane *, document::PropertyIntervalTree>
       pane_properties;
   // Sub-phase timing for the prep stage (OTTER_RENDER_STATS): the syntax
@@ -323,11 +316,13 @@ void App::draw() {
     out.insert(out.end(), std::make_move_iterator(spans.begin()),
                std::make_move_iterator(spans.end()));
   };
-  for (const Pane_span &span : pane_spans) {
+  for (std::size_t span_index = 0; span_index < span_count; ++span_index) {
+    const Pane_span &span = spans[span_index];
     Tab *pane_tab = span.pane->tab();
     if (pane_tab == nullptr)
       continue;
-    document::PropertyIntervalTree &properties = pane_properties[span.pane];
+    document::PropertyIntervalTree &properties = property_scratch_[span_index];
+    properties.clear_all();
     const std::size_t visible_rows = span.visible;
     const std::uint64_t revision = pane_tab->doc.revision();
     const Syntax_cache_key cache_key{span.pane->pane_no, pane_tab->id};
@@ -341,7 +336,7 @@ void App::draw() {
     if (cache_hit) {
       pane_syntax = &cache_it->second.spans;
     } else {
-      load_syntax(*pane_tab);
+      open_syntax_for(*pane_tab, /*park_outgoing=*/true);
       std::vector<syntax::Span> fresh;
       if (span.last_byte <= span.first_byte ||
           span.last_byte - span.first_byte <= kLineDrawBytes * visible_rows) {
@@ -441,7 +436,7 @@ void App::draw() {
   }
   // Leave the engine on the focused buffer for commands and the next frame.
   if (syntax_tab_ != &tab())
-    load_syntax(tab());
+    open_syntax_for(tab(), /*park_outgoing=*/true);
   // Every selection paints its own range in the panel; the caret block may
   // be scrolled out of view while a selection is not. The signature edge
   // below only needs the integer fields.
@@ -513,8 +508,11 @@ void App::draw() {
     if (Editor_pane *pane = pane_for_panel(panel)) {
       // Each pane renders from its own buffer's property tree (built above).
       const document::PropertyIntervalTree *props = nullptr;
-      if (auto it = pane_properties.find(pane); it != pane_properties.end())
-        props = &it->second;
+      for (std::size_t i = 0; i < span_count; ++i)
+        if (spans[i].pane == pane) {
+          props = &property_scratch_[i];
+          break;
+        }
       pane->view->render(*backend_, editor_body_rect(*pane), chrome, props);
     } else {
       panel->render(*backend_, panel->rect(), chrome);

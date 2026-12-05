@@ -77,8 +77,7 @@ enum class Popup_anchor {
 };
 
 namespace detail {
-// The cap/LRU planner behind sync_tree_watches, pure so tests exercise
-// the 64-dir bound without 64 real directories. Ranks `wanted` by its
+
 // LRU stamp (a not-yet-stamped dir counts as touched `now`, ties by
 // traversal order), keeps the newest `cap`, and diffs against the
 // registration set: add = kept but unregistered, evict = registered

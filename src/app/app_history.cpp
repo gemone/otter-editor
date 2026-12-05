@@ -200,251 +200,230 @@ bool App::write_session_file(std::uint64_t now_ms) {
 // tab — see app.h).
 std::size_t App::restore_session() {
   if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
-  if (blocked_in_render("restore a session"))
-      return 0;;
+    return 0;
   if (!session_enabled_)
     return 0;
   const std::string file = session_file_path();
   if (file.empty())
-    return 0;
+    return 0; // no session yet: a quiet fresh start
   auto text = file::read_all(file);
   if (!text)
-    return 0; // no session yet: a quiet fresh start
+    return 0;
   const auto data = parse_session(*text);
   if (!data) {
     log_.warning("session: corrupt or truncated; starting fresh");
     return 0;
   }
-  if (data->version == 3) {
-    restoring_session_ = true;
-    // 1. Validate the saved layout BEFORE recreating any pane: every leaf
-    // must name the primary or an editor- pane the file lists. An invalid
-    // tree degrades to a single-pane restore (every row lands in the
-    // primary) instead of leaving invisible, unplaceable leftovers.
-    std::unordered_map<std::string, Editor_pane *> pane_by_id;
-    pane_by_id[primary_pane().id] = &primary_pane();
-    std::unordered_set<std::string> placeable{primary_pane().id};
-    for (const Session_pane &saved : data->panes)
-      if (!saved.id.empty() && saved.id.rfind("editor-", 0) == 0)
-        placeable.insert(saved.id);
-    const std::function<bool(const Session_layout &)> valid_layout =
+  if (data->version != 3) {
+    // Only the v3 format restores: a v1/v2 file logs once and starts
+    // fresh (compatibility was waived when v3 shipped with stage 16; the
+    // hand-written-session tests all speak v3).
+    log_.warning("session: old format (v" + std::to_string(data->version) +
+                 "); starting fresh");
+    return 0;
+  }
+  restoring_session_ = true;
+
+  // ---- resolve (once): which saved pane lands on which live pane ----
+  // Every later pass reads this mapping instead of re-resolving ids.
+  std::unordered_map<std::string, Editor_pane *> pane_by_id;
+  pane_by_id[primary_pane().id] = &primary_pane();
+  std::unordered_set<std::string> placeable{primary_pane().id};
+  for (const Session_pane &saved : data->panes)
+    if (!saved.id.empty() && saved.id.rfind("editor-", 0) == 0)
+      placeable.insert(saved.id);
+  const std::function<bool(const Session_layout &)> valid_layout =
+      [&](const Session_layout &node) {
+        if (node.kind == Session_layout::Kind::leaf)
+          // Built-in panels (files/terminal/output) already exist in the
+          // fresh app; editor- panes are validated against the file's own
+          // list.
+          return !node.panel_id.empty() &&
+                 (placeable.count(node.panel_id) != 0 ||
+                  focus_manager_.find(node.panel_id) != nullptr);
+        if (node.children.size() < 2)
+          return false;
+        for (const Session_layout &child : node.children)
+          if (!valid_layout(child))
+            return false;
+        return true;
+      };
+  const bool layout_ok = valid_layout(data->layout);
+
+  // Recreate the extra editor panes (slots from the free list; at startup
+  // it is empty, so the ids are the fresh sequential ones).
+  std::uint32_t max_serial = 1;
+  if (layout_ok) {
+    for (const Session_pane &saved : data->panes) {
+      if (saved.id.empty() || pane_by_id.count(saved.id) != 0)
+        continue;
+      if (saved.id.rfind("editor-", 0) != 0)
+        continue;
+      if (Editor_pane *created =
+              create_editor_pane(saved.id, allocate_pane_view_slot()))
+        pane_by_id[saved.id] = created;
+      try {
+        max_serial = std::max(max_serial, static_cast<std::uint32_t>(
+                                              std::stoul(saved.id.substr(7))));
+      } catch (const std::exception &) {
+      }
+    }
+  }
+  next_editor_pane_serial_ = std::max(next_editor_pane_serial_, max_serial + 1);
+
+  // Apply the panel layout (validated above; every leaf names a pane that
+  // now exists). An invalid tree degrades to the single-pane layout: every
+  // row lands in the primary pane, visible and accounted for.
+  if (layout_ok) {
+    const std::function<ui::Layout_node(const Session_layout &)> convert =
         [&](const Session_layout &node) {
           if (node.kind == Session_layout::Kind::leaf)
-            // Built-in panels (files/terminal/output) already exist in the
-            // fresh app; editor- panes are validated against the file's
-            // own list.
-            return !node.panel_id.empty() &&
-                   (placeable.count(node.panel_id) != 0 ||
-                    focus_manager_.find(node.panel_id) != nullptr);
-          if (node.children.size() < 2)
-            return false;
+            return ui::Layout_node::leaf(node.panel_id, node.weight);
+          std::vector<ui::Layout_node> children;
+          children.reserve(node.children.size());
           for (const Session_layout &child : node.children)
-            if (!valid_layout(child))
-              return false;
-          return true;
+            children.push_back(convert(child));
+          ui::Layout_node out = ui::Layout_node::split(
+              node.direction == "column" ? ui::Split_direction::column
+                                         : ui::Split_direction::row,
+              std::move(children));
+          out.set_weight(node.weight);
+          return out;
         };
-    const bool layout_ok = valid_layout(data->layout);
-    std::uint32_t max_serial = 1;
-    if (layout_ok) {
-      // 2. Recreate the extra editor panes (slots from the free list; at
-      // startup it is empty, so the ids are the fresh sequential ones).
-      for (const Session_pane &saved : data->panes) {
-        if (saved.id.empty() || pane_by_id.count(saved.id) != 0)
-          continue;
-        if (saved.id.rfind("editor-", 0) != 0)
-          continue;
-        if (Editor_pane *created =
-                create_editor_pane(saved.id, allocate_pane_view_slot()))
-          pane_by_id[saved.id] = created;
-        try {
-          max_serial = std::max(
-              max_serial,
-              static_cast<std::uint32_t>(std::stoul(saved.id.substr(7))));
-        } catch (const std::exception &) {
-        }
-      }
-    }
-    next_editor_pane_serial_ =
-        std::max(next_editor_pane_serial_, max_serial + 1);
-
-    // 2b. Apply the panel layout (validated above; every leaf names a pane
-    // that now exists).
-    if (layout_ok) {
-      const std::function<ui::Layout_node(const Session_layout &)> convert =
-          [&](const Session_layout &node) {
-            if (node.kind == Session_layout::Kind::leaf)
-              return ui::Layout_node::leaf(node.panel_id, node.weight);
-            std::vector<ui::Layout_node> children;
-            children.reserve(node.children.size());
-            for (const Session_layout &child : node.children)
-              children.push_back(convert(child));
-            ui::Layout_node out = ui::Layout_node::split(
-                node.direction == "column" ? ui::Split_direction::column
-                                           : ui::Split_direction::row,
-                std::move(children));
-            out.set_weight(node.weight);
-            return out;
-          };
-      panel_layout_ = convert(data->layout);
-      layout_dirty_ = true;
-      recompute_layout_rects();
-    }
-
-    // 3. Open each pane's tabs. A clean untitled seed is kept so open_tab's
-    // placeholder rule can replace it; an unused seed is dropped afterwards
-    // (a first path already open in another pane appends a second view and
-    // leaves the seed behind).
-    std::unordered_set<std::string> consumed_rows;
-    for (const Session_pane &saved : data->panes) {
-      if (saved.id.empty() || !consumed_rows.insert(saved.id).second)
-        continue; // duplicate id in the file: the first row wins
-      auto found = pane_by_id.find(saved.id);
-      // A pane the layout could not host restores into the primary pane:
-      // its tabs must be visible, not silent invisible leftovers.
-      Editor_pane *pane =
-          found != pane_by_id.end() ? found->second : &primary_pane();
-      focus_manager_.set_focus(pane->id);
-      if (pane->tabs.empty())
-        open_fresh_tab(Tab_origin::restore);
-      Tab *seed = pane->tabs.empty() ? nullptr : pane->tabs.front();
-      if (seed == nullptr || seed->session.has_path()) {
-        open_fresh_tab(Tab_origin::restore);
-        seed = pane->tabs.back();
-      }
-      bool seed_consumed = false;
-      for (const Session_tab &row : saved.tabs) {
-        if (row.path.empty()) {
-          if (!seed_consumed && seed != nullptr && !seed->session.has_path()) {
-            seed->restored_placeholder = true; // the seed IS this row
-            seed_consumed = true;
-          } else {
-            open_fresh_tab(Tab_origin::restore);
-            if (!pane->tabs.empty())
-              pane->tabs.back()->restored_placeholder = true;
-          }
-          continue;
-        }
-        std::error_code ec;
-        if (!std::filesystem::exists(std::filesystem::path(row.path), ec)) {
-          log_.info("session: missing, skipped: " + row.path);
-          continue;
-        }
-        if (!load_file(row.path))
-          continue;
-        if (seed != nullptr && seed->session.has_path())
-          seed_consumed = true; // open_tab replaced the clean placeholder
-      }
-      if (seed != nullptr && !seed_consumed && !seed->session.has_path() &&
-          pane->tabs.size() > 1 && !unsaved(*seed)) {
-        pane->tabs.erase_ptr(seed);
-        // Drop the synthetic placeholder this pane no longer needs;
-        // destroy_tab_entry carries the full close-side cleanup (parse
-        // cache, LSP document state, syntax anchors, parked anchors).
-        destroy_tab_entry(*seed, /*record_recently_closed=*/false,
-                          /*close_live_parse=*/true, /*remove_registry=*/true);
-      }
-      // The saved index names the session's tab list, which never contains
-      // the synthetic seed: apply it AFTER the drop.
-      if (!pane->tabs.empty())
-        pane->tabs.active = std::min(saved.active_tab, pane->tabs.size() - 1);
-    }
-
-    // 4. Per-pane cursor/selection/scroll (byte authority; clamp everything).
-    // Degraded layouts: rows whose saved pane was never created land on
-    // the primary pane (where pass 3 put their buffers) instead of being
-    // skipped; a duplicated saved id applies once.
-    std::vector<std::string> degraded_applied;
-    for (const Session_pane &saved : data->panes) {
-      auto found = pane_by_id.find(saved.id);
-      Editor_pane *pane = nullptr;
-      if (found != pane_by_id.end()) {
-        pane = found->second;
-      } else {
-        if (std::find(degraded_applied.begin(), degraded_applied.end(),
-                      saved.id) != degraded_applied.end())
-          continue;
-        degraded_applied.push_back(saved.id);
-        pane = &primary_pane();
-      }
-      std::size_t cursor_index = 0;
-      for (const Session_tab &row : saved.tabs) {
-        Tab *match = nullptr;
-        for (std::size_t i = cursor_index; i < pane->tabs.size(); ++i) {
-          Tab *candidate = pane->tabs[i];
-          if (candidate->session.path() == row.path) {
-            match = candidate;
-            cursor_index = i + 1;
-            break;
-          }
-        }
-        if (match == nullptr)
-          continue;
-        match->editor.ensure_view(pane->view_slot);
-        match->editor.set_active_view(pane->view_slot);
-        const std::size_t length = match->doc.byte_length();
-        const std::size_t byte = static_cast<std::size_t>(std::min(
-            row.cursor.byte_offset, static_cast<std::uint64_t>(length)));
-        static_cast<void>(match->editor.select_range(byte, byte));
-        if (row.has_selection) {
-          const std::size_t start = static_cast<std::size_t>(
-              std::min(row.sel_start, static_cast<std::uint64_t>(length)));
-          const std::size_t end = static_cast<std::size_t>(
-              std::min(row.sel_end, static_cast<std::uint64_t>(length)));
-          if (start <= end)
-            static_cast<void>(match->editor.select_range(start, end));
-        }
-        const std::size_t line = static_cast<std::size_t>(std::min(
-            row.scroll_line,
-            static_cast<std::uint64_t>(match->doc.known_line_count() - 1)));
-        pane->scroll_by_tab[match->id] = editor::Visual_row{line, 0};
-      }
-    }
-
-    // 5. Focus and rebind. Restore-only placeholder protection ends here.
-    for (const auto &tab : tabs_)
-      tab->restored_placeholder = false;
-    Editor_pane *focus = nullptr;
-    if (auto it = pane_by_id.find(data->focused_pane); it != pane_by_id.end())
-      focus = it->second;
-    if (focus == nullptr)
-      focus = &primary_pane();
-    focus_manager_.set_focus(focus->id);
-    restoring_session_ = false;
-    // Restored anchors must land even though the passes above already
-    // attached every pane (is_bound_to would otherwise skip the rebind
-    // and keep the pre-restore scroll).
-    rebind_editor_panes(/*force=*/true);
-    rebind_active_surfaces();
-    session_throttle_ = {};
-    static_cast<void>(
-        emit_script_hook(*this, "on_session_restored", tabs_.size()));
-    return tabs_.size();
+    panel_layout_ = convert(data->layout);
+    layout_dirty_ = true;
+    recompute_layout_rects();
   }
 
-  // Only the v3 format restores: a v1/v2 file logs once and starts
-  // fresh (compatibility was waived when v3 shipped with stage 16; the
-  // hand-written-session tests all speak v3).
-  log_.warning("session: old format (v" + std::to_string(data->version) +
-               "); starting fresh");
-  return 0;
+  struct Resolved {
+    Editor_pane *pane;
+    const Session_pane *saved;
+  };
+  std::vector<Resolved> resolved;
+  std::unordered_set<std::string> seen;
+  for (const Session_pane &saved : data->panes) {
+    if (saved.id.empty() || !seen.insert(saved.id).second)
+      continue; // duplicate id in the file: the first row wins
+    const auto found = pane_by_id.find(saved.id);
+    // A pane the layout could not host restores into the primary pane:
+    // its tabs must be visible, not silent invisible leftovers.
+    resolved.push_back({found != pane_by_id.end() ? found->second
+                                                  : &primary_pane(),
+                        &saved});
+  }
 
+  // ---- per resolved pane: open the rows, then apply the saved state ----
+  for (const Resolved &r : resolved) {
+    Editor_pane *pane = r.pane;
+    const Session_pane &saved = *r.saved;
+    focus_manager_.set_focus(pane->id);
+    if (pane->tabs.empty())
+      open_fresh_tab(Tab_origin::restore);
+    Tab *seed = pane->tabs.empty() ? nullptr : pane->tabs.front();
+    if (seed == nullptr || seed->session.has_path()) {
+      open_fresh_tab(Tab_origin::restore);
+      seed = pane->tabs.back();
+    }
+    bool seed_consumed = false;
+    // The tab each row landed on (parallel to saved.tabs); the state pass
+    // below addresses rows by this mapping instead of re-matching paths.
+    std::vector<Tab *> row_tabs;
+    row_tabs.reserve(saved.tabs.size());
+    for (const Session_tab &row : saved.tabs) {
+      if (row.path.empty()) {
+        if (!seed_consumed && seed != nullptr && !seed->session.has_path()) {
+          seed->restored_placeholder = true; // the seed IS this row
+          row_tabs.push_back(seed);
+          seed_consumed = true;
+        } else {
+          open_fresh_tab(Tab_origin::restore);
+          if (!pane->tabs.empty()) {
+            pane->tabs.back()->restored_placeholder = true;
+            row_tabs.push_back(pane->tabs.back());
+          } else {
+            row_tabs.push_back(nullptr);
+          }
+        }
+        continue;
+      }
+      std::error_code ec;
+      if (!std::filesystem::exists(std::filesystem::path(row.path), ec)) {
+        log_.info("session: missing, skipped: " + row.path);
+        row_tabs.push_back(nullptr);
+        continue;
+      }
+      if (!load_file(row.path)) {
+        row_tabs.push_back(nullptr);
+        continue;
+      }
+      if (seed != nullptr && seed->session.has_path())
+        seed_consumed = true; // open_tab replaced the clean placeholder
+      row_tabs.push_back(find_tab_by_path(row.path));
+    }
+    if (seed != nullptr && !seed_consumed && !seed->session.has_path() &&
+        pane->tabs.size() > 1 && !unsaved(*seed)) {
+      pane->tabs.erase_ptr(seed);
+      // Drop the synthetic placeholder this pane no longer needs;
+      // destroy_tab_entry carries the full close-side cleanup (parse
+      // cache, LSP document state, syntax anchors, parked anchors).
+      destroy_tab_entry(*seed, /*record_recently_closed=*/false,
+                        /*close_live_parse=*/true, /*remove_registry=*/true);
+    }
+    // The saved index names the session's tab list, which never contains
+    // the synthetic seed: apply it AFTER the drop.
+    if (!pane->tabs.empty())
+      pane->tabs.active = std::min(saved.active_tab, pane->tabs.size() - 1);
+
+    // Saved view state per row: cursor, selection, scroll (byte authority;
+    // clamp everything). Degraded rows live in the primary pane where the
+    // open pass put their buffers.
+    for (std::size_t i = 0; i < saved.tabs.size(); ++i) {
+      Tab *match = row_tabs[i];
+      if (match == nullptr)
+        continue;
+      match->editor.ensure_view(pane->view_slot);
+      match->editor.set_active_view(pane->view_slot);
+      const std::size_t length = match->doc.byte_length();
+      const std::size_t byte = static_cast<std::size_t>(std::min(
+          saved.tabs[i].cursor.byte_offset,
+          static_cast<std::uint64_t>(length)));
+      static_cast<void>(match->editor.select_range(byte, byte));
+      if (saved.tabs[i].has_selection) {
+        const std::size_t start = static_cast<std::size_t>(std::min(
+            saved.tabs[i].sel_start,
+            static_cast<std::uint64_t>(length)));
+        const std::size_t end = static_cast<std::size_t>(std::min(
+            saved.tabs[i].sel_end,
+            static_cast<std::uint64_t>(length)));
+        if (start <= end)
+          static_cast<void>(match->editor.select_range(start, end));
+      }
+      const std::size_t line = static_cast<std::size_t>(
+          std::min(saved.tabs[i].scroll_line,
+                   static_cast<std::uint64_t>(match->doc.known_line_count() - 1)));
+      pane->scroll_by_tab[match->id] = editor::Visual_row{line, 0};
+    }
+  }
+
+  // ---- finalize: placeholders end, focus, rebind, report ----
+  for (const auto &tab : tabs_)
+    tab->restored_placeholder = false;
+  Editor_pane *focus = nullptr;
+  if (auto it = pane_by_id.find(data->focused_pane); it != pane_by_id.end())
+    focus = it->second;
+  if (focus == nullptr)
+    focus = &primary_pane();
+  focus_manager_.set_focus(focus->id);
+  restoring_session_ = false;
+  // Restored anchors must land even though the passes above already
+  // attached every pane (is_bound_to would otherwise skip the rebind
+  // and keep the pre-restore scroll).
+  rebind_editor_panes(/*force=*/true);
+  rebind_active_surfaces();
+  session_throttle_ = {};
+  static_cast<void>(
+      emit_script_hook(*this, "on_session_restored", tabs_.size()));
+  return tabs_.size();
 }
 // A named seam rather than a bare flag write at every call site: the
 // per-tab state stage (F5) hooks the same dirty mark, so each site stays

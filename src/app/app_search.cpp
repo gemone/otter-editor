@@ -628,7 +628,7 @@ std::string App::search_prompt_title(std::string_view base) const {
 
 void App::open_search_prompt() {
   cancel_replace_all(); // a new query needs the document to stand still
-  Prompt prompt;
+  detail::Prompt prompt;
   prompt.title = search_prompt_title("Search:");
   for (const std::string *entry : search_history_.recent(50))
     prompt.history.push_back(*entry);
@@ -850,7 +850,7 @@ void App::open_replace_prompt(bool all) {
     status_notice_ = "No active search";
     return;
   }
-  Prompt prompt;
+  detail::Prompt prompt;
   prompt.title = search_prompt_title(all ? "Replace all:" : "Replace:");
   for (const history::ReplacePair *pair : replace_history_.recent(50))
     prompt.history.push_back(pair->replace);

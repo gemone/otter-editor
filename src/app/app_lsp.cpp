@@ -61,8 +61,8 @@ namespace {
 // Build a hover tooltip with its Markdown runs parsed once (the panel is
 // re-drawn for as long as the tooltip lives; parsing per frame would be
 // wasted work).
-App::Hover_panel make_hover_panel(std::string text, float x, float y) {
-  App::Hover_panel panel;
+detail::Hover_panel make_hover_panel(std::string text, float x, float y) {
+  detail::Hover_panel panel;
   panel.markdown = render::parse_markdown(text);
   panel.text = std::move(text);
   panel.x = x;
@@ -72,12 +72,12 @@ App::Hover_panel make_hover_panel(std::string text, float x, float y) {
 
 } // namespace
 
-void App::enter_references_band(Refs_band band) {
+void App::enter_references_band(detail::Refs_band band) {
   // Supersede any open dialog the same way open_fuzzy does: route the
   // outgoing cancel once, then leave the surface state (its on_exit drops
   // the storage).
   if (prompt_) {
-    Prompt outgoing = std::move(*prompt_);
+    detail::Prompt outgoing = std::move(*prompt_);
     prompt_.reset();
     if (outgoing.cancel)
       outgoing.cancel();
@@ -129,7 +129,7 @@ void App::open_references_band(std::vector<lsp::Ref_location> refs,
                                std::string request_uri, bool pending) {
   if (refs.empty() && !pending)
     return;
-  Refs_band band;
+  detail::Refs_band band;
   band.refs = std::move(refs);
   band.request_uri = std::move(request_uri);
   band.revision = tab().doc.revision();
@@ -140,7 +140,7 @@ void App::open_references_band(std::vector<lsp::Ref_location> refs,
 void App::rebuild_refs_rows() {
   if (!references_band_)
     return;
-  Refs_band &band = *references_band_;
+  detail::Refs_band &band = *references_band_;
   band.rows.clear();
   band.rows.reserve(band.refs.size());
   band.row_styles.clear();
@@ -181,12 +181,12 @@ void App::rebuild_refs_rows() {
 void App::enrich_ref_rows(std::size_t budget) {
   if (!references_band_)
     return;
-  Refs_band &band = *references_band_;
+  detail::Refs_band &band = *references_band_;
   while (budget-- > 0 && band.enrich_cursor < band.refs.size()) {
     const std::size_t index = band.enrich_cursor++;
     if (index >= band.rows.size() || index >= band.row_styles.size())
       continue;
-    Refs_band::Row_style &style = band.row_styles[index];
+    detail::Refs_band::Row_style &style = band.row_styles[index];
     if (style.snippet_at != 0)
       continue; // already enriched (or attempted)
     std::vector<std::string> window;
@@ -195,7 +195,7 @@ void App::enrich_ref_rows(std::size_t budget) {
         highlight >= window.size())
       continue;
     // Rename mode: the row's snippet shows the line as it will read.
-    if (band.mode == Refs_band::Mode::rename)
+    if (band.mode == detail::Refs_band::Mode::rename)
       splice_rename_line(window[highlight], band.refs[index], band.rename_to);
     band.rows[index] += "  ";
     style.snippet_at = band.rows[index].size();
@@ -226,7 +226,7 @@ void App::fill_references_band(std::vector<lsp::Ref_location> refs,
   if (references_band_ && references_band_->pending) {
     // The pending band takes its rows: no state churn, the user watches
     // the same surface fill in.
-    Refs_band &band = *references_band_;
+    detail::Refs_band &band = *references_band_;
     band.refs = std::move(refs);
     band.request_uri = std::move(request_uri);
     band.revision = tab().doc.revision();
@@ -293,7 +293,7 @@ void App::references_click() {
 void App::references_accept() {
   if (!references_band_ || references_band_->refs.empty())
     return;
-  if (references_band_->mode == Refs_band::Mode::rename) {
+  if (references_band_->mode == detail::Refs_band::Mode::rename) {
     rename_apply();
     return;
   }
@@ -354,7 +354,7 @@ void App::draw_references_band(float line_h) {
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
   const float text_y = y + 5.0f;
   std::string header;
-  if (references_band_->mode == Refs_band::Mode::rename) {
+  if (references_band_->mode == detail::Refs_band::Mode::rename) {
     header = "Rename → \"" + references_band_->rename_to + "\" (" +
              std::to_string(references_band_->refs.size()) + " in " +
              std::to_string(references_band_->file_count) +
@@ -382,7 +382,7 @@ void App::draw_references_band(float line_h) {
     if (index == selected)
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
     const render::Color base = index == selected ? kLineNoCurFg : kStatusFg;
-    const Refs_band::Row_style *style =
+    const detail::Refs_band::Row_style *style =
         index < references_band_->row_styles.size()
             ? &references_band_->row_styles[index]
             : nullptr;
@@ -509,13 +509,13 @@ void App::refresh_references_peek() {
     return;
   const lsp::Ref_location &ref =
       references_band_->refs[references_band_->selected];
-  Refs_peek peek;
+  detail::Refs_peek peek;
   peek.title = references_band_->rows[references_band_->selected];
   if (!build_ref_window(ref, peek.lines, peek.highlight))
     return;
   if (peek.highlight >= peek.lines.size())
     return;
-  if (references_band_->mode == Refs_band::Mode::rename) {
+  if (references_band_->mode == detail::Refs_band::Mode::rename) {
     // Show the new name where it will land: the hit line carries the
     // spliced text, and the recorded byte span is drawn green.
     const auto [begin, end] = splice_rename_line(
@@ -628,14 +628,14 @@ std::size_t App::completion_prefix_start() const {
 // App-level document_generation_ counter, which silently dropped every
 // response that completed after the user switched tabs mid-request.
 
-App::Lsp_stamp App::lsp_stamp() const {
+detail::Lsp_stamp App::lsp_stamp() const {
   return {tab().id, tab().doc.revision()};
 }
 
 // The stamp names a live tab that still holds the exact bytes the request
 // was made on; a closed tab (id lookup fails) or any edit/reload since
 // (revision moved) makes the response unlandable.
-Tab *App::lsp_stamp_tab(const Lsp_stamp &s) const {
+Tab *App::lsp_stamp_tab(const detail::Lsp_stamp &s) const {
   Tab *t = find_tab_by_id(s.tab_id);
   if (t == nullptr || t->doc.revision() != s.revision)
     return nullptr;
@@ -646,7 +646,7 @@ Tab *App::lsp_stamp_tab(const Lsp_stamp &s) const {
 // in-flight duplicate for the same tab/kind cannot coexist — latches are
 // written only for BACKGROUND tabs and requests only leave the ACTIVE tab,
 // so a tab holds at most one latch and only while it is in the background.
-void App::land_lsp_response(Tab::Lsp_latch latch, const Lsp_stamp &stamp) {
+void App::land_lsp_response(Tab::Lsp_latch latch, const detail::Lsp_stamp &stamp) {
   Tab *const t = lsp_stamp_tab(stamp);
   if (t == nullptr)
     return;
@@ -719,7 +719,7 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
       lsp_ui_dirty_ = true;
       return;
     }
-    completion_panel_ = Lsp_completion_panel{latch.items, 0, latch.anchor};
+    completion_panel_ = detail::Lsp_completion_panel{latch.items, 0, latch.anchor};
     lsp_ui_dirty_ = true;
     return;
   }
@@ -797,7 +797,7 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
       lsp_ui_dirty_ = true;
       return;
     }
-    Code_action_panel panel;
+    detail::Code_action_panel panel;
     panel.items = latch.code_actions;
     panel.revision = latch.revision;
     code_action_panel_ = std::move(panel);
@@ -808,7 +808,7 @@ void App::run_lsp_landing(const Tab::Lsp_latch &latch) {
     if (latch.signature_text.empty())
       signature_panel_.reset();
     else
-      signature_panel_ = Signature_panel{latch.signature_text};
+      signature_panel_ = detail::Signature_panel{latch.signature_text};
     lsp_ui_dirty_ = true;
     return;
   }
@@ -836,7 +836,7 @@ void App::lsp_request_completion() {
       {"position", {{"line", pos.line}, {"character", pos.character}}},
       {"context", {{"triggerKind", 1}}},
   };
-  const Lsp_stamp stamp = lsp_stamp();
+  const detail::Lsp_stamp stamp = lsp_stamp();
   completion_request_ = client->request(
       "textDocument/completion", params,
       [this, start, caret, stamp](const nlohmann::json &result) {
@@ -911,7 +911,7 @@ void App::jump_to_lsp_location(const std::string &request_uri,
     status_notice_ = "No local file for this location";
     return;
   }
-  pending_jump_ = Pending_jump{path.string(), start};
+  pending_jump_ = detail::Pending_jump{path.string(), start};
 }
 
 void App::lsp_find_references() {
@@ -938,7 +938,7 @@ void App::lsp_find_references() {
   // The band opens NOW in pending form: the server roundtrip can take a
   // while on a cold index and an input that shows nothing reads as broken.
   open_references_band({}, uri, /*pending=*/true);
-  const Lsp_stamp stamp = lsp_stamp();
+  const detail::Lsp_stamp stamp = lsp_stamp();
   references_request_ = client->request(
       "textDocument/references", params,
       [this, uri, stamp, gen](const nlohmann::json &result) {
@@ -976,7 +976,7 @@ void App::lsp_rename(std::string new_name, std::string old_name) {
   };
   if (rename_request_ != 0)
     client->cancel(rename_request_);
-  const Lsp_stamp stamp = lsp_stamp();
+  const detail::Lsp_stamp stamp = lsp_stamp();
   rename_request_ = client->request(
       "textDocument/rename", params,
       [this, stamp, new_name, old_name](const nlohmann::json &result) {
@@ -1001,7 +1001,7 @@ void App::request_rename_prompt() {
     status_notice_ = "No rename support for this file";
     return;
   }
-  Prompt prompt;
+  detail::Prompt prompt;
   prompt.title = "Rename to: ";
   const std::string old_name =
       tab().editor.word_at(tab().editor.cursor().byte());
@@ -1065,7 +1065,7 @@ void App::lsp_request_format() {
   }
   if (format_request_ != 0)
     client->cancel(format_request_);
-  const Lsp_stamp stamp = lsp_stamp();
+  const detail::Lsp_stamp stamp = lsp_stamp();
   const char *method =
       range ? "textDocument/rangeFormatting" : "textDocument/formatting";
   format_request_ = client->request(
@@ -1137,7 +1137,7 @@ void App::lsp_request_code_actions() {
   };
   if (code_action_request_ != 0)
     client->cancel(code_action_request_);
-  const Lsp_stamp stamp = lsp_stamp();
+  const detail::Lsp_stamp stamp = lsp_stamp();
   code_action_request_ = client->request(
       "textDocument/codeAction", params,
       [this, uri, stamp](const nlohmann::json &result) {
@@ -1173,7 +1173,7 @@ void App::lsp_request_signature_help(bool announce) {
   };
   if (signature_request_ != 0)
     client->cancel(signature_request_);
-  const Lsp_stamp stamp = lsp_stamp();
+  const detail::Lsp_stamp stamp = lsp_stamp();
   signature_request_ = client->request(
       "textDocument/signatureHelp", params,
       [this, caret, stamp](const nlohmann::json &result) {
@@ -1191,7 +1191,7 @@ void App::lsp_request_signature_help(bool announce) {
 void App::lsp_confirm_code_action() {
   if (!code_action_panel_)
     return;
-  const Code_action_panel panel = std::move(*code_action_panel_);
+  const detail::Code_action_panel panel = std::move(*code_action_panel_);
   code_action_panel_.reset();
   if (panel.selected >= panel.items.size())
     return;
@@ -1239,8 +1239,8 @@ void App::open_rename_confirm(std::vector<lsp::File_edits> edits,
   // gR reuses the references surface: the rows ARE every occurrence the
   // WorkspaceEdit rewrites, so the list, the peek and the pointer behave
   // exactly like grr; Enter applies instead of jumping.
-  Refs_band band;
-  band.mode = Refs_band::Mode::rename;
+  detail::Refs_band band;
+  band.mode = detail::Refs_band::Mode::rename;
   band.rename_to = std::move(new_name);
   band.rename_from = std::move(old_name);
   band.revision = revision;
@@ -1259,7 +1259,7 @@ void App::open_rename_confirm(std::vector<lsp::File_edits> edits,
 }
 
 void App::rename_apply() {
-  if (!references_band_ || references_band_->mode != Refs_band::Mode::rename)
+  if (!references_band_ || references_band_->mode != detail::Refs_band::Mode::rename)
     return;
   // The edits were resolved against the requesting document when gR was
   // pressed; an edit since then makes every range suspect, so drop the
@@ -1290,7 +1290,7 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
   std::size_t failed = 0;
   // The complete record of this rename: one plain undo/redo reverts or
   // re-applies every file (consume_rename_txn), not just the focused tab's.
-  Rename_txn txn;
+  detail::Rename_txn txn;
   for (const lsp::File_edits &file : files) {
     if (file.edits.empty())
       continue;
@@ -1370,7 +1370,7 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
         continue;
       }
       txn.parts.push_back(
-          Rename_txn::Part{path.string(), false, 0, 0, pre, content});
+          detail::Rename_txn::Part{path.string(), false, 0, 0, pre, content});
       ++renamed;
       continue;
     }
@@ -1417,7 +1417,7 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
       ++failed;
       continue;
     }
-    txn.parts.push_back(Rename_txn::Part{
+    txn.parts.push_back(detail::Rename_txn::Part{
         path.string(), true, target->id, target->doc.revision(), {}, {}});
     ++renamed;
     if (target == &tab())
@@ -1450,14 +1450,14 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
 bool App::consume_rename_txn(bool forward) {
   if (rename_txns_.empty())
     return false;
-  Rename_txn &txn = rename_txns_.back();
+  detail::Rename_txn &txn = rename_txns_.back();
   // LIFO: only the newest record can be consumed, and only from the side
   // it describes (undo wants an applied rename, redo a reverted one). The
   // undo also requires EVERY part to still hold the recorded state (any
   // edit, undo or external write invalidates the transaction).
   if (forward == txn.applied)
     return false;
-  for (const Rename_txn::Part &part : txn.parts) {
+  for (const detail::Rename_txn::Part &part : txn.parts) {
     if (part.open_tab) {
       Tab *t = find_tab_by_id(part.tab_id);
       if (t == nullptr || t->doc.revision() != part.revision)
@@ -1476,7 +1476,7 @@ bool App::consume_rename_txn(bool forward) {
   // the revisions were just verified, so that group is the top entry —
   // and tabless files swap their full recorded content.
   std::size_t failed = 0;
-  for (Rename_txn::Part &part : txn.parts) {
+  for (detail::Rename_txn::Part &part : txn.parts) {
     if (part.open_tab) {
       Tab *t = find_tab_by_id(part.tab_id);
       if (t == nullptr)
@@ -1523,7 +1523,7 @@ void App::lsp_goto_definition() {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
   };
-  const Lsp_stamp stamp = lsp_stamp();
+  const detail::Lsp_stamp stamp = lsp_stamp();
   client->request(
       "textDocument/definition", params,
       [this, uri, stamp](const nlohmann::json &result) {
@@ -1551,7 +1551,7 @@ void App::apply_nav_point(const history::NavEntry &point, bool via_nav) {
     tab().editor.select_range(byte, byte);
     return;
   }
-  pending_jump_ = Pending_jump{point.path, position, via_nav};
+  pending_jump_ = detail::Pending_jump{point.path, position, via_nav};
 }
 
 void App::nav_back() {
@@ -1621,7 +1621,7 @@ void App::lsp_hover_or_diagnostic() {
 
 void App::request_hover_at(std::size_t byte, float x, float y) {
   // (B3, ruling 13) the hover.content slot answers first: its string
-  // takes the existing Hover_panel path (the same panel, coordinates and
+  // takes the existing detail::Hover_panel path (the same panel, coordinates and
   // dismissal flow as LSP hovers). nil / error / non-string falls through
   // to the LSP pipeline below, which behaves exactly as before.
   if (script_ != nullptr) {
@@ -1649,7 +1649,7 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
   };
   if (hover_request_ != 0)
     client->cancel(hover_request_);
-  const Lsp_stamp stamp = lsp_stamp();
+  const detail::Lsp_stamp stamp = lsp_stamp();
   hover_request_ = client->request(
       "textDocument/hover", params,
       [this, x, y, stamp](const nlohmann::json &result) {
@@ -1762,7 +1762,7 @@ bool App::handle_lsp_popup_key(const key::Key &k) {
 void App::service_pending_jump() {
   if (!pending_jump_)
     return;
-  const Pending_jump jump = std::move(*pending_jump_);
+  const detail::Pending_jump jump = std::move(*pending_jump_);
   pending_jump_.reset();
   if (!load_file(jump.path))
     return; // load_file has set the status notice

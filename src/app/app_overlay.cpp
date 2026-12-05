@@ -143,14 +143,14 @@ std::string_view popup_anchor_name(Popup_anchor anchor) {
 
 // -- prompt / popup dialogs ------------------------------------------------
 
-void App::open_prompt(Prompt prompt) {
+void App::open_prompt(detail::Prompt prompt) {
   // A new dialog supersedes whatever is open. Route the outgoing dialog's
   // decline/cancel EXPLICITLY and reset it first: switch_to() is idempotent
   // ("prompt" over "prompt" skips on_exit), so relying on on_exit would drop
   // the callback for a nested/Lua open. Resetting first also keeps on_exit
   // from running it a second time when the states differ.
   if (prompt_) {
-    Prompt outgoing = std::move(*prompt_);
+    detail::Prompt outgoing = std::move(*prompt_);
     prompt_.reset();
     if (outgoing.cancel)
       outgoing.cancel();
@@ -177,7 +177,7 @@ void App::open_prompt(Prompt prompt) {
   }
 }
 
-void App::open_popup(Popup popup) {
+void App::open_popup(detail::Popup popup) {
   // Parse the static body once, here (the sole queue entry): the draw path
   // then only walks runs. The stored body bytes are untouched.
   popup.markdown = render::parse_markdown(popup.body);
@@ -204,7 +204,7 @@ void App::open_popup(Popup popup) {
   // live popup is not superseded — the new one queues behind it, so at most
   // one popup is ever visible/keyed.
   if (prompt_) {
-    Prompt outgoing = std::move(*prompt_);
+    detail::Prompt outgoing = std::move(*prompt_);
     prompt_.reset();
     if (outgoing.cancel)
       outgoing.cancel();
@@ -230,7 +230,7 @@ void App::open_popup(Popup popup) {
 void App::dismiss_top_popup() {
   if (popups_.empty())
     return;
-  Popup outgoing = std::move(popups_.front());
+  detail::Popup outgoing = std::move(popups_.front());
   popups_.pop_front();
   if (outgoing.no)
     outgoing.no();
@@ -250,8 +250,8 @@ void App::discard_popups() {
     dismiss_top_popup();
 }
 
-App::Popup App::take_front_popup() {
-  Popup outgoing = std::move(popups_.front());
+detail::Popup App::take_front_popup() {
+  detail::Popup outgoing = std::move(popups_.front());
   popups_.pop_front();
   // Leave the state BEFORE the callback (the popup_yes contract): the data is
   // already out, and the flag keeps the state's on_exit from declining the
@@ -267,7 +267,7 @@ App::Popup App::take_front_popup() {
 void App::popup_dismiss(bool accepted) {
   if (popups_.empty())
     return;
-  Popup outgoing = take_front_popup();
+  detail::Popup outgoing = take_front_popup();
   if (accepted) {
     if (!outgoing.actions.empty()) {
       run_action(outgoing, selected_action(outgoing));
@@ -286,7 +286,7 @@ void App::popup_dismiss(bool accepted) {
 void App::popup_run_action(std::size_t index) {
   if (popups_.empty() || index >= popups_.front().actions.size())
     return; // out of range (or no action at all): the card stays live
-  Popup outgoing = take_front_popup();
+  detail::Popup outgoing = take_front_popup();
   // Promote first so a queued card takes the keyboard even if the action
   // opens another surface.
   promote_queued_popup();
@@ -298,7 +298,7 @@ void App::popup_run_action(std::size_t index) {
   erase_menu_rows(outgoing);
 }
 
-void App::run_action(const Popup &outgoing, std::size_t index) {
+void App::run_action(const detail::Popup &outgoing, std::size_t index) {
   if (index >= outgoing.actions.size())
     return;
   const Popup_action &action = outgoing.actions[index];
@@ -337,7 +337,7 @@ std::size_t popup_drawn_body_lines(std::size_t split_lines, bool modal,
 std::optional<std::size_t> App::popup_row_at(float x, float y) const {
   if (popups_.empty() || !popup_rect_.contains(x, y))
     return std::nullopt;
-  const Popup &card = popups_.front();
+  const detail::Popup &card = popups_.front();
   if (card.actions.empty())
     return std::nullopt;
   // The drawer's geometry: the title row sits at +6px, the body starts one
@@ -391,7 +391,7 @@ bool App::consume_press_away_card(float x, float y) {
   return true;
 }
 
-void App::erase_menu_rows(const Popup &card) {
+void App::erase_menu_rows(const detail::Popup &card) {
   if (!card.dismiss_on_press_away || script_ == nullptr)
     return; // only a context menu's rows are one-shot
   script::ActionRegistry &registry = script_->actions();
@@ -410,7 +410,7 @@ void App::prune_script_actions(bool announce) {
   // one the rollback removed, and each reason gets its own warning.
   bool any_reloaded = false;
   bool any_removed = false;
-  const auto drop = [&](const Popup &card) {
+  const auto drop = [&](const detail::Popup &card) {
     bool reloaded = false;
     bool removed = false;
     for (const Popup_action &action : card.actions) {
@@ -433,12 +433,12 @@ void App::prune_script_actions(bool announce) {
   // The front leaves through take_front_popup() so the "popup" state exits
   // exactly as popup_dismiss does (its on_exit must not decline twice).
   if (!popups_.empty() && drop(popups_.front())) {
-    Popup outgoing = take_front_popup();
+    detail::Popup outgoing = take_front_popup();
     // The dropped card's one-shot rows go with it (the erase validates the
     // ref, so a ref this very prune already reported stale erases nothing).
     erase_menu_rows(outgoing);
   }
-  std::erase_if(popups_, [&](const Popup &card) {
+  std::erase_if(popups_, [&](const detail::Popup &card) {
     const bool gone = drop(card);
     if (gone)
       erase_menu_rows(card);
@@ -465,7 +465,7 @@ void App::prune_script_actions(bool announce) {
     switch_state_back();
 }
 
-std::size_t App::selected_action(const Popup &card) {
+std::size_t App::selected_action(const detail::Popup &card) {
   if (card.actions.empty())
     return 0;
   return std::min(card.action_selected, card.actions.size() - 1);
@@ -493,7 +493,7 @@ bool App::handle_action_card_key(const key::Key &k) {
   // the slots.
   if (k.code < 0x21 || k.code > 0x7E)
     return false;
-  const Popup &card = popups_.front();
+  const detail::Popup &card = popups_.front();
   for (std::size_t i = 0; i < card.actions.size(); ++i) {
     const Popup_action &action = card.actions[i];
     if (!action.key.empty() &&
@@ -512,7 +512,7 @@ bool App::handle_action_card_key(const key::Key &k) {
 void App::move_action_selection(int delta) {
   if (popups_.empty() || popups_.front().actions.size() <= 1)
     return;
-  Popup &card = popups_.front();
+  detail::Popup &card = popups_.front();
   const std::size_t count = card.actions.size();
   const std::size_t current = std::min(card.action_selected, count - 1);
   card.action_selected =
@@ -544,9 +544,9 @@ bool App::popup_modal_active() const {
   return !popups_.empty() && popups_.front().modal;
 }
 
-App::Popup App::make_card(std::string title, std::string body,
+detail::Popup App::make_card(std::string title, std::string body,
                           Severity severity, bool modal) {
-  Popup popup;
+  detail::Popup popup;
   popup.title = std::move(title);
   popup.body = std::move(body);
   popup.severity = severity;
@@ -557,7 +557,7 @@ App::Popup App::make_card(std::string title, std::string body,
 void App::open_modal_popup(std::string title, std::string body,
                            bool default_yes, std::function<void()> yes,
                            std::function<void()> no, Severity severity) {
-  Popup popup = make_card(std::move(title), std::move(body), severity, true);
+  detail::Popup popup = make_card(std::move(title), std::move(body), severity, true);
   // A confirm card keeps the centred default (a destructive question should
   // not jump to a corner); message cards follow the configured anchor.
   popup.anchor = Popup_anchor::top_center;
@@ -577,7 +577,7 @@ void App::open_action_popup(std::string title, std::string body,
                  std::to_string(kPopupActionSlots) + " actions");
     actions.resize(kPopupActionSlots);
   }
-  Popup popup = make_card(std::move(title), std::move(body), severity, true);
+  detail::Popup popup = make_card(std::move(title), std::move(body), severity, true);
   popup.anchor = popup_anchor_;
   // Actions require a decision: an action card is always modal and Enter
   // accepts. The accept path runs the HIGHLIGHTED row (action_selected), so
@@ -596,7 +596,7 @@ void App::open_context_menu(std::string title,
                             std::vector<Popup_action> actions) {
   if (actions.empty())
     return;
-  Popup popup = make_card(std::move(title), /*body=*/std::string{},
+  detail::Popup popup = make_card(std::move(title), /*body=*/std::string{},
                           Severity::info, /*modal=*/true);
   // The context menu draws at the pointer CAPTURED NOW — the anchor goes on
   // the card, so motion after open never moves it (the drawer reads
@@ -634,7 +634,7 @@ std::uint64_t App::post_lua_action_message(Severity severity, std::string text,
 
 void App::open_nonmodal_popup(std::string title, std::string body,
                               Severity severity) {
-  Popup popup = make_card(std::move(title), std::move(body), severity, false);
+  detail::Popup popup = make_card(std::move(title), std::move(body), severity, false);
   popup.anchor = popup_anchor_;
   open_popup(std::move(popup));
 }
@@ -749,7 +749,7 @@ void App::open_fuzzy() {
   // the outgoing cancel/no once, then switch states (whose on_exit no longer
   // sees the storage).
   if (prompt_) {
-    Prompt outgoing = std::move(*prompt_);
+    detail::Prompt outgoing = std::move(*prompt_);
     prompt_.reset();
     if (outgoing.cancel)
       outgoing.cancel();
@@ -761,7 +761,7 @@ void App::open_fuzzy() {
   cancel_pending();
   clear_preedit();
 
-  Fuzzy_popup popup;
+  detail::Fuzzy_popup popup;
   popup.root = root;
   fuzzy_ = std::move(popup);
   // Rebuild when the root changed, no index exists yet, or a published index
@@ -893,11 +893,11 @@ void App::draw_fuzzy(float line_h) {
   }
 }
 
-void App::open_browser(const std::filesystem::path &dir, Browser_mode mode) {
+void App::open_browser(const std::filesystem::path &dir, detail::Browser_mode mode) {
   // One redirect surface at a time: route the outgoing cancel/no exactly like
   // open_fuzzy/open_prompt do, then switch states.
   if (prompt_) {
-    Prompt outgoing = std::move(*prompt_);
+    detail::Prompt outgoing = std::move(*prompt_);
     prompt_.reset();
     if (outgoing.cancel)
       outgoing.cancel();
@@ -910,7 +910,7 @@ void App::open_browser(const std::filesystem::path &dir, Browser_mode mode) {
   cancel_pending();
   clear_preedit();
 
-  Browser_popup popup;
+  detail::Browser_popup popup;
   popup.mode = mode;
   if (!popup.model.set_dir(dir)) {
     show_status_notice("Cannot open " +
@@ -934,7 +934,7 @@ void App::browser_refilter() {
     return;
   browser_->visible.clear();
   const bool filtering = !browser_->filter.empty();
-  const bool dirs_only = browser_->mode != Browser_mode::open_file;
+  const bool dirs_only = browser_->mode != detail::Browser_mode::open_file;
   std::vector<Browser_hit> hits;
   std::vector<const file::Browser_entry *> parents;
   for (const file::Browser_entry &entry : browser_->model.entries()) {
@@ -996,7 +996,7 @@ void App::browser_enter() {
   // Files only exist in the open-file listing; the directory modes never
   // offer one (defensive: an entry list built before a mode change cannot
   // open a file by accident).
-  if (browser_->mode != Browser_mode::open_file)
+  if (browser_->mode != detail::Browser_mode::open_file)
     return;
   // Capture the exit target and path BEFORE load_file: its mode/open hooks may
   // switch states, and the browser state's on_exit clears browser_ on the way
@@ -1025,7 +1025,7 @@ void App::browser_enter() {
 }
 
 void App::browser_choose() {
-  if (!browser_ || browser_->mode != Browser_mode::choose_workspace)
+  if (!browser_ || browser_->mode != detail::Browser_mode::choose_workspace)
     return;
   // The directory being VIEWED becomes the workspace: browsing is Enter, the
   // explicit "use this one" is Ctrl-Enter.
@@ -1109,16 +1109,16 @@ void App::draw_browser(float line_h) {
 
   // Directory line: "<mode> <path>: <filter>" with the caret in the filter.
   const char *prefix = "Open ";
-  if (browser_->mode == Browser_mode::open_directory)
+  if (browser_->mode == detail::Browser_mode::open_directory)
     prefix = "Directory ";
-  else if (browser_->mode == Browser_mode::choose_workspace)
+  else if (browser_->mode == detail::Browser_mode::choose_workspace)
     prefix = "Workspace ";
   const std::string dir_label =
       fit_status_text(*backend_, prefix + browser_dir() + ": ", win_w * 0.6f);
   const float text_y = y + 5.0f;
   draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->filter,
                  browser_->caret);
-  if (browser_->mode == Browser_mode::choose_workspace) {
+  if (browser_->mode == detail::Browser_mode::choose_workspace) {
     // The confirmation key is the only non-obvious part of the chooser.
     const std::string hint = "ctrl-enter: use this directory";
     const float hint_w = backend_->measure_text(hint);
@@ -1160,7 +1160,7 @@ void App::draw_popup(float line_h) {
   popup_rect_ = {};
   if (popups_.empty())
     return;
-  const Popup &popup = popups_.front();
+  const detail::Popup &popup = popups_.front();
   // The card's width is the palette's cap; its origin comes from the
   // configured anchor (all popup cards share the one geometry helper).
   const float win_w = static_cast<float>(window_->size().first);

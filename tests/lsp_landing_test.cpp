@@ -62,7 +62,7 @@ TEST_CASE("an active tab lands the response immediately") {
   REQUIRE(app.load_file(a));
   Tab *const t = app.find_tab_by_path(a);
   REQUIRE(t != nullptr);
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   REQUIRE(app.lsp_stamp_tab(stamp) == t);
 
   // Hover: the panel opens with the parsed text at the parked anchor.
@@ -99,7 +99,7 @@ TEST_CASE("format, code-action and signature latches land on the active tab") {
   REQUIRE(app.load_file(a));
   Tab *const t = app.find_tab_by_path(a);
   REQUIRE(t != nullptr);
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   const auto text = [&] {
     return app.document().text_in_range(0, app.document().byte_length());
   };
@@ -121,7 +121,7 @@ TEST_CASE("format, code-action and signature latches land on the active tab") {
 
   // Code actions: the picker opens with the parsed rows, carrying the
   // request-time revision for the apply check.
-  const App::Lsp_stamp after_undo = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp after_undo = app.lsp_stamp();
   Tab::Lsp_latch code_action;
   code_action.kind = Kind::code_action;
   code_action.revision = after_undo.revision;
@@ -140,7 +140,7 @@ TEST_CASE("format, code-action and signature latches land on the active tab") {
   signature.kind = Kind::signature;
   signature.caret = t->editor.cursor().byte();
   signature.signature_text = "foo(int x)";
-  const App::Lsp_stamp signature_stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp signature_stamp = app.lsp_stamp();
   app.land_lsp_response(signature, signature_stamp);
   CHECK(app.signature_popup_open());
   CHECK(app.signature_popup_text() == "foo(int x)");
@@ -166,7 +166,7 @@ TEST_CASE("a background tab latches and switch-in promotes exactly once") {
   REQUIRE(app.load_file(b)); // b active, a in the background
   Tab *const ta = app.find_tab_by_path(a);
   REQUIRE(ta != nullptr);
-  const App::Lsp_stamp stamp{ta->id, ta->doc.revision()};
+  const otter::app::detail::Lsp_stamp stamp{ta->id, ta->doc.revision()};
 
   // The response for the background tab parks in its latch; no App-level
   // panel may appear for another buffer's data.
@@ -212,7 +212,7 @@ TEST_CASE("a response for edited bytes drops") {
 
   // The active tab's staleness rule is the same judge: a response stamped
   // before an edit does not land after it.
-  const App::Lsp_stamp before = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp before = app.lsp_stamp();
   app.document().insert(0, "y");
   app.land_lsp_response(hover_latch("stale active"), before);
   CHECK_FALSE(app.hover_popup_open());
@@ -228,7 +228,7 @@ TEST_CASE("a whole-buffer replace drops the latch at switch-in") {
   REQUIRE(app.load_file(b)); // b active, a in the background
   Tab *const ta = app.find_tab_by_path(a);
   REQUIRE(ta != nullptr);
-  const App::Lsp_stamp stamp{ta->id, ta->doc.revision()};
+  const otter::app::detail::Lsp_stamp stamp{ta->id, ta->doc.revision()};
   app.land_lsp_response(hover_latch("pre-reload"), stamp);
   REQUIRE(ta->lsp_latch.has_value());
 
@@ -249,8 +249,8 @@ TEST_CASE("a response for an unknown tab id drops") {
   REQUIRE(app.load_file(a));
   Tab *const t = app.find_tab_by_path(a);
   REQUIRE(t != nullptr);
-  const App::Lsp_stamp stamp = app.lsp_stamp();
-  const App::Lsp_stamp ghost{999, stamp.revision}; // a tab id that never was
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp ghost{999, stamp.revision}; // a tab id that never was
   app.land_lsp_response(hover_latch("ghost"), ghost);
   CHECK_FALSE(app.hover_popup_open());
   CHECK(app.find_tab_by_id(999) == nullptr);
@@ -276,7 +276,7 @@ TEST_CASE("completion drops when the caret moved") {
   // Background: the latch stores the request-time caret; a caret that
   // moved while the tab sat in the background drops at switch-in.
   const std::size_t caret_a = t->editor.cursor().byte();
-  const App::Lsp_stamp stamp{t->id, t->doc.revision()};
+  const otter::app::detail::Lsp_stamp stamp{t->id, t->doc.revision()};
   app.land_lsp_response(completion_latch(0, caret_a), stamp);
   REQUIRE(t->lsp_latch.has_value());
   static_cast<void>(
@@ -296,7 +296,7 @@ TEST_CASE("a late response for a closed tab's id drops") {
   REQUIRE(app.load_file(b)); // b active, a in the background
   Tab *const ta = app.find_tab_by_path(a);
   REQUIRE(ta != nullptr);
-  const App::Lsp_stamp stamp{ta->id, ta->doc.revision()};
+  const otter::app::detail::Lsp_stamp stamp{ta->id, ta->doc.revision()};
 
   // A hover latches for the background tab; then the tab itself closes:
   // the latch dies with the Tab object and the id never resolves again.
@@ -323,7 +323,7 @@ TEST_CASE("references land as a band; a same-file hit jumps; stale lists drop") 
   REQUIRE(app.load_file(b)); // b is active; a sits in the background
   Tab *const tb = app.find_tab_by_path(b);
   REQUIRE(tb != nullptr);
-  const App::Lsp_stamp stamp = app.lsp_stamp(); // b's identity + revision
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp(); // b's identity + revision
 
   Tab::Lsp_latch refs;
   refs.kind = Kind::references;
@@ -376,7 +376,7 @@ TEST_CASE("the peek colors its window for a known language") {
                                    "int helper() { return 1; }\n"
                                    "int user() { return helper(); }\n");
   REQUIRE(app.load_file(a));
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch refs;
   refs.kind = Kind::references;
   refs.request_uri = otter::platform::path_to_uri(a);
@@ -400,7 +400,7 @@ TEST_CASE("a same-file definition jump lands with the caret in view") {
   const std::string a =
       write_file("otter_lsp_def_jump_a.txt", text.c_str());
   REQUIRE(app.load_file(a));
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch definition;
   definition.kind = Kind::definition;
   definition.request_uri = otter::platform::path_to_uri(a);
@@ -421,7 +421,7 @@ TEST_CASE("a press selects the band row under the pointer") {
   const std::string a =
       write_file("otter_lsp_click_a.txt", "one\ntwo\nthree\n");
   REQUIRE(app.load_file(a));
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch refs;
   refs.kind = Kind::references;
   refs.request_uri = otter::platform::path_to_uri(a);
@@ -455,7 +455,7 @@ TEST_CASE("a cross-file references jump lands with the caret in view") {
   const std::string b = write_file("otter_lsp_refs_jump_b.txt", "beta\n");
   REQUIRE(app.load_file(a));
   REQUIRE(app.load_file(b)); // b is active; the hits live in a
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch refs;
   refs.kind = Kind::references;
   refs.request_uri = otter::platform::path_to_uri(b);
@@ -483,7 +483,7 @@ TEST_CASE("a background tab's references latch promotes on switch-in") {
   const std::string a = write_file("otter_lsp_refs_bg_a.txt", "one\n");
   const std::string b = write_file("otter_lsp_refs_bg_b.txt", "two\n");
   REQUIRE(app.load_file(a));
-  const App::Lsp_stamp stamp = app.lsp_stamp(); // a is the requester
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp(); // a is the requester
   REQUIRE(app.load_file(b));                    // b becomes active
 
   Tab::Lsp_latch refs;
@@ -507,7 +507,7 @@ TEST_CASE("a rename is one undo across files, and redo re-applies") {
   const std::string c =
       write_file("otter_lsp_txn_c.txt", "alpha gamma\n");
   REQUIRE(app.load_file(a));
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch rename;
   rename.kind = Kind::rename;
   rename.workspace_edits = {
@@ -549,7 +549,7 @@ TEST_CASE("an edit after the rename falls back to the tab's own history") {
   const std::string c =
       write_file("otter_lsp_txn_fb_c.txt", "alpha gamma\n");
   REQUIRE(app.load_file(a));
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch rename;
   rename.kind = Kind::rename;
   rename.workspace_edits = {
@@ -579,7 +579,7 @@ TEST_CASE("the gR confirm is the references band in rename mode") {
       write_file("otter_lsp_rdlg_a.txt", "alpha one\nbeta alpha\n");
   const std::string c = write_file("otter_lsp_rdlg_c.txt", "alpha gamma\n");
   REQUIRE(app.load_file(a));
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch rename;
   rename.kind = Kind::rename;
   rename.rename_to = "zulu";
@@ -632,7 +632,7 @@ TEST_CASE("a rename skips a file whose text drifted from the old name") {
   const std::string b = write_file("otter_lsp_drift_b.txt", "alpha beta\n");
   REQUIRE(app.load_file(a));
   REQUIRE(app.load_file(b));
-  const App::Lsp_stamp stamp = app.lsp_stamp(); // b is active
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp(); // b is active
   Tab::Lsp_latch rename;
   rename.kind = Kind::rename;
   rename.rename_to = "zulu";
@@ -663,7 +663,7 @@ TEST_CASE("rename writes files no tab holds") {
   const std::string c =
       write_file("otter_lsp_rename_disk_c.txt", "alpha gamma\n");
   REQUIRE(app.load_file(a));
-  const App::Lsp_stamp stamp = app.lsp_stamp();
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp();
   Tab::Lsp_latch rename;
   rename.kind = Kind::rename;
   rename.workspace_edits = {
@@ -695,7 +695,7 @@ TEST_CASE("rename applies to open tabs as one undo record per file") {
   REQUIRE(app.load_file(b));
   Tab *const ta = app.find_tab_by_path(a);
   REQUIRE(ta != nullptr);
-  const App::Lsp_stamp stamp = app.lsp_stamp(); // b is active
+  const otter::app::detail::Lsp_stamp stamp = app.lsp_stamp(); // b is active
 
   Tab::Lsp_latch rename;
   rename.kind = Kind::rename;

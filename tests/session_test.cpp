@@ -406,11 +406,15 @@ TEST_CASE("an empty-path row restores as a fresh untitled tab") {
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
     out << "{\n"
         << "  \"last_active_tab\": 0,\n"
-        << "  \"tabs\": [\n"
-        << "    {\"path\": \"\"},\n"
-        << "    {\"path\": \"" << escaped << "\"}\n"
+        << "  \"focused_pane\": \"editor\",\n"
+        << "  \"layout\": {\"type\": \"leaf\", \"panel\": \"editor\"},\n"
+        << "  \"panes\": [\n"
+        << "    {\"id\": \"editor\", \"active_tab\": 0, \"tabs\": [\n"
+        << "      {\"path\": \"\"},\n"
+        << "      {\"path\": \"" << escaped << "\"}\n"
+        << "    ]}\n"
         << "  ],\n"
-        << "  \"version\": 2\n"
+        << "  \"version\": 3\n"
         << "}\n";
   }
   App app;

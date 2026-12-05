@@ -129,7 +129,7 @@ void App::handle_watch_event(const file::Watch_event &event,
                         event.kind == file::Watch_kind::renamed;
       // The dir_deleted flag is sticky across the debounce window: a
       // delete followed by a re-create must still re-list the parent.
-      Tree_pending_refresh &pending = tree_pending_[key];
+      detail::Tree_pending_refresh &pending = tree_pending_[key];
       pending.due_ms = now_ms + kWatchDebounceMs;
       pending.dir_deleted |= gone;
     } else {
@@ -138,7 +138,7 @@ void App::handle_watch_event(const file::Watch_event &event,
         // Bump the due time only: dir_deleted is sticky across the window,
         // and a child event must not clear a delete that landed earlier in
         // the same debounce span.
-        Tree_pending_refresh &pending = tree_pending_[parent];
+        detail::Tree_pending_refresh &pending = tree_pending_[parent];
         pending.due_ms = now_ms + kWatchDebounceMs;
       }
     }
@@ -156,7 +156,7 @@ void App::handle_watch_event(const file::Watch_event &event,
   // Trailing debounce: the latest event for a path supersedes any older
   // one, so a temp+rename save (or modify-then-delete) reports its final
   // state exactly once.
-  pending_watch_[key] = Pending_watch_event{event, now_ms + kWatchDebounceMs};
+  pending_watch_[key] = detail::Pending_watch_event{event, now_ms + kWatchDebounceMs};
 }
 
 // One debounce table's due entries: the (due_ms, key) pairs due at or
@@ -316,7 +316,7 @@ void App::sync_tree_watches() {
   }
   const std::set<std::string> wanted_keys(wanted.begin(), wanted.end());
   const std::uint64_t now = history::now_ms();
-  const Tree_watch_diff diff =
+  const detail::Tree_watch_diff diff =
       tree_watch_reconcile(std::move(wanted), tree_watched_, tree_touch_stamps_,
                            now, kMaxTreeWatchDirs);
   for (const std::string &key : diff.evict) {
@@ -343,12 +343,12 @@ void App::sync_tree_watches() {
   }
 }
 
-App::Tree_watch_diff
+detail::Tree_watch_diff
 App::tree_watch_reconcile(std::vector<std::string> wanted,
                           const std::set<std::string> &registered,
                           const std::map<std::string, std::uint64_t> &stamps,
                           std::uint64_t now, std::size_t cap) {
-  Tree_watch_diff out;
+  detail::Tree_watch_diff out;
   // A dir not yet stamped (just expanded) ranks as touched now, so the
   // newest expansions win the cap; ties fall back to the traversal order,
   // which puts the root — and every ancestor — ahead of its descendants.
@@ -657,7 +657,7 @@ void App::start_file_new(bool directory) {
     prefill += std::filesystem::path::preferred_separator;
   const auto prefill_text = path_string(prefill);
 
-  Prompt prompt;
+  detail::Prompt prompt;
   prompt.title = directory ? "New directory: " : "New file: ";
   prompt.buffer = prefill_text.value_or(*base_text);
   prompt.caret = prompt.buffer.size();
@@ -685,7 +685,7 @@ void App::start_file_rename() {
     status_notice_ = "Cannot use this path";
     return;
   }
-  Prompt prompt;
+  detail::Prompt prompt;
   prompt.title = "Rename to: ";
   prompt.buffer = *name;
   prompt.caret = prompt.buffer.size();
@@ -732,7 +732,7 @@ void App::start_file_copy(bool move) {
     status_notice_ = "Cannot use this path";
     return;
   }
-  Prompt prompt;
+  detail::Prompt prompt;
   prompt.title = move ? "Move to: " : "Copy to: ";
   prompt.buffer = *source_text;
   prompt.caret = prompt.buffer.size();
@@ -791,7 +791,7 @@ bool App::start_save(const std::string &path, bool save_as) {
   const std::optional<std::uint64_t> token = tab().editor.save_point();
   document::Document_snapshot snapshot = tab().doc.snapshot();
 
-  auto job = std::make_unique<Save_job>();
+  auto job = std::make_unique<detail::Save_job>();
   job->owner = &tab(); // the completion routes back to this tab
   job->total = snapshot.byte_length;
   job->path = path;
@@ -801,7 +801,7 @@ bool App::start_save(const std::string &path, bool save_as) {
 
   // The worker touches only the immutable snapshot: no Document, no rope,
   // no Editor. The buffer stays editable while the write runs.
-  Save_job *raw = job.get();
+  detail::Save_job *raw = job.get();
   job->thread = std::jthread([raw, snap = std::move(snapshot),
                               path](std::stop_token stop) {
     constexpr std::size_t kChunk = 1024 * 1024;
@@ -848,7 +848,7 @@ bool App::start_save(const std::string &path, bool save_as) {
           }
           return {};
         });
-    Save_outcome outcome;
+    detail::Save_outcome outcome;
     if (written)
       outcome.blocks = blocks.finish();
     outcome.written = std::move(written);
@@ -862,7 +862,7 @@ bool App::start_save(const std::string &path, bool save_as) {
 void App::trim_heap() { platform::trim_heap(); }
 
 void App::debug_memory_dump(const char *when) const {
-  if (std::getenv("OTTER_DEBUG_MEM") == nullptr)
+  if (!debug_mem_)
     return;
   std::size_t rss_kb = 0;
   if (FILE *f = fopen("/proc/self/statm", "r")) {
@@ -935,7 +935,7 @@ void App::sample_completions() {
 bool App::service_save() {
   if (!save_)
     return false;
-  std::optional<Save_outcome> outcome;
+  std::optional<detail::Save_outcome> outcome;
   {
     std::lock_guard<std::mutex> lock(save_->mutex);
     if (!save_->outcome)
@@ -1192,7 +1192,7 @@ bool App::ensure_frame_target() {
   if (backend_ == nullptr || window_ == nullptr)
     return false;
   // A/B switch (benchmarks and bug reports): force the direct-to-window path.
-  if (std::getenv("OTTER_NO_FRAME_TARGET") != nullptr)
+  if (no_frame_target_)
     return false;
   // The app draws in WINDOW coordinates (update_geometry uses size()), so the
   // frame target must match that space exactly — an output-size target would
@@ -1341,7 +1341,7 @@ std::string App::workspace_root_string() const {
 void App::workspace_switch() {
   // The chooser starts at the current directory and never leaves the surface
   // on Enter: browsing is Enter, Ctrl-Enter commits the viewed directory.
-  open_browser(workspace_start(), Browser_mode::choose_workspace);
+  open_browser(workspace_start(), detail::Browser_mode::choose_workspace);
 }
 
 std::filesystem::path App::workspace_start() const {

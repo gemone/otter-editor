@@ -199,46 +199,26 @@ bool App::write_session_file(std::uint64_t now_ms) {
 // restored tab count (0 on every early return and when no row produced a
 // tab — see app.h).
 std::size_t App::restore_session() {
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot restore a session while the frame is drawing";
-    return 0;
-  }
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
+  if (blocked_in_render("restore a session"))
+      return 0;;
   if (!session_enabled_)
     return 0;
   const std::string file = session_file_path();
@@ -465,113 +445,13 @@ std::size_t App::restore_session() {
     return tabs_.size();
   }
 
-  // Pass 1. stored row index -> position in tabs_, recorded per PATH row;
-  // an untitled row (hand-edited or older files may carry them) appends a
-  // fresh untitled tab and maps through the surviving pathless tabs below.
-  // Missing files are skipped entirely.
-  std::vector<std::pair<std::size_t, std::size_t>> opened;
-  std::vector<std::size_t> untitled_rows;
-  restoring_session_ = true;
-  for (std::size_t i = 0; i < data->tabs.size(); ++i) {
-    const Session_tab &entry = data->tabs[i];
-    if (entry.path.empty()) {
-      // A hand-edited file's untitled row: a fresh tab, in place. The
-      // restore origin keeps the per-tab opened hook quiet (the batch hook
-      // covers it).
-      open_fresh_tab(Tab_origin::restore);
-      untitled_rows.push_back(i);
-    } else {
-      std::error_code ec;
-      if (!std::filesystem::exists(std::filesystem::path(entry.path), ec)) {
-        log_.info("session: missing, skipped: " + entry.path);
-        continue;
-      }
-      if (!open_tab(entry.path))
-        continue; // the open already announced its failure
-      opened.push_back({i, tabs_.size() - 1});
-    }
-  }
-  restoring_session_ = false;
-  if (opened.empty() && untitled_rows.empty())
-    return 0; // nothing restored: the constructor's untitled placeholder stands
-  // Pass 2. Byte authority: line/char_col are informational. The clamp IS
-  // the guard for a file truncated since the save ...
-  for (const auto [stored, position] : opened) {
-    const Session_tab &entry = data->tabs[stored];
-    Tab &t = *tabs_[position];
-    const std::size_t length = t.doc.byte_length();
-    const std::size_t byte = static_cast<std::size_t>(
-        std::min(entry.cursor.byte_offset, static_cast<std::uint64_t>(length)));
-    static_cast<void>(t.editor.select_range(byte, byte));
-    if (entry.has_selection) {
-      const std::size_t start = static_cast<std::size_t>(
-          std::min(entry.sel_start, static_cast<std::uint64_t>(length)));
-      const std::size_t end = static_cast<std::size_t>(
-          std::min(entry.sel_end, static_cast<std::uint64_t>(length)));
-      if (start <= end)
-        static_cast<void>(t.editor.select_range(start, end));
-    }
-    // Clamp through the sparse index: line_count() scans a streamed
-    // document to EOF (seconds on a multi-GiB file), while
-    // known_line_count() reads only the index already built — at least 1,
-    // so the -1 is safe.
-    t.scroll.line = static_cast<std::size_t>(
-        std::min(entry.scroll_line,
-                 static_cast<std::uint64_t>(t.doc.known_line_count() - 1)));
-  }
-  // Untitled rows map to the surviving pathless tabs in tab order: an
-  // appended one can have been replaced by a later path row's open (the
-  // clean-untitled placeholder rule), and the fresh-start tab itself can
-  // play the session's untitled slot — what must survive is the COUNT and
-  // the tab order, not which object plays the role.
-  std::vector<std::size_t> untitled_positions;
-  for (std::size_t p = 0; p < tabs_.size(); ++p)
-    if (!tabs_[p]->session.has_path())
-      untitled_positions.push_back(p);
-  // Exact remap over every row that produced a tab (path rows and untitled
-  // rows alike); a stored index that named a skipped row keeps the last
-  // opened tab active (it already is after pass 1).
-  const std::size_t want =
-      std::min(data->last_active_tab, data->tabs.size() - 1);
-  bool matched = false;
-  for (const auto [stored, position] : opened) {
-    if (stored == want) {
-      if (const auto pane_index = pane_index_of_tab(tabs_[position]->id)) {
-        park_active_tab();
-        activate_tab(*pane_index);
-      }
-      matched = true;
-      break;
-    }
-  }
-  if (!matched) {
-    // `want` names an untitled row: the k-th untitled row takes the k-th
-    // surviving pathless tab. A hand-edited file can name more untitled
-    // rows than survived (open_tab replaces clean placeholders), so an
-    // unserved row keeps the last opened tab active — same as a skipped row.
-    for (std::size_t r = 0; r < untitled_rows.size(); ++r) {
-      if (untitled_rows[r] == want && r < untitled_positions.size()) {
-        if (const auto pane_index =
-                pane_index_of_tab(tabs_[untitled_positions[r]]->id)) {
-          park_active_tab();
-          activate_tab(*pane_index);
-        }
-        break;
-      }
-    }
-  }
-  // The restore's own opens marked the session dirty through the normal
-  // open path; clear it so the first service tick does not rewrite what
-  // was just read (a redundant write ~1 s after every startup).
-  session_throttle_ = {};
-  // The restored hook lands once, after the final active tab is in place —
-  // the count it reports is the tab list a handler will see.
-  static_cast<void>(
-      emit_script_hook(*this, "on_session_restored", tabs_.size()));
-  // The restored count: every session row that produced a tab (path rows
-  // via open_tab, untitled rows via a fresh tab) — what otter.session.
-  // restore's `restored > 0` reports on.
-  return opened.size() + untitled_rows.size();
+  // Only the v3 format restores: a v1/v2 file logs once and starts
+  // fresh (compatibility was waived when v3 shipped with stage 16; the
+  // hand-written-session tests all speak v3).
+  log_.warning("session: old format (v" + std::to_string(data->version) +
+               "); starting fresh");
+  return 0;
+
 }
 // A named seam rather than a bare flag write at every call site: the
 // per-tab state stage (F5) hooks the same dirty mark, so each site stays

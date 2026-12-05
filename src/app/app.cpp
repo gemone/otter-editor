@@ -446,7 +446,7 @@ App::~App() {
 }
 
 int App::run() {
-  if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
+  if (debug_events_)
     fprintf(stderr, "[run] enter\n");
   if (sdl_startup_error_)
     return startup_failed(*sdl_startup_error_);
@@ -631,7 +631,7 @@ int App::run() {
       // SDL wakeup per undrained burst (Event_type::wakeup), so an idle
       // session with a live shell sleeps the full idle timeout.
       waiting = sdl::wait(wait_ms);
-      if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
+      if (debug_events_) {
         static auto last_report = std::chrono::steady_clock::now();
         static std::uint64_t loops = 0;
         static std::uint64_t idle = 0;
@@ -662,11 +662,11 @@ int App::run() {
       bool other_dirty = false;
       // file-dialog answers arrive here: async callback -> main loop
       if (const auto chosen = dialog_.poll()) {
-        if (dialog_intent_ == Dialog_intent::open)
+        if (dialog_intent_ == detail::Dialog_intent::open)
           load_file(*chosen);
-        else if (dialog_intent_ == Dialog_intent::save_as)
+        else if (dialog_intent_ == detail::Dialog_intent::save_as)
           save_file_as(*chosen);
-        dialog_intent_ = Dialog_intent::none;
+        dialog_intent_ = detail::Dialog_intent::none;
         dirty = true;
         other_dirty = true;
       }
@@ -795,7 +795,7 @@ int App::run() {
   debug_memory_dump("exit");
   flush_linear_history(); // the debounce must not drop the tail on quit
   save_session(); // ditto the session: quit's flush captures final state
-  if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr)
+  if (debug_events_)
     fprintf(stderr,
             "[run] exit quit_requested=%d save=%d pending=%d "
             "paste_active=%d queue=%zu\n",
@@ -910,7 +910,7 @@ bool App::idle_services() {
     }
   } else if (!paste_queue_.empty() && !tab().editor.has_pending_edit_job() &&
              !replace_all_active()) {
-    if (std::getenv("OTTER_DEBUG_EVENTS") != nullptr) {
+    if (debug_events_) {
       const auto &reg = tab().editor.unnamed_register();
       fprintf(stderr, "[replay] queue=%zu reg_parts=%zu linewise=%d\n",
               paste_queue_.size(), reg.parts.size(), (int)reg.linewise);
@@ -1072,7 +1072,7 @@ void App::handle_event(const sdl::Event &event) {
     // Raw user text, recorded even when the dispatcher later swallows it:
     // playback reproduces the same state, so the same text dies again.
     macro_record_text(event.text);
-    if (std::getenv("OTTER_DEBUG_INPUT") != nullptr)
+    if (debug_input_)
       fprintf(stderr, "[tevent] '%s' pending=%d swallow=%d composed=%d\n",
               event.text.c_str(), static_cast<int>(pending_keymap() != nullptr),
               static_cast<int>(swallow_next_text_),
@@ -1822,5 +1822,16 @@ Popup_origin popup_origin_at(Popup_anchor anchor, float win_w,
   return origin;
 }
 
+
+// True when `what` may not run because a frame is drawing: the render
+// loops hold raw pane/tab pointers, so render-phase Lua must not mutate
+// the pane set. Sets the status notice and returns true; callers return.
+bool App::blocked_in_render(const char *what) {
+  if (!render_phase_)
+    return false;
+  status_notice_ = std::string("Cannot ") + what +
+                   " while the frame is drawing";
+  return true;
+}
 
 } // namespace otter::app

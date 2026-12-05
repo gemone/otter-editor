@@ -237,46 +237,26 @@ App::Editor_pane *App::create_editor_pane(const std::string &id,
 }
 
 void App::split_editor_pane(ui::Split_direction direction, bool new_first) {
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot split panes while the frame is drawing";
-    return;
-  }
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
+  if (blocked_in_render("split panes"))
+      return;;
   Editor_pane *source = focused_editor_pane();
   if (source == nullptr)
     return;
@@ -355,10 +335,8 @@ void App::split_editor_pane(ui::Split_direction direction, bool new_first) {
 }
 
 void App::close_focused_editor_pane() {
-  if (render_phase_) {
-    status_notice_ = "Cannot close a pane while the frame is drawing";
-    return;
-  }
+  if (blocked_in_render("close a pane"))
+      return;;
   Editor_pane *pane = focused_editor_pane();
   if (pane == nullptr || editor_panes_.size() <= 1) {
     status_notice_ = "Cannot close the last editor pane";
@@ -518,46 +496,26 @@ void App::focus_next_editor_pane() {
 
 bool App::move_tab_to_pane(std::size_t index, std::string_view target_pane,
                            std::size_t at) {
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
-  if (render_phase_) {
-    status_notice_ = "Cannot move tabs while the frame is drawing";
-    return false;
-  }
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
+  if (blocked_in_render("move tabs"))
+      return false;;
   Editor_pane *src = focused_editor_pane();
   if (src == nullptr || index >= src->tabs.size())
     return false;
@@ -1643,10 +1601,8 @@ bool App::teardown_tab(std::uint64_t tab_id) {
   Tab *found = find_tab_by_id(tab_id);
   if (found == nullptr)
     return false;
-  if (render_phase_) {
-    status_notice_ = "Cannot close a tab while the frame is drawing";
-    return false;
-  }
+  if (blocked_in_render("close a tab"))
+      return false;;
   // The pane that owns this close: the focused one when it lists the tab,
   // otherwise the first pane that does (a card can answer after focus moved).
   Editor_pane *pane = nullptr;
@@ -2213,7 +2169,7 @@ void App::save_file() {
   }
   if (!tab().session.has_path()) {
     // nothing to save over yet: route through save-as
-    dialog_intent_ = Dialog_intent::save_as;
+    dialog_intent_ = detail::Dialog_intent::save_as;
     dialog_.show_save(*window_);
     return;
   }

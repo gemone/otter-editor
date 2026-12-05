@@ -449,7 +449,7 @@ void App::draw() {
   // Selection edge (ruling 4): an integer-only signature (no rope walks)
   // detects change between frames; a difference queues the mergeable
   // on_selection_change.
-  std::vector<Selection_sig> selection_sig;
+  std::vector<detail::Selection_sig> selection_sig;
   selection_sig.reserve(selections.size());
   for (const editor::Selection &sel : selections)
     selection_sig.push_back(
@@ -700,7 +700,7 @@ void App::draw() {
       // The gR confirm rides the references state; its surface name is the
       // mode's, not the state's.
       const bool rename_band =
-          references_band_ && references_band_->mode == Refs_band::Mode::rename;
+          references_band_ && references_band_->mode == detail::Refs_band::Mode::rename;
       segment(rename_band ? std::string_view{"RENAME"}
                           : std::string_view(active->display_name),
               kLineNoCurFg);

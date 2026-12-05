@@ -199,31 +199,6 @@ class App {
 public:
   // Implementation state aggregates live in app/app_state.h (split out
   // of this header); the aliases preserve every App:: spelling.
-  using Tree_watch_diff = detail::Tree_watch_diff;
-  using Search_nav_job = detail::Search_nav_job;
-  using Replace_all_job = detail::Replace_all_job;
-  using Lsp_stamp = detail::Lsp_stamp;
-  using Layout = detail::Layout;
-  using Save_outcome = detail::Save_outcome;
-  using Save_job = detail::Save_job;
-  using Pending_watch_event = detail::Pending_watch_event;
-  using Tree_pending_refresh = detail::Tree_pending_refresh;
-  using Dialog_intent = detail::Dialog_intent;
-  using Selection_sig = detail::Selection_sig;
-  using Mx = detail::Mx;
-  using Prompt = detail::Prompt;
-  using Popup = detail::Popup;
-  using Fuzzy_popup = detail::Fuzzy_popup;
-  using Browser_mode = detail::Browser_mode;
-  using Browser_popup = detail::Browser_popup;
-  using Lsp_completion_panel = detail::Lsp_completion_panel;
-  using Hover_panel = detail::Hover_panel;
-  using Signature_panel = detail::Signature_panel;
-  using Code_action_panel = detail::Code_action_panel;
-  using Pending_jump = detail::Pending_jump;
-  using Refs_band = detail::Refs_band;
-  using Refs_peek = detail::Refs_peek;
-  using Rename_txn = detail::Rename_txn;
   App();
   ~App();
 
@@ -418,7 +393,7 @@ public:
   // production calls it from the timer block, before the watcher poll.
   void sync_tree_watches();
 
-  static Tree_watch_diff
+  static detail::Tree_watch_diff
   tree_watch_reconcile(std::vector<std::string> wanted,
                        const std::set<std::string> &registered,
                        const std::map<std::string, std::uint64_t> &stamps,
@@ -606,9 +581,9 @@ public:
   // shows "Waiting for search...", and Esc cancels it.
   std::optional<std::string> pending_replace_all_;
 
-  Search_nav_job nav_job_;
+  detail::Search_nav_job nav_job_;
 
-  Replace_all_job replace_all_job_;
+  detail::Replace_all_job replace_all_job_;
   bool replace_all_active() const { return replace_all_job_.active; }
   // A document change marks the results STALE instead of re-scanning the
   // whole document: a burst of typing would otherwise restart the scan once
@@ -925,17 +900,17 @@ public:
 
   // The judge inputs of the active tab: its identity plus the exact bytes
   // (Document::revision()) the request was made on.
-  Lsp_stamp lsp_stamp() const;
+  detail::Lsp_stamp lsp_stamp() const;
   // The tab a stamp names, when it is alive AND still holds the exact bytes
   // (same Document::revision()) the request was made on; null otherwise. A
   // null here drops the response.
-  Tab *lsp_stamp_tab(const Lsp_stamp &s) const;
+  Tab *lsp_stamp_tab(const detail::Lsp_stamp &s) const;
   // Route a parsed feature response to its requesting tab: the active tab
   // lands it through the shared body (run_lsp_landing), a background tab
   // latches it for switch-in promotion. The latch's revision field is
   // stamped here from the response's own judge inputs. Public so the
   // landing judge/latch unit tests can inject responses without a server.
-  void land_lsp_response(Tab::Lsp_latch latch, const Lsp_stamp &stamp);
+  void land_lsp_response(Tab::Lsp_latch latch, const detail::Lsp_stamp &stamp);
   // The references band's actions (public like the landing seam above: the
   // band's unit tests drive the list without a window; the key layer is
   // covered by the binding rows).
@@ -1616,7 +1591,7 @@ private:
                    std::size_t length);
   void clear_preedit();
 
-  Layout layout_;
+  detail::Layout layout_;
   // Set when panel visibility changes mid-frame (after update_geometry ran);
   // the run loop recomputes the rects before the next draw so a toggle never
   // paints one frame of stale geometry.
@@ -1648,10 +1623,10 @@ private:
   // App-owned trailing debounce (path key -> last event + due time).
   std::unique_ptr<file::File_watcher> watcher_;
 
-  std::map<std::string, Pending_watch_event> pending_watch_;
+  std::map<std::string, detail::Pending_watch_event> pending_watch_;
 
   static constexpr std::size_t kMaxTreeWatchDirs = 64;
-  std::map<std::string, Tree_pending_refresh> tree_pending_;
+  std::map<std::string, detail::Tree_pending_refresh> tree_pending_;
   std::set<std::string> tree_watched_;
   std::map<std::string, std::uint64_t> tree_touch_stamps_;
   // Last Tree::generation the reconcile saw: the gate that keeps the
@@ -1673,7 +1648,7 @@ private:
   // old mapping is gone (load/close).
   std::string deferred_unlink_;
   // In-flight background save (null when idle); quit waits for it.
-  std::unique_ptr<Save_job> save_;
+  std::unique_ptr<detail::Save_job> save_;
   bool quit_after_save_ = false;
   // quit_forget arrived while saving: discard after the anchor lands (the
   // discard must move the journal to the snapshot seq, not the old base).
@@ -1683,7 +1658,7 @@ private:
   bool quit_forget_pending_ = false;
   sdl::File_dialog dialog_;
 
-  Dialog_intent dialog_intent_ = Dialog_intent::none;
+  detail::Dialog_intent dialog_intent_ = detail::Dialog_intent::none;
   // Title text tracks the modified flag's EDGES (SDL_SetWindowTitle on
   // every frame can flicker); true here means "title shows the dot".
   bool title_dirty_ = false;
@@ -1723,7 +1698,7 @@ private:
   std::pair<std::size_t, std::size_t> last_visible_range_{
       static_cast<std::size_t>(-1), static_cast<std::size_t>(-1)};
 
-  std::vector<Selection_sig> last_selection_sig_;
+  std::vector<detail::Selection_sig> last_selection_sig_;
   // Byte under the last pointer gesture. Mouse bindings are keymap
   // entries (<mouse-left>, ctrl-<mouse-left>, <mouse-drag>, ...) whose
   // commands read this instead of taking an argument.
@@ -1793,7 +1768,7 @@ private:
   std::uint32_t which_key_delay_ms_ = 300;
   bool which_key_visible_ = false;
   bool quit_requested_ = false;
-  Mx mx_;
+  detail::Mx mx_;
   // wheel pager command ids, resolved at setup (get() re-checks liveness)
   command::CommandId mx_pager_[2] = {0, 0};
   void draw_mx_panel(float line_h);
@@ -1805,8 +1780,8 @@ private:
   Mx_filter mx_filter_;
   void mx_refilter();
 
-  std::optional<Prompt> prompt_;
-  std::deque<Popup> popups_;
+  std::optional<detail::Prompt> prompt_;
+  std::deque<detail::Popup> popups_;
   // otter.message.configure({popup_position=...}); message cards share it.
   Popup_anchor popup_anchor_ = Popup_anchor::top_right;
   // The non-modal card's own focus layer: its keys win while the card is the
@@ -1824,13 +1799,13 @@ private:
   // state's on_exit does not decline the next queued popup by mistake.
   bool popup_dismissing_ = false;
 
-  std::optional<Fuzzy_popup> fuzzy_;
+  std::optional<detail::Fuzzy_popup> fuzzy_;
   // The index model. Declared next to file_tree_ so the destructor can stop
   // its worker alongside the other background jobs.
   file::Fuzzy_finder fuzzy_finder_;
 
-  std::optional<Browser_popup> browser_;
-  void open_browser(const std::filesystem::path &dir, Browser_mode mode);
+  std::optional<detail::Browser_popup> browser_;
+  void open_browser(const std::filesystem::path &dir, detail::Browser_mode mode);
   void browser_refilter();
   void browser_enter();
   void browser_up();
@@ -1846,29 +1821,29 @@ private:
   // The full-width band above the status bar: query line + up to 10 rows.
   void draw_fuzzy(float line_h);
 
-  void open_prompt(Prompt prompt);
+  void open_prompt(detail::Prompt prompt);
   // Queue a popup. A modal one switches to the "popup" state when it becomes
   // the live front; a non-modal one never touches the keyboard. The other
   // redirect surfaces are superseded the same way open_prompt supersedes
   // them, but an already-live popup is NOT: a new popup waits behind it (at
   // most one popup is live). A non-modal front keeps the slot even when a
   // modal is queued behind it.
-  void open_popup(Popup popup);
+  void open_popup(detail::Popup popup);
   // Build a card's shared chrome (title/body/severity/modal).
-  Popup make_card(std::string title, std::string body, Severity severity,
+  detail::Popup make_card(std::string title, std::string body, Severity severity,
                   bool modal);
   // Move the live (front) popup out of the queue and, if it owns the "popup"
   // state, leave that state BEFORE its callback runs.
-  Popup take_front_popup();
+  detail::Popup take_front_popup();
   // Decline the live popup and drop it (used by the state's on_exit: the
   // registry has already left "popup").
   void dismiss_top_popup();
   // Run one action of an outgoing card: a Lua ref resolves through the
   // engine (a stale ref is never called), else the C++ callback runs. Shared
   // by popup_run_action and popup_dismiss so exactly-once still holds.
-  void run_action(const Popup &outgoing, std::size_t index);
+  void run_action(const detail::Popup &outgoing, std::size_t index);
   // The clamped highlighted row of `card` (0 for a card without actions).
-  static std::size_t selected_action(const Popup &card);
+  static std::size_t selected_action(const detail::Popup &card);
   // The context menu's press contract (both buttons route through here):
   // true when a live dismiss_on_press_away card consumed the press — a
   // press on one of its rows runs the row, every other press dismisses the
@@ -1884,7 +1859,7 @@ private:
   // ActionRegistry rows when the card leaves the deque, whatever closed it
   // (run, dismiss, prune). Non-menu cards keep their rows (a message card's
   // rows survive to be re-run).
-  void erase_menu_rows(const Popup &card);
+  void erase_menu_rows(const detail::Popup &card);
   // Decline and drop every queued popup (a different redirect surface is
   // taking the keyboard). Each no callback runs once.
   void discard_popups();
@@ -2121,6 +2096,17 @@ private:
   // Closes funnel through close_focused_editor_pane/teardown_tab, which
   // refuse while this latch is set.
   bool render_phase_ = false;
+  // True when `what` may not run because a frame is drawing: the render
+  // loops hold raw pane/tab pointers, so render-phase Lua must not mutate
+  // the pane set. Sets the status notice ("Cannot <what> while the frame
+  // is drawing") and returns true; callers just return.
+  bool blocked_in_render(const char *what);
+  // Env debug switches, read once at construction (the hot dispatch paths
+  // must not pay a getenv per call).
+  bool debug_events_ = false;
+  bool debug_input_ = false;
+  bool debug_mem_ = false;
+  bool no_frame_target_ = false;
   void sync_viewport_group();
   void after_view_scroll() {
     if (viewport_sync_)
@@ -2222,11 +2208,11 @@ private:
   // resolve through it.
   std::string builtin_base_;
 
-  std::optional<Lsp_completion_panel> completion_panel_;
+  std::optional<detail::Lsp_completion_panel> completion_panel_;
 
-  std::optional<Hover_panel> hover_panel_;
-  std::optional<Signature_panel> signature_panel_;
-  std::optional<Code_action_panel> code_action_panel_;
+  std::optional<detail::Hover_panel> hover_panel_;
+  std::optional<detail::Signature_panel> signature_panel_;
+  std::optional<detail::Code_action_panel> code_action_panel_;
   std::uint64_t completion_request_ = 0;
   std::uint64_t hover_request_ = 0;
   std::uint64_t references_request_ = 0;
@@ -2256,11 +2242,11 @@ private:
   float hover_x_ = 0.0f;
   float hover_y_ = 0.0f;
 
-  std::optional<Pending_jump> pending_jump_;
+  std::optional<detail::Pending_jump> pending_jump_;
 
-  std::optional<Refs_band> references_band_;
+  std::optional<detail::Refs_band> references_band_;
 
-  std::optional<Refs_peek> references_peek_;
+  std::optional<detail::Refs_peek> references_peek_;
   void refresh_references_peek();
   void draw_references_peek(float line_h);
   // Navigation history is the only timeline (back/forward); recent files
@@ -2404,13 +2390,13 @@ private:
   void rename_cancel();
   // Builds the band storage and enters the references state (superseding
   // any other open surface). Shared by the grr fill and the gR confirm.
-  void enter_references_band(Refs_band band);
+  void enter_references_band(detail::Refs_band band);
 
   // Rename records stack LIFO: only the newest may be consumed, and only
   // from the side it describes, so two renames in a row still undo in
   // order. Beyond the cap the oldest record is dropped (its open-tab parts
   // remain undoable one tab at a time through their own journals).
-  std::deque<Rename_txn> rename_txns_;
+  std::deque<detail::Rename_txn> rename_txns_;
   // Returns true when the txn handled the undo (forward=false) or redo
   // (forward=true) in full; false leaves the command to the tab history.
   bool consume_rename_txn(bool forward);

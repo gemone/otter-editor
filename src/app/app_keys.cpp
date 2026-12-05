@@ -825,7 +825,7 @@ void App::setup_keymap() {
   add_command("save_session", "Save the session file now", "file",
               [this] { save_session(); });
   add_command("save_file_as", "Save to a chosen path", "file", [this] {
-    dialog_intent_ = Dialog_intent::save_as;
+    dialog_intent_ = detail::Dialog_intent::save_as;
     dialog_.show_save(*window_);
   });
   // C-x C-f opens a file from the workspace ("current directory"), C-x C-d
@@ -836,15 +836,15 @@ void App::setup_keymap() {
   // keeps using it.
   add_command(
       "open_file", "Open a file starting from the workspace", "file",
-      [this] { open_browser(workspace_start(), Browser_mode::open_file); });
+      [this] { open_browser(workspace_start(), detail::Browser_mode::open_file); });
   add_command("open_directory", "Open the current directory", "file", [this] {
-    open_browser(workspace_start(), Browser_mode::open_directory);
+    open_browser(workspace_start(), detail::Browser_mode::open_directory);
   });
   add_command("workspace_switch", "Switch the workspace to another directory",
               "file", [this] { workspace_switch(); });
   add_command("open_file_dialog", "Open a file (system dialog)", "file",
               [this] {
-                dialog_intent_ = Dialog_intent::open;
+                dialog_intent_ = detail::Dialog_intent::open;
                 dialog_.show_open(*window_);
               });
 
@@ -1046,14 +1046,14 @@ void App::setup_keymap() {
               [this] { switch_state_back(); });
 
   // -- prompt / popup dialog commands ----------------------------------------
-  // Prompt editing mirrors the M-x caret math (UTF-8 aware, byte offsets).
+  // detail::Prompt editing mirrors the M-x caret math (UTF-8 aware, byte offsets).
   // Every command guards on prompt_: an overridden binding may fire late.
   add_command("prompt_backspace",
-              "Prompt: erase the character before the caret", "app",
+              "detail::Prompt: erase the character before the caret", "app",
               [this, mx_cont] {
                 if (!prompt_ || prompt_->caret == 0)
                   return;
-                Prompt &p = *prompt_;
+                detail::Prompt &p = *prompt_;
                 std::size_t b = p.caret;
                 while (b > 0 && mx_cont(p.buffer[b - 1]))
                   --b;
@@ -1063,55 +1063,55 @@ void App::setup_keymap() {
                 p.caret = b;
                 notify_prompt_change();
               });
-  add_command("prompt_delete", "Prompt: erase the character at the caret",
+  add_command("prompt_delete", "detail::Prompt: erase the character at the caret",
               "app", [this, mx_cont] {
                 if (!prompt_ || prompt_->caret >= prompt_->buffer.size())
                   return;
-                Prompt &p = *prompt_;
+                detail::Prompt &p = *prompt_;
                 std::size_t e = p.caret + 1;
                 while (e < p.buffer.size() && mx_cont(p.buffer[e]))
                   ++e;
                 p.buffer.erase(p.caret, e - p.caret);
                 notify_prompt_change();
               });
-  add_command("prompt_left", "Prompt: move the caret left", "app",
+  add_command("prompt_left", "detail::Prompt: move the caret left", "app",
               [this, mx_cont] {
                 if (!prompt_ || prompt_->caret == 0)
                   return;
-                Prompt &p = *prompt_;
+                detail::Prompt &p = *prompt_;
                 --p.caret;
                 while (p.caret > 0 && mx_cont(p.buffer[p.caret]))
                   --p.caret;
               });
-  add_command("prompt_right", "Prompt: move the caret right", "app",
+  add_command("prompt_right", "detail::Prompt: move the caret right", "app",
               [this, mx_cont] {
                 if (!prompt_ || prompt_->caret >= prompt_->buffer.size())
                   return;
-                Prompt &p = *prompt_;
+                detail::Prompt &p = *prompt_;
                 ++p.caret;
                 while (p.caret < p.buffer.size() && mx_cont(p.buffer[p.caret]))
                   ++p.caret;
               });
-  add_command("prompt_home", "Prompt: caret to start", "app", [this] {
+  add_command("prompt_home", "detail::Prompt: caret to start", "app", [this] {
     if (prompt_)
       prompt_->caret = 0;
   });
-  add_command("prompt_end", "Prompt: caret to end", "app", [this] {
+  add_command("prompt_end", "detail::Prompt: caret to end", "app", [this] {
     if (prompt_)
       prompt_->caret = prompt_->buffer.size();
   });
-  add_command("prompt_kill_to_end", "Prompt: erase from the caret to the end",
+  add_command("prompt_kill_to_end", "detail::Prompt: erase from the caret to the end",
               "app", [this] {
                 if (prompt_) {
                   prompt_->buffer.erase(prompt_->caret);
                   notify_prompt_change();
                 }
               });
-  add_command("prompt_history_prev", "Prompt: recall the previous entry", "app",
+  add_command("prompt_history_prev", "detail::Prompt: recall the previous entry", "app",
               [this] {
                 if (!prompt_ || prompt_->history.empty())
                   return;
-                Prompt &p = *prompt_;
+                detail::Prompt &p = *prompt_;
                 if (p.history_index == 0)
                   p.draft = p.buffer;
                 if (p.history_index < p.history.size())
@@ -1123,37 +1123,37 @@ void App::setup_keymap() {
                 notify_prompt_change();
               });
   add_command(
-      "prompt_history_next", "Prompt: recall the next entry", "app", [this] {
+      "prompt_history_next", "detail::Prompt: recall the next entry", "app", [this] {
         if (!prompt_ || prompt_->history_index == 0)
           return;
-        Prompt &p = *prompt_;
+        detail::Prompt &p = *prompt_;
         --p.history_index;
         p.buffer =
             p.history_index == 0 ? p.draft : p.history[p.history_index - 1];
         p.caret = p.buffer.size();
         notify_prompt_change();
       });
-  add_command("prompt_submit", "Prompt: submit the edited text", "app", [this] {
+  add_command("prompt_submit", "detail::Prompt: submit the edited text", "app", [this] {
     if (!prompt_)
       return;
     // Move the data out FIRST: the state's on_exit must not route a cancel
     // for a dialog that is successfully submitting.
-    Prompt submitted = std::move(*prompt_);
+    detail::Prompt submitted = std::move(*prompt_);
     prompt_.reset();
     switch_state_back();
     if (submitted.submit)
       submitted.submit(submitted.buffer);
   });
-  add_command("prompt_cancel", "Prompt: dismiss without submitting", "app",
+  add_command("prompt_cancel", "detail::Prompt: dismiss without submitting", "app",
               [this] { switch_state_back(); });
   // The popup commands route through popup_dismiss, which moves the live
   // popup out BEFORE leaving the state, so the state's on_exit (Esc/C-g and
   // any other exit) only runs the decline callback exactly once.
-  add_command("popup_yes", "Popup: accept", "app",
+  add_command("popup_yes", "detail::Popup: accept", "app",
               [this] { popup_dismiss(true); });
-  add_command("popup_no", "Popup: decline", "app",
+  add_command("popup_no", "detail::Popup: decline", "app",
               [this] { popup_dismiss(false); });
-  add_command("popup_accept", "Popup: choose the default answer", "app",
+  add_command("popup_accept", "detail::Popup: choose the default answer", "app",
               [this] {
                 // Enter takes the visible default ([Y/n] accepts, [y/N]
                 // declines), so a destructive default still needs y. On an
@@ -1165,14 +1165,14 @@ void App::setup_keymap() {
   // a no-op (popup_run_action leaves the card live).
   for (std::size_t slot = 0; slot < kPopupActionSlots; ++slot) {
     const std::string n = std::to_string(slot + 1);
-    add_command("popup_action_" + n, "Popup: choose action " + n, "app",
+    add_command("popup_action_" + n, "detail::Popup: choose action " + n, "app",
                 [this, slot] { popup_run_action(slot); });
   }
   // Selection navigation: a card with at most one action has nothing to
   // move; otherwise the highlight wraps so up/down never wedge.
-  add_command("popup_action_next", "Popup: select the next action", "app",
+  add_command("popup_action_next", "detail::Popup: select the next action", "app",
               [this] { move_action_selection(+1); });
-  add_command("popup_action_prev", "Popup: select the previous action", "app",
+  add_command("popup_action_prev", "detail::Popup: select the previous action", "app",
               [this] { move_action_selection(-1); });
   // The history card is a read-only view: one non-modal popup, no key
   // binding of its own (M-x only), so it never competes for the keyboard.
@@ -1219,7 +1219,7 @@ void App::setup_keymap() {
       return;
     // Left the state without submitting (Esc, C-g, a focus click): route the
     // cancel callback once and drop the data.
-    Prompt open = std::move(*prompt_);
+    detail::Prompt open = std::move(*prompt_);
     prompt_.reset();
     if (open.cancel)
       open.cancel();
@@ -1280,7 +1280,7 @@ void App::setup_keymap() {
               "fuzzy", [this, mx_cont] {
                 if (!fuzzy_ || fuzzy_->caret == 0)
                   return;
-                Fuzzy_popup &p = *fuzzy_;
+                detail::Fuzzy_popup &p = *fuzzy_;
                 std::size_t b = p.caret;
                 while (b > 0 && mx_cont(p.query[b - 1]))
                   --b;
@@ -1294,7 +1294,7 @@ void App::setup_keymap() {
               "fuzzy", [this, mx_cont] {
                 if (!fuzzy_ || fuzzy_->caret >= fuzzy_->query.size())
                   return;
-                Fuzzy_popup &p = *fuzzy_;
+                detail::Fuzzy_popup &p = *fuzzy_;
                 std::size_t e = p.caret + 1;
                 while (e < p.query.size() && mx_cont(p.query[e]))
                   ++e;
@@ -1305,7 +1305,7 @@ void App::setup_keymap() {
               [this, mx_cont] {
                 if (!fuzzy_ || fuzzy_->caret == 0)
                   return;
-                Fuzzy_popup &p = *fuzzy_;
+                detail::Fuzzy_popup &p = *fuzzy_;
                 --p.caret;
                 while (p.caret > 0 && mx_cont(p.query[p.caret]))
                   --p.caret;
@@ -1314,7 +1314,7 @@ void App::setup_keymap() {
               [this, mx_cont] {
                 if (!fuzzy_ || fuzzy_->caret >= fuzzy_->query.size())
                   return;
-                Fuzzy_popup &p = *fuzzy_;
+                detail::Fuzzy_popup &p = *fuzzy_;
                 ++p.caret;
                 while (p.caret < p.query.size() && mx_cont(p.query[p.caret]))
                   ++p.caret;
@@ -1647,7 +1647,7 @@ bool is_paste_live_command(std::string_view name) {
 }
 
 void App::execute(command::CommandId id) {
-  if (std::getenv("OTTER_DEBUG_INPUT") != nullptr) {
+  if (debug_input_) {
     const command::Command *dbg = commands_.get(id);
     fprintf(stderr, "[cmd] %s\n", dbg != nullptr ? dbg->name.c_str() : "?");
   }
@@ -1771,7 +1771,7 @@ bool App::feed_layer(const key::Key &k, keymap::Keymap &layer,
 }
 
 void App::handle_text_input(const std::string &text) {
-  if (std::getenv("OTTER_DEBUG_INPUT") != nullptr) {
+  if (debug_input_) {
     const auto *dbg_state = states_.active();
     fprintf(stderr, "[text] '%s' policy=%d\n", text.c_str(),
             dbg_state != nullptr
@@ -1857,7 +1857,7 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     }
     return;
   }
-  if (std::getenv("OTTER_DEBUG_INPUT") != nullptr) {
+  if (debug_input_) {
     const auto *dbg_state = states_.active();
     fprintf(stderr, "[key] code=%d mods=%d pending=%d policy=%d swallow=%d\n",
             static_cast<int>(k.code), static_cast<int>(k.mods),

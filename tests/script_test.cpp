@@ -4596,8 +4596,12 @@ TEST_CASE("a tabbar.render handler cannot close a tab mid-frame") {
   REQUIRE(app.run() == 0);
   app.pump_frame_for_test(); // the strip renders; the slot fires; refused
   CHECK(app.tab_count() == 2);
-  CHECK(view["CLOSES"] == 1); // the handler did run (the close was refused)
-  app.pump_frame_for_test();  // second frame: no repeat close attempt
+  // Materialize the sol proxy first: streaming a table_proxy through the
+  // CHECK macro is ambiguous under MSVC (an error_code overload enters the
+  // set) and breaks the Windows compile.
+  const int closes = view["CLOSES"];
+  CHECK(closes == 1); // the handler did run (the close was refused)
+  app.pump_frame_for_test(); // second frame: no repeat close attempt
   CHECK(app.tab_count() == 2);
 }
 

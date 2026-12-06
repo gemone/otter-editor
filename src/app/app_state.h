@@ -383,9 +383,11 @@ struct Popup {
 // supersedes an open prompt or modal popup (and vice versa), so only one
 // redirect surface ever owns the keyboard.
 struct Fuzzy_popup {
-  Line_edit query;
-  std::vector<file::Fuzzy_match> results;
-  std::size_t selected = 0;
+  // The list rides the generic picker container (query + rows + selection);
+  // the matches parallel the rows by index (the accept hook reads the row,
+  // the container fires it after the popup state exits).
+  List_panel panel;
+  std::vector<file::Fuzzy_match> matches;
   std::filesystem::path root;   // root the results belong to
   std::uint64_t index_seen = 0; // index_ready() at the last refilter
   // The state active before the finder opened ("" = none). Accept exits to
@@ -410,9 +412,11 @@ enum class Browser_mode : std::uint8_t {
 struct Browser_popup {
   file::Browser model;
   std::vector<const file::Browser_entry *> visible;
-  std::size_t selected = 0;
-  Line_edit filter;
-  std::string return_state;
+  // The list rides the generic picker container (query + rows + selection);
+  // `visible` parallels the rows by index. Enter stays bespoke (a directory
+  // navigates in place, a file opens and exits) -- only the list mechanics
+  // are the container's.
+  List_panel panel;
   Browser_mode mode = Browser_mode::open_file;
 };
 

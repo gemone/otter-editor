@@ -727,7 +727,7 @@ float App::band_height() const {
   // popup owns its own card, so neither reserves a band: the editor keeps
   // its height while they are up.
   if (fuzzy_) {
-    const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
+    const std::size_t rows = std::min(fuzzy_->panel.rows.size(), std::size_t{10});
     const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
     return static_cast<float>(band_rows) * line_h + 10.0f;
   }
@@ -802,7 +802,21 @@ void App::open_fuzzy() {
   supersede_redirects();
   detail::Fuzzy_popup popup;
   popup.root = root;
+  // The list rides the generic container: refill = the finder's scored
+  // search, accept = open + the captured unwind (below). The exit target
+  // lives on the App so it survives the panel state's exit.
+  fuzzy_return_state_ = states_.previous_mode();
+  fuzzy_open_root_ = root;
   fuzzy_ = std::move(popup);
+  fuzzy_->panel.refill = [this](detail::List_panel &p) {
+    if (fuzzy_)
+      fuzzy_refilter();
+    p.selected = 0;
+  };
+  fuzzy_->panel.accept = [this](const detail::List_panel::Row &row) {
+    fuzzy_accept_selected(row.label);
+    return true;
+  };
   // Rebuild when the root changed, no index exists yet, or a published index
   // is empty (an empty tree that later gains files must not stay stale until
   // restart). A rebuild while the popup is open is safe: the finder publishes
@@ -828,19 +842,28 @@ void App::fuzzy_refilter() {
   // search() copies the published snapshot under its own mutex and scores
   // outside it, so this stays synchronous and never blocks a rebuild. The
   // popup renders plain paths, so it skips the offset pass.
-  fuzzy_->results = fuzzy_finder_.search(fuzzy_->query.buffer, 50, false);
-  fuzzy_->selected = 0;
+  fuzzy_->matches =
+      fuzzy_finder_.search(fuzzy_->panel.query.buffer, 50, false);
+  fuzzy_->panel.rows.clear();
+  fuzzy_->panel.rows.reserve(fuzzy_->matches.size());
+  for (std::size_t i = 0; i < fuzzy_->matches.size(); ++i) {
+    const std::string &path = fuzzy_->matches[i].path;
+    fuzzy_->panel.rows.push_back({i, path,
+                                  backend_ != nullptr
+                                      ? backend_->measure_text(path)
+                                      : 0.0f});
+  }
 }
 
-void App::fuzzy_accept_selected() {
-  if (!fuzzy_ || fuzzy_->selected >= fuzzy_->results.size())
-    return;
+// The container's accept hook (fires after the popup state exits, with
+// only the row): the label is the root-relative path; the root and the
+// unwind target were captured at open on the App. A refused open (a dirty
+// buffer, an unreadable path) has closed the finder -- its own notice
+// explains why -- and the exit unwinds to the state captured at open.
+void App::fuzzy_accept_selected(const std::string &relative) {
   const std::filesystem::path absolute =
-      fuzzy_->root /
-      std::filesystem::path(fuzzy_->results[fuzzy_->selected].path);
-  // Capture the exit target and path BEFORE load_file: its mode/open hooks may
-  // switch states, and the fuzzy state's on_exit clears fuzzy_ on the way out.
-  const std::string return_to = fuzzy_->return_state;
+      fuzzy_open_root_ / std::filesystem::path(relative);
+  const std::string return_to = fuzzy_return_state_;
   std::string narrow;
   try {
     narrow = absolute.string();
@@ -848,15 +871,8 @@ void App::fuzzy_accept_selected() {
     show_status_notice("Cannot open: unrepresentable path");
     return;
   }
-  // The existing load_file guard applies verbatim: dirty/saving/unreadable
-  // buffers refuse and leave their own notice, and the popup stays open so
-  // the user can pick another path.
   if (!load_file(narrow))
     return;
-  // Mirror mx_confirm's exit rule: leave the finder deterministically. Only
-  // unwind when it still owns the keyboard (a hook may already have moved to
-  // another state), and go to the state captured at open — switch_back()'s
-  // target could now be this emptied "fuzzy" surface.
   fuzzy_.reset();
   if (states_.active_name() == "fuzzy") {
     if (return_to.empty()) {
@@ -878,7 +894,7 @@ void App::draw_fuzzy(float line_h) {
   // One query line plus up to ten result rows, in the same full-width band
   // above the status bar. With no results the "indexing.../no matches" line
   // still needs a row of its own.
-  const std::size_t rows = std::min(fuzzy_->results.size(), std::size_t{10});
+  const std::size_t rows = std::min(fuzzy_->panel.rows.size(), std::size_t{10});
   const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
 
@@ -896,7 +912,7 @@ void App::draw_fuzzy(float line_h) {
   const std::string label =
       fit_status_text(*backend_, "Find in " + root_label + ": ", win_w * 0.5f);
   const float text_y = y + 5.0f;
-  draw_edit_line(kMargin, text_y, line_h, label, fuzzy_->query.buffer, fuzzy_->query.caret);
+  draw_edit_line(kMargin, text_y, line_h, label, fuzzy_->panel.query.buffer, fuzzy_->panel.query.caret);
 
   if (rows == 0) {
     // Distinguish a scan still running from a finished, empty answer.
@@ -906,7 +922,7 @@ void App::draw_fuzzy(float line_h) {
     return;
   }
   // Keep the selection inside the visible window (the list_view reveal rule).
-  const std::size_t selected = fuzzy_->selected;
+  const std::size_t selected = fuzzy_->panel.selected;
   const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
   for (std::size_t i = 0; i < rows; ++i) {
     const std::size_t index = first_row + i;
@@ -914,13 +930,13 @@ void App::draw_fuzzy(float line_h) {
     if (index == selected)
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
     backend_->draw_text(kMargin, row_y,
-                        fit_status_text(*backend_, fuzzy_->results[index].path,
+                        fit_status_text(*backend_, fuzzy_->panel.rows[index].label,
                                         win_w - 2.0f * kMargin),
                         index == selected ? kLineNoCurFg : kStatusFg);
   }
-  if (fuzzy_->results.size() > rows) {
+  if (fuzzy_->panel.rows.size() > rows) {
     const std::string more =
-        "+" + std::to_string(fuzzy_->results.size() - rows) + " more";
+        "+" + std::to_string(fuzzy_->panel.rows.size() - rows) + " more";
     const float more_w = backend_->measure_text(more);
     backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
   }
@@ -940,14 +956,15 @@ void App::open_browser(const std::filesystem::path &dir, detail::Browser_mode mo
   if (!enter_redirect("browser"))
     browser_.reset();
   else
-    browser_->return_state = states_.previous_mode();
+    browser_return_state_ = states_.previous_mode();
 }
 
 void App::browser_refilter() {
   if (!browser_)
     return;
   browser_->visible.clear();
-  const bool filtering = !browser_->filter.buffer.empty();
+  browser_->panel.rows.clear();
+  const bool filtering = !browser_->panel.query.buffer.empty();
   const bool dirs_only = browser_->mode != detail::Browser_mode::open_file;
   std::vector<Browser_hit> hits;
   std::vector<const file::Browser_entry *> parents;
@@ -969,7 +986,7 @@ void App::browser_refilter() {
       continue;
     int score = 0;
     if (filtering &&
-        !file::score_name(entry.name, browser_->filter.buffer, nullptr, &score))
+        !file::score_name(entry.name, browser_->panel.query.buffer, nullptr, &score))
       continue;
     hits.push_back({&entry, score});
   }
@@ -986,24 +1003,32 @@ void App::browser_refilter() {
     browser_->visible.push_back(hit.entry);
   browser_->visible.insert(browser_->visible.end(), parents.begin(),
                            parents.end());
+  // The rows mirror `visible` by index: id = the visible slot, label = the
+  // entry name, width measured once here.
+  browser_->panel.rows.reserve(browser_->visible.size());
+  for (std::size_t i = 0; i < browser_->visible.size(); ++i) {
+    const std::string &name = browser_->visible[i]->name;
+    browser_->panel.rows.push_back(
+        {i, name,
+         backend_ != nullptr ? backend_->measure_text(name) : 0.0f});
+  }
   // Any filter change re-anchors the selection on the first match; the typed
   // character is the intent, not where the selection happened to be.
-  browser_->selected = 0;
+  browser_->panel.selected = 0;
 }
 
 void App::browser_enter() {
-  if (!browser_ || browser_->visible.empty() ||
-      browser_->selected >= browser_->visible.size())
+  if (!browser_ || browser_->panel.selected >= browser_->visible.size())
     return;
-  const file::Browser_entry entry = *browser_->visible[browser_->selected];
+  const file::Browser_entry entry = *browser_->visible[browser_->panel.selected];
   if (entry.is_dir) {
     if (!browser_->model.set_dir(entry.path)) {
       show_status_notice("Cannot open " +
                          path_string(entry.path).value_or(entry.name));
       return;
     }
-    browser_->filter.buffer.clear();
-    browser_->filter.caret = 0;
+    browser_->panel.query.buffer.clear();
+    browser_->panel.query.caret = 0;
     browser_refilter();
     return;
   }
@@ -1016,7 +1041,7 @@ void App::browser_enter() {
   // switch states, and the browser state's on_exit clears browser_ on the way
   // out. The popup stays open when the load is refused (dirty/saving/IO), so
   // the user can pick another path.
-  const std::string return_to = browser_->return_state;
+  const std::string return_to = browser_return_state_;
   const std::optional<std::string> narrow = path_string(entry.path);
   if (!narrow) {
     show_status_notice("Cannot open: unrepresentable path");
@@ -1044,7 +1069,7 @@ void App::browser_choose() {
   // The directory being VIEWED becomes the workspace: browsing is Enter, the
   // explicit "use this one" is Ctrl-Enter.
   const std::filesystem::path dir = browser_->model.dir();
-  const std::string return_to = browser_->return_state;
+  const std::string return_to = browser_return_state_;
   browser_.reset();
   if (states_.active_name() == "browser") {
     if (return_to.empty()) {
@@ -1076,21 +1101,21 @@ void App::browser_up() {
     show_status_notice("Already at the filesystem root");
     return;
   }
-  browser_->filter.buffer.clear();
-  browser_->filter.caret = 0;
+  browser_->panel.query.buffer.clear();
+  browser_->panel.query.caret = 0;
   browser_refilter();
 }
 
 void App::browser_backspace() {
   if (!browser_)
     return;
-  if (browser_->filter.buffer.empty()) {
+  if (browser_->panel.query.buffer.empty()) {
     // Nothing to erase: Backspace is the "climb out" key, so an empty
     // directory is never a dead end.
     browser_up();
     return;
   }
-  browser_->filter.erase_before();
+  browser_->panel.query.erase_before();
   browser_refilter();
 }
 
@@ -1101,9 +1126,9 @@ std::string App::browser_dir() const {
 }
 
 std::string App::browser_selected() const {
-  if (!browser_ || browser_->selected >= browser_->visible.size())
+  if (!browser_ || browser_->panel.selected >= browser_->visible.size())
     return {};
-  return browser_->visible[browser_->selected]->name;
+  return browser_->visible[browser_->panel.selected]->name;
 }
 
 std::size_t App::browser_visible_size() const {
@@ -1116,7 +1141,11 @@ detail::List_panel *App::panel_of_active_state() {
     return &mx_panel_;
   if (name == "panel")
     return list_panel_ ? &list_panel_.value() : nullptr;
-  return nullptr; // fuzzy/browser ride it in their own migration step
+  if (name == "fuzzy")
+    return fuzzy_ ? &fuzzy_->panel : nullptr;
+  if (name == "browser")
+    return browser_ ? &browser_->panel : nullptr;
+  return nullptr; // prompt/cards/references keep their own shapes
 }
 
 void App::open_font_picker() {
@@ -1211,8 +1240,8 @@ void App::draw_browser(float line_h) {
   const std::string dir_label =
       fit_status_text(*backend_, prefix + browser_dir() + ": ", win_w * 0.6f);
   const float text_y = y + 5.0f;
-  draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->filter.buffer,
-                 browser_->filter.caret);
+  draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->panel.query.buffer,
+                 browser_->panel.query.caret);
   if (browser_->mode == detail::Browser_mode::choose_workspace) {
     // The confirmation key is the only non-obvious part of the chooser.
     const std::string hint = "ctrl-enter: use this directory";
@@ -1227,7 +1256,7 @@ void App::draw_browser(float line_h) {
                         kStatusFg);
     return;
   }
-  const std::size_t selected = browser_->selected;
+  const std::size_t selected = browser_->panel.selected;
   const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
   for (std::size_t i = 0; i < rows; ++i) {
     const std::size_t index = first_row + i;

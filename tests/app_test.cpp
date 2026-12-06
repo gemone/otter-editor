@@ -1256,16 +1256,7 @@ TEST_CASE("built-in command catalog matches the golden") {
 add_cursor_below	edit	Add a cursor on the line below
 browser_accept	browser	File manager: enter the directory / open the file
 browser_backspace	browser	File manager: erase the filter (or go up)
-browser_cancel	browser	File manager: dismiss without opening
 browser_choose	browser	Workspace chooser: use the viewed directory
-browser_delete	browser	File manager: erase the character at the caret
-browser_end	browser	File manager: filter caret to end
-browser_home	browser	File manager: filter caret to start
-browser_kill_to_end	browser	File manager: erase from the caret to the end
-browser_left	browser	File manager: move the filter caret left
-browser_next	browser	File manager: select the next entry
-browser_prev	browser	File manager: select the previous entry
-browser_right	browser	File manager: move the filter caret right
 browser_up	browser	File manager: go to the parent directory
 cancel	app	Esc: clear extra cursors, selection or notice
 clear_extra_cursors	edit	Drop every cursor but the primary
@@ -1304,18 +1295,7 @@ focus_editor	panel	Focus the editor body
 focus_files	panel	Focus the file tree
 focus_next_panel	panel	Focus the next visible panel
 focus_prev_panel	panel	Focus the previous visible panel
-fuzzy_accept	fuzzy	Fuzzy: open the selected file
-fuzzy_backspace	fuzzy	Fuzzy: erase the character before the caret
-fuzzy_cancel	fuzzy	Fuzzy: dismiss without opening
-fuzzy_delete	fuzzy	Fuzzy: erase the character at the caret
-fuzzy_end	fuzzy	Fuzzy: query caret to end
 fuzzy_find	fuzzy	Find a file by fuzzy name (Ctrl-Shift-P)
-fuzzy_home	fuzzy	Fuzzy: query caret to start
-fuzzy_kill_to_end	fuzzy	Fuzzy: erase from the caret to the end
-fuzzy_left	fuzzy	Fuzzy: move the query caret left
-fuzzy_next	fuzzy	Fuzzy: select the next match
-fuzzy_prev	fuzzy	Fuzzy: select the previous match
-fuzzy_right	fuzzy	Fuzzy: move the query caret right
 insert_newline	edit	Insert a newline
 insert_tab	edit	Insert a tab (spaces)
 join_lines	edit	Join the next line into this one

@@ -459,10 +459,6 @@ void App::setup_keymap() {
        ap(&App::switch_state_off)},
       {"switch_back", "Return to the previous mode", Cat::app,
        ap(&App::switch_state_back)},
-      {"fuzzy_cancel", "Fuzzy: dismiss without opening", Cat::fuzzy,
-       ap(&App::switch_state_back)},
-      {"browser_cancel", "File manager: dismiss without opening",
-       Cat::browser, ap(&App::switch_state_back)},
       {"prompt_cancel", "detail::Prompt: dismiss without submitting",
        Cat::app, ap(&App::switch_state_back)},
       {"popup_yes", "detail::Popup: accept", Cat::app,
@@ -499,8 +495,6 @@ void App::setup_keymap() {
       // -- fuzzy finder ------------------------------------------------------------
       {"fuzzy_find", "Find a file by fuzzy name (Ctrl-Shift-P)", Cat::fuzzy,
        ap(&App::open_fuzzy)},
-      {"fuzzy_accept", "Fuzzy: open the selected file", Cat::fuzzy,
-       ap(&App::fuzzy_accept_selected)},
       // -- editor panes (C-w family) ----------------------------------------------
       {"window_split_right", "Split the focused editor pane side by side",
        Cat::panel, ap(&App::split_editor_pane, ui::Split_direction::row, false)},
@@ -1099,63 +1093,6 @@ void App::setup_keymap() {
   // Category "fuzzy": the popup owns the keyboard (a redirect state), so a
   // command must not drag the body caret into view. Every editing command
   // guards on fuzzy_: an overridden binding may fire after the popup closed.
-  add_command("fuzzy_next", "Fuzzy: select the next match", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->selected = detail::selection_next(
-                    fuzzy_->selected, fuzzy_->results.size());
-              });
-  add_command("fuzzy_prev", "Fuzzy: select the previous match", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->selected = detail::selection_prev(
-                    fuzzy_->selected, fuzzy_->results.size());
-              });
-  add_command("fuzzy_backspace", "Fuzzy: erase the character before the caret", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->query.erase_before(); fuzzy_refilter();
-              });
-  add_command("fuzzy_delete", "Fuzzy: erase the character at the caret", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->query.erase_ahead(); fuzzy_refilter();
-              });
-  add_command("fuzzy_left", "Fuzzy: move the query caret left", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->query.move_left();
-              });
-  add_command("fuzzy_right", "Fuzzy: move the query caret right", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->query.move_right();
-              });
-  add_command("fuzzy_home", "Fuzzy: query caret to start", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->query.move_start();
-              });
-  add_command("fuzzy_end", "Fuzzy: query caret to end", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->query.move_end();
-              });
-  add_command("fuzzy_kill_to_end", "Fuzzy: erase from the caret to the end", "fuzzy",
-              [this] {
-                if (!fuzzy_)
-                  return;
-                fuzzy_->query.kill_to_end(); fuzzy_refilter();
-              });
-
   // The state reuses the redirect machinery: text_input is the single text
   // source, and the popup's storage is App-owned. open_fuzzy() resets and
   // refilters before switching, so on_enter has nothing to do; on_exit drops
@@ -1169,8 +1106,9 @@ void App::setup_keymap() {
       keymap::state::as_text_hook([this](std::string_view text) {
         if (!fuzzy_)
           return;
-        fuzzy_->query.insert(text);
+        fuzzy_->panel.query.insert(text);
         fuzzy_refilter();
+        fuzzy_->panel.selected = 0;
       });
   add_state(std::move(fuzzy));
 
@@ -1198,56 +1136,6 @@ void App::setup_keymap() {
   // Same redirect contract as the fuzzy finder: the popup owns the keyboard,
   // and every command guards on browser_ because an overridden binding may
   // fire after the popup closed.
-  add_command("browser_next", "File manager: select the next entry", "browser",
-              [this] {
-                if (!browser_)
-                  return;
-                browser_->selected = detail::selection_next(
-                    browser_->selected, browser_->visible.size());
-              });
-  add_command("browser_prev", "File manager: select the previous entry", "browser",
-              [this] {
-                if (!browser_)
-                  return;
-                browser_->selected = detail::selection_prev(
-                    browser_->selected, browser_->visible.size());
-              });
-  add_command("browser_delete", "File manager: erase the character at the caret", "browser",
-              [this] {
-                if (!browser_)
-                  return;
-                browser_->filter.erase_ahead(); browser_refilter();
-              });
-  add_command("browser_left", "File manager: move the filter caret left", "browser",
-              [this] {
-                if (!browser_)
-                  return;
-                browser_->filter.move_left();
-              });
-  add_command("browser_right", "File manager: move the filter caret right", "browser",
-              [this] {
-                if (!browser_)
-                  return;
-                browser_->filter.move_right();
-              });
-  add_command("browser_home", "File manager: filter caret to start", "browser",
-              [this] {
-                if (!browser_)
-                  return;
-                browser_->filter.move_start();
-              });
-  add_command("browser_end", "File manager: filter caret to end", "browser",
-              [this] {
-                if (!browser_)
-                  return;
-                browser_->filter.move_end();
-              });
-  add_command("browser_kill_to_end", "File manager: erase from the caret to the end", "browser",
-              [this] {
-                if (!browser_)
-                  return;
-                browser_->filter.kill_to_end(); browser_refilter();
-              });
 
   keymap::state::State browser;
   browser.name = "browser";
@@ -1258,7 +1146,7 @@ void App::setup_keymap() {
       keymap::state::as_text_hook([this](std::string_view text) {
         if (!browser_)
           return;
-        browser_->filter.insert(text);
+        browser_->panel.query.insert(text);
         browser_refilter();
       });
   add_state(std::move(browser));

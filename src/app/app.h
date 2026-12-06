@@ -781,6 +781,9 @@ public:
   // The M-x font panel's backing surface (the default font_panel plugin
   // opens it): the system font families in a selectable redirect state.
   void open_font_picker();
+  // The fuzzy finder's accept hook (fires after the popup state exits):
+  // opens the row's root-relative path and unwinds to the captured state.
+  void fuzzy_accept_selected(const std::string &relative);
   bool set_panel_visible(std::string_view id, bool visible) {
 
     ui::Panel *panel = focus_manager_.find(id);
@@ -917,7 +920,7 @@ public:
   // index and poll index_ready().
   bool fuzzy_popup_open() const { return fuzzy_.has_value(); }
   std::size_t fuzzy_popup_size() const {
-    return fuzzy_ ? fuzzy_->results.size() : 0;
+    return fuzzy_ ? fuzzy_->panel.rows.size() : 0;
   }
   bool list_panel_open() const { return list_panel_.has_value(); }
   std::size_t list_panel_rows() const {
@@ -927,12 +930,12 @@ public:
     return list_panel_ ? list_panel_->query.buffer : std::string{};
   }
   std::string fuzzy_popup_query() const {
-    return fuzzy_ ? fuzzy_->query.buffer : std::string{};
+    return fuzzy_ ? fuzzy_->panel.query.buffer : std::string{};
   }
   std::string fuzzy_popup_selected_path() const {
-    if (!fuzzy_ || fuzzy_->selected >= fuzzy_->results.size())
+    if (!fuzzy_ || fuzzy_->panel.selected >= fuzzy_->panel.rows.size())
       return {};
-    return fuzzy_->results[fuzzy_->selected].path;
+    return fuzzy_->panel.rows[fuzzy_->panel.selected].label;
   }
   file::Fuzzy_finder &fuzzy_finder() { return fuzzy_finder_; }
   // The internal file manager (C-x C-f / C-x C-d). The listing model is
@@ -1817,6 +1820,12 @@ private:
   // per frame. otter.filetree.set_icons stays tree-scoped.
   ui::Icon_map browser_icons_;
   std::optional<detail::List_panel> list_panel_;
+  // The picker surfaces' exit targets, captured at open: the container's
+  // accept hook fires after the popup state exits (its storage reset), so
+  // the unwind state has to live somewhere that survives the exit.
+  std::string fuzzy_return_state_;
+  std::filesystem::path fuzzy_open_root_; // the finder's root at open
+  std::string browser_return_state_;
   void open_browser(const std::filesystem::path &dir, detail::Browser_mode mode);
   void browser_refilter();
   void browser_enter();

@@ -20,6 +20,7 @@
 | `ec22f3d`+`bdfa27e` | D2 阶段一/二：`Command_row` 表 + 单循环注册（app_keys.cpp 匿名空间：`Cat` 枚举 + `cat_name`；行体 = 成员作用域 `ap(&App::method, args...)` / `ed(&editor::Editor::method, args...)` 构造器，成员指针在成员作用域成形）。编辑原语 45 行 + 方法转发簇 52 行已入表（242 行中 97 行）；setup_keymap 内逐行 lambda 从 213 → ~65（均为多语句体，阶段三抬升）。paste_before 是唯一例外（调用期读系统剪贴板） |
 | `0983098` | D2 阶段三：八个多语句体抬升为私有方法（quit_forget/cancel/open_mx/mx_confirm 留 keys，prompt_submit/filetree_menu 入 overlay，begin_block_select 入 draw，open_recent_other 入 history）；C-w 窗口族 + 文件操作 + workspace_switch 以 ap 行入表；两个槽位循环改 `std::bind_front`；六个 redirect 状态的注册尾部收进一个 `add_state` 缝。setup_keymap 1,365→1,198；金样字节级不变。**教训入档：ASan 车道配置未切回导致 `xmake test` 跑的是 ASan 二进制（无 LSAN_OPTIONS 必红 test_script）——每次验证批前先查 `asan =` 车道状态** |
 | `cf02a1b`+`0a661e0` | D3 切片一：`Line_edit`（src/app/line_edit.h，纯 std）收编四套浮层的插入符数学——32 处重复表达式（四个表面各自的行体、四个 on_text_input 钩子、browser 的退格回退（自带 continuation lambda）、两个 TU 局部 helper）→ 一个类型。Mx/Prompt/Fuzzy_popup/Browser_popup 持有 Line_edit 成员（Prompt 字段 buffer→line，避免 .buffer.buffer）；test_line_edit 套件字符级钉住（ASCII/2/3 字节码点/边界钳制，按旧表达式写就）。净 −108；setup_keymap 1,198→1,114；金样不变 |
+| `dc6f43d`+`f092d17` | D3 切片二：五面互替矩阵钉（fuzzy↔prompt↔browser 经命令层驱动；M-x 留给 config 套件的 run-loop 用例——调色板量宽需要 backend）→ `supersede_redirects()`/`enter_redirect(target)` 两段缝：四个 opener 各自手搓的互斥序列（已然漂移：open_mx 缺大半、各家重置的表面集合不一致）归一；open_popup 保留队列前置但走共享的切换半段。**行为对齐（有意为之，旧注释一直这么声称）：M-x 现在也关 LSP 面板、杀待决弦与 IME 前编辑**。open_prompt 36→6、open_fuzzy 47→28、open_browser 34→16；净 −30 |
 
 ## 关键不变量（改动前必读）
 

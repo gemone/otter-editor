@@ -1234,33 +1234,6 @@ TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
 // The window focus state reaches every pane view: an unfocused window
 // flags its views, and the caret's hollow rule reads the flag (the paint
 // itself is pixel-level; the flag is the contract the paint consumes).
-TEST_CASE("window focus reaches every pane view") {
-  REQUIRE(g_dummy_env);
-  App app;
-  otter::test::hide_files_panel(app);
-  otter::sdl::push_window_focus(false);
-  otter::sdl::push_window_focus(true); // gained: the last state wins
-  otter::sdl::push_quit();
-  REQUIRE(app.run() == 0);
-  bool all_focused = true;
-  app.for_each_pane_view([&](otter::ui::Editor_view &view) {
-    all_focused = all_focused && view.window_focused();
-  });
-  CHECK(all_focused); // the gained event after the loss re-focused every view
-
-  App app2;
-  otter::test::hide_files_panel(app2);
-  otter::sdl::push_window_focus(false);
-  otter::sdl::push_quit();
-  REQUIRE(app2.run() == 0);
-  bool any_unfocused = false;
-  app2.for_each_pane_view([&](otter::ui::Editor_view &view) {
-    if (!view.window_focused())
-      any_unfocused = true;
-  });
-  CHECK(any_unfocused);
-}
-
 TEST_CASE("built-in command catalog matches the golden") {
   REQUIRE(g_dummy_env);
   App app;

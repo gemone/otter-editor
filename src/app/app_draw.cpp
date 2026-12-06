@@ -168,6 +168,15 @@ void App::draw() {
     explicit Render_phase_guard(bool &f) : flag(f) { f = true; }
     ~Render_phase_guard() { flag = false; }
   } render_phase_guard{render_phase_};
+  // The window's keyboard focus is SAMPLED per frame (no event plumbing --
+  // a mapped focus event ate a drain slot and disturbed the test pump's
+  // sentinel choreography): an unfocused window draws its primary caret
+  // hollow (the view-side rule).
+  const bool window_focused =
+      window_ != nullptr && window_->has_keyboard_focus();
+  for_each_pane_view([&](ui::Editor_view &view) {
+    view.set_window_focused(window_focused);
+  });
   // Incremental composition: while a frame target exists the whole frame is
   // painted into it and copies back once at the end. `terminal_only` (set by
   // the run loop when the only dirty source was terminal output) narrows the

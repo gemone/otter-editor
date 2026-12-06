@@ -133,6 +133,7 @@ void App::open_references_band(std::vector<lsp::Ref_location> refs,
   band.refs = std::move(refs);
   band.request_uri = std::move(request_uri);
   band.revision = tab().doc.revision();
+  band.stamp = detail::Lsp_stamp{tab().id, tab().doc.revision()};
   band.pending = pending;
   enter_references_band(std::move(band));
 }
@@ -230,6 +231,7 @@ void App::fill_references_band(std::vector<lsp::Ref_location> refs,
     band.refs = std::move(refs);
     band.request_uri = std::move(request_uri);
     band.revision = tab().doc.revision();
+    band.stamp = detail::Lsp_stamp{tab().id, tab().doc.revision()};
     band.selected = 0;
     band.pending = false;
     rebuild_refs_rows(); // cheap path:line labels; snippets enrich per tick
@@ -300,15 +302,12 @@ void App::references_accept() {
   // Revision drift: the requesting document moved since the list opened,
   // so every range in it may be stale — drop the band instead of jumping
   // to bytes that no longer mean anything.
-  const std::filesystem::path request_path =
-      platform::uri_to_path(references_band_->request_uri);
-  if (!request_path.empty()) {
-    if (Tab *t = find_tab_by_path(request_path.string());
-        t != nullptr && t->doc.revision() != references_band_->revision) {
-      references_close();
-      status_notice_ = "References list is stale";
-      return;
-    }
+  // The same stamp judge every other LSP feature uses: the requesting tab
+  // is gone, or its document moved since the list opened.
+  if (lsp_stamp_tab(references_band_->stamp) == nullptr) {
+    references_close();
+    status_notice_ = "References list is stale";
+    return;
   }
   const lsp::Ref_location ref =
       references_band_->refs[references_band_->selected];

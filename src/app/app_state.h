@@ -388,6 +388,9 @@ struct Pending_jump {
 // hits), and closes on Esc, a superseding surface, or a revision drift
 // of the requesting document.
 struct Refs_band {
+  // The requesting tab's identity + revision at request time: the drift
+  // judge is the same lsp_stamp_tab predicate every other LSP feature uses.
+  Lsp_stamp stamp;
   // gR reuses this surface: in rename mode the rows are every occurrence
   // the WorkspaceEdit rewrites, Enter applies (references_accept
   // dispatches), and the peek shows the selected occurrence with the new

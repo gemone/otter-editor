@@ -25,7 +25,9 @@
 // - selection mode: selections restore forward-charwise — the writer
 //   never produces linewise selections, and reverse-direction restore is
 //   out of F4 scope.
-// Untitled tabs are not emitted (no path, nothing to re-open); a
+// A CLEAN untitled tab is not emitted (no path to reopen, content never
+// persisted — its row would resurrect an empty Untitled forever); a dirty
+// untitled keeps its row (it restores as a fresh placeholder). A
 // hand-edited empty-path row restores as a fresh untitled tab.
 
 #pragma once

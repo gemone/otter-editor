@@ -149,6 +149,14 @@ bool App::write_session_file(std::uint64_t now_ms) {
     saved.id = pane->id;
     saved.active_tab = pane->tabs.active;
     for (Tab *t : pane->tabs) {
+      // A clean untitled tab carries nothing restorable: no path to reopen,
+      // and buffer content was never persisted — its row would only
+      // resurrect an empty Untitled on every relaunch (and each relaunch
+      // re-saves it, so a fresh start could never shake it). A dirty
+      // untitled keeps its row: it restores as a fresh placeholder, same as
+      // a hand-edited empty-path row.
+      if (t->session.path().empty() && !unsaved(*t))
+        continue;
       Session_tab entry;
       entry.path = t->session.path(); // empty = untitled (restored fresh)
       const editor::Cursor &caret = t->editor.cursor(pane->view_slot);

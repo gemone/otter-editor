@@ -108,6 +108,58 @@ TEST_CASE("round trip: tabs, cursors, selection and scroll") {
   }
 }
 
+TEST_CASE("a fresh launch's untitled tab is not persisted") {
+  REQUIRE(g_env);
+  make_root("otter_session_fresh_root");
+  {
+    App app; // the constructor's one clean untitled tab
+    otter::test::hide_files_panel(app);
+    CHECK(app.save_session());
+    const auto data =
+        otter::app::parse_session(read_file(app.session_file_path()));
+    REQUIRE(data.has_value());
+    REQUIRE(data->panes.size() == 1);
+    CHECK(data->panes.front().tabs.empty()); // no row resurrects Untitled
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.restore_session(); // zero rows: the seed untitled stays
+    CHECK(app.tab_count() == 1);
+    CHECK(app.session_path().empty());
+    CHECK(app.tab_display_name(0) == "Untitled");
+  }
+}
+
+TEST_CASE("the writer skips clean untitled tabs; dirty ones keep their row") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_skip_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a)); // replaces the constructor's clean untitled
+    otter::test::run_command(app, "tab_new"); // clean untitled at index 1
+    REQUIRE(app.tab_count() == 2);
+    REQUIRE(app.tab_path(1).empty());
+    REQUIRE_FALSE(app.tab_dirty(1));
+    CHECK(app.save_session());
+    const auto data =
+        otter::app::parse_session(read_file(app.session_file_path()));
+    REQUIRE(data.has_value());
+    REQUIRE(data->panes.size() == 1);
+    REQUIRE(data->panes.front().tabs.size() == 1); // only a's row survives
+    CHECK(data->panes.front().tabs.front().path == a);
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.restore_session();
+    CHECK(app.tab_count() == 1);
+    CHECK(app.session_path() == a);
+  }
+}
+
 TEST_CASE("the emitted active-tab index survives untitled tabs left of the "
           "active one") {
   REQUIRE(g_env);
@@ -133,7 +185,7 @@ TEST_CASE("the emitted active-tab index survives untitled tabs left of the "
     otter::test::hide_files_panel(app);
     app.restore_session();
     // Raw index 2 would activate c; the emitted index (1) reactivates b.
-    // v3 preserves the saved untitled row: a, untitled, b, c.
+    // v3 preserves the DIRTY untitled row: a, untitled, b, c.
     CHECK(app.tab_count() == 4);
     CHECK(app.session_path() == b);
   }

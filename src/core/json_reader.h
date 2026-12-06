@@ -63,6 +63,16 @@ inline std::optional<std::string> read_string(const nlohmann::json &parent,
   return it->get<std::string>();
 }
 
+// Fractional fields (layout weights). An integral JSON number still reads
+// (a hand-edited "weight": 4 is a fine 4.0).
+inline std::optional<double> read_f64(const nlohmann::json &parent,
+                                      const char *key) {
+  const auto it = parent.find(key);
+  if (it == parent.end() || !it->is_number())
+    return std::nullopt;
+  return it->get<double>();
+}
+
 // The parent+key form of the readers above, assigned straight into the
 // target field (nothing to default-check when every field HAS a default).
 // Type dispatch: std::string moves, bool reads through read_bool, unsigned
@@ -77,6 +87,13 @@ void read_into(const nlohmann::json &parent, const char *key, Target &target) {
       target = *value;
   } else if constexpr (std::is_unsigned_v<Target>) {
     if (auto value = read_u64(parent, key))
+      target = static_cast<Target>(*value);
+  } else if constexpr (std::is_floating_point_v<Target>) {
+    // BEFORE the signed branch: is_signed_v<float> is true (floating-point
+    // counts as signed), so a later signed branch would shadow this one and
+    // read_i64's is_number_integer() gate would silently drop every
+    // fractional value (the layout weights flattened to 1.0 on restore).
+    if (auto value = read_f64(parent, key))
       target = static_cast<Target>(*value);
   } else if constexpr (std::is_signed_v<Target>) {
     if (auto value = read_i64(parent, key))

@@ -160,6 +160,71 @@ TEST_CASE("the writer skips clean untitled tabs; dirty ones keep their row") {
   }
 }
 
+TEST_CASE("layout weights survive the session round trip") {
+  REQUIRE(g_env);
+  // Pure unit level first: serialize→parse of a hand-built tree.
+  {
+    otter::app::Session_data data;
+    data.layout = otter::app::Session_layout{
+        .kind = otter::app::Session_layout::Kind::split,
+        .direction = "row"};
+    data.layout.children = {
+        otter::app::Session_layout{.kind = otter::app::Session_layout::Kind::leaf,
+                                   .panel_id = "files",
+                                   .weight = 1.0f},
+        otter::app::Session_layout{.kind = otter::app::Session_layout::Kind::split,
+                                   .direction = "column",
+                                   .weight = 4.0f,
+                                   .children = {
+                                       otter::app::Session_layout{.kind = otter::app::Session_layout::Kind::leaf, .panel_id = "editor", .weight = 3.0f},
+                                       otter::app::Session_layout{.kind = otter::app::Session_layout::Kind::leaf, .panel_id = "terminal", .weight = 1.0f},
+                                       otter::app::Session_layout{.kind = otter::app::Session_layout::Kind::leaf, .panel_id = "output", .weight = 1.0f}}}};
+    data.panes.push_back({}); // parse needs >=1 pane to accept the file
+    auto bytes = otter::app::serialize_session(data);
+    CHECK(bytes.find("weight\": 4.0") != std::string::npos); // the write side
+    CHECK(bytes.find("weight\": 3.0") != std::string::npos);
+    auto parsed = otter::app::parse_session(bytes);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->layout.children.size() == 2);
+    CHECK(parsed->layout.children[1].weight == 4.0f);
+    REQUIRE(parsed->layout.children[1].children.size() == 3);
+    CHECK(parsed->layout.children[1].children[0].weight == 3.0f);
+  }
+  const std::string root = make_root("otter_session_weights_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  {
+    App app; // the default tree: files 1.0 | column 4.0 (editor 3/1/1)
+    otter::test::hide_files_panel(app);
+    CHECK(app.panel_layout().children()[1].weight() == 4.0f);
+    REQUIRE(app.save_session());
+    const auto data =
+        otter::app::parse_session(read_file(app.session_file_path()));
+    REQUIRE(data.has_value());
+    REQUIRE(data->layout.children.size() == 2);
+    CHECK(data->layout.children[0].panel_id == "files");
+    CHECK(data->layout.children[0].weight == 1.0f);
+    CHECK(data->layout.children[1].weight == 4.0f);
+  }
+  {
+    // The relaunch restores the file and re-saves it (quit flush): the
+    // weights must come back unchanged. The old reader had no float branch,
+    // so every restore flattened the tree to all-1.0 and the saved dock
+    // ratio (files 1:4) was never restorable — the files dock always came
+    // back at 50%.
+    App app;
+    otter::test::hide_files_panel(app);
+    app.restore_session();
+    CHECK(app.panel_layout().children()[1].weight() == 4.0f);
+    CHECK(app.save_session());
+    const auto data =
+        otter::app::parse_session(read_file(app.session_file_path()));
+    REQUIRE(data.has_value());
+    REQUIRE(data->layout.children.size() == 2);
+    CHECK(data->layout.children[0].weight == 1.0f);
+    CHECK(data->layout.children[1].weight == 4.0f);
+  }
+}
+
 TEST_CASE("the emitted active-tab index survives untitled tabs left of the "
           "active one") {
   REQUIRE(g_env);

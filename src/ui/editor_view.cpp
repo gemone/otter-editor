@@ -425,8 +425,12 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       // Lua (otter.editor.set_caret). A block covers one character cell, so
       // it measures the glyph under the caret (or one mono cell at EOL) and
       // stays translucent enough to keep the glyph readable.
+      // An unfocused primary caret draws as its character cell's outline
+      // (the hollow rule below), so the cell width is measured for every
+      // style, not just block.
+      const bool hollow = !window_focused_ && is_primary;
       float caret_w = 2.0f;
-      if (caret_style_ != Caret_style::bar) {
+      if (caret_style_ != Caret_style::bar || hollow) {
         std::size_t end = caret_in_row;
         if (end < row_text.size()) {
           ++end;
@@ -442,12 +446,10 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
         if (caret_w <= 0.0f)
           caret_w = 2.0f;
       }
-      const bool hollow = !window_focused_ && is_primary &&
-                          caret_style_ == Caret_style::block;
       if (hollow) {
-        // The window holds no keyboard: the primary block caret reads as
-        // its cell's outline -- it still says where the caret is without
-        // claiming focus.
+        // The window holds no keyboard: the primary caret reads as its
+        // character cell's outline whatever the configured style -- it
+        // still says where the caret is without claiming focus.
         const render::Color edge{kCaretPrimary.r, kCaretPrimary.g,
                                  kCaretPrimary.b, 170};
         backend.draw_rect(caret_x, caret_y, caret_w, 1.0f, edge);
@@ -460,9 +462,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
         render::Color caret_color =
             is_primary ? kCaretPrimary : kCaretSecondary;
         if (caret_style_ == Caret_style::block)
-          caret_color.a = is_primary ? (window_focused_ ? 120 : 48) : 90;
-        else if (!window_focused_)
-          caret_color.a = is_primary ? 48 : 36; // the line shapes dim
+          caret_color.a = is_primary ? 120 : 90;
         if (caret_style_ == Caret_style::underline) {
           backend.draw_rect(caret_x, caret_y + line_h - 2.0f, caret_w, 2.0f,
                             caret_color);

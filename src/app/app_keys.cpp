@@ -1480,15 +1480,12 @@ void App::cancel() {
 // palette REPLACES the popup surface (its on_exit declines the live card),
 // so a queued card must not take the keyboard back and draw over it.
 void App::open_mx() {
-  discard_popups();
-  // An emptied "popup" state must not be recorded as the palette's return
-  // target: Esc would land in a state with nothing to draw or answer.
-  clear_superseded_redirect("mx");
-  if (states_.find("mx")) {
-    if (auto switched = states_.switch_to("mx"); !switched)
-      log_.warning("mx switch failed: " +
-                   keymap::state::message(switched.error()));
-  }
+  // The palette supersedes like every other redirect opener now: LSP panels
+  // close, pending chords and IME preedit die, picker/card storage drops and
+  // an outgoing prompt's cancel routes exactly once (the comment always
+  // claimed "like the prompt/fuzzy openers" -- now it is true).
+  supersede_redirects();
+  enter_redirect("mx");
 }
 
 // Enter in the M-x palette: history bookkeeping, then exit BEFORE

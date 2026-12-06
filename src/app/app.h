@@ -1840,6 +1840,13 @@ private:
   // The full-width band above the status bar: query line + up to 10 rows.
   void draw_fuzzy(float line_h);
 
+  // The redirect openers (prompt, popup, fuzzy, browser, M-x) share one
+  // supersede+enter body: supersede_redirects kills the other surfaces
+  // (an outgoing prompt's cancel routes exactly once), the caller installs
+  // its storage, enter_redirect clears the emptied surface's state and
+  // gives the target the keyboard. False = the target refused (logged).
+  void supersede_redirects();
+  bool enter_redirect(std::string_view target);
   void open_prompt(detail::Prompt prompt);
   // Queue a popup. A modal one switches to the "popup" state when it becomes
   // the live front; a non-modal one never touches the keyboard. The other

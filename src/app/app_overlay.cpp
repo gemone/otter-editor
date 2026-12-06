@@ -133,12 +133,14 @@ std::string_view popup_anchor_name(Popup_anchor anchor) {
 
 // -- prompt / popup dialogs ------------------------------------------------
 
-void App::open_prompt(detail::Prompt prompt) {
-  // A new dialog supersedes whatever is open. Route the outgoing dialog's
-  // decline/cancel EXPLICITLY and reset it first: switch_to() is idempotent
-  // ("prompt" over "prompt" skips on_exit), so relying on on_exit would drop
-  // the callback for a nested/Lua open. Resetting first also keeps on_exit
-  // from running it a second time when the states differ.
+// The redirect openers share this supersede: an outgoing prompt routes its
+// cancel exactly once (the data moves out first -- switch_to is idempotent
+// for a same-state re-open, so on_exit would drop the callback), picker and
+// card storage drops, LSP panels close (dispatch_key consults them before
+// the redirect layer and would eat Esc/Enter), pending chords and IME
+// preedit die. Callers install their storage between the two halves;
+// open_popup keeps its own body (it queues instead of discarding).
+void App::supersede_redirects() {
   if (prompt_) {
     detail::Prompt outgoing = std::move(*prompt_);
     prompt_.reset();
@@ -146,25 +148,32 @@ void App::open_prompt(detail::Prompt prompt) {
       outgoing.cancel();
   }
   discard_popups();
-  // At most one redirect surface may be open; the fuzzy popup is superseded
-  // like the other dialog (its on_exit only clears the storage).
   fuzzy_.reset();
-  // An LSP popup (completion list, hover tooltip) is consulted BEFORE the
-  // redirect layer in dispatch_key; left open it could eat the prompt's
-  // Esc/Enter. A dialog owns the keyboard: drop them.
+  browser_.reset();
   close_lsp_panels();
-  prompt_ = std::move(prompt);
-  // A half-typed chord (or a stale which-key) must not survive the switch.
   cancel_pending();
   clear_preedit();
-  // The previous surface (if any) was already reset above; clear its STATE too
-  // so switch_to does not record an emptied dialog as the return target.
-  clear_superseded_redirect("prompt");
-  if (auto switched = states_.switch_to("prompt"); !switched) {
-    log_.warning("prompt switch failed: " +
+}
+
+// The switch half of the shared opener body: clear the emptied surface's
+// state (so switch_back cannot return into nothing) and give the target
+// the keyboard. False = the target refused (logged); the caller resets
+// whatever it installed.
+bool App::enter_redirect(std::string_view target) {
+  clear_superseded_redirect(target);
+  if (auto switched = states_.switch_to(std::string(target)); !switched) {
+    log_.warning(std::string(target) + " switch failed: " +
                  keymap::state::message(switched.error()));
-    prompt_.reset(); // never leave a dialog with no state to submit it
+    return false;
   }
+  return true;
+}
+
+void App::open_prompt(detail::Prompt prompt) {
+  supersede_redirects();
+  prompt_ = std::move(prompt);
+  if (!enter_redirect("prompt"))
+    prompt_.reset(); // never leave a dialog with no state to submit it
 }
 
 void App::open_popup(detail::Popup popup) {
@@ -207,10 +216,7 @@ void App::open_popup(detail::Popup popup) {
     return; // "popup" already owns the keyboard; this one waits its turn
   cancel_pending();
   clear_preedit();
-  clear_superseded_redirect("popup");
-  if (auto switched = states_.switch_to("popup"); !switched) {
-    log_.warning("popup switch failed: " +
-                 keymap::state::message(switched.error()));
+  if (!enter_redirect("popup")) {
     // Never leave a card with no state to dismiss it — but every queued
     // card still gets its decline callback exactly once.
     discard_popups();
@@ -792,22 +798,7 @@ void App::open_fuzzy() {
     show_status_notice("Fuzzy find: no file tree root");
     return;
   }
-  // Supersede an open dialog the same way open_prompt/open_popup do: route
-  // the outgoing cancel/no once, then switch states (whose on_exit no longer
-  // sees the storage).
-  if (prompt_) {
-    detail::Prompt outgoing = std::move(*prompt_);
-    prompt_.reset();
-    if (outgoing.cancel)
-      outgoing.cancel();
-  }
-  discard_popups();
-  // An LSP popup is consulted BEFORE the redirect layer in dispatch_key and
-  // would steal Esc/Up/Down/Enter; the finder owns the keyboard now.
-  close_lsp_panels();
-  cancel_pending();
-  clear_preedit();
-
+  supersede_redirects();
   detail::Fuzzy_popup popup;
   popup.root = root;
   fuzzy_ = std::move(popup);
@@ -822,13 +813,7 @@ void App::open_fuzzy() {
     fuzzy_finder_.rebuild_index(root);
   fuzzy_->index_seen = fuzzy_finder_.index_ready();
   fuzzy_refilter();
-  // Same supersede rule as the dialogs: an open prompt/popup/M-x was reset
-  // above, so clear its state before switching (otherwise switch_back would
-  // return into the emptied surface). A mode state is left as the return.
-  clear_superseded_redirect("fuzzy");
-  if (auto switched = states_.switch_to("fuzzy"); !switched) {
-    log_.warning("fuzzy switch failed: " +
-                 keymap::state::message(switched.error()));
+  if (!enter_redirect("fuzzy")) {
     fuzzy_.reset(); // never leave storage with no state to dismiss it
   } else {
     // Capture the state to return to now, while it is still well defined.
@@ -941,22 +926,7 @@ void App::draw_fuzzy(float line_h) {
 }
 
 void App::open_browser(const std::filesystem::path &dir, detail::Browser_mode mode) {
-  // One redirect surface at a time: route the outgoing cancel/no exactly like
-  // open_fuzzy/open_prompt do, then switch states.
-  if (prompt_) {
-    detail::Prompt outgoing = std::move(*prompt_);
-    prompt_.reset();
-    if (outgoing.cancel)
-      outgoing.cancel();
-  }
-  discard_popups();
-  if (fuzzy_) {
-    fuzzy_.reset();
-  }
-  close_lsp_panels();
-  cancel_pending();
-  clear_preedit();
-
+  supersede_redirects();
   detail::Browser_popup popup;
   popup.mode = mode;
   if (!popup.model.set_dir(dir)) {
@@ -966,14 +936,10 @@ void App::open_browser(const std::filesystem::path &dir, detail::Browser_mode mo
   }
   browser_ = std::move(popup);
   browser_refilter();
-  clear_superseded_redirect("browser");
-  if (auto switched = states_.switch_to("browser"); !switched) {
-    log_.warning("browser switch failed: " +
-                 keymap::state::message(switched.error()));
+  if (!enter_redirect("browser"))
     browser_.reset();
-  } else {
+  else
     browser_->return_state = states_.previous_mode();
-  }
 }
 
 void App::browser_refilter() {

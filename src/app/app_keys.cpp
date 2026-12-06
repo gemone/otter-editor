@@ -369,37 +369,132 @@ void App::setup_keymap() {
        ed(&editor::Editor::delete_selection)},
       {"clear_selection", "Drop the selection, keep the caret", Cat::edit,
        ed(&editor::Editor::clear_selection)},
+      // -- LSP features ----------------------------------------------------------
+      {"lsp_completion", "Language server completion (Ctrl-Space)", Cat::lsp,
+       ap(&App::lsp_request_completion)},
+      {"lsp_goto_definition", "Jump to the definition (F12)", Cat::lsp,
+       ap(&App::lsp_goto_definition)},
+      {"lsp_find_references", "Find references (grr)", Cat::lsp,
+       ap(&App::lsp_find_references)},
+      {"lsp_rename", "Rename the symbol (LSP)", Cat::lsp,
+       ap(&App::request_rename_prompt)},
+      {"lsp_hover", "Show hover information", Cat::lsp,
+       ap(&App::lsp_request_hover)},
+      {"lsp_hover_or_diagnostic",
+       "Show the diagnostic at the cursor, else hover (K)", Cat::lsp,
+       ap(&App::lsp_hover_or_diagnostic)},
+      {"lsp_format", "Format the document or the selected range (LSP)",
+       Cat::lsp, ap(&App::lsp_request_format)},
+      {"lsp_code_action", "Show the code actions at the cursor (LSP)",
+       Cat::lsp, ap(&App::lsp_request_code_actions)},
+      {"lsp_signature_help", "Show signature help (LSP)", Cat::lsp,
+       ap(&App::lsp_request_signature_help, true)},
+      // -- macros -----------------------------------------------------------------
+      {"macro_toggle_recording", "Start or stop recording a macro (q)",
+       Cat::macro, ap(&App::macro_toggle_recording)},
+      {"macro_play_last", "Play the last recorded macro (@)", Cat::macro,
+       ap(&App::macro_play_last)},
+      {"macro_repeat_last", "Replay the last macro", Cat::macro,
+       ap(&App::macro_repeat_last)},
+      // -- search / replace --------------------------------------------------------
+      {"search", "Search in the document", Cat::search,
+       ap(&App::open_search_prompt)},
+      {"search_next", "Select the next search match", Cat::search,
+       ap(&App::search_move, true)},
+      {"search_prev", "Select the previous search match", Cat::search,
+       ap(&App::search_move, false)},
+      {"search_select_all", "Select every search match", Cat::search,
+       ap(&App::search_select_all)},
+      {"search_whole_word", "Toggle whole-word search", Cat::search,
+       ap(&App::toggle_whole_word_search)},
+      {"search_regex", "Toggle regex (PCRE2) search", Cat::search,
+       ap(&App::toggle_regex_search)},
+      {"search_clear", "Clear the active search", Cat::search,
+       ap(&App::clear_search)},
+      {"replace", "Replace the current match", Cat::search,
+       ap(&App::open_replace_prompt, false)},
+      {"replace_all", "Replace every match", Cat::search,
+       ap(&App::open_replace_prompt, true)},
+      {"replace_smart", "Replace: LSP rename when the server supports it",
+       Cat::lsp, ap(&App::replace_smart)},
+      // -- navigation timeline -----------------------------------------------------
+      {"nav_back", "Return to the previous jump position", Cat::nav,
+       ap(&App::nav_back)},
+      {"nav_forward", "Move forward to the next jump position", Cat::nav,
+       ap(&App::nav_forward)},
+      // Kept for configs and docs written against the LSP-only name.
+      {"lsp_nav_back", "Return to the previous jump position", Cat::lsp,
+       ap(&App::nav_back)},
+      // -- tabs --------------------------------------------------------------------
+      {"tab_next", "Switch to the next tab (wraps)", Cat::tabs,
+       ap(&App::tab_next)},
+      {"tab_prev", "Switch to the previous tab (wraps)", Cat::tabs,
+       ap(&App::tab_prev)},
+      {"tab_new", "Open a fresh untitled tab", Cat::tabs, ap(&App::tab_new)},
+      {"tab_close", "Close the active tab", Cat::tabs, ap(&App::tab_close)},
+      {"tab_reopen", "Reopen the most recently closed tab", Cat::tabs,
+       ap(&App::tab_reopen)},
+      // -- files -------------------------------------------------------------------
+      {"save_file", "Save the current file", Cat::file, ap(&App::save_file)},
+      {"save_session", "Save the session file now", Cat::file,
+       ap(&App::save_session)},
+      // -- app ---------------------------------------------------------------------
+      {"quit", "Quit (unsaved changes block)", Cat::app,
+       ap(&App::request_quit)},
+      {"exit_state", "Leave the active mode (back to typing)", Cat::app,
+       ap(&App::switch_state_off)},
+      {"switch_back", "Return to the previous mode", Cat::app,
+       ap(&App::switch_state_back)},
+      {"mx_cancel", "M-x: dismiss without running", Cat::app,
+       ap(&App::switch_state_back)},
+      {"fuzzy_cancel", "Fuzzy: dismiss without opening", Cat::fuzzy,
+       ap(&App::switch_state_back)},
+      {"browser_cancel", "File manager: dismiss without opening",
+       Cat::browser, ap(&App::switch_state_back)},
+      {"prompt_cancel", "detail::Prompt: dismiss without submitting",
+       Cat::app, ap(&App::switch_state_back)},
+      {"popup_yes", "detail::Popup: accept", Cat::app,
+       ap(&App::popup_dismiss, true)},
+      {"popup_no", "detail::Popup: decline", Cat::app,
+       ap(&App::popup_dismiss, false)},
+      // -- references band (grr) ---------------------------------------------------
+      {"references_next", "References: select the next hit", Cat::references,
+       ap(&App::references_move, 1)},
+      {"references_prev", "References: select the previous hit",
+       Cat::references, ap(&App::references_move, -1)},
+      {"references_accept",
+       "References: open the selected hit (rename mode applies)",
+       Cat::references, ap(&App::references_accept)},
+      {"references_click", "References: select the row under the pointer",
+       Cat::references, ap(&App::references_click)},
+      {"references_cancel", "References: dismiss the list", Cat::references,
+       ap(&App::references_close)},
+      // -- gR confirm: the same band, in rename mode ------------------------------
+      {"rename_apply", "Rename: apply the rename to every listed occurrence",
+       Cat::references, ap(&App::rename_apply)},
+      {"rename_cancel", "Rename: dismiss without changing anything",
+       Cat::references, ap(&App::rename_cancel)},
+      // -- file manager ------------------------------------------------------------
+      {"browser_accept",
+       "File manager: enter the directory / open the file", Cat::browser,
+       ap(&App::browser_enter)},
+      {"browser_choose", "Workspace chooser: use the viewed directory",
+       Cat::browser, ap(&App::browser_choose)},
+      {"browser_up", "File manager: go to the parent directory", Cat::browser,
+       ap(&App::browser_up)},
+      {"browser_backspace", "File manager: erase the filter (or go up)",
+       Cat::browser, ap(&App::browser_backspace)},
+      // -- fuzzy finder ------------------------------------------------------------
+      {"fuzzy_find", "Find a file by fuzzy name (Ctrl-Shift-P)", Cat::fuzzy,
+       ap(&App::open_fuzzy)},
+      {"fuzzy_accept", "Fuzzy: open the selected file", Cat::fuzzy,
+       ap(&App::fuzzy_accept_selected)},
   };
   // One loop turns the table into registry rows. A duplicate row name is
   // the registry's logged error; a bad category is impossible by
   // construction (the enum).
   for (const Command_row &row : k_rows)
     add_command(row.name, row.desc, cat_name(row.cat), row.run);
-  add_command("lsp_completion", "Language server completion (Ctrl-Space)",
-              "lsp", [this] { lsp_request_completion(); });
-  add_command("lsp_goto_definition", "Jump to the definition (F12)", "lsp",
-              [this] { lsp_goto_definition(); });
-  add_command("lsp_find_references", "Find references (grr)", "lsp",
-              [this] { lsp_find_references(); });
-  add_command("lsp_rename", "Rename the symbol (LSP)", "lsp",
-              [this] { request_rename_prompt(); });
-  add_command("lsp_hover", "Show hover information", "lsp",
-              [this] { lsp_request_hover(); });
-  add_command("lsp_hover_or_diagnostic",
-              "Show the diagnostic at the cursor, else hover (K)", "lsp",
-              [this] { lsp_hover_or_diagnostic(); });
-  add_command("lsp_format", "Format the document or the selected range (LSP)",
-              "lsp", [this] { lsp_request_format(); });
-  add_command("lsp_code_action", "Show the code actions at the cursor (LSP)",
-              "lsp", [this] { lsp_request_code_actions(); });
-  add_command("lsp_signature_help", "Show signature help (LSP)", "lsp",
-              [this] { lsp_request_signature_help(/*announce=*/true); });
-  add_command("macro_toggle_recording", "Start or stop recording a macro (q)",
-              "macro", [this] { macro_toggle_recording(); });
-  add_command("macro_play_last", "Play the last recorded macro (@)", "macro",
-              [this] { macro_play_last(); });
-  add_command("macro_repeat_last", "Replay the last macro", "macro",
-              [this] { macro_repeat_last(); });
   add_command(
       "open_recent", "Switch to the most recent other file", "file", [this] {
         const std::string current = canon_path_or_same(tab().session.path());
@@ -425,34 +520,6 @@ void App::setup_keymap() {
         if (!attempted)
           status_notice_ = "No other recent file";
       });
-  add_command("search", "Search in the document", "search",
-              [this] { open_search_prompt(); });
-  add_command("search_next", "Select the next search match", "search",
-              [this] { search_move(true); });
-  add_command("search_prev", "Select the previous search match", "search",
-              [this] { search_move(false); });
-  add_command("search_select_all", "Select every search match", "search",
-              [this] { search_select_all(); });
-  add_command("search_whole_word", "Toggle whole-word search", "search",
-              [this] { toggle_whole_word_search(); });
-  add_command("search_regex", "Toggle regex (PCRE2) search", "search",
-              [this] { toggle_regex_search(); });
-  add_command("search_clear", "Clear the active search", "search",
-              [this] { clear_search(); });
-  add_command("replace", "Replace the current match", "search",
-              [this] { open_replace_prompt(false); });
-  add_command("replace_all", "Replace every match", "search",
-              [this] { open_replace_prompt(true); });
-  add_command("replace_smart",
-              "Replace: LSP rename when the server supports it", "lsp",
-              [this] { replace_smart(); });
-  add_command("nav_back", "Return to the previous jump position", "nav",
-              [this] { nav_back(); });
-  add_command("nav_forward", "Move forward to the next jump position", "nav",
-              [this] { nav_forward(); });
-  // Kept for configs and docs written against the LSP-only name.
-  add_command("lsp_nav_back", "Return to the previous jump position", "lsp",
-              [this] { nav_back(); });
   // -- mouse -----------------------------------------------------------------
   // The pointer gesture commands read mouse_byte_ (set by the event
   // handler just before the keymap dispatch), so binding a click is the
@@ -531,8 +598,6 @@ void App::setup_keymap() {
         }
         open_context_menu(node.name, std::move(card));
       });
-  add_command("switch_back", "Return to the previous mode", "app",
-              [this] { switch_state_back(); });
   // -- panel focus ------------------------------------------------------------
   // Category "panel": execute() must not drag the careted body into view
   // while the keyboard belongs to another panel.
@@ -893,10 +958,6 @@ void App::setup_keymap() {
   });
 
   // -- files ------------------------------------------------------------------
-  add_command("save_file", "Save the current file", "file",
-              [this] { save_file(); });
-  add_command("save_session", "Save the session file now", "file",
-              [this] { save_session(); });
   add_command("save_file_as", "Save to a chosen path", "file", [this] {
     dialog_intent_ = detail::Dialog_intent::save_as;
     dialog_.show_save(*window_);
@@ -926,16 +987,6 @@ void App::setup_keymap() {
   // (switch_tab/close_tab) stay the authority the tests drive. close_tab's
   // card is built in open_close_confirm; tab_close just carries the ACTIVE
   // index there.
-  add_command("tab_next", "Switch to the next tab (wraps)", "tabs",
-              [this] { tab_next(); });
-  add_command("tab_prev", "Switch to the previous tab (wraps)", "tabs",
-              [this] { tab_prev(); });
-  add_command("tab_new", "Open a fresh untitled tab", "tabs",
-              [this] { tab_new(); });
-  add_command("tab_close", "Close the active tab", "tabs",
-              [this] { tab_close(); });
-  add_command("tab_reopen", "Reopen the most recently closed tab", "tabs",
-              [this] { static_cast<void>(tab_reopen()); });
   // ctrl-1..8 pick the exact slot; ctrl-9 is tab_last — beyond the eight
   // slots a keyboard can name, the wrap-around target keeps working at any
   // count.
@@ -949,8 +1000,6 @@ void App::setup_keymap() {
 
   // -- app / modes
   // --------------------------------------------------------------
-  add_command("quit", "Quit (unsaved changes block)", "app",
-              [this] { request_quit(); });
   add_command(
       "quit_forget", "Quit now, discarding unsaved changes", "app", [this] {
         if (any_tab_busy() || active_streaming_edit()) {
@@ -1035,8 +1084,6 @@ void App::setup_keymap() {
                      keymap::state::message(switched.error()));
     }
   });
-  add_command("exit_state", "Leave the active mode (back to typing)", "app",
-              [this] { switch_state_off(); });
   // -- M-x echo line
   // --------------------------------------------------------------
   // UTF-8 continuation-byte test for the query caret math
@@ -1115,8 +1162,6 @@ void App::setup_keymap() {
     switch_state_back();
     execute(id);
   });
-  add_command("mx_cancel", "M-x: dismiss without running", "app",
-              [this] { switch_state_back(); });
 
   // -- prompt / popup dialog commands ----------------------------------------
   // detail::Prompt editing mirrors the M-x caret math (UTF-8 aware, byte offsets).
@@ -1217,15 +1262,9 @@ void App::setup_keymap() {
     if (submitted.submit)
       submitted.submit(submitted.buffer);
   });
-  add_command("prompt_cancel", "detail::Prompt: dismiss without submitting", "app",
-              [this] { switch_state_back(); });
   // The popup commands route through popup_dismiss, which moves the live
   // popup out BEFORE leaving the state, so the state's on_exit (Esc/C-g and
   // any other exit) only runs the decline callback exactly once.
-  add_command("popup_yes", "detail::Popup: accept", "app",
-              [this] { popup_dismiss(true); });
-  add_command("popup_no", "detail::Popup: decline", "app",
-              [this] { popup_dismiss(false); });
   add_command("popup_accept", "detail::Popup: choose the default answer", "app",
               [this] {
                 // Enter takes the visible default ([Y/n] accepts, [y/N]
@@ -1330,12 +1369,6 @@ void App::setup_keymap() {
   // Category "fuzzy": the popup owns the keyboard (a redirect state), so a
   // command must not drag the body caret into view. Every editing command
   // guards on fuzzy_: an overridden binding may fire after the popup closed.
-  add_command("fuzzy_find", "Find a file by fuzzy name (Ctrl-Shift-P)", "fuzzy",
-              [this] { open_fuzzy(); });
-  add_command("fuzzy_accept", "Fuzzy: open the selected file", "fuzzy",
-              [this] { fuzzy_accept_selected(); });
-  add_command("fuzzy_cancel", "Fuzzy: dismiss without opening", "fuzzy",
-              [this] { switch_state_back(); });
   add_command("fuzzy_next", "Fuzzy: select the next match", "fuzzy", [this] {
     if (fuzzy_ && !fuzzy_->results.empty())
       fuzzy_->selected = (fuzzy_->selected + 1) % fuzzy_->results.size();
@@ -1430,18 +1463,6 @@ void App::setup_keymap() {
                keymap::state::message(added.error()));
 
   // -- references band (grr) --------------------------------------------------
-  add_command("references_next", "References: select the next hit",
-              "references", [this] { references_move(1); });
-  add_command("references_prev", "References: select the previous hit",
-              "references", [this] { references_move(-1); });
-  add_command("references_accept",
-              "References: open the selected hit (rename mode applies)",
-              "references", [this] { references_accept(); });
-  add_command("references_click",
-              "References: select the row under the pointer", "references",
-              [this] { references_click(); });
-  add_command("references_cancel", "References: dismiss the list", "references",
-              [this] { references_close(); });
 
   // A redirect state like fuzzy: unbound keys die here and text is inert
   // (the list has no query line). open_references_band switches storage in
@@ -1463,27 +1484,10 @@ void App::setup_keymap() {
   // -- gR confirm: the same band, in rename mode ------------------------------
   // The list/peek/pointer all come from the references surface; only the
   // accept action differs (Enter applies the recorded edits).
-  add_command("rename_apply",
-              "Rename: apply the rename to every listed occurrence",
-              "references", [this] { rename_apply(); });
-  add_command("rename_cancel", "Rename: dismiss without changing anything",
-              "references", [this] { rename_cancel(); });
-
   // -- file manager commands and state ---------------------------------------
   // Same redirect contract as the fuzzy finder: the popup owns the keyboard,
   // and every command guards on browser_ because an overridden binding may
   // fire after the popup closed.
-  add_command("browser_accept",
-              "File manager: enter the directory / open the file", "browser",
-              [this] { browser_enter(); });
-  add_command("browser_choose", "Workspace chooser: use the viewed directory",
-              "browser", [this] { browser_choose(); });
-  add_command("browser_cancel", "File manager: dismiss without opening",
-              "browser", [this] { switch_state_back(); });
-  add_command("browser_up", "File manager: go to the parent directory",
-              "browser", [this] { browser_up(); });
-  add_command("browser_backspace", "File manager: erase the filter (or go up)",
-              "browser", [this] { browser_backspace(); });
   add_command("browser_next", "File manager: select the next entry", "browser",
               [this] {
                 if (browser_ && !browser_->visible.empty())

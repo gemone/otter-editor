@@ -255,6 +255,20 @@ void App::setup_keymap() {
   const auto ed = [this](auto fn, auto... args) -> std::function<void()> {
     return [this, fn, args...] { std::invoke(fn, tab().editor, args...); };
   };
+  // Panel rows that forward to a view behind a null guard: the guard and
+  // the call are the whole body (output log, terminal, the file-tree list).
+  const auto gv = [this](auto view, auto fn, auto... args) -> std::function<void()> {
+    return [this, view, fn, args...] {
+      if (auto *v = this->*view)
+        std::invoke(fn, v, args...);
+    };
+  };
+  const auto gt = [this](auto fn) -> std::function<void()> {
+    return [this, fn] {
+      if (auto *panel = focused_file_tree())
+        std::invoke(fn, panel);
+    };
+  };
   // The redirect states share one registration seam: name/display are the
   // block's data, the hooks are the state's behavior, and the register-and-
   // log tail is this one helper.
@@ -583,43 +597,22 @@ void App::setup_keymap() {
   // Category "list": like "panel", execute() must not pull the editor caret
   // for a list move (the keyboard belongs to the sidebar). Every list
   // command resolves the FOCUSED panel and no-ops unless it is the tree.
-  add_command("list_next", "Select the next file-tree row", "list", [this] {
-    if (auto *panel = focused_file_tree())
-      panel->list_next();
-  });
-  add_command("list_prev", "Select the previous file-tree row", "list", [this] {
-    if (auto *panel = focused_file_tree())
-      panel->list_prev();
-  });
-  add_command("list_activate", "Open the selected file or toggle a directory",
-              "list", [this] {
-                if (auto *panel = focused_file_tree())
-                  panel->list_activate();
-              });
-  add_command("list_expand", "Expand the selected directory", "list", [this] {
-    if (auto *panel = focused_file_tree())
-      panel->list_expand();
-  });
-  add_command("list_collapse",
-              "Collapse the selected directory, or jump to its parent", "list",
-              [this] {
-                if (auto *panel = focused_file_tree())
-                  panel->list_collapse();
-              });
-  add_command("list_parent", "Select the parent directory", "list", [this] {
-    if (auto *panel = focused_file_tree())
-      panel->list_parent();
-  });
+  add_command("list_next", "Select the next file-tree row", "list",
+              gt(&ui::File_tree_view::list_next));
+  add_command("list_prev", "Select the previous file-tree row", "list",
+              gt(&ui::File_tree_view::list_prev));
+  add_command("list_activate", "Open the selected file or toggle a directory", "list",
+              gt(&ui::File_tree_view::list_activate));
+  add_command("list_expand", "Expand the selected directory", "list",
+              gt(&ui::File_tree_view::list_expand));
+  add_command("list_collapse", "Collapse the selected directory, or jump to its parent", "list",
+              gt(&ui::File_tree_view::list_collapse));
+  add_command("list_parent", "Select the parent directory", "list",
+              gt(&ui::File_tree_view::list_parent));
   add_command("list_scroll_up", "Scroll the file tree up one row", "list",
-              [this] {
-                if (auto *panel = focused_file_tree())
-                  panel->list_scroll_up();
-              });
+              gt(&ui::File_tree_view::list_scroll_up));
   add_command("list_scroll_down", "Scroll the file tree down one row", "list",
-              [this] {
-                if (auto *panel = focused_file_tree())
-                  panel->list_scroll_down();
-              });
+              gt(&ui::File_tree_view::list_scroll_down));
   // -- file operations --------------------------------------------------------
   // Category "panel": like a focus move, an operation must not drag the body
   // caret into view. Defaults come from the focused tree selection or the
@@ -660,30 +653,16 @@ void App::setup_keymap() {
                   focus_manager_.set_focus(output_container_->id());
                 }
               });
-  add_command("output_clear", "Clear the output panel", "list", [this] {
-    if (output_view_ != nullptr)
-      output_view_->clear();
-  });
+  add_command("output_clear", "Clear the output panel", "list",
+              gv(&App::output_view_, &ui::Output_view::clear));
   add_command("output_scroll_up", "Scroll the output panel up one row", "list",
-              [this] {
-                if (output_view_ != nullptr)
-                  output_view_->scroll_rows(-1);
-              });
-  add_command("output_scroll_down", "Scroll the output panel down one row",
-              "list", [this] {
-                if (output_view_ != nullptr)
-                  output_view_->scroll_rows(1);
-              });
+              gv(&App::output_view_, &ui::Output_view::scroll_rows, -1));
+  add_command("output_scroll_down", "Scroll the output panel down one row", "list",
+              gv(&App::output_view_, &ui::Output_view::scroll_rows, 1));
   add_command("output_scroll_top", "Scroll the output panel to the top", "list",
-              [this] {
-                if (output_view_ != nullptr)
-                  output_view_->scroll_to_top();
-              });
-  add_command("output_scroll_bottom", "Scroll the output panel to the tail",
-              "list", [this] {
-                if (output_view_ != nullptr)
-                  output_view_->scroll_to_bottom();
-              });
+              gv(&App::output_view_, &ui::Output_view::scroll_to_top));
+  add_command("output_scroll_bottom", "Scroll the output panel to the tail", "list",
+              gv(&App::output_view_, &ui::Output_view::scroll_to_bottom));
   // -- terminal ---------------------------------------------------------------
   // Lifecycle commands are "panel" (a focus move must not pull the editor
   // caret); view actions are "list" for the same reason. The panel key
@@ -703,39 +682,19 @@ void App::setup_keymap() {
   add_command("terminal_close", "Terminate the shell and hide the terminal",
               "panel", [this] { static_cast<void>(terminal_close()); });
   add_command("terminal_restart", "Restart the terminal's shell", "panel",
-              [this] {
-                if (terminal_view_ != nullptr)
-                  static_cast<void>(terminal_view_->restart());
-              });
-  add_command("terminal_copy", "Copy the terminal selection", "list", [this] {
-    if (terminal_view_ != nullptr)
-      terminal_view_->copy_selection();
-  });
+              gv(&App::terminal_view_, &terminal::Terminal_view::restart));
+  add_command("terminal_copy", "Copy the terminal selection", "list",
+              gv(&App::terminal_view_, &terminal::Terminal_view::copy_selection));
   add_command("terminal_paste", "Paste the clipboard into the terminal", "list",
-              [this] {
-                if (terminal_view_ != nullptr)
-                  terminal_view_->paste_clipboard();
-              });
+              gv(&App::terminal_view_, &terminal::Terminal_view::paste_clipboard));
   add_command("terminal_scroll_up", "Scroll the terminal view up", "list",
-              [this] {
-                if (terminal_view_ != nullptr)
-                  terminal_view_->scroll_lines(3);
-              });
+              gv(&App::terminal_view_, &terminal::Terminal_view::scroll_lines, 3));
   add_command("terminal_scroll_down", "Scroll the terminal view down", "list",
-              [this] {
-                if (terminal_view_ != nullptr)
-                  terminal_view_->scroll_lines(-3);
-              });
-  add_command("terminal_scroll_page_up", "Scroll the terminal view a page up",
-              "list", [this] {
-                if (terminal_view_ != nullptr)
-                  terminal_view_->scroll_page(1);
-              });
-  add_command("terminal_scroll_page_down",
-              "Scroll the terminal view a page down", "list", [this] {
-                if (terminal_view_ != nullptr)
-                  terminal_view_->scroll_page(-1);
-              });
+              gv(&App::terminal_view_, &terminal::Terminal_view::scroll_lines, -3));
+  add_command("terminal_scroll_page_up", "Scroll the terminal view a page up", "list",
+              gv(&App::terminal_view_, &terminal::Terminal_view::scroll_page, 1));
+  add_command("terminal_scroll_page_down", "Scroll the terminal view a page down", "list",
+              gv(&App::terminal_view_, &terminal::Terminal_view::scroll_page, -1));
   add_command("scroll_line_up", "Scroll the view up one line", "view", [this] {
     active_editor_view().scroll_rows(-1);
     after_view_scroll();
@@ -960,16 +919,16 @@ void App::setup_keymap() {
               [this] { mx_.query.move_end(); });
   add_command("mx_kill_to_end", "M-x: erase from the caret to the end", "app",
               [this] { mx_.query.kill_to_end(); mx_refilter(); });
-  add_command("mx_prev", "M-x: previous candidate", "app", [this] {
-    if (mx_.selected > 0)
-      --mx_.selected;
-    else if (!mx_.filtered.empty())
-      mx_.selected = mx_.filtered.size() - 1;
-  });
-  add_command("mx_next", "M-x: next candidate", "app", [this] {
-    if (!mx_.filtered.empty())
-      mx_.selected = (mx_.selected + 1) % mx_.filtered.size();
-  });
+  add_command("mx_prev", "M-x: previous candidate", "app",
+              [this] {
+                mx_.selected = detail::selection_prev(mx_.selected,
+                                                      mx_.filtered.size());
+              });
+  add_command("mx_next", "M-x: next candidate", "app",
+              [this] {
+                mx_.selected = detail::selection_next(mx_.selected,
+                                                      mx_.filtered.size());
+              });
 
   // -- prompt / popup dialog commands ----------------------------------------
   // detail::Prompt editing mirrors the M-x caret math (UTF-8 aware, byte offsets).
@@ -1141,18 +1100,19 @@ void App::setup_keymap() {
   // Category "fuzzy": the popup owns the keyboard (a redirect state), so a
   // command must not drag the body caret into view. Every editing command
   // guards on fuzzy_: an overridden binding may fire after the popup closed.
-  add_command("fuzzy_next", "Fuzzy: select the next match", "fuzzy", [this] {
-    if (fuzzy_ && !fuzzy_->results.empty())
-      fuzzy_->selected = (fuzzy_->selected + 1) % fuzzy_->results.size();
-  });
+  add_command("fuzzy_next", "Fuzzy: select the next match", "fuzzy",
+              [this] {
+                if (!fuzzy_)
+                  return;
+                fuzzy_->selected = detail::selection_next(
+                    fuzzy_->selected, fuzzy_->results.size());
+              });
   add_command("fuzzy_prev", "Fuzzy: select the previous match", "fuzzy",
               [this] {
-                if (!fuzzy_ || fuzzy_->results.empty())
+                if (!fuzzy_)
                   return;
-                if (fuzzy_->selected > 0)
-                  --fuzzy_->selected;
-                else
-                  fuzzy_->selected = fuzzy_->results.size() - 1;
+                fuzzy_->selected = detail::selection_prev(
+                    fuzzy_->selected, fuzzy_->results.size());
               });
   add_command("fuzzy_backspace", "Fuzzy: erase the character before the caret", "fuzzy",
               [this] {
@@ -1241,18 +1201,17 @@ void App::setup_keymap() {
   // fire after the popup closed.
   add_command("browser_next", "File manager: select the next entry", "browser",
               [this] {
-                if (browser_ && !browser_->visible.empty())
-                  browser_->selected =
-                      (browser_->selected + 1) % browser_->visible.size();
-              });
-  add_command("browser_prev", "File manager: select the previous entry",
-              "browser", [this] {
-                if (!browser_ || browser_->visible.empty())
+                if (!browser_)
                   return;
-                if (browser_->selected > 0)
-                  --browser_->selected;
-                else
-                  browser_->selected = browser_->visible.size() - 1;
+                browser_->selected = detail::selection_next(
+                    browser_->selected, browser_->visible.size());
+              });
+  add_command("browser_prev", "File manager: select the previous entry", "browser",
+              [this] {
+                if (!browser_)
+                  return;
+                browser_->selected = detail::selection_prev(
+                    browser_->selected, browser_->visible.size());
               });
   add_command("browser_delete", "File manager: erase the character at the caret", "browser",
               [this] {

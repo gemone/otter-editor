@@ -4,6 +4,21 @@
 
 namespace otter::app::detail {
 
+// Wrap-around list selection shared by the palette, the finder and the
+// file manager rows: next wraps from the tail, prev from the head; an
+// empty list is a no-op (every refilter resets `selected`, so a stale
+// index over an empty list cannot arise).
+inline std::size_t selection_next(std::size_t selected, std::size_t count) {
+  return count == 0 ? selected : (selected + 1) % count;
+}
+
+inline std::size_t selection_prev(std::size_t selected, std::size_t count) {
+  if (count == 0)
+    return selected;
+  return selected > 0 ? selected - 1 : count - 1;
+}
+
+
 
 // Fire one hook along the focused document's canonical mode stack through
 // the engine's emit_hook. One variadic template, not per-shape member

@@ -1811,6 +1811,18 @@ void App::dispatch_key(const key::Key &k, bool evaluate_triggers) {
     return;
   }
 
+  // A redirect state owns the WHEEL while it is open: the palette or
+  // picker pages its own list instead of the panel the keyboard focus
+  // sits in — a file tree holding focus must not scroll behind M-x. The
+  // state's own bindings answer first; an unbound notch keeps the panel's
+  // scrolling (a redirect without wheel rows does not blind the tree).
+  if (auto *st = states_.active();
+      st != nullptr &&
+      st->text_input_policy == keymap::state::Text_input_policy::redirect &&
+      (k.code == key::kMouseWheelUp || k.code == key::kMouseWheelDown) &&
+      feed_layer(k, st->keymap, {}, st->name))
+    return;
+
   // 1b. a focused non-editor panel owns the keyboard: its own key layer,
   // then base. The active state and every mode layer are skipped — a file
   // list or placeholder must not fall through to Vim bindings, and an

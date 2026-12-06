@@ -301,6 +301,9 @@ public:
   // Closing the active tab activates its neighbor; closing the last tab
   // opens a fresh untitled one, so the list never empties.
   bool close_tab(std::size_t index);
+  // The pane whose tab strip sits under the point (positional wheel over
+  // the strip), or null.
+  Editor_pane *strip_at(float x, float y);
   // Any tab with unsaved work (the quit guard; the status bar's dot tracks
   // the ACTIVE tab through doc_dirty()).
   bool any_tab_dirty() const;
@@ -2012,6 +2015,9 @@ private:
     // buffer in the global registry; the same buffer may appear in several
     // panes, each with its own active entry.
     Pane_tabs tabs;
+  // The strip's manual scroll window (0 = follow the active tab). A wheel
+  // over the strip sets it; switching tabs resets it (reveal the target).
+  std::size_t strip_first = 0;
     // The pane's saved anchor per tab (a split that survives switches).
     std::unordered_map<std::uint64_t, editor::Visual_row> scroll_by_tab;
     // First painted line of the current search-highlight ranges; the draw

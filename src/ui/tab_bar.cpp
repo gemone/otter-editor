@@ -10,7 +10,8 @@
 namespace otter::ui {
 
 Tab_bar_geometry compute_tab_bar(Rect container,
-                                 const std::vector<Tab_bar_item> &items) {
+                                 const std::vector<Tab_bar_item> &items,
+                                 std::optional<std::size_t> first) {
   Tab_bar_geometry out;
   // min(): a panel shorter than the strip would still get a 28 px strip
   // hanging below it, drawing (and eating clicks) over whatever panel sits
@@ -53,6 +54,19 @@ Tab_bar_geometry compute_tab_bar(Rect container,
     return std::clamp(items[index].width + 2.0f * kTabPad + kTabCloseZone,
                       kTabMinWidth, kTabMaxWidth);
   };
+  if (first.has_value()) {
+    // An explicit window start: lay from there (clamped), no active-follow
+    // -- the caller owns the window (the strip's wheel scrolling).
+    const std::size_t start =
+        std::min(first.value(), items.size() > 0 ? items.size() - 1 : 0);
+    out.entries = layout_from(start);
+    out.overflow_before = !out.entries.empty() && out.entries.front().index > 0;
+    out.overflow_after =
+        !out.entries.empty() && out.entries.back().index + 1 < items.size();
+    out.truncated = (out.entries.empty() && !items.empty()) ||
+                    out.overflow_before || out.overflow_after;
+    return out;
+  }
   out.entries = layout_from(0);
   // The ACTIVE tab must stay on screen: with more tabs than the strip can
   // show, build the window starting AT the active row, then prepend earlier

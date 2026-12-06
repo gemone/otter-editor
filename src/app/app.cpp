@@ -1117,6 +1117,29 @@ void App::handle_event(const sdl::Event &event) {
     if (whole == 0)
       return;
     pending_scroll_ -= static_cast<float>(whole);
+
+    // A notch over a pane's tab strip scrolls THAT strip (positional wheel,
+    // one tab per notch). The manual window lives until the next tab
+    // activation (activate_tab resets it); the follow state's window start
+    // is the wheel's base so scrolling up from the active tab works.
+    if (Editor_pane *strip_pane = strip_at(event.mouse_x, event.mouse_y)) {
+      const std::size_t count = tab_bar_items(*strip_pane).size();
+      if (count > 0) {
+        std::size_t base = strip_pane->strip_first;
+        if (base == 0) {
+          const ui::Tab_bar_geometry geo = tab_bar_geometry(*strip_pane);
+          base = geo.entries.empty() ? 0 : geo.entries.front().index;
+        }
+        const long delta = whole > 0 ? -static_cast<long>(whole)
+                                     : static_cast<long>(whole);
+        const long next =
+            std::clamp<long>(static_cast<long>(base) + delta, 0,
+                             static_cast<long>(count - 1));
+        strip_pane->strip_first = static_cast<std::size_t>(next);
+      }
+      pending_scroll_ = 0.0f;
+      return;
+    }
     const std::uint32_t code =
         whole > 0 ? key::kMouseWheelUp : key::kMouseWheelDown;
     const int steps = whole > 0 ? whole : -whole;

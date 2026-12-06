@@ -350,6 +350,8 @@ bool translate(const SDL_Event &in, Event &out) {
     out.type = Event_type::mouse_wheel;
     out.wheel_y = y;
     out.wheel_x = in.wheel.x;
+    out.mouse_x = in.wheel.mouse_x;
+    out.mouse_y = in.wheel.mouse_y;
     // wheel chords (ctrl-wheel etc.) are keymap-bindable: carry the global
     // modifier state like mouse buttons do
     out.key_mods = mod_mask(SDL_GetModState());
@@ -511,13 +513,16 @@ void push_raw_key(std::uint32_t keycode, bool shift, bool ctrl, bool alt) {
   SDL_PushEvent(&event);
 }
 
-void push_wheel(float y, bool flipped) {
+void push_wheel(float y, bool flipped, float x, float py) {
   SDL_Event event;
   SDL_zero(event);
   event.type = SDL_EVENT_MOUSE_WHEEL;
   event.wheel.y = y;
+  event.wheel.x = 0.0f;
   event.wheel.direction =
       flipped ? SDL_MOUSEWHEEL_FLIPPED : SDL_MOUSEWHEEL_NORMAL;
+  event.wheel.mouse_x = x;
+  event.wheel.mouse_y = py;
   SDL_PushEvent(&event);
 }
 

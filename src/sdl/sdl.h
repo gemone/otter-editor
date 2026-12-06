@@ -172,7 +172,11 @@ void push_text_input(std::string_view text);
 void push_text_editing(std::string_view text, int start = -1, int length = -1);
 // Test seam: synthetic wheel event; flipped simulates a platform with
 // reversed natural scrolling (the value is normalized like the real path).
-void push_wheel(float y, bool flipped = false);
+// The wheel's pointer coordinates default to the body area (360, 400) --
+// NOT the tab strip: a strip notch scrolls the strip, so a test that wants
+// the body must point away from y<28.
+void push_wheel(float y, bool flipped = false, float x = 360.0f,
+                float py = 400.0f);
 // Test seam: synthetic left-button press at window coordinates (x, y);
 // clicks simulates double/triple presses, down=false a release. `mods`
 // carries otter key::mod bits (the same layout Event::key_mods uses): the

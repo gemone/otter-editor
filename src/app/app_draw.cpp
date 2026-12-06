@@ -545,7 +545,11 @@ void App::draw() {
         continue;
       const std::vector<ui::Tab_bar_item> items = tab_bar_items(*pane);
       ui::draw_tab_bar(*backend_,
-                       ui::compute_tab_bar(pane->container->rect(), items),
+                       ui::compute_tab_bar(
+                           pane->container->rect(), items,
+                           pane->strip_first == 0
+                               ? std::nullopt
+                               : std::optional<std::size_t>(pane->strip_first)),
                        items, strip_palette);
     }
   }

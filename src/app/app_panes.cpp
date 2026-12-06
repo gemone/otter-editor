@@ -236,25 +236,7 @@ App::Editor_pane *App::create_editor_pane(const std::string &id,
 
 void App::split_editor_pane(ui::Split_direction direction, bool new_first) {
   if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
-  if (blocked_in_render("split panes"))
-      return;;
+      return;
   Editor_pane *source = focused_editor_pane();
   if (source == nullptr)
     return;
@@ -311,12 +293,12 @@ void App::split_editor_pane(ui::Split_direction direction, bool new_first) {
     status_notice_ = "Cannot split this editor pane";
     return;
   }
-  // The new pane opens the SAME tab list at the same active entry (a split
-  // duplicates the current view; per-pane navigation diverges afterwards).
-  pane->tabs = source->tabs;
-  pane->tabs.active = source->tabs.active;
-  // Every tab in the copied list starts the reused slot from the SOURCE
-  // pane's current view state (a stale tombstone must not resurface).
+  // The split carries ONLY the active tab (ruling 2026-12-06): the new
+  // pane starts where the source's keyboard is — a fresh :split — and the
+  // two groups diverge from there. The rest of the source's group stays.
+  pane->tabs.assign_single(source->tabs.entries[source->tabs.active]);
+  // The carried tab starts the reused slot from the SOURCE pane's current
+  // view state (a stale tombstone must not resurface).
   for (Tab *shown : pane->tabs)
     shown->editor.copy_view_state(source->view_slot, slot);
   // The new pane shows the same top row as the source (spec: inherit the
@@ -334,7 +316,7 @@ void App::split_editor_pane(ui::Split_direction direction, bool new_first) {
 
 void App::close_focused_editor_pane() {
   if (blocked_in_render("close a pane"))
-      return;;
+      return;
   Editor_pane *pane = focused_editor_pane();
   if (pane == nullptr || editor_panes_.size() <= 1) {
     status_notice_ = "Cannot close the last editor pane";
@@ -495,25 +477,7 @@ void App::focus_next_editor_pane() {
 bool App::move_tab_to_pane(std::size_t index, std::string_view target_pane,
                            std::size_t at) {
   if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
-  if (blocked_in_render("move tabs"))
-      return false;;
+      return false;
   Editor_pane *src = focused_editor_pane();
   if (src == nullptr || index >= src->tabs.size())
     return false;
@@ -1347,6 +1311,9 @@ void App::activate_tab(std::size_t index) {
   if (Tab *outgoing = pane->tab(); outgoing != nullptr && outgoing != incoming)
     syntax_.park(outgoing->id, outgoing->doc);
   pane->tabs.active = index;
+  // A manual strip window dies on any activation: the target must be
+  // visible without a wheel chase.
+  pane->strip_first = 0;
   rebind_active_surfaces();
   static_cast<void>(resolve_external_change());
   // Strictly after resolve_external_change: a watcher reload already
@@ -1517,7 +1484,14 @@ bool App::close_tab(std::size_t index) {
   if (tab_closing_ == pane->tabs[index])
     return false;
   Tab &t = *pane->tabs[index];
-  if (unsaved(t)) {
+  // A buffer another pane's list still holds is not going anywhere: only
+  // the LAST holder runs the unsaved prompt (ruling 2026-12-06). Busy is
+  // checked above regardless — a shared tab's running job still blocks.
+  bool last_holder = true;
+  for (const auto &other : editor_panes_)
+    if (other.get() != pane && other->tabs.holds_id(t.id))
+      last_holder = false;
+  if (last_holder && unsaved(t)) {
     // An untitled dirty tab has no file to save onto (the card's Save would
     // have nothing to write; the save-as flow is a deliberate scope cut),
     // so it keeps the plain refusal.
@@ -2096,8 +2070,23 @@ void App::install_filetree_asks(ui::File_tree_view &view) {
       [this](const ui::Filetree_row &row) { return filetree_decorate(row); });
 }
 
+App::Editor_pane *App::strip_at(float x, float y) {
+  for (const auto &pane : editor_panes_) {
+    if (pane->container == nullptr || pane->container->rect().empty())
+      continue;
+    const ui::Rect &r = pane->container->rect();
+    if (r.contains(x, y) &&
+        y < r.y + std::min(r.h, ui::kTabBarHeight))
+      return pane.get();
+  }
+  return nullptr;
+}
+
 ui::Tab_bar_geometry App::tab_bar_geometry(const Editor_pane &pane) const {
-  return ui::compute_tab_bar(pane.container->rect(), tab_bar_items(pane));
+  return ui::compute_tab_bar(pane.container->rect(), tab_bar_items(pane),
+                             pane.strip_first == 0
+                                 ? std::nullopt
+                                 : std::optional<std::size_t>(pane.strip_first));
 }
 
 ui::Rect App::editor_body_rect(const Editor_pane &pane) const {

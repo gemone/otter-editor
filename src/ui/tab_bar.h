@@ -69,8 +69,12 @@ struct Tab_bar_geometry {
 // right edge would exceed the strip (never overdraw); the cap applies before
 // the width stop, so exactly kTabMaxVisible short tabs lay even on a wide
 // strip — items beyond either limit sit behind the drawn "…" (geo.truncated).
+// `first` pins the window's start for a caller that owns a scroll offset;
+// the default keeps the active-follow behavior (the window slides so the
+// active tab's row is laid).
 Tab_bar_geometry compute_tab_bar(Rect container,
-                                 const std::vector<Tab_bar_item> &items);
+                                 const std::vector<Tab_bar_item> &items,
+                                 std::optional<std::size_t> first = std::nullopt);
 
 // What a press at (x, y) means, or nullopt: no tab (the strip's remainder
 // and the "…" zone carry no meaning of their own — the App consumes such a

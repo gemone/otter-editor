@@ -1461,11 +1461,12 @@ TEST_CASE("tabs reorder and move between panes") {
   CHECK(text_of(app.tab_document(1)) == "gamma\n");
   CHECK(text_of(app.tab_document(2)) == "alpha\n");
 
-  // Move `c` to the right pane (which does not list it yet). The drop
-  // focuses the destination pane.
+  // Move `c` to the right pane. With the single-tab split carry, the
+  // right pane lists [b]; the drop appends c and focuses it.
   REQUIRE(app.move_tab_to_pane(1, "editor-2", 2));
-  CHECK(app.tab_count() == 3); // right: [a, b, c]
-  CHECK(text_of(app.tab_document(0)) == "alpha\n");
+  CHECK(app.tab_count() == 2); // right: [b, c]
+  CHECK(text_of(app.tab_document(0)) == "beta\n");
+  CHECK(text_of(app.tab_document(1)) == "gamma\n");
   CHECK(app.session_path() == c); // the moved tab is active in the target
   run_command(app, "window_next");
   CHECK(app.tab_count() == 2); // left: [b, a]
@@ -1535,7 +1536,7 @@ TEST_CASE("closing a pane drops its tabs' watcher registrations") {
   }
 }
 
-TEST_CASE("the close card answers the owner pane even after the focus moved") {
+TEST_CASE("a close shared by another pane skips the card; the last holder asks") {
   REQUIRE(g_env);
   App app;
   otter::test::hide_files_panel(app);
@@ -1543,20 +1544,27 @@ TEST_CASE("the close card answers the owner pane even after the focus moved") {
   const std::string b = write_file("otter_tabs_card_focus_b.txt", "beta\n");
   REQUIRE(app.load_file(a));
   REQUIRE(app.editor().on_text_input("X")); // dirty in the primary pane
-  run_command(app, "window_split_right");   // focus B (shares [a])
+  run_command(app, "window_split_right");   // B carries a (single-tab carry)
   REQUIRE(app.load_file(b));                // B = [a, b], active b
   run_command(app, "window_next");          // focus A, whose tab 0 is `a`
-  REQUIRE_FALSE(app.close_tab(0));          // the card
-  run_command(app, "window_next");          // the focus moves off the owner
-  app.popup_run_action(0);                  // Save, answered from pane B
-  push_quit_cmd(); // the loop lands the write, then the close, then quits
-  REQUIRE(app.run() == 0);
-  CHECK(read_file(a) == "Xalpha\n");
-  // `a` closed; the primary pane refilled and `b` still lives in B.
+
+  // A's list drops `a`, but B still holds it: the buffer survives the
+  // close, so no card runs (only the LAST holder prompts).
+  REQUIRE(app.close_tab(0));
+  CHECK(app.find_tab_by_path(a) != nullptr); // alive in B
+  CHECK(read_file(a) == "alpha\n");          // the dirty bytes stay unsaved
   CHECK(app.editor_pane_count() == 2);
-  CHECK(app.tab_count() == 1); // the refilled primary owns the focus
-  CHECK(app.session_path().empty());
-  CHECK(app.find_tab_by_path(b) != nullptr); // b survived in pane B
+
+  // Now close it where B holds it -- the LAST holder: the card runs there.
+  run_command(app, "window_next");      // focus B
+  REQUIRE(app.switch_tab(0)); // make a B's active tab
+  REQUIRE_FALSE(app.close_tab(0)); // the card
+  app.popup_run_action(1);         // Don't save
+  push_quit_cmd(); // the loop lands the decline, the close, then quits
+  REQUIRE(app.run() == 0);
+  CHECK(read_file(a) == "alpha\n");          // no write
+  CHECK(app.find_tab_by_path(a) == nullptr);  // gone
+  CHECK(app.find_tab_by_path(b) != nullptr);  // b survives in pane B
 }
 
 TEST_CASE("closing a pane sheds its tabs' parked scroll anchors") {
@@ -1650,17 +1658,16 @@ TEST_CASE("dragging a tab to a split tombstones the orphan slots") {
   REQUIRE(app.load_file(b));              // primary = [a, b], active b
   run_command(app, "window_split_right"); // B = [a, b] (slots cloned)
   run_command(app, "window_next");        // the drag arms on the PRIMARY
-  // Drag-to-edge split from the primary: the new pane keeps only b; the
-  // orphan tab a keeps a cloned entry at the NEW pane slot that must be
-  // tombstoned, not left carrying a live snapshot caret (a later slot
-  // reuse would resurrect the drag-time caret). B has a legitimate live
-  // slot-1 clone (it still shows a).
+  // Drag-to-edge split from the primary: with the single-tab carry the
+  // new pane lists ONLY b, so `a` has no view at the new pane's slot --
+  // nothing to tombstone there. The primary's slot-1 clone of a stays
+  // legitimate (the primary pane still shows a).
   app.split_with_tab(app.find_tab_by_path(b), ui::Split_direction::row, false);
   const otter::app::Tab *orphan = app.find_tab_by_path(a);
   REQUIRE(orphan != nullptr);
   CHECK(app.editor_pane_count() == 3);
   CHECK(orphan->editor.selections(2).empty());
-  CHECK(orphan->editor.selections(1).empty() == false);
+  CHECK(orphan->editor.selections(1).empty());
 }
 
 TEST_CASE("active-tab neighbour rules across reorder and cross-pane moves") {
@@ -1697,12 +1704,13 @@ TEST_CASE("active-tab neighbour rules across reorder and cross-pane moves") {
 
   // 4. Cross-pane move of a BACKGROUND tab: the destination activates the
   //    moved tab and takes the focus.
-  run_command(app, "window_split_right"); // right = [a, c, d, b] copy
+  run_command(app, "window_split_right"); // right = [b] (the active tab only)
   run_command(app, "window_next");        // focus left
   REQUIRE(app.move_tab_to_pane(1, "editor-2", 0)); // move c(1) to the right
-  // The right pane already lists c: the move just activates that view.
-  CHECK(app.active_tab_index() == 1);
-  CHECK(text_of(app.tab_document(1)) == "gamma\n");
+  // The right pane carried only the active tab at the split: c lands at
+  // index 0 and the move activates it.
+  CHECK(app.active_tab_index() == 0);
+  CHECK(text_of(app.tab_document(0)) == "gamma\n");
   // 5. Scroll round-trip through switches in this pane (the pin for the
   //    anchor rules that Pane_tabs will own).
   std::string big;

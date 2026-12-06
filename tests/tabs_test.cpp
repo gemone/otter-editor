@@ -1344,14 +1344,17 @@ TEST_CASE("vim C-w splits create and close editor panes") {
   CHECK(app.editor_pane_count() == 2);
   run_command(app, "window_split_down");
   CHECK(app.editor_pane_count() == 3);
-  run_command(app, "window_next");  // cycles onto the primary pane
-  run_command(app, "window_close"); // refused: it anchors the shell
-  CHECK(app.editor_pane_count() == 3);
-  run_command(app, "window_next"); // off the primary again
+  run_command(app, "window_next"); // cycles onto the primary pane
+  // The primary closes like any other pane (ruling 2026-12-06): the next
+  // pane's whole shell re-seats into the vector front, so the anchors
+  // (primary_pane(), editor_view_, editor_container_) follow it, and the
+  // closing contents run the normal close path.
   run_command(app, "window_close");
+  CHECK(app.editor_pane_count() == 2);
+  CHECK(text_of(app.document()) == "alpha\nbeta\ngamma\n"); // the shell anchors the survivor
   run_command(app, "window_close");
   CHECK(app.editor_pane_count() == 1);
-  // Only the primary pane remains: closing it is refused.
+  // Only one pane remains: closing the LAST pane is still refused.
   run_command(app, "window_close");
   CHECK(app.editor_pane_count() == 1);
 

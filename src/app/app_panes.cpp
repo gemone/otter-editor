@@ -323,11 +323,16 @@ void App::close_focused_editor_pane() {
     return;
   }
   if (pane->view_slot == 0) {
-    // The primary pane anchors the shell: editor_view_/editor_container_
-    // and the session's home pane point at it and nothing re-seats them,
-    // so closing it would leave every one of those reads dangling.
-    status_notice_ = "Cannot close the primary editor pane";
-    return;
+    // The primary pane CAN close (ruling 2026-12-06): the anchors are the
+    // SHELL's -- the vector front (primary_pane()), editor_view_ and
+    // editor_container_ -- so the next pane's whole shell takes the front
+    // and the closing contents run the normal close path from the other
+    // slot. No view state moves: tab lists and view slots travel with
+    // their shell; ids, the layout leaf and the focus follow.
+    std::swap(editor_panes_[0], editor_panes_[1]);
+    editor_view_ = editor_panes_[0]->view;
+    editor_container_ = editor_panes_[0]->container;
+    pane = editor_panes_[1].get(); // the closing shell; rescanned below
   }
   std::size_t index = 0;
   for (std::size_t i = 0; i < editor_panes_.size(); ++i)

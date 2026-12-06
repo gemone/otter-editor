@@ -510,14 +510,14 @@ void App::set_command_max_size(std::size_t size) {
 }
 
 void App::set_search_timeout_ms(std::uint32_t milliseconds) {
-  search_timeout_ms_ = std::clamp<std::uint32_t>(milliseconds, 1, 10000);
+  search_.timeout_ms = std::clamp<std::uint32_t>(milliseconds, 1, 10000);
 }
 
 void App::set_regex_search(bool enabled) {
-  if (search_regex_ == enabled)
+  if (search_.regex == enabled)
     return;
-  search_regex_ = enabled;
-  if (search_query_) {
+  search_.regex = enabled;
+  if (search_.query) {
     cancel_replace_all(); // a queued/streaming job used the old engine
     restart_search_scan();
     search_jump_pending_ = true;

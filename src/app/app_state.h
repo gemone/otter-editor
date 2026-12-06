@@ -32,6 +32,7 @@
 #include "app/tab.h"
 #include "command/command.h"
 #include "editor/regex.h"
+#include "editor/search_engine.h"
 #include "file/browser.h"
 #include "file/file.h"
 #include "file/fuzzy.h"
@@ -80,6 +81,45 @@ enum class Popup_anchor {
 };
 
 namespace detail {
+
+// The search session (D5b): query, options, engine state, debounces and
+// highlight bookkeeping. Fourteen data members App used to expose (thirteen
+// of them public) collapse into one value; the accessor surface (the Lua
+// knobs and the tests) stays functions.
+struct Search_session {
+  // Sticky options + the match-loop timeout (otter.search.set_timeout).
+  bool whole_word = false;
+  bool regex = false;
+  std::uint32_t timeout_ms = 100;
+  // The scan's last problem, its notice pre-built at write time.
+  mutable std::optional<std::string> problem;
+  // The active query (set = engaged). Case sensitivity is DERIVED (smart
+  // case), so only the query text is state worth keeping.
+  std::optional<std::string> query;
+  // The caret when the search prompt opened: incremental matches and the
+  // submitted jump both start here.
+  std::size_t origin = 0;
+  // The background scan: the UI thread feeds immutable chunk windows, the
+  // pool scans them, results publish progressively. The feed schedule starts
+  // at the search origin and wraps -- vim's "search from here outward". The
+  // document is never copied whole: a 2 GiB buffer costs at most one chunk
+  // of materialization per frame.
+  editor::Search_engine engine;
+  editor::Search_engine::Snapshot scan;
+  // Schedule position (forward half from the origin's chunk, then wrap).
+  std::size_t feed = 0;
+  // A query change selects the nearest match as soon as results land.
+  // Enter and a mode toggle restart at once; n/N never reads the stale
+  // offsets (it sweeps from the caret instead).
+  std::optional<std::chrono::steady_clock::time_point> rescan_due;
+  std::uint32_t rescan_delay_ms = 300;
+  // Debounced query edits: the tick runs the query when the deadline lands.
+  // Enter submits immediately and drops the deadline.
+  std::uint32_t debounce_ms = 150;
+  std::optional<std::chrono::steady_clock::time_point> debounce_due;
+  // Match highlights repaint when new results land or the query changes.
+  bool highlights_dirty = true;
+};
 
 // One in-flight LSP request (D6): the server id lives here so the
 // issue/retire ceremony stops being seven hand-rolled triples. Retire

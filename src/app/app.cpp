@@ -585,7 +585,7 @@ int App::run() {
       const bool jobs_running =
           save_ != nullptr || any_tab_busy() || tab().editor.paste_active() ||
           replace_all_active() || notifications_.current() != nullptr ||
-          (search_query_ && search_engine_.running()) || macro_playing_ ||
+          (search_.query && search_.engine.running()) || macro_playing_ ||
           // Queued input is work: without this the loop can sleep the idle
           // 250 ms after a bulk job drains before replaying what was typed.
           !paste_queue_.empty();
@@ -599,7 +599,7 @@ int App::run() {
       // of paying the 33 ms job cadence for the whole idle window.
       if (!jobs_running) {
         const auto now = std::chrono::steady_clock::now();
-        for (const auto *due : {&search_debounce_due_, &search_rescan_due_}) {
+        for (const auto *due : {&search_.debounce_due, &search_.rescan_due}) {
           if (!*due)
             continue;
           const auto left =
@@ -1557,14 +1557,14 @@ bool App::service_timers() {
       dirty = true;
   }
   // The debounce runs BEFORE a query exists (the first query is born here),
-  // so it cannot live inside the search_query_ gate below.
+  // so it cannot live inside the search_.query gate below.
   service_search_debounce();
   // The search scan feeds/publishes at the same cadence as the other jobs;
   // the on-demand next-match sweep rides it too.
-  if (search_query_) {
+  if (search_.query) {
     service_search();
     service_search_nav();
-    if (search_highlights_dirty_ || nav_job_.active)
+    if (search_.highlights_dirty || nav_job_.active)
       dirty = true;
   }
   if (replace_all_active()) {
@@ -1669,7 +1669,7 @@ bool App::service_timers() {
   // runs when typing pauses. The visible text stays uncolored until then,
   // which is the deliberate trade for keeping a fast typist cheap.
   if (idle && syntax_.stale() && syntax_.service_reparse(tab().doc)) {
-    search_highlights_dirty_ = true;
+    search_.highlights_dirty = true;
     dirty = true;
   }
 

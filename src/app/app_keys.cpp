@@ -1549,7 +1549,7 @@ void App::execute(command::CommandId id) {
   // Highlights are viewport-scoped: a command that moved the caret (and
   // pulled the view) invalidates them with the window they were painted
   // for. The scan is the visible slice only.
-  if (search_query_ && !no_caret_pull)
+  if (search_.query && !no_caret_pull)
     refresh_search_highlights();
   service_search_debounce();
 }

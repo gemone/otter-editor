@@ -140,7 +140,7 @@ void App::sync_editor_focus() {
   if (script_)
     script_->set_focused_doc(&next->doc);
   update_title();
-  search_highlights_dirty_ = true;
+  search_.highlights_dirty = true;
   layout_dirty_ = true;
 }
 
@@ -323,7 +323,7 @@ void App::split_editor_pane(ui::Split_direction direction, bool new_first) {
   // current cursor and scroll position).
   pane->scroll_by_tab[t.id] = source->view->scroll_anchor();
   layout_dirty_ = true;
-  search_highlights_dirty_ = true;
+  search_.highlights_dirty = true;
   // Focus moves to the new pane: the hook makes its slot the active one
   // (already active here) and the keyboard follows.
   focus_manager_.set_focus(id);
@@ -427,7 +427,7 @@ void App::close_focused_editor_pane() {
     open_fresh_tab(Tab_origin::refill);
   save_session();
   layout_dirty_ = true;
-  search_highlights_dirty_ = true;
+  search_.highlights_dirty = true;
   status_notice_ = "Pane closed";
 }
 
@@ -856,20 +856,20 @@ void App::wire_tab(Tab &t) {
     // and let the idle deadline re-scan (a burst of typing must not restart
     // the whole-document scan once per keystroke). The visible window's
     // highlights are repainted from the live bytes on the next frame (draw()
-    // honours search_highlights_dirty_ before it paints), so they never lag
+    // honours search_.highlights_dirty before it paints), so they never lag
     // the edit — and the flag collapses a burst of sub-edits into one scan.
     // NO jump here: a pending selection would close the editor's undo group
     // mid-batch.
     if (active) {
       search_jump_pending_ = false;
       search_jump_record_ = false;
-      if (search_query_) {
+      if (search_.query) {
         // Re-arm on every edit: the rescan must wait for the typing to STOP
         // (arming once would rescan mid-burst, once per window). A clock
         // read per sub-edit is noise beside the edit itself.
-        search_rescan_due_ = std::chrono::steady_clock::now() +
-                             std::chrono::milliseconds(search_rescan_delay_ms_);
-        search_highlights_dirty_ = true;
+        search_.rescan_due = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(search_.rescan_delay_ms);
+        search_.highlights_dirty = true;
       }
     }
     // // The mergeable edit hook (ruling 4): no arguments, once per frame.
@@ -1237,7 +1237,7 @@ void App::drop_buffer_surfaces() {
   cancel_replace_all();
   cancel_search_nav();
   drop_search_results();
-  search_highlights_dirty_ = true;
+  search_.highlights_dirty = true;
   // Requests for the old buffer may still be in flight; their responses are
   // judged per-tab by identity + revision (land_lsp_response) and cannot
   // reach the new document, so only the panels — which belong to the old

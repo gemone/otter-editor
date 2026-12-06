@@ -540,41 +540,18 @@ public:
   // The query is the only persistent state; matches are recomputed from the
   // live document on every navigation/replacement, so an edit can never
   // leave stale byte ranges behind.
-  // Sticky search option toggled by the `search_whole_word` command: a whole-
-  // word match must not touch an ASCII word character on either side.
-  bool search_whole_word_ = false;
-  // Sticky regex mode (PCRE2) and its wall-clock timeout. The timeout is a
-  // match-loop callout deadline; it is also the configurable knob exposed as
-  // otter.search.set_timeout.
-  bool search_regex_ = false;
-  std::uint32_t search_timeout_ms_ = 100;
+  // The search session (D5b): query, options, scan engine, debounces and
+  // highlight bookkeeping -- one value where thirteen public data members
+  // used to be. The accessors below stay the surface.
+  detail::Search_session search_;
   // Clipboard mirroring for explicit copies/cuts (default off; paste reads
   // the unnamed register regardless).
   bool clipboard_sync_ = false;
   std::size_t clipboard_max_bytes_ = 8u << 20; // 8 MiB cap on mirrored text
   std::size_t history_cache_bytes_ = 32u << 20;
 
-  // The scan's last problem, with its notice pre-built at write time (the
-  // timeout text needs the timeout setting, which lives here too).
-  mutable std::optional<std::string> search_problem_;
-  // The active query. Case sensitivity is DERIVED (smart case), so only the
-  // query text itself is state worth keeping.
-  std::optional<std::string> search_query_;
   std::string last_search_query_;
   std::string last_replace_text_;
-  // The caret when the search prompt opened: incremental matches and the
-  // submitted jump both start here, not from the live selection.
-  std::size_t search_origin_ = 0;
-  // The background scan (editor/search_engine.h): the UI thread feeds
-  // immutable chunk windows, the pool scans them, results publish
-  // progressively. The feed schedule starts at the search origin (the
-  // caret) so the nearest matches land first, then wraps for the rest —
-  // vim's "search from here outward". The document is never copied whole:
-  // a 2 GiB buffer costs at most one chunk of materialization per frame.
-  editor::Search_engine search_engine_;
-  editor::Search_engine::Snapshot search_scan_;
-  // Schedule position (forward half from the origin's chunk, then wrap).
-  std::size_t search_feed_ = 0;
   // A query change selects the nearest match as soon as results land.
   bool search_jump_pending_ = false;
   // Whether the landing writes the nav-timeline pair: a submitted '/' is a
@@ -593,10 +570,6 @@ public:
   // whole document: a burst of typing would otherwise restart the scan once
   // per keystroke (a 2 GiB file pays a full pass each time). A non-empty
   // deadline IS the stale predicate — the rescan runs when it expires.
-  // Enter and a mode toggle restart at once; n/N never reads the stale
-  // offsets (it sweeps from the caret instead).
-  std::optional<std::chrono::steady_clock::time_point> search_rescan_due_;
-  std::uint32_t search_rescan_delay_ms_ = 300;
   // Reset the scan's results and pending jumps but KEEP the query (a
   // restart), and the full "no results, no query" reset every path that
   // drops the search must run.
@@ -617,8 +590,6 @@ public:
   // Live search debounce: typing arms a deadline instead of scanning per
   // keystroke; the service tick (or the post-event check) runs the query
   // when it expires. Enter submits immediately and drops the deadline.
-  std::uint32_t search_debounce_ms_ = 150;
-  std::optional<std::chrono::steady_clock::time_point> search_debounce_due_;
   void service_search_debounce();
   void start_replace_all(std::string replacement);
   void service_replace_all();
@@ -628,8 +599,6 @@ public:
   bool cancel_streaming_jobs();
   void service_search_nav();
   void cancel_search_nav();
-  // Match highlights repaint when new results land or the query changes.
-  bool search_highlights_dirty_ = true;
   // (Re)start the background scan for the active query from the caret.
   void restart_search_scan();
   // One frame's worth of the search pipeline: feed chunks, publish
@@ -716,7 +685,7 @@ public:
   // into the editor but the TREE keeps the keyboard (VS Code-style click).
   bool tree_click_open_ = false;
   void set_search_timeout_ms(std::uint32_t milliseconds);
-  std::uint32_t search_timeout_ms() const { return search_timeout_ms_; }
+  std::uint32_t search_timeout_ms() const { return search_.timeout_ms; }
 
   // -- clipboard sync (otter.option) ------------------------------------------
   // The editor's registers are the paste source; the system clipboard only
@@ -742,19 +711,19 @@ public:
   // Live-search debounce in milliseconds (0 scans on the same event; tests
   // and Lua use it). Enter submits immediately and bypasses the deadline.
   void set_search_debounce_ms(std::uint32_t milliseconds) {
-    search_debounce_ms_ = milliseconds;
+    search_.debounce_ms = milliseconds;
   }
-  std::uint32_t search_debounce_ms() const { return search_debounce_ms_; }
+  std::uint32_t search_debounce_ms() const { return search_.debounce_ms; }
   // Idle delay before an edit's stale search results are re-scanned (0
   // rescans on the next service tick; tests use it).
   void set_search_rescan_delay_ms(std::uint32_t milliseconds) {
-    search_rescan_delay_ms_ = milliseconds;
+    search_.rescan_delay_ms = milliseconds;
   }
   std::uint32_t search_rescan_delay_ms() const {
-    return search_rescan_delay_ms_;
+    return search_.rescan_delay_ms;
   }
-  bool search_results_stale() const { return search_rescan_due_.has_value(); }
-  bool regex_search() const { return search_regex_; }
+  bool search_results_stale() const { return search_.rescan_due.has_value(); }
+  bool regex_search() const { return search_.regex; }
   void set_replace_max_size(std::size_t size);
   // Open recent entry `index` (0 = newest) through the normal
   // unsaved-changes guard; false for a missing entry or a failed open.

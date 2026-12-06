@@ -476,15 +476,15 @@ void App::draw() {
   // Highlights are viewport-scoped: a scroll invalidates them even when the
   // query and the document did not change. Every pane tracks its own first
   // painted line.
-  if (search_query_) {
+  if (search_.query) {
     for (const auto &pane : editor_panes_) {
       if (pane->container == nullptr || !pane->container->visible())
         continue;
       if (pane->view->first_line() != pane->search_highlight_first_line)
-        search_highlights_dirty_ = true;
+        search_.highlights_dirty = true;
     }
   }
-  if (search_highlights_dirty_)
+  if (search_.highlights_dirty)
     refresh_search_highlights();
   const ui::Chrome chrome{&applied_theme_.styles, &applied_theme_};
   // A copy: a render slot can destroy the panel being painted, and the
@@ -549,7 +549,7 @@ void App::draw() {
                        items, strip_palette);
     }
   }
-  if (search_highlights_dirty_)
+  if (search_.highlights_dirty)
     refresh_search_highlights();
   const auto phase_tabs = std::chrono::steady_clock::now();
   // The focused non-editor panel paints a 2px accent on its top edge: the

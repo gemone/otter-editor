@@ -306,20 +306,6 @@ struct Selection_sig {
 
 // M-x echo line: the mx state's data, owned here and wired into the
 // state's hooks. caret is a byte offset into query (UTF-8 aware).
-struct Mx {
-  Line_edit query;
-  // filtered candidates with their name widths, measured ONCE at
-  // refilter (names are immutable; per-redraw shaping was the waste).
-  // Candidates hold CommandIds, resolved through commands_.get() at
-  // use — a command unregistered while the palette is open renders
-  // inert instead of leaving a dangling Command pointer in the panel.
-  struct Hit {
-    command::CommandId id;
-    float name_width;
-  };
-  std::vector<Hit> filtered;
-  std::size_t selected = 0;
-};
 
 // -- prompt / popup dialogs ----------------------------------------------
 // Both reuse the M-x machinery: a keymap::state::State with the redirect

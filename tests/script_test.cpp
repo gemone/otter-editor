@@ -4640,8 +4640,15 @@ TEST_CASE("the default font_panel command drives the picker panel") {
   app.pump_frame_for_test();
   CHECK(app.list_panel_query() == "zzq"); // the editing rows run on the query
 
-  // Accept leaves the panel; headless the apply lands on the failure
-  // notice (the font swap needs the real backend).
+  // Clear the needle so rows exist again, then accept: the panel closes
+  // and the hook runs (headless the apply lands on the failure notice --
+  // the font swap needs the real backend).
+  for (int i = 0; i < 3; ++i) {
+    otter::sdl::push_key(otter::sdl::Key::backspace);
+    app.pump_frame_for_test();
+  }
+  CHECK(app.list_panel_query().empty());
+  REQUIRE(app.list_panel_rows() > 0);
   REQUIRE(app.commands().execute(app.commands().find_by_name("panel_accept")->id)
               .has_value());
   CHECK_FALSE(app.list_panel_open());

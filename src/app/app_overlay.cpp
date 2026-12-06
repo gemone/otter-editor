@@ -1110,6 +1110,15 @@ std::size_t App::browser_visible_size() const {
   return browser_ ? browser_->visible.size() : 0;
 }
 
+detail::List_panel *App::panel_of_active_state() {
+  const std::string &name = states_.active_name();
+  if (name == "mx")
+    return &mx_panel_;
+  if (name == "panel")
+    return list_panel_ ? &list_panel_.value() : nullptr;
+  return nullptr; // fuzzy/browser ride it in their own migration step
+}
+
 void App::open_font_picker() {
   supersede_redirects();
   // The font panel = the generic container + a font-content plug-in: the
@@ -1377,7 +1386,7 @@ void App::draw_mx_panel(float line_h) {
   const float panel_w = std::min(kOverlayWidth, win_w - 2.0f * kMargin);
   const float panel_x = (win_w - panel_w) / 2.0f;
   const float panel_y = kOverlayTop;
-  const std::size_t rows = std::min(mx_.filtered.size(), mx_max_visible_);
+  const std::size_t rows = std::min(mx_panel_.rows.size(), mx_max_visible_);
   const float panel_h = (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
   const float text_x = panel_x + kOverlayPad;
   // The palette's frame and input hairline share the themed chrome edge.
@@ -1394,7 +1403,8 @@ void App::draw_mx_panel(float line_h) {
   // draw_edit_line also scrolls a query longer than the card horizontally,
   // keeping the caret (and the IME anchor) in view.
   const float query_y = panel_y + 6.0f;
-  draw_edit_line(text_x, query_y, line_h, "M-x ", mx_.query.buffer, mx_.query.caret);
+  draw_edit_line(text_x, query_y, line_h, "M-x ", mx_panel_.query.buffer,
+                 mx_panel_.query.caret);
   // a hairline under the query separates input from the candidates
   backend_->draw_rect(panel_x + 1.0f, query_y + line_h + 1.0f, panel_w - 2.0f,
                       1.0f, frame);
@@ -1404,17 +1414,17 @@ void App::draw_mx_panel(float line_h) {
     // Widths are measured at refilter; the command resolves by id so a
     // candidate unregistered while the palette is open renders inert
     // instead of dereferencing a dangling pointer.
-    const command::Command *cmd = commands_.get(mx_.filtered[i].id);
+    const command::Command *cmd = commands_.get(mx_panel_.rows[i].id);
     if (cmd == nullptr)
       continue;
-    if (i == mx_.selected)
+    if (i == mx_panel_.selected)
       backend_->draw_rect(panel_x + 1.0f, y, panel_w - 2.0f, line_h,
                           kCurrentLineBg);
     const float name_room = panel_w - 2.0f * kOverlayPad - 16.0f;
     const std::string name = fit_status_text(*backend_, cmd->name, name_room);
     const float name_w = backend_->measure_text(name);
     backend_->draw_text(text_x, y, name,
-                        i == mx_.selected ? kLineNoCurFg : kStatusFg);
+                        i == mx_panel_.selected ? kLineNoCurFg : kStatusFg);
     const float desc_x = text_x + name_w + 16.0f;
     const float desc_room = panel_x + panel_w - kOverlayPad - desc_x;
     if (desc_room <= 0.0f)
@@ -1424,11 +1434,11 @@ void App::draw_mx_panel(float line_h) {
     backend_->draw_text(desc_x, y, fit_status_text(*backend_, desc, desc_room),
                         kLineNoFg);
   }
-  if (mx_.filtered.empty()) {
+  if (mx_panel_.rows.empty()) {
     backend_->draw_text(text_x, query_y + line_h + 2.0f, "no match", kLineNoFg);
-  } else if (mx_.filtered.size() > mx_max_visible_) {
+  } else if (mx_panel_.rows.size() > mx_max_visible_) {
     const std::string more =
-        "+" + std::to_string(mx_.filtered.size() - mx_max_visible_) +
+        "+" + std::to_string(mx_panel_.rows.size() - mx_max_visible_) +
         " more  (C-n/C-p)";
     const float more_w = backend_->measure_text(more);
     backend_->draw_text(panel_x + panel_w - more_w - 10.0f, query_y, more,

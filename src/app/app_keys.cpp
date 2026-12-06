@@ -459,8 +459,6 @@ void App::setup_keymap() {
        ap(&App::switch_state_off)},
       {"switch_back", "Return to the previous mode", Cat::app,
        ap(&App::switch_state_back)},
-      {"mx_cancel", "M-x: dismiss without running", Cat::app,
-       ap(&App::switch_state_back)},
       {"fuzzy_cancel", "Fuzzy: dismiss without opening", Cat::fuzzy,
        ap(&App::switch_state_back)},
       {"browser_cancel", "File manager: dismiss without opening",
@@ -554,8 +552,6 @@ void App::setup_keymap() {
        ap(&App::cancel)},
       {"open_mx", "Execute a command by name (M-x)", Cat::app,
        ap(&App::open_mx)},
-      {"mx_confirm", "M-x: run the selected command", Cat::app,
-       ap(&App::mx_confirm)},
       {"prompt_submit", "detail::Prompt: submit the edited text", Cat::app,
        ap(&App::prompt_submit)},
   };
@@ -906,31 +902,6 @@ void App::setup_keymap() {
   }
   // -- M-x echo line
   // --------------------------------------------------------------
-  add_command("mx_backspace", "M-x: erase the character before the caret", "app",
-              [this] { mx_.query.erase_before(); mx_refilter(); });
-  add_command("mx_delete", "M-x: erase the character at the caret", "app",
-              [this] { mx_.query.erase_ahead(); mx_refilter(); });
-  add_command("mx_left", "M-x: move the query caret left", "app",
-              [this] { mx_.query.move_left(); });
-  add_command("mx_right", "M-x: move the query caret right", "app",
-              [this] { mx_.query.move_right(); });
-  add_command("mx_home", "M-x: query caret to start", "app",
-              [this] { mx_.query.move_start(); });
-  add_command("mx_end", "M-x: query caret to end", "app",
-              [this] { mx_.query.move_end(); });
-  add_command("mx_kill_to_end", "M-x: erase from the caret to the end", "app",
-              [this] { mx_.query.kill_to_end(); mx_refilter(); });
-  add_command("mx_prev", "M-x: previous candidate", "app",
-              [this] {
-                mx_.selected = detail::selection_prev(mx_.selected,
-                                                      mx_.filtered.size());
-              });
-  add_command("mx_next", "M-x: next candidate", "app",
-              [this] {
-                mx_.selected = detail::selection_next(mx_.selected,
-                                                      mx_.filtered.size());
-              });
-
   // -- prompt / popup dialog commands ----------------------------------------
   // detail::Prompt editing mirrors the M-x caret math (UTF-8 aware, byte offsets).
   // Every command guards on prompt_: an overridden binding may fire late.
@@ -1042,15 +1013,42 @@ void App::setup_keymap() {
   mx.name = "mx";
   mx.display_name = "M-x";
   mx.text_input_policy = keymap::state::Text_input_policy::redirect;
+  // The palette's content hooks: refill = the command search (the Lua-set
+  // mx_filter still fronts it), accept = history touch + execute. The
+  // accept fires AFTER the panel state exits (the container contract --
+  // exactly mx_confirm's old exit-before-run).
+  mx_panel_.refill = [this](detail::List_panel &p) {
+    std::vector<const command::Command *> hits =
+        mx_filter_ ? mx_filter_(p.query.buffer, commands_.list_for_mx())
+                   : commands_.search(p.query.buffer);
+    p.rows.clear();
+    p.rows.reserve(hits.size());
+    for (const command::Command *cmd : hits)
+      p.rows.push_back({cmd->id, cmd->name,
+                        backend_ != nullptr ? backend_->measure_text(cmd->name)
+                                            : 0.0f});
+    p.selected = 0;
+  };
+  mx_panel_.accept = [this](const detail::List_panel::Row &row) {
+    if (const command::Command *selected = commands_.get(row.id)) {
+      command_history_.touch(selected->name);
+      linear_history_throttle_.mark();
+    }
+    execute(row.id);
+    return true;
+  };
   mx.on_enter = keymap::state::as_hook([this] {
-    mx_.query.buffer.clear();
-    mx_.query.caret = 0;
-    mx_refilter();
+    mx_panel_.query.buffer.clear();
+    mx_panel_.query.caret = 0;
+    if (mx_panel_.refill)
+      mx_panel_.refill(mx_panel_);
   });
-  mx.on_exit = keymap::state::as_hook([this] { mx_.query.buffer.clear(); });
+  mx.on_exit = keymap::state::as_hook([this] { mx_panel_.query.buffer.clear(); });
   mx.on_text_input = keymap::state::as_text_hook([this](std::string_view text) {
-    mx_.query.insert(text);
-    mx_refilter();
+    mx_panel_.query.insert(text);
+    if (mx_panel_.refill)
+      mx_panel_.refill(mx_panel_);
+    mx_panel_.selected = 0;
   });
   add_state(std::move(mx));
 
@@ -1270,30 +1268,34 @@ void App::setup_keymap() {
   // the accept hook. The content (commands, fonts, files) plugs in through
   // the panel's own refill/accept hooks; these rows are the SAME for every
   // panel, and typing lands in the query through the state's text redirect.
+  // `panel` here is whichever picker owns the keyboard: the palette and the
+  // font panel today; fuzzy and the file browser ride the same rows next.
   add_command("panel_accept", "Panel: run the highlighted row", "app", [this] {
-    if (!list_panel_)
+    detail::List_panel *panel = panel_of_active_state();
+    if (panel == nullptr || panel->selected >= panel->rows.size())
       return;
-    detail::List_panel::Row row = list_panel_->rows[list_panel_->selected];
-    std::function<bool(const detail::List_panel::Row &)> accept =
-        list_panel_->accept;
-    // Exit BEFORE accepting, like the palette: the hook may switch states
-    // itself, and a failed apply shows its own notice. The exit resets the
-    // container; the captured hook and row survive it.
+    detail::List_panel::Row row = panel->rows[panel->selected];
+    std::function<bool(const detail::List_panel::Row &)> accept = panel->accept;
+    // Exit BEFORE accepting: the hook may switch states itself, and a
+    // failed apply shows its own notice. The exit resets the owning
+    // surface's container; the captured hook and row survive it.
     switch_state_back();
     if (accept && !accept(row))
       status_notice_ = "Cannot apply " + row.label;
   });
   add_command("panel_next", "Panel: select the next row", "app", [this] {
-    if (!list_panel_)
+    detail::List_panel *panel = panel_of_active_state();
+    if (panel == nullptr)
       return;
-    list_panel_->selected = detail::selection_next(list_panel_->selected,
-                                                   list_panel_->rows.size());
+    panel->selected =
+        detail::selection_next(panel->selected, panel->rows.size());
   });
   add_command("panel_prev", "Panel: select the previous row", "app", [this] {
-    if (!list_panel_)
+    detail::List_panel *panel = panel_of_active_state();
+    if (panel == nullptr)
       return;
-    list_panel_->selected = detail::selection_prev(list_panel_->selected,
-                                                   list_panel_->rows.size());
+    panel->selected =
+        detail::selection_prev(panel->selected, panel->rows.size());
   });
   add_command("panel_cancel", "Panel: dismiss", "app",
               [this] { switch_state_back(); });
@@ -1301,12 +1303,13 @@ void App::setup_keymap() {
   // surfaces used to hand-roll per surface).
   const auto panel_edit = [this](auto op) -> std::function<void()> {
     return [this, op] {
-      if (!list_panel_)
+      detail::List_panel *panel = panel_of_active_state();
+      if (panel == nullptr)
         return;
-      op(list_panel_->query);
-      if (list_panel_->refill)
-        list_panel_->refill(*list_panel_);
-      list_panel_->selected = 0;
+      op(panel->query);
+      if (panel->refill)
+        panel->refill(*panel);
+      panel->selected = 0;
     };
   };
   add_command("panel_backspace", "Panel: erase the character before the caret",
@@ -1330,12 +1333,13 @@ void App::setup_keymap() {
   panel.text_input_policy = keymap::state::Text_input_policy::redirect;
   panel.on_exit = keymap::state::as_hook([this] { list_panel_.reset(); });
   panel.on_text_input = keymap::state::as_text_hook([this](std::string_view text) {
-    if (!list_panel_)
+    detail::List_panel *panel = panel_of_active_state();
+    if (panel == nullptr)
       return;
-    list_panel_->query.insert(text);
-    if (list_panel_->refill)
-      list_panel_->refill(*list_panel_);
-    list_panel_->selected = 0;
+    panel->query.insert(text);
+    if (panel->refill)
+      panel->refill(*panel);
+    panel->selected = 0;
   });
   add_state(std::move(panel));
 
@@ -1386,23 +1390,8 @@ void App::setup_keymap() {
       terminal_view_->bind_default_keys(commands_);
   }
 
-  // the wheel pagers by id: no per-tick name lookups
-  if (const auto *prev = commands_.find_by_name("mx_prev"))
-    mx_pager_[0] = prev->id;
-  if (const auto *next = commands_.find_by_name("mx_next"))
-    mx_pager_[1] = next->id;
 }
 
-void App::mx_refilter() {
-  std::vector<const command::Command *> hits =
-      mx_filter_ ? mx_filter_(mx_.query.buffer, commands_.list_for_mx())
-                 : commands_.search(mx_.query.buffer);
-  mx_.filtered.clear();
-  mx_.filtered.reserve(hits.size());
-  for (const command::Command *cmd : hits)
-    mx_.filtered.push_back({cmd->id, backend_->measure_text(cmd->name)});
-  mx_.selected = 0;
-}
 
 const keymap::Keymap *App::resolved_pending_owner() const {
   if (pending_owner_ == nullptr)
@@ -1523,21 +1512,6 @@ void App::open_mx() {
   enter_redirect("mx");
 }
 
-// Enter in the M-x palette: history bookkeeping, then exit BEFORE
-// executing — the command may switch modes itself.
-void App::mx_confirm() {
-  if (mx_.selected >= mx_.filtered.size()) {
-    switch_state_off(); // nothing to run: just leave
-    return;
-  }
-  const command::CommandId id = mx_.filtered[mx_.selected].id;
-  if (const command::Command *selected = commands_.get(id)) {
-    command_history_.touch(selected->name);
-    linear_history_throttle_.mark();
-  }
-  switch_state_back();
-  execute(id);
-}
 
 void App::cancel_pending() {
   // The panel layer is reset while its name still resolves: the panel may

@@ -1331,7 +1331,6 @@ private:
   void quit_forget();
   void cancel();
   void open_mx();
-  void mx_confirm();
   void prompt_submit();
   void open_filetree_menu();
   void begin_block_select();
@@ -1777,9 +1776,9 @@ private:
   bool which_key_visible_ = false;
   bool quit_requested_ = false;
 
-  detail::Mx mx_;
+  detail::List_panel mx_panel_; // the palette: the command search as content
   // wheel pager command ids, resolved at setup (get() re-checks liveness)
-  command::CommandId mx_pager_[2] = {0, 0};
+
   void draw_mx_panel(float line_h);
   // The modal popup card: title, body lines and the action hint, in the
   // palette's centred frame. Only the live (front) modal popup draws.
@@ -1787,7 +1786,6 @@ private:
   void draw_which_key(float line_h);
   std::size_t mx_max_visible_ = 8;
   Mx_filter mx_filter_;
-  void mx_refilter();
 
   std::optional<detail::Prompt> prompt_;
   std::deque<detail::Popup> popups_;
@@ -1841,6 +1839,10 @@ private:
   // (an outgoing prompt's cancel routes exactly once), the caller installs
   // its storage, enter_redirect clears the emptied surface's state and
   // gives the target the keyboard. False = the target refused (logged).
+  // The container of whichever picker surface owns the keyboard: the
+  // generic panel_* rows dispatch through this -- one command set, four
+  // contents (M-x, the font panel, fuzzy, the file browser).
+  detail::List_panel *panel_of_active_state();
   void supersede_redirects();
   bool enter_redirect(std::string_view target);
   void open_prompt(detail::Prompt prompt);

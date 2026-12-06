@@ -184,7 +184,7 @@ otter.state.define("paren", {
     ["<esc>"] = "exit_state",
 })
 assert(#otter.state.list() >= 2) -- the engine mx skeleton + paren
-otter.state.keys("mx", { ["ctrl-z"] = "mx_cancel" })
+otter.state.keys("mx", { ["ctrl-z"] = "panel_cancel" })
 otter.state.switch("paren")
 assert(otter.state.current() == "paren")
 otter.state.switch(nil)
@@ -365,28 +365,29 @@ TEST_CASE("command.unregister scrubs the id from every keymap") {
   // runs without the builtin load, so bind the rows it asserts against.
   auto *mx = app.states().find("mx");
   REQUIRE(mx != nullptr);
-  const auto *mx_next = app.commands().find_by_name("mx_next");
-  const auto *mx_prev = app.commands().find_by_name("mx_prev");
-  REQUIRE(mx_next != nullptr);
-  REQUIRE(mx_prev != nullptr);
+  const auto *panel_next = app.commands().find_by_name("panel_next");
+  const auto *panel_prev = app.commands().find_by_name("panel_prev");
+  REQUIRE(panel_next != nullptr);
+  REQUIRE(panel_prev != nullptr);
+  REQUIRE(app.states().find("mx") != nullptr);
+  REQUIRE(mx->keymap.bind(otter::test::seq_of("ctrl-n"), panel_next->id)
+              .has_value());
+  REQUIRE(mx->keymap.bind(otter::test::seq_of("ctrl-p"), panel_prev->id)
+              .has_value());
   REQUIRE(
-      mx->keymap.bind(otter::test::seq_of("ctrl-n"), mx_next->id).has_value());
-  REQUIRE(
-      mx->keymap.bind(otter::test::seq_of("ctrl-p"), mx_prev->id).has_value());
-  REQUIRE(
-      mx->keymap.bind(otter::test::seq_of("<up>"), mx_prev->id).has_value());
+      mx->keymap.bind(otter::test::seq_of("<up>"), panel_prev->id).has_value());
 
   const std::string path = write_config("unreg", R"lua(
 otter.command.unregister("save_file")
 assert(otter.keymap.lookup("ctrl-x ctrl-s") == nil)
-otter.command.unregister(otter.command.find_by_name("mx_prev"))
+otter.command.unregister(otter.command.find_by_name("panel_prev"))
 otter.command.unregister("no_such_command") -- unknown name: quiet no-op
 )lua");
   REQUIRE(app.load_config(path));
 
   // the registry lost them...
   CHECK(app.commands().find_by_name("save_file") == nullptr);
-  CHECK(app.commands().find_by_name("mx_prev") == nullptr);
+  CHECK(app.commands().find_by_name("panel_prev") == nullptr);
   // ...and no binding outlives its command (spec 14.6 注销时自动清理):
   // base and the mx state's pager rows went with the ids
   CHECK_FALSE(app.base_keymap()

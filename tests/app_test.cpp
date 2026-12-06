@@ -1218,7 +1218,7 @@ TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
   const auto *mx = app.states().find("mx");
   REQUIRE(mx != nullptr);
   CHECK(mx->keymap.lookup(otter::test::seq_of("ctrl-n")).value() ==
-        named("mx_next"));
+        named("panel_next"));
   // no modal states without the plugin: zero states is the baseline
   CHECK(app.states().find("normal") == nullptr);
   CHECK(app.states().find("insert") == nullptr);
@@ -1359,17 +1359,6 @@ move_line_up	edit	Move up one line
 move_word_backward	edit	Move to the previous word start
 move_word_end	edit	Move to the end of the word
 move_word_forward	edit	Move to the next word start
-mx_backspace	app	M-x: erase the character before the caret
-mx_cancel	app	M-x: dismiss without running
-mx_confirm	app	M-x: run the selected command
-mx_delete	app	M-x: erase the character at the caret
-mx_end	app	M-x: query caret to end
-mx_home	app	M-x: query caret to start
-mx_kill_to_end	app	M-x: erase from the caret to the end
-mx_left	app	M-x: move the query caret left
-mx_next	app	M-x: next candidate
-mx_prev	app	M-x: previous candidate
-mx_right	app	M-x: move the query caret right
 nav_back	nav	Return to the previous jump position
 nav_forward	nav	Move forward to the next jump position
 open_directory	file	Open the current directory

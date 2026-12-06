@@ -98,11 +98,8 @@ void App::enter_references_band(detail::Refs_band band) {
     // the late response drops, and cancel the request itself. (A pending
     // open is the grr path that owns the generation — never bump here.)
     ++references_pending_gen_;
-    if (lsp::LspClient *client = lsp_.client_for(tab().doc);
-        client != nullptr && references_request_ != 0) {
-      client->cancel(references_request_);
-      references_request_ = 0;
-    }
+    if (lsp::LspClient *client = lsp_.client_for(tab().doc))
+      references_request_.retire(client);
   }
   references_band_ = std::move(band);
   if (!pending)
@@ -327,11 +324,8 @@ void App::references_close() {
     // The in-flight response must not land into a dismissed band: bump
     // the generation (the landing drops on mismatch) and cancel.
     ++references_pending_gen_;
-    if (lsp::LspClient *client = lsp_.client_for(tab().doc);
-        client != nullptr && references_request_ != 0) {
-      client->cancel(references_request_);
-      references_request_ = 0;
-    }
+    if (lsp::LspClient *client = lsp_.client_for(tab().doc))
+      references_request_.retire(client);
   }
   if (states_.active_name() == "references")
     switch_state_back();
@@ -828,15 +822,14 @@ void App::lsp_request_completion() {
   const std::size_t caret = tab().editor.cursor().byte();
   const lsp::Position pos = lsp::to_lsp_position(tab().doc, caret);
   const std::size_t start = completion_prefix_start();
-  if (completion_request_ != 0)
-    client->cancel(completion_request_);
+  completion_request_.retire(client);
   const nlohmann::json params = {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
       {"context", {{"triggerKind", 1}}},
   };
   const detail::Lsp_stamp stamp = lsp_stamp();
-  completion_request_ = client->request(
+  completion_request_.issue(*client, client->request(
       "textDocument/completion", params,
       [this, start, caret, stamp](const nlohmann::json &result) {
         // The landing judge owns staleness (identity, revision, and for
@@ -844,7 +837,7 @@ void App::lsp_request_completion() {
         // request: a background landing must not cancel it, so only a
         // response naming the active tab clears completion_request_.
         if (stamp.tab_id == tab().id)
-          completion_request_ = 0;
+          completion_request_.clear();
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::completion;
         latch.items = lsp::parse_completion_items(result);
@@ -852,7 +845,7 @@ void App::lsp_request_completion() {
         latch.caret = caret;
         land_lsp_response(std::move(latch), stamp);
       },
-      std::chrono::seconds(5));
+      std::chrono::seconds(5)));
 }
 
 void App::lsp_confirm_completion() {
@@ -931,18 +924,17 @@ void App::lsp_find_references() {
       {"position", {{"line", pos.line}, {"character", pos.character}}},
       {"context", {{"includeDeclaration", true}}},
   };
-  if (references_request_ != 0)
-    client->cancel(references_request_);
+  references_request_.retire(client);
   const std::uint64_t gen = ++references_pending_gen_;
   // The band opens NOW in pending form: the server roundtrip can take a
   // while on a cold index and an input that shows nothing reads as broken.
   open_references_band({}, uri, /*pending=*/true);
   const detail::Lsp_stamp stamp = lsp_stamp();
-  references_request_ = client->request(
+  references_request_.issue(*client, client->request(
       "textDocument/references", params,
       [this, uri, stamp, gen](const nlohmann::json &result) {
         if (stamp.tab_id == tab().id)
-          references_request_ = 0;
+          references_request_.clear();
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::references;
         latch.request_uri = uri;
@@ -950,7 +942,7 @@ void App::lsp_find_references() {
         latch.refs = lsp::parse_references(result);
         land_lsp_response(std::move(latch), stamp);
       },
-      std::chrono::seconds(5));
+      std::chrono::seconds(5)));
 }
 
 void App::lsp_rename(std::string new_name, std::string old_name) {
@@ -973,14 +965,13 @@ void App::lsp_rename(std::string new_name, std::string old_name) {
       {"position", {{"line", pos.line}, {"character", pos.character}}},
       {"newName", new_name},
   };
-  if (rename_request_ != 0)
-    client->cancel(rename_request_);
+  rename_request_.retire(client);
   const detail::Lsp_stamp stamp = lsp_stamp();
-  rename_request_ = client->request(
+  rename_request_.issue(*client, client->request(
       "textDocument/rename", params,
       [this, stamp, new_name, old_name](const nlohmann::json &result) {
         if (stamp.tab_id == tab().id)
-          rename_request_ = 0;
+          rename_request_.clear();
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::rename;
         latch.revision = stamp.revision;
@@ -989,7 +980,7 @@ void App::lsp_rename(std::string new_name, std::string old_name) {
         latch.workspace_edits = lsp::parse_workspace_edit(result);
         land_lsp_response(std::move(latch), stamp);
       },
-      std::chrono::seconds(5));
+      std::chrono::seconds(5)));
 }
 
 void App::request_rename_prompt() {
@@ -1062,16 +1053,15 @@ void App::lsp_request_format() {
         {"end", {{"line", end.line}, {"character", end.character}}},
     };
   }
-  if (format_request_ != 0)
-    client->cancel(format_request_);
+  format_request_.retire(client);
   const detail::Lsp_stamp stamp = lsp_stamp();
   const char *method =
       range ? "textDocument/rangeFormatting" : "textDocument/formatting";
-  format_request_ = client->request(
+  format_request_.issue(*client, client->request(
       method, params,
       [this, uri, stamp](const nlohmann::json &result) {
         if (stamp.tab_id == tab().id)
-          format_request_ = 0;
+          format_request_.clear();
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::format;
         latch.request_uri = uri;
@@ -1081,7 +1071,7 @@ void App::lsp_request_format() {
         latch.workspace_edits.push_back(std::move(file));
         land_lsp_response(std::move(latch), stamp);
       },
-      std::chrono::seconds(5));
+      std::chrono::seconds(5)));
 }
 
 void App::lsp_request_code_actions() {
@@ -1134,14 +1124,13 @@ void App::lsp_request_code_actions() {
       {"context",
        {{"triggerKind", 1}, {"diagnostics", std::move(diagnostics)}}},
   };
-  if (code_action_request_ != 0)
-    client->cancel(code_action_request_);
+  code_action_request_.retire(client);
   const detail::Lsp_stamp stamp = lsp_stamp();
-  code_action_request_ = client->request(
+  code_action_request_.issue(*client, client->request(
       "textDocument/codeAction", params,
       [this, uri, stamp](const nlohmann::json &result) {
         if (stamp.tab_id == tab().id)
-          code_action_request_ = 0;
+          code_action_request_.clear();
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::code_action;
         latch.request_uri = uri;
@@ -1149,7 +1138,7 @@ void App::lsp_request_code_actions() {
         latch.code_actions = lsp::parse_code_actions(result);
         land_lsp_response(std::move(latch), stamp);
       },
-      std::chrono::seconds(5));
+      std::chrono::seconds(5)));
 }
 
 void App::lsp_request_signature_help(bool announce) {
@@ -1170,21 +1159,20 @@ void App::lsp_request_signature_help(bool announce) {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
   };
-  if (signature_request_ != 0)
-    client->cancel(signature_request_);
+  signature_request_.retire(client);
   const detail::Lsp_stamp stamp = lsp_stamp();
-  signature_request_ = client->request(
+  signature_request_.issue(*client, client->request(
       "textDocument/signatureHelp", params,
       [this, caret, stamp](const nlohmann::json &result) {
         if (stamp.tab_id == tab().id)
-          signature_request_ = 0;
+          signature_request_.clear();
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::signature;
         latch.caret = caret;
         latch.signature_text = lsp::signature_help_text(result);
         land_lsp_response(std::move(latch), stamp);
       },
-      std::chrono::seconds(5));
+      std::chrono::seconds(5)));
 }
 
 void App::lsp_confirm_code_action() {
@@ -1646,10 +1634,9 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
       {"textDocument", {{"uri", uri}}},
       {"position", {{"line", pos.line}, {"character", pos.character}}},
   };
-  if (hover_request_ != 0)
-    client->cancel(hover_request_);
+  hover_request_.retire(client);
   const detail::Lsp_stamp stamp = lsp_stamp();
-  hover_request_ = client->request(
+  hover_request_.issue(*client, client->request(
       "textDocument/hover", params,
       [this, x, y, stamp](const nlohmann::json &result) {
         // The landing judge owns staleness (identity, revision). The id
@@ -1657,7 +1644,7 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
         // must not cancel it, so only a response naming the active tab
         // clears hover_request_.
         if (stamp.tab_id == tab().id)
-          hover_request_ = 0;
+          hover_request_.clear();
         Tab::Lsp_latch latch;
         latch.kind = Tab::Lsp_latch::Kind::hover;
         const auto contents = result.find("contents");
@@ -1667,7 +1654,7 @@ void App::request_hover_at(std::size_t byte, float x, float y) {
         latch.y = y;
         land_lsp_response(std::move(latch), stamp);
       },
-      std::chrono::seconds(5));
+      std::chrono::seconds(5)));
 }
 
 bool App::completion_has_item(std::string_view text) const {

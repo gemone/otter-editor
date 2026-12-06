@@ -1243,11 +1243,11 @@ void App::drop_buffer_surfaces() {
   // reach the new document, so only the panels — which belong to the old
   // buffer too — reset here.
   close_lsp_panels();
-  completion_request_ = 0;
-  hover_request_ = 0;
-  format_request_ = 0;
-  code_action_request_ = 0;
-  signature_request_ = 0;
+  completion_request_.clear();
+  hover_request_.clear();
+  format_request_.clear();
+  code_action_request_.clear();
+  signature_request_.clear();
   pending_scroll_ = 0.0f;
 }
 

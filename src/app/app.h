@@ -2246,13 +2246,13 @@ private:
   std::optional<detail::Hover_panel> hover_panel_;
   std::optional<detail::Signature_panel> signature_panel_;
   std::optional<detail::Code_action_panel> code_action_panel_;
-  std::uint64_t completion_request_ = 0;
-  std::uint64_t hover_request_ = 0;
-  std::uint64_t references_request_ = 0;
-  std::uint64_t rename_request_ = 0;
-  std::uint64_t format_request_ = 0;
-  std::uint64_t code_action_request_ = 0;
-  std::uint64_t signature_request_ = 0;
+  detail::Request_slot completion_request_;
+  detail::Request_slot hover_request_;
+  detail::Request_slot references_request_;
+  detail::Request_slot rename_request_;
+  detail::Request_slot format_request_;
+  detail::Request_slot code_action_request_;
+  detail::Request_slot signature_request_;
   // Macro recording/playback. Recording happens at handle_event's raw
   // boundary; playback re-dispatches through the normal key/text paths from
   // idle_services and the event drain (bounded events per slice so a long

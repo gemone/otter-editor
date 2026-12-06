@@ -45,6 +45,7 @@
 #include "ui/layout.h"
 
 namespace otter::app {
+
 // One fixed action slot on a modal card. A Lua-provided action carries a
 // generation-tagged `lua_ref` that resolves through ScriptEngine::actions()
 // (a sol handle in the App would outlive a Lua reload/rollback,
@@ -79,6 +80,35 @@ enum class Popup_anchor {
 };
 
 namespace detail {
+
+// One in-flight LSP request (D6): the server id lives here so the
+// issue/retire ceremony stops being seven hand-rolled triples. Retire
+// BEFORE issuing -- a server sees $/cancelRequest for the old id first,
+// and an in-between response for the old id can never clear the new
+// issue's slot.
+struct Request_slot {
+  bool active() const { return id != 0; }
+  // Issue on this slot: adopt the new server request id (an internal
+  // cancel keeps a caller that forgot to retire safe).
+  template <class Client> void issue(Client &client, std::uint64_t new_id) {
+    if (id != 0)
+      client.cancel(id);
+    id = new_id;
+  }
+  // Cancel what is in flight and empty the slot; a null client or an
+  // idle slot is a no-op (the Esc/close paths).
+  template <class Client> void retire(Client *client) {
+    if (client == nullptr || id == 0)
+      return;
+    client->cancel(id);
+    id = 0;
+  }
+  // The response landed and was judged current: the id names nothing.
+  void clear() { id = 0; }
+
+  std::uint64_t id = 0;
+};
+
 
 // LRU stamp (a not-yet-stamped dir counts as touched `now`, ties by
 // traversal order), keeps the newest `cap`, and diffs against the

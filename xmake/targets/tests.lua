@@ -101,6 +101,8 @@ otter_test("command", "command")
 otter_test("key", "key")
 otter_test("alias", "key")
 otter_test("keymap", "keymap")
+-- The overlay caret math: one Line_edit type replacing four hand copies (D3).
+otter_test("line_edit", "log")
 otter_test("editor", {"editor", "document"})
 -- Soft wrap: the column model and the visual-row display map (no window).
 otter_test("display_map", {"editor", "document"})

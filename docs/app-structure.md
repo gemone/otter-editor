@@ -22,6 +22,7 @@
 | `cf02a1b`+`0a661e0` | D3 切片一：`Line_edit`（src/app/line_edit.h，纯 std）收编四套浮层的插入符数学——32 处重复表达式（四个表面各自的行体、四个 on_text_input 钩子、browser 的退格回退（自带 continuation lambda）、两个 TU 局部 helper）→ 一个类型。Mx/Prompt/Fuzzy_popup/Browser_popup 持有 Line_edit 成员（Prompt 字段 buffer→line，避免 .buffer.buffer）；test_line_edit 套件字符级钉住（ASCII/2/3 字节码点/边界钳制，按旧表达式写就）。净 −108；setup_keymap 1,198→1,114；金样不变 |
 | `dc6f43d`+`f092d17` | D3 切片二：五面互替矩阵钉（fuzzy↔prompt↔browser 经命令层驱动；M-x 留给 config 套件的 run-loop 用例——调色板量宽需要 backend）→ `supersede_redirects()`/`enter_redirect(target)` 两段缝：四个 opener 各自手搓的互斥序列（已然漂移：open_mx 缺大半、各家重置的表面集合不一致）归一；open_popup 保留队列前置但走共享的切换半段。**行为对齐（有意为之，旧注释一直这么声称）：M-x 现在也关 LSP 面板、杀待决弦与 IME 前编辑**。open_prompt 36→6、open_fuzzy 47→28、open_browser 34→16；净 −30 |
 | `b66c5a6` | D3 切片三：环绕选择数学收进 `detail::selection_next/prev`（调色板/查找器/文件管理器六行三份近似体；空表 no-op 形态，调色板不可达的退化分支随之消失——每次 refilter 都会重置索引）；20 个"守卫 + 单调用"行（output/terminal/list）走 `gv`/`gt` 构造器，与 ap/ed 并列。金样中段抓到生成器把 terminal_restart 标成 list（实为 panel）——钉再次先于一切拦下。净 −26 |
+| `0dd0436` | D6 主体：`Request_slot`（detail::，纯 id 簿记，模板化 client 不引 lsp 头）收编七个特性的请求生命周期——发放（先 retire 后 issue，保住服务端 `$/cancelRequest` 先于新请求的顺序；实参求值序会把顺序翻掉，故不合成为一调用）、判定后 `clear()`、换缓冲 `clear()`、references 的两处代际点坍缩为单行 retire。25 个裸位点清零；七个 `std::uint64_t` 计数器 → 七个槽值。**gated `OTTER_LSP=1` 真 clangd 用例（28/28）在变换后的路径上跑过**。净 −14 |
 
 ## 关键不变量（改动前必读）
 

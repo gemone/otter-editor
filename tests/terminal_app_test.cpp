@@ -16,6 +16,11 @@
 using otter::app::App;
 using otter::ui::Widget_kind;
 
+// The App-level isolation (headless driver, private config dir, no real
+// session): without it the suite's Apps restore and save the developer's
+// real workspace session.
+const bool g_env = otter::test::headless_app_env("otter_terminal_app_data");
+
 TEST_CASE("the terminal panel is built in, hidden, and of kind terminal") {
   App app;
   auto *panel = app.focus_manager().find("terminal");

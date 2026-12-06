@@ -37,6 +37,12 @@ const bool g_dummy_env = [] {
   otter::test::set_env_var("SDL_VIDEODRIVER", "dummy");
   otter::test::set_env_var("SDL_AUDIODRIVER", "dummy");
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  // The session knob stays ON (two cases assert the session file), but its
+  // writes land in a private config dir: this suite used to restore and
+  // save the DEVELOPER's real workspace session, which is how a test
+  // fixture tab showed up on the next real launch.
+  otter::test::set_env_var("OTTER_CONFIG_DIR",
+      otter::test::fresh_temp_dir("otter_config_test_config").c_str());
   // These cases assume a full-width editor and assert the sidebar starts
   // hidden/focusable-on-demand (otter.panel.visible("files") == false). Each
   // case calls otter::test::hide_files_panel right after constructing the App;

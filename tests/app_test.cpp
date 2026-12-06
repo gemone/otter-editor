@@ -1304,10 +1304,6 @@ focus_editor	panel	Focus the editor body
 focus_files	panel	Focus the file tree
 focus_next_panel	panel	Focus the next visible panel
 focus_prev_panel	panel	Focus the previous visible panel
-fontsel_accept	app	Font picker: apply the selected family
-fontsel_cancel	app	Font picker: dismiss
-fontsel_next	app	Font picker: select the next family
-fontsel_prev	app	Font picker: select the previous family
 fuzzy_accept	fuzzy	Fuzzy: open the selected file
 fuzzy_backspace	fuzzy	Fuzzy: erase the character before the caret
 fuzzy_cancel	fuzzy	Fuzzy: dismiss without opening
@@ -1386,6 +1382,17 @@ output_scroll_bottom	list	Scroll the output panel to the tail
 output_scroll_down	list	Scroll the output panel down one row
 output_scroll_top	list	Scroll the output panel to the top
 output_scroll_up	list	Scroll the output panel up one row
+panel_accept	app	Panel: run the highlighted row
+panel_backspace	app	Panel: erase the character before the caret
+panel_cancel	app	Panel: dismiss
+panel_delete	app	Panel: erase the character at the caret
+panel_end	app	Panel: query caret to end
+panel_home	app	Panel: query caret to start
+panel_kill_to_end	app	Panel: erase to the end of the query
+panel_left	app	Panel: move the query caret left
+panel_next	app	Panel: select the next row
+panel_prev	app	Panel: select the previous row
+panel_right	app	Panel: move the query caret right
 paste	clipboard	Paste the unnamed register at the caret
 paste_after	clipboard	Paste the unnamed register at/after the caret (line-wise below)
 paste_before	clipboard	Paste before the caret / a line above

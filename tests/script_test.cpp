@@ -4605,7 +4605,7 @@ TEST_CASE("a tabbar.render handler cannot close a tab mid-frame") {
   CHECK(app.tab_count() == 2);
 }
 
-TEST_CASE("the default font_panel command drives the picker surface") {
+TEST_CASE("the default font_panel command drives the picker panel") {
   // Builtins ON (the default plugin carries the command), user config OFF
   // and the suite's temp data dir keeps every path inside the test.
   struct Scoped_no_config {
@@ -4614,34 +4614,38 @@ TEST_CASE("the default font_panel command drives the picker surface") {
   } scoped_no_config;
   otter::app::App app;
   // The builtins load inside run() (the loader's built-in phase); the quit
-  // event does not route through the state, so the picker stays open and
+  // event does not route through the state, so the panel stays open and
   // observable after the loop, like the fuzzy popup cases.
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
   REQUIRE(app.script() != nullptr);
+
   // The default plugin registered the M-x command; running it opens the
-  // picker over the system font scan.
+  // generic picker panel over the system font scan.
   const auto *panel = app.commands().find_by_name("font_panel");
   REQUIRE(panel != nullptr);
   REQUIRE(app.commands().execute(panel->id).has_value());
-  CHECK(app.font_picker_open());
-  CHECK(app.states().active_name() == "fontsel");
-  CHECK(app.font_picker_size() > 0);
+  CHECK(app.list_panel_open());
+  CHECK(app.states().active_name() == "panel");
+  const std::size_t all = app.list_panel_rows();
+  CHECK(all > 0);
 
-  // Selection and accept run through the state's rows. Headless (no
-  // window) the apply lands on the failure notice, but the surface must
-  // close either way -- the picker's contract is the state machine, the
-  // font swap itself needs the real backend.
-  const auto *next = app.commands().find_by_name("fontsel_next");
-  REQUIRE(next != nullptr);
-  REQUIRE(app.commands().execute(next->id).has_value());
-  const auto *accept = app.commands().find_by_name("fontsel_accept");
-  REQUIRE(accept != nullptr);
-  REQUIRE(app.commands().execute(accept->id).has_value());
-  CHECK_FALSE(app.font_picker_open());
-  // The picker returns to the state it opened from (the shipped modal
-  // config lives in "normal"); what must hold is that it left "fontsel".
-  CHECK(app.states().active_name() != "fontsel");
+  // Typing filters the rows (the container's query line -- the same search
+  // the palette has always had). A gibberish needle empties the list.
+  otter::sdl::push_text_input("zzqq");
+  app.pump_frame_for_test();
+  CHECK(app.list_panel_query() == "zzqq");
+  CHECK(app.list_panel_rows() == 0);
+  otter::sdl::push_key(otter::sdl::Key::backspace);
+  app.pump_frame_for_test();
+  CHECK(app.list_panel_query() == "zzq"); // the editing rows run on the query
+
+  // Accept leaves the panel; headless the apply lands on the failure
+  // notice (the font swap needs the real backend).
+  REQUIRE(app.commands().execute(app.commands().find_by_name("panel_accept")->id)
+              .has_value());
+  CHECK_FALSE(app.list_panel_open());
+  CHECK(app.states().active_name() != "panel");
 }
 
 TEST_CASE("the editor view knobs reach every pane") {

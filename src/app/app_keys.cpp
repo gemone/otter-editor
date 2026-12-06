@@ -1265,45 +1265,79 @@ void App::setup_keymap() {
       });
   add_state(std::move(browser));
 
-  // -- font picker (the default font_panel plugin's surface) ----------------
-  add_command("fontsel_accept", "Font picker: apply the selected family",
-              "app", [this] {
-                if (!font_picker_)
-                  return;
-                const std::string family =
-                    font_picker_->families[font_picker_->selected];
-                switch_state_back(); // the picker closes either way
-                const auto file = platform::font_file_for(
-                    family, platform::font_files());
-                if (file && apply_font(*file))
-                  status_notice_ = "Font: " + family;
-                else
-                  status_notice_ = "Cannot open font: " + family;
-              });
-  add_command("fontsel_next", "Font picker: select the next family", "app",
-              [this] {
-                if (!font_picker_)
-                  return;
-                font_picker_->selected = detail::selection_next(
-                    font_picker_->selected, font_picker_->families.size());
-              });
-  add_command("fontsel_prev", "Font picker: select the previous family",
-              "app", [this] {
-                if (!font_picker_)
-                  return;
-                font_picker_->selected = detail::selection_prev(
-                    font_picker_->selected, font_picker_->families.size());
-              });
-  add_command("fontsel_cancel", "Font picker: dismiss", "app",
+  // -- the generic picker panel (one container, many contents) -------------
+  // M-x's palette shape as a container: a query line, the filtered rows,
+  // the accept hook. The content (commands, fonts, files) plugs in through
+  // the panel's own refill/accept hooks; these rows are the SAME for every
+  // panel, and typing lands in the query through the state's text redirect.
+  add_command("panel_accept", "Panel: run the highlighted row", "app", [this] {
+    if (!list_panel_)
+      return;
+    detail::List_panel::Row row = list_panel_->rows[list_panel_->selected];
+    std::function<bool(const detail::List_panel::Row &)> accept =
+        list_panel_->accept;
+    // Exit BEFORE accepting, like the palette: the hook may switch states
+    // itself, and a failed apply shows its own notice. The exit resets the
+    // container; the captured hook and row survive it.
+    switch_state_back();
+    if (accept && !accept(row))
+      status_notice_ = "Cannot apply " + row.label;
+  });
+  add_command("panel_next", "Panel: select the next row", "app", [this] {
+    if (!list_panel_)
+      return;
+    list_panel_->selected = detail::selection_next(list_panel_->selected,
+                                                   list_panel_->rows.size());
+  });
+  add_command("panel_prev", "Panel: select the previous row", "app", [this] {
+    if (!list_panel_)
+      return;
+    list_panel_->selected = detail::selection_prev(list_panel_->selected,
+                                                   list_panel_->rows.size());
+  });
+  add_command("panel_cancel", "Panel: dismiss", "app",
               [this] { switch_state_back(); });
+  // The query line's editing rows (the Line_edit ops the four overlay
+  // surfaces used to hand-roll per surface).
+  const auto panel_edit = [this](auto op) -> std::function<void()> {
+    return [this, op] {
+      if (!list_panel_)
+        return;
+      op(list_panel_->query);
+      if (list_panel_->refill)
+        list_panel_->refill(*list_panel_);
+      list_panel_->selected = 0;
+    };
+  };
+  add_command("panel_backspace", "Panel: erase the character before the caret",
+              "app", panel_edit([](Line_edit &q) { q.erase_before(); }));
+  add_command("panel_delete", "Panel: erase the character at the caret",
+              "app", panel_edit([](Line_edit &q) { q.erase_ahead(); }));
+  add_command("panel_left", "Panel: move the query caret left", "app",
+              panel_edit([](Line_edit &q) { q.move_left(); }));
+  add_command("panel_right", "Panel: move the query caret right", "app",
+              panel_edit([](Line_edit &q) { q.move_right(); }));
+  add_command("panel_home", "Panel: query caret to start", "app",
+              panel_edit([](Line_edit &q) { q.move_start(); }));
+  add_command("panel_end", "Panel: query caret to end", "app",
+              panel_edit([](Line_edit &q) { q.move_end(); }));
+  add_command("panel_kill_to_end", "Panel: erase to the end of the query",
+              "app", panel_edit([](Line_edit &q) { q.kill_to_end(); }));
 
-  keymap::state::State fontsel;
-  fontsel.name = "fontsel";
-  fontsel.display_name = "FONT";
-  fontsel.text_input_policy = keymap::state::Text_input_policy::redirect;
-  fontsel.on_exit = keymap::state::as_hook([this] { font_picker_.reset(); });
-  fontsel.on_text_input = keymap::state::as_text_hook([](std::string_view) {});
-  add_state(std::move(fontsel));
+  keymap::state::State panel;
+  panel.name = "panel";
+  panel.display_name = "PANEL";
+  panel.text_input_policy = keymap::state::Text_input_policy::redirect;
+  panel.on_exit = keymap::state::as_hook([this] { list_panel_.reset(); });
+  panel.on_text_input = keymap::state::as_text_hook([this](std::string_view text) {
+    if (!list_panel_)
+      return;
+    list_panel_->query.insert(text);
+    if (list_panel_->refill)
+      list_panel_->refill(*list_panel_);
+    list_panel_->selected = 0;
+  });
+  add_state(std::move(panel));
 
 
   // -- default bindings: data, loaded with validation -------------------------

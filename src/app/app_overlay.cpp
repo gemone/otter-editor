@@ -1112,44 +1112,75 @@ std::size_t App::browser_visible_size() const {
 
 void App::open_font_picker() {
   supersede_redirects();
-  detail::Font_picker picker;
+  // The font panel = the generic container + a font-content plug-in: the
+  // provider filters the scanned families by the live query (case-
+  // insensitive substring), accept resolves and applies the family.
+  auto stems = std::make_shared<std::vector<std::string>>();
   for (const std::string &f : platform::font_files())
-    picker.families.push_back(std::filesystem::path(f).stem().string());
-  std::sort(picker.families.begin(), picker.families.end());
-  font_picker_ = std::move(picker);
-  if (!enter_redirect("fontsel"))
-    font_picker_.reset();
+    stems->push_back(std::filesystem::path(f).stem().string());
+  std::sort(stems->begin(), stems->end());
+  detail::List_panel panel;
+  panel.refill = [stems, this](detail::List_panel &p) {
+    std::string needle = p.query.buffer;
+    std::transform(needle.begin(), needle.end(), needle.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    p.rows.clear();
+    for (std::size_t i = 0; i < stems->size(); ++i) {
+      std::string hay = (*stems)[i];
+      std::transform(hay.begin(), hay.end(), hay.begin(),
+                     [](unsigned char c) { return std::tolower(c); });
+      if (needle.empty() || hay.find(needle) != std::string::npos) {
+        p.rows.push_back({i, (*stems)[i],
+                          backend_ != nullptr
+                              ? backend_->measure_text((*stems)[i])
+                              : 0.0f});
+      }
+    }
+  };
+  panel.accept = [this](const detail::List_panel::Row &row) {
+    const auto file = platform::font_file_for(row.label, platform::font_files());
+    if (file && apply_font(*file)) {
+      status_notice_ = "Font: " + row.label;
+      return true;
+    }
+    return false; // the caller's notice covers the failure
+  };
+  list_panel_ = std::move(panel);
+  if (list_panel_->refill)
+    list_panel_->refill(*list_panel_);
+  if (!enter_redirect("panel"))
+    list_panel_.reset();
 }
 
-// The font panel: a title row plus the family list, one selection band,
-// wheel/arrow paging through the state's rows. No filter line (v1) -- the
-// list is the scan result, newest layout follows draw_browser's band.
+// The picker panel's chrome: the query line plus the filtered rows -- the
+// palette's band, one container for every panel content.
 void App::draw_fontsel(float line_h) {
-  if (!font_picker_)
+  if (!list_panel_)
     return;
   const float win_w = static_cast<float>(window_->size().first);
-  const std::size_t rows =
-      std::min(font_picker_->families.size(), std::size_t{12});
+  const std::size_t rows = std::min(list_panel_->rows.size(), std::size_t{12});
   const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
   const float text_y = y + 5.0f;
-  backend_->draw_text(kMargin, text_y, "Font", kStatusFg);
+  draw_edit_line(kMargin, text_y, line_h, "Font: ", list_panel_->query.buffer,
+                 list_panel_->query.caret);
   if (rows == 0) {
-    backend_->draw_text(kMargin, text_y + line_h + 2.0f, "no fonts found",
+    backend_->draw_text(kMargin, text_y + line_h + 2.0f, "no matches",
                         kStatusFg);
     return;
   }
-  const std::size_t selected = font_picker_->selected;
+  const std::size_t selected = list_panel_->selected;
   const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
   for (std::size_t i = 0; i < rows; ++i) {
     const std::size_t index = first_row + i;
+    const detail::List_panel::Row &row = list_panel_->rows[index];
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
     backend_->draw_text(
         kMargin, row_y,
-        fit_status_text(*backend_, font_picker_->families[index],
-                        win_w - 2.0f * kMargin),
+        fit_status_text(*backend_, row.label,
+                        std::min(row.label_width + 40.0f, win_w - kMargin)),
         index == selected ? kLineNoCurFg : kStatusFg);
   }
 }

@@ -82,12 +82,26 @@ enum class Popup_anchor {
 
 namespace detail {
 
-// The M-x font panel's picker (a default method over the system font
-// scan): the family list plus the highlighted row; the redirect state
-// owns Enter/Esc/wheel through its keymap rows.
-struct Font_picker {
-  std::vector<std::string> families;
+// One generic picker panel (the container M-x-style surfaces drive): a
+// query line, the filtered rows and the highlighted selection. The panel
+// is content-agnostic -- `refill` rebuilds `rows` from the query (M-x:
+// the command search; the font panel: the family scan), `accept` runs the
+// highlighted row and returns false to keep the panel open. Row widths
+// are measured once per refill, exactly like the palette's.
+struct List_panel {
+  Line_edit query;
+  struct Row {
+    std::uint64_t id = 0; // the caller's key (a command id, a font index)
+    std::string label;
+    float label_width = 0.0f;
+  };
+  std::vector<Row> rows;
   std::size_t selected = 0;
+  std::function<void(List_panel &)> refill;
+  // Accept runs the highlighted row. It fires AFTER the panel state exits
+  // (the palette's exit-before-run contract), so the hook receives only
+  // the row -- the container itself is already reset.
+  std::function<bool(const Row &)> accept;
 };
 
 // The search session (D5b): query, options, engine state, debounces and

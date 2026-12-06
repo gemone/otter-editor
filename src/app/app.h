@@ -919,9 +919,12 @@ public:
   std::size_t fuzzy_popup_size() const {
     return fuzzy_ ? fuzzy_->results.size() : 0;
   }
-  bool font_picker_open() const { return font_picker_.has_value(); }
-  std::size_t font_picker_size() const {
-    return font_picker_ ? font_picker_->families.size() : 0;
+  bool list_panel_open() const { return list_panel_.has_value(); }
+  std::size_t list_panel_rows() const {
+    return list_panel_ ? list_panel_->rows.size() : 0;
+  }
+  std::string list_panel_query() const {
+    return list_panel_ ? list_panel_->query.buffer : std::string{};
   }
   std::string fuzzy_popup_query() const {
     return fuzzy_ ? fuzzy_->query.buffer : std::string{};
@@ -1815,7 +1818,7 @@ private:
   // same classification the file tree ships), resolved through the theme
   // per frame. otter.filetree.set_icons stays tree-scoped.
   ui::Icon_map browser_icons_;
-  std::optional<detail::Font_picker> font_picker_;
+  std::optional<detail::List_panel> list_panel_;
   void open_browser(const std::filesystem::path &dir, detail::Browser_mode mode);
   void browser_refilter();
   void browser_enter();

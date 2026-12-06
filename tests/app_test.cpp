@@ -1225,6 +1225,277 @@ TEST_CASE("default bindings load: base and mx wiring; modal keys are plugin "
   CHECK(app.states().active() == nullptr);
 }
 
+// The built-in command catalog is a data table: setup_keymap turns one
+// table into the registry rows (D2 command table). This pin freezes the
+// table's content — name/category/description, sorted by name — so a
+// conversion that loses, renames, re-classifies or re-describes a row
+// fails here first. The base keymap chords themselves are pinned by the
+// case above; handler behaviour is pinned by the dispatch suites.
+TEST_CASE("built-in command catalog matches the golden") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+
+  std::string dump;
+  for (const otter::command::Command *cmd : app.commands().all()) {
+    // Every row must carry a handler: a row that lost its closure would
+    // bind fine and no-op at the key.
+    REQUIRE_MESSAGE(static_cast<bool>(cmd->handler), "no handler: ",
+                    cmd->name);
+    dump += cmd->name;
+    dump += '\t';
+    dump += cmd->category;
+    dump += '\t';
+    dump += cmd->description;
+    dump += '\n';
+  }
+  static constexpr std::string_view golden = R"GOLD(add_cursor_above	edit	Add a cursor on the line above
+add_cursor_below	edit	Add a cursor on the line below
+browser_accept	browser	File manager: enter the directory / open the file
+browser_backspace	browser	File manager: erase the filter (or go up)
+browser_cancel	browser	File manager: dismiss without opening
+browser_choose	browser	Workspace chooser: use the viewed directory
+browser_delete	browser	File manager: erase the character at the caret
+browser_end	browser	File manager: filter caret to end
+browser_home	browser	File manager: filter caret to start
+browser_kill_to_end	browser	File manager: erase from the caret to the end
+browser_left	browser	File manager: move the filter caret left
+browser_next	browser	File manager: select the next entry
+browser_prev	browser	File manager: select the previous entry
+browser_right	browser	File manager: move the filter caret right
+browser_up	browser	File manager: go to the parent directory
+cancel	app	Esc: clear extra cursors, selection or notice
+clear_extra_cursors	edit	Drop every cursor but the primary
+clear_selection	edit	Drop the selection, keep the caret
+copy_selection	clipboard	Copy the selection to the clipboard
+cut_selection	clipboard	Cut the selection to the register
+delete_char_back	edit	Delete the character before the caret
+delete_char_fwd	edit	Delete the character at the caret
+delete_line	edit	Delete the current line
+delete_selection	edit	Delete the selection
+delete_to_line_end	edit	Delete to end of line (join at end of line)
+delete_word_forward	edit	Delete to the next word start
+dismiss_message_card	app	Message card: close
+exit_state	app	Leave the active mode (back to typing)
+extend_char_left	edit	Extend selection left
+extend_char_right	edit	Extend selection right
+extend_doc_end	edit	Extend selection to the document end
+extend_doc_start	edit	Extend selection to the document start
+extend_line_down	edit	Extend selection down
+extend_line_end	edit	Extend selection to end of line
+extend_line_smart_start	edit	Extend selection to the line's first non-blank
+extend_line_start	edit	Extend selection to start of line
+extend_line_up	edit	Extend selection up
+extend_word_backward	edit	Extend selection to the previous word start
+extend_word_end	edit	Extend selection to the word end
+extend_word_end_inclusive	edit	Extend selection through the word's last character
+extend_word_forward	edit	Extend selection to the next word start
+file_copy	panel	Copy the selected file
+file_delete	panel	Delete the selected file (with confirmation)
+file_move	panel	Move or rename the selected file
+file_new	panel	Create a file next to the selection
+file_new_dir	panel	Create a directory next to the selection
+file_rename	panel	Rename the selected file or directory
+filetree_menu	mouse	Open the context menu for the row under the pointer
+focus_editor	panel	Focus the editor body
+focus_files	panel	Focus the file tree
+focus_next_panel	panel	Focus the next visible panel
+focus_prev_panel	panel	Focus the previous visible panel
+fuzzy_accept	fuzzy	Fuzzy: open the selected file
+fuzzy_backspace	fuzzy	Fuzzy: erase the character before the caret
+fuzzy_cancel	fuzzy	Fuzzy: dismiss without opening
+fuzzy_delete	fuzzy	Fuzzy: erase the character at the caret
+fuzzy_end	fuzzy	Fuzzy: query caret to end
+fuzzy_find	fuzzy	Find a file by fuzzy name (Ctrl-Shift-P)
+fuzzy_home	fuzzy	Fuzzy: query caret to start
+fuzzy_kill_to_end	fuzzy	Fuzzy: erase from the caret to the end
+fuzzy_left	fuzzy	Fuzzy: move the query caret left
+fuzzy_next	fuzzy	Fuzzy: select the next match
+fuzzy_prev	fuzzy	Fuzzy: select the previous match
+fuzzy_right	fuzzy	Fuzzy: move the query caret right
+insert_newline	edit	Insert a newline
+insert_tab	edit	Insert a tab (spaces)
+join_lines	edit	Join the next line into this one
+list_activate	list	Open the selected file or toggle a directory
+list_collapse	list	Collapse the selected directory, or jump to its parent
+list_expand	list	Expand the selected directory
+list_next	list	Select the next file-tree row
+list_parent	list	Select the parent directory
+list_prev	list	Select the previous file-tree row
+list_scroll_down	list	Scroll the file tree down one row
+list_scroll_up	list	Scroll the file tree up one row
+lsp_code_action	lsp	Show the code actions at the cursor (LSP)
+lsp_completion	lsp	Language server completion (Ctrl-Space)
+lsp_find_references	lsp	Find references (grr)
+lsp_format	lsp	Format the document or the selected range (LSP)
+lsp_goto_definition	lsp	Jump to the definition (F12)
+lsp_hover	lsp	Show hover information
+lsp_hover_or_diagnostic	lsp	Show the diagnostic at the cursor, else hover (K)
+lsp_nav_back	lsp	Return to the previous jump position
+lsp_rename	lsp	Rename the symbol (LSP)
+lsp_signature_help	lsp	Show signature help (LSP)
+macro_play_last	macro	Play the last recorded macro (@)
+macro_repeat_last	macro	Replay the last macro
+macro_toggle_recording	macro	Start or stop recording a macro (q)
+messages	app	Messages: show the recent message history
+mouse_add_cursor	mouse	Add a cursor at the pointer
+mouse_block_select	mouse	Begin a block (rect) selection at the pointer
+mouse_click	mouse	Place the caret at the pointer
+mouse_extend_selection	mouse	Extend the selection to the pointer
+mouse_select_line	mouse	Select the line at the pointer
+mouse_select_word	mouse	Select the word at the pointer
+move_char_left	edit	Move left one character
+move_char_right	edit	Move right one character
+move_doc_end	edit	Move to the end of the document
+move_doc_start	edit	Move to the start of the document
+move_line_down	edit	Move down one line
+move_line_end	edit	Move to end of line
+move_line_smart_start	edit	Move to the line's first non-blank
+move_line_start	edit	Move to start of line
+move_line_up	edit	Move up one line
+move_word_backward	edit	Move to the previous word start
+move_word_end	edit	Move to the end of the word
+move_word_forward	edit	Move to the next word start
+mx_backspace	app	M-x: erase the character before the caret
+mx_cancel	app	M-x: dismiss without running
+mx_confirm	app	M-x: run the selected command
+mx_delete	app	M-x: erase the character at the caret
+mx_end	app	M-x: query caret to end
+mx_home	app	M-x: query caret to start
+mx_kill_to_end	app	M-x: erase from the caret to the end
+mx_left	app	M-x: move the query caret left
+mx_next	app	M-x: next candidate
+mx_prev	app	M-x: previous candidate
+mx_right	app	M-x: move the query caret right
+nav_back	nav	Return to the previous jump position
+nav_forward	nav	Move forward to the next jump position
+open_directory	file	Open the current directory
+open_file	file	Open a file starting from the workspace
+open_file_dialog	file	Open a file (system dialog)
+open_mx	app	Execute a command by name (M-x)
+open_recent	file	Switch to the most recent other file
+output_clear	list	Clear the output panel
+output_scroll_bottom	list	Scroll the output panel to the tail
+output_scroll_down	list	Scroll the output panel down one row
+output_scroll_top	list	Scroll the output panel to the top
+output_scroll_up	list	Scroll the output panel up one row
+paste	clipboard	Paste the unnamed register at the caret
+paste_after	clipboard	Paste the unnamed register at/after the caret (line-wise below)
+paste_before	clipboard	Paste before the caret / a line above
+popup_accept	app	detail::Popup: choose the default answer
+popup_action_1	app	detail::Popup: choose action 1
+popup_action_2	app	detail::Popup: choose action 2
+popup_action_3	app	detail::Popup: choose action 3
+popup_action_4	app	detail::Popup: choose action 4
+popup_action_5	app	detail::Popup: choose action 5
+popup_action_6	app	detail::Popup: choose action 6
+popup_action_7	app	detail::Popup: choose action 7
+popup_action_8	app	detail::Popup: choose action 8
+popup_action_9	app	detail::Popup: choose action 9
+popup_action_next	app	detail::Popup: select the next action
+popup_action_prev	app	detail::Popup: select the previous action
+popup_no	app	detail::Popup: decline
+popup_yes	app	detail::Popup: accept
+prompt_backspace	app	detail::Prompt: erase the character before the caret
+prompt_cancel	app	detail::Prompt: dismiss without submitting
+prompt_delete	app	detail::Prompt: erase the character at the caret
+prompt_end	app	detail::Prompt: caret to end
+prompt_history_next	app	detail::Prompt: recall the next entry
+prompt_history_prev	app	detail::Prompt: recall the previous entry
+prompt_home	app	detail::Prompt: caret to start
+prompt_kill_to_end	app	detail::Prompt: erase from the caret to the end
+prompt_left	app	detail::Prompt: move the caret left
+prompt_right	app	detail::Prompt: move the caret right
+prompt_submit	app	detail::Prompt: submit the edited text
+quit	app	Quit (unsaved changes block)
+quit_forget	app	Quit now, discarding unsaved changes
+redo	history	Redo the undone edit
+references_accept	references	References: open the selected hit (rename mode applies)
+references_cancel	references	References: dismiss the list
+references_click	references	References: select the row under the pointer
+references_next	references	References: select the next hit
+references_prev	references	References: select the previous hit
+remove_last_cursor	edit	Retract the most recently added cursor
+rename_apply	references	Rename: apply the rename to every listed occurrence
+rename_cancel	references	Rename: dismiss without changing anything
+replace	search	Replace the current match
+replace_all	search	Replace every match
+replace_smart	lsp	Replace: LSP rename when the server supports it
+save_file	file	Save the current file
+save_file_as	file	Save to a chosen path
+save_session	file	Save the session file now
+scroll_half_down	view	Scroll the view half a page down
+scroll_half_up	view	Scroll the view half a page up
+scroll_left	view	Scroll left one column (no wrap)
+scroll_line_down	view	Scroll the view down one line
+scroll_line_up	view	Scroll the view up one line
+scroll_right	view	Scroll right one column (no wrap)
+scroll_to_left	view	Scroll back to column 0 (no wrap)
+scrollbar_drag	view	Drag the active scrollbar thumb
+scrollbar_press_horizontal	view	Jump the horizontal bar thumb to the pointer
+scrollbar_press_vertical	view	Jump the vertical bar thumb to the pointer
+scrollbar_release	view	End a scrollbar drag
+search	search	Search in the document
+search_clear	search	Clear the active search
+search_next	search	Select the next search match
+search_prev	search	Select the previous search match
+search_regex	search	Toggle regex (PCRE2) search
+search_select_all	search	Select every search match
+search_whole_word	search	Toggle whole-word search
+select_all	edit	Select the whole document
+select_char_backward	edit	Mark the character before the caret
+select_char_forward	edit	Mark the character at the caret
+select_charwise	edit	Mark by characters (v)
+select_line	edit	Mark whole lines from the cursor line (V)
+select_word_next	edit	Select the word / add its next occurrence (Ctrl+Shift+D)
+switch_back	app	Return to the previous mode
+tab_close	tabs	Close the active tab
+tab_last	tabs	Switch to the last tab
+tab_new	tabs	Open a fresh untitled tab
+tab_next	tabs	Switch to the next tab (wraps)
+tab_prev	tabs	Switch to the previous tab (wraps)
+tab_reopen	tabs	Reopen the most recently closed tab
+tab_switch:0	tabs	Switch to tab 1
+tab_switch:1	tabs	Switch to tab 2
+tab_switch:2	tabs	Switch to tab 3
+tab_switch:3	tabs	Switch to tab 4
+tab_switch:4	tabs	Switch to tab 5
+tab_switch:5	tabs	Switch to tab 6
+tab_switch:6	tabs	Switch to tab 7
+tab_switch:7	tabs	Switch to tab 8
+terminal_close	panel	Terminate the shell and hide the terminal
+terminal_copy	list	Copy the terminal selection
+terminal_open	panel	Open, focus and start the terminal
+terminal_paste	list	Paste the clipboard into the terminal
+terminal_restart	panel	Restart the terminal's shell
+terminal_scroll_down	list	Scroll the terminal view down
+terminal_scroll_page_down	list	Scroll the terminal view a page down
+terminal_scroll_page_up	list	Scroll the terminal view a page up
+terminal_scroll_up	list	Scroll the terminal view up
+toggle_files_panel	panel	Show or hide the file tree
+toggle_output_panel	panel	Show or hide the output panel
+toggle_terminal_panel	panel	Show or hide the terminal panel
+toggle_wrap	view	Toggle soft wrap
+undo	history	Undo the last edit
+view_center	view	Keep the cursor line centered in the view
+viewport_sync_toggle	view	Synchronize scrolling across panes of the same buffer
+window_close	panel	Close the focused editor pane
+window_focus_down	panel	Focus the editor pane below
+window_focus_left	panel	Focus the editor pane to the left
+window_focus_right	panel	Focus the editor pane to the right
+window_focus_up	panel	Focus the editor pane above
+window_next	panel	Focus the next editor pane
+window_split_down	panel	Split the focused editor pane stacked
+window_split_left	panel	Split the focused editor pane, new pane on the left
+window_split_right	panel	Split the focused editor pane side by side
+window_split_up	panel	Split the focused editor pane, new pane above
+workspace_switch	file	Switch the workspace to another directory
+yank_line	clipboard	Copy the current line to the clipboard
+)GOLD";
+  REQUIRE_MESSAGE(dump == golden, "command catalog changed; current dump:\n",
+                  dump);
+}
+
 TEST_CASE("modal plugin: hjkl move and i enters insert") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_normal_test.txt");

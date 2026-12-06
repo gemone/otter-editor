@@ -1496,6 +1496,62 @@ yank_line	clipboard	Copy the current line to the clipboard
                   dump);
 }
 
+// The redirect surfaces are mutually exclusive: opening one lands its
+// state, drops the other surfaces' storage and routes an outgoing
+// prompt's cancel exactly once. Pinned seam-level (no event loop) before
+// the supersede bodies unify into one body (D3 slice 2).
+
+// The redirect surfaces are mutually exclusive: opening one lands its
+// state and drops the other surfaces' storage. Pinned through the
+// commands (the layer keys and M-x speak) before the supersede bodies
+// unify into one body (D3 slice 2).
+
+// The redirect surfaces are mutually exclusive: opening one lands its
+// state and drops the other surfaces' storage. Pinned through the
+// commands (the layer keys and M-x speak) before the supersede bodies
+// unify into one body (D3 slice 2). M-x is exercised by the config
+// suite's run-loop cases: the palette measures name widths, which needs
+// the backend a no-run App does not have.
+TEST_CASE("redirect surfaces supersede each other predictably") {
+  REQUIRE(g_dummy_env);
+  Temp_tree tree("otter_redirect_matrix");
+  tree.file("alpha.txt", "ALPHA\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  app.set_file_tree_root(tree.root);
+  warm_fuzzy_index(app);
+
+  otter::test::run_command(app, "fuzzy_find");
+  CHECK(app.states().active_name() == "fuzzy");
+  CHECK(app.fuzzy_popup_open());
+
+  otter::test::run_command(app, "search");
+  CHECK(app.states().active_name() == "prompt");
+  CHECK_FALSE(app.fuzzy_popup_open());
+
+  otter::test::run_command(app, "fuzzy_find");
+  CHECK(app.states().active_name() == "fuzzy");
+
+  otter::test::run_command(app, "open_file");
+  CHECK(app.states().active_name() == "browser");
+  CHECK(app.browser_popup_open());
+  CHECK_FALSE(app.fuzzy_popup_open());
+
+  otter::test::run_command(app, "search");
+  CHECK(app.states().active_name() == "prompt");
+  CHECK_FALSE(app.browser_popup_open());
+
+  otter::test::run_command(app, "open_file");
+  CHECK(app.states().active_name() == "browser");
+
+  otter::test::run_command(app, "fuzzy_find");
+  CHECK(app.states().active_name() == "fuzzy");
+  CHECK_FALSE(app.browser_popup_open());
+}
+
+
+
+
 TEST_CASE("modal plugin: hjkl move and i enters insert") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_normal_test.txt");

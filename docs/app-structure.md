@@ -23,6 +23,7 @@
 | `dc6f43d`+`f092d17` | D3 切片二：五面互替矩阵钉（fuzzy↔prompt↔browser 经命令层驱动；M-x 留给 config 套件的 run-loop 用例——调色板量宽需要 backend）→ `supersede_redirects()`/`enter_redirect(target)` 两段缝：四个 opener 各自手搓的互斥序列（已然漂移：open_mx 缺大半、各家重置的表面集合不一致）归一；open_popup 保留队列前置但走共享的切换半段。**行为对齐（有意为之，旧注释一直这么声称）：M-x 现在也关 LSP 面板、杀待决弦与 IME 前编辑**。open_prompt 36→6、open_fuzzy 47→28、open_browser 34→16；净 −30 |
 | `b66c5a6` | D3 切片三：环绕选择数学收进 `detail::selection_next/prev`（调色板/查找器/文件管理器六行三份近似体；空表 no-op 形态，调色板不可达的退化分支随之消失——每次 refilter 都会重置索引）；20 个"守卫 + 单调用"行（output/terminal/list）走 `gv`/`gt` 构造器，与 ap/ed 并列。金样中段抓到生成器把 terminal_restart 标成 list（实为 panel）——钉再次先于一切拦下。净 −26 |
 | `0dd0436` | D6 主体：`Request_slot`（detail::，纯 id 簿记，模板化 client 不引 lsp 头）收编七个特性的请求生命周期——发放（先 retire 后 issue，保住服务端 `$/cancelRequest` 先于新请求的顺序；实参求值序会把顺序翻掉，故不合成为一调用）、判定后 `clear()`、换缓冲 `clear()`、references 的两处代际点坍缩为单行 retire。25 个裸位点清零；七个 `std::uint64_t` 计数器 → 七个槽值。**gated `OTTER_LSP=1` 真 clangd 用例（28/28）在变换后的路径上跑过**。净 −14 |
+| `184647b` | D5b 存储半场：14 个数据成员（13 个公共：query、whole-word/regex 粘性选项、超时、扫描引擎与快照、feed 位、两个防抖死线、高亮脏标、D5a 问题槽）→ 一个 `detail::Search_session` 值（注释随字段走）；Lua 旋钮与测试的访问器面保持函数形态，改路由进 session；replace 的 last_* 预填成员不动。**契约里的双匹配源删除刻意不在本笔——它改扫描行为，需要单独的钉与裁决**。app.h 声明侧 −33 行 |
 
 ## 关键不变量（改动前必读）
 

@@ -65,7 +65,7 @@ using namespace detail;
 
 void App::notify_prompt_change() {
   if (prompt_ && prompt_->change)
-    prompt_->change(prompt_->buffer);
+    prompt_->change(prompt_->line.buffer);
 }
 
 void App::record_nav_point() {
@@ -153,7 +153,7 @@ void App::service_search_debounce() {
   search_debounce_due_.reset();
   // The DRAFT is the query: it runs from the prompt-open origin and selects
   // the nearest match. An emptied draft clears the search.
-  if (prompt_->buffer.empty()) {
+  if (prompt_->line.buffer.empty()) {
     // Drop the query and the stale/deadline state. A streaming replace-all
     // self-cancels on its next service tick (it checks for a missing query);
     // an n/N sweep is reset when the next search starts.
@@ -164,7 +164,7 @@ void App::service_search_debounce() {
     tab().editor.select_range(origin, origin);
     return;
   }
-  search_query_ = prompt_->buffer;
+  search_query_ = prompt_->line.buffer;
   search_jump_pending_ = true;
   search_jump_record_ = false; // typing is motion, not a jump
   restart_search_scan();
@@ -657,8 +657,8 @@ void App::open_search_prompt() {
   prompt.title = search_prompt_title("Search:");
   for (const std::string *entry : search_history_.recent(50))
     prompt.history.push_back(*entry);
-  prompt.buffer = last_search_query_;
-  prompt.caret = prompt.buffer.size();
+  prompt.line.buffer = last_search_query_;
+  prompt.line.caret = prompt.line.buffer.size();
   search_origin_ =
       std::min(tab().editor.cursor().byte(), tab().doc.byte_length());
   // Typing edits the draft and arms the debounce (default 150 ms): the
@@ -877,8 +877,8 @@ void App::open_replace_prompt(bool all) {
   prompt.title = search_prompt_title(all ? "Replace all:" : "Replace:");
   for (const history::ReplacePair *pair : replace_history_.recent(50))
     prompt.history.push_back(pair->replace);
-  prompt.buffer = last_replace_text_;
-  prompt.caret = prompt.buffer.size();
+  prompt.line.buffer = last_replace_text_;
+  prompt.line.caret = prompt.line.buffer.size();
   prompt.submit = [this, all](const std::string &text) {
     last_replace_text_ = text;
     if (search_query_) {

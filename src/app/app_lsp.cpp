@@ -1004,8 +1004,8 @@ void App::request_rename_prompt() {
   prompt.title = "Rename to: ";
   const std::string old_name =
       tab().editor.word_at(tab().editor.cursor().byte());
-  prompt.buffer = old_name;
-  prompt.caret = prompt.buffer.size();
+  prompt.line.buffer = old_name;
+  prompt.line.caret = prompt.line.buffer.size();
   prompt.submit = [this, old_name](const std::string &text) {
     if (!text.empty())
       lsp_rename(text, old_name);

@@ -756,8 +756,8 @@ void App::draw() {
   if (prompt_) {
     backend_->draw_rect(0.0f, layout_.status_top, window_width, kStatusHeight,
                         kPanelBg);
-    draw_edit_line(kMargin, status_y, line_h, prompt_->title, prompt_->buffer,
-                   prompt_->caret);
+    draw_edit_line(kMargin, status_y, line_h, prompt_->title, prompt_->line.buffer,
+                   prompt_->line.caret);
     // The command line paints over the toast lane: the toast is not on
     // screen, so it must not keep a clickable rect from earlier in the frame.
     toast_rect_ = {};

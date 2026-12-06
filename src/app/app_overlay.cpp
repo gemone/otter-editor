@@ -64,16 +64,6 @@ std::string action_row_text(std::string_view tag, std::string_view label) {
 
 // The filter is edited like the fuzzy query: byte offsets never split a UTF-8
 // sequence. `continuation(c)` is the keymap's lead-byte test.
-void erase_before_caret(std::string &text, std::size_t &caret,
-                        const auto &continuation) {
-  if (caret == 0 || caret > text.size())
-    return;
-  std::size_t b = caret - 1;
-  while (b > 0 && continuation(text[b]))
-    --b;
-  text.erase(b, caret - b);
-  caret = b;
-}
 
 } // namespace
 
@@ -602,7 +592,7 @@ void App::prompt_submit() {
   prompt_.reset();
   switch_state_back();
   if (submitted.submit)
-    submitted.submit(submitted.buffer);
+    submitted.submit(submitted.line.buffer);
 }
 
 // The file tree's context-menu gesture (D2 lift of the filetree_menu
@@ -852,7 +842,7 @@ void App::fuzzy_refilter() {
   // search() copies the published snapshot under its own mutex and scores
   // outside it, so this stays synchronous and never blocks a rebuild. The
   // popup renders plain paths, so it skips the offset pass.
-  fuzzy_->results = fuzzy_finder_.search(fuzzy_->query, 50, false);
+  fuzzy_->results = fuzzy_finder_.search(fuzzy_->query.buffer, 50, false);
   fuzzy_->selected = 0;
 }
 
@@ -920,7 +910,7 @@ void App::draw_fuzzy(float line_h) {
   const std::string label =
       fit_status_text(*backend_, "Find in " + root_label + ": ", win_w * 0.5f);
   const float text_y = y + 5.0f;
-  draw_edit_line(kMargin, text_y, line_h, label, fuzzy_->query, fuzzy_->caret);
+  draw_edit_line(kMargin, text_y, line_h, label, fuzzy_->query.buffer, fuzzy_->query.caret);
 
   if (rows == 0) {
     // Distinguish a scan still running from a finished, empty answer.
@@ -990,7 +980,7 @@ void App::browser_refilter() {
   if (!browser_)
     return;
   browser_->visible.clear();
-  const bool filtering = !browser_->filter.empty();
+  const bool filtering = !browser_->filter.buffer.empty();
   const bool dirs_only = browser_->mode != detail::Browser_mode::open_file;
   std::vector<Browser_hit> hits;
   std::vector<const file::Browser_entry *> parents;
@@ -1012,7 +1002,7 @@ void App::browser_refilter() {
       continue;
     int score = 0;
     if (filtering &&
-        !file::score_name(entry.name, browser_->filter, nullptr, &score))
+        !file::score_name(entry.name, browser_->filter.buffer, nullptr, &score))
       continue;
     hits.push_back({&entry, score});
   }
@@ -1045,8 +1035,8 @@ void App::browser_enter() {
                          path_string(entry.path).value_or(entry.name));
       return;
     }
-    browser_->filter.clear();
-    browser_->caret = 0;
+    browser_->filter.buffer.clear();
+    browser_->filter.caret = 0;
     browser_refilter();
     return;
   }
@@ -1119,24 +1109,21 @@ void App::browser_up() {
     show_status_notice("Already at the filesystem root");
     return;
   }
-  browser_->filter.clear();
-  browser_->caret = 0;
+  browser_->filter.buffer.clear();
+  browser_->filter.caret = 0;
   browser_refilter();
 }
 
 void App::browser_backspace() {
   if (!browser_)
     return;
-  if (browser_->filter.empty()) {
+  if (browser_->filter.buffer.empty()) {
     // Nothing to erase: Backspace is the "climb out" key, so an empty
     // directory is never a dead end.
     browser_up();
     return;
   }
-  const auto continuation = [](char c) {
-    return (static_cast<unsigned char>(c) & 0xC0) == 0x80;
-  };
-  erase_before_caret(browser_->filter, browser_->caret, continuation);
+  browser_->filter.erase_before();
   browser_refilter();
 }
 
@@ -1173,8 +1160,8 @@ void App::draw_browser(float line_h) {
   const std::string dir_label =
       fit_status_text(*backend_, prefix + browser_dir() + ": ", win_w * 0.6f);
   const float text_y = y + 5.0f;
-  draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->filter,
-                 browser_->caret);
+  draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->filter.buffer,
+                 browser_->filter.caret);
   if (browser_->mode == detail::Browser_mode::choose_workspace) {
     // The confirmation key is the only non-obvious part of the chooser.
     const std::string hint = "ctrl-enter: use this directory";
@@ -1357,7 +1344,7 @@ void App::draw_mx_panel(float line_h) {
   // draw_edit_line also scrolls a query longer than the card horizontally,
   // keeping the caret (and the IME anchor) in view.
   const float query_y = panel_y + 6.0f;
-  draw_edit_line(text_x, query_y, line_h, "M-x ", mx_.query, mx_.caret);
+  draw_edit_line(text_x, query_y, line_h, "M-x ", mx_.query.buffer, mx_.query.caret);
   // a hairline under the query separates input from the candidates
   backend_->draw_rect(panel_x + 1.0f, query_y + line_h + 1.0f, panel_w - 2.0f,
                       1.0f, frame);

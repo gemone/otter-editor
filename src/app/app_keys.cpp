@@ -58,16 +58,6 @@ using namespace detail;
 namespace {
 
 
-void erase_at_caret(std::string &text, std::size_t &caret,
-                    const auto &continuation) {
-  if (caret >= text.size())
-    return;
-  std::size_t e = caret + 1;
-  while (e < text.size() && continuation(text[e]))
-    ++e;
-  text.erase(caret, e - caret);
-}
-
 // -- the built-in command table ----------------------------------------------
 // setup_keymap's rows are data: one table, one registration loop. The
 // category is an enum — a typo'd string literal used to mint a phantom
@@ -956,58 +946,20 @@ void App::setup_keymap() {
   }
   // -- M-x echo line
   // --------------------------------------------------------------
-  // UTF-8 continuation-byte test for the query caret math
-  const auto mx_cont = [](char c) {
-    return (static_cast<unsigned char>(c) & 0xC0) == 0x80;
-  };
-  add_command("mx_backspace", "M-x: erase the character before the caret",
-              "app", [this, mx_cont] {
-                if (mx_.caret == 0)
-                  return;
-                std::size_t b = mx_.caret;
-                while (b > 0 && mx_cont(mx_.query[b - 1]))
-                  --b;
-                if (b > 0)
-                  --b; // the lead byte
-                mx_.query.erase(b, mx_.caret - b);
-                mx_.caret = b;
-                mx_refilter();
-              });
+  add_command("mx_backspace", "M-x: erase the character before the caret", "app",
+              [this] { mx_.query.erase_before(); mx_refilter(); });
   add_command("mx_delete", "M-x: erase the character at the caret", "app",
-              [this, mx_cont] {
-                if (mx_.caret >= mx_.query.size())
-                  return;
-                std::size_t e = mx_.caret + 1;
-                while (e < mx_.query.size() && mx_cont(mx_.query[e]))
-                  ++e;
-                mx_.query.erase(mx_.caret, e - mx_.caret);
-                mx_refilter();
-              });
+              [this] { mx_.query.erase_ahead(); mx_refilter(); });
   add_command("mx_left", "M-x: move the query caret left", "app",
-              [this, mx_cont] {
-                if (mx_.caret == 0)
-                  return;
-                --mx_.caret;
-                while (mx_.caret > 0 && mx_cont(mx_.query[mx_.caret]))
-                  --mx_.caret;
-              });
-  add_command(
-      "mx_right", "M-x: move the query caret right", "app", [this, mx_cont] {
-        if (mx_.caret >= mx_.query.size())
-          return;
-        ++mx_.caret;
-        while (mx_.caret < mx_.query.size() && mx_cont(mx_.query[mx_.caret]))
-          ++mx_.caret;
-      });
+              [this] { mx_.query.move_left(); });
+  add_command("mx_right", "M-x: move the query caret right", "app",
+              [this] { mx_.query.move_right(); });
   add_command("mx_home", "M-x: query caret to start", "app",
-              [this] { mx_.caret = 0; });
+              [this] { mx_.query.move_start(); });
   add_command("mx_end", "M-x: query caret to end", "app",
-              [this] { mx_.caret = mx_.query.size(); });
+              [this] { mx_.query.move_end(); });
   add_command("mx_kill_to_end", "M-x: erase from the caret to the end", "app",
-              [this] {
-                mx_.query.erase(mx_.caret);
-                mx_refilter();
-              });
+              [this] { mx_.query.kill_to_end(); mx_refilter(); });
   add_command("mx_prev", "M-x: previous candidate", "app", [this] {
     if (mx_.selected > 0)
       --mx_.selected;
@@ -1022,64 +974,47 @@ void App::setup_keymap() {
   // -- prompt / popup dialog commands ----------------------------------------
   // detail::Prompt editing mirrors the M-x caret math (UTF-8 aware, byte offsets).
   // Every command guards on prompt_: an overridden binding may fire late.
-  add_command("prompt_backspace",
-              "detail::Prompt: erase the character before the caret", "app",
-              [this, mx_cont] {
-                if (!prompt_ || prompt_->caret == 0)
+  add_command("prompt_backspace", "detail::Prompt: erase the character before the caret", "app",
+              [this] {
+                if (!prompt_)
                   return;
-                detail::Prompt &p = *prompt_;
-                std::size_t b = p.caret;
-                while (b > 0 && mx_cont(p.buffer[b - 1]))
-                  --b;
-                if (b > 0)
-                  --b; // the lead byte
-                p.buffer.erase(b, p.caret - b);
-                p.caret = b;
-                notify_prompt_change();
+                prompt_->line.erase_before(); notify_prompt_change();
               });
-  add_command("prompt_delete", "detail::Prompt: erase the character at the caret",
-              "app", [this, mx_cont] {
-                if (!prompt_ || prompt_->caret >= prompt_->buffer.size())
+  add_command("prompt_delete", "detail::Prompt: erase the character at the caret", "app",
+              [this] {
+                if (!prompt_)
                   return;
-                detail::Prompt &p = *prompt_;
-                std::size_t e = p.caret + 1;
-                while (e < p.buffer.size() && mx_cont(p.buffer[e]))
-                  ++e;
-                p.buffer.erase(p.caret, e - p.caret);
-                notify_prompt_change();
+                prompt_->line.erase_ahead(); notify_prompt_change();
               });
   add_command("prompt_left", "detail::Prompt: move the caret left", "app",
-              [this, mx_cont] {
-                if (!prompt_ || prompt_->caret == 0)
+              [this] {
+                if (!prompt_)
                   return;
-                detail::Prompt &p = *prompt_;
-                --p.caret;
-                while (p.caret > 0 && mx_cont(p.buffer[p.caret]))
-                  --p.caret;
+                prompt_->line.move_left();
               });
   add_command("prompt_right", "detail::Prompt: move the caret right", "app",
-              [this, mx_cont] {
-                if (!prompt_ || prompt_->caret >= prompt_->buffer.size())
+              [this] {
+                if (!prompt_)
                   return;
-                detail::Prompt &p = *prompt_;
-                ++p.caret;
-                while (p.caret < p.buffer.size() && mx_cont(p.buffer[p.caret]))
-                  ++p.caret;
+                prompt_->line.move_right();
               });
-  add_command("prompt_home", "detail::Prompt: caret to start", "app", [this] {
-    if (prompt_)
-      prompt_->caret = 0;
-  });
-  add_command("prompt_end", "detail::Prompt: caret to end", "app", [this] {
-    if (prompt_)
-      prompt_->caret = prompt_->buffer.size();
-  });
-  add_command("prompt_kill_to_end", "detail::Prompt: erase from the caret to the end",
-              "app", [this] {
-                if (prompt_) {
-                  prompt_->buffer.erase(prompt_->caret);
-                  notify_prompt_change();
-                }
+  add_command("prompt_home", "detail::Prompt: caret to start", "app",
+              [this] {
+                if (!prompt_)
+                  return;
+                prompt_->line.move_start();
+              });
+  add_command("prompt_end", "detail::Prompt: caret to end", "app",
+              [this] {
+                if (!prompt_)
+                  return;
+                prompt_->line.move_end();
+              });
+  add_command("prompt_kill_to_end", "detail::Prompt: erase from the caret to the end", "app",
+              [this] {
+                if (!prompt_)
+                  return;
+                prompt_->line.kill_to_end(); notify_prompt_change();
               });
   add_command("prompt_history_prev", "detail::Prompt: recall the previous entry", "app",
               [this] {
@@ -1087,13 +1022,13 @@ void App::setup_keymap() {
                   return;
                 detail::Prompt &p = *prompt_;
                 if (p.history_index == 0)
-                  p.draft = p.buffer;
+                  p.draft = p.line.buffer;
                 if (p.history_index < p.history.size())
                   ++p.history_index;
-                p.buffer = p.history_index == 0
+                p.line.buffer = p.history_index == 0
                                ? p.draft
                                : p.history[p.history_index - 1];
-                p.caret = p.buffer.size();
+                p.line.caret = p.line.buffer.size();
                 notify_prompt_change();
               });
   add_command(
@@ -1102,9 +1037,9 @@ void App::setup_keymap() {
           return;
         detail::Prompt &p = *prompt_;
         --p.history_index;
-        p.buffer =
+        p.line.buffer =
             p.history_index == 0 ? p.draft : p.history[p.history_index - 1];
-        p.caret = p.buffer.size();
+        p.line.caret = p.line.buffer.size();
         notify_prompt_change();
       });
   // The popup commands route through popup_dismiss, which moves the live
@@ -1148,14 +1083,13 @@ void App::setup_keymap() {
   mx.display_name = "M-x";
   mx.text_input_policy = keymap::state::Text_input_policy::redirect;
   mx.on_enter = keymap::state::as_hook([this] {
-    mx_.query.clear();
-    mx_.caret = 0;
+    mx_.query.buffer.clear();
+    mx_.query.caret = 0;
     mx_refilter();
   });
-  mx.on_exit = keymap::state::as_hook([this] { mx_.query.clear(); });
+  mx.on_exit = keymap::state::as_hook([this] { mx_.query.buffer.clear(); });
   mx.on_text_input = keymap::state::as_text_hook([this](std::string_view text) {
-    mx_.query.insert(mx_.caret, text);
-    mx_.caret += text.size();
+    mx_.query.insert(text);
     mx_refilter();
   });
   add_state(std::move(mx));
@@ -1183,8 +1117,7 @@ void App::setup_keymap() {
       keymap::state::as_text_hook([this](std::string_view text) {
         if (!prompt_)
           return;
-        prompt_->buffer.insert(prompt_->caret, text);
-        prompt_->caret += text.size();
+        prompt_->line.insert(text);
         notify_prompt_change();
       });
   add_state(std::move(prompt));
@@ -1221,63 +1154,47 @@ void App::setup_keymap() {
                 else
                   fuzzy_->selected = fuzzy_->results.size() - 1;
               });
-  add_command("fuzzy_backspace", "Fuzzy: erase the character before the caret",
-              "fuzzy", [this, mx_cont] {
-                if (!fuzzy_ || fuzzy_->caret == 0)
-                  return;
-                detail::Fuzzy_popup &p = *fuzzy_;
-                std::size_t b = p.caret;
-                while (b > 0 && mx_cont(p.query[b - 1]))
-                  --b;
-                if (b > 0)
-                  --b; // the lead byte
-                p.query.erase(b, p.caret - b);
-                p.caret = b;
-                fuzzy_refilter();
-              });
-  add_command("fuzzy_delete", "Fuzzy: erase the character at the caret",
-              "fuzzy", [this, mx_cont] {
-                if (!fuzzy_ || fuzzy_->caret >= fuzzy_->query.size())
-                  return;
-                detail::Fuzzy_popup &p = *fuzzy_;
-                std::size_t e = p.caret + 1;
-                while (e < p.query.size() && mx_cont(p.query[e]))
-                  ++e;
-                p.query.erase(p.caret, e - p.caret);
-                fuzzy_refilter();
-              });
-  add_command("fuzzy_left", "Fuzzy: move the query caret left", "fuzzy",
-              [this, mx_cont] {
-                if (!fuzzy_ || fuzzy_->caret == 0)
-                  return;
-                detail::Fuzzy_popup &p = *fuzzy_;
-                --p.caret;
-                while (p.caret > 0 && mx_cont(p.query[p.caret]))
-                  --p.caret;
-              });
-  add_command("fuzzy_right", "Fuzzy: move the query caret right", "fuzzy",
-              [this, mx_cont] {
-                if (!fuzzy_ || fuzzy_->caret >= fuzzy_->query.size())
-                  return;
-                detail::Fuzzy_popup &p = *fuzzy_;
-                ++p.caret;
-                while (p.caret < p.query.size() && mx_cont(p.query[p.caret]))
-                  ++p.caret;
-              });
-  add_command("fuzzy_home", "Fuzzy: query caret to start", "fuzzy", [this] {
-    if (fuzzy_)
-      fuzzy_->caret = 0;
-  });
-  add_command("fuzzy_end", "Fuzzy: query caret to end", "fuzzy", [this] {
-    if (fuzzy_)
-      fuzzy_->caret = fuzzy_->query.size();
-  });
-  add_command("fuzzy_kill_to_end", "Fuzzy: erase from the caret to the end",
-              "fuzzy", [this] {
+  add_command("fuzzy_backspace", "Fuzzy: erase the character before the caret", "fuzzy",
+              [this] {
                 if (!fuzzy_)
                   return;
-                fuzzy_->query.erase(fuzzy_->caret);
-                fuzzy_refilter();
+                fuzzy_->query.erase_before(); fuzzy_refilter();
+              });
+  add_command("fuzzy_delete", "Fuzzy: erase the character at the caret", "fuzzy",
+              [this] {
+                if (!fuzzy_)
+                  return;
+                fuzzy_->query.erase_ahead(); fuzzy_refilter();
+              });
+  add_command("fuzzy_left", "Fuzzy: move the query caret left", "fuzzy",
+              [this] {
+                if (!fuzzy_)
+                  return;
+                fuzzy_->query.move_left();
+              });
+  add_command("fuzzy_right", "Fuzzy: move the query caret right", "fuzzy",
+              [this] {
+                if (!fuzzy_)
+                  return;
+                fuzzy_->query.move_right();
+              });
+  add_command("fuzzy_home", "Fuzzy: query caret to start", "fuzzy",
+              [this] {
+                if (!fuzzy_)
+                  return;
+                fuzzy_->query.move_start();
+              });
+  add_command("fuzzy_end", "Fuzzy: query caret to end", "fuzzy",
+              [this] {
+                if (!fuzzy_)
+                  return;
+                fuzzy_->query.move_end();
+              });
+  add_command("fuzzy_kill_to_end", "Fuzzy: erase from the caret to the end", "fuzzy",
+              [this] {
+                if (!fuzzy_)
+                  return;
+                fuzzy_->query.kill_to_end(); fuzzy_refilter();
               });
 
   // The state reuses the redirect machinery: text_input is the single text
@@ -1293,9 +1210,8 @@ void App::setup_keymap() {
       keymap::state::as_text_hook([this](std::string_view text) {
         if (!fuzzy_)
           return;
-        fuzzy_->query.insert(fuzzy_->caret, text);
-        fuzzy_->caret += text.size();
-        fuzzy_refilter(); // synchronous: snapshot copy + scoring
+        fuzzy_->query.insert(text);
+        fuzzy_refilter();
       });
   add_state(std::move(fuzzy));
 
@@ -1338,50 +1254,41 @@ void App::setup_keymap() {
                 else
                   browser_->selected = browser_->visible.size() - 1;
               });
-  add_command("browser_delete",
-              "File manager: erase the character at the caret", "browser",
-              [this, mx_cont] {
-                if (!browser_ || browser_->caret >= browser_->filter.size())
-                  return;
-                erase_at_caret(browser_->filter, browser_->caret, mx_cont);
-                browser_refilter();
-              });
-  add_command("browser_left", "File manager: move the filter caret left",
-              "browser", [this, mx_cont] {
-                if (!browser_ || browser_->caret == 0)
-                  return;
-                std::size_t &caret = browser_->caret;
-                --caret;
-                while (caret > 0 && mx_cont(browser_->filter[caret]))
-                  --caret;
-              });
-  add_command("browser_right", "File manager: move the filter caret right",
-              "browser", [this, mx_cont] {
-                if (!browser_ || browser_->caret >= browser_->filter.size())
-                  return;
-                std::size_t &caret = browser_->caret;
-                ++caret;
-                while (caret < browser_->filter.size() &&
-                       mx_cont(browser_->filter[caret]))
-                  ++caret;
-              });
-  add_command("browser_home", "File manager: filter caret to start", "browser",
-              [this] {
-                if (browser_)
-                  browser_->caret = 0;
-              });
-  add_command("browser_end", "File manager: filter caret to end", "browser",
-              [this] {
-                if (browser_)
-                  browser_->caret = browser_->filter.size();
-              });
-  add_command("browser_kill_to_end",
-              "File manager: erase from the caret to the end", "browser",
+  add_command("browser_delete", "File manager: erase the character at the caret", "browser",
               [this] {
                 if (!browser_)
                   return;
-                browser_->filter.erase(browser_->caret);
-                browser_refilter();
+                browser_->filter.erase_ahead(); browser_refilter();
+              });
+  add_command("browser_left", "File manager: move the filter caret left", "browser",
+              [this] {
+                if (!browser_)
+                  return;
+                browser_->filter.move_left();
+              });
+  add_command("browser_right", "File manager: move the filter caret right", "browser",
+              [this] {
+                if (!browser_)
+                  return;
+                browser_->filter.move_right();
+              });
+  add_command("browser_home", "File manager: filter caret to start", "browser",
+              [this] {
+                if (!browser_)
+                  return;
+                browser_->filter.move_start();
+              });
+  add_command("browser_end", "File manager: filter caret to end", "browser",
+              [this] {
+                if (!browser_)
+                  return;
+                browser_->filter.move_end();
+              });
+  add_command("browser_kill_to_end", "File manager: erase from the caret to the end", "browser",
+              [this] {
+                if (!browser_)
+                  return;
+                browser_->filter.kill_to_end(); browser_refilter();
               });
 
   keymap::state::State browser;
@@ -1393,9 +1300,8 @@ void App::setup_keymap() {
       keymap::state::as_text_hook([this](std::string_view text) {
         if (!browser_)
           return;
-        browser_->filter.insert(browser_->caret, text);
-        browser_->caret += text.size();
-        browser_refilter(); // synchronous: local directory listing
+        browser_->filter.insert(text);
+        browser_refilter();
       });
   add_state(std::move(browser));
 
@@ -1454,8 +1360,8 @@ void App::setup_keymap() {
 
 void App::mx_refilter() {
   std::vector<const command::Command *> hits =
-      mx_filter_ ? mx_filter_(mx_.query, commands_.list_for_mx())
-                 : commands_.search(mx_.query);
+      mx_filter_ ? mx_filter_(mx_.query.buffer, commands_.list_for_mx())
+                 : commands_.search(mx_.query.buffer);
   mx_.filtered.clear();
   mx_.filtered.reserve(hits.size());
   for (const command::Command *cmd : hits)

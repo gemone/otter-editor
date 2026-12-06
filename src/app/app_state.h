@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "app/line_edit.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -213,8 +215,7 @@ struct Selection_sig {
 // M-x echo line: the mx state's data, owned here and wired into the
 // state's hooks. caret is a byte offset into query (UTF-8 aware).
 struct Mx {
-  std::string query;
-  std::size_t caret = 0;
+  Line_edit query;
   // filtered candidates with their name widths, measured ONCE at
   // refilter (names are immutable; per-redraw shaping was the waste).
   // Candidates hold CommandIds, resolved through commands_.get() at
@@ -241,8 +242,8 @@ struct Mx {
 // that is still open (Esc, C-g, a focus click).
 struct Prompt {
   std::string title;
-  std::string buffer;    // UTF-8
-  std::size_t caret = 0; // byte offset into buffer
+  Line_edit line; // the edited text + caret; the change hook (below) arms
+                  // the search prompt's live-search debounce
   std::function<void(const std::string &)> submit;
   // Called after every buffer edit (typing, backspace, kill). The search
   // prompt uses it to arm the live-search debounce; other prompts leave
@@ -304,8 +305,7 @@ struct Popup {
 // supersedes an open prompt or modal popup (and vice versa), so only one
 // redirect surface ever owns the keyboard.
 struct Fuzzy_popup {
-  std::string query;
-  std::size_t caret = 0; // byte offset into query
+  Line_edit query;
   std::vector<file::Fuzzy_match> results;
   std::size_t selected = 0;
   std::filesystem::path root;   // root the results belong to
@@ -333,8 +333,7 @@ struct Browser_popup {
   file::Browser model;
   std::vector<const file::Browser_entry *> visible;
   std::size_t selected = 0;
-  std::string filter;
-  std::size_t caret = 0;
+  Line_edit filter;
   std::string return_state;
   Browser_mode mode = Browser_mode::open_file;
 };

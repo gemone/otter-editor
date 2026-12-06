@@ -938,7 +938,7 @@ public:
     return fuzzy_ ? fuzzy_->results.size() : 0;
   }
   std::string fuzzy_popup_query() const {
-    return fuzzy_ ? fuzzy_->query : std::string{};
+    return fuzzy_ ? fuzzy_->query.buffer : std::string{};
   }
   std::string fuzzy_popup_selected_path() const {
     if (!fuzzy_ || fuzzy_->selected >= fuzzy_->results.size())

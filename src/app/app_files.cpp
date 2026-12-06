@@ -659,8 +659,8 @@ void App::start_file_new(bool directory) {
 
   detail::Prompt prompt;
   prompt.title = directory ? "New directory: " : "New file: ";
-  prompt.buffer = prefill_text.value_or(*base_text);
-  prompt.caret = prompt.buffer.size();
+  prompt.line.buffer = prefill_text.value_or(*base_text);
+  prompt.line.caret = prompt.line.buffer.size();
   prompt.cancel = [] {};
   const bool as_directory = directory;
   prompt.submit = [this, base = *base, as_directory](const std::string &typed) {
@@ -687,8 +687,8 @@ void App::start_file_rename() {
   }
   detail::Prompt prompt;
   prompt.title = "Rename to: ";
-  prompt.buffer = *name;
-  prompt.caret = prompt.buffer.size();
+  prompt.line.buffer = *name;
+  prompt.line.caret = prompt.line.buffer.size();
   prompt.cancel = [] {};
   prompt.submit = [this, old_path = *selection,
                    base = selection->parent_path()](const std::string &typed) {
@@ -734,8 +734,8 @@ void App::start_file_copy(bool move) {
   }
   detail::Prompt prompt;
   prompt.title = move ? "Move to: " : "Copy to: ";
-  prompt.buffer = *source_text;
-  prompt.caret = prompt.buffer.size();
+  prompt.line.buffer = *source_text;
+  prompt.line.caret = prompt.line.buffer.size();
   prompt.cancel = [] {};
   prompt.submit = [this, source = *selection, base = selection->parent_path(),
                    move](const std::string &typed) {

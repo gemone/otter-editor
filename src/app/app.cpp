@@ -15,6 +15,7 @@
 #include "lsp/features.h"
 #include "lsp/position.h"
 #include "platform/config.h"
+#include "platform/fonts.h"
 #include "platform/heap.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
@@ -90,29 +91,27 @@ sdl::Result<std::string> upper_font_path() {
 sdl::Result<std::string> upper_font_path() { return std::string(); }
 #endif
 
+// The fallback chain the UI font opens with: the unifont coverage pair
+// plus the optional OTTER_ICON_FONT icon font (a mistyped path is dropped
+// with a debug line). run() opens the default with it; apply_font reuses
+// it so a switched font keeps the coverage.
+std::vector<std::string> font_fallback_chain() {
+  std::vector<std::string> fallbacks;
+  if (auto f = fallback_font_path(); f && !f->empty())
+    fallbacks.push_back(*f);
+  if (auto u = upper_font_path(); u && !u->empty())
+    fallbacks.push_back(*u);
+  if (auto icon = platform::env_var("OTTER_ICON_FONT");
+      icon && !icon->empty() && platform::looks_like_font_file(*icon))
+    fallbacks.push_back(*icon);
+  return fallbacks;
+}
+
 // A cheap font-file probe for OTTER_ICON_FONT. is_regular_file() only stats,
 // so an unreadable or non-font file would still reach sdl::Font::add_fallback,
 // whose TTF_OpenFont failure logs at WARNING on every launch. Reading the
 // first four bytes and matching a known sfnt/WOFF signature keeps mistyped
 // paths (a directory, a text/image file) on the silent debug path.
-bool looks_like_font_file(const std::string &path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in)
-    return false; // missing, unreadable, or a directory
-  unsigned char magic[4] = {};
-  in.read(reinterpret_cast<char *>(magic), sizeof magic);
-  if (in.gcount() != static_cast<std::streamsize>(sizeof magic))
-    return false;
-  const auto matches = [&](const char *signature) {
-    return std::equal(magic, magic + 4,
-                      reinterpret_cast<const unsigned char *>(signature));
-  };
-  // 0x00010000 is TrueType/OpenType; "true"/"typ1" Apple, "ttcf" collections,
-  // "OTTO" OpenType CFF, "wOFF"/"wOF2" web fonts. SDL_ttf opens all of them.
-  return matches("\x00\x01\x00\x00") || matches("true") || matches("typ1") ||
-         matches("ttcf") || matches("OTTO") || matches("wOFF") ||
-         matches("wOF2");
-}
 
 
 // LuaLS fallback configuration (the configpath restart): workspace.library
@@ -445,6 +444,19 @@ App::~App() {
   fuzzy_finder_.stop();
 }
 
+bool App::apply_font(const std::string &path) {
+  if (window_ == nullptr)
+    return false;
+  auto backend = render::BackendFactory::create(window_->renderer(), path,
+                                                font_fallback_chain());
+  if (!backend) {
+    log_.warning("font switch failed for '" + path + "'");
+    return false;
+  }
+  backend_ = std::move(*backend);
+  return true;
+}
+
 int App::run() {
   if (debug_events_)
     fprintf(stderr, "[run] enter\n");
@@ -481,15 +493,8 @@ int App::run() {
   // everyone. A missing or unreadable path is ignored: the bundled fonts
   // still cover the built-in icon set, and a typo must not spam a warning on
   // every launch.
-  if (auto icon_font = platform::env_var("OTTER_ICON_FONT");
-      icon_font && !icon_font->empty()) {
-    if (looks_like_font_file(*icon_font))
-      fallbacks.push_back(*icon_font);
-    else
-      log_.debug("OTTER_ICON_FONT is not a readable font file: " + *icon_font);
-  }
   auto backend = render::BackendFactory::create(window_->renderer(), *font_path,
-                                                fallbacks);
+                                                font_fallback_chain());
   if (!backend)
     return startup_failed(backend.error());
   backend_ = std::move(*backend);

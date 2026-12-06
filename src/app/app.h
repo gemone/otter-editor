@@ -59,6 +59,7 @@
 #include "sdl/sdl.h"
 #include "syntax/syntax.h"
 #include "ui/focus_manager.h"
+#include "ui/icons.h"
 #include "ui/layout.h"
 #include "ui/scrollbar.h"
 #include "ui/tab_bar.h"
@@ -772,7 +773,13 @@ public:
   // Panel::set_visible directly, so no caller can leave focus on a hidden
   // panel. Inline because the visibility bookkeeping is cheap and the view
   // binders call it without needing a friend declaration.
+  // Switch the UI font at runtime (otter.font.set): the backend rebuilds
+  // around the file -- the factory owns the fallback chain and the text
+  // pipeline, so a between-frames swap is the one seam every renderer
+  // strategy shares. False = the open failed (the current font keeps).
+  bool apply_font(const std::string &path);
   bool set_panel_visible(std::string_view id, bool visible) {
+
     ui::Panel *panel = focus_manager_.find(id);
     if (panel == nullptr)
       return false;
@@ -1796,6 +1803,10 @@ private:
   file::Fuzzy_finder fuzzy_finder_;
 
   std::optional<detail::Browser_popup> browser_;
+  // The file manager's type icons: the built-in ui::Icon_map defaults (the
+  // same classification the file tree ships), resolved through the theme
+  // per frame. otter.filetree.set_icons stays tree-scoped.
+  ui::Icon_map browser_icons_;
   void open_browser(const std::filesystem::path &dir, detail::Browser_mode mode);
   void browser_refilter();
   void browser_enter();

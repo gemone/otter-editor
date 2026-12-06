@@ -1150,12 +1150,20 @@ void App::draw_browser(float line_h) {
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
       backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+    // The type icon: the file manager shares the file tree's built-in
+    // ui::Icon_map defaults, resolved through the theme per frame.
+    const ui::Icon &icon = entry.is_dir ? browser_icons_.dir_icon(false)
+                                        : browser_icons_.lookup(entry.name);
+    const float icon_w = backend_->measure_text(icon.glyph);
+    backend_->draw_text(kMargin, row_y, icon.glyph,
+                        ui::resolve_color(&applied_theme_.styles, icon.style,
+                                          kStatusFg));
     std::string label = entry.name;
     if (entry.is_dir)
       label += "/";
     backend_->draw_text(
-        kMargin, row_y,
-        fit_status_text(*backend_, label, win_w - 2.0f * kMargin),
+        kMargin + icon_w + 6.0f, row_y,
+        fit_status_text(*backend_, label, win_w - 2.0f * kMargin - icon_w - 6.0f),
         index == selected ? kLineNoCurFg : kStatusFg);
   }
   if (browser_->visible.size() > rows) {

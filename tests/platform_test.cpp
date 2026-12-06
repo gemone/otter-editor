@@ -11,6 +11,7 @@
 #include "platform/c_toolchain.h"
 #include "platform/config.h"
 #include "platform/dynamic_library.h"
+#include "platform/fonts.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
 #ifdef _WIN32
@@ -456,3 +457,40 @@ TEST_CASE("LOCALAPPDATA decides data; cache nests under otter") {
 }
 
 #endif
+
+// The font discovery walks the standard directories and keeps only files
+// whose magic bytes name a font container; the family resolver prefers an
+// exact stem, then a "Regular" spelling among prefix hits.
+TEST_CASE("font discovery: magic filter, stems and family resolution") {
+  const std::filesystem::path dir = otter::test::temp_path("otter_font_dirs");
+  std::filesystem::create_directories(dir / "nested");
+  // Real signatures: TrueType (0x00010000) and OpenType CFF ("OTTO").
+  const auto write_bytes = [](const std::filesystem::path &p,
+                              const std::string &bytes) {
+    std::ofstream out(p, std::ios::binary);
+    out << bytes;
+    out << std::string(64, '\0');
+  };
+  write_bytes(dir / "JetBrainsMono-Regular.ttf",
+              std::string("\x00\x01\x00\x00", 4));
+  write_bytes(dir / "nested" / "Iosevka-Regular.otf", std::string("OTTO", 4));
+  write_bytes(dir / "Fake-Bold.ttf", "not a font");
+  write_bytes(dir / "readme.txt", "text");
+
+  const auto files = otter::platform::font_files({dir.string()});
+  REQUIRE(files.size() == 2); // the magic filter dropped both non-fonts
+  CHECK(files[0].ends_with("JetBrainsMono-Regular.ttf"));
+  CHECK(files[1].ends_with("Iosevka-Regular.otf"));
+
+  // Exact stem (case-insensitive).
+  const auto exact = otter::platform::font_file_for(
+      "jetbrainsmono-regular", files);
+  REQUIRE(exact);
+  CHECK(exact->ends_with("JetBrainsMono-Regular.ttf"));
+  // Prefix hit prefers the "Regular" spelling among candidates.
+  const auto prefixed = otter::platform::font_file_for("JetBrains", files);
+  REQUIRE(prefixed);
+  CHECK(prefixed->ends_with("JetBrainsMono-Regular.ttf"));
+  // No match anywhere.
+  CHECK_FALSE(otter::platform::font_file_for("Comic Sans", files).has_value());
+}

@@ -276,6 +276,18 @@ function otter.editor.whitespace() end
 ---@return boolean
 function otter.editor.set_caret(style) end
 
+---The font files found in the system font directories, as file stems
+---("JetBrainsMono-Regular"), sorted; the array is 1-based.
+---@return table
+function otter.font.list() end
+
+---Switch the UI font at runtime: the family resolves to a font file by
+---stem (case-insensitive exact, then prefix, preferring "Regular"). A
+---failed switch keeps the current font.
+---@param family string
+---@return boolean
+function otter.font.set(family) end
+
 ---The current caret shape name.
 ---@return string
 function otter.editor.caret_style() end

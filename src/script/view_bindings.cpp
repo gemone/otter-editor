@@ -9,6 +9,7 @@
 #include "script/script.h"
 #include "ui/editor_view.h"
 #include "ui/focus_manager.h"
+#include "platform/fonts.h"
 #include "ui/layout.h"
 #include "ui/widget.h"
 
@@ -17,6 +18,9 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <set>
+#include <filesystem>
+#include <string>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -564,6 +568,44 @@ void View_bindings::bind_all(sol::state &lua) {
     });
   });
   record_api_entry(manifest, "editor.set_caret", "style:string", "boolean");
+
+  // -- otter.font ---------------------------------------------------------
+  // System font selection: list() exposes the standard font directories'
+  // font-file stems; set(name) opens the matched file at the factory's
+  // default size (the family resolution prefers a "Regular" spelling). A
+  // failed switch keeps the current font.
+  sol::table font = otter["font"].get_or_create<sol::table>();
+  font.set_function("list", [app](sol::this_state s) {
+    sol::state_view view(s);
+    sol::table out = view.create_table();
+    if (app == nullptr)
+      return out;
+    std::set<std::string> stems;
+    for (const std::string &f : platform::font_files())
+      stems.insert(std::filesystem::path(f).stem().string());
+    std::size_t i = 1;
+    for (const std::string &stem : stems)
+      out[i++] = stem;
+    return out;
+  });
+  record_api_entry(manifest, "font.list", "", "table");
+
+  font.set_function("set", [app](sol::object name) -> bool {
+    return guarded("otter.font.set", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.font.set", "no editor session");
+      if (!name.is<std::string>())
+        return warn_false("otter.font.set", "family name needed");
+      const std::string family = name.as<std::string>();
+      const auto file =
+          platform::font_file_for(family, platform::font_files());
+      if (!file)
+        return warn_false("otter.font.set",
+                          "no font named '" + family + "'");
+      return app->apply_font(*file);
+    });
+  });
+  record_api_entry(manifest, "font.set", "family:string", "boolean");
 
   editor.set_function("caret_style", [app]() -> std::string {
     return guarded("otter.editor.caret_style", std::string{},

@@ -68,6 +68,65 @@ void erase_at_caret(std::string &text, std::size_t &caret,
   text.erase(caret, e - caret);
 }
 
+// -- the built-in command table ----------------------------------------------
+// setup_keymap's rows are data: one table, one registration loop. The
+// category is an enum — a typo'd string literal used to mint a phantom
+// category silently — converted to the registry's free-form string at the
+// single registration point (plugin commands keep their own strings).
+enum class Cat {
+  edit, clipboard, lsp, macro, file, search, nav, mouse, panel, list,
+  view, history, tabs, app, fuzzy, references, browser,
+};
+
+const char *cat_name(Cat cat) {
+  switch (cat) {
+  case Cat::edit:
+    return "edit";
+  case Cat::clipboard:
+    return "clipboard";
+  case Cat::lsp:
+    return "lsp";
+  case Cat::macro:
+    return "macro";
+  case Cat::file:
+    return "file";
+  case Cat::search:
+    return "search";
+  case Cat::nav:
+    return "nav";
+  case Cat::mouse:
+    return "mouse";
+  case Cat::panel:
+    return "panel";
+  case Cat::list:
+    return "list";
+  case Cat::view:
+    return "view";
+  case Cat::history:
+    return "history";
+  case Cat::tabs:
+    return "tabs";
+  case Cat::app:
+    return "app";
+  case Cat::fuzzy:
+    return "fuzzy";
+  case Cat::references:
+    return "references";
+  case Cat::browser:
+    return "browser";
+  }
+  return "app"; // unreachable; every enumerator returns
+}
+
+// One row of the table. `run` is built by the setup_keymap-local builders
+// (ap/ed), so every row body names a method — no per-row lambdas.
+struct Command_row {
+  const char *name;
+  const char *desc;
+  Cat cat;
+  std::function<void()> run;
+};
+
 } // namespace
 
 void App::macro_record_key(const key::Key &k) {
@@ -195,94 +254,127 @@ void App::replace_smart() {
 }
 
 void App::setup_keymap() {
-  // -- editor primitives ---------------------------------------------------
-  const auto motion = [&](const char *name, const char *desc,
-                          editor::Key_action action, bool extend) {
-    add_command(name, desc, "edit", [this, action, extend] {
-      tab().editor.on_key_action(action, extend);
-    });
+  // Row builders: a table row's body NAMES its call — `ap(&App::method[,
+  // args...])` names an App method, `ed(&editor::Editor::method[, args...])`
+  // names one on the ACTIVE tab's editor (resolved at invocation). The
+  // builders live in member scope so the member pointers stay formable
+  // here and the table below stays pure data.
+  const auto ap = [this](auto fn, auto... args) -> std::function<void()> {
+    return [this, fn, args...] { std::invoke(fn, this, args...); };
   };
-  motion("move_char_left", "Move left one character", editor::Key_action::left,
-         false);
-  motion("move_char_right", "Move right one character",
-         editor::Key_action::right, false);
-  motion("move_line_up", "Move up one line", editor::Key_action::up, false);
-  motion("move_line_down", "Move down one line", editor::Key_action::down,
-         false);
-  motion("move_line_start", "Move to start of line", editor::Key_action::home,
-         false);
-  motion("move_line_end", "Move to end of line", editor::Key_action::end,
-         false);
-  motion("extend_char_left", "Extend selection left", editor::Key_action::left,
-         true);
-  motion("extend_char_right", "Extend selection right",
-         editor::Key_action::right, true);
-  motion("extend_line_up", "Extend selection up", editor::Key_action::up, true);
-  motion("extend_line_down", "Extend selection down", editor::Key_action::down,
-         true);
-  motion("extend_line_start", "Extend selection to start of line",
-         editor::Key_action::home, true);
-  motion("extend_line_end", "Extend selection to end of line",
-         editor::Key_action::end, true);
-  motion("delete_char_back", "Delete the character before the caret",
-         editor::Key_action::backspace, false);
-  motion("delete_char_fwd", "Delete the character at the caret",
-         editor::Key_action::del, false);
-  motion("insert_newline", "Insert a newline", editor::Key_action::enter,
-         false);
-  motion("insert_tab", "Insert a tab (spaces)", editor::Key_action::tab, false);
+  const auto ed = [this](auto fn, auto... args) -> std::function<void()> {
+    return [this, fn, args...] { std::invoke(fn, tab().editor, args...); };
+  };
 
-  add_command("move_word_forward", "Move to the next word start", "edit",
-              [this] { tab().editor.move_word_forward(); });
-  add_command("move_word_backward", "Move to the previous word start", "edit",
-              [this] { tab().editor.move_word_backward(); });
-  add_command("extend_word_forward", "Extend selection to the next word start",
-              "edit",
-              [this] { tab().editor.move_word_forward(/*extend=*/true); });
-  add_command("extend_word_backward",
-              "Extend selection to the previous word start", "edit",
-              [this] { tab().editor.move_word_backward(/*extend=*/true); });
-  add_command("move_word_end", "Move to the end of the word", "edit",
-              [this] { tab().editor.move_word_end(); });
-  add_command("extend_word_end", "Extend selection to the word end", "edit",
-              [this] { tab().editor.move_word_end(/*extend=*/true); });
-  // Vim ce/cw: the selection includes the word's last character.
-  add_command("extend_word_end_inclusive",
-              "Extend selection through the word's last character", "edit",
-              [this] {
-                tab().editor.move_word_end(/*extend=*/true, /*inclusive=*/true);
-              });
-  add_command("move_line_smart_start", "Move to the line's first non-blank",
-              "edit", [this] { tab().editor.move_line_smart_start(); });
-  add_command("extend_line_smart_start",
-              "Extend selection to the line's first non-blank", "edit",
-              [this] { tab().editor.move_line_smart_start(/*extend=*/true); });
-  add_command("paste_before", "Paste before the caret / a line above",
-              "clipboard",
-              [this] { tab().editor.paste_before(sdl::clipboard_text()); });
-  add_command("join_lines", "Join the next line into this one", "edit",
-              [this] { tab().editor.join_lines(); });
-  add_command("select_char_backward", "Mark the character before the caret",
-              "edit", [this] { tab().editor.select_char_backward(); });
-  add_command("move_doc_start", "Move to the start of the document", "edit",
-              [this] { tab().editor.move_doc_start(); });
-  add_command("move_doc_end", "Move to the end of the document", "edit",
-              [this] { tab().editor.move_doc_end(); });
-  add_command("extend_doc_start", "Extend selection to the document start",
-              "edit", [this] { tab().editor.move_doc_start(/*extend=*/true); });
-  add_command("extend_doc_end", "Extend selection to the document end", "edit",
-              [this] { tab().editor.move_doc_end(/*extend=*/true); });
-  add_command("select_line", "Mark whole lines from the cursor line (V)",
-              "edit", [this] { tab().editor.select_line(); });
-  add_command("select_charwise", "Mark by characters (v)", "edit",
-              [this] { tab().editor.select_charwise(); });
-  add_command("select_char_forward", "Mark the character at the caret", "edit",
-              [this] { tab().editor.select_char_forward(); });
-  add_command("select_word_next",
-              "Select the word / add its next occurrence (Ctrl+Shift+D)",
-              "edit", [this] { tab().editor.select_word_next(); });
-  add_command("select_all", "Select the whole document", "edit",
-              [this] { tab().editor.select_all(); });
+  // -- editor primitives: one table, one registration loop -------------------
+  const Command_row k_rows[] = {
+      // motions: the Key_action names the editor's key vocabulary
+      {"move_char_left", "Move left one character", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::left, false)},
+      {"move_char_right", "Move right one character", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::right, false)},
+      {"move_line_up", "Move up one line", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::up, false)},
+      {"move_line_down", "Move down one line", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::down, false)},
+      {"move_line_start", "Move to start of line", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::home, false)},
+      {"move_line_end", "Move to end of line", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::end, false)},
+      {"extend_char_left", "Extend selection left", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::left, true)},
+      {"extend_char_right", "Extend selection right", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::right, true)},
+      {"extend_line_up", "Extend selection up", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::up, true)},
+      {"extend_line_down", "Extend selection down", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::down, true)},
+      {"extend_line_start", "Extend selection to start of line", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::home, true)},
+      {"extend_line_end", "Extend selection to end of line", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::end, true)},
+      {"delete_char_back", "Delete the character before the caret", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::backspace, false)},
+      {"delete_char_fwd", "Delete the character at the caret", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::del, false)},
+      {"insert_newline", "Insert a newline", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::enter, false)},
+      {"insert_tab", "Insert a tab (spaces)", Cat::edit,
+       ed(&editor::Editor::on_key_action, editor::Key_action::tab, false)},
+      // word / line / document movement
+      {"move_word_forward", "Move to the next word start", Cat::edit,
+       ed(&editor::Editor::move_word_forward, false)},
+      {"move_word_backward", "Move to the previous word start", Cat::edit,
+       ed(&editor::Editor::move_word_backward, false)},
+      {"extend_word_forward", "Extend selection to the next word start",
+       Cat::edit, ed(&editor::Editor::move_word_forward, true)},
+      {"extend_word_backward", "Extend selection to the previous word start",
+       Cat::edit, ed(&editor::Editor::move_word_backward, true)},
+      {"move_word_end", "Move to the end of the word", Cat::edit,
+       ed(&editor::Editor::move_word_end, false, false)},
+      {"extend_word_end", "Extend selection to the word end", Cat::edit,
+       ed(&editor::Editor::move_word_end, true, false)},
+      // Vim ce/cw: the selection includes the word's last character.
+      {"extend_word_end_inclusive",
+       "Extend selection through the word's last character", Cat::edit,
+       ed(&editor::Editor::move_word_end, true, true)},
+      {"move_line_smart_start", "Move to the line's first non-blank", Cat::edit,
+       ed(&editor::Editor::move_line_smart_start, false)},
+      {"extend_line_smart_start",
+       "Extend selection to the line's first non-blank", Cat::edit,
+       ed(&editor::Editor::move_line_smart_start, true)},
+      {"paste_before", "Paste before the caret / a line above",
+       Cat::clipboard,
+       [this] { tab().editor.paste_before(sdl::clipboard_text()); }},
+      {"join_lines", "Join the next line into this one", Cat::edit,
+       ed(&editor::Editor::join_lines)},
+      {"select_char_backward", "Mark the character before the caret",
+       Cat::edit, ed(&editor::Editor::select_char_backward)},
+      {"move_doc_start", "Move to the start of the document", Cat::edit,
+       ed(&editor::Editor::move_doc_start, false)},
+      {"move_doc_end", "Move to the end of the document", Cat::edit,
+       ed(&editor::Editor::move_doc_end, false)},
+      {"extend_doc_start", "Extend selection to the document start", Cat::edit,
+       ed(&editor::Editor::move_doc_start, true)},
+      {"extend_doc_end", "Extend selection to the document end", Cat::edit,
+       ed(&editor::Editor::move_doc_end, true)},
+      {"select_line", "Mark whole lines from the cursor line (V)", Cat::edit,
+       ed(&editor::Editor::select_line)},
+      {"select_charwise", "Mark by characters (v)", Cat::edit,
+       ed(&editor::Editor::select_charwise)},
+      {"select_char_forward", "Mark the character at the caret", Cat::edit,
+       ed(&editor::Editor::select_char_forward)},
+      {"select_word_next",
+       "Select the word / add its next occurrence (Ctrl+Shift+D)", Cat::edit,
+       ed(&editor::Editor::select_word_next)},
+      {"select_all", "Select the whole document", Cat::edit,
+       ed(&editor::Editor::select_all)},
+      // multi-cursor
+      {"add_cursor_above", "Add a cursor on the line above", Cat::edit,
+       ed(&editor::Editor::add_cursor_above)},
+      {"add_cursor_below", "Add a cursor on the line below", Cat::edit,
+       ed(&editor::Editor::add_cursor_below)},
+      {"remove_last_cursor", "Retract the most recently added cursor",
+       Cat::edit, ed(&editor::Editor::remove_last_cursor)},
+      {"clear_extra_cursors", "Drop every cursor but the primary", Cat::edit,
+       ed(&editor::Editor::clear_extra_cursors)},
+      // deletions
+      {"delete_to_line_end", "Delete to end of line (join at end of line)",
+       Cat::edit, ed(&editor::Editor::delete_to_line_end)},
+      {"delete_line", "Delete the current line", Cat::edit,
+       ed(&editor::Editor::delete_line)},
+      {"delete_word_forward", "Delete to the next word start", Cat::edit,
+       ed(&editor::Editor::delete_word_forward)},
+      {"delete_selection", "Delete the selection", Cat::edit,
+       ed(&editor::Editor::delete_selection)},
+      {"clear_selection", "Drop the selection, keep the caret", Cat::edit,
+       ed(&editor::Editor::clear_selection)},
+  };
+  // One loop turns the table into registry rows. A duplicate row name is
+  // the registry's logged error; a bad category is impossible by
+  // construction (the enum).
+  for (const Command_row &row : k_rows)
+    add_command(row.name, row.desc, cat_name(row.cat), row.run);
   add_command("lsp_completion", "Language server completion (Ctrl-Space)",
               "lsp", [this] { lsp_request_completion(); });
   add_command("lsp_goto_definition", "Jump to the definition (F12)", "lsp",
@@ -361,14 +453,6 @@ void App::setup_keymap() {
   // Kept for configs and docs written against the LSP-only name.
   add_command("lsp_nav_back", "Return to the previous jump position", "lsp",
               [this] { nav_back(); });
-  add_command("add_cursor_above", "Add a cursor on the line above", "edit",
-              [this] { tab().editor.add_cursor_above(); });
-  add_command("add_cursor_below", "Add a cursor on the line below", "edit",
-              [this] { tab().editor.add_cursor_below(); });
-  add_command("remove_last_cursor", "Retract the most recently added cursor",
-              "edit", [this] { tab().editor.remove_last_cursor(); });
-  add_command("clear_extra_cursors", "Drop every cursor but the primary",
-              "edit", [this] { tab().editor.clear_extra_cursors(); });
   // -- mouse -----------------------------------------------------------------
   // The pointer gesture commands read mouse_byte_ (set by the event
   // handler just before the keymap dispatch), so binding a click is the
@@ -752,13 +836,6 @@ void App::setup_keymap() {
                 if (viewport_sync_)
                   sync_viewport_group();
               });
-  add_command("delete_to_line_end",
-              "Delete to end of line (join at end of line)", "edit",
-              [this] { tab().editor.delete_to_line_end(); });
-  add_command("delete_line", "Delete the current line", "edit",
-              [this] { tab().editor.delete_line(); });
-  add_command("delete_word_forward", "Delete to the next word start", "edit",
-              [this] { tab().editor.delete_word_forward(); });
 
   // -- clipboard -------------------------------------------------------------
   // The editor's registers are the paste source; the system clipboard only
@@ -800,10 +877,6 @@ void App::setup_keymap() {
   add_command("paste_after",
               "Paste the unnamed register at/after the caret (line-wise below)",
               "clipboard", [this] { tab().editor.paste_unnamed_after(); });
-  add_command("delete_selection", "Delete the selection", "edit",
-              [this] { tab().editor.delete_selection(); });
-  add_command("clear_selection", "Drop the selection, keep the caret", "edit",
-              [this] { tab().editor.clear_selection(); });
 
   // -- history ----------------------------------------------------------------
   add_command("undo", "Undo the last edit", "history", [this] {

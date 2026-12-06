@@ -734,6 +734,22 @@ std::size_t App::panel_row_capacity(float line_h,
   return static_cast<std::size_t>((available - per_band) / line_h) + 1;
 }
 
+// The visual budget on top of raw capacity: a band never grows past a
+// third of the space above the status bar, whatever the row caps allow.
+// Twelve fixed rows is half of a half-screen tile; "the panel took the
+// window" is exactly what this prevents on small tiles, while a tall
+// window still gets the full row caps (the fraction does not bite).
+std::size_t App::panel_row_budget(float line_h, std::size_t chrome_rows) const {
+  const std::size_t fits = panel_row_capacity(line_h, chrome_rows);
+  if (fits == 0)
+    return 0;
+  const float available = std::max(0.0f, layout_.status_top - 10.0f);
+  const float rows =
+      std::floor(available / 3.0f / line_h - static_cast<float>(chrome_rows));
+  const std::size_t third = rows < 1.0f ? 1 : static_cast<std::size_t>(rows);
+  return std::min(fits, third);
+}
+
 float App::band_height() const {
   if (backend_ == nullptr)
     return 0.0f;
@@ -742,7 +758,7 @@ float App::band_height() const {
   // popup owns its own card, so neither reserves a band: the editor keeps
   // its height while they are up.
   if (fuzzy_) {
-    const std::size_t capacity = panel_row_capacity(line_h, 1);
+    const std::size_t capacity = panel_row_budget(line_h, 1);
     const std::size_t rows = std::min(fuzzy_->panel.rows.size(), capacity);
     const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
     return static_cast<float>(band_rows) * line_h + 10.0f;
@@ -912,7 +928,7 @@ void App::draw_fuzzy(float line_h) {
   // still needs a row of its own.
   const std::size_t rows =
       std::min(fuzzy_->panel.rows.size(),
-               std::min(std::size_t{10}, panel_row_capacity(line_h, 1)));
+               std::min(std::size_t{10}, panel_row_budget(line_h, 1)));
   const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
 
@@ -1216,7 +1232,7 @@ void App::draw_fontsel(float line_h) {
   const float win_w = static_cast<float>(window_->size().first);
   const std::size_t rows =
       std::min(list_panel_->rows.size(),
-               std::min(std::size_t{12}, panel_row_capacity(line_h, 1)));
+               std::min(std::size_t{12}, panel_row_budget(line_h, 1)));
   const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
   const float text_y = y + 5.0f;
@@ -1249,7 +1265,7 @@ void App::draw_browser(float line_h) {
   const float win_w = static_cast<float>(window_->size().first);
   const std::size_t rows =
       std::min(browser_->visible.size(),
-               std::min(std::size_t{12}, panel_row_capacity(line_h, 1)));
+               std::min(std::size_t{12}, panel_row_budget(line_h, 1)));
   const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
   const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
 

@@ -1137,6 +1137,15 @@ public:
   float line_height() const {
     return backend_ != nullptr ? backend_->line_height() : 0.0f;
   }
+  // The list-row capacity above the status bar (the band panels' clamp):
+  // a tiled/short window gets a shorter list instead of a band over the
+  // whole editor.
+  std::size_t panel_row_capacity(float line_h, std::size_t chrome_rows) const;
+  // The visual budget on top of capacity: a band never grows past a third
+  // of the space above the status bar. Twelve fixed rows is half of a
+  // half-screen tile — "the panel took the window" is exactly what this
+  // prevents on small tiles; a tall window still gets the full row caps.
+  std::size_t panel_row_budget(float line_h, std::size_t chrome_rows) const;
   // Give the keyboard to the front queued modal when the "popup" state is
   // not already active (the promotion is identical on every path: answer,
   // deferred exit, service tick).
@@ -1188,10 +1197,6 @@ private:
   // of covering the editor. Only the fuzzy popup has one: the prompt line
   // lives in the status row itself and a modal popup draws its own card.
   float band_height() const;
-  // The list-row capacity above the status bar (the band panels' clamp):
-  // a tiled/short window gets a shorter list instead of a band over the
-  // whole editor.
-  std::size_t panel_row_capacity(float line_h, std::size_t chrome_rows) const;
   // Re-derive layout_.panels and every panel's rect from the current tree and
   // visibility (hidden panels get an empty rect so a stale slot is never
   // clickable). update_geometry sets the content bounds first and then runs

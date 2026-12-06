@@ -10256,3 +10256,26 @@ TEST_CASE("modal plugin: q records, @ replays through the normal dispatch") {
   CHECK(text_of(app.document()) == "oneXYXY\n");
   CHECK_FALSE(app.macro_recording());
 }
+
+// The band panels (browser/fuzzy/fontsel) draw min(content, 12, budget)
+// rows; the budget is the one-third rule: a band never grows past a third
+// of the space above the status bar, so a half-screen tile gets a list of
+// ~a third, not "the panel took the window". The headless window's space
+// above the bar is 686px (status_top 696, see the menu-clamp case).
+TEST_CASE("the picker bands budget at most a third of the editor area") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  const float h = app.line_height();
+  REQUIRE(h > 0.0f);
+  const float available = 686.0f;
+  const std::size_t budget = app.panel_row_budget(h, 1);
+  const std::size_t capacity = app.panel_row_capacity(h, 1);
+  CHECK(budget <= capacity);
+  const float third_rows = available / 3.0f / h - 1.0f;
+  REQUIRE(third_rows >= 1.0f);
+  CHECK(budget == static_cast<std::size_t>(third_rows));
+  // Whatever the content caps allow, the produced band stays under half.
+  CHECK(static_cast<float>(budget + 1) * h + 10.0f < available * 0.5f);
+}

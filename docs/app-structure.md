@@ -16,6 +16,8 @@
 | `155e01b` | D9 清扫：browser_filter 死访问器删除 |
 | `d3efdd0` | D5a：Cached_highlight 结构（编译缓存与查询键一体）；search_problem_ 单槽（通知写入时预制） |
 | `a2dfde5` | D6 切片：Refs_band 带 Lsp_stamp，漂移判定走统一的 lsp_stamp_tab 谓词（uri 留给跳转、gen 计数器留给实例陈旧性） |
+| `70faa3a` | D2 钉：命令目录金样测试（242 行 × name/category/desc + handler 在场断言；转换中曾丢 paste_before，钉先行拦截） |
+| `ec22f3d`+`bdfa27e` | D2 阶段一/二：`Command_row` 表 + 单循环注册（app_keys.cpp 匿名空间：`Cat` 枚举 + `cat_name`；行体 = 成员作用域 `ap(&App::method, args...)` / `ed(&editor::Editor::method, args...)` 构造器，成员指针在成员作用域成形）。编辑原语 45 行 + 方法转发簇 52 行已入表（242 行中 97 行）；setup_keymap 内逐行 lambda 从 213 → ~65（均为多语句体，阶段三抬升）。paste_before 是唯一例外（调用期读系统剪贴板） |
 
 ## 关键不变量（改动前必读）
 
@@ -31,7 +33,11 @@
 
 ## 剩余场景（按方案 D 编号）
 
-- **D2**：setup_keymap（~1,350 行、213 个 add_command lambda）→ 表驱动注册。
+- **D2**：setup_keymap（1,346 行、213 个 add_command lambda）→ 表驱动注册。
+  **阶段一/二已落地（97/242 行入表）**；剩余：六个 redirect 状态的注册骨架
+  （mx/prompt/popup/fuzzy/references/browser 各 ~20 行 → ~5 行）+ 剩余 ~65 个多语句
+  lambda 的抬升（overlay 两个插入符数学在 mx/prompt/fuzzy/browser 重复四份，抬升时
+  与 D3 的 Line_edit 对齐，避免做两遍）。
 - **D3**：四套浮层（popup/prompt、M-x、fuzzy、browser）统一到 Overlay 骨架
   （行编辑 + 列表 + Chrome 种类 + 单一 supersede 体）；方案里最大的一项。
 - **D5b**：搜索状态簇（~30 成员）收敛为 Search_session；匹配双源合一。

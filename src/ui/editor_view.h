@@ -72,6 +72,10 @@ public:
   enum class Caret_style : std::uint8_t { bar, block, underline };
 
   void set_caret_style(Caret_style style) { caret_style_ = style; }
+  // The window's keyboard focus: an unfocused view draws its primary
+  // caret hollow (a block outlines its cell; the line shapes dim).
+  void set_window_focused(bool focused) { window_focused_ = focused; }
+  bool window_focused() const { return window_focused_; }
   Caret_style caret_style() const { return caret_style_; }
 
   // Whitespace markers, modeled on vim 'listchars' and emacs
@@ -303,6 +307,7 @@ private:
   float caret_width_ = 0.0f;
   bool caret_moved_ = false;
   Caret_style caret_style_ = Caret_style::bar;
+  bool window_focused_ = true;
   Whitespace whitespace_;
   std::uint32_t tab_width_ = 4;
   // Soft wrap is on by default; the horizontal bar is unreachable while it

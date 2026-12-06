@@ -1523,6 +1523,14 @@ void App::handle_event(const sdl::Event &event) {
     end_scrollbar_drag();
     end_block_drag(true);
     return;
+  case sdl::Event_type::window_focus:
+    // Every pane view mirrors the focus change: an unfocused window draws
+    // its primary caret hollow (the view-side rule).
+    window_focused_ = event.window_focused;
+    for_each_pane_view([&](ui::Editor_view &view) {
+      view.set_window_focused(event.window_focused);
+    });
+    return;
   case sdl::Event_type::window:
     // A resize/display change may have moved the window to a panel with a
     // different refresh rate: re-adopt it (an explicit OTTER_FRAME_HZ wins).

@@ -442,14 +442,33 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
         if (caret_w <= 0.0f)
           caret_w = 2.0f;
       }
-      render::Color caret_color = is_primary ? kCaretPrimary : kCaretSecondary;
-      if (caret_style_ == Caret_style::block)
-        caret_color.a = is_primary ? 120 : 90;
-      if (caret_style_ == Caret_style::underline) {
-        backend.draw_rect(caret_x, caret_y + line_h - 2.0f, caret_w, 2.0f,
-                          caret_color);
+      const bool hollow = !window_focused_ && is_primary &&
+                          caret_style_ == Caret_style::block;
+      if (hollow) {
+        // The window holds no keyboard: the primary block caret reads as
+        // its cell's outline -- it still says where the caret is without
+        // claiming focus.
+        const render::Color edge{kCaretPrimary.r, kCaretPrimary.g,
+                                 kCaretPrimary.b, 170};
+        backend.draw_rect(caret_x, caret_y, caret_w, 1.0f, edge);
+        backend.draw_rect(caret_x, caret_y + line_h - 1.0f, caret_w, 1.0f,
+                          edge);
+        backend.draw_rect(caret_x, caret_y, 1.0f, line_h, edge);
+        backend.draw_rect(caret_x + caret_w - 1.0f, caret_y, 1.0f, line_h,
+                          edge);
       } else {
-        backend.draw_rect(caret_x, caret_y, caret_w, line_h, caret_color);
+        render::Color caret_color =
+            is_primary ? kCaretPrimary : kCaretSecondary;
+        if (caret_style_ == Caret_style::block)
+          caret_color.a = is_primary ? (window_focused_ ? 120 : 48) : 90;
+        else if (!window_focused_)
+          caret_color.a = is_primary ? 48 : 36; // the line shapes dim
+        if (caret_style_ == Caret_style::underline) {
+          backend.draw_rect(caret_x, caret_y + line_h - 2.0f, caret_w, 2.0f,
+                            caret_color);
+        } else {
+          backend.draw_rect(caret_x, caret_y, caret_w, line_h, caret_color);
+        }
       }
 
       if (is_primary)

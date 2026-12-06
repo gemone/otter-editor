@@ -292,6 +292,14 @@ bool translate(const SDL_Event &in, Event &out) {
   case SDL_EVENT_WINDOW_RESIZED:
     out.type = Event_type::window;
     return true;
+  case SDL_EVENT_WINDOW_FOCUS_GAINED:
+    out.type = Event_type::window_focus;
+    out.window_focused = true;
+    return true;
+  case SDL_EVENT_WINDOW_FOCUS_LOST:
+    out.type = Event_type::window_focus;
+    out.window_focused = false;
+    return true;
   case SDL_EVENT_KEY_DOWN:
     out.type = Event_type::key_down;
     out.key_code = in.key.key; // SDL reports letters lowercase already
@@ -510,6 +518,14 @@ void push_raw_key(std::uint32_t keycode, bool shift, bool ctrl, bool alt) {
   event.key.mod = static_cast<SDL_Keymod>((shift ? SDL_KMOD_SHIFT : 0) |
                                           (ctrl ? SDL_KMOD_CTRL : 0) |
                                           (alt ? SDL_KMOD_ALT : 0));
+  SDL_PushEvent(&event);
+}
+
+void push_window_focus(bool focused) {
+  SDL_Event event;
+  SDL_zero(event);
+  event.type = focused ? SDL_EVENT_WINDOW_FOCUS_GAINED
+                       : SDL_EVENT_WINDOW_FOCUS_LOST;
   SDL_PushEvent(&event);
 }
 

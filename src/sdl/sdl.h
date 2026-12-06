@@ -78,6 +78,7 @@ enum class Event_type {
   text_input,
   text_editing,
   window,
+  window_focus, // gained/lost keyboard focus; carries window_focused
   mouse_wheel,
   mouse_button,
   mouse_motion,
@@ -130,6 +131,8 @@ struct Event {
   // already folded in by translate() — the shared path behind poll() and
   // wait() — so consumers never see FLIPPED.
   float wheel_y = 0.0f;
+  // window_focus: true on focus gained, false on focus lost.
+  bool window_focused = true;
   float wheel_x = 0.0f; // unused for now; reserved for horizontal scroll
   // Click position in window pixels; valid for mouse_button and
   // mouse_motion (left button only — other buttons are dropped).
@@ -175,6 +178,8 @@ void push_text_editing(std::string_view text, int start = -1, int length = -1);
 // The wheel's pointer coordinates default to the body area (360, 400) --
 // NOT the tab strip: a strip notch scrolls the strip, so a test that wants
 // the body must point away from y<28.
+// A window focus change (the caret's hollow-when-unfocused rule).
+void push_window_focus(bool focused);
 void push_wheel(float y, bool flipped = false, float x = 360.0f,
                 float py = 400.0f);
 // Test seam: synthetic left-button press at window coordinates (x, y);

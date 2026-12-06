@@ -1766,6 +1766,10 @@ private:
   std::uint32_t which_key_delay_ms_ = 300;
   bool which_key_visible_ = false;
   bool quit_requested_ = false;
+  // The keyboard focus of the window (SDL focus gained/lost): every
+  // pane view mirrors it; an unfocused window draws its caret hollow.
+  bool window_focused_ = true;
+
   detail::Mx mx_;
   // wheel pager command ids, resolved at setup (get() re-checks liveness)
   command::CommandId mx_pager_[2] = {0, 0};

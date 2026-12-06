@@ -592,6 +592,63 @@ void App::open_action_popup(std::string title, std::string body,
   open_popup(std::move(popup));
 }
 
+// Enter in a prompt dialog (D2 lift): the data moves out FIRST so the
+// state's on_exit cannot route a cancel for a dialog that is
+// successfully submitting.
+void App::prompt_submit() {
+  if (!prompt_)
+    return;
+  detail::Prompt submitted = std::move(*prompt_);
+  prompt_.reset();
+  switch_state_back();
+  if (submitted.submit)
+    submitted.submit(submitted.buffer);
+}
+
+// The file tree's context-menu gesture (D2 lift of the filetree_menu
+// command body; the card build lives in script/ beside the registries).
+void App::open_filetree_menu() {
+  if (script_ == nullptr)
+    return; // no engine, no menu (built-ins may be absent)
+  auto *panel = focused_file_tree();
+  if (panel == nullptr)
+    return; // the menu is a panel-layer gesture
+  ui::Panel *slot = focus_manager_.focus();
+  if (slot == nullptr)
+    return;
+  // The pointer must be inside the file-tree panel's rect (the panel
+  // hit test, not pointer_y_ alone): a stale by-name invocation with
+  // the pointer over the editor — or anywhere else — is a silent
+  // no-op, and a menu can never open for a row the pointer is not over.
+  ui::Panel *hit = hit_panel(pointer_x_, pointer_y_);
+  if (hit == nullptr || hit != slot)
+    return;
+  // The row under the captured pointer (the press put it there); a
+  // blank strip is a silent no-op.
+  const float local_y = pointer_y_ - slot->rect().y;
+  const auto row = panel->row_under(local_y);
+  if (!row)
+    return;
+  const file::TreeNode &node = *file_tree().visible()[*row];
+  // Depth reuses the view's own depth_at (the render pass's shared
+  // computation, not a re-derived copy); the card build (info table,
+  // filtering, the ActionRegistry wrapping, the truncation warning)
+  // lives in script/ (ScriptEngine::build_menu) beside the registries.
+  const script::Menu_build build = script_->build_menu(
+      script::Menu_row{node.path, node.name, node.is_dir, node.is_symlink,
+                       node.expanded, panel->depth_at(*row)},
+      kPopupActionSlots);
+  std::vector<Popup_action> card;
+  card.reserve(build.rows.size());
+  for (const script::Menu_action &menu : build.rows) {
+    Popup_action row_action;
+    row_action.label = menu.label;
+    row_action.lua_ref = menu.ref;
+    card.push_back(std::move(row_action));
+  }
+  open_context_menu(node.name, std::move(card));
+}
+
 void App::open_context_menu(std::string title,
                             std::vector<Popup_action> actions) {
   if (actions.empty())

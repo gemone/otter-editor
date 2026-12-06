@@ -1337,6 +1337,16 @@ private:
   // its mode/state/panel no longer names the same object or the sequence has
   // ended. Shared by pending_keymap() and pending_owner().
   const keymap::Keymap *resolved_pending_owner() const;
+  // Command bodies lifted out of setup_keymap's lambdas (D2): the table
+  // names these; each body carries its behavior notes in its TU.
+  void quit_forget();
+  void cancel();
+  void open_mx();
+  void mx_confirm();
+  void prompt_submit();
+  void open_filetree_menu();
+  void begin_block_select();
+  void open_recent_other();
   void cancel_pending();
   // Pending timeout + which-key visibility; true when something changed
   // and a redraw is due.

@@ -544,6 +544,31 @@ void App::set_replace_max_size(std::size_t size) {
   linear_history_throttle_.mark();
 }
 
+// Switch to the most recent OTHER file (D2 lift of the open_recent
+// command's lambda): skip the current path, skip vanished entries, stop
+// when an existing entry is refused (its own notice explains why).
+void App::open_recent_other() {
+  const std::string current = canon_path_or_same(tab().session.path());
+  std::error_code exists_ec;
+  bool attempted = false;
+  for (std::size_t i = 0; i < recent_.size(); ++i) {
+    const history::RecentFile *entry = recent_.from_end(i);
+    if (!current.empty() && entry->path == current)
+      continue;
+    if (!std::filesystem::exists(entry->path, exists_ec) || exists_ec)
+      continue; // vanished entry: try the next one
+    // Copy before opening: a successful open touches the log (moves
+    // the entry), which invalidates `entry`.
+    const std::string candidate = entry->path;
+    attempted = true;
+    if (open_path(candidate))
+      return;
+    break;
+  }
+  if (!attempted)
+    status_notice_ = "No other recent file";
+}
+
 bool App::open_recent(std::size_t index) {
   const history::RecentFile *entry = recent_.from_end(index);
   return entry != nullptr && open_path(entry->path);

@@ -1062,6 +1062,23 @@ void App::block_drag_to(float x, float y) {
   block_drag_hit_ = tab().editor.select_ranges(ranges);
 }
 
+// The block-rect gesture's press (D2 lift): arms the gesture and records
+// the anchor only. The rect materializes on the motion ticks; no editor
+// call at press, so the shift+click extend contract stays untouched and
+// the prior selection survives until the first tick replaces it.
+void App::begin_block_select() {
+  block_drag_ = true;
+  block_drag_hit_ = false;
+  block_anchor_byte_ = mouse_byte_;
+  const auto [line, col_byte] = document().offset_to_line_col(mouse_byte_);
+  block_anchor_line_ = line;
+  const std::string_view text = active_editor_view().viewport().line_text(line);
+  const std::uint8_t tab = static_cast<std::uint8_t>(
+      std::clamp(editor_panel().tab_width(), 1u, 32u));
+  block_anchor_col_ = editor::column_at_byte(text, std::min(col_byte, text.size()),
+                                             tab);
+}
+
 void App::end_block_drag(bool commit) {
   if (!block_drag_)
     return; // not armed: plain clicks and releases pass through

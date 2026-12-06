@@ -265,6 +265,15 @@ void App::setup_keymap() {
   const auto ed = [this](auto fn, auto... args) -> std::function<void()> {
     return [this, fn, args...] { std::invoke(fn, tab().editor, args...); };
   };
+  // The redirect states share one registration seam: name/display are the
+  // block's data, the hooks are the state's behavior, and the register-and-
+  // log tail is this one helper.
+  const auto add_state = [this](keymap::state::State &&state) {
+    const std::string name = state.name;
+    if (auto added = states_.register_state(std::move(state)); !added)
+      log_.error(name + " state registration failed: " +
+                 keymap::state::message(added.error()));
+  };
 
   // -- editor primitives: one table, one registration loop -------------------
   const Command_row k_rows[] = {
@@ -489,37 +498,67 @@ void App::setup_keymap() {
        ap(&App::open_fuzzy)},
       {"fuzzy_accept", "Fuzzy: open the selected file", Cat::fuzzy,
        ap(&App::fuzzy_accept_selected)},
+      // -- editor panes (C-w family) ----------------------------------------------
+      {"window_split_right", "Split the focused editor pane side by side",
+       Cat::panel, ap(&App::split_editor_pane, ui::Split_direction::row, false)},
+      {"window_split_left",
+       "Split the focused editor pane, new pane on the left", Cat::panel,
+       ap(&App::split_editor_pane, ui::Split_direction::row, true)},
+      {"window_split_down", "Split the focused editor pane stacked",
+       Cat::panel, ap(&App::split_editor_pane, ui::Split_direction::column, false)},
+      {"window_split_up", "Split the focused editor pane, new pane above",
+       Cat::panel, ap(&App::split_editor_pane, ui::Split_direction::column, true)},
+      {"window_next", "Focus the next editor pane", Cat::panel,
+       ap(&App::focus_next_editor_pane)},
+      {"window_focus_left", "Focus the editor pane to the left", Cat::panel,
+       ap(&App::focus_editor_pane_dir, Pane_focus_dir::left)},
+      {"window_focus_right", "Focus the editor pane to the right", Cat::panel,
+       ap(&App::focus_editor_pane_dir, Pane_focus_dir::right)},
+      {"window_focus_up", "Focus the editor pane above", Cat::panel,
+       ap(&App::focus_editor_pane_dir, Pane_focus_dir::up)},
+      {"window_focus_down", "Focus the editor pane below", Cat::panel,
+       ap(&App::focus_editor_pane_dir, Pane_focus_dir::down)},
+      {"window_close", "Close the focused editor pane", Cat::panel,
+       ap(&App::close_focused_editor_pane)},
+      // -- file operations ---------------------------------------------------------
+      {"file_new", "Create a file next to the selection", Cat::panel,
+       ap(&App::start_file_new, false)},
+      {"file_new_dir", "Create a directory next to the selection", Cat::panel,
+       ap(&App::start_file_new, true)},
+      {"file_rename", "Rename the selected file or directory", Cat::panel,
+       ap(&App::start_file_rename)},
+      {"file_delete", "Delete the selected file (with confirmation)",
+       Cat::panel, ap(&App::start_file_delete)},
+      {"file_copy", "Copy the selected file", Cat::panel,
+       ap(&App::start_file_copy, false)},
+      {"file_move", "Move or rename the selected file", Cat::panel,
+       ap(&App::start_file_copy, true)},
+      // -- workspace ---------------------------------------------------------------
+      {"workspace_switch", "Switch the workspace to another directory",
+       Cat::file, ap(&App::workspace_switch)},
+      // -- lifts: the multi-statement bodies live in named methods -------------
+      {"open_recent", "Switch to the most recent other file", Cat::file,
+       ap(&App::open_recent_other)},
+      {"mouse_block_select", "Begin a block (rect) selection at the pointer",
+       Cat::mouse, ap(&App::begin_block_select)},
+      {"filetree_menu", "Open the context menu for the row under the pointer",
+       Cat::mouse, ap(&App::open_filetree_menu)},
+      {"quit_forget", "Quit now, discarding unsaved changes", Cat::app,
+       ap(&App::quit_forget)},
+      {"cancel", "Esc: clear extra cursors, selection or notice", Cat::app,
+       ap(&App::cancel)},
+      {"open_mx", "Execute a command by name (M-x)", Cat::app,
+       ap(&App::open_mx)},
+      {"mx_confirm", "M-x: run the selected command", Cat::app,
+       ap(&App::mx_confirm)},
+      {"prompt_submit", "detail::Prompt: submit the edited text", Cat::app,
+       ap(&App::prompt_submit)},
   };
   // One loop turns the table into registry rows. A duplicate row name is
   // the registry's logged error; a bad category is impossible by
   // construction (the enum).
   for (const Command_row &row : k_rows)
     add_command(row.name, row.desc, cat_name(row.cat), row.run);
-  add_command(
-      "open_recent", "Switch to the most recent other file", "file", [this] {
-        const std::string current = canon_path_or_same(tab().session.path());
-        std::error_code exists_ec;
-        bool attempted = false;
-        for (std::size_t i = 0; i < recent_.size(); ++i) {
-          const history::RecentFile *entry = recent_.from_end(i);
-          if (!current.empty() && entry->path == current)
-            continue;
-          if (!std::filesystem::exists(entry->path, exists_ec) || exists_ec)
-            continue; // vanished entry: try the next one
-          // Copy before opening: a successful open touches the log (moves
-          // the entry), which invalidates `entry`.
-          const std::string candidate = entry->path;
-          attempted = true;
-          if (open_path(candidate))
-            return;
-          // The file exists but load_file refused (unsaved changes,
-          // unreadable): its status line explains why — keep it and stop
-          // instead of painting "No other recent file" over it.
-          break;
-        }
-        if (!attempted)
-          status_notice_ = "No other recent file";
-      });
   // -- mouse -----------------------------------------------------------------
   // The pointer gesture commands read mouse_byte_ (set by the event
   // handler just before the keymap dispatch), so binding a click is the
@@ -535,69 +574,6 @@ void App::setup_keymap() {
               [this] { tab().editor.on_double_click(mouse_byte_); });
   add_command("mouse_select_line", "Select the line at the pointer", "mouse",
               [this] { tab().editor.on_triple_click(mouse_byte_); });
-  add_command("mouse_block_select",
-              "Begin a block (rect) selection at the pointer", "mouse", [this] {
-                // The press only arms the gesture and records the anchor;
-                // the rect materializes on the motion ticks. No editor call
-                // at press, so the shift+click extend contract stays
-                // untouched and the prior selection survives until the
-                // first tick replaces it.
-                block_drag_ = true;
-                block_drag_hit_ = false;
-                block_anchor_byte_ = mouse_byte_;
-                const auto [line, col_byte] =
-                    document().offset_to_line_col(mouse_byte_);
-                block_anchor_line_ = line;
-                const std::string_view text =
-                    active_editor_view().viewport().line_text(line);
-                const std::uint8_t tab = static_cast<std::uint8_t>(
-                    std::clamp(editor_panel().tab_width(), 1u, 32u));
-                block_anchor_col_ = editor::column_at_byte(
-                    text, std::min(col_byte, text.size()), tab);
-              });
-  add_command(
-      "filetree_menu", "Open the context menu for the row under the pointer",
-      "mouse", [this] {
-        if (script_ == nullptr)
-          return; // no engine, no menu (built-ins may be absent)
-        auto *panel = focused_file_tree();
-        if (panel == nullptr)
-          return; // the menu is a panel-layer gesture
-        ui::Panel *slot = focus_manager_.focus();
-        if (slot == nullptr)
-          return;
-        // The pointer must be inside the file-tree panel's rect (the panel
-        // hit test, not pointer_y_ alone): a stale by-name invocation with
-        // the pointer over the editor — or anywhere else — is a silent
-        // no-op, and a menu can never open for a row the pointer is not over.
-        ui::Panel *hit = hit_panel(pointer_x_, pointer_y_);
-        if (hit == nullptr || hit != slot)
-          return;
-        // The row under the captured pointer (the press put it there); a
-        // blank strip is a silent no-op.
-        const float local_y = pointer_y_ - slot->rect().y;
-        const auto row = panel->row_under(local_y);
-        if (!row)
-          return;
-        const file::TreeNode &node = *file_tree().visible()[*row];
-        // Depth reuses the view's own depth_at (the render pass's shared
-        // computation, not a re-derived copy); the card build (info table,
-        // filtering, the ActionRegistry wrapping, the truncation warning)
-        // lives in script/ (ScriptEngine::build_menu) beside the registries.
-        const script::Menu_build build = script_->build_menu(
-            script::Menu_row{node.path, node.name, node.is_dir, node.is_symlink,
-                             node.expanded, panel->depth_at(*row)},
-            kPopupActionSlots);
-        std::vector<Popup_action> card;
-        card.reserve(build.rows.size());
-        for (const script::Menu_action &menu : build.rows) {
-          Popup_action row_action;
-          row_action.label = menu.label;
-          row_action.lua_ref = menu.ref;
-          card.push_back(std::move(row_action));
-        }
-        open_context_menu(node.name, std::move(card));
-      });
   // -- panel focus ------------------------------------------------------------
   // Category "panel": execute() must not drag the careted body into view
   // while the keyboard belongs to another panel.
@@ -613,35 +589,6 @@ void App::setup_keymap() {
   // s = split the focused pane into stacked halves (vim :split), v = side by
   // side (:vsplit). Every pane shows the active buffer; w cycles panes, q
   // closes the focused one (slot 0 / the last pane is never closed).
-  add_command("window_split_right",
-              "Split the focused editor pane side by side", "panel",
-              [this] { split_editor_pane(ui::Split_direction::row); });
-  add_command("window_split_left",
-              "Split the focused editor pane, new pane on the left", "panel",
-              [this] {
-                split_editor_pane(ui::Split_direction::row, /*new_first=*/true);
-              });
-  add_command("window_split_down", "Split the focused editor pane stacked",
-              "panel",
-              [this] { split_editor_pane(ui::Split_direction::column); });
-  add_command("window_split_up",
-              "Split the focused editor pane, new pane above", "panel", [this] {
-                split_editor_pane(ui::Split_direction::column,
-                                  /*new_first=*/true);
-              });
-  add_command("window_next", "Focus the next editor pane", "panel",
-              [this] { focus_next_editor_pane(); });
-  add_command("window_focus_left", "Focus the editor pane to the left", "panel",
-              [this] { focus_editor_pane_dir(Pane_focus_dir::left); });
-  add_command("window_focus_right", "Focus the editor pane to the right",
-              "panel",
-              [this] { focus_editor_pane_dir(Pane_focus_dir::right); });
-  add_command("window_focus_up", "Focus the editor pane above", "panel",
-              [this] { focus_editor_pane_dir(Pane_focus_dir::up); });
-  add_command("window_focus_down", "Focus the editor pane below", "panel",
-              [this] { focus_editor_pane_dir(Pane_focus_dir::down); });
-  add_command("window_close", "Close the focused editor pane", "panel",
-              [this] { close_focused_editor_pane(); });
   // -- file tree list -------------------------------------------------------
   // Category "list": like "panel", execute() must not pull the editor caret
   // for a list move (the keyboard belongs to the sidebar). Every list
@@ -687,18 +634,6 @@ void App::setup_keymap() {
   // Category "panel": like a focus move, an operation must not drag the body
   // caret into view. Defaults come from the focused tree selection or the
   // open document; a missing target is a notice, never a crash.
-  add_command("file_new", "Create a file next to the selection", "panel",
-              [this] { start_file_new(/*directory=*/false); });
-  add_command("file_new_dir", "Create a directory next to the selection",
-              "panel", [this] { start_file_new(/*directory=*/true); });
-  add_command("file_rename", "Rename the selected file or directory", "panel",
-              [this] { start_file_rename(); });
-  add_command("file_delete", "Delete the selected file (with confirmation)",
-              "panel", [this] { start_file_delete(); });
-  add_command("file_copy", "Copy the selected file", "panel",
-              [this] { start_file_copy(/*move=*/false); });
-  add_command("file_move", "Move or rename the selected file", "panel",
-              [this] { start_file_copy(/*move=*/true); });
   add_command("focus_files", "Focus the file tree", "panel", [this] {
     // The container is cached at construction; its own id is the focus key,
     // so there is no need to look "files" up in the focus manager first.
@@ -974,8 +909,6 @@ void App::setup_keymap() {
   add_command("open_directory", "Open the current directory", "file", [this] {
     open_browser(workspace_start(), detail::Browser_mode::open_directory);
   });
-  add_command("workspace_switch", "Switch the workspace to another directory",
-              "file", [this] { workspace_switch(); });
   add_command("open_file_dialog", "Open a file (system dialog)", "file",
               [this] {
                 dialog_intent_ = detail::Dialog_intent::open;
@@ -993,68 +926,19 @@ void App::setup_keymap() {
   for (std::size_t slot = 0; slot < 8; ++slot) {
     add_command("tab_switch:" + std::to_string(slot),
                 "Switch to tab " + std::to_string(slot + 1), "tabs",
-                [this, slot] { static_cast<void>(switch_tab(slot)); });
+                std::bind_front(&App::switch_tab, this, slot));
   }
   add_command("tab_last", "Switch to the last tab", "tabs",
               [this] { static_cast<void>(switch_tab(tabs_.size() - 1)); });
 
   // -- app / modes
   // --------------------------------------------------------------
-  add_command(
-      "quit_forget", "Quit now, discarding unsaved changes", "app", [this] {
-        if (any_tab_busy() || active_streaming_edit()) {
-          // the streaming edits, a queued paste and every tab's cut job
-          // must finish first: discarding now would strand a worker
-          // mid-write
-          quit_after_save_ = true;
-          quit_forget_pending_ = true;
-          status_notice_ = "Finishing the edit... will quit when it drains";
-          return;
-        }
-        if (save_) {
-          // The discard must land on the snapshot seq (the new
-          // base), so it waits for the anchor; then quit.
-          quit_after_save_ = true;
-          quit_forget_after_save_ = true;
-          status_notice_ = "Saving... will quit when it finishes";
-          return;
-        }
-        // quit_forget is the explicit discard-and-quit escape hatch: it
-        // deliberately BYPASSES on_before_quit (a veto must never trap the
-        // user), so the quit lands regardless of what a script would answer.
-        // The deferred branches above end in the same bypass once they drain.
-        discard_all_unsaved();
-        quit_requested_ = true;
-      });
   // Esc's base rung: dismiss inward-out — cursors, selection, notice, a
   // non-modal popup, then the toast. Esc never quits; quitting is C-x C-c
   // (or M-x quit). A MODAL popup never reaches this command: the "popup"
   // redirect state owns Esc (popup_no). A NON-modal card owns Esc through
   // its own focus layer (dismiss_message_card), so this rung only sees the
   // key when no card is up.
-  add_command("cancel", "Esc: clear extra cursors, selection or notice", "app",
-              [this] {
-                if (block_drag_) {
-                  // A block drag in flight owns Esc: disarm and drop the
-                  // preview marks before the cursor/selection rungs (the
-                  // next motion tick would re-materialize them otherwise).
-                  end_block_drag(false);
-                  return;
-                }
-                if (tab().editor.clear_extra_cursors())
-                  return;
-                if (tab().editor.clear_selection())
-                  return;
-                if (!status_notice_.empty())
-                  status_notice_.clear();
-                // A non-modal card closes before its toast. Dismissing it may
-                // expose a queued modal, which then takes the keyboard.
-                if (!popups_.empty() && !popups_.front().modal) {
-                  popup_dismiss(false);
-                  return;
-                }
-                notifications_.dismiss_current();
-              });
   // A non-modal message card is a focus level with its own minimal key
   // layer: its keys win while it is the front, everything else falls
   // through to the editor/mode. Modal cards own the keyboard through the
@@ -1070,20 +954,6 @@ void App::setup_keymap() {
     };
     ui::bind_defaults(message_card_keymap_, commands_, kCard_bindings);
   }
-  add_command("open_mx", "Execute a command by name (M-x)", "app", [this] {
-    // Like the prompt/fuzzy openers: the palette REPLACES the popup surface
-    // (its on_exit declines the live card), so a queued card must not take
-    // the keyboard back and draw over the palette.
-    discard_popups();
-    // An emptied "popup" state must not be recorded as the palette's return
-    // target: Esc would land in a state with nothing to draw or answer.
-    clear_superseded_redirect("mx");
-    if (states_.find("mx")) {
-      if (auto switched = states_.switch_to("mx"); !switched)
-        log_.warning("mx switch failed: " +
-                     keymap::state::message(switched.error()));
-    }
-  });
   // -- M-x echo line
   // --------------------------------------------------------------
   // UTF-8 continuation-byte test for the query caret math
@@ -1147,20 +1017,6 @@ void App::setup_keymap() {
   add_command("mx_next", "M-x: next candidate", "app", [this] {
     if (!mx_.filtered.empty())
       mx_.selected = (mx_.selected + 1) % mx_.filtered.size();
-  });
-  add_command("mx_confirm", "M-x: run the selected command", "app", [this] {
-    if (mx_.selected >= mx_.filtered.size()) {
-      switch_state_off(); // nothing to run: just leave
-      return;
-    }
-    const command::CommandId id = mx_.filtered[mx_.selected].id;
-    if (const command::Command *selected = commands_.get(id)) {
-      command_history_.touch(selected->name);
-      linear_history_throttle_.mark();
-    }
-    // exit BEFORE executing: the command may switch modes itself
-    switch_state_back();
-    execute(id);
   });
 
   // -- prompt / popup dialog commands ----------------------------------------
@@ -1251,17 +1107,6 @@ void App::setup_keymap() {
         p.caret = p.buffer.size();
         notify_prompt_change();
       });
-  add_command("prompt_submit", "detail::Prompt: submit the edited text", "app", [this] {
-    if (!prompt_)
-      return;
-    // Move the data out FIRST: the state's on_exit must not route a cancel
-    // for a dialog that is successfully submitting.
-    detail::Prompt submitted = std::move(*prompt_);
-    prompt_.reset();
-    switch_state_back();
-    if (submitted.submit)
-      submitted.submit(submitted.buffer);
-  });
   // The popup commands route through popup_dismiss, which moves the live
   // popup out BEFORE leaving the state, so the state's on_exit (Esc/C-g and
   // any other exit) only runs the decline callback exactly once.
@@ -1277,8 +1122,8 @@ void App::setup_keymap() {
   // a no-op (popup_run_action leaves the card live).
   for (std::size_t slot = 0; slot < kPopupActionSlots; ++slot) {
     const std::string n = std::to_string(slot + 1);
-    add_command("popup_action_" + n, "detail::Popup: choose action " + n, "app",
-                [this, slot] { popup_run_action(slot); });
+    add_command("popup_action_" + n, "detail::Popup: choose action " + n,
+                "app", std::bind_front(&App::popup_run_action, this, slot));
   }
   // Selection navigation: a card with at most one action has nothing to
   // move; otherwise the highlight wraps so up/down never wedge.
@@ -1313,9 +1158,7 @@ void App::setup_keymap() {
     mx_.caret += text.size();
     mx_refilter();
   });
-  if (auto added = states_.register_state(std::move(mx)); !added)
-    log_.error("mx state registration failed: " +
-               keymap::state::message(added.error()));
+  add_state(std::move(mx));
 
   // -- dialog states: reuse the redirect machinery ---------------------------
   // "prompt" edits a UTF-8 line (text_input redirect), "popup" is the yes/no
@@ -1344,9 +1187,7 @@ void App::setup_keymap() {
         prompt_->caret += text.size();
         notify_prompt_change();
       });
-  if (auto added = states_.register_state(std::move(prompt)); !added)
-    log_.error("prompt state registration failed: " +
-               keymap::state::message(added.error()));
+  add_state(std::move(prompt));
 
   keymap::state::State popup;
   popup.name = "popup";
@@ -1361,9 +1202,7 @@ void App::setup_keymap() {
     // runs the live popup's no callback once.
     dismiss_top_popup();
   });
-  if (auto added = states_.register_state(std::move(popup)); !added)
-    log_.error("popup state registration failed: " +
-               keymap::state::message(added.error()));
+  add_state(std::move(popup));
 
   // -- fuzzy finder commands and state ---------------------------------------
   // Category "fuzzy": the popup owns the keyboard (a redirect state), so a
@@ -1458,9 +1297,7 @@ void App::setup_keymap() {
         fuzzy_->caret += text.size();
         fuzzy_refilter(); // synchronous: snapshot copy + scoring
       });
-  if (auto added = states_.register_state(std::move(fuzzy)); !added)
-    log_.error("fuzzy state registration failed: " +
-               keymap::state::message(added.error()));
+  add_state(std::move(fuzzy));
 
   // -- references band (grr) --------------------------------------------------
 
@@ -1477,9 +1314,7 @@ void App::setup_keymap() {
   });
   references.on_text_input =
       keymap::state::as_text_hook([](std::string_view) {});
-  if (auto added = states_.register_state(std::move(references)); !added)
-    log_.error("references state registration failed: " +
-               keymap::state::message(added.error()));
+  add_state(std::move(references));
 
   // -- gR confirm: the same band, in rename mode ------------------------------
   // The list/peek/pointer all come from the references surface; only the
@@ -1562,9 +1397,7 @@ void App::setup_keymap() {
         browser_->caret += text.size();
         browser_refilter(); // synchronous: local directory listing
       });
-  if (auto added = states_.register_state(std::move(browser)); !added)
-    log_.error("browser state registration failed: " +
-               keymap::state::message(added.error()));
+  add_state(std::move(browser));
 
   // -- default bindings: data, loaded with validation -------------------------
   // Base rows always apply (the essentials). Non-base rows are the
@@ -1682,6 +1515,90 @@ keymap::Keymap *App::pending_keymap() {
 // uses (the panel draws the pending's candidates from this keymap).
 const keymap::Keymap *App::pending_owner() const {
   return resolved_pending_owner();
+}
+
+// The discard-and-quit escape hatch (D2: setup_keymap's lambda body,
+// verbatim). The deferred branches drain into the same deliberate
+// on_before_quit bypass: a veto must never trap the user.
+void App::quit_forget() {
+  if (any_tab_busy() || active_streaming_edit()) {
+    // the streaming edits, a queued paste and every tab's cut job
+    // must finish first: discarding now would strand a worker mid-write
+    quit_after_save_ = true;
+    quit_forget_pending_ = true;
+    status_notice_ = "Finishing the edit... will quit when it drains";
+    return;
+  }
+  if (save_) {
+    // The discard must land on the snapshot seq (the new
+    // base), so it waits for the anchor; then quit.
+    quit_after_save_ = true;
+    quit_forget_after_save_ = true;
+    status_notice_ = "Saving... will quit when it finishes";
+    return;
+  }
+  discard_all_unsaved();
+  quit_requested_ = true;
+}
+
+// Esc's base rung: dismiss inward-out — cursors, selection, notice, a
+// non-modal popup, then the toast. Esc never quits; quitting is C-x C-c
+// (or M-x quit). A MODAL popup never reaches this command: the "popup"
+// redirect state owns Esc (popup_no). A NON-modal card owns Esc through
+// its own focus layer (dismiss_message_card), so this rung only sees the
+// key when no card is up.
+void App::cancel() {
+  if (block_drag_) {
+    // A block drag in flight owns Esc: disarm and drop the preview marks
+    // before the cursor/selection rungs (the next motion tick would
+    // re-materialize them otherwise).
+    end_block_drag(false);
+    return;
+  }
+  if (tab().editor.clear_extra_cursors())
+    return;
+  if (tab().editor.clear_selection())
+    return;
+  if (!status_notice_.empty())
+    status_notice_.clear();
+  // A non-modal card closes before its toast. Dismissing it may expose a
+  // queued modal, which then takes the keyboard.
+  if (!popups_.empty() && !popups_.front().modal) {
+    popup_dismiss(false);
+    return;
+  }
+  notifications_.dismiss_current();
+}
+
+// The M-x palette opener (D2 lift). Like the prompt/fuzzy openers: the
+// palette REPLACES the popup surface (its on_exit declines the live card),
+// so a queued card must not take the keyboard back and draw over it.
+void App::open_mx() {
+  discard_popups();
+  // An emptied "popup" state must not be recorded as the palette's return
+  // target: Esc would land in a state with nothing to draw or answer.
+  clear_superseded_redirect("mx");
+  if (states_.find("mx")) {
+    if (auto switched = states_.switch_to("mx"); !switched)
+      log_.warning("mx switch failed: " +
+                   keymap::state::message(switched.error()));
+  }
+}
+
+// Enter in the M-x palette: history bookkeeping, then exit BEFORE
+// executing — the command may switch modes itself.
+void App::mx_confirm() {
+  if (mx_.selected >= mx_.filtered.size()) {
+    switch_state_off(); // nothing to run: just leave
+    return;
+  }
+  const command::CommandId id = mx_.filtered[mx_.selected].id;
+  if (const command::Command *selected = commands_.get(id)) {
+    command_history_.touch(selected->name);
+    linear_history_throttle_.mark();
+  }
+  switch_state_back();
+  execute(id);
 }
 
 void App::cancel_pending() {

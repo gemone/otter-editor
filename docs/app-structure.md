@@ -18,6 +18,7 @@
 | `a2dfde5` | D6 切片：Refs_band 带 Lsp_stamp，漂移判定走统一的 lsp_stamp_tab 谓词（uri 留给跳转、gen 计数器留给实例陈旧性） |
 | `70faa3a` | D2 钉：命令目录金样测试（242 行 × name/category/desc + handler 在场断言；转换中曾丢 paste_before，钉先行拦截） |
 | `ec22f3d`+`bdfa27e` | D2 阶段一/二：`Command_row` 表 + 单循环注册（app_keys.cpp 匿名空间：`Cat` 枚举 + `cat_name`；行体 = 成员作用域 `ap(&App::method, args...)` / `ed(&editor::Editor::method, args...)` 构造器，成员指针在成员作用域成形）。编辑原语 45 行 + 方法转发簇 52 行已入表（242 行中 97 行）；setup_keymap 内逐行 lambda 从 213 → ~65（均为多语句体，阶段三抬升）。paste_before 是唯一例外（调用期读系统剪贴板） |
+| `0983098` | D2 阶段三：八个多语句体抬升为私有方法（quit_forget/cancel/open_mx/mx_confirm 留 keys，prompt_submit/filetree_menu 入 overlay，begin_block_select 入 draw，open_recent_other 入 history）；C-w 窗口族 + 文件操作 + workspace_switch 以 ap 行入表；两个槽位循环改 `std::bind_front`；六个 redirect 状态的注册尾部收进一个 `add_state` 缝。setup_keymap 1,365→1,198；金样字节级不变。**教训入档：ASan 车道配置未切回导致 `xmake test` 跑的是 ASan 二进制（无 LSAN_OPTIONS 必红 test_script）——每次验证批前先查 `asan =` 车道状态** |
 
 ## 关键不变量（改动前必读）
 
@@ -34,10 +35,10 @@
 ## 剩余场景（按方案 D 编号）
 
 - **D2**：setup_keymap（1,346 行、213 个 add_command lambda）→ 表驱动注册。
-  **阶段一/二已落地（97/242 行入表）**；剩余：六个 redirect 状态的注册骨架
-  （mx/prompt/popup/fuzzy/references/browser 各 ~20 行 → ~5 行）+ 剩余 ~65 个多语句
-  lambda 的抬升（overlay 两个插入符数学在 mx/prompt/fuzzy/browser 重复四份，抬升时
-  与 D3 的 Line_edit 对齐，避免做两遍）。
+  **阶段一/二/三已落地（190/242 行入表；金样字节级不变）**；剩余都是 D3 领土：
+  overlay 四套重复的插入符数学（mx/prompt/fuzzy/browser）与守卫型面板行
+  （output/terminal/list/focus 的 null-guard lambda）——抬升会与 D3 的
+  Line_edit/守卫构造器重复劳动，归并到 D3 一次做完。
 - **D3**：四套浮层（popup/prompt、M-x、fuzzy、browser）统一到 Overlay 骨架
   （行编辑 + 列表 + Chrome 种类 + 单一 supersede 体）；方案里最大的一项。
 - **D5b**：搜索状态簇（~30 成员）收敛为 Search_session；匹配双源合一。

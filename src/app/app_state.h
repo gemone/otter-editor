@@ -82,6 +82,14 @@ enum class Popup_anchor {
 
 namespace detail {
 
+// The M-x font panel's picker (a default method over the system font
+// scan): the family list plus the highlighted row; the redirect state
+// owns Enter/Esc/wheel through its keymap rows.
+struct Font_picker {
+  std::vector<std::string> families;
+  std::size_t selected = 0;
+};
+
 // The search session (D5b): query, options, engine state, debounces and
 // highlight bookkeeping. Fourteen data members App used to expose (thirteen
 // of them public) collapse into one value; the accessor surface (the Lua

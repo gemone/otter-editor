@@ -782,8 +782,9 @@ void App::draw() {
   // the body: the interface has switched. The command line does not — `/`
   // still searches the document it sits under.
   const std::string &active_name = states_.active_name();
-  const bool dim_surface =
-      active_name == "mx" || active_name == "fuzzy" || active_name == "browser";
+  const bool dim_surface = active_name == "mx" || active_name == "fuzzy" ||
+                           active_name == "browser" ||
+                           active_name == "fontsel";
   if (dim_surface)
     backend_->draw_rect(0.0f, 0.0f, static_cast<float>(window_->size().first),
                         layout_.status_top, {0, 0, 0, 130});
@@ -805,6 +806,8 @@ void App::draw() {
     draw_fuzzy(line_h);
   else if (browser_)
     draw_browser(line_h);
+  else if (font_picker_)
+    draw_fontsel(line_h);
   // The palette is the M-x surface ONLY: the prompt shares its redirect text
   // policy, so echo_active() would leak the palette into `/`.
   else if (active_name == "mx")

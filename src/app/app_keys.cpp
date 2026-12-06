@@ -15,6 +15,7 @@
 #include "lsp/features.h"
 #include "lsp/position.h"
 #include "platform/config.h"
+#include "platform/fonts.h"
 #include "platform/heap.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
@@ -1263,6 +1264,47 @@ void App::setup_keymap() {
         browser_refilter();
       });
   add_state(std::move(browser));
+
+  // -- font picker (the default font_panel plugin's surface) ----------------
+  add_command("fontsel_accept", "Font picker: apply the selected family",
+              "app", [this] {
+                if (!font_picker_)
+                  return;
+                const std::string family =
+                    font_picker_->families[font_picker_->selected];
+                switch_state_back(); // the picker closes either way
+                const auto file = platform::font_file_for(
+                    family, platform::font_files());
+                if (file && apply_font(*file))
+                  status_notice_ = "Font: " + family;
+                else
+                  status_notice_ = "Cannot open font: " + family;
+              });
+  add_command("fontsel_next", "Font picker: select the next family", "app",
+              [this] {
+                if (!font_picker_)
+                  return;
+                font_picker_->selected = detail::selection_next(
+                    font_picker_->selected, font_picker_->families.size());
+              });
+  add_command("fontsel_prev", "Font picker: select the previous family",
+              "app", [this] {
+                if (!font_picker_)
+                  return;
+                font_picker_->selected = detail::selection_prev(
+                    font_picker_->selected, font_picker_->families.size());
+              });
+  add_command("fontsel_cancel", "Font picker: dismiss", "app",
+              [this] { switch_state_back(); });
+
+  keymap::state::State fontsel;
+  fontsel.name = "fontsel";
+  fontsel.display_name = "FONT";
+  fontsel.text_input_policy = keymap::state::Text_input_policy::redirect;
+  fontsel.on_exit = keymap::state::as_hook([this] { font_picker_.reset(); });
+  fontsel.on_text_input = keymap::state::as_text_hook([](std::string_view) {});
+  add_state(std::move(fontsel));
+
 
   // -- default bindings: data, loaded with validation -------------------------
   // Base rows always apply (the essentials). Non-base rows are the

@@ -1,4 +1,5 @@
 #include "app/app.h"
+#include "platform/fonts.h"
 #include "app/progress.h"
 #include "app/session.h"
 #include "document/property.h"
@@ -1107,6 +1108,50 @@ std::string App::browser_selected() const {
 
 std::size_t App::browser_visible_size() const {
   return browser_ ? browser_->visible.size() : 0;
+}
+
+void App::open_font_picker() {
+  supersede_redirects();
+  detail::Font_picker picker;
+  for (const std::string &f : platform::font_files())
+    picker.families.push_back(std::filesystem::path(f).stem().string());
+  std::sort(picker.families.begin(), picker.families.end());
+  font_picker_ = std::move(picker);
+  if (!enter_redirect("fontsel"))
+    font_picker_.reset();
+}
+
+// The font panel: a title row plus the family list, one selection band,
+// wheel/arrow paging through the state's rows. No filter line (v1) -- the
+// list is the scan result, newest layout follows draw_browser's band.
+void App::draw_fontsel(float line_h) {
+  if (!font_picker_)
+    return;
+  const float win_w = static_cast<float>(window_->size().first);
+  const std::size_t rows =
+      std::min(font_picker_->families.size(), std::size_t{12});
+  const std::size_t band_rows = rows == 0 ? 2 : rows + 1;
+  const float y = draw_band(static_cast<float>(band_rows) * line_h + 10.0f);
+  const float text_y = y + 5.0f;
+  backend_->draw_text(kMargin, text_y, "Font", kStatusFg);
+  if (rows == 0) {
+    backend_->draw_text(kMargin, text_y + line_h + 2.0f, "no fonts found",
+                        kStatusFg);
+    return;
+  }
+  const std::size_t selected = font_picker_->selected;
+  const std::size_t first_row = selected >= rows ? selected - rows + 1 : 0;
+  for (std::size_t i = 0; i < rows; ++i) {
+    const std::size_t index = first_row + i;
+    const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
+    if (index == selected)
+      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+    backend_->draw_text(
+        kMargin, row_y,
+        fit_status_text(*backend_, font_picker_->families[index],
+                        win_w - 2.0f * kMargin),
+        index == selected ? kLineNoCurFg : kStatusFg);
+  }
 }
 
 void App::draw_browser(float line_h) {

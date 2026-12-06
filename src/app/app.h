@@ -778,6 +778,9 @@ public:
   // pipeline, so a between-frames swap is the one seam every renderer
   // strategy shares. False = the open failed (the current font keeps).
   bool apply_font(const std::string &path);
+  // The M-x font panel's backing surface (the default font_panel plugin
+  // opens it): the system font families in a selectable redirect state.
+  void open_font_picker();
   bool set_panel_visible(std::string_view id, bool visible) {
 
     ui::Panel *panel = focus_manager_.find(id);
@@ -915,6 +918,10 @@ public:
   bool fuzzy_popup_open() const { return fuzzy_.has_value(); }
   std::size_t fuzzy_popup_size() const {
     return fuzzy_ ? fuzzy_->results.size() : 0;
+  }
+  bool font_picker_open() const { return font_picker_.has_value(); }
+  std::size_t font_picker_size() const {
+    return font_picker_ ? font_picker_->families.size() : 0;
   }
   std::string fuzzy_popup_query() const {
     return fuzzy_ ? fuzzy_->query.buffer : std::string{};
@@ -1808,6 +1815,7 @@ private:
   // same classification the file tree ships), resolved through the theme
   // per frame. otter.filetree.set_icons stays tree-scoped.
   ui::Icon_map browser_icons_;
+  std::optional<detail::Font_picker> font_picker_;
   void open_browser(const std::filesystem::path &dir, detail::Browser_mode mode);
   void browser_refilter();
   void browser_enter();
@@ -1815,6 +1823,7 @@ private:
   void browser_backspace();
   void browser_choose();
   void draw_browser(float line_h);
+  void draw_fontsel(float line_h);
   // The workspace, or the process cwd when none is set (never empty).
   std::filesystem::path workspace_start() const;
   std::filesystem::path workspace_root_;

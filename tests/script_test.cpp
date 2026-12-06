@@ -4605,6 +4605,45 @@ TEST_CASE("a tabbar.render handler cannot close a tab mid-frame") {
   CHECK(app.tab_count() == 2);
 }
 
+TEST_CASE("the default font_panel command drives the picker surface") {
+  // Builtins ON (the default plugin carries the command), user config OFF
+  // and the suite's temp data dir keeps every path inside the test.
+  struct Scoped_no_config {
+    Scoped_no_config() { otter::test::set_env_var("OTTER_NO_CONFIG", "1"); }
+    ~Scoped_no_config() { otter::test::unset_env_var("OTTER_NO_CONFIG"); }
+  } scoped_no_config;
+  otter::app::App app;
+  // The builtins load inside run() (the loader's built-in phase); the quit
+  // event does not route through the state, so the picker stays open and
+  // observable after the loop, like the fuzzy popup cases.
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.script() != nullptr);
+  // The default plugin registered the M-x command; running it opens the
+  // picker over the system font scan.
+  const auto *panel = app.commands().find_by_name("font_panel");
+  REQUIRE(panel != nullptr);
+  REQUIRE(app.commands().execute(panel->id).has_value());
+  CHECK(app.font_picker_open());
+  CHECK(app.states().active_name() == "fontsel");
+  CHECK(app.font_picker_size() > 0);
+
+  // Selection and accept run through the state's rows. Headless (no
+  // window) the apply lands on the failure notice, but the surface must
+  // close either way -- the picker's contract is the state machine, the
+  // font swap itself needs the real backend.
+  const auto *next = app.commands().find_by_name("fontsel_next");
+  REQUIRE(next != nullptr);
+  REQUIRE(app.commands().execute(next->id).has_value());
+  const auto *accept = app.commands().find_by_name("fontsel_accept");
+  REQUIRE(accept != nullptr);
+  REQUIRE(app.commands().execute(accept->id).has_value());
+  CHECK_FALSE(app.font_picker_open());
+  // The picker returns to the state it opened from (the shipped modal
+  // config lives in "normal"); what must hold is that it left "fontsel".
+  CHECK(app.states().active_name() != "fontsel");
+}
+
 TEST_CASE("the editor view knobs reach every pane") {
   Quiet_app_env quiet_env;
   otter::app::App app;

@@ -1304,6 +1304,10 @@ focus_editor	panel	Focus the editor body
 focus_files	panel	Focus the file tree
 focus_next_panel	panel	Focus the next visible panel
 focus_prev_panel	panel	Focus the previous visible panel
+fontsel_accept	app	Font picker: apply the selected family
+fontsel_cancel	app	Font picker: dismiss
+fontsel_next	app	Font picker: select the next family
+fontsel_prev	app	Font picker: select the previous family
 fuzzy_accept	fuzzy	Fuzzy: open the selected file
 fuzzy_backspace	fuzzy	Fuzzy: erase the character before the caret
 fuzzy_cancel	fuzzy	Fuzzy: dismiss without opening

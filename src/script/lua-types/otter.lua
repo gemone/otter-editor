@@ -288,6 +288,11 @@ function otter.font.list() end
 ---@return boolean
 function otter.font.set(family) end
 
+---Open the font picker: the system font families in a selectable panel
+---(Enter applies the highlighted family, Esc cancels).
+---@return boolean
+function otter.font.open_picker() end
+
 ---The current caret shape name.
 ---@return string
 function otter.editor.caret_style() end

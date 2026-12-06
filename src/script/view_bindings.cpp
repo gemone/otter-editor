@@ -607,6 +607,16 @@ void View_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "font.set", "family:string", "boolean");
 
+  font.set_function("open_picker", [app]() -> bool {
+    return guarded("otter.font.open_picker", false, [&]() {
+      if (app == nullptr)
+        return warn_false("otter.font.open_picker", "no editor session");
+      app->open_font_picker();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "font.open_picker", "", "boolean");
+
   editor.set_function("caret_style", [app]() -> std::string {
     return guarded("otter.editor.caret_style", std::string{},
                    [&]() -> std::string {

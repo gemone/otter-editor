@@ -244,6 +244,17 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
     } else {
       warn_missing_asset(default_keys);
     }
+    // The M-x font panel: the default command over the font picker surface
+    // (otter.font.open_picker) plus the picker's key rows.
+    const std::filesystem::path font_panel = builtin_asset("font_panel.lua");
+    if (file_exists(font_panel)) {
+      auto loaded = load_file(font_panel.string());
+      if (!loaded)
+        log_.warning("builtin font panel failed: " +
+                     script::message(loaded.error()));
+    } else {
+      warn_missing_asset(font_panel);
+    }
     // The file-tree context menu's default actions (open/reveal/copy path):
     // same escape as every built-in asset (OTTER_NO_PLUGIN suppresses), and
     // a user config re-registering the same names overrides them (the

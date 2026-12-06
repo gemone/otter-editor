@@ -1188,6 +1188,10 @@ private:
   // of covering the editor. Only the fuzzy popup has one: the prompt line
   // lives in the status row itself and a modal popup draws its own card.
   float band_height() const;
+  // The list-row capacity above the status bar (the band panels' clamp):
+  // a tiled/short window gets a shorter list instead of a band over the
+  // whole editor.
+  std::size_t panel_row_capacity(float line_h, std::size_t chrome_rows) const;
   // Re-derive layout_.panels and every panel's rect from the current tree and
   // visibility (hidden panels get an empty rect so a stale slot is never
   // clickable). update_geometry sets the content bounds first and then runs

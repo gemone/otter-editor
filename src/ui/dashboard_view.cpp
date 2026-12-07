@@ -5,6 +5,7 @@
 
 #include "ui/bind_defaults.h"
 #include "ui/list_view.h"
+#include "ui/text_fit.h"
 #include "ui/metrics.h"
 #include "render/theme.h"
 
@@ -134,6 +135,7 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
     first_ = selected_;
   if (viewport_rows_ > 0 && selected_ >= first_ + viewport_rows_)
     first_ = selected_ - viewport_rows_ + 1;
+  const float dots_w = backend.measure_text("\xe2\x80\xa6");
   for (std::size_t i = 0; i < viewport_rows_ && first_ + i < count; ++i) {
     const std::size_t index = first_ + i;
     const Row &row = rows_[index];
@@ -145,14 +147,27 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
         header ? dim_color(chrome.styles)
                : chrome_color(chrome.styles, "panel", "dashboard", "text",
                               kLineNoCurFg);
-    backend.draw_text(x, y, row.label, color);
-    if (!row.detail.empty()) {
-      const float w = backend.measure_text(row.detail);
-      backend.draw_text(rect.x + rect.w - w - pad, y, row.detail,
-                        dim_color(chrome.styles));
+    // The detail column wins the right edge; the label truncates on a
+    // code-point boundary with an ellipsis instead of overlapping it.
+    const float detail_w =
+        row.detail.empty() ? 0.0f : backend.measure_text(row.detail);
+    std::string label = row.label;
+    if (detail_w > 0.0f) {
+      const float room = rect.w - pad * 2 - detail_w - 24.0f;
+      const auto fitted =
+          text_fit::fit_prefix(label, room, dots_w,
+                     [&backend](std::string_view text) {
+                       return backend.measure_text(text);
+                     });
+      if (fitted.size() < label.size())
+        label = std::string(fitted) + "\xe2\x80\xa6";
     }
+    backend.draw_text(x, y, label, color);
+    if (detail_w > 0.0f)
+      backend.draw_text(rect.x + rect.w - detail_w - pad, y, row.detail,
+                        dim_color(chrome.styles));
   }
-  if (!footer_.empty())
+    if (!footer_.empty())
     backend.draw_text(x, footer_y, footer_, dim_color(chrome.styles));
 }
 

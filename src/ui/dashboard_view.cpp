@@ -27,11 +27,11 @@ Dashboard_view::Dashboard_view(std::string id) : id_(std::move(id)) {}
 // centered above the rows when the panel is tall enough. Every line is
 // exactly 27 columns - the rows band starts below the deepest one.
 constexpr std::string_view kBanner[] = {
-    " ####  ###### ###### ##### ",
-    "#    #   ##   #      #    #",
-    "#    #   ##   ####   ##### ",
-    "#    #   ##   #      #  #  ",
-    " ####    ##   ###### #   ##",
+    " ####  ###### ###### ###### ##### ",
+    "#    #   ##     ##   #      #    #",
+    "#    #   ##     ##   ####   ##### ",
+    "#    #   ##     ##   #      #  #  ",
+    " ####    ##     ##   ###### #   ##",
 };
 constexpr std::size_t kBannerLines = std::size(kBanner);
 

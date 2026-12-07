@@ -297,6 +297,60 @@ TEST_CASE("enumerate_workspace_sessions lists v3 files newest-first") {
   otter::test::set_env_var("OTTER_CONFIG_DIR", suite_config);
 }
 
+TEST_CASE("session saves are gated while the dashboard is active") {
+  REQUIRE(g_env);
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  const std::string root = make_root("otter_dash_gate_root");
+  const std::string a = write_in(root, "a.txt", "dashboard-gate\n");
+  std::string file;
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.save_session());
+    file = app.session_file_path();
+  }
+  const std::string before = read_file(file);
+  {
+    App app;
+    app.enter_dashboard(false);
+    REQUIRE(app.dashboard_active());
+    CHECK_FALSE(app.save_session());
+  }
+  // The scope exit flushed nothing: the saved rows are untouched.
+  CHECK(read_file(file) == before);
+  otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+}
+
+TEST_CASE("the dashboard startup does not auto-restore the session") {
+  REQUIRE(g_env);
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  const std::string root = make_root("otter_dash_no_restore_root");
+  const std::string a = write_in(root, "a.txt", "no-restore\n");
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.save_session());
+  }
+  {
+    // The dashboard launch: NO auto-restore; the seed tab stays and the
+    // session file keeps its rows for the explicit resume.
+    App app;
+    app.enter_dashboard(false);
+    CHECK(app.dashboard_active());
+    CHECK(app.tab_count() == 1);
+    CHECK(app.session_path().empty());
+  }
+  const auto data = otter::app::parse_session(
+      read_file(otter::app::session_file_for_root(root)));
+  REQUIRE(data.has_value());
+  REQUIRE(data->panes.size() == 1);
+  CHECK(data->panes.front().tabs.size() == 1);
+  CHECK(data->panes.front().tabs.front().path == a);
+  otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+}
+
 TEST_CASE("an invalid layout tree falls back to the default layout") {
   REQUIRE(g_env);
   const std::string root = make_root("otter_session_badtree_root");

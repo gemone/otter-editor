@@ -139,6 +139,11 @@ bool App::save_session() {
 }
 
 bool App::write_session_file(std::uint64_t now_ms) {
+  // The dashboard state has no workspace engaged: a save here would stamp
+  // the dashboard leaf into some workspace's session file (the quit flush
+  // targets the startup root's file), so nothing writes while it is up.
+  if (dashboard_active_)
+    return false;
   Session_data data;
   data.workspace_root = workspace_root_string();
   data.focused_pane =

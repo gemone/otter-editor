@@ -418,6 +418,51 @@ void App::close_focused_editor_pane() {
   status_notice_ = "Pane closed";
 }
 
+// The dashboard-resume teardown: back to the constructor's shape — one
+// primary pane, one clean untitled tab, the default layout and panel
+// visibility. Closes run through the public seam so hooks, watcher and job
+// cleanup fire; false when a hook vetoed (the resume aborts — a
+// mid-teardown veto leaves the earlier closes standing, reported honestly).
+bool App::teardown_to_fresh_state() {
+  end_seam_drag();
+  // Extra panes collapse first: each close drops its tabs through the same
+  // seam; their dirty state was answered by the caller's card.
+  while (editor_panes_.size() > 1) {
+    const std::size_t before = editor_panes_.size();
+    Editor_pane *extra = nullptr;
+    for (const auto &pane : editor_panes_)
+      if (pane->view_slot != 0) {
+        extra = pane.get();
+        break;
+      }
+    if (extra == nullptr)
+      return false;
+    if (!focus_manager_.set_focus(extra->id))
+      return false;
+    close_focused_editor_pane();
+    if (editor_panes_.size() >= before)
+      return false; // refused: the resume aborts
+  }
+  if (!focus_manager_.set_focus(primary_pane().id))
+    return false;
+  // Tabs close through the public seam (hook vetoes abort the resume).
+  while (primary_pane().tabs.size() > 1)
+    if (!close_tab(0))
+      return false;
+  Tab *last = primary_pane().tabs.front();
+  if (last->session.has_path() || unsaved(*last)) {
+    if (!close_tab(0))
+      return false; // the refill invariant seeds the fresh untitled
+  }
+  set_panel_visible("files", true);
+  set_panel_visible("terminal", false);
+  set_panel_visible("output", false);
+  panel_layout_ = make_default_panel_layout();
+  layout_dirty_ = true;
+  recompute_layout_rects();
+  return true;
+}
+
 App::Editor_pane *App::pane_for_tab(std::uint64_t tab_id) const {
   for (const auto &pane : editor_panes_)
     for (Tab *tab : pane->tabs)

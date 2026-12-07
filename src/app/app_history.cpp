@@ -139,10 +139,12 @@ bool App::save_session() {
 }
 
 bool App::write_session_file(std::uint64_t now_ms) {
-  // The dashboard state has no workspace engaged: a save here would stamp
-  // the dashboard leaf into some workspace's session file (the quit flush
-  // targets the startup root's file), so nothing writes while it is up.
-  if (dashboard_active_)
+  // Two gates, both "the file's content must not be a lie": the dashboard
+  // has no workspace engaged (a quit flush would stamp the dashboard leaf
+  // into the startup root's session file), and the resume teardown's closes
+  // each flush the session — mid-resume flushes would clobber the very file
+  // being applied (and an aborted resume would leave it wrecked).
+  if (dashboard_active_ || restoring_session_)
     return false;
   Session_data data;
   data.workspace_root = workspace_root_string();
@@ -472,6 +474,70 @@ void App::enter_dashboard(bool argv_file) {
   set_panel_layout(ui::Layout_node::leaf("dashboard", 1.0f));
   static_cast<void>(focus_manager_.set_focus("dashboard"));
   dashboard_active_ = true;
+}
+
+// The dashboard's in-place resume: any workspace's session file, applied in
+// place. The apply passes assume the fresh constructor shape, so the live
+// state tears down first — through the public close seam so hooks and
+// per-tab cleanup fire, and a hook veto aborts with a notice. Unsaved work
+// blocks behind a modal decision (the resume closes every tab; the discard
+// path is an explicit card choice, never silent), busy tabs refuse, and
+// session writes are suppressed for the whole batch (mid-resume closes
+// would clobber the file being applied).
+bool App::apply_workspace_session(const std::string &session_path) {
+  if (blocked_in_render("apply a workspace session"))
+    return false;
+  auto text = file::read_all(session_path);
+  if (!text) {
+    status_notice_ = "Cannot read the session file";
+    return false;
+  }
+  const auto data = parse_session(*text);
+  if (!data || data->version != 3 || data->workspace_root.empty()) {
+    status_notice_ = "Corrupt session file — not restored";
+    return false;
+  }
+  std::error_code ec;
+  if (!std::filesystem::is_directory(data->workspace_root, ec)) {
+    status_notice_ = "Workspace folder is gone";
+    return false;
+  }
+  if (any_tab_busy()) {
+    status_notice_ = "A save or job is in flight — retry in a moment";
+    return false;
+  }
+  if (any_tab_dirty()) {
+    open_action_popup(
+        "Resume workspace", "Open tabs have unsaved changes.",
+        {Popup_action{"Discard and resume",
+                      [this, session_path] {
+                        discard_all_unsaved();
+                        static_cast<void>(apply_workspace_session(session_path));
+                      }},
+         Popup_action{"Cancel", [] {}}},
+        Severity::warn);
+    return false;
+  }
+  // Silent batch: no opened-hook flood, no recency writes, and — the
+  // load-bearing part — no session WRITES: mid-resume closes each flush
+  // the session, and flushing while applying would clobber the very file
+  // being applied (an aborted resume would leave it wrecked).
+  restoring_session_ = true;
+  if (!teardown_to_fresh_state()) {
+    restoring_session_ = false;
+    status_notice_ = "Tab close vetoed — workspace not switched";
+    return false;
+  }
+  if (!set_workspace(data->workspace_root)) {
+    restoring_session_ = false;
+    status_notice_ = "Workspace folder is gone";
+    return false;
+  }
+  const std::size_t restored = apply_session_data(*data);
+  dashboard_active_ = false;
+  status_notice_ =
+      "Workspace resumed (" + std::to_string(restored) + " tabs)";
+  return true;
 }
 
 // A named seam rather than a bare flag write at every call site: the

@@ -543,6 +543,16 @@ public:
   // engaged). Gates session saves (M4): a quit flush must not overwrite a
   // workspace's session file with the dashboard layout.
   bool dashboard_active() const { return dashboard_active_; }
+  // The dashboard's in-place resume (app_history.cpp): parse any
+  // workspace's session file and apply it in place — teardown to the fresh
+  // shape, switch the workspace root, apply layout+tabs. Dirty tabs block
+  // behind a modal decision; busy tabs, vetoes and bad files refuse with a
+  // status notice.
+  bool apply_workspace_session(const std::string &session_path);
+  // The discard across EVERY tab (quit_forget's helper, now also the
+  // dashboard's "Discard and resume" card choice): dropping unsaved bytes is
+  // an explicit decision, never a silent one.
+  void discard_all_unsaved();
   // Throttled dirty mark: open/switch/rename/workspace call this; the 1 s
   // flush rides the service tick (cursor-only motion does NOT mark — quit's
   // immediate flush captures the final state anyway).
@@ -1376,9 +1386,6 @@ private:
   // switching and closing the ACTIVE tab refuse while one runs, so its
   // queued keys never reach another buffer.
   bool active_streaming_edit() const;
-  // quit_forget's discard, across EVERY tab (it quits now; a dirty
-  // background tab is discarded explicitly, never dropped silently).
-  void discard_all_unsaved();
   // True when the buffer differs from what was last saved: the raw
   // modified flag AND the editor's undo save point (undoing back to the
   // on-disk content clears this, unlike the flag alone).
@@ -2221,6 +2228,11 @@ private:
   // never left without a tab.
   void refill_or_close_emptied_pane(Editor_pane &pane);
   void close_focused_editor_pane();
+  // The dashboard-resume teardown: back to the constructor's shape — one
+  // primary pane, one clean untitled tab, the default layout and panel
+  // visibility. Closes run through the public seam (hooks + per-tab cleanup
+  // fire); false when a hook vetoed a close (the resume aborts).
+  bool teardown_to_fresh_state();
   void focus_next_editor_pane();
   enum class Pane_focus_dir { left, right, up, down };
   // Spatial focus: the nearest pane whose centre lies in `dir` from the

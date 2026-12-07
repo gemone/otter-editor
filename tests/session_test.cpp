@@ -351,6 +351,140 @@ TEST_CASE("the dashboard startup does not auto-restore the session") {
   otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
 }
 
+TEST_CASE("apply_workspace_session resumes the same workspace in place") {
+  REQUIRE(g_env);
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  const std::string root = make_root("otter_apply_same_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  const std::string b = write_in(root, "b.txt", "beta\n");
+  std::string file;
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.load_file(b));
+    REQUIRE(app.save_session());
+    file = app.session_file_path();
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.enter_dashboard(false);
+    REQUIRE(app.dashboard_active());
+    REQUIRE(app.apply_workspace_session(file));
+    CHECK_FALSE(app.dashboard_active());
+    CHECK(app.tab_count() == 2);
+    CHECK(app.session_path() == b);
+    REQUIRE(app.panel_layout().children().size() == 2);
+    CHECK(app.panel_layout().children()[1].weight() == 4.0f);
+  }
+  otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+}
+
+TEST_CASE("apply_workspace_session switches to the target workspace") {
+  REQUIRE(g_env);
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  const std::string root_a = make_root("otter_apply_cross_a");
+  const std::string fa = write_in(root_a, "a.txt", "alpha\n");
+  std::string file_a;
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(fa));
+    REQUIRE(app.save_session());
+    file_a = app.session_file_path();
+  }
+  const std::string root_b = make_root("otter_apply_cross_b");
+  const std::string fb = write_in(root_b, "b.txt", "beta\n");
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.enter_dashboard(false);
+    REQUIRE(app.dashboard_active());
+    REQUIRE(app.apply_workspace_session(file_a));
+    CHECK(app.session_path() == fa);
+    CHECK(app.session_file_path() == file_a);
+  }
+  otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+}
+
+TEST_CASE("a dirty workspace blocks the resume behind a modal card") {
+  REQUIRE(g_env);
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  const std::string root = make_root("otter_apply_dirty_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  std::string file;
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.editor().on_text_input("scratch"));
+    REQUIRE(app.save_session());
+    file = app.session_file_path();
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.enter_dashboard(false);
+    REQUIRE(app.dashboard_active());
+    // The dirty work happens IN this app: the resume closes every tab, so
+    // the card must gate it here, not in some earlier lifetime.
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.editor().on_text_input("scratch"));
+    CHECK_FALSE(app.apply_workspace_session(file));
+    CHECK(app.popup_count() == 1);
+    app.discard_all_unsaved();
+    REQUIRE(app.apply_workspace_session(file));
+    CHECK_FALSE(app.dashboard_active());
+    CHECK(app.tab_count() == 1);
+  }
+  otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+}
+
+TEST_CASE("a resume refuses corrupt files and missing roots") {
+  REQUIRE(g_env);
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  const std::string root = make_root("otter_apply_refuse_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  std::string file;
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.save_session());
+    file = app.session_file_path();
+  }
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out << "not json {{{";
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.enter_dashboard(false);
+    REQUIRE(app.dashboard_active());
+    CHECK_FALSE(app.apply_workspace_session(file));
+    CHECK(app.dashboard_active());
+    CHECK(app.tab_count() == 1);
+    CHECK(app.tab_count() == 1);
+  }
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out << "{\"version\": 3, \"workspace_root\": \"/otter-missing-xyz\", "
+        << "\"focused_pane\": \"editor\", "
+        << "\"layout\": {\"type\": \"leaf\", \"panel\": \"editor\"}, "
+        << "\"panes\": [{\"id\": \"editor\", \"active_tab\": 0, \"tabs\": []}]}";
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.enter_dashboard(false);
+    CHECK_FALSE(app.apply_workspace_session(file));
+    CHECK(app.dashboard_active());
+  }
+  otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+}
+
 TEST_CASE("an invalid layout tree falls back to the default layout") {
   REQUIRE(g_env);
   const std::string root = make_root("otter_session_badtree_root");

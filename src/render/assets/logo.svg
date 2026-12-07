@@ -1,17 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 96">
-  <circle cx="36" cy="28" r="15" fill="#6b4a2f"/>
-  <circle cx="92" cy="28" r="15" fill="#6b4a2f"/>
-  <circle cx="36" cy="28" r="7" fill="#c99b6e"/>
-  <circle cx="92" cy="28" r="7" fill="#c99b6e"/>
-  <ellipse cx="64" cy="56" rx="46" ry="38" fill="#8a5d3b"/>
-  <ellipse cx="64" cy="70" rx="27" ry="21" fill="#d9b99b"/>
-  <path d="M56 62 C59 58 69 58 72 62 C69 71 59 71 56 62 Z" fill="#33241a"/>
-  <circle cx="46" cy="50" r="5.5" fill="#33241a"/>
-  <circle cx="82" cy="50" r="5.5" fill="#33241a"/>
-  <circle cx="48" cy="48" r="1.8" fill="#ffffff"/>
-  <circle cx="84" cy="48" r="1.8" fill="#ffffff"/>
-  <path d="M24 66 L6 62" stroke="#6b4a2f" stroke-width="2.5" stroke-linecap="round" fill="none"/>
-  <path d="M24 72 L8 74" stroke="#6b4a2f" stroke-width="2.5" stroke-linecap="round" fill="none"/>
-  <path d="M104 66 L122 62" stroke="#6b4a2f" stroke-width="2.5" stroke-linecap="round" fill="none"/>
-  <path d="M104 72 L120 74" stroke="#6b4a2f" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 168 120">
+  <!-- ears -->
+  <circle cx="48" cy="22" r="14" fill="#1e3d4f"/>
+  <circle cx="96" cy="22" r="14" fill="#1e3d4f"/>
+  <!-- head -->
+  <circle cx="72" cy="62" r="50" fill="#1e3d4f"/>
+  <!-- cheek fluff: cream, soft scallops down both sides -->
+  <path d="M32 42 Q22 52 30 58 Q20 66 32 70 Q24 80 38 82 Q34 92 50 90 L52 64 Q44 50 32 42 Z" fill="#f2e8d5"/>
+  <path d="M112 42 Q122 52 114 58 Q124 66 112 70 Q120 80 106 82 Q110 92 94 90 L92 64 Q100 50 112 42 Z" fill="#f2e8d5"/>
+  <!-- chest patch -->
+  <path d="M54 80 Q72 94 90 80 L86 106 Q72 112 58 106 Z" fill="#d9a05b"/>
+  <!-- eyes -->
+  <circle cx="50" cy="42" r="6.5" fill="#122a38"/>
+  <circle cx="94" cy="42" r="6.5" fill="#122a38"/>
+  <!-- nose + smile -->
+  <path d="M58 55 C60 50 84 50 86 55 C84 68 60 68 58 55 Z" fill="#122a38"/>
+  <path d="M64 67 Q72 74 80 67" stroke="#122a38" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <!-- whiskers -->
+  <path d="M36 58 L10 52" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+  <path d="M36 64 L6 64" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+  <path d="M36 70 L10 74" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+  <path d="M108 58 L130 54" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+  <path d="M108 64 L132 64" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+  <path d="M108 70 L130 72" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+  <!-- arm + closing brace -->
+  <path d="M100 86 Q118 80 134 72 L140 84 Q122 94 100 92 Z" fill="#1e3d4f"/>
+  <path d="M150 40 C142 44 142 56 134 60 C142 64 142 76 150 76" stroke="#122a38" stroke-width="7" fill="none" stroke-linecap="round"/>
 </svg>

@@ -526,3 +526,53 @@ TEST_CASE("rasterize_svg refuses garbage and empty input") {
   CHECK_FALSE(otter::render::rasterize_svg("not svg", 20.0f).has_value());
   CHECK_FALSE(otter::render::rasterize_svg("", 20.0f).has_value());
 }
+
+// The shipped logo asset must rasterize into real content: nanosvg ignores
+// <g transform>, so a traced asset with baked-in transforms is the contract.
+// These pins catch an empty or palette-degraded rasterization.
+TEST_CASE("shipped logo asset rasterizes with all four plane colours") {
+  std::filesystem::path asset;
+  for (auto dir = std::filesystem::current_path(); !dir.empty();
+       dir = dir.parent_path()) {
+    const auto candidate = dir / "src" / "render" / "assets" / "logo.svg";
+    if (std::filesystem::exists(candidate)) {
+      asset = candidate;
+      break;
+    }
+  }
+  REQUIRE_MESSAGE(!asset.empty(), "logo.svg not found from the working tree");
+  std::ifstream in(asset, std::ios::binary);
+  REQUIRE(in.good());
+  const std::string bytes{std::istreambuf_iterator<char>(in),
+                          std::istreambuf_iterator<char>()};
+
+  const auto image = otter::render::rasterize_svg(bytes, 96.0f);
+  REQUIRE(image.has_value());
+  CHECK(image->width > 0);
+  CHECK(image->height == 96);
+  REQUIRE(image->pixels.size() ==
+          static_cast<std::size_t>(image->width) * image->height * 4);
+
+  std::size_t opaque = 0;
+  bool teal = false, cream = false, tan = false, dark = false;
+  for (std::size_t i = 0; i + 3 < image->pixels.size(); i += 4) {
+    if (image->pixels[i + 3] < 200)
+      continue;
+    ++opaque;
+    const int r = image->pixels[i], g = image->pixels[i + 1],
+              b = image->pixels[i + 2];
+    const bool is_cream = r > 210 && g > 200 && b > 180;   // mane
+    const bool is_tan = r > 160 && r < 220 && g > 115 && g < 170 && b < 130;
+    const bool is_dark = r < 40 && g < 70 && b < 90;       // nose / eyes / brace
+    const bool is_teal = !is_cream && !is_tan && !is_dark && b > g && g > r;
+    teal |= is_teal;
+    cream |= is_cream;
+    tan |= is_tan;
+    dark |= is_dark;
+  }
+  CHECK(opaque > static_cast<std::size_t>(image->width) * image->height / 10);
+  CHECK_MESSAGE(teal, "head colour missing from the rasterization");
+  CHECK_MESSAGE(cream, "mane colour missing from the rasterization");
+  CHECK_MESSAGE(tan, "chest colour missing from the rasterization");
+  CHECK_MESSAGE(dark, "nose/brace colour missing from the rasterization");
+}

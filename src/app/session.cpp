@@ -224,8 +224,7 @@ std::vector<Workspace_session_entry> enumerate_workspace_sessions() {
       entry.tab_count += pane.tabs.size();
     entry.mtime_ms = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::clock_cast<std::chrono::system_clock>(ftime)
-                .time_since_epoch())
+            std::chrono::file_clock::to_sys(ftime).time_since_epoch())
             .count());
     out.push_back(std::move(entry));
   }

@@ -102,4 +102,5 @@ target("ui_panel")
     add_deps("ui", "log", "editor", "document", "render", "keymap", "file")
     add_files("$(projectdir)/src/ui/editor_view.cpp",
               "$(projectdir)/src/ui/file_tree_view.cpp",
+              "$(projectdir)/src/ui/dashboard_view.cpp",
               "$(projectdir)/src/ui/placeholder_view.cpp")

@@ -62,6 +62,7 @@
 #include "ui/icons.h"
 #include "ui/layout.h"
 #include "ui/scrollbar.h"
+#include "ui/dashboard_view.h"
 #include "ui/tab_bar.h"
 
 namespace otter::log {
@@ -86,6 +87,7 @@ struct Session_data;
 } // namespace otter::app
 
 namespace otter::ui {
+class Dashboard_view;
 class Editor_view;
 class File_tree_view;
 class Output_view;
@@ -549,6 +551,13 @@ public:
   // behind a modal decision; busy tabs, vetoes and bad files refuse with a
   // status notice.
   bool apply_workspace_session(const std::string &session_path);
+  // Dashboard row plumbing (app_history.cpp): the resume list rebuilds from
+  // the session enumeration + recency; activation routes by row action
+  // (workspace resume / recent file / user config). exit_dashboard_to_default
+  // swaps the default tree back in and re-engages the startup workspace.
+  void rebuild_dashboard_rows();
+  void dashboard_activate_row(const ui::Dashboard_view::Row &row);
+  void exit_dashboard_to_default();
   // The discard across EVERY tab (quit_forget's helper, now also the
   // dashboard's "Discard and resume" card choice): dropping unsaved bytes is
   // an explicit decision, never a silent one.
@@ -2247,6 +2256,10 @@ private:
   ui::Panel *output_container_ = nullptr;
   ui::Panel *terminal_container_ = nullptr;
   ui::Editor_view *editor_view_ = nullptr;
+  // The startup dashboard's view (owned by its Panel; null until
+  // enter_dashboard). create_panel is the only construction point, so the
+  // pointer survives a rollback destroy/recreate cycle.
+  ui::Dashboard_view *dashboard_ = nullptr;
   ui::File_tree_view *file_tree_view_ = nullptr;
   ui::Output_view *output_view_ = nullptr;
   terminal::Terminal_view *terminal_view_ = nullptr;

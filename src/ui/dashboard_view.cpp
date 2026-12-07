@@ -1,0 +1,159 @@
+#include "ui/dashboard_view.h"
+
+#include <algorithm>
+#include <utility>
+
+#include "ui/bind_defaults.h"
+#include "ui/list_view.h"
+#include "ui/metrics.h"
+#include "render/theme.h"
+
+namespace otter::ui {
+
+namespace {
+
+// Section headers and the title share one dim colour; the theme can
+// override both through the panel.dashboard.* keys.
+render::Color dim_color(const render::StyleTable *styles) {
+  return resolve_color(styles, "line.number", {120, 120, 120, 255});
+}
+
+} // namespace
+
+Dashboard_view::Dashboard_view(std::string id) : id_(std::move(id)) {}
+
+void Dashboard_view::set_title(std::string title, std::string footer) {
+  title_ = std::move(title);
+  footer_ = std::move(footer);
+}
+
+void Dashboard_view::set_rows(std::vector<Row> rows) {
+  rows_ = std::move(rows);
+  selected_ = 0;
+  first_ = 0;
+  clamp_selection();
+}
+
+void Dashboard_view::clamp_selection() {
+  if (rows_.empty()) {
+    selected_ = 0;
+    return;
+  }
+  if (selected_ >= rows_.size())
+    selected_ = rows_.size() - 1;
+  // A rebuild parks the selection past the section header.
+  if (rows_[selected_].action < 0)
+    list_next();
+}
+
+const Dashboard_view::Row *Dashboard_view::selected_row() const {
+  if (selected_ >= rows_.size())
+    return nullptr;
+  const Row &row = rows_[selected_];
+  return row.action >= 0 ? &row : nullptr;
+}
+
+void Dashboard_view::list_next() {
+  if (rows_.empty())
+    return;
+  for (std::size_t step = 1; step <= rows_.size(); ++step) {
+    const std::size_t at = (selected_ + step) % rows_.size();
+    if (rows_[at].action >= 0) {
+      selected_ = at;
+      return;
+    }
+  }
+}
+
+void Dashboard_view::list_prev() {
+  if (rows_.empty())
+    return;
+  for (std::size_t step = 1; step <= rows_.size(); ++step) {
+    const std::size_t at = (selected_ + rows_.size() - step) % rows_.size();
+    if (rows_[at].action >= 0) {
+      selected_ = at;
+      return;
+    }
+  }
+}
+
+void Dashboard_view::list_activate() {
+  if (const Row *row = selected_row())
+    if (activate_)
+      activate_(*row);
+}
+
+void Dashboard_view::bind_default_keys(
+    const command::CommandRegistry &commands) {
+  static constexpr Binding kDefaults[] = {
+      {"<down>", "dashboard_next"},  {"j", "dashboard_next"},
+      {"<up>", "dashboard_prev"},    {"k", "dashboard_prev"},
+      {"<ret>", "dashboard_activate"},
+      {"<wheel-down>", "dashboard_next"},
+      {"<wheel-up>", "dashboard_prev"},
+  };
+  bind_defaults(keymap_, commands, kDefaults);
+}
+
+bool Dashboard_view::on_mouse_press(float local_x, float local_y,
+                                    unsigned /*clicks*/, std::uint8_t /*mods*/) {
+  if (line_h_ <= 0.0f || viewport_rows_ == 0)
+    return false;
+  const auto hit = list_view::row_at(local_y - rows_top_, line_h_, first_,
+                                     rows_.size());
+  if (!hit)
+    return false;
+  if (rows_[*hit].action < 0)
+    return false; // headers select nothing
+  selected_ = *hit;
+  list_activate();
+  return true;
+}
+
+void Dashboard_view::render(render::Backend &backend, const Rect &rect,
+                            const Chrome &chrome) {
+  backend.draw_rect(rect.x, rect.y, rect.w, rect.h,
+                    chrome_color(chrome.styles, "panel", "dashboard",
+                                 "background", kPanelBg));
+  const float line_h = backend.line_height();
+  if (line_h <= 0.0f)
+    return;
+  const float pad = 12.0f;
+  const float x = rect.x + pad;
+  const float footer_y = rect.y + rect.h - line_h - 6.0f;
+  // Title line, then the rows band; the footer reserves the last row.
+  backend.draw_text(x, rect.y + 6.0f, title_, kLineNoCurFg);
+  rows_top_ = rect.y + line_h * 2;
+  line_h_ = line_h;
+  viewport_rows_ = footer_y > rows_top_
+                       ? static_cast<std::size_t>((footer_y - rows_top_) / line_h)
+                       : 0;
+  const std::size_t count = rows_.size();
+  first_ = list_view::clamp_first_row(first_, count, viewport_rows_);
+  if (viewport_rows_ > 0 && selected_ < first_)
+    first_ = selected_;
+  if (viewport_rows_ > 0 && selected_ >= first_ + viewport_rows_)
+    first_ = selected_ - viewport_rows_ + 1;
+  for (std::size_t i = 0; i < viewport_rows_ && first_ + i < count; ++i) {
+    const std::size_t index = first_ + i;
+    const Row &row = rows_[index];
+    const float y = rows_top_ + static_cast<float>(i) * line_h;
+    const bool header = row.action < 0;
+    if (index == selected_ && !header)
+      backend.draw_rect(rect.x, y, rect.w, line_h, kCurrentLineBg);
+    const render::Color color =
+        header ? dim_color(chrome.styles)
+               : chrome_color(chrome.styles, "panel", "dashboard", "text",
+                              kLineNoCurFg);
+    backend.draw_text(x, y, row.label, color);
+    if (!row.detail.empty()) {
+      const float w = backend.measure_text(row.detail);
+      backend.draw_text(rect.x + rect.w - w - pad, y, row.detail,
+                        dim_color(chrome.styles));
+    }
+  }
+  if (!footer_.empty())
+    backend.draw_text(x, footer_y, footer_, dim_color(chrome.styles));
+}
+
+} // namespace otter::ui

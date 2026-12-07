@@ -25,6 +25,7 @@
 #include "terminal/terminal_view.h"
 #include "ui/bind_defaults.h"
 #include "ui/editor_view.h"
+#include "ui/dashboard_view.h"
 #include "ui/file_tree_view.h"
 #include "ui/list_view.h"
 #include "ui/metrics.h"
@@ -972,6 +973,19 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     });
     install_filetree_asks(*view);
     view->bind_default_keys(commands_);
+    content = std::move(view);
+  } else if (kind == "dashboard") {
+    // Singleton: the startup shell is one dashboard (like output). The view
+    // is App-wired: rows rebuild through the App and activation calls back
+    // into it, so the panel itself stays dumb presentation.
+    if (focus_manager_.find_by_kind(ui::Widget_kind::dashboard) != nullptr)
+      return false;
+    auto view = std::make_unique<ui::Dashboard_view>(id);
+    view->set_activate([this](const ui::Dashboard_view::Row &row) {
+      dashboard_activate_row(row);
+    });
+    view->bind_default_keys(commands_);
+    dashboard_ = view.get();
     content = std::move(view);
   } else if (kind == "placeholder") {
     content = std::make_unique<ui::Placeholder_view>(id);

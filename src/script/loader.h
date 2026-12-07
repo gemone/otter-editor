@@ -85,6 +85,11 @@ class ScriptLoader {
 public:
   explicit ScriptLoader(ScriptEngine &engine);
 
+  // The user config path (OTTER_CONFIG wins, else config_dir/init.lua).
+  // The dashboard's "open user config" row opens it; empty when no usable
+  // config dir exists.
+  std::string user_config_path() const;
+
   ScriptLoader(const ScriptLoader &) = delete;
   ScriptLoader &operator=(const ScriptLoader &) = delete;
 
@@ -167,9 +172,7 @@ public:
 
 private:
   // -- discovery ---------------------------------------------------------
-  // The user config path (OTTER_CONFIG wins, else config_dir/init.lua)
-  // and the plugins/ directory (config_dir/plugins).
-  std::string user_config_path() const;
+  // The plugins/ directory (config_dir/plugins).
   std::filesystem::path plugins_dir() const;
   // The built-in phase (OTTER_NO_PLUGIN gates it all): modal_vim.lua,
   // then shared.lua (the helper module the modes import), then every

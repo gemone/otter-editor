@@ -1263,6 +1263,9 @@ clear_extra_cursors	edit	Drop every cursor but the primary
 clear_selection	edit	Drop the selection, keep the caret
 copy_selection	clipboard	Copy the selection to the clipboard
 cut_selection	clipboard	Cut the selection to the register
+dashboard_activate	dashboard	Dashboard: run the selected row
+dashboard_next	dashboard	Dashboard: select the next row
+dashboard_prev	dashboard	Dashboard: select the previous row
 delete_char_back	edit	Delete the character before the caret
 delete_char_fwd	edit	Delete the character at the caret
 delete_line	edit	Delete the current line
@@ -10329,4 +10332,67 @@ TEST_CASE("dashboard escape hatches keep the default startup") {
     CHECK_FALSE(app.dashboard_active());
     CHECK(app.panel_layout().children().size() == 2);
   }
+}
+
+TEST_CASE("the dashboard view: rows, selection and command dispatch") {
+  REQUIRE(g_dummy_env);
+  struct Env_restore {
+    ~Env_restore() {
+      otter::test::set_env_var("OTTER_NO_SESSION", "1");
+      otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+    }
+  } env_restore;
+  otter::test::unset_env_var("OTTER_NO_SESSION");
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  App app;
+  app.enter_dashboard(false);
+  REQUIRE(app.dashboard_active());
+  auto *panel = app.focus_manager().find("dashboard");
+  REQUIRE(panel != nullptr);
+  auto *view = panel->content_as<otter::ui::Dashboard_view>();
+  REQUIRE(view != nullptr);
+  // Synthetic rows: headers never take the selection; movement skips them.
+  view->set_rows({
+      {"Workspaces", "", -1, ""},
+      {"ws-a", "2 tabs", 0, "/x/a.json"},
+      {"Recent", "", -1, ""},
+      {"notes.txt", "", 1, "/x/notes.txt"},
+      {"Open user config (init.lua)", "", 2, ""},
+  });
+  CHECK(view->selected() == 1);
+  otter::test::run_command(app, "dashboard_next");
+  CHECK(view->selected() == 3);
+  otter::test::run_command(app, "dashboard_next");
+  CHECK(view->selected() == 4);
+  otter::test::run_command(app, "dashboard_prev");
+  CHECK(view->selected() == 3);
+  // A rebuild (set_rows) parks past the first header again.
+  view->set_rows(view->rows());
+  CHECK(view->selected() == 1);
+}
+
+TEST_CASE("dashboard rows leave for the editor with their action") {
+  REQUIRE(g_dummy_env);
+  struct Env_restore {
+    ~Env_restore() {
+      otter::test::set_env_var("OTTER_NO_SESSION", "1");
+      otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+    }
+  } env_restore;
+  otter::test::unset_env_var("OTTER_NO_SESSION");
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  App app;
+  app.enter_dashboard(false);
+  REQUIRE(app.dashboard_active());
+  auto *panel = app.focus_manager().find("dashboard");
+  REQUIRE(panel != nullptr);
+  auto *view = panel->content_as<otter::ui::Dashboard_view>();
+  REQUIRE(view != nullptr);
+  // The config row: exit to the default startup, editor focused.
+  view->set_rows({{"Open user config (init.lua)", "", 2, ""}});
+  view->list_activate();
+  CHECK_FALSE(app.dashboard_active());
+  REQUIRE(app.panel_layout().children().size() == 2);
+  CHECK(app.panel_layout().children()[0].panel_id() == "files");
+  CHECK(app.focus_manager().focus()->id() == "editor");
 }

@@ -33,6 +33,7 @@ enum class Widget_kind : std::uint8_t {
   filetree,
   output,
   placeholder,
+  dashboard,
   terminal,
 };
 
@@ -49,6 +50,8 @@ inline std::string_view kind_name(Widget_kind kind) {
     return "output";
   case Widget_kind::placeholder:
     return "placeholder";
+  case Widget_kind::dashboard:
+    return "dashboard";
   case Widget_kind::terminal:
     return "terminal";
   }

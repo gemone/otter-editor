@@ -26,6 +26,7 @@
 #include "terminal/terminal_view.h"
 #include "ui/bind_defaults.h"
 #include "ui/editor_view.h"
+#include "ui/dashboard_view.h"
 #include "ui/file_tree_view.h"
 #include "ui/list_view.h"
 #include "ui/metrics.h"
@@ -268,6 +269,17 @@ void App::setup_keymap() {
     return [this, fn] {
       if (auto *panel = focused_file_tree())
         std::invoke(fn, panel);
+    };
+  };
+  // Same shape as gt, for the startup dashboard: the view resolves fresh
+  // through the registry each invocation (a rollback may have recreated
+  // the panel), and the no-dashboard path no-ops.
+  const auto gd = [this](auto fn) -> std::function<void()> {
+    return [this, fn] {
+      if (!dashboard_active_)
+        return;
+      if (ui::Panel *panel = focus_manager_.find("dashboard"))
+        std::invoke(fn, panel->content_as<ui::Dashboard_view>());
     };
   };
   // The redirect states share one registration seam: name/display are the
@@ -588,6 +600,12 @@ void App::setup_keymap() {
   // Category "list": like "panel", execute() must not pull the editor caret
   // for a list move (the keyboard belongs to the sidebar). Every list
   // command resolves the FOCUSED panel and no-ops unless it is the tree.
+  add_command("dashboard_next", "Dashboard: select the next row", "dashboard",
+              gd(&ui::Dashboard_view::list_next));
+  add_command("dashboard_prev", "Dashboard: select the previous row",
+              "dashboard", gd(&ui::Dashboard_view::list_prev));
+  add_command("dashboard_activate", "Dashboard: run the selected row",
+              "dashboard", gd(&ui::Dashboard_view::list_activate));
   add_command("list_next", "Select the next file-tree row", "list",
               gt(&ui::File_tree_view::list_next));
   add_command("list_prev", "Select the previous file-tree row", "list",

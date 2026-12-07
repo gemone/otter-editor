@@ -29,6 +29,14 @@ public:
 
   std::string_view id() const { return id_; }
 
+  // The content, typed on read: a panel-kind command needs its view's own
+  // vocabulary (the file-tree commands resolve their view through
+  // focused_file_tree(); the dashboard commands resolve the same way).
+  // Null when the kind does not match.
+  template <typename T> T *content_as() {
+    return dynamic_cast<T *>(content_.get());
+  }
+
   // Content forwarded: the panel is the slot the widget occupies.
   Widget_kind kind() const;
   void render(render::Backend &backend, const Rect &rect, const Chrome &chrome);

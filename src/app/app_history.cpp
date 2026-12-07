@@ -469,11 +469,101 @@ void App::enter_dashboard(bool argv_file) {
   const auto no_dashboard = platform::env_var("OTTER_NO_DASHBOARD");
   if (no_dashboard && !no_dashboard->empty())
     return;
-  if (!create_panel("dashboard", "placeholder"))
+  if (!create_panel("dashboard", "dashboard"))
     return;
   set_panel_layout(ui::Layout_node::leaf("dashboard", 1.0f));
   static_cast<void>(focus_manager_.set_focus("dashboard"));
   dashboard_active_ = true;
+  rebuild_dashboard_rows();
+}
+
+// The resume list: workspace sessions newest-first, then recency and the
+// fixed rows. Section headers are action<0 rows the view paints dim and
+// never selects; activation routes by action id (see dashboard_activate_row).
+void App::rebuild_dashboard_rows() {
+  if (dashboard_ == nullptr)
+    return;
+  std::vector<ui::Dashboard_view::Row> rows;
+  auto header = [](const char *text) {
+    ui::Dashboard_view::Row row;
+    row.label = text;
+    return row;
+  };
+  rows.push_back(header("Workspaces"));
+  const auto sessions = enumerate_workspace_sessions();
+  const std::uint64_t now = history::now_ms();
+  for (const auto &session : sessions) {
+    ui::Dashboard_view::Row row;
+    row.label = session.root;
+    const std::uint64_t age = now > session.mtime_ms ? now - session.mtime_ms : 0;
+    std::string age_text = "now";
+    if (age >= 86'400'000)
+      age_text = std::to_string(age / 86'400'000) + "d ago";
+    else if (age >= 3'600'000)
+      age_text = std::to_string(age / 3'600'000) + "h ago";
+    else if (age >= 60'000)
+      age_text = std::to_string(age / 60'000) + "m ago";
+    row.detail = std::to_string(session.tab_count) + " tabs, " + age_text;
+    row.action = 0;
+    row.payload = session.path;
+    rows.push_back(std::move(row));
+  }
+  rows.push_back(header("Recent files"));
+  std::size_t shown = 0;
+  for (const auto &item : recent_files().items()) {
+    if (shown >= 6)
+      break;
+    ui::Dashboard_view::Row row;
+    row.label = item.path;
+    row.action = 1;
+    row.payload = item.path;
+    rows.push_back(std::move(row));
+    ++shown;
+  }
+  rows.push_back(header("Configuration"));
+  ui::Dashboard_view::Row config;
+  config.label = "Open user config (init.lua)";
+  config.action = 2;
+  rows.push_back(std::move(config));
+  dashboard_->set_rows(std::move(rows));
+  dashboard_->set_title("Otter", "enter open, up/down move, j/k");
+}
+
+// The row vocabulary: 0 = workspace resume (payload = session file), 1 =
+// recent file, 2 = user config. Header rows never reach here.
+void App::dashboard_activate_row(const ui::Dashboard_view::Row &row) {
+  switch (row.action) {
+  case 0:
+    static_cast<void>(apply_workspace_session(row.payload));
+    return;
+  case 1:
+    exit_dashboard_to_default();
+    static_cast<void>(open_path(row.payload));
+    return;
+  case 2: {
+    exit_dashboard_to_default();
+    std::string config;
+    if (script_ != nullptr && script_->loader() != nullptr)
+      config = script_->loader()->user_config_path();
+    if (config.empty())
+      config = (std::filesystem::path(platform::config_dir()) / "init.lua").string();
+    static_cast<void>(open_path(config));
+    return;
+  }
+  default:
+    return;
+  }
+}
+
+// Leaving the dashboard without a resume: the startup workspace engages
+// with the default layout (a session resume keeps the file's own layout
+// and sets its own notices).
+void App::exit_dashboard_to_default() {
+  if (!dashboard_active_)
+    return;
+  dashboard_active_ = false;
+  set_panel_layout(make_default_panel_layout());
+  static_cast<void>(focus_manager_.set_focus(primary_pane().id));
 }
 
 // The dashboard's in-place resume: any workspace's session file, applied in

@@ -33,6 +33,17 @@ otter.panel.bind("files", {
   ["<mouse-right>"] = "filetree_menu",
 })
 
+-- -- dashboard (the startup screen) ----------------------------------------
+otter.panel.bind("dashboard", {
+  j = "dashboard_next",
+  ["<down>"] = "dashboard_next",
+  k = "dashboard_prev",
+  ["<up>"] = "dashboard_prev",
+  ["<ret>"] = "dashboard_activate",
+  ["<wheel-up>"] = "dashboard_prev",
+  ["<wheel-down>"] = "dashboard_next",
+})
+
 -- -- output (the log view) -------------------------------------------------
 otter.panel.bind("output", {
   j = "output_scroll_down",

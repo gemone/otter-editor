@@ -533,6 +533,16 @@ public:
   // assumption is the caller's job — the dashboard's in-place restore tears
   // down to the same fresh state first. Returns the restored tab count.
   std::size_t apply_session_data(const Session_data &session);
+  // The startup dashboard (the body lives in app_history.cpp): every launch
+  // lands on it instead of auto-restoring a session; resume is explicit.
+  // Skipped when sessions are off, an argv file is given, or
+  // OTTER_NO_DASHBOARD is set (tests). Registers the panel lazily so the
+  // default (no-dashboard) path stays byte-identical.
+  void enter_dashboard(bool argv_file);
+  // True while the startup dashboard owns the window (no workspace
+  // engaged). Gates session saves (M4): a quit flush must not overwrite a
+  // workspace's session file with the dashboard layout.
+  bool dashboard_active() const { return dashboard_active_; }
   // Throttled dirty mark: open/switch/rename/workspace call this; the 1 s
   // flush rides the service tick (cursor-only motion does NOT mark — quit's
   // immediate flush captures the final state anyway).
@@ -2328,6 +2338,8 @@ private:
   // during a session, and "" counts as unset per the platform env
   // contract (so a POSIX-only OTTER_NO_SESSION="" stays enabled).
   bool session_enabled_ = true;
+  // The startup dashboard owns the window (see dashboard_active()).
+  bool dashboard_active_ = false;
   // True inside restore_session's open pass: the restore's opens are not
   // user activity, so note_recent_file must not flood recent.json with
   // them. The per-tab opened hook stays quiet with it (on_session_restored

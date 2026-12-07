@@ -450,6 +450,25 @@ std::size_t App::apply_session_data(const Session_data &session) {
       emit_script_hook(*this, "on_session_restored", tabs_.size()));
   return tabs_.size();
 }
+
+// The startup dashboard: every launch lands here instead of auto-restoring
+// the workspace's session — resume is explicit (pick a workspace from the
+// list). OTTER_NO_DASHBOARD and an argv file give the old startup (default
+// layout, no restore either way); the panel registers lazily so the default
+// path stays byte-identical for the suites.
+void App::enter_dashboard(bool argv_file) {
+  if (!session_enabled_ || argv_file)
+    return;
+  const auto no_dashboard = platform::env_var("OTTER_NO_DASHBOARD");
+  if (no_dashboard && !no_dashboard->empty())
+    return;
+  if (!create_panel("dashboard", "placeholder"))
+    return;
+  set_panel_layout(ui::Layout_node::leaf("dashboard", 1.0f));
+  static_cast<void>(focus_manager_.set_focus("dashboard"));
+  dashboard_active_ = true;
+}
+
 // A named seam rather than a bare flag write at every call site: the
 // per-tab state stage (F5) hooks the same dirty mark, so each site stays
 // one call instead of one inline flag assignment.

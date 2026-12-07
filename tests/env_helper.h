@@ -129,6 +129,10 @@ inline bool headless_app_env(const char *data_dir_name) {
   // the developer's real config dir, and a pre-existing session file must
   // not reshape a suite's expected tab list. session_test opts out.
   set_env_var("OTTER_NO_SESSION", "1");
+  // The startup dashboard is off in tests: suites pin layouts, focus and
+  // editor geometry against the default startup tree. The dashboard suite
+  // opts out of this opt-out.
+  set_env_var("OTTER_NO_DASHBOARD", "1");
   const std::string data_dir = fresh_temp_dir(data_dir_name);
   set_env_var("OTTER_DATA_DIR", data_dir.c_str());
   return true;

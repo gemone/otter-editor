@@ -10279,3 +10279,54 @@ TEST_CASE("the picker bands budget at most a third of the editor area") {
   // Whatever the content caps allow, the produced band stays under half.
   CHECK(static_cast<float>(budget + 1) * h + 10.0f < available * 0.5f);
 }
+
+// The startup dashboard: every launch lands on it instead of auto-restoring
+// the workspace's session (user ruling). headless_app_env sets
+// OTTER_NO_SESSION + OTTER_NO_DASHBOARD for the whole suite, so these cases
+// unset both for themselves — through an RAII guard, because a failed
+// REQUIRE aborts the case and would leak the pins into every later case.
+TEST_CASE("a fresh launch lands on the dashboard") {
+  REQUIRE(g_dummy_env);
+  struct Env_restore {
+    ~Env_restore() {
+      otter::test::set_env_var("OTTER_NO_SESSION", "1");
+      otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+    }
+  } env_restore;
+  otter::test::unset_env_var("OTTER_NO_SESSION");
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  App app;
+  app.enter_dashboard(false);
+  CHECK(app.dashboard_active());
+  // The dashboard owns the window: the root IS the dashboard leaf.
+  CHECK(app.panel_layout().is_leaf());
+  CHECK(app.panel_layout().panel_id() == "dashboard");
+  CHECK(app.focus_manager().focus()->id() == "dashboard");
+}
+
+TEST_CASE("dashboard escape hatches keep the default startup") {
+  REQUIRE(g_dummy_env);
+  struct Env_restore {
+    ~Env_restore() {
+      otter::test::set_env_var("OTTER_NO_SESSION", "1");
+      otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+    }
+  } env_restore;
+  otter::test::unset_env_var("OTTER_NO_SESSION");
+  {
+    // OTTER_NO_DASHBOARD=1 rides in from the suite env: the default
+    // startup stays byte-identical (layout, no dashboard flag).
+    App app;
+    app.enter_dashboard(false);
+    CHECK_FALSE(app.dashboard_active());
+    REQUIRE(app.panel_layout().children().size() == 2);
+    CHECK(app.panel_layout().children()[0].panel_id() == "files");
+  }
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  {
+    App app;
+    app.enter_dashboard(true); // a startup file: straight to the editor
+    CHECK_FALSE(app.dashboard_active());
+    CHECK(app.panel_layout().children().size() == 2);
+  }
+}

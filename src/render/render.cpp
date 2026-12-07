@@ -3,6 +3,7 @@
 #include "log/log.h"
 
 #include <memory>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -70,6 +71,21 @@ public:
   void draw_target(Target &target, float x, float y) override {
     renderer_.draw_texture(static_cast<Sdl_target &>(target).texture_, x, y);
   }
+  std::uint64_t create_image(const std::uint8_t *rgba, int width,
+                             int height) override {
+    auto texture = renderer_.create_image_texture(rgba, width, height);
+    if (!texture)
+      return 0;
+    const std::uint64_t id = next_image_++;
+    images_.emplace(id, std::move(*texture));
+    return id;
+  }
+  void draw_image(std::uint64_t image, float x, float y, float w,
+                  float h) override {
+    const auto it = images_.find(image);
+    if (it != images_.end())
+      renderer_.draw_texture_rect(it->second, sdl::FRect{x, y, w, h});
+  }
   void set_clip(float x, float y, float w, float h) override {
     renderer_.set_clip({x, y, w, h});
   }
@@ -93,6 +109,9 @@ public:
 private:
   sdl::Renderer renderer_;
   std::unique_ptr<TextRenderer> text_renderer_;
+  // Backend::create_image storage: id -> texture, ids die with the backend.
+  std::unordered_map<std::uint64_t, sdl::Texture> images_;
+  std::uint64_t next_image_ = 1;
 };
 
 Result<std::unique_ptr<Backend>>

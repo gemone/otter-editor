@@ -16,6 +16,7 @@
 #include "command/command.h"
 #include "keymap/keymap.h"
 #include "render/render.h"
+#include "render/svg.h"
 #include "ui/widget.h"
 
 namespace otter::ui {
@@ -48,6 +49,9 @@ public:
   set_activate(std::function<void(const Row &)> activate) {
     activate_ = std::move(activate);
   }
+  // The welcome logo (already rasterized; the view uploads it on the first
+  // real-backend render). Empty pixels = the plain title fallback.
+  void set_logo(render::Raster_image image) { logo_ = std::move(image); }
 
   void list_next();
   void list_prev();
@@ -71,6 +75,8 @@ private:
   std::size_t viewport_rows_ = 0;
   keymap::Keymap keymap_;
   std::function<void(const Row &)> activate_;
+  render::Raster_image logo_;
+  std::uint64_t logo_id_ = 0; // backend image id (0 = not uploaded yet)
 };
 
 } // namespace otter::ui

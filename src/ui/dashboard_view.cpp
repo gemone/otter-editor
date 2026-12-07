@@ -23,17 +23,6 @@ render::Color dim_color(const render::StyleTable *styles) {
 
 Dashboard_view::Dashboard_view(std::string id) : id_(std::move(id)) {}
 
-// The welcome banner: a two-line half-block wordmark (the compact modern
-// TUI style), drawn centered above the rows when the panel is tall enough.
-// Both lines are 19 columns. A dim tagline rides one row under it.
-constexpr std::string_view kBanner[] = {
-    "█▀█ ▀▀▀ ▀▀▀ █▀▀ █▀▄",
-    "█▄█ ░█░ ░█░ █▄▄ █▀▀",
-    "#    #   ##     ##   ####   ##### ",
-    "#    #   ##     ##   #      #  #  ",
-    " ####    ##     ##   ###### #   ##",
-};
-constexpr std::size_t kBannerLines = std::size(kBanner);
 constexpr std::string_view kTagline = "the otter editor";
 
 void Dashboard_view::set_title(std::string title, std::string footer) {
@@ -135,21 +124,33 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
   const float pad = 12.0f;
   const float x = rect.x + pad;
   const float footer_y = rect.y + rect.h - line_h - 6.0f;
-  // Tall panels get the centered welcome banner and no title line; a short
-  // one falls back to the compact title so the rows always fit.
-  const bool banner = rect.h >= line_h * (kBannerLines + 8);
+  // The logo (an SVG rasterized through render::rasterize_svg) centers at
+  // the top under the tagline when the panel is tall enough and the
+  // backend has image textures; a short panel or an image-less backend
+  // falls back to the compact title so the rows always fit.
   float top = rect.y + 6.0f;
-  if (banner) {
-    for (const std::string_view line : kBanner) {
-      const float w = backend.measure_text(line);
-      backend.draw_text(rect.x + (rect.w - w) * 0.5f, top, line, kLineNoCurFg);
-      top += line_h;
+  bool drew_logo = false;
+  if (rect.h >= line_h * 10 && !logo_.pixels.empty()) {
+    if (logo_id_ == 0)
+      logo_id_ = backend.create_image(logo_.pixels.data(), logo_.width,
+                                      logo_.height);
+    if (logo_id_ != 0) {
+      const float target_h = std::min(line_h * 7.0f, rect.h * 0.22f);
+      const float target_w =
+          logo_.height > 0
+              ? target_h * static_cast<float>(logo_.width) / logo_.height
+              : target_h;
+      backend.draw_image(logo_id_, rect.x + (rect.w - target_w) * 0.5f, top,
+                         target_w, target_h);
+      top += target_h;
+      const float tag_w = backend.measure_text(kTagline);
+      backend.draw_text(rect.x + (rect.w - tag_w) * 0.5f, top + line_h * 0.25f,
+                        kTagline, dim_color(chrome.styles));
+      top += line_h * 2;
+      drew_logo = true;
     }
-    const float tag_w = backend.measure_text(kTagline);
-    backend.draw_text(rect.x + (rect.w - tag_w) * 0.5f, top + line_h * 0.25f,
-                      kTagline, dim_color(chrome.styles));
-    top += line_h * 2;
-  } else {
+  }
+  if (!drew_logo) {
     backend.draw_text(x, top, title_, kLineNoCurFg);
     top += line_h * 2;
   }

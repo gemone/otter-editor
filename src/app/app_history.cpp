@@ -19,6 +19,7 @@
 #include "platform/mmap.h"
 #include "platform/uri.h"
 #include "render/render.h"
+#include "render/svg.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/script.h"
@@ -475,6 +476,37 @@ void App::enter_dashboard(bool argv_file) {
   static_cast<void>(focus_manager_.set_focus("dashboard"));
   dashboard_active_ = true;
   rebuild_dashboard_rows();
+  load_dashboard_logo();
+}
+
+// The welcome logo: OTTER_RESOURCE_DIR first (the install-root contract),
+// then the executable dir beside the themes. Missing is fine — the view
+// keeps the plain title.
+void App::load_dashboard_logo() {
+  if (dashboard_ == nullptr)
+    return;
+  std::optional<std::filesystem::path> logo;
+  if (const auto root = platform::env_var("OTTER_RESOURCE_DIR");
+      root && !root->empty()) {
+    const std::filesystem::path candidate =
+        std::filesystem::path(*root) / "logo.svg";
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec))
+      logo = candidate;
+  }
+  if (!logo) {
+    if (const auto dir = platform::executable_dir(); !dir.empty()) {
+      const std::filesystem::path candidate = dir / "logo.svg";
+      std::error_code ec;
+      if (std::filesystem::exists(candidate, ec))
+        logo = candidate;
+    }
+  }
+  if (!logo)
+    return;
+  if (const auto text = file::read_all(logo->string()))
+    if (const auto image = render::rasterize_svg(*text, 96.0f))
+      dashboard_->set_logo(*image);
 }
 
 // The resume list: workspace sessions newest-first, then recency and the

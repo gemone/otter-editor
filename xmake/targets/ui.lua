@@ -16,7 +16,7 @@ target("render")
     set_languages("c++23")
     otter_asan_policy()
     add_deps("sdl", "log")
-    add_packages("nlohmann_json")
+    add_packages("nlohmann_json", "nanosvg")
     add_files("$(projectdir)/src/render/*.cpp")
 
 -- LSP client: JSON-RPC, transports, document sync, diagnostics. The public
@@ -53,6 +53,7 @@ target("app")
         script_assets.ship_builtin(target)
         script_assets.ship_types(target)
         import("render_assets", {rootdir = modules}).ship_themes(target)
+        import("render_assets", {rootdir = modules}).ship_logo(target)
     end)
     on_config(function (target)
         -- sol2's compat header includes <lua/lauxlib.h>; the lua package

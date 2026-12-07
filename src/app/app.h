@@ -556,6 +556,9 @@ public:
   // (workspace resume / recent file / user config). exit_dashboard_to_default
   // swaps the default tree back in and re-engages the startup workspace.
   void rebuild_dashboard_rows();
+  // The welcome logo (OTTER_RESOURCE_DIR, then the executable dir): missing
+  // is fine, the view keeps the plain title.
+  void load_dashboard_logo();
   void dashboard_activate_row(const ui::Dashboard_view::Row &row);
   void exit_dashboard_to_default();
   // The discard across EVERY tab (quit_forget's helper, now also the

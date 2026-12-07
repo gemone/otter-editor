@@ -599,6 +599,30 @@ Result<Texture> Renderer::create_target(int width, int height) {
   return Texture(texture, width, height);
 }
 
+Result<Texture> Renderer::create_image_texture(const std::uint8_t *rgba,
+                                                int width, int height) {
+  if (rgba == nullptr || width <= 0 || height <= 0)
+    return std::unexpected(sdl_error(Error_code::window, "bad image size"));
+  SDL_Texture *texture =
+      SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_ABGR8888,
+                        SDL_TEXTUREACCESS_STATIC, width, height);
+  if (texture == nullptr)
+    return std::unexpected(
+        sdl_error(Error_code::window, "SDL_CreateTexture(STATIC)"));
+  if (!SDL_UpdateTexture(texture, nullptr, rgba, width * 4)) {
+    SDL_DestroyTexture(texture);
+    return std::unexpected(
+        sdl_error(Error_code::window, "SDL_UpdateTexture(STATIC)"));
+  }
+  SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+  return Texture(texture, width, height);
+}
+
+void Renderer::draw_texture_rect(const Texture &texture, const FRect &dst) {
+  const SDL_FRect r{dst.x, dst.y, dst.w, dst.h};
+  SDL_RenderTexture(renderer_, texture.texture_, nullptr, &r);
+}
+
 bool Renderer::set_target(Texture *texture) {
   return SDL_SetRenderTarget(renderer_,
                              texture == nullptr ? nullptr : texture->texture_);

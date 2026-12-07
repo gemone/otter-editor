@@ -255,8 +255,15 @@ public:
   // (SDL3's software and GPU backends both support it); bind it to redirect
   // drawing, then draw_texture it back onto the window before present.
   [[nodiscard]] Result<Texture> create_target(int width, int height);
+  // A static texture from straight-alpha RGBA pixels (SDL_PIXELFORMAT_
+  // ABGR8888 byte order): the raster-image path behind Backend::draw_image.
+  [[nodiscard]] Result<Texture>
+  create_image_texture(const std::uint8_t *rgba, int width, int height);
   bool set_target(Texture *texture); // nullptr restores the window
   void draw_texture(const Texture &texture, float x, float y);
+  // The same blit into an explicit destination rect (aspect already decided
+  // by the caller).
+  void draw_texture_rect(const Texture &texture, const FRect &dst);
   // The window's render output size (differs from the client size on HiDPI).
   [[nodiscard]] std::pair<int, int> output_size() const;
 

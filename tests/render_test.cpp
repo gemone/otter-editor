@@ -7,6 +7,7 @@
 #include "platform/config.h"
 #include "render/markdown.h"
 #include "render/segment.h"
+#include "render/svg.h"
 #include "render/style.h"
 #include "render/theme.h"
 #include "ui/metrics.h"
@@ -500,4 +501,28 @@ TEST_CASE("text_fit: horizontal scroll window keeps the caret visible") {
                           "b";
   CHECK(otter::ui::text_fit::scroll_window_start(cjk, 5, 7.0f, 3.0f, measure) ==
         1);
+}
+
+// The dashboard's logo seam: a known shape rasterizes to the expected
+// size and colour; garbage and empty input refuse.
+TEST_CASE("rasterize_svg draws a known shape") {
+  const std::string svg =
+      R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">)"
+      R"(<rect width="10" height="10" fill="#ff0000"/></svg>)";
+  const auto image = otter::render::rasterize_svg(svg, 20.0f);
+  REQUIRE(image.has_value());
+  CHECK(image->width == 20);
+  CHECK(image->height == 20);
+  REQUIRE(image->pixels.size() == 20 * 20 * 4);
+  // The centre pixel is the fill colour (the edges antialias).
+  const std::size_t at = (10 * 20 + 10) * 4;
+  CHECK(image->pixels[at] == 255);
+  CHECK(image->pixels[at + 1] == 0);
+  CHECK(image->pixels[at + 2] == 0);
+  CHECK(image->pixels[at + 3] == 255);
+}
+
+TEST_CASE("rasterize_svg refuses garbage and empty input") {
+  CHECK_FALSE(otter::render::rasterize_svg("not svg", 20.0f).has_value());
+  CHECK_FALSE(otter::render::rasterize_svg("", 20.0f).has_value());
 }

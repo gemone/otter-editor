@@ -8,6 +8,7 @@ includes("packages/ttf_unifont_upper.lua")
 -- (xmake/packages/grammar_manifest.lua; per-language package files carry
 -- url + hash)
 includes("packages/librio.lua")
+includes("packages/nanosvg.lua")
 includes("packages/grammar_manifest.lua")
 includes("packages/tree_sitter_c.lua")
 includes("packages/tree_sitter_cpp.lua")
@@ -22,7 +23,8 @@ add_requires("libsdl3", "libsdl3_ttf", "ttf-jetbrains-mono 2.304",
              "ttf-unifont 16.0.04", "ttf-unifont-upper 16.0.04",
              "doctest 2.5.3", "tree-sitter v0.26.13",
              "lua 5.4.7", "sol2 v3.5.0", "blake3 1.8.7",
-             "nlohmann_json 3.11.3", "librio 0.5.32")
+             "nlohmann_json 3.11.3", "librio 0.5.32",
+             "nanosvg 239e102ec2c691f2902e20ace2ed36ee4a35cfe6")
 -- PCRE2 for regex search: system pkg-config on Unix, the xmake recipe on
 -- Windows (there is no system pcre2 there).
 if is_plat("windows") then

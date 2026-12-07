@@ -99,6 +99,18 @@ public:
   virtual void draw_target(Target & /*target*/, float /*x*/, float /*y*/) {}
   // Clip subsequent drawing to this window-space rect (empty disables).
   virtual void set_clip(float /*x*/, float /*y*/, float /*w*/, float /*h*/) {}
+
+  // Raster-image support (the dashboard's logo). A backend without image
+  // textures returns 0 from create_image and draw_image stays a no-op, so
+  // every test fake keeps compiling and drawing unchanged. `rgba` is
+  // straight alpha, row-major, top-left origin; the id is opaque and dies
+  // with the backend.
+  [[nodiscard]] virtual std::uint64_t
+  create_image(const std::uint8_t * /*rgba*/, int /*width*/, int /*height*/) {
+    return 0;
+  }
+  virtual void draw_image(std::uint64_t /*image*/, float /*x*/, float /*y*/,
+                          float /*width*/, float /*height*/) {}
   virtual void clear_clip() {}
   // The drawable output size; on HiDPI it differs from the client size.
   [[nodiscard]] virtual std::pair<int, int> output_size() const { return {0, 0}; }

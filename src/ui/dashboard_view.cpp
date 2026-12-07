@@ -23,6 +23,18 @@ render::Color dim_color(const render::StyleTable *styles) {
 
 Dashboard_view::Dashboard_view(std::string id) : id_(std::move(id)) {}
 
+// The welcome banner (lazyvim-style): a fixed 5-line block wordmark, drawn
+// centered above the rows when the panel is tall enough. Every line is
+// exactly 27 columns - the rows band starts below the deepest one.
+constexpr std::string_view kBanner[] = {
+    " ####   ###### ###### ##### ",
+    "#    #     ##   #      #    #",
+    "#    #     ##   ####   ##### ",
+    "#    #     ##   #      #  #  ",
+    " ####    ###### ###### #   ##",
+};
+constexpr std::size_t kBannerLines = std::size(kBanner);
+
 void Dashboard_view::set_title(std::string title, std::string footer) {
   title_ = std::move(title);
   footer_ = std::move(footer);
@@ -122,9 +134,22 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
   const float pad = 12.0f;
   const float x = rect.x + pad;
   const float footer_y = rect.y + rect.h - line_h - 6.0f;
-  // Title line, then the rows band; the footer reserves the last row.
-  backend.draw_text(x, rect.y + 6.0f, title_, kLineNoCurFg);
-  rows_top_ = rect.y + line_h * 2;
+  // Tall panels get the centered welcome banner and no title line; a short
+  // one falls back to the compact title so the rows always fit.
+  const bool banner = rect.h >= line_h * (kBannerLines + 7);
+  float top = rect.y + 6.0f;
+  if (banner) {
+    for (const std::string_view line : kBanner) {
+      const float w = backend.measure_text(line);
+      backend.draw_text(rect.x + (rect.w - w) * 0.5f, top, line, kLineNoCurFg);
+      top += line_h;
+    }
+    top += line_h * 0.5f;
+  } else {
+    backend.draw_text(x, top, title_, kLineNoCurFg);
+    top += line_h * 2;
+  }
+  rows_top_ = top;
   line_h_ = line_h;
   viewport_rows_ = footer_y > rows_top_
                        ? static_cast<std::size_t>((footer_y - rows_top_) / line_h)

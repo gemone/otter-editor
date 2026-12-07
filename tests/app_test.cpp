@@ -10396,3 +10396,28 @@ TEST_CASE("dashboard rows leave for the editor with their action") {
   CHECK(app.panel_layout().children()[0].panel_id() == "files");
   CHECK(app.focus_manager().focus()->id() == "editor");
 }
+
+TEST_CASE("the open-folder row hands over to the directory picker") {
+  REQUIRE(g_dummy_env);
+  struct Env_restore {
+    ~Env_restore() {
+      otter::test::set_env_var("OTTER_NO_SESSION", "1");
+      otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+    }
+  } env_restore;
+  otter::test::unset_env_var("OTTER_NO_SESSION");
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  App app;
+  app.enter_dashboard(false);
+  REQUIRE(app.dashboard_active());
+  auto *panel = app.focus_manager().find("dashboard");
+  REQUIRE(panel != nullptr);
+  auto *view = panel->content_as<otter::ui::Dashboard_view>();
+  REQUIRE(view != nullptr);
+  view->set_rows({{"Open folder...", "", 3, ""}});
+  view->list_activate();
+  // The dashboard exits and the workspace chooser flow takes over.
+  CHECK_FALSE(app.dashboard_active());
+  REQUIRE(app.panel_layout().children().size() == 2);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+}

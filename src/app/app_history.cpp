@@ -503,7 +503,8 @@ void App::rebuild_dashboard_rows() {
       age_text = std::to_string(age / 3'600'000) + "h ago";
     else if (age >= 60'000)
       age_text = std::to_string(age / 60'000) + "m ago";
-    row.detail = std::to_string(session.tab_count) + " tabs, " + age_text;
+    row.detail = std::to_string(session.tab_count) +
+                 (session.tab_count == 1 ? " tab, " : " tabs, ") + age_text;
     row.action = 0;
     row.payload = session.path;
     rows.push_back(std::move(row));
@@ -525,6 +526,10 @@ void App::rebuild_dashboard_rows() {
   config.label = "Open user config (init.lua)";
   config.action = 2;
   rows.push_back(std::move(config));
+  ui::Dashboard_view::Row folder;
+  folder.label = "Open folder... (pick any directory as the workspace)";
+  folder.action = 3;
+  rows.push_back(std::move(folder));
   dashboard_->set_rows(std::move(rows));
   dashboard_->set_title("Otter", "enter open, up/down move, j/k");
 }
@@ -550,6 +555,12 @@ void App::dashboard_activate_row(const ui::Dashboard_view::Row &row) {
     static_cast<void>(open_path(config));
     return;
   }
+  case 3:
+    // The directory picker is the existing C-x C-p browser flow: leave the
+    // dashboard for the default startup, then hand control to the browser.
+    exit_dashboard_to_default();
+    workspace_switch();
+    return;
   default:
     return;
   }

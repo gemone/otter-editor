@@ -1,16 +1,24 @@
 #include "app/session.h"
 
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 
 #include <nlohmann/json.hpp>
 
 #include "core/json_reader.h"
+#include "log/log.h"
 #include "history/paths.h"
 #include "platform/config.h"
 
 namespace otter::app {
 
 namespace {
+
+const otter::log::Logger log_ = {};
 
 nlohmann::json tab_json(const Session_tab &entry) {
   nlohmann::json row;
@@ -179,4 +187,57 @@ std::optional<Session_data> parse_session(std::string_view bytes) {
   return data;
 }
 
+// The dashboard's resume list: every readable v3 session file, newest
+// first. Pure unit: the App layer decides what a picked entry means.
+std::vector<Workspace_session_entry> enumerate_workspace_sessions() {
+  std::vector<Workspace_session_entry> out;
+  std::error_code ec;
+  const std::filesystem::path dir =
+      std::filesystem::path(platform::config_dir()) / "workspaces";
+  if (!std::filesystem::is_directory(dir, ec))
+    return out;
+  for (std::filesystem::directory_iterator it(dir, ec), end; it != end;
+       it.increment(ec)) {
+    if (ec)
+      break;
+    const std::filesystem::path path = it->path();
+    if (path.extension() != ".json")
+      continue;
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+      continue;
+    std::string bytes((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+    const auto data = parse_session(bytes);
+    if (!data || data->version != 3 || data->workspace_root.empty()) {
+      log_.warning("session: enumerate skips {}",
+                   path.filename().string());
+      continue;
+    }
+    const auto ftime = std::filesystem::last_write_time(path, ec);
+    if (ec)
+      continue;
+    Workspace_session_entry entry;
+    entry.path = path.string();
+    entry.root = data->workspace_root;
+    for (const Session_pane &pane : data->panes)
+      entry.tab_count += pane.tabs.size();
+    entry.mtime_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::clock_cast<std::chrono::system_clock>(ftime)
+                .time_since_epoch())
+            .count());
+    out.push_back(std::move(entry));
+  }
+  std::stable_sort(out.begin(), out.end(),
+                   [](const Workspace_session_entry &a,
+                      const Workspace_session_entry &b) {
+                     if (a.mtime_ms != b.mtime_ms)
+                       return a.mtime_ms > b.mtime_ms;
+                     return a.path < b.path;
+                   });
+  return out;
+}
+
 } // namespace otter::app
+

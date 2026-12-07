@@ -11,6 +11,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -223,6 +225,76 @@ TEST_CASE("layout weights survive the session round trip") {
     CHECK(data->layout.children[0].weight == 1.0f);
     CHECK(data->layout.children[1].weight == 4.0f);
   }
+}
+
+TEST_CASE("enumerate_workspace_sessions lists v3 files newest-first") {
+  REQUIRE(g_env);
+  // Enumeration reads the CONFIG dir, which the suite shares: re-pin a
+  // fresh config for exactly this case, then restore the suite's pin.
+  const char *suite_config = std::getenv("OTTER_CONFIG_DIR");
+  const std::string config = otter::test::fresh_temp_dir("otter_enum_config");
+  otter::test::set_env_var("OTTER_CONFIG_DIR", config.c_str());
+
+  // No workspaces dir yet: empty result, not an error.
+  CHECK(otter::app::enumerate_workspace_sessions().empty());
+
+  const auto make_dir = [](const char *name) {
+    const std::string dir = otter::test::fresh_temp_dir(name);
+    std::filesystem::create_directories(dir);
+    return dir;
+  };
+  const std::string root_old = make_dir("otter_enum_root_old");
+  const std::string root_new = make_dir("otter_enum_root_new");
+
+  const auto write_fixture = [](const std::string &root,
+                                std::vector<std::size_t> tabs_per_pane,
+                                int age_hours) {
+    otter::app::Session_data data;
+    data.workspace_root = root;
+    for (const std::size_t count : tabs_per_pane) {
+      otter::app::Session_pane pane;
+      pane.id = "editor";
+      pane.tabs.assign(count, otter::app::Session_tab{});
+      data.panes.push_back(std::move(pane));
+    }
+    const std::string file = otter::app::session_file_for_root(root);
+    std::filesystem::create_directories(
+        std::filesystem::path(file).parent_path());
+    {
+      std::ofstream out(file, std::ios::binary | std::ios::trunc);
+      out << otter::app::serialize_session(data);
+    }
+    const auto stamp = std::filesystem::file_time_type::clock::now() -
+                       std::chrono::hours(age_hours);
+    std::filesystem::last_write_time(std::filesystem::path(file), stamp);
+  };
+  write_fixture(root_old, {2}, 24);   // a day old, 2 tabs
+  write_fixture(root_new, {1, 3}, 0); // now, 2 panes -> 4 tabs
+
+  const auto entries = otter::app::enumerate_workspace_sessions();
+  REQUIRE(entries.size() == 2);
+  CHECK(entries[0].root == root_new);
+  CHECK(entries[0].tab_count == 4);
+  CHECK(entries[1].root == root_old);
+  CHECK(entries[1].tab_count == 2);
+  CHECK(entries[0].mtime_ms >= entries[1].mtime_ms);
+  CHECK_FALSE(entries[0].path.empty());
+
+  // Corrupt bytes and a non-v3 file are skipped, not fatal.
+  const std::string root_bad = make_dir("otter_enum_unit");
+  {
+    std::ofstream out(otter::app::session_file_for_root(root_bad),
+                      std::ios::binary | std::ios::trunc);
+    out << "not json {{{";
+  }
+  {
+    std::ofstream out(otter::app::session_file_for_root(root_bad),
+                      std::ios::binary | std::ios::trunc);
+    out << "{\"version\": 1, \"workspace_root\": \"x\", \"tabs\": []}";
+  }
+  CHECK(otter::app::enumerate_workspace_sessions().size() == 2);
+
+  otter::test::set_env_var("OTTER_CONFIG_DIR", suite_config);
 }
 
 TEST_CASE("the emitted active-tab index survives untitled tabs left of the "

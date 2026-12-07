@@ -109,4 +109,19 @@ std::string serialize_session(const Session_data &data);
 // session.
 std::optional<Session_data> parse_session(std::string_view bytes);
 
+// One saved workspace, for the dashboard's resume list: the session file's
+// path, the workspace root it was saved for, the open-tab count across all
+// panes, and the file's mtime in ms since the epoch (the recency key).
+struct Workspace_session_entry {
+  std::string path, root;
+  std::size_t tab_count = 0;
+  std::uint64_t mtime_ms = 0;
+};
+
+// Every readable v3 session file under config_dir()/workspaces/, newest
+// first (mtime ties break by path). Unparsable files, non-v3 files and
+// files with an empty workspace_root are skipped with a log line. No App,
+// no editor: the same pure unit surface as the rest of this header.
+std::vector<Workspace_session_entry> enumerate_workspace_sessions();
+
 } // namespace otter::app

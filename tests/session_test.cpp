@@ -297,6 +297,41 @@ TEST_CASE("enumerate_workspace_sessions lists v3 files newest-first") {
   otter::test::set_env_var("OTTER_CONFIG_DIR", suite_config);
 }
 
+TEST_CASE("an invalid layout tree falls back to the default layout") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_badtree_root");
+  const std::string a = write_in(root, "a.txt", "alpha\n");
+  std::string file;
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.load_file(a));
+    REQUIRE(app.save_session());
+    file = app.session_file_path();
+  }
+  // Rename the files leaf to an unknown panel: the validator fails and
+  // apply must reset to the DEFAULT tree. On the dashboard the current
+  // tree is the dashboard leaf — keeping the current tree (the old
+  // behavior) would strand it there forever.
+  {
+    std::string bytes = read_file(file);
+    const std::size_t at = bytes.find("\"files\"");
+    REQUIRE(at != std::string::npos);
+    bytes.replace(at, 7, "\"ghost\"");
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out << bytes;
+  }
+  App app;
+  otter::test::hide_files_panel(app);
+  app.restore_session();
+  CHECK(app.tab_count() == 1);
+  CHECK(app.session_path() == a);
+  // The default tree came back: files | column, weights intact.
+  REQUIRE(app.panel_layout().children().size() == 2);
+  CHECK(app.panel_layout().children()[0].panel_id() == "files");
+  CHECK(app.panel_layout().children()[1].weight() == 4.0f);
+}
+
 TEST_CASE("the emitted active-tab index survives untitled tabs left of the "
           "active one") {
   REQUIRE(g_env);

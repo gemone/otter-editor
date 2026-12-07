@@ -230,6 +230,17 @@ std::size_t App::restore_session() {
                  "); starting fresh");
     return 0;
   }
+  return apply_session_data(*data);
+}
+
+// The apply half of restore: assumes the FRESH constructor state (one
+// primary pane with its seed tab, no extra panes) and applies the session's
+// panes, layout, tabs and per-tab state. Shared by the startup restore and
+// the dashboard's in-place workspace restore, which tears the live state
+// down to that same fresh state first. The invalid-layout fallback resets
+// to the default tree rather than keeping the current one: on the dashboard
+// the current tree is the dashboard leaf, and a bad file must not strand it.
+std::size_t App::apply_session_data(const Session_data &session) {
   restoring_session_ = true;
 
   // ---- resolve (once): which saved pane lands on which live pane ----
@@ -237,7 +248,7 @@ std::size_t App::restore_session() {
   std::unordered_map<std::string, Editor_pane *> pane_by_id;
   pane_by_id[primary_pane().id] = &primary_pane();
   std::unordered_set<std::string> placeable{primary_pane().id};
-  for (const Session_pane &saved : data->panes)
+  for (const Session_pane &saved : session.panes)
     if (!saved.id.empty() && saved.id.rfind("editor-", 0) == 0)
       placeable.insert(saved.id);
   const std::function<bool(const Session_layout &)> valid_layout =
@@ -256,13 +267,13 @@ std::size_t App::restore_session() {
             return false;
         return true;
       };
-  const bool layout_ok = valid_layout(data->layout);
+  const bool layout_ok = valid_layout(session.layout);
 
   // Recreate the extra editor panes (slots from the free list; at startup
   // it is empty, so the ids are the fresh sequential ones).
   std::uint32_t max_serial = 1;
   if (layout_ok) {
-    for (const Session_pane &saved : data->panes) {
+    for (const Session_pane &saved : session.panes) {
       if (saved.id.empty() || pane_by_id.count(saved.id) != 0)
         continue;
       if (saved.id.rfind("editor-", 0) != 0)
@@ -298,10 +309,16 @@ std::size_t App::restore_session() {
           out.set_weight(node.weight);
           return out;
         };
-    panel_layout_ = convert(data->layout);
-    layout_dirty_ = true;
-    recompute_layout_rects();
+    panel_layout_ = convert(session.layout);
+  } else {
+    // A bad tree must not strand the current one (on the dashboard the
+    // current tree is the dashboard leaf): fall back to the default
+    // layout. At startup the current tree IS the default, so the fallback
+    // is identical there — behavior-preserving for the startup path.
+    panel_layout_ = make_default_panel_layout();
   }
+  layout_dirty_ = true;
+  recompute_layout_rects();
 
   struct Resolved {
     Editor_pane *pane;
@@ -309,7 +326,7 @@ std::size_t App::restore_session() {
   };
   std::vector<Resolved> resolved;
   std::unordered_set<std::string> seen;
-  for (const Session_pane &saved : data->panes) {
+  for (const Session_pane &saved : session.panes) {
     if (saved.id.empty() || !seen.insert(saved.id).second)
       continue; // duplicate id in the file: the first row wins
     const auto found = pane_by_id.find(saved.id);
@@ -417,7 +434,7 @@ std::size_t App::restore_session() {
   for (const auto &tab : tabs_)
     tab->restored_placeholder = false;
   Editor_pane *focus = nullptr;
-  if (auto it = pane_by_id.find(data->focused_pane); it != pane_by_id.end())
+  if (auto it = pane_by_id.find(session.focused_pane); it != pane_by_id.end())
     focus = it->second;
   if (focus == nullptr)
     focus = &primary_pane();

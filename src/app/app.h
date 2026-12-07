@@ -81,6 +81,10 @@ class ScriptEngine;
 struct Tabbar_material;
 } // namespace otter::script
 
+namespace otter::app {
+struct Session_data;
+} // namespace otter::app
+
 namespace otter::ui {
 class Editor_view;
 class File_tree_view;
@@ -525,6 +529,10 @@ public:
   // produced a tab): otter.session.restore reports `restored > 0`, and
   // "true when it ran" would be false on every early return.
   std::size_t restore_session();
+  // The apply half of restore_session (see app_history.cpp): the fresh-state
+  // assumption is the caller's job — the dashboard's in-place restore tears
+  // down to the same fresh state first. Returns the restored tab count.
+  std::size_t apply_session_data(const Session_data &session);
   // Throttled dirty mark: open/switch/rename/workspace call this; the 1 s
   // flush rides the service tick (cursor-only motion does NOT mark — quit's
   // immediate flush captures the final state anyway).

@@ -23,17 +23,18 @@ render::Color dim_color(const render::StyleTable *styles) {
 
 Dashboard_view::Dashboard_view(std::string id) : id_(std::move(id)) {}
 
-// The welcome banner (lazyvim-style): a fixed 5-line block wordmark, drawn
-// centered above the rows when the panel is tall enough. Every line is
-// exactly 27 columns - the rows band starts below the deepest one.
+// The welcome banner: a two-line half-block wordmark (the compact modern
+// TUI style), drawn centered above the rows when the panel is tall enough.
+// Both lines are 19 columns. A dim tagline rides one row under it.
 constexpr std::string_view kBanner[] = {
-    " ####  ###### ###### ###### ##### ",
-    "#    #   ##     ##   #      #    #",
+    "█▀█ ▀▀▀ ▀▀▀ █▀▀ █▀▄",
+    "█▄█ ░█░ ░█░ █▄▄ █▀▀",
     "#    #   ##     ##   ####   ##### ",
     "#    #   ##     ##   #      #  #  ",
     " ####    ##     ##   ###### #   ##",
 };
 constexpr std::size_t kBannerLines = std::size(kBanner);
+constexpr std::string_view kTagline = "the otter editor";
 
 void Dashboard_view::set_title(std::string title, std::string footer) {
   title_ = std::move(title);
@@ -136,7 +137,7 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
   const float footer_y = rect.y + rect.h - line_h - 6.0f;
   // Tall panels get the centered welcome banner and no title line; a short
   // one falls back to the compact title so the rows always fit.
-  const bool banner = rect.h >= line_h * (kBannerLines + 7);
+  const bool banner = rect.h >= line_h * (kBannerLines + 8);
   float top = rect.y + 6.0f;
   if (banner) {
     for (const std::string_view line : kBanner) {
@@ -144,7 +145,10 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
       backend.draw_text(rect.x + (rect.w - w) * 0.5f, top, line, kLineNoCurFg);
       top += line_h;
     }
-    top += line_h * 0.5f;
+    const float tag_w = backend.measure_text(kTagline);
+    backend.draw_text(rect.x + (rect.w - tag_w) * 0.5f, top + line_h * 0.25f,
+                      kTagline, dim_color(chrome.styles));
+    top += line_h * 2;
   } else {
     backend.draw_text(x, top, title_, kLineNoCurFg);
     top += line_h * 2;

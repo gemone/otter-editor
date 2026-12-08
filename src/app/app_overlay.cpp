@@ -1429,9 +1429,9 @@ void App::draw_popup(float line_h) {
                        popup.markdown[i]);
   // Action window: optional "↑ more", the visible action rows (numbered by
   // their ABSOLUTE slot), optional "↓ more", then the hint. The selected row
-  // mirrors the mx-panel style (kCurrentLineBg across the card's inner
-  // width). It sits between the body and the hint so a long body is clipped,
-  // never the choices.
+  // mirrors the mx-panel style (the themed overlay selection across the
+  // card's inner width). It sits between the body and the hint so a long
+  // body is clipped, never the choices.
   const std::size_t selected = selected_action(popup);
   float row_y = body_y + static_cast<float>(shown_body) * line_h + 2.0f;
   std::size_t row = 0;
@@ -1445,7 +1445,7 @@ void App::draw_popup(float line_h) {
     const bool is_selected = window.scroll + i == selected;
     if (is_selected)
       backend_->draw_rect(panel_x + 1.0f, row_y, panel_w - 2.0f, line_h,
-                          kCurrentLineBg);
+                          overlay_chrome("selection", kCurrentLineBg));
     backend_->draw_text(text_x, row_y,
                         fit_status_text(*backend_, window.rows[row++], text_w),
                         is_selected ? overlay_chrome("text.selected",
@@ -1511,7 +1511,7 @@ void App::draw_mx_panel(float line_h) {
       continue;
     if (i == mx_panel_.selected)
       backend_->draw_rect(panel_x + 1.0f, y, panel_w - 2.0f, line_h,
-                          kCurrentLineBg);
+                          overlay_chrome("selection", kCurrentLineBg));
     const float name_room = panel_w - 2.0f * kOverlayPad - 16.0f;
     const std::string name = fit_status_text(*backend_, cmd->name, name_room);
     const float name_w = backend_->measure_text(name);

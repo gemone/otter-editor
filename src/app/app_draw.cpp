@@ -781,8 +781,11 @@ void App::draw() {
   // it replace them without a second row. A modal popup does NOT live here:
   // it owns its own card (draw_popup).
   if (prompt_) {
+    // The command line replaces the status segments, so it paints on the
+    // status row's own themed background — not the legacy gray constant.
     backend_->draw_rect(0.0f, layout_.status_top, window_width, kStatusHeight,
-                        kPanelBg);
+                        ui::resolve_color(&applied_theme_.styles,
+                                          "status.background", kPanelBg));
     draw_edit_line(kMargin, status_y, line_h, prompt_->title, prompt_->line.buffer,
                    prompt_->line.caret);
     // The command line paints over the toast lane: the toast is not on

@@ -8,9 +8,11 @@
 #include "platform/file_lock.h"
 #include "platform/file_stat.h"
 #include "platform/file_stat_cache.h"
+#include "platform/io_executor.h"
 #include "platform/path.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -440,8 +442,7 @@ TEST_CASE("invalidate_prefix drops every key beneath it") {
   CHECK(cache.entry_count() == 0);
 }
 
-TEST_CASE("the LRU bound evicts the oldest entry") {
-  const std::filesystem::path dir = make_dir("otter_cache_lru");
+TEST_CASE("the LRU bound evicts the oldest entry") {  const std::filesystem::path dir = make_dir("otter_cache_lru");
   const std::filesystem::path first = dir / "first.txt";
   const std::filesystem::path second = dir / "second.txt";
   const std::filesystem::path third = dir / "third.txt";
@@ -459,4 +460,50 @@ TEST_CASE("the LRU bound evicts the oldest entry") {
   const auto reloaded = cache.get(first);
   REQUIRE(reloaded.has_value());
   CHECK(reloaded->size == 12); // a fresh stat, not the evicted entry
+}
+
+TEST_CASE("the I/O pool runs a task and fulfils its future") {
+  auto &pool = otter::platform::Io_executor::instance();
+  auto future = pool.submit([] { return 42; });
+  CHECK(future.get() == 42);
+}
+
+TEST_CASE("a submitted callback waits for the main-thread tick") {
+  auto &pool = otter::platform::Io_executor::instance();
+  std::atomic<bool> work_done = false;
+  std::atomic<bool> callback_ran = false;
+  pool.submit_with_callback([&work_done] { work_done = true; },
+                            [&callback_ran] { callback_ran = true; });
+  pool.wait_all();
+  CHECK(work_done.load());
+  CHECK_FALSE(callback_ran.load()); // the pool never runs it
+  pool.tick();
+  CHECK(callback_ran.load());
+}
+
+TEST_CASE("wait_all blocks until every task finished") {
+  auto &pool = otter::platform::Io_executor::instance();
+  std::atomic<int> finished = 0;
+  for (int index = 0; index < 8; ++index) {
+    pool.submit([&finished] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      ++finished;
+    });
+  }
+  pool.wait_all();
+  CHECK(finished.load() == 8);
+  CHECK(pool.queued() == 0);
+}
+
+TEST_CASE("a callback may submit more work without deadlocking") {
+  auto &pool = otter::platform::Io_executor::instance();
+  std::atomic<bool> follow_up = false;
+  pool.submit_with_callback([] {},
+                            [&pool, &follow_up] {
+                              pool.submit([&follow_up] { follow_up = true; });
+                            });
+  pool.wait_all();
+  pool.tick(); // runs the callback, which submits the follow-up
+  pool.wait_all();
+  CHECK(follow_up.load());
 }

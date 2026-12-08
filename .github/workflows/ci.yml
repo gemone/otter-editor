@@ -71,6 +71,7 @@ jobs:
           echo "::group::doctest detail"
           ./build/*/*/release/test_app --duration=true 2>&1 | tail -120 || true
           ./build/*/*/release/test_history --duration=true 2>&1 | tail -80 || true
+          ./build/*/*/release/test_render --duration=true 2>&1 | tail -80 || true
           echo "::endgroup::"
           exit 1
       - name: Test detail (pwsh)
@@ -138,6 +139,7 @@ jobs:
             echo "::group::doctest detail"
             ./build-asan/*/*/release/test_app --duration=true 2>&1 | tail -120 || true
             ./build-asan/*/*/release/test_history --duration=true 2>&1 | tail -80 || true
+            ./build-asan/*/*/release/test_render --duration=true 2>&1 | tail -80 || true
             echo "::endgroup::"
             false
           }

@@ -12,6 +12,7 @@
 #include "git/merge.h"
 #include "git/patch.h"
 #include "git/presentation.h"
+#include "git/refs.h"
 #include "git/status.h"
 #include "platform/config.h"
 
@@ -21,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -3434,4 +3436,849 @@ TEST_CASE("merge M12 a revert conflict lists its file") {
   REQUIRE(snapshot.state->conflicts.size() == 1);
   CHECK(snapshot.state->conflicts[0].path == "a.txt");
   git_ok(root, {"revert", "--abort"});
+}
+
+namespace {
+
+using otter::git::Branch_entry;
+using otter::git::Git_request;
+using otter::git::Git_slot;
+using otter::git::Remote_entry;
+using otter::git::Stash_entry;
+using otter::git::Tag_entry;
+
+// One branch record exactly as the format emits it: four NUL-separated
+// fields and a newline. An empty upstream leaves a NUL before the newline.
+std::string branch_record(std::string_view refname, std::string_view short_name,
+                          std::string_view head, std::string_view upstream) {
+  std::string out;
+  out.append(refname);
+  out.push_back('\0');
+  out.append(short_name);
+  out.push_back('\0');
+  out.append(head);
+  out.push_back('\0');
+  out.append(upstream);
+  out.push_back('\n');
+  return out;
+}
+
+std::string remote_line(std::string_view name, std::string_view url,
+                        std::string_view role) {
+  std::string out;
+  out.append(name);
+  out.push_back('\t');
+  out.append(url);
+  out.append(" (");
+  out.append(role);
+  out.append(")\n");
+  return out;
+}
+
+std::string stash_record(std::string_view ref, std::string_view message,
+                         std::string_view date) {
+  std::string out;
+  out.append(ref);
+  out.push_back('\0');
+  out.append(message);
+  out.push_back('\0');
+  out.append(date);
+  out.push_back('\0');
+  return out;
+}
+
+std::string tag_record(std::string_view name, std::string_view short_oid) {
+  std::string out;
+  out.append(name);
+  out.push_back('\0');
+  out.append(short_oid);
+  out.push_back('\n');
+  return out;
+}
+
+std::string read_text(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in),
+                     std::istreambuf_iterator<char>());
+}
+
+std::string current_branch(const std::filesystem::path &root) {
+  const auto result = otter::git::run(root, {"symbolic-ref", "--short", "HEAD"},
+                                      otter::git::k_status_timeout);
+  return result.ok() ? chomp(result.out) : std::string{};
+}
+
+// The symbolic ref names the branch git created, so the tests never assume
+// "master" or "main".
+std::string default_branch(const std::filesystem::path &root) {
+  const auto result = otter::git::run(root, {"symbolic-ref", "--short", "HEAD"},
+                                      otter::git::k_status_timeout);
+  REQUIRE(result.ok());
+  return chomp(result.out);
+}
+
+// A network-free remote: update-ref creates the remote-tracking ref a fetch
+// would have written, and set-upstream links the local branch to it.
+void add_fake_remote(const std::filesystem::path &root,
+                     const std::string &name = "origin") {
+  const std::string base = default_branch(root);
+  git_ok(root, {"remote", "add", name, "https://example.com/" + name + ".git"});
+  git_ok(root, {"update-ref", "refs/remotes/" + name + "/" + base, "HEAD"});
+  git_ok(root, {"branch", "--set-upstream-to=" + name + "/" + base, base});
+}
+
+std::filesystem::path make_commit_repo(const std::string &name,
+                                       std::string_view content = "base\n") {
+  const auto root = make_repo(name);
+  write_file(root / "a.txt", content);
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "base", 0);
+  return root;
+}
+
+const Branch_entry *find_branch(const std::vector<Branch_entry> &branches,
+                                std::string_view short_name) {
+  for (const Branch_entry &branch : branches) {
+    if (std::string_view(branch.short_name) == short_name)
+      return &branch;
+  }
+  return nullptr;
+}
+
+const Stash_entry *find_stash(const std::vector<Stash_entry> &stashes,
+                              std::string_view ref) {
+  for (const Stash_entry &stash : stashes) {
+    if (std::string_view(stash.ref) == ref)
+      return &stash;
+  }
+  return nullptr;
+}
+
+struct Branch_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Branch_entry>> entries;
+};
+
+Branch_snapshot
+settle_branches(const std::shared_ptr<otter::git::Branch_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Branch_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.entries = slot->entries;
+  return snapshot;
+}
+
+struct Remote_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Remote_entry>> entries;
+};
+
+Remote_snapshot
+settle_remotes(const std::shared_ptr<otter::git::Remote_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Remote_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.entries = slot->entries;
+  return snapshot;
+}
+
+struct Stash_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Stash_entry>> entries;
+};
+
+Stash_snapshot
+settle_stashes(const std::shared_ptr<otter::git::Stash_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Stash_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.entries = slot->entries;
+  return snapshot;
+}
+
+struct Tag_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Tag_entry>> entries;
+};
+
+Tag_snapshot settle_tags(const std::shared_ptr<otter::git::Tag_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Tag_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.entries = slot->entries;
+  return snapshot;
+}
+
+struct Git_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::string out;
+  std::string err;
+  int exit_code = -1;
+};
+
+Git_snapshot settle_git(const std::shared_ptr<Git_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Git_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.out = slot->out;
+  snapshot.err = slot->err;
+  snapshot.exit_code = slot->exit_code;
+  return snapshot;
+}
+
+} // namespace
+
+TEST_CASE("refs P1 parses four-field branch records and skips pseudo rows") {
+  const std::string raw =
+      branch_record("refs/heads/feature", "feature", " ", "") +
+      branch_record("refs/heads/main", "main", "*", "origin/main") +
+      branch_record("(HEAD detached at abc1234)",
+                    "(HEAD detached at abc1234)", "*", "") +
+      branch_record("refs/remotes/origin/HEAD", "origin", " ", "") +
+      branch_record("refs/remotes/origin/main", "origin/main", " ", "");
+  const auto result = otter::git::parse_branches(raw);
+  REQUIRE(result.ok());
+  REQUIRE(result.entries->size() == 3);
+  const auto &branches = *result.entries;
+
+  const Branch_entry *feature = find_branch(branches, "feature");
+  REQUIRE(feature != nullptr);
+  CHECK(feature->name == "refs/heads/feature");
+  CHECK_FALSE(feature->is_head);
+  CHECK(feature->upstream.empty());
+  CHECK_FALSE(feature->is_remote);
+
+  const Branch_entry *main = find_branch(branches, "main");
+  REQUIRE(main != nullptr);
+  CHECK(main->name == "refs/heads/main");
+  CHECK(main->is_head);
+  CHECK(main->upstream == "origin/main");
+  CHECK_FALSE(main->is_remote);
+
+  const Branch_entry *remote = find_branch(branches, "origin/main");
+  REQUIRE(remote != nullptr);
+  CHECK(remote->name == "refs/remotes/origin/main");
+  CHECK_FALSE(remote->is_head);
+  CHECK(remote->is_remote);
+
+  // The detached pseudo row and the remote HEAD symref are skipped.
+  CHECK(find_branch(branches, "origin") == nullptr);
+  int heads = 0;
+  for (const Branch_entry &branch : branches)
+    heads += branch.is_head ? 1 : 0;
+  CHECK(heads == 1);
+
+  // CRLF framing is stripped before the fields are split.
+  std::string crlf = branch_record("refs/heads/main", "main", "*", "");
+  crlf.pop_back();
+  crlf.append("\r\n");
+  const auto parsed_crlf = otter::git::parse_branches(crlf);
+  REQUIRE(parsed_crlf.ok());
+  REQUIRE(parsed_crlf.entries->size() == 1);
+  CHECK((*parsed_crlf.entries)[0].short_name == "main");
+}
+
+TEST_CASE("refs P2 dedupes remotes with fetch precedence and rejects garbage") {
+  const std::string raw =
+      remote_line("origin", "https://example.com/repo.git", "fetch") +
+      remote_line("origin", "git@example.com:repo.git", "push") +
+      remote_line("upstream", "git@example.com:push.git", "push") +
+      remote_line("upstream", "https://example.com/fetch.git", "fetch");
+  const auto result = otter::git::parse_remotes(raw);
+  REQUIRE(result.ok());
+  REQUIRE(result.entries->size() == 2);
+  CHECK((*result.entries)[0].name == "origin");
+  CHECK((*result.entries)[0].fetch_url == "https://example.com/repo.git");
+  CHECK((*result.entries)[1].name == "upstream");
+  // The push line came first here; the fetch URL still wins.
+  CHECK((*result.entries)[1].fetch_url == "https://example.com/fetch.git");
+
+  const auto no_tab =
+      otter::git::parse_remotes("origin https://example.com/repo.git (fetch)\n");
+  CHECK_FALSE(no_tab.ok());
+  CHECK(no_tab.error.rfind("remote:", 0) == 0);
+
+  const auto no_role = otter::git::parse_remotes("origin\thttps://example.com\n");
+  CHECK_FALSE(no_role.ok());
+  CHECK(no_role.error.rfind("remote:", 0) == 0);
+}
+
+TEST_CASE("refs P3 parses stash groups of three and rejects a bad arity") {
+  const std::string raw =
+      stash_record("stash@{0}", "On main: WIP", "2026-12-09 06:21:12 +0800") +
+      stash_record("stash@{1}", "", "");
+  const auto result = otter::git::parse_stashes(raw);
+  REQUIRE(result.ok());
+  REQUIRE(result.entries->size() == 2);
+  CHECK((*result.entries)[0].ref == "stash@{0}");
+  CHECK((*result.entries)[0].message == "On main: WIP");
+  CHECK((*result.entries)[0].date == "2026-12-09 06:21:12 +0800");
+  CHECK((*result.entries)[1].ref == "stash@{1}");
+  CHECK((*result.entries)[1].message.empty());
+  CHECK((*result.entries)[1].date.empty());
+
+  std::string two_fields;
+  two_fields.append("stash@{0}");
+  two_fields.push_back('\0');
+  two_fields.append("msg");
+  two_fields.push_back('\0');
+  const auto two = otter::git::parse_stashes(two_fields);
+  CHECK_FALSE(two.ok());
+  CHECK(two.error.rfind("stash:", 0) == 0);
+
+  std::string bad_ref;
+  bad_ref.append("not-a-stash");
+  bad_ref.push_back('\0');
+  bad_ref.append("msg");
+  bad_ref.push_back('\0');
+  bad_ref.append("date");
+  bad_ref.push_back('\0');
+  const auto bad = otter::git::parse_stashes(bad_ref);
+  CHECK_FALSE(bad.ok());
+  CHECK(bad.error.rfind("stash:", 0) == 0);
+}
+
+TEST_CASE("refs P4 parses two-field tag records and rejects a bad arity") {
+  const std::string raw = tag_record("v1.0", "abc1234") +
+                          tag_record("release/2.0", "def5678");
+  const auto result = otter::git::parse_tags(raw);
+  REQUIRE(result.ok());
+  REQUIRE(result.entries->size() == 2);
+  CHECK((*result.entries)[0].name == "v1.0");
+  CHECK((*result.entries)[0].short_oid == "abc1234");
+  CHECK((*result.entries)[1].name == "release/2.0");
+  CHECK((*result.entries)[1].short_oid == "def5678");
+
+  // CRLF framing is stripped before the fields are split.
+  std::string crlf = tag_record("v1.0", "abc1234");
+  crlf.pop_back();
+  crlf.append("\r\n");
+  const auto parsed_crlf = otter::git::parse_tags(crlf);
+  REQUIRE(parsed_crlf.ok());
+  REQUIRE(parsed_crlf.entries->size() == 1);
+  CHECK((*parsed_crlf.entries)[0].name == "v1.0");
+
+  std::string three;
+  three.append("v1.0");
+  three.push_back('\0');
+  three.append("abc1234");
+  three.push_back('\0');
+  three.append("extra");
+  three.push_back('\n');
+  const auto bad = otter::git::parse_tags(three);
+  CHECK_FALSE(bad.ok());
+  CHECK(bad.error.rfind("tag:", 0) == 0);
+}
+
+TEST_CASE("refs P5 empty input is an empty list and wrong arity is an error") {
+  const auto branches = otter::git::parse_branches("");
+  REQUIRE(branches.ok());
+  CHECK(branches.entries->empty());
+  const auto remotes = otter::git::parse_remotes("");
+  REQUIRE(remotes.ok());
+  CHECK(remotes.entries->empty());
+  const auto stashes = otter::git::parse_stashes("");
+  REQUIRE(stashes.ok());
+  CHECK(stashes.entries->empty());
+  const auto tags = otter::git::parse_tags("");
+  REQUIRE(tags.ok());
+  CHECK(tags.entries->empty());
+
+  std::string three_fields;
+  three_fields.append("refs/heads/main");
+  three_fields.push_back('\0');
+  three_fields.append("main");
+  three_fields.push_back('\0');
+  three_fields.append("*");
+  three_fields.push_back('\n');
+  const auto short_branch = otter::git::parse_branches(three_fields);
+  CHECK_FALSE(short_branch.ok());
+  CHECK(short_branch.error.rfind("branch:", 0) == 0);
+
+  std::string five_fields =
+      branch_record("refs/heads/main", "main", "*", "origin/main");
+  five_fields.pop_back();
+  five_fields.push_back('\0');
+  five_fields.append("extra");
+  five_fields.push_back('\n');
+  const auto long_branch = otter::git::parse_branches(five_fields);
+  CHECK_FALSE(long_branch.ok());
+  CHECK(long_branch.error.rfind("branch:", 0) == 0);
+}
+
+TEST_CASE("refs L1 lists local, remote and upstream branches with one head") {
+  const auto root = make_commit_repo("otter_git_refs_l1");
+  git_ok(root, {"branch", "feature"});
+  add_fake_remote(root);
+  const std::string base = default_branch(root);
+  // The remote HEAD symref is a listing, never a branch row.
+  git_ok(root, {"symbolic-ref", "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/" + base});
+
+  otter::git::Client client;
+  const Branch_snapshot snapshot =
+      settle_branches(client.request_branches(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.cancelled);
+  const auto &branches = *snapshot.entries;
+
+  const Branch_entry *head = nullptr;
+  int heads = 0;
+  for (const Branch_entry &branch : branches) {
+    if (branch.is_head) {
+      ++heads;
+      head = &branch;
+    }
+  }
+  CHECK(heads == 1);
+  REQUIRE(head != nullptr);
+  CHECK(head->short_name == base);
+  CHECK(head->upstream == "origin/" + base);
+  CHECK_FALSE(head->is_remote);
+
+  const Branch_entry *feature = find_branch(branches, "feature");
+  REQUIRE(feature != nullptr);
+  CHECK(feature->upstream.empty());
+  CHECK_FALSE(feature->is_remote);
+  CHECK_FALSE(feature->is_head);
+
+  const Branch_entry *remote = find_branch(branches, "origin/" + base);
+  REQUIRE(remote != nullptr);
+  CHECK(remote->is_remote);
+  CHECK(remote->name == "refs/remotes/origin/" + base);
+  CHECK(find_branch(branches, "origin") == nullptr);
+}
+
+TEST_CASE("refs L2 an unborn repository is an ok empty list") {
+  const auto root = make_repo("otter_git_refs_l2");
+  otter::git::Client client;
+
+  const Branch_snapshot branches =
+      settle_branches(client.request_branches(root).slot);
+  REQUIRE(branches.entries.has_value());
+  CHECK(branches.entries->empty());
+  CHECK_FALSE(branches.failed);
+  CHECK_FALSE(branches.no_repo);
+
+  const Remote_snapshot remotes =
+      settle_remotes(client.request_remotes(root).slot);
+  REQUIRE(remotes.entries.has_value());
+  CHECK(remotes.entries->empty());
+  CHECK_FALSE(remotes.failed);
+
+  const Stash_snapshot stashes =
+      settle_stashes(client.request_stashes(root).slot);
+  REQUIRE(stashes.entries.has_value());
+  CHECK(stashes.entries->empty());
+  CHECK_FALSE(stashes.failed);
+
+  const Tag_snapshot tags = settle_tags(client.request_tags(root).slot);
+  REQUIRE(tags.entries.has_value());
+  CHECK(tags.entries->empty());
+  CHECK_FALSE(tags.failed);
+}
+
+TEST_CASE("refs L3 a detached head lists no pseudo branch and no head row") {
+  const auto root = make_commit_repo("otter_git_refs_l3");
+  const std::string base = default_branch(root);
+  git_ok(root, {"checkout", "--detach", "HEAD"});
+
+  otter::git::Client client;
+  const Branch_snapshot snapshot =
+      settle_branches(client.request_branches(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  CHECK_FALSE(snapshot.failed);
+  for (const Branch_entry &branch : *snapshot.entries) {
+    CHECK(branch.name.rfind("refs/", 0) == 0);
+    CHECK_FALSE(branch.is_head);
+  }
+  const Branch_entry *base_branch = find_branch(*snapshot.entries, base);
+  REQUIRE(base_branch != nullptr);
+  CHECK_FALSE(base_branch->is_head);
+}
+
+TEST_CASE("refs L4 a non-repository root reports no_repo for every list") {
+  const auto dir = otter::test::fresh_temp_dir("otter_git_refs_l4");
+  std::filesystem::create_directories(dir);
+  otter::git::Client client;
+
+  const Branch_snapshot branches =
+      settle_branches(client.request_branches(dir).slot);
+  CHECK(branches.no_repo);
+  CHECK_FALSE(branches.failed);
+  CHECK_FALSE(branches.cancelled);
+
+  const Remote_snapshot remotes =
+      settle_remotes(client.request_remotes(dir).slot);
+  CHECK(remotes.no_repo);
+  CHECK_FALSE(remotes.failed);
+
+  const Stash_snapshot stashes =
+      settle_stashes(client.request_stashes(dir).slot);
+  CHECK(stashes.no_repo);
+  CHECK_FALSE(stashes.failed);
+
+  const Tag_snapshot tags = settle_tags(client.request_tags(dir).slot);
+  CHECK(tags.no_repo);
+  CHECK_FALSE(tags.failed);
+}
+
+TEST_CASE("write W1 checkout switches on success and reports an exit-1 pathspec") {
+  const auto root = make_commit_repo("otter_git_write_w1");
+  git_ok(root, {"branch", "feature"});
+  otter::git::Client client;
+
+  const Git_snapshot switched =
+      settle_git(client.request_checkout(root, "feature").slot);
+  CHECK(switched.exit_code == 0);
+  CHECK_FALSE(switched.failed);
+  CHECK_FALSE(switched.no_repo);
+  CHECK(current_branch(root) == "feature");
+
+  const Git_snapshot missing =
+      settle_git(client.request_checkout(root, "does-not-exist").slot);
+  CHECK(missing.failed);
+  CHECK_FALSE(missing.no_repo);
+  CHECK(missing.exit_code == 1);
+  CHECK(missing.error.find("did not match") != std::string::npos);
+}
+
+TEST_CASE("write W2 checkout refuses a branch used by another worktree") {
+  const auto root = make_commit_repo("otter_git_write_w2");
+  git_ok(root, {"branch", "feature"});
+  const std::filesystem::path parent =
+      otter::test::fresh_temp_dir("otter_git_write_w2_wt");
+  std::filesystem::create_directories(parent);
+  const std::filesystem::path worktree = parent / "linked";
+  git_ok(root, {"worktree", "add", worktree.string(), "feature"});
+
+  otter::git::Client client;
+  const Git_snapshot snapshot =
+      settle_git(client.request_checkout(root, "feature").slot);
+  CHECK(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK(snapshot.exit_code == 128);
+  // Wording differs across git versions; both known variants say "already".
+  CHECK(snapshot.error.find("already") != std::string::npos);
+
+  git_ok(root, {"worktree", "remove", "--force", worktree.string()});
+}
+
+TEST_CASE("write W3 branch create, rename and -d vs -D on an unmerged branch") {
+  const auto root = make_commit_repo("otter_git_write_w3");
+  const std::string base = default_branch(root);
+  otter::git::Client client;
+
+  // create checks out the new branch; a commit there makes it unmerged.
+  const Git_snapshot created =
+      settle_git(client.request_branch_create(root, "feature").slot);
+  CHECK_FALSE(created.failed);
+  CHECK(created.exit_code == 0);
+  CHECK(current_branch(root) == "feature");
+  write_file(root / "feature.txt", "work\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "feature work", 1);
+  git_ok(root, {"checkout", base});
+
+  const Git_snapshot refuse =
+      settle_git(client.request_branch_delete(root, "feature", false).slot);
+  CHECK(refuse.failed);
+  CHECK(refuse.exit_code == 1);
+  CHECK(refuse.error.find("not fully merged") != std::string::npos);
+
+  const Git_snapshot forced =
+      settle_git(client.request_branch_delete(root, "feature", true).slot);
+  CHECK_FALSE(forced.failed);
+  CHECK(forced.exit_code == 0);
+
+  const Git_snapshot topic =
+      settle_git(client.request_branch_create(root, "topic").slot);
+  CHECK_FALSE(topic.failed);
+  CHECK(current_branch(root) == "topic");
+  const Git_snapshot renamed =
+      settle_git(client.request_branch_rename(root, "topic", "topic2").slot);
+  CHECK_FALSE(renamed.failed);
+  CHECK(current_branch(root) == "topic2");
+
+  const Branch_snapshot branches =
+      settle_branches(client.request_branches(root).slot);
+  REQUIRE(branches.entries.has_value());
+  CHECK(find_branch(*branches.entries, "feature") == nullptr);
+  CHECK(find_branch(*branches.entries, "topic") == nullptr);
+  CHECK(find_branch(*branches.entries, "topic2") != nullptr);
+}
+
+TEST_CASE("write W4 remote add, set-url push, fetch precedence and remove") {
+  const auto root = make_commit_repo("otter_git_write_w4");
+  otter::git::Client client;
+
+  const Git_snapshot added = settle_git(
+      client.request_remote_add(root, "origin", "https://example.com/repo.git")
+          .slot);
+  CHECK_FALSE(added.failed);
+  CHECK(added.exit_code == 0);
+
+  git_ok(root,
+         {"remote", "set-url", "--push", "origin", "git@example.com:push.git"});
+  const Remote_snapshot remotes =
+      settle_remotes(client.request_remotes(root).slot);
+  REQUIRE(remotes.entries.has_value());
+  REQUIRE(remotes.entries->size() == 1);
+  CHECK((*remotes.entries)[0].name == "origin");
+  CHECK((*remotes.entries)[0].fetch_url == "https://example.com/repo.git");
+
+  const Git_snapshot removed =
+      settle_git(client.request_remote_remove(root, "origin").slot);
+  CHECK_FALSE(removed.failed);
+  CHECK(removed.exit_code == 0);
+  const Remote_snapshot empty =
+      settle_remotes(client.request_remotes(root).slot);
+  REQUIRE(empty.entries.has_value());
+  CHECK(empty.entries->empty());
+
+  const Git_snapshot missing =
+      settle_git(client.request_remote_remove(root, "origin").slot);
+  CHECK(missing.failed);
+  CHECK(missing.exit_code == 2);
+  CHECK(missing.error.find("No such remote") != std::string::npos);
+}
+
+TEST_CASE("write W5 stash push, apply keeps, drop removes and pop restores") {
+  const auto root = make_commit_repo("otter_git_write_w5");
+  // Worktree content comparisons below assume LF bytes (Git for Windows
+  // defaults to autocrlf=true).
+  git_ok(root, {"config", "core.autocrlf", "false"});
+  otter::git::Client client;
+
+  write_file(root / "a.txt", "changed\n");
+  const Git_snapshot pushed =
+      settle_git(client.request_stash_push(root, "WIP one").slot);
+  CHECK_FALSE(pushed.failed);
+  CHECK(pushed.exit_code == 0);
+
+  Stash_snapshot stashes = settle_stashes(client.request_stashes(root).slot);
+  REQUIRE(stashes.entries.has_value());
+  REQUIRE(stashes.entries->size() == 1);
+  CHECK((*stashes.entries)[0].ref == "stash@{0}");
+  CHECK((*stashes.entries)[0].message.find("WIP one") != std::string::npos);
+
+  // apply restores the worktree and keeps the entry.
+  const Git_snapshot applied =
+      settle_git(client.request_stash_apply(root, 0).slot);
+  CHECK_FALSE(applied.failed);
+  CHECK(read_text(root / "a.txt") == "changed\n");
+  stashes = settle_stashes(client.request_stashes(root).slot);
+  REQUIRE(stashes.entries.has_value());
+  CHECK(stashes.entries->size() == 1);
+
+  // drop removes it.
+  const Git_snapshot dropped =
+      settle_git(client.request_stash_drop(root, 0).slot);
+  CHECK_FALSE(dropped.failed);
+  stashes = settle_stashes(client.request_stashes(root).slot);
+  REQUIRE(stashes.entries.has_value());
+  CHECK(stashes.entries->empty());
+
+  // push + pop restores the worktree and empties the stack.
+  write_file(root / "a.txt", "base\n");
+  write_file(root / "a.txt", "restored\n");
+  const Git_snapshot again =
+      settle_git(client.request_stash_push(root, "TEMP").slot);
+  CHECK_FALSE(again.failed);
+  const Git_snapshot popped =
+      settle_git(client.request_stash_pop(root, 0).slot);
+  CHECK_FALSE(popped.failed);
+  CHECK(read_text(root / "a.txt") == "restored\n");
+  stashes = settle_stashes(client.request_stashes(root).slot);
+  REQUIRE(stashes.entries.has_value());
+  CHECK(stashes.entries->empty());
+
+  // Two pushes produce refs 0 and 1.
+  write_file(root / "a.txt", "first\n");
+  CHECK_FALSE(
+      settle_git(client.request_stash_push(root, "first").slot).failed);
+  write_file(root / "a.txt", "second\n");
+  CHECK_FALSE(
+      settle_git(client.request_stash_push(root, "second").slot).failed);
+  stashes = settle_stashes(client.request_stashes(root).slot);
+  REQUIRE(stashes.entries.has_value());
+  REQUIRE(stashes.entries->size() == 2);
+  REQUIRE(find_stash(*stashes.entries, "stash@{0}") != nullptr);
+  REQUIRE(find_stash(*stashes.entries, "stash@{1}") != nullptr);
+}
+
+TEST_CASE("write W6 tag create reports a short oid and a duplicate fails") {
+  const auto root = make_commit_repo("otter_git_write_w6");
+  const std::string head = head_oid(root);
+  otter::git::Client client;
+
+  const Git_snapshot created =
+      settle_git(client.request_tag_create(root, "v1.0").slot);
+  CHECK_FALSE(created.failed);
+  CHECK(created.exit_code == 0);
+
+  const Tag_snapshot tags = settle_tags(client.request_tags(root).slot);
+  REQUIRE(tags.entries.has_value());
+  REQUIRE(tags.entries->size() == 1);
+  CHECK((*tags.entries)[0].name == "v1.0");
+  CHECK_FALSE((*tags.entries)[0].short_oid.empty());
+  // A lightweight tag names its commit; an annotated tag would report the
+  // tag object instead (documented in refs.h).
+  CHECK(head.rfind((*tags.entries)[0].short_oid, 0) == 0);
+
+  const Git_snapshot duplicate =
+      settle_git(client.request_tag_create(root, "v1.0").slot);
+  CHECK(duplicate.failed);
+  CHECK(duplicate.exit_code == 128);
+  CHECK(duplicate.error.find("already exists") != std::string::npos);
+}
+
+TEST_CASE("write W7 invalid names, URLs and messages never start a process") {
+  const auto root = make_commit_repo("otter_git_write_w7");
+  const std::string head_before = head_oid(root);
+  const std::string branch_before = current_branch(root);
+  otter::git::Client client;
+
+  const auto rejected = [](const Git_snapshot &snapshot) {
+    CHECK(snapshot.failed);
+    CHECK_FALSE(snapshot.no_repo);
+    CHECK_FALSE(snapshot.cancelled);
+    CHECK(snapshot.exit_code == -1);
+    CHECK(snapshot.error.rfind("invalid", 0) == 0);
+  };
+
+  const Git_request checkout = client.request_checkout(root, "-b");
+  CHECK(checkout.id == 0);
+  rejected(settle_git(checkout.slot));
+
+  const Git_request create = client.request_branch_create(root, "--orphan");
+  CHECK(create.id == 0);
+  rejected(settle_git(create.slot));
+
+  const Git_request remove_branch =
+      client.request_branch_delete(root, "-D", true);
+  CHECK(remove_branch.id == 0);
+  rejected(settle_git(remove_branch.slot));
+
+  const Git_request rename = client.request_branch_rename(root, "-m", "x");
+  CHECK(rename.id == 0);
+  rejected(settle_git(rename.slot));
+
+  const Git_request tag = client.request_tag_create(root, "-x");
+  CHECK(tag.id == 0);
+  rejected(settle_git(tag.slot));
+
+  const Git_request empty_name = client.request_branch_create(root, "");
+  CHECK(empty_name.id == 0);
+  rejected(settle_git(empty_name.slot));
+
+  const Git_request empty_remote =
+      client.request_remote_add(root, "", "https://example.com/r.git");
+  CHECK(empty_remote.id == 0);
+  rejected(settle_git(empty_remote.slot));
+
+  const Git_request option_url =
+      client.request_remote_add(root, "origin", "-x");
+  CHECK(option_url.id == 0);
+  rejected(settle_git(option_url.slot));
+
+  const Git_request empty_url = client.request_remote_add(root, "origin", "");
+  CHECK(empty_url.id == 0);
+  rejected(settle_git(empty_url.slot));
+
+  const Git_request control_name =
+      client.request_tag_create(root, std::string("bad\nname"));
+  CHECK(control_name.id == 0);
+  rejected(settle_git(control_name.slot));
+
+  const Git_request del_name =
+      client.request_tag_create(root, std::string("bad\x7fname"));
+  CHECK(del_name.id == 0);
+  rejected(settle_git(del_name.slot));
+
+  const Git_request bad_destination =
+      client.request_branch_rename(root, branch_before, "-x");
+  CHECK(bad_destination.id == 0);
+  rejected(settle_git(bad_destination.slot));
+
+  const Git_request nul_message =
+      client.request_stash_push(root, std::string("a\0b", 3));
+  CHECK(nul_message.id == 0);
+  rejected(settle_git(nul_message.slot));
+
+  // Everything was rejected before a process started: nothing changed.
+  CHECK(head_oid(root) == head_before);
+  CHECK(current_branch(root) == branch_before);
+  const Tag_snapshot tags = settle_tags(client.request_tags(root).slot);
+  REQUIRE(tags.entries.has_value());
+  CHECK(tags.entries->empty());
+  Remote_snapshot remotes =
+      settle_remotes(client.request_remotes(root).slot);
+  REQUIRE(remotes.entries.has_value());
+  CHECK(remotes.entries->empty());
+
+  // A newline in a URL passes `git remote add` but splits `remote -v`
+  // records; the kernel must reject it so one bad write cannot poison the
+  // remote list forever.
+  const Git_request good_remote =
+      client.request_remote_add(root, "good", "https://example.com/r.git");
+  REQUIRE(good_remote.id != 0);
+  CHECK_FALSE(settle_git(good_remote.slot).failed);
+  const Git_request newline_url =
+      client.request_remote_add(root, "poison", "https://x/a\nb.git");
+  CHECK(newline_url.id == 0);
+  rejected(settle_git(newline_url.slot));
+  remotes = settle_remotes(client.request_remotes(root).slot);
+  REQUIRE(remotes.entries.has_value());
+  REQUIRE(remotes.entries->size() == 1);
+  CHECK((*remotes.entries)[0].name == "good");
+}
+
+TEST_CASE("write W8 checkout outside a repository reports no_repo") {
+  const auto dir = otter::test::fresh_temp_dir("otter_git_write_w8");
+  std::filesystem::create_directories(dir);
+  otter::git::Client client;
+  const Git_snapshot snapshot =
+      settle_git(client.request_checkout(dir, "main").slot);
+  CHECK(snapshot.no_repo);
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK(snapshot.exit_code == 128);
 }

@@ -13,8 +13,10 @@
 #include "git/log.h"
 #include "git/merge.h"
 #include "git/patch.h"
+#include "git/refs.h"
 #include "git/status.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -163,6 +165,91 @@ struct Apply_request {
   std::shared_ptr<Apply_slot> slot;
 };
 
+// The four reference-list workers share one outcome shape: `entries` is
+// present exactly when the read and its parse succeeded; the flags are
+// mutually exclusive once done is set.
+struct Branch_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Branch_entry>> entries;
+};
+
+struct Branch_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Branch_slot> slot;
+};
+
+struct Remote_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Remote_entry>> entries;
+};
+
+struct Remote_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Remote_slot> slot;
+};
+
+struct Stash_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Stash_entry>> entries;
+};
+
+struct Stash_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Stash_slot> slot;
+};
+
+struct Tag_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Tag_entry>> entries;
+};
+
+struct Tag_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Tag_slot> slot;
+};
+
+// Written by a write worker, read by the caller on the main thread. For a
+// successful write the exit code is 0 and the captured stdout/stderr are
+// kept verbatim; `error` carries stderr (or a short reason) on failure.
+// D13 (refusing writes on a read-only instance) is an owner/Lua policy; the
+// client does not know it.
+struct Git_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::string out;
+  std::string err;
+  int exit_code = -1;
+};
+
+struct Git_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Git_slot> slot;
+};
+
 class Client {
 public:
   Client();
@@ -251,6 +338,52 @@ public:
                                     std::string patch_text, bool cached,
                                     bool reverse);
 
+  // The four reference-list reads, each on the local lane and each paired
+  // with the parser that reads its exact output shape:
+  //   git branch --sort=refname -a --format=<4 NUL fields>
+  //   git remote -v
+  //   git stash list -z --format=%gd%x00%gs%x00%ci
+  //   git tag --list --sort=refname --format=<2 NUL fields>
+  // A worker settles the slot as ok (including an empty list), no
+  // repository, failed (non-zero, truncated output or a parse error) or
+  // cancelled. An unborn repository is an ok empty list, not a special
+  // case. Main thread only.
+  Branch_request request_branches(std::filesystem::path repo_root);
+  Remote_request request_remotes(std::filesystem::path repo_root);
+  Stash_request request_stashes(std::filesystem::path repo_root);
+  Tag_request request_tags(std::filesystem::path repo_root);
+
+  // Typed writes, all on the local lane with the local timeout. Names are
+  // validated before any process starts (non-empty, no NUL, no leading '-',
+  // no ASCII control) so a caller-supplied value can never become an
+  // option; a bad name/URL/message settles a failed slot synchronously with
+  // id 0. `request_checkout` deliberately passes the branch as a positional
+  // argument, never after "--" (there it would become a pathspec).
+  // A cancelled write is reported as cancelled, but note that killing git
+  // mid-command may still leave a partial mutation behind. Main thread only.
+  Git_request request_checkout(std::filesystem::path repo_root,
+                               std::string branch);
+  Git_request request_branch_create(std::filesystem::path repo_root,
+                                    std::string name);
+  Git_request request_branch_delete(std::filesystem::path repo_root,
+                                    std::string name, bool force);
+  Git_request request_branch_rename(std::filesystem::path repo_root,
+                                    std::string from, std::string to);
+  Git_request request_remote_add(std::filesystem::path repo_root,
+                                 std::string name, std::string url);
+  Git_request request_remote_remove(std::filesystem::path repo_root,
+                                    std::string name);
+  Git_request request_stash_push(std::filesystem::path repo_root,
+                                 std::string message);
+  Git_request request_stash_pop(std::filesystem::path repo_root,
+                                std::size_t index);
+  Git_request request_stash_apply(std::filesystem::path repo_root,
+                                  std::size_t index);
+  Git_request request_stash_drop(std::filesystem::path repo_root,
+                                 std::size_t index);
+  Git_request request_tag_create(std::filesystem::path repo_root,
+                                 std::string name);
+
   // Main-thread frame seam: installs every completed result whose
   // generation is current and drops stale/cancelled ones. Returns true when
   // a current result was installed — including the "no repository" outcome
@@ -281,6 +414,12 @@ public:
   std::uint64_t generation() const;
 
 private:
+  // Shared exit for the typed writes: runs one argv on the local lane and
+  // settles the slot. Callers validate their arguments before calling.
+  Git_request submit_git(std::filesystem::path root,
+                         std::vector<std::string> args,
+                         std::chrono::milliseconds timeout);
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

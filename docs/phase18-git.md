@@ -153,14 +153,14 @@ struct Repo_status { Branch_status branch; std::vector<File_status> files; };
 
 | 操作 | 命令 |
 |---|---|
-| 分支列表 | `git branch -a --format="%(refname:short)%00%(HEAD)%00%(upstream:short)"` |
+| 分支列表 | `git branch -a --sort=refname --format="%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)"`（跳过非 `refs/heads\|refs/remotes` 的 detached 伪行与 `refs/remotes/*/HEAD` 符号引用） |
 | 切换 / 创建 / 删除 / 重命名 | `checkout <b>` / `checkout -b <b>` / `branch -d|-D <b>` / `branch -m <old> <new>` |
 | Rebase / Cherry-pick / Revert | 对应命令（本地 lane；冲突进 Merge 视图） |
 | Remote 列表 / 增删 | `remote -v` / `remote add|remove` |
 | Fetch / Pull / Push | 对应命令（网络 lane） |
 | Stash 列表 / push / pop / apply / drop | `stash list|push -u -m|pop|apply|drop` |
 | Stash 详情 | `git stash show -p <stash>`（进 Diff 视图） |
-| Tag 列表 | `git tag --format="%(refname:short)%00%(objectname:short)"` |
+| Tag 列表 | `git tag --list --sort=refname --format="%(refname:short)%00%(objectname:short)"` |
 
 写操作一律：只读实例拒绝 → 执行前失效对应缓存 → 成功后发 `on_git_operation` 钩子。
 

@@ -204,6 +204,128 @@ Discovery discover_repo(const std::filesystem::path &workspace_root,
   return discovery;
 }
 
+// The four list argvs, each pinned to the byte layout its parser records.
+const std::vector<std::string> &branch_list_argv() {
+  static const std::vector<std::string> argv{
+      "branch", "--sort=refname", "-a",
+      "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)"};
+  return argv;
+}
+
+const std::vector<std::string> &remote_list_argv() {
+  static const std::vector<std::string> argv{"remote", "-v"};
+  return argv;
+}
+
+const std::vector<std::string> &stash_list_argv() {
+  static const std::vector<std::string> argv{
+      "stash", "list", "-z", "--format=%gd%x00%gs%x00%ci"};
+  return argv;
+}
+
+const std::vector<std::string> &tag_list_argv() {
+  static const std::vector<std::string> argv{
+      "tag", "--list", "--sort=refname",
+      "--format=%(refname:short)%00%(objectname:short)"};
+  return argv;
+}
+
+// One outcome for every list worker: truncation loses the whole read, an
+// exit-128 non-repository phrase is "no repository", any other non-zero is a
+// failure carrying stderr, and only an ok read reaches the parser. The slot
+// is settled only at the end, under its mutex.
+template <typename Slot, typename Parse>
+void settle_list(Slot &slot, const Command_result &result,
+                 const std::stop_token &stop, std::string_view label,
+                 Parse parse) {
+  const bool cancelled = stop.stop_requested() || result.cancelled;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  decltype(slot.entries) entries;
+  if (!cancelled) {
+    if (result.output_truncated) {
+      // A prefix cut mid-record would parse as a smaller, silently wrong
+      // list; keep the caller's last good value instead.
+      failed = true;
+      error = "git " + std::string(label) + " output truncated";
+    } else if (!result.ok() && !result.spawn_failed && !result.timed_out &&
+               result.exit_code == 128 && is_not_a_repository(result)) {
+      no_repo = true;
+    } else if (!result.ok()) {
+      failed = true;
+      error = result.err.empty() ? "git " + std::string(label) + " failed"
+                                 : result.err;
+    } else {
+      auto parsed = parse(result.out);
+      if (!parsed.ok()) {
+        failed = true;
+        error = std::move(parsed.error);
+      } else {
+        entries = std::move(parsed.entries);
+      }
+    }
+  }
+
+  std::lock_guard lock(slot.mutex);
+  slot.cancelled = cancelled;
+  slot.no_repo = no_repo;
+  slot.failed = failed;
+  slot.error = std::move(error);
+  slot.entries = std::move(entries);
+  slot.done = true;
+}
+
+// A name that becomes a positional branch/tag/remote argument: non-empty, no
+// NUL, no leading '-' (which would read as an option) and no ASCII control.
+bool valid_name(std::string_view text) {
+  if (text.empty() || text.front() == '-')
+    return false;
+  for (const char c : text) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (c == '\0' || byte < 0x20 || byte == 0x7f)
+      return false;
+  }
+  return true;
+}
+
+// A URL is passed after "--" as the last positional argument, so spaces are
+// fine; only an empty value, a NUL or a leading '-' (an option) is rejected.
+bool valid_url(std::string_view text) {
+  // Control bytes are rejected: a newline in a URL is accepted by
+  // `git remote add`, but then `git remote -v` splits the record and every
+  // later remote-list read fails until the remote is removed out-of-band.
+  if (text.empty() || text.front() == '-')
+    return false;
+  for (const char c : text) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (byte < 0x20 || byte == 0x7f)
+      return false; // NUL, newline, tab, DEL
+  }
+  return true;
+}
+
+// A stash message is the value of -m, so a leading '-' is safe; only an
+// embedded NUL (which an argv entry cannot carry) is rejected.
+bool valid_message(std::string_view text) {
+  return text.find('\0') == std::string_view::npos;
+}
+
+std::string stash_ref(std::size_t index) {
+  return "stash@{" + std::to_string(index) + "}";
+}
+
+// A synchronously rejected write still returns a settleable slot (id 0) so
+// the caller's poll path is uniform with a submitted job.
+Git_request rejected_git(std::string error) {
+  auto slot = std::make_shared<Git_slot>();
+  std::lock_guard lock(slot->mutex);
+  slot->failed = true;
+  slot->error = std::move(error);
+  slot->done = true;
+  return Git_request{0, std::move(slot)};
+}
+
 } // namespace
 
 struct Client::Impl {
@@ -993,6 +1115,265 @@ Apply_request Client::request_apply_patch(std::filesystem::path repo_root,
         slot->done = true;
       });
   return Apply_request{id, std::move(slot)};
+}
+
+Branch_request Client::request_branches(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Branch_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
+        {
+          // A cancel before the lane starts skips the process and still
+          // settles the slot so the owner can reap it.
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+        const Command_result result =
+            run(root, branch_list_argv(), k_status_timeout, stop);
+        settle_list(*slot, result, stop, "branch", parse_branches);
+      });
+  return Branch_request{id, std::move(slot)};
+}
+
+Remote_request Client::request_remotes(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Remote_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+        const Command_result result =
+            run(root, remote_list_argv(), k_status_timeout, stop);
+        settle_list(*slot, result, stop, "remote", parse_remotes);
+      });
+  return Remote_request{id, std::move(slot)};
+}
+
+Stash_request Client::request_stashes(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Stash_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+        const Command_result result =
+            run(root, stash_list_argv(), k_status_timeout, stop);
+        settle_list(*slot, result, stop, "stash", parse_stashes);
+      });
+  return Stash_request{id, std::move(slot)};
+}
+
+Tag_request Client::request_tags(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Tag_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+        const Command_result result =
+            run(root, tag_list_argv(), k_status_timeout, stop);
+        settle_list(*slot, result, stop, "tag", parse_tags);
+      });
+  return Tag_request{id, std::move(slot)};
+}
+
+Git_request Client::submit_git(std::filesystem::path root,
+                               std::vector<std::string> args,
+                               std::chrono::milliseconds timeout) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Git_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local,
+      [slot, root = std::move(root), args = std::move(args),
+       timeout](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        const Command_result result = run(root, args, timeout, stop);
+        // A killed write is reported as cancelled, but the child may have
+        // mutated something before the signal landed: the caller must treat a
+        // cancelled write as "unknown outcome", not as "nothing happened".
+        const bool cancelled = stop.stop_requested() || result.cancelled;
+        bool no_repo = false;
+        bool failed = false;
+        std::string error;
+        if (!cancelled) {
+          if (result.output_truncated) {
+            failed = true;
+            error = "git output truncated";
+          } else if (!result.ok() && !result.spawn_failed &&
+                     !result.timed_out && result.exit_code == 128 &&
+                     is_not_a_repository(result)) {
+            no_repo = true;
+          } else if (!result.ok()) {
+            // Exit 1 (checkout pathspec, unmerged -d), 2 (missing remote) and
+            // the 128 refusals that are not "no repository" all land here.
+            failed = true;
+            error = result.timed_out
+                        ? "git command timed out"
+                        : (result.err.empty() ? "git command failed"
+                                              : result.err);
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->out = std::move(result.out);
+        slot->err = std::move(result.err);
+        slot->exit_code = result.exit_code;
+        slot->done = true;
+      });
+  return Git_request{id, std::move(slot)};
+}
+
+Git_request Client::request_checkout(std::filesystem::path repo_root,
+                                     std::string branch) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(branch))
+    return rejected_git("invalid branch name");
+  // The branch is positional and never follows "--": there it would become a
+  // pathspec and checkout would stop switching branches.
+  return submit_git(std::move(repo_root), {"checkout", std::move(branch)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_branch_create(std::filesystem::path repo_root,
+                                          std::string name) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(name))
+    return rejected_git("invalid branch name");
+  return submit_git(std::move(repo_root), {"checkout", "-b", std::move(name)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_branch_delete(std::filesystem::path repo_root,
+                                          std::string name, bool force) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(name))
+    return rejected_git("invalid branch name");
+  return submit_git(std::move(repo_root),
+                    {"branch", force ? "-D" : "-d", "--", std::move(name)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_branch_rename(std::filesystem::path repo_root,
+                                          std::string from, std::string to) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(from) || !valid_name(to))
+    return rejected_git("invalid branch name");
+  return submit_git(std::move(repo_root),
+                    {"branch", "-m", "--", std::move(from), std::move(to)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_remote_add(std::filesystem::path repo_root,
+                                       std::string name, std::string url) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(name))
+    return rejected_git("invalid remote name");
+  if (!valid_url(url))
+    return rejected_git("invalid url");
+  return submit_git(std::move(repo_root),
+                    {"remote", "add", "--", std::move(name), std::move(url)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_remote_remove(std::filesystem::path repo_root,
+                                          std::string name) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(name))
+    return rejected_git("invalid remote name");
+  return submit_git(std::move(repo_root),
+                    {"remote", "remove", "--", std::move(name)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_stash_push(std::filesystem::path repo_root,
+                                       std::string message) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_message(message))
+    return rejected_git("invalid stash message");
+  return submit_git(std::move(repo_root),
+                    {"stash", "push", "-u", "-m", std::move(message)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_stash_pop(std::filesystem::path repo_root,
+                                      std::size_t index) {
+  if (impl_->shutting_down)
+    return {};
+  return submit_git(std::move(repo_root), {"stash", "pop", stash_ref(index)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_stash_apply(std::filesystem::path repo_root,
+                                        std::size_t index) {
+  if (impl_->shutting_down)
+    return {};
+  return submit_git(std::move(repo_root),
+                    {"stash", "apply", stash_ref(index)}, k_local_timeout);
+}
+
+Git_request Client::request_stash_drop(std::filesystem::path repo_root,
+                                       std::size_t index) {
+  if (impl_->shutting_down)
+    return {};
+  return submit_git(std::move(repo_root),
+                    {"stash", "drop", "--", stash_ref(index)},
+                    k_local_timeout);
+}
+
+Git_request Client::request_tag_create(std::filesystem::path repo_root,
+                                       std::string name) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(name))
+    return rejected_git("invalid tag name");
+  return submit_git(std::move(repo_root), {"tag", "--", std::move(name)},
+                    k_local_timeout);
 }
 
 bool Client::poll() {

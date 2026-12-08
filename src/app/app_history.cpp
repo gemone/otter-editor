@@ -666,8 +666,12 @@ bool App::apply_workspace_session(const std::string &session_path) {
     status_notice_ = "Workspace folder is gone";
     return false;
   }
-  const std::size_t restored = apply_session_data(*data);
+  // Cleared before the seed loads: the resume is a content action that
+  // leaves the dashboard, and every load_file during the apply then sees a
+  // plain editor startup instead of re-entering the exit seam mid-batch
+  // (session writes stay suppressed by restoring_session_ regardless).
   dashboard_active_ = false;
+  const std::size_t restored = apply_session_data(*data);
   status_notice_ =
       "Workspace resumed (" + std::to_string(restored) + " tabs)";
   return true;

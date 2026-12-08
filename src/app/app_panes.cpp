@@ -1002,6 +1002,15 @@ bool App::load_file(const std::string &path) {
   // save is no obstacle: each keeps writing its own buffer.
   if (refuse_if_streaming())
     return false;
+  // Content takes the window: any open path that reaches load_file while
+  // the startup dashboard owns the layout (file manager, fuzzy, recent
+  // files, drag-drop) first hands the window back to the default tree.
+  // Without this, the file loads into an invisible tab behind the dashboard
+  // while the focus moves to the hidden editor — the window looks frozen
+  // (the field report). The resume batch clears the flag before its seed
+  // loads, so it never takes this branch mid-apply.
+  if (dashboard_active_)
+    exit_dashboard_to_default();
   // A file already open in THIS pane switches to its tab; one open only in
   // another pane opens a second view here (stage 16: the same buffer may be
   // shown by several panes); otherwise the file opens in a NEW tab.

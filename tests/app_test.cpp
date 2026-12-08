@@ -10421,3 +10421,36 @@ TEST_CASE("the open-folder row hands over to the directory picker") {
   REQUIRE(app.panel_layout().children().size() == 2);
   CHECK(app.focus_manager().focus()->id() == "editor");
 }
+
+TEST_CASE("opening a file over the dashboard leaves the dashboard") {
+  REQUIRE(g_dummy_env);
+  struct Env_restore {
+    ~Env_restore() {
+      otter::test::set_env_var("OTTER_NO_SESSION", "1");
+      otter::test::set_env_var("OTTER_NO_DASHBOARD", "1");
+    }
+  } env_restore;
+  otter::test::unset_env_var("OTTER_NO_SESSION");
+  otter::test::unset_env_var("OTTER_NO_DASHBOARD");
+  App app;
+  // The dashboard arms pre-run (main's startup order), then run() builds
+  // the window the frame seam needs.
+  app.enter_dashboard(false);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  REQUIRE(app.dashboard_active());
+  // Every non-dashboard open path funnels through load_file (file manager,
+  // fuzzy, recent files, drag-drop). Content takes the window: the dashboard
+  // must leave — the field report was a window that LOOKED frozen: the file
+  // loaded into an invisible tab while the focus moved to the hidden
+  // editor, so the visible dashboard answered no keys at all.
+  Temp_tree tree("otter_dashboard_open");
+  tree.file("notes.txt", "hello\n");
+  REQUIRE(app.open_path(tree.root / "notes.txt"));
+  CHECK_FALSE(app.dashboard_active());
+  REQUIRE(app.panel_layout().children().size() == 2);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+  // The opened file is live behind the default layout: a frame pump must
+  // not wedge or crash.
+  app.pump_frame_for_test();
+}

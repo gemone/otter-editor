@@ -5,6 +5,7 @@
 #include "env_helper.h"
 #include "platform/atomic_write.h"
 #include "platform/file.h"
+#include "platform/file_lock.h"
 #include "platform/file_stat.h"
 #include "platform/path.h"
 
@@ -293,6 +294,27 @@ TEST_CASE("atomic_rename replaces the target and removes the source") {
 
   CHECK_FALSE(
       otter::platform::atomic_rename(dir / "missing.txt", to));
+}
+
+TEST_CASE("a shared lock admits readers and refuses a writer") {
+  const std::filesystem::path dir = make_dir("otter_lock_modes");
+  const std::filesystem::path path = dir / "workspace.lock";
+
+  otter::platform::File_lock writer;
+  REQUIRE(writer.try_acquire(path)); // exclusive by default
+  otter::platform::File_lock reader;
+  const auto busy = reader.try_acquire(path, otter::platform::Lock_mode::shared);
+  REQUIRE_FALSE(busy.has_value());
+  CHECK(busy.error().code == otter::platform::Error_code::lock_busy);
+
+  writer.release();
+  REQUIRE(reader.try_acquire(path, otter::platform::Lock_mode::shared));
+  otter::platform::File_lock second_reader;
+  REQUIRE(second_reader.try_acquire(path,
+                                    otter::platform::Lock_mode::shared));
+  otter::platform::File_lock late_writer;
+  const auto refused = late_writer.try_acquire(path);
+  CHECK_FALSE(refused.has_value());
 }
 
 TEST_CASE("normalize_for_comparison resolves a symlink") {

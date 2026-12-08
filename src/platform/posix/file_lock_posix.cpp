@@ -25,12 +25,15 @@ File_lock &File_lock::operator=(File_lock &&other) noexcept {
   return *this;
 }
 
-Result<void> File_lock::try_acquire(const std::filesystem::path &path) {
+Result<void> File_lock::try_acquire(const std::filesystem::path &path,
+                                    Lock_mode mode) {
   release();
   const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (fd < 0)
     return std::unexpected(Error{Error_code::lock_unavailable, path, errno});
-  if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+  const int operation =
+      (mode == Lock_mode::exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+  if (::flock(fd, operation) != 0) {
     const int err = errno;
     ::close(fd);
     if (err == EWOULDBLOCK || err == EAGAIN)

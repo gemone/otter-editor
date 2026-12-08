@@ -14,6 +14,10 @@
 
 namespace otter::platform {
 
+// Exclusive is the journal's single-writer guard. Shared is the
+// multi-instance read mode: any number of readers, no writer.
+enum class Lock_mode : std::uint8_t { exclusive, shared };
+
 class File_lock {
 public:
   File_lock() = default;
@@ -26,7 +30,9 @@ public:
   // Success when the lock is held by this object afterwards. `lock_busy`
   // when another owner holds it; `lock_unavailable` when the file cannot
   // be opened or created.
-  [[nodiscard]] Result<void> try_acquire(const std::filesystem::path &path);
+  [[nodiscard]] Result<void>
+  try_acquire(const std::filesystem::path &path,
+              Lock_mode mode = Lock_mode::exclusive);
   bool held() const { return handle_ != k_none; }
   void release();
 

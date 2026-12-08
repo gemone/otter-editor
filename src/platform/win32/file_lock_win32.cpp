@@ -30,7 +30,8 @@ File_lock &File_lock::operator=(File_lock &&other) noexcept {
   return *this;
 }
 
-Result<void> File_lock::try_acquire(const std::filesystem::path &path) {
+Result<void> File_lock::try_acquire(const std::filesystem::path &path,
+                                    Lock_mode mode) {
   release();
   const HANDLE handle =
       ::CreateFileW(path.c_str(), GENERIC_READ,
@@ -40,8 +41,10 @@ Result<void> File_lock::try_acquire(const std::filesystem::path &path) {
     return std::unexpected(Error{Error_code::lock_unavailable, path,
                                  static_cast<int>(::GetLastError())});
   OVERLAPPED overlapped{};
-  if (::LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                   0, 1, 0, &overlapped) == 0) {
+  const DWORD flags =
+      LOCKFILE_FAIL_IMMEDIATELY |
+      (mode == Lock_mode::exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+  if (::LockFileEx(handle, flags, 0, 1, 0, &overlapped) == 0) {
     const DWORD err = ::GetLastError();
     ::CloseHandle(handle);
     return std::unexpected(Error{err == ERROR_LOCK_VIOLATION

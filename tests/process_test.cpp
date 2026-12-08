@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -70,6 +71,16 @@ int echo_child(bool with_stderr, int exit_code) {
     }
   }
   return exit_code;
+}
+
+// The environment probe: echoes the value of one variable, or "<unset>" so
+// an inherited variable and a set-but-empty one stay distinguishable.
+int env_child(const char *name) {
+  const char *value = std::getenv(name);
+  std::fputs(value != nullptr ? value : "<unset>", stdout);
+  std::fputc('\n', stdout);
+  std::fflush(stdout);
+  return 0;
 }
 
 struct Capture {
@@ -144,6 +155,14 @@ otter::process::Spawn_options options_for(Capture &capture,
   return options_for_command(capture, self_path(), std::move(args));
 }
 
+otter::process::Spawn_options
+options_for_env(Capture &capture, std::vector<std::string> args,
+                std::vector<std::pair<std::string, std::string>> env) {
+  auto options = options_for(capture, std::move(args));
+  options.env = std::move(env);
+  return options;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -153,6 +172,8 @@ int main(int argc, char **argv) {
     return echo_child(true, 0);
   if (argc >= 3 && std::strcmp(argv[1], "--exit-child") == 0)
     return std::atoi(argv[2]);
+  if (argc >= 3 && std::strcmp(argv[1], "--env-child") == 0)
+    return env_child(argv[2]);
 
   doctest::Context context;
   context.applyCommandLine(argc, argv);
@@ -214,6 +235,108 @@ TEST_CASE("stop terminates a child that waits for input") {
   CHECK_FALSE(child->alive());
   CHECK(child->exit_code() == 0);
 }
+
+TEST_CASE("process injects an environment variable") {
+  Capture capture;
+  auto child = otter::process::spawn(options_for_env(
+      capture, {"--env-child", "OTTER_PROCESS_INJECTED"},
+      {{"OTTER_PROCESS_INJECTED", "injected"}}));
+  REQUIRE(child);
+  REQUIRE(wait_until([&] { return capture.out_size() >= 9; }));
+  CHECK(capture.out_copy() == "injected\n");
+  child->stop();
+  CHECK(child->exit_code() == 0);
+}
+
+TEST_CASE("an environment override wins over the inherited value") {
+  otter::test::set_env_var("OTTER_PROCESS_OVERRIDE", "inherited");
+  Capture capture;
+  auto child = otter::process::spawn(options_for_env(
+      capture, {"--env-child", "OTTER_PROCESS_OVERRIDE"},
+      {{"OTTER_PROCESS_OVERRIDE", "overridden"}}));
+  REQUIRE(child);
+  REQUIRE(wait_until([&] { return capture.out_size() >= 11; }));
+  CHECK(capture.out_copy() == "overridden\n");
+  child->stop();
+  CHECK(child->exit_code() == 0);
+  otter::test::unset_env_var("OTTER_PROCESS_OVERRIDE");
+}
+
+TEST_CASE("unrelated variables are still inherited when overrides apply") {
+  otter::test::set_env_var("OTTER_PROCESS_INHERITED", "kept");
+  Capture capture;
+  auto child = otter::process::spawn(options_for_env(
+      capture, {"--env-child", "OTTER_PROCESS_INHERITED"},
+      {{"OTTER_PROCESS_UNRELATED", "other"}}));
+  REQUIRE(child);
+  REQUIRE(wait_until([&] { return capture.out_size() >= 5; }));
+  CHECK(capture.out_copy() == "kept\n");
+  child->stop();
+  CHECK(child->exit_code() == 0);
+  otter::test::unset_env_var("OTTER_PROCESS_INHERITED");
+}
+
+TEST_CASE("an empty override list inherits the environment unchanged") {
+  otter::test::set_env_var("OTTER_PROCESS_PLAIN", "plain");
+  Capture capture;
+  auto child =
+      otter::process::spawn(options_for(capture, {"--env-child", "OTTER_PROCESS_PLAIN"}));
+  REQUIRE(child);
+  REQUIRE(wait_until([&] { return capture.out_size() >= 6; }));
+  CHECK(capture.out_copy() == "plain\n");
+  child->stop();
+  CHECK(child->exit_code() == 0);
+  otter::test::unset_env_var("OTTER_PROCESS_PLAIN");
+}
+
+#ifndef _WIN32
+TEST_CASE("an overridden PATH resolves a bare command") {
+  const std::filesystem::path dir =
+      otter::test::fresh_temp_dir("otter_process_path");
+  std::filesystem::create_directories(dir);
+  const std::filesystem::path script = dir / "otter-path-probe";
+  {
+    std::ofstream out(script);
+    out << "#!/bin/sh\necho path-hit\n";
+  }
+  std::filesystem::permissions(
+      script, std::filesystem::perms::owner_exec |
+                  std::filesystem::perms::owner_read |
+                  std::filesystem::perms::owner_write,
+      std::filesystem::perm_options::add);
+
+  Capture capture;
+  otter::process::Spawn_options options;
+  options.command = "otter-path-probe";
+  options.env = {{"PATH", dir.string()}};
+  options.on_stdout = [&capture](std::string_view bytes) {
+    capture.add_out(bytes);
+  };
+  auto child = otter::process::spawn(std::move(options));
+  REQUIRE(child);
+  REQUIRE(wait_until([&] { return !child->alive(); }));
+  CHECK(child->exit_code() == 0);
+  CHECK(capture.out_copy() == "path-hit\n");
+  child->stop();
+}
+
+TEST_CASE("a missing command exits 127 like execvp") {
+  otter::process::Spawn_options options;
+  options.command = "otter-no-such-command-xyz";
+  options.env = {{"PATH", "/nonexistent-otter-dir"}};
+  auto child = otter::process::spawn(std::move(options));
+  REQUIRE(child); // fork succeeds; the exec is what fails
+  REQUIRE(wait_until([&] { return !child->alive(); }));
+  CHECK(child->exit_code() == 127);
+  child->stop();
+}
+#else
+TEST_CASE("a missing command fails to spawn on Windows") {
+  otter::process::Spawn_options options;
+  options.command = "otter-no-such-command-xyz";
+  CHECK_FALSE(otter::process::spawn(std::move(options)));
+}
+#endif
 
 #ifndef _WIN32
 TEST_CASE("another child does not hold this child's stdin open") {

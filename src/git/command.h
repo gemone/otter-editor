@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <stop_token>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace otter::git {
@@ -48,11 +49,15 @@ inline constexpr std::chrono::milliseconds k_worktree_timeout{10'000};
 inline constexpr std::chrono::milliseconds k_network_timeout{120'000};
 
 // Runs `git <args>` with `repo` as the working directory (empty = inherit).
-// A requested stop kills the child and reports cancelled.
+// A requested stop kills the child and reports cancelled. Every call
+// carries the always-on hygiene pair (GIT_TERMINAL_PROMPT=0,
+// GIT_OPTIONAL_LOCKS=0); `env` adds or overrides entries on top (UTF-8
+// pairs, empty = no extra entries).
 Command_result run(const std::filesystem::path &repo,
                    const std::vector<std::string> &args,
                    std::chrono::milliseconds timeout,
-                   std::stop_token stop = {});
+                   std::stop_token stop = {},
+                   std::vector<std::pair<std::string, std::string>> env = {});
 
 // Runs a user command line through the platform shell (/bin/sh -c,
 // cmd.exe /c) with the same timeout and cancellation contract.

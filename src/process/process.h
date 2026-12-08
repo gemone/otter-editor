@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace otter::process {
@@ -23,6 +24,16 @@ struct Spawn_options {
   // stderr are delivered by one thread, in arrival order per stream.
   std::function<void(std::string_view)> on_stdout;
   std::function<void(std::string_view)> on_stderr;
+
+  // UTF-8 name/value overrides merged over the inherited environment.
+  // Empty keeps today's behaviour (the child inherits verbatim). A pair
+  // with an empty value sets the variable to "": callers that need to
+  // remove a variable must be explicit elsewhere — requiring an unset is
+  // not part of the contract yet.
+  //
+  // Declared last so the positional aggregate initialisers above keep
+  // their meaning.
+  std::vector<std::pair<std::string, std::string>> env;
 };
 
 class Child {

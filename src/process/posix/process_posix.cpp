@@ -4,14 +4,24 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <mutex>
 #include <poll.h>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
+
+// The live environment block (glibc/macOS declare it in libc, not in a
+// header). Declared at global scope: inside a namespace it would name a
+// different symbol.
+extern char **environ;
 
 namespace otter::process {
 
@@ -58,6 +68,115 @@ bool write_all(int fd, std::string_view bytes) {
     return false;
   }
   return true;
+}
+
+// execvpe does not exist on macOS, and execvp cannot take an explicit
+// block, so the program is resolved against the effective PATH in the
+// parent — before fork, where allocation is still safe. A name containing a
+// slash is passed through verbatim (execvp semantics: relative to the
+// child's cwd after chdir).
+std::string resolve_program(
+    const std::string &command,
+    const std::vector<std::pair<std::string, std::string>> &overrides,
+    const std::string &cwd) {
+  if (command.empty() || command.find('/') != std::string::npos)
+    return command;
+
+  const std::string *path_override = nullptr;
+  for (const auto &[name, value] : overrides) {
+    if (name == "PATH")
+      path_override = &value; // last override wins, matching execve
+  }
+  std::string path;
+  if (path_override != nullptr) {
+    path = *path_override;
+  } else if (const char *inherited = std::getenv("PATH")) {
+    path = inherited;
+  }
+  if (path.empty())
+    path = "/usr/local/bin:/usr/bin:/bin";
+
+  std::size_t start = 0;
+  while (start <= path.size()) {
+    std::size_t end = path.find(':', start);
+    if (end == std::string::npos)
+      end = path.size();
+    std::string dir = path.substr(start, end - start);
+    if (dir.empty())
+      dir = "."; // an empty PATH element means the current directory
+    // A relative PATH entry names a location under the CHILD's working
+    // directory, not the parent's: execvp resolves after chdir. Join the
+    // target cwd here so the pre-fork access() check tests the same file
+    // execve will run.
+    std::string base = dir;
+    if (!cwd.empty() && dir.front() != '/') {
+      base = cwd;
+      if (base.back() != '/')
+        base.push_back('/');
+      base += dir;
+    }
+    const std::string candidate = base + "/" + command;
+    struct stat info {};
+    if (::stat(candidate.c_str(), &info) == 0 && S_ISREG(info.st_mode) &&
+        ::access(candidate.c_str(), X_OK) == 0)
+      return candidate;
+    if (end == path.size())
+      break;
+    start = end + 1;
+  }
+  // Not found: execve fails and the child exits 127, the same outcome an
+  // execvp miss gives.
+  return command;
+}
+
+// Merges overrides over the inherited environ. Both vectors are filled in
+// the parent; the child only reads the stable pointers and calls execve,
+// never allocating after fork.
+void build_environment(
+    const std::vector<std::pair<std::string, std::string>> &overrides,
+    std::vector<std::string> &storage, std::vector<char *> &pointers) {
+  // Last override wins, matching resolve_program's PATH scan: a duplicated
+  // name must not leave two entries whose getenv order disagrees with the
+  // program actually resolved.
+  std::vector<std::pair<std::string, std::string>> effective;
+  effective.reserve(overrides.size());
+  for (const auto &entry : overrides) {
+    bool replaced = false;
+    for (auto &existing : effective) {
+      if (existing.first == entry.first) {
+        existing.second = entry.second;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced)
+      effective.push_back(entry);
+  }
+  const auto overridden = [&effective](std::string_view name) {
+    for (const auto &override_entry : effective) {
+      if (override_entry.first == name)
+        return true;
+    }
+    return false;
+  };
+  for (char **entry = environ; entry != nullptr && *entry != nullptr;
+       ++entry) {
+    const std::string_view text(*entry);
+    const std::size_t eq = text.find('=');
+    if (eq != std::string_view::npos && overridden(text.substr(0, eq)))
+      continue;
+    storage.emplace_back(text);
+  }
+  for (const auto &override_entry : effective) {
+    std::string entry = override_entry.first;
+    entry.push_back('=');
+    entry += override_entry.second;
+    storage.push_back(std::move(entry));
+  }
+  pointers.reserve(storage.size() + 1);
+  for (std::string &entry : storage)
+    pointers.push_back(entry.data());
+  pointers.push_back(nullptr);
 }
 
 } // namespace
@@ -189,6 +308,20 @@ private:
       argv.push_back(const_cast<char *>(arg.c_str()));
     argv.push_back(nullptr);
 
+    // The same no-allocation-after-fork rule applies to the environment:
+    // the merged block and the PATH resolution happen here. With no
+    // overrides the child keeps plain execvp, preserving its exact
+    // semantics.
+    const bool inject_env = !options_.env.empty();
+    std::string resolved_program;
+    std::vector<std::string> env_storage;
+    std::vector<char *> env_pointers;
+    if (inject_env) {
+      resolved_program =
+          resolve_program(options_.command, options_.env, options_.cwd);
+      build_environment(options_.env, env_storage, env_pointers);
+    }
+
     const pid_t pid = ::fork();
     if (pid < 0) {
       ::close(in[0]);
@@ -211,7 +344,10 @@ private:
       ::close(err[1]);
       if (!options_.cwd.empty() && ::chdir(options_.cwd.c_str()) != 0)
         ::_exit(126);
-      ::execvp(options_.command.c_str(), argv.data());
+      if (inject_env)
+        ::execve(resolved_program.c_str(), argv.data(), env_pointers.data());
+      else
+        ::execvp(options_.command.c_str(), argv.data());
       ::_exit(127);
     }
 

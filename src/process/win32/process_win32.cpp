@@ -13,8 +13,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
+#include <cwchar>
 #include <cwctype>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -95,8 +97,12 @@ bool is_bare_name(const std::wstring &name) {
 
 // CreateProcessW only appends .exe, so a bare name that is an npm-style
 // shim would never be found. Search PATH with the PATHEXT order cmd uses.
-std::wstring resolve_on_path(const std::wstring &name) {
-  const wchar_t *path = ::_wgetenv(L"PATH");
+// The block's own PATH override wins over the inherited one, matching the
+// POSIX resolver.
+std::wstring resolve_on_path(const std::wstring &name,
+                             const std::wstring *path_override) {
+  const wchar_t *path =
+      path_override != nullptr ? path_override->c_str() : ::_wgetenv(L"PATH");
   if (path == nullptr)
     return {};
   static constexpr const wchar_t *kExtensions[] = {L".com", L".exe", L".bat",
@@ -173,6 +179,65 @@ bool make_pipe(DWORD server_access, DWORD client_access, HANDLE &server,
     return false;
   }
   return true;
+}
+
+// Windows compares environment names case-insensitively; merging in a map
+// with an ordinal-fold comparator gives both the override semantics and the
+// sorted order CreateProcessW documents.
+struct Case_insensitive_less {
+  // CreateProcessW documents the block order as case-insensitive Unicode
+  // ordinal, independent of locale; _wcsicmp follows setlocale, so the
+  // ordinal comparator is the exact one.
+  bool operator()(const std::wstring &left, const std::wstring &right) const {
+    const int order =
+        ::CompareStringOrdinal(left.c_str(), static_cast<int>(left.size()),
+                               right.c_str(), static_cast<int>(right.size()),
+                               TRUE);
+    if (order == CSTR_LESS_THAN)
+      return true;
+    if (order == CSTR_GREATER_THAN)
+      return false;
+    return left < right; // folded-equal names keep a strict order
+  }
+};
+
+// "=C:=C:\dir" (a drive-relative pseudo variable) has the name "=C:".
+std::wstring environment_name(const std::wstring &entry) {
+  const std::wstring::size_type begin =
+      (!entry.empty() && entry[0] == L'=') ? 1 : 0;
+  const std::wstring::size_type eq = entry.find(L'=', begin);
+  return eq == std::wstring::npos ? entry : entry.substr(0, eq);
+}
+
+// Builds a sorted, double-NUL-terminated UTF-16 block: the inherited
+// environment with the overrides applied. A child spawned with nullptr
+// (empty overrides) inherits the parent verbatim, so the merge is skipped.
+std::vector<wchar_t> build_environment_block(
+    const std::vector<std::pair<std::string, std::string>> &overrides) {
+  std::vector<wchar_t> block;
+  if (overrides.empty())
+    return block;
+
+  std::map<std::wstring, std::wstring, Case_insensitive_less> merged;
+  if (wchar_t *inherited = ::GetEnvironmentStringsW()) {
+    for (const wchar_t *entry = inherited; *entry != L'\0';
+         entry += std::wcslen(entry) + 1) {
+      merged[environment_name(entry)] = entry;
+    }
+    ::FreeEnvironmentStringsW(inherited);
+  }
+  for (const auto &[name, value] : overrides) {
+    std::wstring wide_name = platform::utf8_to_utf16(name);
+    merged[wide_name] = wide_name + L"=" + platform::utf8_to_utf16(value);
+  }
+
+  for (const auto &variable : merged) {
+    const std::wstring &entry = variable.second;
+    block.insert(block.end(), entry.begin(), entry.end());
+    block.push_back(L'\0');
+  }
+  block.push_back(L'\0'); // the block's second terminator
+  return block;
 }
 
 } // namespace
@@ -379,8 +444,18 @@ private:
 
     std::wstring command = platform::utf8_to_utf16(options_.command);
     bool batch = is_batch_file(command);
+    // The environment block's PATH (if overridden) also decides bare-name
+    // resolution, so resolution and the child's getenv agree.
+    std::wstring path_storage;
+    const std::wstring *path_override = nullptr;
+    for (const auto &[name, value] : options_.env) {
+      if (name == "PATH") {
+        path_storage = platform::utf8_to_utf16(value);
+        path_override = &path_storage;
+      }
+    }
     if (!batch && is_bare_name(command)) {
-      const std::wstring resolved = resolve_on_path(command);
+      const std::wstring resolved = resolve_on_path(command, path_override);
       if (!resolved.empty()) {
         command = resolved;
         batch = is_batch_file(command);
@@ -390,6 +465,11 @@ private:
         batch ? build_batch_command_line(command, options_.args)
               : build_command_line(command, options_.args);
     std::wstring cwd = platform::utf8_to_utf16(options_.cwd);
+    // Outlives the CreateProcessW call below, which copies the block.
+    std::vector<wchar_t> environment_block =
+        build_environment_block(options_.env);
+    LPVOID environment =
+        environment_block.empty() ? nullptr : environment_block.data();
     PROCESS_INFORMATION pi{};
     // CREATE_SUSPENDED: the job must own the child before it can spawn
     // anything, or a .cmd shim's grandchild can escape the job in that window.
@@ -398,7 +478,7 @@ private:
         ::CreateProcessW(nullptr, command_line.data(), nullptr, nullptr, TRUE,
                          EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW |
                              CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-                         nullptr, cwd.empty() ? nullptr : cwd.c_str(),
+                         environment, cwd.empty() ? nullptr : cwd.c_str(),
                          &si.StartupInfo, &pi);
     if (attributes_ready)
       ::DeleteProcThreadAttributeList(attributes);

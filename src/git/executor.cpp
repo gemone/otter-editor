@@ -1,8 +1,11 @@
 #include "git/executor.h"
 
+#include "log/log.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -11,12 +14,17 @@ namespace otter::git {
 
 namespace {
 
+const otter::log::Logger log_ = {};
+
 struct Job {
   std::uint64_t id = 0;
   std::filesystem::path repo;
   std::vector<std::string> args;
   std::string shell_line; // non-empty = the shell path (custom commands)
   std::chrono::milliseconds timeout{0};
+  // Non-null = a caller task (parsing, slot writes) run on the lane worker;
+  // it takes precedence over the argv/shell fields.
+  std::function<void(std::stop_token)> task;
 };
 
 } // namespace
@@ -49,17 +57,24 @@ struct Executor::Impl {
         std::jthread([this](std::stop_token stop) { loop(network, stop); });
   }
 
-  ~Impl() {
+  ~Impl() { shutdown(); }
+
+  void shutdown() {
     for (Lane_worker *worker : {&local, &network}) {
       {
         std::lock_guard lock(worker->mutex);
         worker->stopping = true;
       }
-      worker->thread.request_stop(); // a running git sees it within one poll
+      worker->thread.request_stop(); // a running job sees it within one poll
       worker->cv.notify_all();
     }
-    // The jthread destructors join here; a queued-but-unstarted job is
-    // dropped, never run.
+    // Join here so shutdown() has really stopped the lanes; a queued-but-
+    // unstarted job is dropped, never run. A task that blocks must poll its
+    // stop token, or this join waits for it.
+    for (Lane_worker *worker : {&local, &network}) {
+      if (worker->thread.joinable())
+        worker->thread.join();
+    }
   }
 
   void loop(Lane_worker &worker, std::stop_token stop) {
@@ -73,6 +88,18 @@ struct Executor::Impl {
           return;
         job = std::move(worker.queue.front());
         worker.queue.pop_front();
+      }
+      if (job.task) {
+        // A throwing task must never kill the lane: report and keep the
+        // worker alive for the next job.
+        try {
+          job.task(stop);
+        } catch (const std::exception &error) {
+          log_.error("git lane task threw: {}", error.what());
+        } catch (...) {
+          log_.error("git lane task threw a non-standard exception");
+        }
+        continue; // tasks publish through their own slot, not Finished
       }
       Command_result result =
           job.shell_line.empty()
@@ -124,6 +151,24 @@ std::uint64_t Executor::submit_shell(Lane lane, std::filesystem::path repo,
   worker.cv.notify_one();
   return id;
 }
+
+std::uint64_t Executor::submit_task(
+    Lane lane, std::function<void(std::stop_token)> task) {
+  Impl::Lane_worker &worker =
+      lane == Lane::network ? impl_->network : impl_->local;
+  Job job;
+  job.id = impl_->next_id.fetch_add(1, std::memory_order_relaxed);
+  job.task = std::move(task);
+  const std::uint64_t id = job.id;
+  {
+    std::lock_guard lock(worker.mutex);
+    worker.queue.push_back(std::move(job));
+  }
+  worker.cv.notify_one();
+  return id;
+}
+
+void Executor::shutdown() { impl_->shutdown(); }
 
 std::vector<Finished> Executor::take_finished() {
   std::vector<Finished> out;

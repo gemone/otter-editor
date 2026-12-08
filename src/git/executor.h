@@ -23,7 +23,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -57,10 +59,24 @@ public:
                              std::string command_line,
                              std::chrono::milliseconds timeout);
 
+  // Runs `task` on the lane worker: FIFO behind the lane's argv jobs on
+  // local, independent on network. The token is the worker's stop token,
+  // requested on shutdown/destruction, so a task that blocks must poll it
+  // and return. A task that throws is logged and the worker continues; it
+  // publishes no Finished entry — it owns whatever slot it writes.
+  std::uint64_t submit_task(Lane lane,
+                            std::function<void(std::stop_token)> task);
+
+  // Stops both workers now: queued jobs are dropped, a running argv job is
+  // killed and a running task observes its stop token. Idempotent; the
+  // destructor calls it. No submit runs after shutdown.
+  void shutdown();
+
   // Main thread: every finished job since the last call, oldest first.
   std::vector<Finished> take_finished();
 
-  // Queued (not yet started) jobs on the lane, for diagnostics.
+  // Queued (not yet started) jobs on the lane, for diagnostics. Counts argv
+  // jobs and tasks alike.
   std::size_t queued(Lane lane) const;
 
 private:

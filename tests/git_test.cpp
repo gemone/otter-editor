@@ -6,6 +6,7 @@
 #include "git/client.h"
 #include "git/command.h"
 #include "git/executor.h"
+#include "git/status.h"
 
 #include <atomic>
 #include <chrono>
@@ -454,4 +455,520 @@ TEST_CASE("a cancelled discovery never installs its result") {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   CHECK_FALSE(client.repo().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// porcelain v2 status parser (G-K2)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using otter::git::Change;
+using otter::git::Repo_status;
+
+// 40-hex object ids: any two distinct ones are enough to keep the fixtures
+// honest (the parser never interprets them).
+constexpr std::string_view kOid = "0123456789abcdef0123456789abcdef01234567";
+constexpr std::string_view kH1 = "1111111111111111111111111111111111111111";
+constexpr std::string_view kH2 = "2222222222222222222222222222222222222222";
+constexpr std::string_view kH3 = "3333333333333333333333333333333333333333";
+
+std::string header(std::string_view key, std::string_view value) {
+  std::string out = "# ";
+  out.append(key.data(), key.size());
+  out.push_back(' ');
+  out.append(value.data(), value.size());
+  return out;
+}
+
+// -z separators are appended with their explicit length: a fixture never
+// becomes a C string, so an embedded NUL in a path would survive.
+std::string joined(std::initializer_list<std::string_view> records) {
+  std::string out;
+  for (const std::string_view record : records) {
+    out.append(record.data(), record.size());
+    out.push_back('\0');
+  }
+  return out;
+}
+
+otter::git::Status_result
+parse(std::initializer_list<std::string_view> records) {
+  return otter::git::parse_status(joined(records));
+}
+
+// `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+std::string ordinary(std::string_view xy, std::string_view path) {
+  std::string out = "1 ";
+  out.append(xy.data(), xy.size());
+  out += " N... 100644 100644 100644 ";
+  out.append(kH1.data(), kH1.size());
+  out.push_back(' ');
+  out.append(kH2.data(), kH2.size());
+  out.push_back(' ');
+  out.append(path.data(), path.size());
+  return out;
+}
+
+// `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>` where the source
+// path is the next NUL chunk, not part of this record.
+std::string rename_record(std::string_view xy, std::string_view score,
+                          std::string_view path) {
+  std::string out = "2 ";
+  out.append(xy.data(), xy.size());
+  out += " N... 100644 100644 100644 ";
+  out.append(kH1.data(), kH1.size());
+  out.push_back(' ');
+  out.append(kH2.data(), kH2.size());
+  out.push_back(' ');
+  out.append(score.data(), score.size());
+  out.push_back(' ');
+  out.append(path.data(), path.size());
+  return out;
+}
+
+// `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+std::string unmerged_record(std::string_view xy, std::string_view path) {
+  std::string out = "u ";
+  out.append(xy.data(), xy.size());
+  out += " N... 100644 100644 100644 100644 ";
+  out.append(kH1.data(), kH1.size());
+  out.push_back(' ');
+  out.append(kH2.data(), kH2.size());
+  out.push_back(' ');
+  out.append(kH3.data(), kH3.size());
+  out.push_back(' ');
+  out.append(path.data(), path.size());
+  return out;
+}
+
+std::string untracked(std::string_view path) {
+  std::string out = "? ";
+  out.append(path.data(), path.size());
+  return out;
+}
+
+std::string ignored(std::string_view path) {
+  std::string out = "! ";
+  out.append(path.data(), path.size());
+  return out;
+}
+
+} // namespace
+
+TEST_CASE("status T1 parses a worktree modification with a spaced path") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      header("branch.upstream", "origin/main"),
+      header("branch.ab", "+0 -0"),
+      ordinary(".M", "src/a file.cpp"),
+  });
+  REQUIRE(result.ok());
+  const Repo_status &status = *result.status;
+  CHECK(status.branch.head == "main");
+  CHECK_FALSE(status.branch.detached);
+  CHECK(status.branch.oid == kOid);
+  CHECK(status.branch.upstream == "origin/main");
+  CHECK(status.branch.ahead == 0);
+  CHECK(status.branch.behind == 0);
+  REQUIRE(status.files.size() == 1);
+  const otter::git::File_status &file = status.files[0];
+  CHECK(file.path == "src/a file.cpp");
+  CHECK(file.orig_path.empty());
+  CHECK(file.index == Change::none);
+  CHECK(file.worktree == Change::modified);
+  CHECK_FALSE(file.unmerged);
+  CHECK(file.raw_x == '.');
+  CHECK(file.raw_y == 'M');
+}
+
+TEST_CASE("status T2 parses a staged addition") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      ordinary("A.", "docs/new.md"),
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 1);
+  const otter::git::File_status &file = result.status->files[0];
+  CHECK(file.path == "docs/new.md");
+  CHECK(file.index == Change::added);
+  CHECK(file.worktree == Change::none);
+  CHECK(file.raw_x == 'A');
+  CHECK(file.raw_y == '.');
+}
+
+TEST_CASE("status T3 parses deletions on either side") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      ordinary("D.", "staged-gone.txt"),
+      ordinary(".D", "wt-gone.txt"),
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 2);
+  CHECK(result.status->files[0].path == "staged-gone.txt");
+  CHECK(result.status->files[0].index == Change::deleted);
+  CHECK(result.status->files[0].worktree == Change::none);
+  CHECK(result.status->files[1].path == "wt-gone.txt");
+  CHECK(result.status->files[1].index == Change::none);
+  CHECK(result.status->files[1].worktree == Change::deleted);
+}
+
+TEST_CASE("status T4 parses both-sided modification and type changes") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      ordinary("MM", "both.txt"),
+      ordinary("T.", "link"),
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 2);
+  CHECK(result.status->files[0].index == Change::modified);
+  CHECK(result.status->files[0].worktree == Change::modified);
+  CHECK(result.status->files[1].index == Change::type_changed);
+  CHECK(result.status->files[1].worktree == Change::none);
+  CHECK(result.status->files[1].raw_x == 'T');
+}
+
+TEST_CASE("status T5 parses a rename and consumes its source chunk") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      rename_record("R.", "R100", "src/new name.cpp"),
+      "src/old name.cpp",
+  });
+  REQUIRE(result.ok());
+  // The source chunk was consumed, not dispatched as a second record.
+  REQUIRE(result.status->files.size() == 1);
+  const otter::git::File_status &file = result.status->files[0];
+  CHECK(file.path == "src/new name.cpp");
+  CHECK(file.orig_path == "src/old name.cpp");
+  CHECK(file.index == Change::renamed);
+  CHECK(file.worktree == Change::none);
+  CHECK(file.raw_x == 'R');
+  CHECK_FALSE(file.unmerged);
+}
+
+TEST_CASE("status T6 parses a copy") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      rename_record("C.", "C75", "copy.txt"),
+      "src.txt",
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 1);
+  const otter::git::File_status &file = result.status->files[0];
+  CHECK(file.path == "copy.txt");
+  CHECK(file.orig_path == "src.txt");
+  CHECK(file.index == Change::copied);
+  CHECK(file.worktree == Change::none);
+  CHECK(file.raw_x == 'C');
+}
+
+TEST_CASE("status T7 parses untracked paths and keeps a trailing slash") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      untracked("build/"),
+      untracked("notes.txt"),
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 2);
+  CHECK(result.status->files[0].path == "build/");
+  CHECK(result.status->files[1].path == "notes.txt");
+  for (const auto &file : result.status->files) {
+    CHECK(file.index == Change::none);
+    CHECK(file.worktree == Change::untracked);
+    CHECK_FALSE(file.unmerged);
+    CHECK(file.orig_path.empty());
+    CHECK(file.raw_x == ' ');
+    CHECK(file.raw_y == '?');
+  }
+}
+
+TEST_CASE("status T8 parses all seven unmerged codes") {
+  const struct {
+    std::string_view xy;
+    Change index;
+    Change worktree;
+    std::string_view path;
+  } cases[] = {
+      {"DD", Change::deleted, Change::deleted, "conflict-DD.txt"},
+      {"AU", Change::added, Change::unmerged, "conflict-AU.txt"},
+      {"UD", Change::unmerged, Change::deleted, "conflict-UD.txt"},
+      {"UA", Change::unmerged, Change::added, "conflict-UA.txt"},
+      {"DU", Change::deleted, Change::unmerged, "conflict-DU.txt"},
+      {"AA", Change::added, Change::added, "conflict-AA.txt"},
+      {"UU", Change::unmerged, Change::unmerged, "conflict-UU.txt"},
+  };
+
+  std::string text;
+  auto add = [&](std::string_view record) {
+    text.append(record.data(), record.size());
+    text.push_back('\0');
+  };
+  add(header("branch.oid", kOid));
+  add(header("branch.head", "main"));
+  for (const auto &entry : cases)
+    add(unmerged_record(entry.xy, entry.path));
+
+  const auto result = otter::git::parse_status(text);
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 7);
+  for (std::size_t i = 0; i < 7; ++i) {
+    const otter::git::File_status &file = result.status->files[i];
+    CHECK(file.path == cases[i].path);
+    CHECK(file.index == cases[i].index);
+    CHECK(file.worktree == cases[i].worktree);
+    CHECK(file.unmerged);
+    CHECK(file.raw_x == cases[i].xy[0]);
+    CHECK(file.raw_y == cases[i].xy[1]);
+  }
+}
+
+TEST_CASE("status T9 parses ahead/behind regardless of header order") {
+  const auto result = parse({
+      // Deliberately out of the usual order: headers are keyed, not positional.
+      header("branch.ab", "+3 -2"),
+      header("branch.upstream", "origin/feature"),
+      header("branch.head", "work"),
+      header("branch.oid", kOid),
+  });
+  REQUIRE(result.ok());
+  CHECK(result.status->branch.head == "work");
+  CHECK(result.status->branch.upstream == "origin/feature");
+  CHECK(result.status->branch.ahead == 3);
+  CHECK(result.status->branch.behind == 2);
+}
+
+TEST_CASE("status T10 parses a detached head") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "(detached)"),
+  });
+  REQUIRE(result.ok());
+  CHECK(result.status->branch.detached);
+  CHECK(result.status->branch.head.empty());
+  CHECK(result.status->branch.upstream.empty());
+  CHECK(result.status->branch.ahead == 0);
+  CHECK(result.status->branch.behind == 0);
+
+  // A crafted ordering cannot leave a detached head with an upstream.
+  const auto reordered = parse({
+      header("branch.oid", kOid),
+      header("branch.upstream", "origin/main"),
+      header("branch.ab", "+2 -1"),
+      header("branch.head", "(detached)"),
+  });
+  REQUIRE(reordered.ok());
+  CHECK(reordered.status->branch.detached);
+  CHECK(reordered.status->branch.upstream.empty());
+  CHECK(reordered.status->branch.ahead == 0);
+  CHECK(reordered.status->branch.behind == 0);
+}
+
+TEST_CASE("status T11 treats an unborn repository as an empty oid") {
+  const auto initial = parse({
+      header("branch.oid", "(initial)"),
+      header("branch.head", "main"),
+  });
+  REQUIRE(initial.ok());
+  CHECK(initial.status->branch.oid.empty());
+  CHECK(initial.status->branch.head == "main");
+
+  const std::string zeros40(40, '0');
+  const auto short_zeros = parse({header("branch.oid", zeros40)});
+  REQUIRE(short_zeros.ok());
+  CHECK(short_zeros.status->branch.oid.empty());
+
+  const std::string zeros64(64, '0');
+  const auto long_zeros = parse({header("branch.oid", zeros64)});
+  REQUIRE(long_zeros.ok());
+  CHECK(long_zeros.status->branch.oid.empty());
+
+  const auto real = parse({header("branch.oid", kOid)});
+  REQUIRE(real.ok());
+  CHECK(real.status->branch.oid == kOid);
+}
+
+TEST_CASE("status T12 rejects malformed input without a partial model") {
+  const auto junk = parse({"x junk"});
+  CHECK_FALSE(junk.ok());
+  CHECK_FALSE(junk.error.empty());
+  CHECK(junk.error.rfind("status: ", 0) == 0);
+
+  // A lone unknown byte must error, never throw on a short chunk.
+  const auto lone = parse({"x"});
+  CHECK_FALSE(lone.ok());
+  CHECK_FALSE(lone.error.empty());
+
+  const auto short_record = parse({"1 .M N..."});
+  CHECK_FALSE(short_record.ok());
+  CHECK_FALSE(short_record.error.empty());
+
+  const auto bad_ab = parse({header("branch.ab", "+x -1")});
+  CHECK_FALSE(bad_ab.ok());
+  CHECK_FALSE(bad_ab.error.empty());
+
+  const auto missing_source = parse({
+      header("branch.oid", kOid),
+      rename_record("R.", "R100", "new.cpp"),
+  });
+  CHECK_FALSE(missing_source.ok());
+  CHECK_FALSE(missing_source.error.empty());
+
+  // An empty chunk in the source slot is a missing source, not a skipped one.
+  const auto empty_source = parse({
+      header("branch.oid", kOid),
+      rename_record("R.", "R100", "new.cpp"),
+      "",
+  });
+  CHECK_FALSE(empty_source.ok());
+  CHECK_FALSE(empty_source.error.empty());
+
+  // Unknown change letters are rejected, not mapped to none.
+  const auto unknown_letter = parse({
+      header("branch.oid", kOid),
+      ordinary("Z.", "odd.txt"),
+  });
+  CHECK_FALSE(unknown_letter.ok());
+  CHECK_FALSE(unknown_letter.error.empty());
+
+  // A type-2 record must be a rename or copy on the index side.
+  const auto bad_rename = parse({
+      header("branch.oid", kOid),
+      rename_record("MM", "R100", "new.cpp"),
+      "old.cpp",
+  });
+  CHECK_FALSE(bad_rename.ok());
+  CHECK_FALSE(bad_rename.error.empty());
+
+  // branch.ab is strict: overflow and trailing junk are errors.
+  const auto ab_overflow =
+      parse({header("branch.ab", "+99999999999999999999 -0")});
+  CHECK_FALSE(ab_overflow.ok());
+  const auto ab_trailing = parse({header("branch.ab", "+3 -2x")});
+  CHECK_FALSE(ab_trailing.ok());
+
+  // A known header without a value must not read as an empty state.
+  const auto no_oid = parse({"# branch.oid"});
+  CHECK_FALSE(no_oid.ok());
+  const auto no_head = parse({"# branch.head"});
+  CHECK_FALSE(no_head.ok());
+  const auto no_upstream = parse({"# branch.upstream"});
+  CHECK_FALSE(no_upstream.ok());
+}
+
+TEST_CASE("status T17 keeps a dispatch-shaped rename source as a path") {
+  // The source chunk is consumed raw, so it may start with '#' or '1'
+  // without being dispatched as its own record.
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      rename_record("R.", "R100", "new.cpp"),
+      "#branch.head forged",
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 1);
+  CHECK(result.status->files[0].path == "new.cpp");
+  CHECK(result.status->files[0].orig_path == "#branch.head forged");
+}
+
+TEST_CASE("status T13 preserves UTF-8 path bytes") {
+  const std::string path = "目录/说明 文档.txt";
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      untracked(path),
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 1);
+  CHECK(result.status->files[0].path == path);
+  // Byte count, not a re-encoded form.
+  CHECK(result.status->files[0].path.size() == path.size());
+}
+
+TEST_CASE("status T14 preserves tabs, newlines and trailing spaces in paths") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      untracked("a\tb"),
+      untracked("line\nbreak"),
+      untracked("tail "),
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 3);
+  CHECK(result.status->files[0].path == "a\tb");
+  CHECK(result.status->files[1].path == "line\nbreak");
+  CHECK(result.status->files[1].path.find('\n') != std::string::npos);
+  CHECK(result.status->files[2].path == "tail ");
+
+  // '\r' is data under -z, and a type-1 path may start with a space (the
+  // parser splits only at the known fixed fields).
+  const auto carriage = parse({
+      header("branch.oid", kOid),
+      untracked("\r"),
+  });
+  REQUIRE(carriage.ok());
+  CHECK(carriage.status->files[0].path == "\r");
+
+  const auto lead = parse({
+      header("branch.oid", kOid),
+      ordinary(".M", " lead"),
+  });
+  REQUIRE(lead.ok());
+  CHECK(lead.status->files[0].path == " lead");
+}
+
+TEST_CASE("status T15 tolerates ignored records") {
+  const auto result = parse({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      ignored("build/"),
+  });
+  REQUIRE(result.ok());
+  REQUIRE(result.status->files.size() == 1);
+  const otter::git::File_status &file = result.status->files[0];
+  CHECK(file.path == "build/");
+  CHECK(file.index == Change::none);
+  CHECK(file.worktree == Change::ignored);
+  CHECK(file.raw_x == ' ');
+  CHECK(file.raw_y == '!');
+}
+
+TEST_CASE("status T16 tolerates a missing final NUL and ignores unknown keys") {
+  std::string no_final = joined({
+      header("branch.oid", kOid),
+      header("branch.head", "main"),
+      untracked("no-nul.txt"),
+  });
+  REQUIRE_FALSE(no_final.empty());
+  no_final.pop_back(); // the last record now ends at EOF, not at a NUL
+  const auto unterminated = otter::git::parse_status(no_final);
+  REQUIRE(unterminated.ok());
+  REQUIRE(unterminated.status->files.size() == 1);
+  CHECK(unterminated.status->files[0].path == "no-nul.txt");
+
+  const auto unknown = parse({
+      header("branch.oid", kOid),
+      header("branch.whatever", "ignored"),
+      header("branch.head", "main"),
+  });
+  REQUIRE(unknown.ok());
+  CHECK(unknown.status->branch.head == "main");
+
+  // Repeated keys are last-wins.
+  const auto repeated = parse({
+      header("branch.head", "first"),
+      header("branch.head", "second"),
+  });
+  REQUIRE(repeated.ok());
+  CHECK(repeated.status->branch.head == "second");
+
+  const auto empty = otter::git::parse_status(std::string_view{});
+  CHECK_FALSE(empty.ok());
+  CHECK_FALSE(empty.error.empty());
 }

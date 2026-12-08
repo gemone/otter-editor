@@ -117,6 +117,14 @@ void App::note_save_for_watch(const std::string &path, std::uint64_t now_ms) {
 
 void App::handle_watch_event(const file::Watch_event &event,
                              std::uint64_t now_ms) {
+  // Metadata invalidation runs before every route and every early return:
+  // the event means this path's stat changed, and a create/delete/rename
+  // also changed the parent directory's entry set. The tree's next listing
+  // (which may be triggered by the very debounce below) then re-stats
+  // exactly the affected entries.
+  stat_cache_.invalidate(event.path);
+  if (!event.path.parent_path().empty())
+    stat_cache_.invalidate_dir(event.path.parent_path());
   const std::string key = watch_key(event.path);
   // Tree watches route first: an event for a watched dir (the dir itself)
   // or for an entry inside one collapses to "refresh this dir" through the
@@ -1023,6 +1031,10 @@ bool App::service_save() {
     // Our own temp+rename save lands as events; suppress them for a short
     // window so a subsequent external change is not lost behind them.
     note_save_for_watch(path, history::now_ms());
+    // The suppression also hides the save's own metadata invalidation, so
+    // drop the cached stat here: the next listing must see the new size.
+    stat_cache_.invalidate(std::filesystem::path(path));
+    stat_cache_.invalidate_dir(std::filesystem::path(path).parent_path());
     history::Save_anchor anchor;
     anchor.blocks = std::move(outcome->blocks);
     if (auto meta = platform::file_metadata(path); meta)

@@ -678,7 +678,11 @@ void App::draw() {
   // Live job progress (save, cut, replay, paste): one sampler owns the
   // strings and their order; the lane and the slot's width reservation both
   // read this vector so the two cannot drift apart.
-  const std::vector<std::string> badges = sample_progress();
+  std::vector<std::string> badges = sample_progress();
+  // A read-only instance names its state permanently: the writer lock is
+  // held by another instance, so session and recent files stay untouched.
+  if (read_only_)
+    badges.push_back("READ-ONLY");
   const render::Color progress_fg =
       ui::resolve_color(&applied_theme_.styles, "message.progress", kStatusFg);
   if (!statusline.empty()) {

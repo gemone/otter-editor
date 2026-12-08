@@ -184,7 +184,10 @@ render::Color App::message_color(Severity severity) const {
   return ui::resolve_color(&applied_theme_.styles, "message.info", kStatusFg);
 }
 
-App::App() {
+App::App() {  // The tree classifies each listing through the metadata cache: one
+  // batched stat pass instead of a status call per entry, refreshed by the
+  // watcher's invalidation and the save completion below.
+  file_tree_.set_stat_cache(&stat_cache_);
   // Frame-pacing budget: 120 Hz by default (the project's smoothness
   // target). OTTER_FRAME_HZ pins it explicitly; otherwise run() adopts the
   // display's own refresh rate once the window exists (a 60 Hz panel should
@@ -223,6 +226,10 @@ App::App() {
     if (const auto cwd = std::filesystem::current_path(ec); !ec)
       static_cast<void>(set_workspace(cwd));
   }
+
+  // The multi-instance guard runs once the root is settled and before any
+  // state file can be written.
+  acquire_workspace_lock();
 
   // The first buffer exists from construction on: every accessor and the
   // panel wiring below dereference the active tab, and the list never
@@ -429,6 +436,34 @@ App::App() {
   // server. main() restores right after this constructor and before its
   // argv open; an explicit open of an already-restored path dedupes through
   // load_file's find-by-identity.
+}
+
+void App::acquire_workspace_lock() {
+  // No session persistence means no shared state files to guard (tests and
+  // OTTER_NO_SESSION runs must never touch the developer's real locks).
+  if (!session_enabled_)
+    return;
+  const std::string root = workspace_root_string();
+  const std::filesystem::path base = platform::data_dir();
+  if (root.empty() || base.empty())
+    return; // no usable data dir: degrade, nothing to write anyway
+
+  const std::string lock_path =
+      history::hashed_key_path(base, "workspaces", root, ".lock");
+  const std::filesystem::path parent =
+      std::filesystem::path(lock_path).parent_path();
+  if (auto made = platform::ensure_dir(parent); !made) {
+    log_.warning("workspace lock: cannot create " + parent.string());
+    return;
+  }
+  // One exclusive writer per workspace. A shared-lock fallback cannot work
+  // here: a shared request conflicts with the held exclusive lock, so the
+  // second instance simply records the busy answer as read-only.
+  if (workspace_lock_.try_acquire(lock_path))
+    return;
+  read_only_ = true;
+  status_notice_ = "Another instance is editing this project — read-only";
+  log_.warning("workspace lock busy; read-only mode");
 }
 
 App::~App() {

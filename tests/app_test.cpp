@@ -10454,3 +10454,28 @@ TEST_CASE("opening a file over the dashboard leaves the dashboard") {
   // not wedge or crash.
   app.pump_frame_for_test();
 }
+
+TEST_CASE("a held workspace lock makes the instance read-only") {
+  REQUIRE(g_dummy_env);
+  // The workspace guard protects the session and recent stores, so it only
+  // runs when persistence is on — the suite's default turns it off.
+  const Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const std::string root =
+      otter::test::fresh_temp_dir("otter_app_lock_root");
+  std::filesystem::create_directories(root);
+  const Scoped_env_var workspace("OTTER_ROOT", root.c_str());
+
+  // Another instance's writer lock, at the exact path the App derives.
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root, ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  App app;
+  CHECK(app.read_only());
+  // Read-only touches no shared stores: the session write is refused.
+  CHECK_FALSE(app.save_session());
+}

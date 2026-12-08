@@ -87,6 +87,10 @@ void App::note_history_error(const std::optional<history::Error> &error) {
 }
 
 void App::flush_linear_history() {
+  // A read-only instance owns none of the shared stores: navigation,
+  // recent files and the command/search histories stay as loaded.
+  if (read_only_)
+    return;
   linear_history_throttle_.commit(history::now_ms());
   history::save_navigation(nav_, history::navigation_path());
   history::save_recency(recent_, history::recent_path());
@@ -144,8 +148,10 @@ bool App::write_session_file(std::uint64_t now_ms) {
   // has no workspace engaged (a quit flush would stamp the dashboard leaf
   // into the startup root's session file), and the resume teardown's closes
   // each flush the session — mid-resume flushes would clobber the very file
-  // being applied (and an aborted resume would leave it wrecked).
-  if (dashboard_active_ || restoring_session_)
+  // being applied (and an aborted resume would leave it wrecked). A
+  // read-only instance (another instance holds the workspace lock) never
+  // writes the shared file at all.
+  if (dashboard_active_ || restoring_session_ || read_only_)
     return false;
   Session_data data;
   data.workspace_root = workspace_root_string();

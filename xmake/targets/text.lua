@@ -74,6 +74,10 @@ target("file")
     set_kind("static")
     set_languages("c++23")
     otter_asan_policy()
+    -- The tree's directory listing classifies entries through the platform
+    -- metadata layer (the batched stat query), so file now sits above
+    -- platform — platform still depends on nothing above it.
+    add_deps("platform")
     add_files("$(projectdir)/src/file/*.cpp")
 
 -- Commands: the single entity behind bindings, M-x and which-key.

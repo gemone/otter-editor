@@ -1,5 +1,7 @@
 #include "file/tree.h"
 
+#include "platform/file_stat_cache.h"
+
 #include <algorithm>
 #include <system_error>
 #include <unordered_map>
@@ -142,6 +144,14 @@ void Tree::load_children(TreeNode &node) {
   if (ec)
     return;
 
+  // Pass 1: the names that survive the filters, in OS listing order. The
+  // metadata pass comes after, so it can be one batched query for the whole
+  // directory instead of a status call per entry.
+  struct Candidate {
+    std::filesystem::path path;
+    std::string name;
+  };
+  std::vector<Candidate> candidates;
   const std::filesystem::directory_iterator end;
   for (; it != end; it.increment(ec)) {
     if (ec)
@@ -169,20 +179,43 @@ void Tree::load_children(TreeNode &node) {
     // order; the sort below orders it but cannot make membership
     // independent of that order. Reading the whole directory just to pick a
     // deterministic subset would defeat the cap.
-    if (node.children.size() >= config_.max_entries_per_dir) {
+    if (candidates.size() >= config_.max_entries_per_dir) {
       node.truncated = true;
       break;
     }
+    candidates.push_back(Candidate{entry.path(), *name});
+  }
 
-    // symlink_status reports the link itself, so a link to a directory is
-    // seen as a symlink and never treated as a traversable directory.
+  // Pass 2: classify through the cache's batched query when one is
+  // attached (one directory pass on Windows); the per-entry classify is
+  // the fallback for an uncached tree or a vanished entry.
+  std::unordered_map<std::string, platform::File_stat> stats;
+  if (stat_cache_ != nullptr && !candidates.empty()) {
+    std::vector<std::filesystem::path> paths;
+    paths.reserve(candidates.size());
+    for (const Candidate &candidate : candidates)
+      paths.push_back(candidate.path);
+    stats = stat_cache_->get_batch(paths);
+  }
+
+  node.children.reserve(candidates.size());
+  for (Candidate &candidate : candidates) {
     bool is_symlink = false;
     bool is_dir = false;
-    classify(entry.path(), is_symlink, is_dir);
+    const auto found = stats.find(candidate.path.string());
+    if (found != stats.end()) {
+      // The stat reports a symlink as itself, so a link to a directory is
+      // never treated as a traversable directory — the same rule
+      // symlink_status enforced here before.
+      is_symlink = found->second.is_symlink;
+      is_dir = found->second.is_dir && !found->second.is_symlink;
+    } else {
+      classify(candidate.path, is_symlink, is_dir);
+    }
 
     auto child = std::make_unique<TreeNode>();
-    child->path = entry.path();
-    child->name = *name;
+    child->path = candidate.path;
+    child->name = std::move(candidate.name);
     child->is_dir = is_dir;
     child->is_symlink = is_symlink;
     node.children.push_back(std::move(child));

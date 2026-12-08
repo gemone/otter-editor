@@ -18,6 +18,10 @@
 #include <string_view>
 #include <vector>
 
+namespace otter::platform {
+class File_stat_cache;
+}
+
 namespace otter::file {
 
 // What to include and how to order it. Ignore names match the whole entry
@@ -109,6 +113,14 @@ public:
   // currently visible.
   std::optional<std::size_t> selected_index() const;
 
+  // Optional metadata cache (the App's). When set, a directory listing is
+  // classified through ONE batched stat pass instead of a status call per
+  // entry; the cache's watcher-driven invalidation keeps it fresh, so a
+  // refresh after an event re-stats exactly the changed entries.
+  void set_stat_cache(platform::File_stat_cache *cache) {
+    stat_cache_ = cache;
+  }
+
 private:
   void load_children(TreeNode &node);
   void flatten(const TreeNode &node, std::vector<const TreeNode *> &out) const;
@@ -136,6 +148,7 @@ private:
   std::optional<std::size_t> navigation_index() const;
 
   Tree_config config_;
+  platform::File_stat_cache *stat_cache_ = nullptr;
   TreeNode root_;
   bool has_root_ = false;
   std::filesystem::path selected_;

@@ -43,6 +43,8 @@
 #include "file/watcher.h"
 #include "history/anchor.h"
 #include "history/nav_entry.h"
+#include "platform/file_lock.h"
+#include "platform/file_stat_cache.h"
 #include "history/navigable_timeline.h"
 #include "history/recency_log.h"
 #include "history/recent_file.h"
@@ -397,6 +399,11 @@ public:
   // the event through the 150 ms trailing debounce; watch_events_due drains
   // due entries through the policy and returns whether a redraw is due.
   void handle_watch_event(const file::Watch_event &event, std::uint64_t now_ms);
+  // The multi-instance guard: called once from the constructor after the
+  // workspace root is known. The first instance takes the workspace's
+  // exclusive writer lock; a second one (same data dir, same root) is
+  // read-only.
+  void acquire_workspace_lock();
   bool watch_events_due(std::uint64_t now_ms);
   // Reconcile the watcher's directory registrations with the file tree's
   // expanded directories (root included; expanded-under-collapsed excluded
@@ -505,6 +512,11 @@ public:
   const std::filesystem::path &workspace_root() const {
     return workspace_root_;
   }
+  // True when another instance owns this workspace's writer lock: the
+  // session, navigation and recent-file stores stay untouched, and the
+  // status bar names the state. Undo already degrades per file (its journal
+  // lock falls back to memory).
+  bool read_only() const { return read_only_; }
   // Narrow UTF-8 form; empty when no workspace or an unrepresentable path.
   std::string workspace_root_string() const;
   bool set_workspace(const std::filesystem::path &dir);
@@ -1883,6 +1895,11 @@ private:
   // The workspace, or the process cwd when none is set (never empty).
   std::filesystem::path workspace_start() const;
   std::filesystem::path workspace_root_;
+  // The workspace writer lock (a second instance degrades to read-only) and
+  // its flag. The lock file lives under the data dir, keyed like the
+  // session file, and is released with the App.
+  platform::File_lock workspace_lock_;
+  bool read_only_ = false;
   void open_fuzzy();
   void fuzzy_refilter();
   void fuzzy_accept_selected();
@@ -2059,6 +2076,10 @@ private:
       return *pane->tab();
     return *tabs_.front();
   }
+  // File metadata cache for the tree (one batched stat pass per listing)
+  // and the watcher/save invalidation seam. Declared BEFORE file_tree_ so
+  // it outlives the tree that borrows it.
+  platform::File_stat_cache stat_cache_;
   // The sidebar model. Declared BEFORE the panel registry: the registered
   // file tree panel borrows it, so the panel (destroyed with focus_manager_
   // first) never outlives the tree.

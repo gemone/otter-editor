@@ -71,6 +71,9 @@ end
 otter_test("log", "log")
 otter_test("core", "core")
 otter_test("process", {"process", "platform"})
+-- Git CLI runner: argv passthrough, stderr capture, timeout kill, stop
+-- cancellation and the shell path (a real git, no fake process).
+otter_test("git", "git")
 otter_test("rope", "document")
 otter_test("document", "document")
 otter_test("property", "document")

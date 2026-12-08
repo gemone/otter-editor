@@ -57,66 +57,79 @@ ThemeDef default_theme() {
   ThemeDef theme;
   theme.name = "otter-dark";
   theme.styles = {
-      {"default", rgb(208, 208, 208)},
-      {"keyword", rgb(198, 120, 221)},
-      {"string", rgb(152, 195, 121)},
-      {"comment", rgb(92, 110, 125)},
+      // The palette samples the logo: cream text on teal-ink surfaces,
+      // copper as the accent (focus border, tree selection, search match).
+      {"default", rgb(230, 225, 211)},
+      {"keyword", rgb(207, 154, 98)},
+      {"string", rgb(143, 181, 115)},
+      {"comment", rgb(85, 112, 125)},
       {"number", rgb(209, 154, 102)},
-      {"function", rgb(97, 175, 239)},
+      {"function", rgb(86, 163, 196)},
       {"type", rgb(229, 192, 123)},
       {"constant", rgb(209, 154, 102)},
-      {"operator", rgb(86, 182, 194)},
+      {"operator", rgb(79, 160, 172)},
       {"diag.error", rgb(224, 108, 117)},
       {"diag.warning", rgb(229, 192, 123)},
-      {"diag.info", rgb(97, 175, 239)},
-      {"diag.hint", rgb(86, 182, 194)},
-      // Chrome palette. Widgets resolve these BY NAME and keep their
-      // pre-theme constants as fallbacks, so a theme that omits one still
-      // renders exactly as before. Both gutter tints stay clear of the tree
-      // rows (the panels used to blend together): normal numbers are dim, the
-      // caret line is near-white, and the tree text sits between them. The
-      // tree selection band is a translucent blue unlike the gutter tint.
-      {"line.number", rgb(120, 120, 120)},
-      {"line.number.current", rgb(240, 240, 240)},
-      {"tree.text", rgb(176, 176, 176)},
-      {"tree.selection", rgba(64, 96, 200, 90)},
-      {"panel.separator", rgb(90, 90, 90)},
-      // Message-centre modal popup card: its fill and 1px border. A theme
-      // that omits them keeps the palette's exact look (app resolves with
-      // kPanelBg/panel.separator fallbacks).
-      {"message.popup.bg", rgb(24, 24, 24)},
-      {"message.popup.border", rgb(90, 90, 90)},
-      // Overlay scrollbar palette; the panel falls back to the chrome
-      // separator/line-number colors when a theme omits these.
-      {"scrollbar.track", rgb(52, 52, 52)},
-      {"scrollbar.thumb", rgb(120, 120, 120)},
-      // File-tree icon palette. Each id maps to one icon category; a theme
-      // that omits an id falls back to the default text colour (the panel
-      // resolves the name, not a baked-in colour).
-      {"icon.dir", rgb(97, 175, 239)},
-      {"icon.source", rgb(152, 195, 121)},
-      {"icon.doc", rgb(198, 120, 221)},
+      {"diag.info", rgb(86, 163, 196)},
+      {"diag.hint", rgb(79, 160, 172)},
+      {"window.background", rgb(13, 27, 35)},
+      {"line.number", rgb(78, 98, 109)},
+      {"line.number.current", rgb(230, 225, 211)},
+      {"line.current", rgb(20, 38, 46)},
+      {"tree.text", rgb(169, 182, 186)},
+      {"tree.selection", rgba(192, 140, 92, 102)},
+      {"editor.selection", rgba(192, 140, 92, 102)},
+      {"panel.separator", rgb(36, 52, 61)},
+      {"panel.focus", rgb(192, 140, 92)},
+      {"panel.editor.gutter.background", rgb(10, 22, 29)},
+      {"panel.files.background", rgb(10, 22, 29)},
+      {"panel.output.background", rgb(13, 27, 35)},
+      {"tab.strip.bg", rgb(18, 34, 41)},
+      {"tab.active.bg", rgb(26, 46, 56)},
+      {"tab.title", rgb(125, 143, 150)},
+      {"tab.title.active", rgb(230, 225, 211)},
+      {"message.info", rgb(138, 155, 163)},
+      {"message.success", rgb(143, 181, 115)},
+      {"message.warn", rgb(224, 180, 92)},
+      {"message.error", rgb(224, 108, 117)},
+      {"message.progress", rgb(138, 155, 163)},
+      // The redirect-surface vocabulary: bands, cards, the M-x panel,
+      // prompts, completion popups and the statusline all resolve these
+      // shared names, so one palette rules every floating chrome.
+      {"overlay.background", rgb(18, 34, 41)},
+      {"overlay.border", rgb(36, 52, 61)},
+      {"overlay.text", rgb(230, 225, 211)},
+      {"overlay.text.selected", rgb(242, 232, 213)},
+      {"overlay.dim", rgb(125, 143, 150)},
+      {"overlay.selection", rgb(26, 46, 56)},
+      {"overlay.accent", rgb(192, 140, 92)},
+      {"status.background", rgb(18, 34, 41)},
+      {"status.fg", rgb(138, 155, 163)},
+      {"status.accent", rgb(230, 225, 211)},
+      {"scrollbar.track", rgb(20, 37, 45)},
+      {"scrollbar.thumb", rgb(78, 98, 109)},
+      {"search.match", rgba(192, 140, 92, 85)},
+      {"icon.dir", rgb(86, 163, 196)},
+      {"icon.source", rgb(143, 181, 115)},
+      {"icon.doc", rgb(181, 137, 201)},
       {"icon.config", rgb(209, 154, 102)},
-      {"icon.image", rgb(86, 182, 194)},
-      {"icon.binary", rgb(140, 140, 140)},
-      {"icon.unknown", rgb(120, 120, 120)},
-      // Terminal panel (stage 15): the resolved foreground/background/cursor
-      // and the selection wash. A theme that omits them keeps the terminal's
-      // xterm-flavored defaults.
-      {"terminal.foreground", rgb(208, 208, 208)},
-      {"terminal.background", rgb(30, 30, 30)},
-      {"terminal.cursor", rgb(208, 208, 208)},
-      {"terminal.selection", rgba(64, 96, 200, 120)},
-      {"terminal.status", rgb(170, 170, 170)},
-      // Markdown surfaces (LSP hover/diagnostics, message cards). The parser
-      // emits these names per run; a theme that omits one keeps the inline
-      // fallback colours the drawer passes.
-      {"markup.heading", rgb(198, 120, 221)},
-      {"markup.code", rgb(152, 195, 121)},
-      {"markup.link", rgb(97, 175, 239)},
-      {"markup.quote", rgb(92, 110, 125)},
-      {"markup.list", rgb(86, 182, 194)},
-      {"markup.rule", rgb(92, 110, 125)},
+      {"icon.image", rgb(79, 160, 172)},
+      {"icon.binary", rgb(138, 148, 153)},
+      {"icon.unknown", rgb(78, 98, 109)},
+      {"terminal.foreground", rgb(230, 225, 211)},
+      {"terminal.background", rgb(15, 32, 41)},
+      {"terminal.cursor", rgb(230, 225, 211)},
+      {"terminal.selection", rgba(192, 140, 92, 120)},
+      {"terminal.status", rgb(125, 143, 150)},
+      {"markup.heading", rgb(207, 154, 98)},
+      {"markup.code", rgb(143, 181, 115)},
+      {"markup.link", rgb(86, 163, 196)},
+      {"markup.quote", rgb(85, 112, 125)},
+      {"markup.list", rgb(79, 160, 172)},
+      {"markup.rule", rgb(36, 52, 61)},
+      {"panel.dashboard.background", rgb(13, 27, 35)},
+      {"panel.dashboard.text", rgb(230, 225, 211)},
+      {"panel.dashboard.selection", rgb(26, 46, 56)},
   };
   // Diagnostics underline their range (the renderer draws the line when
   // the style asks for it); themes/dark.json carries the same flags.

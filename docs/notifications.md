@@ -222,7 +222,8 @@ otter.message.configure{popup_position="..."} -- 九宫格锚点，返回 boolea
 
 - `message.info` / `message.success` / `message.warn` / `message.error`
   （文字与图标色；P3 起生效：Toast 与 Popup 标题共用）
-- `message.popup.bg` / `message.popup.border`（模态卡片底色与边框）
+- `overlay.background` / `overlay.border`（卡片与所有重定向面的底色与边框，
+  见 overlay.* 共享词汇表）
 - `message.progress`（状态行进度徽标色；P3 起生效）
 
 默认：info 灰、success 绿、warn 琥珀（沿用现 `kNoticeFg`）、error 红。

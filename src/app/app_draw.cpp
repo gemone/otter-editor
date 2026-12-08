@@ -467,10 +467,17 @@ void App::draw() {
   if (use_target && terminal_only && terminal_container_ != nullptr) {
     const ui::Rect &r = terminal_container_->rect();
     backend_->set_clip(r.x, r.y, r.w, r.h);
-    backend_->draw_rect(r.x, r.y, r.w, r.h, {30, 30, 30, 255});
+    backend_->draw_rect(r.x, r.y, r.w, r.h,
+                        ui::resolve_color(&applied_theme_.styles,
+                                          "terminal.background",
+                                          render::Color{30, 30, 30, 255}));
     backend_->clear_clip();
   } else {
-    backend_->clear({30, 30, 30, 255});
+    // The text area's own background: panels paint over it, the editor
+    // body shows through. Theme-keyed so a light theme can go bright.
+    backend_->clear(ui::resolve_color(&applied_theme_.styles,
+                                      "window.background",
+                                      render::Color{30, 30, 30, 255}));
   }
   const auto phase_prep = std::chrono::steady_clock::now();
 
@@ -618,12 +625,18 @@ void App::draw() {
                                    static_cast<int>(backend_->text_ascent()));
   }
 
+  const render::Color status_fg =
+      ui::resolve_color(&applied_theme_.styles, "status.fg", kStatusFg);
+  const render::Color status_accent =
+      ui::resolve_color(&applied_theme_.styles, "status.accent",
+                        kLineNoCurFg);
   // status bar: the statusline slot owns the whole line while it answers
   // (ruling 9); otherwise the built-ins draw. The progress badges and the
   // notice ALWAYS overlay, no matter which segment drew the left side.
   backend_->draw_rect(0.0f, layout_.status_top,
                       static_cast<float>(window_->size().first), kStatusHeight,
-                      kPanelBg);
+                      ui::resolve_color(&applied_theme_.styles, "status.background",
+                                        kPanelBg));
   const editor::Editor_state st = tab().editor.state();
   const float status_y = layout_.status_top + (kStatusHeight - line_h) / 2.0f;
   const float window_width = static_cast<float>(window_->size().first);
@@ -687,7 +700,7 @@ void App::draw() {
   if (!statusline.empty()) {
     // the whole line belongs to the slot: it replaces the built-in left
     // segment and the right-aligned line count (both are in the material)
-    segment(statusline, kStatusFg);
+    segment(statusline, status_fg);
     drawn_statusline_ = statusline;
   } else {
     drawn_statusline_.clear();
@@ -697,7 +710,7 @@ void App::draw() {
     right_reserve = total_w;
     const std::string pos = "Ln " + std::to_string(st.cursor_line + 1) +
                             ", Col " + std::to_string(st.cursor_char_col + 1);
-    segment(pos, kStatusFg);
+    segment(pos, status_fg);
     // mode indicator: whatever state is active names itself here — plugin
     // modes get the badge for free (nothing shows in the pure-Emacs shape).
     // A focused terminal panel names itself TERM: the keyboard is the
@@ -706,7 +719,7 @@ void App::draw() {
         focus_manager_.focus() != nullptr &&
         focus_manager_.focus()->kind() == ui::Widget_kind::terminal;
     if (terminal_focus) {
-      segment("TERM", kLineNoCurFg);
+      segment("TERM", status_accent);
     } else if (const auto *active = states_.active();
                active != nullptr && !active->display_name.empty()) {
       // The gR confirm rides the references state; its surface name is the
@@ -715,7 +728,7 @@ void App::draw() {
           references_band_ && references_band_->mode == detail::Refs_band::Mode::rename;
       segment(rename_band ? std::string_view{"RENAME"}
                           : std::string_view(active->display_name),
-              kLineNoCurFg);
+              status_accent);
     }
     // Macro recording badge: a persistent state, so it rides the passive
     // segment lane next to the mode name instead of the one-shot notice.
@@ -726,10 +739,10 @@ void App::draw() {
     // badge, and the notice lane's gap math below ellipsizes around it. The
     // Lua statusline slot owns the whole line when live (ruling 9), so the
     // built-in segment is drawn only in this branch.
-    segment(tab_status_text(), kLineNoCurFg);
+    segment(tab_status_text(), status_accent);
     total_w = backend_->measure_text(total_shown);
     backend_->draw_text(window_width - kMargin - total_w, status_y, total_shown,
-                        kStatusFg);
+                        status_fg);
   }
   // The job badges, in the sampler's order (save, cut, replay, paste): a
   // background save owns no dialog, a huge cut/delete streams through the

@@ -716,6 +716,12 @@ render::Color App::separator_color() const {
                            kSeparator);
 }
 
+render::Color App::overlay_chrome(std::string_view key,
+                                  render::Color fallback) const {
+  return render::chrome_color(&applied_theme_.styles, "overlay", {}, key,
+                              fallback);
+}
+
 // The band's height (the fuzzy popup only — the command line lives in the
 // status row), so update_geometry's content pass and draw_band's own
 // geometry can never disagree within a frame.
@@ -778,8 +784,10 @@ float App::draw_band(float height) {
   // their own strip, never a floating card that could cover the tree. The
   // clamp keeps a tall band (the fuzzy rows) on screen in a short window.
   const float y = std::max(0.0f, layout_.status_top - height);
-  backend_->draw_rect(0.0f, y, win_w, height, kPanelBg);
-  backend_->draw_rect(0.0f, y, win_w, 1.0f, separator_color());
+  backend_->draw_rect(0.0f, y, win_w, height,
+                      overlay_chrome("background", kPanelBg));
+  backend_->draw_rect(0.0f, y, win_w, 1.0f,
+                      overlay_chrome("border", separator_color()));
   return y;
 }
 
@@ -810,14 +818,15 @@ void App::draw_edit_line(float x, float y, float line_h,
   }
   const std::string shown =
       (scrolled ? std::string("...") : std::string{}) + composed.substr(start);
-  backend_->draw_text(x, y, shown, kNoticeFg);
+  backend_->draw_text(x, y, shown, overlay_chrome("text", kNoticeFg));
   // The caret bar sits at the byte offset, never just at the end; the same
   // prefix measure also anchors the IME candidates.
   const float caret_x =
       (scrolled ? backend_->measure_text("...") : 0.0f) +
       backend_->measure_text(
           std::string_view(composed).substr(start, caret_at - start));
-  backend_->draw_rect(x + caret_x, y, 2.0f, line_h, {235, 235, 120, 255});
+  backend_->draw_rect(x + caret_x, y, 2.0f, line_h,
+                      overlay_chrome("accent", {235, 235, 120, 255}));
   window_->set_text_input_area(static_cast<int>(x + caret_x),
                                static_cast<int>(y), 2,
                                static_cast<int>(backend_->text_ascent()));
@@ -952,7 +961,8 @@ void App::draw_fuzzy(float line_h) {
     // Distinguish a scan still running from a finished, empty answer.
     const std::string message =
         fuzzy_finder_.building() ? "indexing..." : "no matches";
-    backend_->draw_text(kMargin, text_y + line_h + 2.0f, message, kStatusFg);
+    backend_->draw_text(kMargin, text_y + line_h + 2.0f, message,
+                        overlay_chrome("text", kStatusFg));
     return;
   }
   // Keep the selection inside the visible window (the list_view reveal rule).
@@ -962,17 +972,21 @@ void App::draw_fuzzy(float line_h) {
     const std::size_t index = first_row + i;
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
-      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+      backend_->draw_rect(0.0f, row_y, win_w, line_h,
+                          overlay_chrome("selection", kCurrentLineBg));
     backend_->draw_text(kMargin, row_y,
                         fit_status_text(*backend_, fuzzy_->panel.rows[index].label,
                                         win_w - 2.0f * kMargin),
-                        index == selected ? kLineNoCurFg : kStatusFg);
+                        index == selected
+                            ? overlay_chrome("text.selected", kLineNoCurFg)
+                            : overlay_chrome("text", kStatusFg));
   }
   if (fuzzy_->panel.rows.size() > rows) {
     const std::string more =
         "+" + std::to_string(fuzzy_->panel.rows.size() - rows) + " more";
     const float more_w = backend_->measure_text(more);
-    backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
+    backend_->draw_text(win_w - kMargin - more_w, text_y, more,
+                        overlay_chrome("dim", kLineNoFg));
   }
 }
 
@@ -1240,7 +1254,7 @@ void App::draw_fontsel(float line_h) {
                  list_panel_->query.caret);
   if (rows == 0) {
     backend_->draw_text(kMargin, text_y + line_h + 2.0f, "no matches",
-                        kStatusFg);
+                        overlay_chrome("text", kStatusFg));
     return;
   }
   const std::size_t selected = list_panel_->selected;
@@ -1250,12 +1264,14 @@ void App::draw_fontsel(float line_h) {
     const detail::List_panel::Row &row = list_panel_->rows[index];
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
-      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+      backend_->draw_rect(0.0f, row_y, win_w, line_h,
+                          overlay_chrome("selection", kCurrentLineBg));
     backend_->draw_text(
         kMargin, row_y,
         fit_status_text(*backend_, row.label,
                         std::min(row.label_width + 40.0f, win_w - kMargin)),
-        index == selected ? kLineNoCurFg : kStatusFg);
+        index == selected ? overlay_chrome("text.selected", kLineNoCurFg)
+                          : overlay_chrome("text", kStatusFg));
   }
 }
 
@@ -1280,18 +1296,23 @@ void App::draw_browser(float line_h) {
   const float text_y = y + 5.0f;
   draw_edit_line(kMargin, text_y, line_h, dir_label, browser_->panel.query.buffer,
                  browser_->panel.query.caret);
+  // The workspace-chooser hint owns the query row's right edge; the "+N
+  // more" marker then sits left of it instead of painting over it.
+  float right_reserve = 0.0f;
   if (browser_->mode == detail::Browser_mode::choose_workspace) {
     // The confirmation key is the only non-obvious part of the chooser.
     const std::string hint = "ctrl-enter: use this directory";
     const float hint_w = backend_->measure_text(hint);
-    backend_->draw_text(win_w - kMargin - hint_w, text_y, hint, kStatusFg);
+    backend_->draw_text(win_w - kMargin - hint_w, text_y, hint,
+                        overlay_chrome("dim", kLineNoFg));
+    right_reserve = hint_w + 12.0f;
   }
 
   if (rows == 0) {
     backend_->draw_text(kMargin, text_y + line_h + 2.0f,
                         browser_->model.entries().empty() ? "empty directory"
                                                           : "no matches",
-                        kStatusFg);
+                        overlay_chrome("text", kStatusFg));
     return;
   }
   const std::size_t selected = browser_->panel.selected;
@@ -1301,7 +1322,8 @@ void App::draw_browser(float line_h) {
     const file::Browser_entry &entry = *browser_->visible[index];
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
-      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
+      backend_->draw_rect(0.0f, row_y, win_w, line_h,
+                          overlay_chrome("selection", kCurrentLineBg));
     // The type icon: the file manager shares the file tree's built-in
     // ui::Icon_map defaults, resolved through the theme per frame.
     const ui::Icon &icon = entry.is_dir ? browser_icons_.dir_icon(false)
@@ -1309,20 +1331,22 @@ void App::draw_browser(float line_h) {
     const float icon_w = backend_->measure_text(icon.glyph);
     backend_->draw_text(kMargin, row_y, icon.glyph,
                         ui::resolve_color(&applied_theme_.styles, icon.style,
-                                          kStatusFg));
+                                          overlay_chrome("text", kStatusFg)));
     std::string label = entry.name;
     if (entry.is_dir)
       label += "/";
     backend_->draw_text(
         kMargin + icon_w + 6.0f, row_y,
         fit_status_text(*backend_, label, win_w - 2.0f * kMargin - icon_w - 6.0f),
-        index == selected ? kLineNoCurFg : kStatusFg);
+        index == selected ? overlay_chrome("text.selected", kLineNoCurFg)
+                          : overlay_chrome("text", kStatusFg));
   }
   if (browser_->visible.size() > rows) {
     const std::string more =
         "+" + std::to_string(browser_->visible.size() - rows) + " more";
     const float more_w = backend_->measure_text(more);
-    backend_->draw_text(win_w - kMargin - more_w, text_y, more, kStatusFg);
+    backend_->draw_text(win_w - kMargin - more_w - right_reserve, text_y, more,
+                        overlay_chrome("dim", kLineNoFg));
   }
 }
 
@@ -1378,10 +1402,9 @@ void App::draw_popup(float line_h) {
   popup_rect_ = {panel_x, panel_y, panel_w, panel_h};
   // The message-centre theme keys (docs/notifications.md §6): a theme that
   // omits them keeps the palette's exact pixels.
-  const render::Color frame = ui::resolve_color(
-      &applied_theme_.styles, "message.popup.border", separator_color());
+  const render::Color frame = overlay_chrome("border", separator_color());
   const render::Color background =
-      ui::resolve_color(&applied_theme_.styles, "message.popup.bg", kPanelBg);
+      overlay_chrome("background", kPanelBg);
 
   // 1px frame from two nested rects (as draw_mx_panel).
   backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, frame);
@@ -1415,7 +1438,7 @@ void App::draw_popup(float line_h) {
   if (window.more_above) {
     backend_->draw_text(text_x, row_y,
                         fit_status_text(*backend_, window.rows[row++], text_w),
-                        kLineNoFg);
+                        overlay_chrome("dim", kLineNoFg));
     row_y += line_h;
   }
   for (std::size_t i = 0; i < window.visible; ++i) {
@@ -1425,13 +1448,15 @@ void App::draw_popup(float line_h) {
                           kCurrentLineBg);
     backend_->draw_text(text_x, row_y,
                         fit_status_text(*backend_, window.rows[row++], text_w),
-                        is_selected ? kLineNoCurFg : kStatusFg);
+                        is_selected ? overlay_chrome("text.selected",
+                                                    kLineNoCurFg)
+                                    : overlay_chrome("text", kStatusFg));
     row_y += line_h;
   }
   if (window.more_below) {
     backend_->draw_text(text_x, row_y,
                         fit_status_text(*backend_, window.rows[row++], text_w),
-                        kLineNoFg);
+                        overlay_chrome("dim", kLineNoFg));
     row_y += line_h;
   }
   // The hint names the visible default ([Y/n] vs [y/N]) and the universal
@@ -1444,7 +1469,7 @@ void App::draw_popup(float line_h) {
                               : popup_action_hint(popup.actions[selected].label,
                                                   popup.actions.size());
     backend_->draw_text(text_x, row_y, fit_status_text(*backend_, hint, text_w),
-                        kLineNoFg);
+                        overlay_chrome("dim", kLineNoFg));
   }
 }
 
@@ -1457,12 +1482,12 @@ void App::draw_mx_panel(float line_h) {
   const float panel_h = (static_cast<float>(rows) + 1.0f) * line_h + 10.0f;
   const float text_x = panel_x + kOverlayPad;
   // The palette's frame and input hairline share the themed chrome edge.
-  const render::Color frame = separator_color();
+  const render::Color frame = overlay_chrome("border", separator_color());
 
   // 1px frame from two nested rects
   backend_->draw_rect(panel_x, panel_y, panel_w, panel_h, frame);
   backend_->draw_rect(panel_x + 1.0f, panel_y + 1.0f, panel_w - 2.0f,
-                      panel_h - 2.0f, kPanelBg);
+                      panel_h - 2.0f, overlay_chrome("background", kPanelBg));
   backend_->set_clip(panel_x, panel_y, panel_w, panel_h);
 
   // Compose the query with the IME preedit at the caret (same as the prompt
@@ -1491,7 +1516,9 @@ void App::draw_mx_panel(float line_h) {
     const std::string name = fit_status_text(*backend_, cmd->name, name_room);
     const float name_w = backend_->measure_text(name);
     backend_->draw_text(text_x, y, name,
-                        i == mx_panel_.selected ? kLineNoCurFg : kStatusFg);
+                        i == mx_panel_.selected
+                            ? overlay_chrome("text.selected", kLineNoCurFg)
+                            : overlay_chrome("text", kStatusFg));
     const float desc_x = text_x + name_w + 16.0f;
     const float desc_room = panel_x + panel_w - kOverlayPad - desc_x;
     if (desc_room <= 0.0f)
@@ -1499,17 +1526,18 @@ void App::draw_mx_panel(float line_h) {
     const std::string desc =
         "  " + (cmd->description.empty() ? cmd->name : cmd->description);
     backend_->draw_text(desc_x, y, fit_status_text(*backend_, desc, desc_room),
-                        kLineNoFg);
+                        overlay_chrome("dim", kLineNoFg));
   }
   if (mx_panel_.rows.empty()) {
-    backend_->draw_text(text_x, query_y + line_h + 2.0f, "no match", kLineNoFg);
+    backend_->draw_text(text_x, query_y + line_h + 2.0f, "no match",
+                        overlay_chrome("dim", kLineNoFg));
   } else if (mx_panel_.rows.size() > mx_max_visible_) {
     const std::string more =
         "+" + std::to_string(mx_panel_.rows.size() - mx_max_visible_) +
         " more  (C-n/C-p)";
     const float more_w = backend_->measure_text(more);
     backend_->draw_text(panel_x + panel_w - more_w - 10.0f, query_y, more,
-                        kLineNoFg);
+                        overlay_chrome("dim", kLineNoFg));
   }
   backend_->clear_clip();
 }
@@ -1541,14 +1569,16 @@ void App::draw_which_key(float line_h) {
   const float win_w = static_cast<float>(window_->size().first);
   const float panel_w = std::min(380.0f, win_w - 2.0f * kMargin);
   // The candidate card's top hairline uses the themed chrome edge.
-  const render::Color edge = separator_color();
-  backend_->draw_rect(kMargin - 8.0f, panel_y, panel_w, panel_h, kPanelBg);
+  const render::Color edge = overlay_chrome("border", separator_color());
+  backend_->draw_rect(kMargin - 8.0f, panel_y, panel_w, panel_h,
+                      overlay_chrome("background", kPanelBg));
   backend_->draw_rect(kMargin - 8.0f, panel_y, panel_w, 1.0f, edge);
   backend_->set_clip(kMargin - 8.0f, panel_y, panel_w, panel_h);
   for (std::size_t i = 0; i < shown; ++i) {
     const float y = panel_y + 4.0f + static_cast<float>(i) * line_h;
     const std::string key_str = key::format_key(cands[i].next_key); // once
-    backend_->draw_text(kMargin, y, key_str, kNoticeFg);
+    backend_->draw_text(kMargin, y, key_str,
+                        overlay_chrome("accent", kNoticeFg));
     std::string label;
     if (cands[i].command) {
       const std::string &desc = commands_.description_of(*cands[i].command);
@@ -1561,7 +1591,7 @@ void App::draw_which_key(float line_h) {
     if (label_room > 0.0f)
       backend_->draw_text(kMargin + key_w + 16.0f, y,
                           fit_status_text(*backend_, label, label_room),
-                          kStatusFg);
+                          overlay_chrome("text", kStatusFg));
   }
   backend_->clear_clip();
 }

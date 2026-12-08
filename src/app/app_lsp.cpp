@@ -360,7 +360,8 @@ void App::draw_references_band(float line_h) {
   }
   backend_->draw_text(
       kMargin, text_y,
-      fit_status_text(*backend_, header, win_w - 2.0f * kMargin), kStatusFg);
+      fit_status_text(*backend_, header, win_w - 2.0f * kMargin),
+      overlay_chrome("text", kStatusFg));
   backend_->set_clip(0.0f, y, win_w,
                      static_cast<float>(band_rows) * line_h + 10.0f);
   if (references_band_->pending) {
@@ -373,8 +374,11 @@ void App::draw_references_band(float line_h) {
     const std::size_t index = first_row + i;
     const float row_y = text_y + static_cast<float>(i + 1) * line_h + 2.0f;
     if (index == selected)
-      backend_->draw_rect(0.0f, row_y, win_w, line_h, kCurrentLineBg);
-    const render::Color base = index == selected ? kLineNoCurFg : kStatusFg;
+      backend_->draw_rect(0.0f, row_y, win_w, line_h,
+                          overlay_chrome("selection", kCurrentLineBg));
+    const render::Color base =
+        index == selected ? overlay_chrome("text.selected", kLineNoCurFg)
+                          : overlay_chrome("text", kStatusFg);
     const detail::Refs_band::Row_style *style =
         index < references_band_->row_styles.size()
             ? &references_band_->row_styles[index]
@@ -541,18 +545,22 @@ void App::draw_references_peek(float line_h) {
       10.0f;
   const float band_top = layout_.status_top - band_height();
   const float y = std::max(0.0f, band_top - height - 4.0f);
-  backend_->draw_rect(kMargin, y, width, height, kPanelBg);
+  backend_->draw_rect(kMargin, y, width, height,
+                      overlay_chrome("background", kPanelBg));
   backend_->draw_rect(kMargin, y, width, 1.0f, separator_color());
   const std::string title = fit_status_text(*backend_, references_peek_->title,
                                             width - 2.0f * kMargin);
-  backend_->draw_text(kMargin * 2.0f, y + 5.0f, title, kStatusFg);
+  backend_->draw_text(kMargin * 2.0f, y + 5.0f, title,
+                      overlay_chrome("text", kStatusFg));
   backend_->set_clip(kMargin, y, width, height);
   for (std::size_t i = 0; i < references_peek_->lines.size(); ++i) {
     const float row_y = y + 5.0f + static_cast<float>(i + 1) * line_h + 2.0f;
     if (i == references_peek_->highlight)
-      backend_->draw_rect(kMargin, row_y, width, line_h, kCurrentLineBg);
-    const render::Color base =
-        i == references_peek_->highlight ? kLineNoCurFg : kStatusFg;
+      backend_->draw_rect(kMargin, row_y, width, line_h,
+                        overlay_chrome("selection", kCurrentLineBg));
+    const render::Color base = i == references_peek_->highlight
+                                   ? overlay_chrome("text.selected", kLineNoCurFg)
+                                   : overlay_chrome("text", kStatusFg);
     if (references_peek_->segments.empty() ||
         i >= references_peek_->line_ranges.size()) {
       backend_->draw_text(kMargin * 2.0f, row_y, references_peek_->lines[i],
@@ -1820,7 +1828,7 @@ void App::draw_lsp_panels(float line_h) {
         x = std::min(std::max(kMargin, x), win_w - panel_w - kMargin);
         backend_->draw_rect(x, y, panel_w, panel_h, frame);
         backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
-                            kPanelBg);
+                            overlay_chrome("background", kPanelBg));
         // Backstop: a line that still measures wide (a fallback glyph, a fit
         // race) is clipped to the card instead of painting over the editor.
         backend_->set_clip(x, y, panel_w, panel_h);
@@ -1835,7 +1843,7 @@ void App::draw_lsp_panels(float line_h) {
             backend_->draw_text(
                 x + 12.0f, y + 6.0f + static_cast<float>(i) * line_h,
                 fit_status_text(*backend_, plain_lines[i], panel_w - 24.0f),
-                kStatusFg);
+                overlay_chrome("text", kStatusFg));
         }
         backend_->clear_clip();
       };
@@ -1870,7 +1878,7 @@ void App::draw_lsp_panels(float line_h) {
                  win_w - panel_w - kMargin);
     backend_->draw_rect(x, y, panel_w, panel_h, frame);
     backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
-                        kPanelBg);
+                        overlay_chrome("background", kPanelBg));
     backend_->set_clip(x, y, panel_w, panel_h);
     for (std::size_t i = 0; i < rows; ++i) {
       const std::size_t index = first_item + i;
@@ -1883,12 +1891,15 @@ void App::draw_lsp_panels(float line_h) {
           fit_status_text(*backend_, item.label, panel_w - 24.0f);
       const float label_w = backend_->measure_text(label);
       backend_->draw_text(x + 12.0f, row_y, label,
-                          index == selected ? kLineNoCurFg : kStatusFg);
+                          index == selected
+                              ? overlay_chrome("text.selected", kLineNoCurFg)
+                              : overlay_chrome("text", kStatusFg));
       const float detail_room = panel_w - 24.0f - label_w - 16.0f;
       if (!item.detail.empty() && detail_room > 0.0f)
         backend_->draw_text(
             x + 12.0f + label_w + 16.0f, row_y,
-            fit_status_text(*backend_, item.detail, detail_room), kLineNoFg);
+            fit_status_text(*backend_, item.detail, detail_room),
+            overlay_chrome("dim", kLineNoFg));
     }
     backend_->clear_clip();
   }
@@ -1917,7 +1928,7 @@ void App::draw_lsp_panels(float line_h) {
                  win_w - panel_w - kMargin);
     backend_->draw_rect(x, y, panel_w, panel_h, frame);
     backend_->draw_rect(x + 1.0f, y + 1.0f, panel_w - 2.0f, panel_h - 2.0f,
-                        kPanelBg);
+                        overlay_chrome("background", kPanelBg));
     backend_->set_clip(x, y, panel_w, panel_h);
     for (std::size_t i = 0; i < rows; ++i) {
       const std::size_t index = first_item + i;
@@ -1935,10 +1946,12 @@ void App::draw_lsp_panels(float line_h) {
           fit_status_text(*backend_, item.title, title_room);
       const float label_w = backend_->measure_text(title);
       backend_->draw_text(x + 12.0f, row_y, title,
-                          index == selected ? kLineNoCurFg : kStatusFg);
+                          index == selected
+                              ? overlay_chrome("text.selected", kLineNoCurFg)
+                              : overlay_chrome("text", kStatusFg));
       if (!kind.empty())
         backend_->draw_text(x + 12.0f + label_w + 16.0f, row_y, kind,
-                            kLineNoFg);
+                            overlay_chrome("dim", kLineNoFg));
     }
     backend_->clear_clip();
   }

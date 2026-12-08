@@ -115,9 +115,15 @@ bool Dashboard_view::on_mouse_press(float local_x, float local_y,
 
 void Dashboard_view::render(render::Backend &backend, const Rect &rect,
                             const Chrome &chrome) {
-  backend.draw_rect(rect.x, rect.y, rect.w, rect.h,
-                    chrome_color(chrome.styles, "panel", "dashboard",
-                                 "background", kPanelBg));
+  const render::Color bg =
+      chrome_color(chrome.styles, "panel", "dashboard", "background",
+                   kPanelBg);
+  backend.draw_rect(rect.x, rect.y, rect.w, rect.h, bg);
+  // The selection band follows the theme (panel.dashboard.selection) so a
+  // light theme can pick a wash that actually reads on its background.
+  const render::Color sel =
+      chrome_color(chrome.styles, "panel", "dashboard", "selection",
+                   kCurrentLineBg);
   const float line_h = backend.line_height();
   if (line_h <= 0.0f)
     return;
@@ -172,7 +178,7 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
     const float y = rows_top_ + static_cast<float>(i) * line_h;
     const bool header = row.action < 0;
     if (index == selected_ && !header)
-      backend.draw_rect(rect.x, y, rect.w, line_h, kCurrentLineBg);
+      backend.draw_rect(rect.x, y, rect.w, line_h, sel);
     const render::Color color =
         header ? dim_color(chrome.styles)
                : chrome_color(chrome.styles, "panel", "dashboard", "text",

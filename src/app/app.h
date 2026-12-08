@@ -1951,6 +1951,11 @@ private:
   // One chrome grey for every 1px seam and band edge: resolves panel.separator
   // (kSeparator when a theme omits it) so the surfaces cannot drift apart.
   render::Color separator_color() const;
+  // One chrome vocabulary for every redirect surface (fuzzy/browser bands,
+  // cards, the M-x panel, prompts, the edit line): resolves the shared
+  // "overlay.<key>" name so the surfaces cannot drift apart. A theme that
+  // omits a key keeps the pre-theme constant.
+  render::Color overlay_chrome(std::string_view key, render::Color fallback) const;
   // Shared full-width band scaffold above the status bar: fill plus the top
   // separator. Returns the band's top y, clamped into the viewport.
   float draw_band(float height);

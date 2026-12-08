@@ -179,6 +179,10 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       chrome_color(styles, "panel", "editor", "gutter.background", kPanelBg);
   const render::Color search_bg =
       resolve_color(styles, "search.match", kSearchMatchBg);
+  // Text selection: keyed like tree.selection/terminal.selection so a theme
+  // restyles every selection wash together.
+  const render::Color selection_bg =
+      resolve_color(styles, "editor.selection", kSelectionBg);
   scrollbar_track_ = resolve_color(styles, "scrollbar.track", separator_fg);
   scrollbar_thumb_ = resolve_color(styles, "scrollbar.thumb", kLineNoFg);
 
@@ -192,7 +196,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       continue;
     const float y = content_top_ + static_cast<float>(i) * line_h;
     backend.draw_rect(text_left_, y, win_right - text_left_, line_h,
-                      kCurrentLineBg);
+                      resolve_color(styles, "line.current", kCurrentLineBg));
   }
 
   // Every selection paints its own range; the caret bar below may be
@@ -267,7 +271,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
       if (sel.linewise) {
         if (sel.second > row_ls && sel.first <= row_le)
           backend.draw_rect(text_left_, y, win_right - text_left_, line_h,
-                            kSelectionBg);
+                            selection_bg);
         continue;
       }
       if (sel.second > row_ls && sel.first < row_le) {
@@ -275,7 +279,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
         const std::size_t ce = std::min(sel.second, row_le) - row_ls;
         const float x0 = text_left_ + backend.measure_text(drawn(0, cs));
         const float x1 = x0 + backend.measure_text(drawn(cs, ce));
-        backend.draw_rect(x0, y, x1 - x0, line_h, kSelectionBg);
+        backend.draw_rect(x0, y, x1 - x0, line_h, selection_bg);
       }
     }
 
@@ -327,7 +331,7 @@ void Editor_view::render(render::Backend &backend, const Rect &rect,
           frame_.preedit_cursor,
           frame_.preedit_sel_end - frame_.preedit_cursor));
       if (frame_.preedit_sel_end > frame_.preedit_cursor)
-        backend.draw_rect(sel_x, y, sel_w, line_h, kSelectionBg);
+        backend.draw_rect(sel_x, y, sel_w, line_h, selection_bg);
       backend.draw_text(pre_x, y, frame_.preedit, kPreeditFg);
       const float pre_w = backend.measure_text(frame_.preedit);
       backend.draw_rect(pre_x, y + line_h - 2.0f, pre_w, 1.0f,

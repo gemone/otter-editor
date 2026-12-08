@@ -387,12 +387,14 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
   files = {
     { path="src/a.cpp", index=" ", worktree="M", unmerged=false },
     { path="src/b.cpp", index="M", worktree=" ", unmerged=false },
-    { path="old.txt", index="R", worktree=" ", orig_path="new.txt" },
+    -- rename: path is the NEW path, orig_path the OLD one (git's order)
+    { path="new.txt", index="R", worktree=" ", orig_path="old.txt" },
   },
 }
 ```
 
-`status()` 返回深拷贝快照（Lua 可安全持有；不暴露内部指针）。
+`status()` 返回深拷贝快照（Lua 可安全持有；不暴露内部指针）。模型层保留 porcelain 原始
+字母（未变更侧为 `.`）；快照表把 `none` 映射为空格 `" "`，Lua 侧无需再判断。
 
 ---
 

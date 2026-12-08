@@ -1,0 +1,540 @@
+# 阶段 18：Git 集成（完整规划）
+
+状态：**K 层基座已落地**（`4b83d6c` CLI runner、`d1e934c` 双 lane 执行器）。其余按本文执行。
+平台 I/O 前置已落地（`06bd967`…`a13e65f`：File_stat/stat_batch、File+Share、长路径、
+atomic_write/rename、File_lock 共享模式、File_stat_cache、Io_executor、workspace 写锁）。
+
+本文取代此前所有阶段 18 草案；决策来源标注在对应条目。
+
+---
+
+## 一、决策总表
+
+| # | 决策 | 结论 |
+|---|---|---|
+| D1 | 后端 | git CLI 唯一，不引入 libgit2 |
+| D2 | 执行模型 | 本地 lane（FIFO）+ 网络 lane 独立；worker 只写结果，主线程帧泵回收 |
+| D3 | 上下文 | workspace 根 → `rev-parse --show-toplevel` 发现仓库根；命令 cwd/缓存键/worktree 操作绑仓库根；**整仓 status**；无仓库时 Git 面隐藏并降级 |
+| D4 | 解析线程 | worker 上 "跑 git + 解析"；执行器提供 `submit_task`；强类型槽回传 |
+| D5 | 状态模型 | 完整 porcelain v2：branch head/upstream/ahead-behind/detached、X/Y 枚举、orig_path、unmerged 集合；不请求 ignored |
+| D6 | 刷新 | `.git/index`、`HEAD`、`refs/heads`、`worktrees` 事件去抖 500ms 置脏；按需 `ensure_fresh()`；脏或 TTL 5s 才跑；隐藏时零轮询 |
+| D7 | Untracked | `-unormal`（目录一行）；`-uall` 留给配置 |
+| D8 | 状态栏 | 右侧贴 tab 段：`main ↑2 ↓1`；detached `HEAD@sha`；merge/rebase 追加状态词；**linked worktree 追加 `wt:<name>`**；无仓库整段隐藏 |
+| D9 | 树标记 | App 持有标记表（规范化路径→字母 + 目录聚合），File_tree_view 标记回调；Tree 模型保持纯 |
+| D10 | Lua/C++ 分界 | 薄内核六件（进程/lane、发现、解析、缓存、异步桥、渲染原语）+ Lua 编排 |
+| D11 | 数据契约 | `otter.git.status()` 快照 + `on_git_status` 钩子 + `run_async(args, cb)`；无同步 run |
+| D12 | Lua 懒加载 | 单个内建懒插件 `git.lua`；触发 `on_git_repo` / `cmd git` / `keys <leader>g`；内部按需 require |
+| D13 | 只读实例 | 第二实例（workspace 写锁被占）的 Git 写操作全部拒绝并提示；读/快照仍可用 |
+| D14 | Custom Commands | 核心功能，Lua 定义，kernel shell 模式执行，超时生效 |
+| D15 | Undo/Redo | 基于 reflog，Lua 栈；默认 `reset --soft`，`--hard` 二次确认 |
+| D16 | Worktree | kernel 管理 CRUD/状态；与 Workspace 一对一联动 |
+| D17 | 交互式场景 | 临时 `GIT_EDITOR` 进程 + IPC；10 分钟超时 |
+| D18 | 不做 | 见第十三节 |
+
+---
+
+## 二、分层
+
+```text
+Lua（builtin/plugins/git.lua + 子模块）
+  命令/键位/右键菜单、smart checkout/merge、Custom Commands、
+  Undo/Redo 栈、面板配置、diff 颜色、钩子订阅
+        │  run_async / status() / on_git_* 钩子
+C++ kernel（src/git/）
+  Client（发现、generation、路由、槽）
+  Status 解析器 | Log/Diff/Merge 解析 | PatchParser
+  StateCache（TTL+watcher） | WorktreeManager | GIT_EDITOR 桥
+  Executor（local/network lane）  ← 已存在
+        │
+git CLI（外部进程）
+```
+
+原生视图（C++，消费者）：
+状态栏段、文件树标记列、Git Panel（Widget_kind::git）、Diff 视图、Merge 视图。
+
+---
+
+## 三、C++ 内核
+
+### G-K1 Client 核心与平台缺口
+
+- 执行器补 `submit_task(Lane, std::function<void(stop_token)>)`；`Finished` 保持 argv 任务的
+  结果形状，任务自行写所属槽。
+- `process::Spawn_options` 增加 `env`（POSIX setenv 于 fork 前、Windows 环境块）；git 一律注入：
+  - `GIT_TERMINAL_PROMPT=0`（禁终端凭据提示）
+  - `GIT_OPTIONAL_LOCKS=0`（读操作不抢 index.lock）
+- `git::Client`（App 成员，自持 Executor；析构先 join）：
+  - `discover(root)`：`rev-parse --show-toplevel` + `--absolute-git-dir`；
+    `.git` 为文件时解析 `gitdir:` 指针（worktree）。
+  - `generation_`：workspace 切换/重新发现时递增；任务捕获代际，安装前比对，过期结果丢弃。
+  - `poll()`：主线程取回已完成任务并派发（安装模型 / 调 Lua 回调）。
+  - `cancel(id)`、`shutdown()`。
+- 超时（全局强制）：status 10s，本地写/读 30s，worktree 10s，网络 120s，GIT_EDITOR 10min。
+
+### G-K2 Status 模型与解析（纯函数）
+
+```cpp
+enum class Change : uint8_t { none, modified, added, deleted, renamed, copied,
+                              type_changed, untracked, ignored, unmerged };
+struct File_status {
+  std::string path;      // 相对仓库根
+  std::string orig_path; // renamed/copied
+  Change index = Change::none;
+  Change worktree = Change::none;
+  bool unmerged = false;
+  char raw_x = ' ', raw_y = ' '; // 保留原字母供诊断
+};
+struct Branch_status {
+  std::string head;      // 分支名；detached 时为空
+  bool detached = false;
+  std::string oid;       // 完整 oid
+  std::string upstream;
+  int ahead = 0, behind = 0;
+  bool merging = false, rebasing = false, cherry_picking = false;
+};
+struct Repo_status { Branch_status branch; std::vector<File_status> files; };
+```
+
+- 命令：`git status --porcelain=v2 -z --branch -unormal`。
+- `parse_status(string_view) -> Result<Repo_status>`：`-z` NUL 记录；`#` 头解析；`1`/`2`/`u`/`?`
+  行；路径不做编码转换（UTF-8 原样）；解析失败保留上一条成功状态并记日志。
+- 夹具测试覆盖：重命名/复制、冲突七态、ahead-behind、detached、无上游、空仓库、非法输入。
+
+### G-K3 StateCache 与失效
+
+| 缓存项 | 键 | TTL | 失效信号 |
+|---|---|---|---|
+| Repo_status | 仓库根 | 5s | `.git/index`、`HEAD` |
+| Branch_list | 仓库根 | 30s | `refs/heads`、`refs/remotes` |
+| Remote_list | 仓库根 | 30s | `.git/config` |
+| Log_page | (根, offset, limit) | 60s | 新提交/checkout/reset（写操作后全清） |
+| Commit_detail | (根, oid) | 60s | 不失效（oid 不可变） |
+| Stash_list | 仓库根 | 10s | `logs/refs/stash` |
+| Tag_list | 仓库根 | 30s | `refs/tags` |
+| Worktree_list | 仓库根 | 5s | `.git/worktrees` |
+
+- 缓存命中零 subprocess；`ensure_fresh(需要者)` 在脏或过期时提交一次读取任务，
+  同项在途任务去重（按缓存项 key）。
+- watcher 用 `file::File_watcher`（watch_file/watch_dir）；事件去抖 500ms。
+- 写操作完成后主动失效相关项；`checkout`/`reset`/`merge` 全清。
+
+### G-K4 Log 与提交详情
+
+- `git log --format="%H%x00%h%x00%an%x00%ae%x00%at%x00%s" -z -n <limit> --skip <offset>`；
+  默认 100/页，最近 500 条 LRU。
+- `git show <oid> --no-color -U3` 提交详情；文件列表来自 `git show --name-status -z`。
+
+### G-K5 Diff 与 PatchParser
+
+| 范围 | 命令 |
+|---|---|
+| 工作区 vs 暂存区 | `git diff --no-color -U3 -- <path>` |
+| 暂存区 vs HEAD | `git diff --cached --no-color -U3 -- <path>` |
+| 工作区 vs HEAD | `git diff HEAD --no-color -U3 -- <path>` |
+| 提交间 | `git diff <c1> <c2> --no-color -U3 -- <path>` |
+| 未保存 Buffer | 快照写 cache 临时文件 → `git diff --no-index --no-color` |
+
+- `PatchParser`（独立模块，纯函数）：
+  `parse(unified_diff) -> File_diff{hunks{old_start,new_start,lines{kind,text}}}`；
+  `build_stage_patch(File_diff, hunk, line_range) -> string`（`--unidiff-zero` 兼容）。
+- 单行 stage：`git apply --cached --unidiff-zero -`（stdin 写 patch）。
+
+### G-K6 Merge 数据
+
+- 冲突检测：status v2 `u` 行 + `git rev-parse -q --verify MERGE_HEAD`。
+- 三方内容：`git show :1:<path>`（base）、`:2:`（ours）、`:3:`（theirs）。
+- `Merge_state{ bool in_merge; std::string merge_head; vector<Conflict_file> }`。
+
+### G-K7 Branch / Remote / Stash / Tag
+
+| 操作 | 命令 |
+|---|---|
+| 分支列表 | `git branch -a --format="%(refname:short)%00%(HEAD)%00%(upstream:short)"` |
+| 切换 / 创建 / 删除 / 重命名 | `checkout <b>` / `checkout -b <b>` / `branch -d|-D <b>` / `branch -m <old> <new>` |
+| Rebase / Cherry-pick / Revert | 对应命令（本地 lane；冲突进 Merge 视图） |
+| Remote 列表 / 增删 | `remote -v` / `remote add|remove` |
+| Fetch / Pull / Push | 对应命令（网络 lane） |
+| Stash 列表 / push / pop / apply / drop | `stash list|push -u -m|pop|apply|drop` |
+| Stash 详情 | `git stash show -p <stash>`（进 Diff 视图） |
+| Tag 列表 | `git tag --format="%(refname:short)%00%(objectname:short)"` |
+
+写操作一律：只读实例拒绝 → 执行前失效对应缓存 → 成功后发 `on_git_operation` 钩子。
+
+### G-K8 WorktreeManager
+
+```cpp
+struct Worktree_info {
+  std::string path, branch, commit_hash, lock_reason;
+  bool is_main, is_current, is_dirty, has_unpushed, is_locked;
+};
+```
+
+- 列表：`git worktree list --porcelain`；跳过 bare；`is_main`＝主仓库路径；
+  rebase 中分支名从 `<gitdir>/rebase-merge/head-name` 恢复；
+  dirty＝`status --porcelain` 非空；has_unpushed＝`log @{u}..` 非空。
+- 操作：`worktree add|add -b|add --detach|remove|lock|unlock|move|repair|prune`。
+- 安全约束：
+  - 禁止嵌套在主项目目录内；默认 `../<project>-worktrees/<branch>`；
+  - 同一分支不能双检出（添加前检查 `git worktree list`）；
+  - remove 前：locked 先要求解锁；dirty 或 has_unpushed 二次确认；
+  - 只读实例拒绝一切写操作。
+
+### G-K9 Lua 桥与钩子
+
+- `otter.git.run_async(args, cb)` / `run_shell_async(line, cb)` / `cancel(id)`；
+  回调在主线程帧泵执行，参数 `{code,out,err,timed_out,cancelled}`；
+  workspace 切换后旧回调收到 `cancelled:true` 且不再触碰 UI。
+- `otter.git.status()`：返回缓存快照表（见第七节），调用即 `ensure_fresh`。
+- 新钩子：`on_git_repo`（发现仓库/切换根）、`on_git_status`（每次安装）、
+  `on_git_operation`（写操作成功，带操作名与影响路径）、`on_git_conflict`（进入合并）。
+- 任务队列监控：队列深度 > 阈值记日志（不阻塞、不弹窗）。
+
+### G-K10 交互式 GIT_EDITOR
+
+- 每次调用创建临时目录：模板文件 `message.txt`、完成标记 `done`、退出码 `exit`。
+- `GIT_EDITOR=<helper>`（POSIX sh / Windows .cmd）：
+  1. 复制 `$1` → `message.txt`；
+  2. 写 `request` 标记（含调用序号）；
+  3. 阻塞等待 `done`（轮询 100ms，上限 10min，超时 exit 1）；
+  4. 复制 `message.txt` → `$1`，exit 0。
+- Otter 侧：帧泵看到 request → 以只读外的普通 tab 打开 `message.txt`（标 Git 提交消息）；
+  用户 `:wq`/保存并关页 → 写 `done`。取消 → 写 `exit 1`。
+- git 进程本身由执行器管理（10min 超时兜底，kill 进程树）。
+
+---
+
+## 四、原生视图
+
+### G-V1 状态栏段 + 文件树标记（首刀）
+
+- 状态栏：右侧贴 tab 段（D8）；merge/rebase 词来自 Branch_status 检测
+  （`MERGE_HEAD`、`rebase-merge/` 目录）；linked worktree（仓库根 != 主 worktree 路径）
+  追加 `wt:<name>`，主 worktree 不显示。
+- 文件树：App 的 `Git_marks` 表（`normalized path -> char`，目录聚合规则：
+  conflict > modified > added/deleted > untracked）；`File_tree_view` 增加
+  `set_marks(const Git_marks*)`，行内图标后固定列绘制；**子树有修改的目录行同时用
+  修改色着色**；无 Lua 环境同样工作。
+- 未跟踪目录行（以 `/` 结尾）标记该目录节点。
+
+### G-V2 Git Panel
+
+- 新 `Widget_kind::git`；Panel 内自带六标签：Status / Branches / Remotes / History /
+  Stash / Worktrees；默认左侧、默认 Status；标签切换不并列。
+- Status 子面板：Staged / Unstaged / Conflicts 分组；行 = XY 字母 + 路径；
+  点击开 diff；右键（菜单来自 Lua `otter.git.menu`）Stage/Unstage/Discard/Open；
+  顶部批量按钮 Stage All / Unstage All / Commit…（Lua 动作）。
+- Branches/Remotes/History/Stash/Worktrees：列表 + 底部动作条（动作全部走 Lua 命令）。
+  - Branches：点击看最新提交；双击 smart checkout；右键 Checkout / Merge / Rebase /
+    Rename / Delete。
+  - History：点击提交详情（文件列表 + diff）；右键 Checkout / Cherry-pick / Revert /
+    Copy Hash（复制走 `otter.clipboard.set`）。
+  - Stash：View Diff 进 Diff 视图；Pop 冲突进 Merge 视图。
+  - Worktrees：双击/[switch] 切 Workspace；右键 Open in New Window / Remove / Lock /
+    Unlock / Move / Repair。
+- 冲突时面板折叠到最小宽度；冲突清零后恢复；可拖分割线。
+- Lua 配置 `otter.git.panel`：position/default_tab/tabs.enabled/tab_order/collapse_on_conflict。
+- 行数据来自 K3 缓存快照；面板不自己跑 git。
+
+### G-V3 Diff 视图
+
+- `PaneLayout Split(row)`：左旧右新，行对齐；两侧只读 Buffer。
+- **新增原生能力**：
+  - `Editor` 只读闩锁（编辑被拒、保存被拒；搜索/复制/滚动可用）；
+  - `open_buffer_text(name, text, read_only)` seam（`git show` 内容直接进文档，Heap 叶节点）；
+  - `Viewport_group` 同步滚动（按行锚点映射，不是像素对齐）。
+- 不支持编辑；支持搜索、滚动、复制。
+
+### G-V4 Merge 视图
+
+- 结果缓冲可编辑；冲突标记（`<<<<<<<`/`=======`/`>>>>>>>`）经 PropertyTree 着色。
+- Accept Ours / Theirs / Both 命令：替换冲突区文本（一次 undo 组）。
+- 可选三方并排：`Split(row, 0.33)` base/ours/theirs + 底部结果（后续增量）。
+- 完成：`git add` + Lua 驱动 commit；发 `on_git_conflict` 解除事件。
+
+### G-V5 Worktree × Workspace
+
+- 创建 worktree：注册新 `RootedWorkspace`（root=worktree 路径），不自动切走。
+- 切换：`set_workspace` + 重新发现仓库 + generation 递增 + 会话切换（既有语义）。
+- 同一 `.git` 的多个窗口：各自 workspace 写锁按 root 独立；worktree 之间互不阻塞。
+
+---
+
+## 五、Lua 层
+
+```text
+builtin/plugins/git.lua          唯一入口（lazy）
+  git/config.lua                 默认配置 + 合并 otter.git.config
+  git/status.lua                 on_git_status 订阅、状态栏增强、树标记操作
+  git/commands.lua               :git 命令族、键位、右键菜单注册
+  git/smart.lua                  smart_checkout / smart_merge（回调状态机）
+  git/custom.lua                 Custom Commands
+  git/undo.lua                   reflog Undo/Redo 栈
+```
+
+### G-L1 骨架与懒加载
+
+- `git.lua` 插件清单：`lazy = true`，`on = {"on_git_repo"}`，`cmd = {"git"}`，
+  `keys = {"<leader>g"}`；首个触发载入，内部 require 其余子模块。
+- 注册：`:git <subcommand>` 命令族（status/branch/checkout/commit/stash/worktree/…）；
+  默认键位进 `default_keymap.lua` + C++ 兜底 + D2 表三处一致。
+- 非仓库 workspace：永不加载（App 测试钉住）。
+- `OTTER_NO_PLUGIN`：内核 UI（状态栏段、树标记）仍可用；Lua 动作面缺席。
+
+### G-L2 状态动作
+
+- Stage / Unstage / Discard / Stage All / Unstage All / Commit：
+  Lua → `run_async`；成功后等待 `on_git_status` 新快照刷新面板与树。
+- Commit 消息：临时文件 + `GIT_EDITOR` 流程（带 `-m` 时直接提交）。
+- 所有写动作先检查只读实例（D13）。
+
+### G-L3 智能迁出 / 智能合并
+
+`smart_checkout(target)`：
+1. `check_local_change_state(target, "checkout")` → clean / will_be_overwritten / unrelated；
+2. clean → `checkout`；
+3. will_be_overwritten → 确认 → `save_all_dirty_buffers` → 编辑锁 →
+   `stash push -u -m "otter-smart-checkout"` → `checkout` → 成功 `stash pop`，
+   失败 `stash pop` 恢复并报错；
+4. `stash pop` 冲突 → 打开 merge 视图；
+5. 目标分支已在其他 worktree 检出 → 建议切到该 worktree（不硬切）。
+
+`smart_merge(source)` 同构；merge 自身冲突时不 pop stash，直接进 merge 视图。
+
+`check_local_change_state` 实现：`git merge-tree`/`git diff --quiet <branch>` 组合判断
+（kernel 暴露 `would_overwrite(branch, op)`），避免 Lua 拼复杂命令。
+
+### G-L4 Custom Commands
+
+```lua
+otter.git.custom_commands = {
+  { name = "Push with lease", command = "git push --force-with-lease",
+    context = {"branch"}, confirm = true },
+  { name = "Open in GitHub", command = "gh browse {{file}}", context = {"file","line"} },
+}
+```
+
+- 上下文变量：`{{file}} {{line}} {{branch}} {{commit}} {{repo_root}} {{worktree_path}}`
+  （由 kernel 填入快照，Lua 只做字符串替换）；
+- 执行走 shell 模式（`run_shell_async`），超时生效；`confirm=true` 先弹确认卡；
+- 输出进消息中心/output 面板（用户可选）。
+
+### G-L5 Undo / Redo
+
+- `execute_with_undo(fn)`：写操作前记录 `{head, branch}`，成功后压栈；
+- `undo()` → `reset --soft <before>`（可配置 hard；hard 前二次确认，提示未提交修改丢失）；
+- 只撤销本会话内由 Otter 发起的操作；命令行外部操作不入栈；
+- worktree 操作入栈（`add` 的逆是 `remove`）；
+- 栈深上限 100，超出丢最旧。
+
+### G-L6 完整 API 与配置
+
+```lua
+otter.git.status() -> table            otter.git.refresh_status()
+otter.git.diff(range, path)            otter.git.log(limit, offset)
+otter.git.show(commit, path)           otter.git.stage(paths) / unstage(paths) / add(paths)   -- add = stage 别名
+otter.git.commit(message)              otter.git.merge(branch)
+otter.git.rebase(branch) / cherry_pick(commit) / revert(commit)
+otter.git.stash_push(message) / stash_pop() / stash_apply() / stash_drop()
+otter.git.branch_list() / branch_create() / branch_delete()
+otter.git.remote_list() / remote_add() / remote_remove()
+otter.git.tag_list()
+otter.git.check_local_change_state(branch, op)
+otter.git.worktree_list() / worktree_add(path, branch, opts) / worktree_remove(path)
+otter.git.worktree_lock(path) / worktree_unlock(path) / worktree_move(old, new) / worktree_prune()
+otter.git.run_async(args, cb) / run_shell_async(line, cb) / cancel(id)
+otter.git.run(line, context)           -- = run_shell_async + {{var}} 替换（原 API 名）
+otter.git.smart_checkout(branch) / smart_merge(branch)
+otter.git.undo() / redo() / execute_with_undo(fn)
+```
+
+配置（`otter.git.config`）：
+`panel{}`、`diff.colors{}`、`status.ttl_ms`、`status.untracked = "normal"|"all"`、
+`timeouts{status,local,worktree,network}`、`custom_commands{}`、`smart.stash_prefix`、
+`undo.mode = "soft"|"hard"`、`commit.template`。
+
+钩子：`on_git_repo`、`on_git_status`、`on_git_operation`、`on_git_conflict`。
+
+---
+
+## 六、事件与数据流
+
+```text
+watcher(.git/*) ──500ms 去抖──▶ cache.dirty
+面板可见 / 树要标记 / Lua status() ──ensure_fresh──▶ lane.submit(status job)
+                                                        │ worker: git status + parse
+帧泵 poll ◀── 完成槽 ◀─────────────────────────────────┘
+   ├─ 安装 Repo_status → 发 on_git_status
+   ├─ 状态栏段重画、树标记表重建
+   └─ Lua 回调派发（run_async）
+```
+
+写操作流：Lua action → 只读检查 → lane.submit → 成功 → 失效相关缓存 →
+`on_git_operation` → `ensure_fresh` → 新快照。
+
+**写操作与打开缓冲**：git 写操作（checkout/reset/merge/stash pop…）可能一次重写大量文件，
+事件速率会超过 watcher 的逐条处理。`on_git_operation` 完成后 App 对**所有打开 tab**做一次
+轻量 stat 比对：mtime/size 变化的按既有 `apply_watch_event` 语义处理（干净缓冲静默重载，
+脏缓冲挂 stale 提示），不重复造第二套重载逻辑。
+
+---
+
+## 七、Lua 快照表形状
+
+```lua
+{
+  branch = { head="main", detached=false, oid="…", upstream="origin/main",
+             ahead=2, behind=1, merging=false, rebasing=false, cherry_picking=false },
+  files = {
+    { path="src/a.cpp", index=" ", worktree="M", unmerged=false },
+    { path="src/b.cpp", index="M", worktree=" ", unmerged=false },
+    { path="old.txt", index="R", worktree=" ", orig_path="new.txt" },
+  },
+}
+```
+
+`status()` 返回深拷贝快照（Lua 可安全持有；不暴露内部指针）。
+
+---
+
+## 八、工作包与提交顺序
+
+每包：先钉（红）→ 实现（绿）→ 该套件 + 受影响套件 → ASan（涉及线程的包）。
+
+| 包 | 内容 | 依赖 | 测试 |
+|---|---|---|---|
+| G-K1 | `submit_task`、env 注入、Client（发现/generation/poll/cancel） | 已落基座 | test_git（Client 集成，真 git 临时仓库） |
+| G-K2 | porcelain v2 模型 + 解析器 | — | 纯函数夹具（重命名/冲突/ab/detached/非法） |
+| G-K3 | StateCache + watcher/TTL/ensure_fresh/去重 | K1/K2 | 缓存命中与失效、事件去抖 |
+| G-K4 | Log + 提交详情 + LRU | K1/K3 | 分页/缓存 |
+| G-K5 | Diff 四范围 + PatchParser + 单行 stage | K1/K2 | 解析边界、stage patch 回放 |
+| G-K6 | Merge 数据 + 冲突检测 | K2/K5 | 三方内容、u 行 |
+| G-K7 | Branch/Remote/Stash/Tag + 写操作 | K1/K3 | 列表解析、只读拒绝 |
+| G-K8 | WorktreeManager | K1/K3 | porcelain 解析、rebase 恢复、安全约束 |
+| G-K9 | Lua 桥（run_async/cancel/status/hooks） | K1/K2/K3 | Lua 回调主线程、generation 丢弃 |
+| G-K10 | GIT_EDITOR 桥 | K1 | 超时、取消、Windows shim |
+| G-V1 | 状态栏段 + 树标记 | K2/K3/K9 | App 测试 + 无插件用例 |
+| G-V2 | Git Panel Widget | K3/K4/K7/K8 | 视图单测 + 动作路由 |
+| G-V3 | Diff 视图 + 只读 Buffer + 同步滚动 | K5 | 只读契约、锚点滚动 |
+| G-V4 | Merge 视图 + Accept | K6/V3 | Accept 文本、undo 组 |
+| G-V5 | Worktree × Workspace | K8 | 注册/切换/锁 |
+| G-L1 | 懒插件骨架 + 命令/键位 | K9/V1 | 懒加载触发矩阵、无插件降级 |
+| G-L2 | 状态动作 | V2/L1 | Lua 动作集成 |
+| G-L3 | smart checkout/merge | K9/L2 | 回调链夹具（本地仓库） |
+| G-L4 | Custom Commands | K9/L1 | 上下文替换、确认、超时 |
+| G-L5 | Undo/Redo | K9/L2 | 栈语义、hard 确认 |
+| G-L6 | 完整 API/配置/菜单/文档 | 全部 | API 清单对照 |
+
+首刀（本次）：**K1 → K2 → K3 → V1 → L1**（status 端到端可见 + 懒插件骨架）。
+
+---
+
+## 九、门禁（验收）
+
+1. 所有 git 调用经 Executor，超时生效；无同步阻塞主线程的 git 调用。
+2. Porcelain 解析器独立测试覆盖：重命名/复制、七种冲突态、ahead-behind、detached、
+   空仓库、非法行、UTF-8 路径、`-z` 内嵌换行。
+3. 缓存命中 <10ms；大仓库（1 万文件）失效后刷新 <2s；面板隐藏时零轮询。
+4. Diff 四范围 + 未保存 Buffer diff 正确；PatchParser 边界（无上下文、EOF、CRLF）。
+5. Merge 三方数据正确；Accept 三动作文本正确且一次 undo 组。
+6. Worktree 列表解析正确（rebase 分支名恢复、bare 跳过、dirty/locked）；
+   创建/切换与 Workspace 联动正确；分支双检出与嵌套路径被拒。
+7. Git Panel 六子面板可用；冲突自动折叠/恢复；动作全部走 Lua。
+8. smart checkout/merge：clean/will_be_overwritten/unrelated 三态正确；
+   worktree 场景建议切换而非强切。
+9. Custom Commands 上下文注入正确、确认生效、超时可见。
+10. Undo/Redo 只影响本会话；`--hard` 二次确认；worktree inverse 正确。
+11. 文件树标记与状态栏段正确；无仓库隐藏；无 Lua（OTTER_NO_PLUGIN）下原生部分仍工作。
+12. Lua 懒加载：非仓库零加载；`on_git_repo`/`:git`/`<leader>g` 三触发各自生效。
+13. 只读实例（第二实例）拒绝 Git 写操作并提示；读/快照可用。
+14. GIT_EDITOR：编辑→保存→git 继续；取消/超时正确退出。
+15. ASan 车道：K1/K3/K9/K10 涉及线程与进程，套件全绿。
+
+---
+
+## 十、性能目标
+
+| 场景 | 目标 |
+|---|---|
+| 面板隐藏、无交互 | 零 git 子进程；空闲 CPU 维持 ~0.4% |
+| status 快照（缓存命中） | <1ms |
+| status 刷新（1 万文件仓库） | <2s，worker 解析不占主线程 |
+| 树标记重建 | <1ms（哈希表 + 目录聚合一次） |
+| 面板可见滚动 | 不触发 git 调用 |
+| Diff 打开（1 万行文件） | <300ms，解析在 worker |
+
+---
+
+## 十一、错误与降级
+
+- git 不在 PATH / 非仓库 / 发现失败：Git 面整体隐藏，状态栏段消失，日志一条；不弹窗。
+- 命令失败：`{code,err,out}` 经回调/消息中心呈现；解析失败保留上次成功状态。
+- 只读实例：写操作返回拒绝 + 状态通知。
+- watcher 不可用：缓存退化为纯 TTL（5s），仍按需刷新。
+- 大仓库防爆：status `-unormal`；log 分页；diff 按文件；输出捕获上限 8 MiB（已达）。
+- 进程泄漏：Executor 析构 request_stop + 杀进程树（已达）；GIT_EDITOR 临时目录由
+  Client 析构时清扫，启动时清扫遗留 `git-edit-*`。
+
+---
+
+## 十二、风险与回滚
+
+| 风险 | 缓解 / 回滚 |
+|---|---|
+| 只读 Buffer 契约破坏编辑路径 | 只读闩锁只拦 `apply_edits`/保存入口，测试钉住搜索/复制仍可用；问题即回滚到"diff 用临时文件只读打开" |
+| 同步滚动体验差 | 按行锚点而非像素；烂则先不做同步（视图仍可用） |
+| Git Panel 与 Lua 动作耦合 | 动作只经命令/`run_async`，Panel 不直接调 Lua 表 |
+| worktree 切换破坏会话 | 走既有 set_workspace + 会话语义；worktree 只登记不自动切 |
+| GIT_EDITOR 在 Windows 的 shim 兼容 | `.cmd` + 文件标记轮询（无命名管道依赖）；超时由执行器兜底 |
+| 缓存与真实状态偏差 | watcher 事件 + TTL + 写操作主动失效；快照带代数，过期丢弃 |
+| 第二实例语义被误解 | READ-ONLY 徽章常驻 + 写操作拒绝提示 |
+
+---
+
+## 十三、明确不做
+
+- 不引入 libgit2；不实现 Git 协议。
+- 不实现 SSH/HTTPS 认证（依赖 git 配置与 credential helper）。
+- 不实现 patch apply（交给 `git apply`；仅生成 patch 文本）。
+- 不做图形化 commit graph（History 为列表）。
+- 不做 Git LFS 特殊处理；不做跨仓库操作。
+- 不做 Lua 自定义绘制面板（渲染只有原生路径）。
+- 不提供 Lua 同步 git 调用。
+- 不做整个工作树的递归 watcher（`.git` 关键路径 + 按需刷新）。
+
+---
+
+## 十四、lazygit / git4idea 参考映射
+
+| 能力 | 参考 | 落点 |
+|---|---|---|
+| 面板式 status + 暂存操作 | 两者 | K3 + V2 + L2 |
+| per-line stage | lazygit | K5 PatchParser + L2 |
+| 分支/远程/stash/worktree 面板 | 两者 | K7/K8 + V2 + L2 |
+| 历史列表 + 提交详情 | git4idea | K4 + V2 |
+| 三方冲突解决 | git4idea | K6 + V4 |
+| Custom Commands（配置驱动） | lazygit `customCommands` | L4（Otter 用 Lua） |
+| 提交消息编辑器 | 两者 | K10 + L1 |
+| blame/annotate、PR 集成 | git4idea | 不在本轮（后置候选） |
+
+---
+
+## 十五、原阶段 18 工作包覆盖对照
+
+| 原包 | 新编号 |
+|---|---|
+| 18-GIT-1 GitCommandExecutor | 已落地 `4b83d6c`（+K1 补 submit_task/env） |
+| 18-GIT-2 PatchParser | K5 |
+| 18-GIT-3 GitStateCache | K3 |
+| 18-GIT-4 Status + Diff | K2/K3（status）/ K5（diff） |
+| 18-GIT-5 Diff 视图 | V3 |
+| 18-GIT-6 Log + 分页缓存 | K4 + V2(History) |
+| 18-GIT-7 Merge 数据 + 视图 | K6 + V4 |
+| 18-GIT-8 Branch/Remote/Stash/Tag | K7 + V2 |
+| 18-GIT-9 WorktreeManager | K8 |
+| 18-GIT-10 Worktree × Workspace | V5 |
+| 18-GIT-11 Git Panel | V2 |
+| 18-GIT-12 Lua 编排 | L1–L5（+K9/K10） |
+| 18-GIT-13 文件管理器 + 状态栏 | V1 |
+| 18-GIT-14 Lua API + 配置 | L6 |
+
+无未覆盖项。

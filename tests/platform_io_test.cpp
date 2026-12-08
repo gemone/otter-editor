@@ -3,15 +3,19 @@
 #include "doctest.h"
 
 #include "env_helper.h"
+#include "platform/atomic_write.h"
 #include "platform/file.h"
 #include "platform/file_stat.h"
 #include "platform/path.h"
 
 #include <array>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -24,6 +28,19 @@ std::filesystem::path make_dir(const std::string &name) {
 void write_file(const std::filesystem::path &path, const std::string &text) {
   std::ofstream out(path, std::ios::binary);
   out << text;
+}
+
+std::vector<std::byte> bytes_of(std::string_view text) {
+  std::vector<std::byte> out(text.size());
+  if (!text.empty())
+    std::memcpy(out.data(), text.data(), text.size());
+  return out;
+}
+
+std::string read_text(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
 }
 
 } // namespace
@@ -241,6 +258,41 @@ TEST_CASE("long_path is the identity on POSIX") {
   const std::filesystem::path path = make_dir("otter_path_plain");
   CHECK(otter::platform::long_path(path) == path);
 #endif
+}
+
+TEST_CASE("atomic_write creates and then replaces a file whole") {
+  const std::filesystem::path dir = make_dir("otter_atomic_write");
+  const std::filesystem::path path = dir / "state.json";
+
+  REQUIRE(otter::platform::atomic_write(path, bytes_of("first")));
+  CHECK(read_text(path) == "first");
+  CHECK_FALSE(std::filesystem::exists(otter::platform::atomic_temp_path(path)));
+
+  REQUIRE(otter::platform::atomic_write(path, bytes_of("second version")));
+  CHECK(read_text(path) == "second version");
+  CHECK_FALSE(std::filesystem::exists(otter::platform::atomic_temp_path(path)));
+}
+
+TEST_CASE("atomic_write fails cleanly when the target directory is missing") {
+  const std::filesystem::path dir = make_dir("otter_atomic_missing");
+  const std::filesystem::path path = dir / "gone" / "state.json";
+  CHECK_FALSE(otter::platform::atomic_write(path, bytes_of("x")));
+  CHECK_FALSE(std::filesystem::exists(otter::platform::atomic_temp_path(path)));
+}
+
+TEST_CASE("atomic_rename replaces the target and removes the source") {
+  const std::filesystem::path dir = make_dir("otter_atomic_rename");
+  const std::filesystem::path from = dir / "from.txt";
+  const std::filesystem::path to = dir / "to.txt";
+  write_file(from, "new");
+  write_file(to, "old");
+
+  REQUIRE(otter::platform::atomic_rename(from, to));
+  CHECK(read_text(to) == "new");
+  CHECK_FALSE(std::filesystem::exists(from));
+
+  CHECK_FALSE(
+      otter::platform::atomic_rename(dir / "missing.txt", to));
 }
 
 TEST_CASE("normalize_for_comparison resolves a symlink") {

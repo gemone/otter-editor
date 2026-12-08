@@ -190,7 +190,9 @@ TEST_CASE("build_segments: coverage, overlaps, invisibility, clamping") {
 TEST_CASE("theme: default palette and capture resolution") {
   Applied_theme applied;
   apply_theme(default_theme(), applied);
-  CHECK(applied.styles.get(0).r == 208);
+  // The built-in default is the logo-sampled cream (#e6e1d3); a stale pin
+  // here means the palette moved without its test.
+  CHECK(applied.styles.get(0).r == 230);
 
   const auto keyword = applied.styles.find("keyword");
   CHECK(keyword != StyleTable::kDefaultStyleId);

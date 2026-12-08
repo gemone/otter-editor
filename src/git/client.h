@@ -10,14 +10,17 @@
 
 #pragma once
 
+#include "git/log.h"
 #include "git/status.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace otter::git {
 
@@ -47,6 +50,49 @@ struct Status_request {
   std::shared_ptr<Status_slot> slot;
 };
 
+// One page of commit summaries. `limit` is the clamped row count actually
+// asked of git (the client caps at 1000); `has_more` is true when git had at
+// least one more row past that limit.
+struct Log_page {
+  std::vector<Log_entry> entries;
+  std::size_t offset = 0;
+  std::size_t limit = 0;
+  bool has_more = false;
+};
+
+// Written by the log worker, read by the cache on the main thread. The
+// outcome flags are mutually exclusive once done is set.
+struct Log_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<Log_page> page;
+};
+
+struct Log_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Log_slot> slot;
+};
+
+// Written by the show worker, read by the cache on the main thread.
+struct Detail_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<Commit_detail> detail;
+};
+
+struct Detail_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Detail_slot> slot;
+};
+
 class Client {
 public:
   Client();
@@ -67,6 +113,22 @@ public:
   // repository, failed or cancelled. Nothing installs on the client side;
   // State_cache owns that policy. Main thread only.
   Status_request request_status(std::filesystem::path repo_root);
+
+  // Queues a log page read on the local lane:
+  //   git log --format=<six NUL fields> -z -n <limit+1> --skip <offset>
+  // The worker fetches one row past `limit` to report has_more, then parses
+  // and settles the slot as ok, no repository, failed or cancelled. `limit`
+  // is clamped to 1000; a zero limit settles an empty page without starting
+  // a git process. Main thread only.
+  Log_request request_log(std::filesystem::path repo_root, std::size_t offset,
+                          std::size_t limit);
+
+  // Queues a commit detail read on the local lane: the --name-status header
+  // plus the filtered patch, run sequentially by one worker. `oid` must be
+  // non-empty hexadecimal: anything else settles a failed slot without
+  // spawning git, so a crafted id can never become an option. Main thread
+  // only.
+  Detail_request request_show(std::filesystem::path repo_root, std::string oid);
 
   // Main-thread frame seam: installs every completed result whose
   // generation is current and drops stale/cancelled ones. Returns true when

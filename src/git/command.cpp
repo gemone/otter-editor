@@ -90,10 +90,15 @@ Command_result run(const std::filesystem::path &repo,
                    std::stop_token stop,
                    std::vector<std::pair<std::string, std::string>> env) {
   // Always-on git hygiene, merged centrally so no caller can forget it:
-  // never wait on a terminal credential prompt, and never take index.lock
-  // for a read-only query. A caller override wins.
+  // never wait on a terminal credential prompt, never take index.lock for a
+  // read-only query, and force the C locale so failure classifications
+  // (the "not a git repository" / unborn-HEAD phrases) stay recognizable on
+  // a localized system. A caller override wins.
   std::vector<std::pair<std::string, std::string>> merged{
-      {"GIT_TERMINAL_PROMPT", "0"}, {"GIT_OPTIONAL_LOCKS", "0"}};
+      {"GIT_TERMINAL_PROMPT", "0"},
+      {"GIT_OPTIONAL_LOCKS", "0"},
+      {"LC_ALL", "C"},
+      {"LANG", "C"}};
   for (auto &[name, value] : env) {
     bool replaced = false;
     for (auto &[existing_name, existing_value] : merged) {

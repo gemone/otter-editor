@@ -7,6 +7,8 @@
 #include "git/client.h"
 #include "git/command.h"
 #include "git/executor.h"
+#include "git/log.h"
+#include "git/log_cache.h"
 #include "git/presentation.h"
 #include "git/status.h"
 
@@ -1542,4 +1544,737 @@ TEST_CASE("presentation: a repository above the workspace marks only inside") {
   REQUIRE(marks.size() == 1);
   CHECK(marks.at(tree / "a.txt") == 'M');
   CHECK(marks.count(tree / "b.txt") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Log models and parser (G-K4): verified byte layout, UTF-8, status letters
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using otter::git::Changed_file;
+using otter::git::Change;
+using otter::git::Commit_detail;
+using otter::git::Detail_request;
+using otter::git::Log_cache;
+using otter::git::Log_entry;
+using otter::git::Log_page;
+using otter::git::Log_request;
+
+// Deterministic unix seconds: fixed author and committer dates make %at exact
+// and independent of the wall clock.
+constexpr std::int64_t kBaseTime = 1700000000;
+
+// Appends one -z-framed field. Records are NUL-separated; the split in the
+// parser treats a single trailing NUL as the terminator of the last field.
+void add_field(std::string &out, std::string_view field) {
+  out.append(field.data(), field.size());
+  out.push_back('\0');
+}
+
+// git log --format is six NUL-separated fields per commit.
+std::string log_record(std::string_view oid, std::string_view short_oid,
+                       std::string_view author, std::string_view email,
+                       std::string_view at, std::string_view subject) {
+  std::string out;
+  add_field(out, oid);
+  add_field(out, short_oid);
+  add_field(out, author);
+  add_field(out, email);
+  add_field(out, at);
+  add_field(out, subject);
+  return out;
+}
+
+// The --name-status header: six fields, no trailing separator. The caller
+// appends the one '\n' that git puts in front of the first diff token.
+std::string show_header(std::string_view oid, std::string_view short_oid,
+                        std::string_view author, std::string_view email,
+                        std::string_view at, std::string_view subject) {
+  return log_record(oid, short_oid, author, email, at, subject);
+}
+
+// One status record, NUL-separated: `S<score?>` then its path(s).
+void add_status(std::string &out, std::string_view token,
+                std::initializer_list<std::string_view> paths) {
+  add_field(out, token);
+  for (const std::string_view path : paths)
+    add_field(out, path);
+}
+
+void commit_with_date(const std::filesystem::path &root,
+                      const std::string &message, int step) {
+  const std::string date = "@" + std::to_string(kBaseTime + step) + " +0000";
+  const auto result = otter::git::run(
+      root,
+      {"-c", "user.name=Otter", "-c", "user.email=otter@example.com", "commit",
+       "-q", "-m", message},
+      otter::git::k_local_timeout, {},
+      {{"GIT_AUTHOR_DATE", date}, {"GIT_COMMITTER_DATE", date}});
+  REQUIRE(result.ok());
+}
+
+// Stages everything and makes a deterministic commit. The per-step file keeps
+// every commit non-empty.
+void commit_all(const std::filesystem::path &root, const std::string &message,
+                int step) {
+  write_file(root / ("commit-" + std::to_string(step) + ".txt"), message);
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout).ok());
+  commit_with_date(root, message, step);
+}
+
+std::string head_oid(const std::filesystem::path &root) {
+  const auto result =
+      otter::git::run(root, {"rev-parse", "HEAD"}, otter::git::k_status_timeout);
+  REQUIRE(result.ok());
+  return chomp(result.out);
+}
+
+// Waits for a client slot to settle (the worker's publish point).
+template <typename Slot>
+bool wait_slot(const std::shared_ptr<Slot> &slot,
+               std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    {
+      std::lock_guard lock(slot->mutex);
+      if (slot->done)
+        return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+      return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+}
+
+struct Log_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<Log_page> page;
+};
+
+Log_snapshot settle_log(const std::shared_ptr<otter::git::Log_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Log_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.page = slot->page;
+  return snapshot;
+}
+
+struct Detail_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<Commit_detail> detail;
+};
+
+Detail_snapshot settle_detail(
+    const std::shared_ptr<otter::git::Detail_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Detail_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.detail = slot->detail;
+  return snapshot;
+}
+
+bool poll_log_cache(Log_cache &cache, const std::function<bool()> &predicate,
+                    std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    cache.poll();
+    if (predicate())
+      return true;
+    if (std::chrono::steady_clock::now() >= deadline)
+      return predicate();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+const Changed_file *find_file(const Commit_detail &detail, std::string_view path) {
+  for (const Changed_file &file : detail.files) {
+    if (file.path == path)
+      return &file;
+  }
+  return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("log P1 parses UTF-8 records with exact unix seconds") {
+  // Verified layout (git 2.56.1): six NUL-separated fields per commit, -z
+  // terminates the subject too, so records abut with no extra separator.
+  const std::string raw =
+      log_record(kOid, "0123456", "张三", "z@例.com", "1700000400",
+                 "修复 说明") +
+      log_record(kH1, "1111111", "Otter", "otter@example.com", "1700000300",
+                 "second subject");
+  const auto result = otter::git::parse_log(raw);
+  REQUIRE(result.ok());
+  REQUIRE(result.entries->size() == 2);
+  const Log_entry &first = (*result.entries)[0];
+  CHECK(first.oid == std::string(kOid));
+  CHECK(first.short_oid == "0123456");
+  CHECK(first.author == "张三");
+  CHECK(first.email == "z@例.com");
+  CHECK(first.author_time == 1700000400);
+  CHECK(first.subject == "修复 说明");
+  const Log_entry &second = (*result.entries)[1];
+  CHECK(second.oid == std::string(kH1));
+  CHECK(second.author_time == 1700000300);
+  CHECK(second.subject == "second subject");
+}
+
+TEST_CASE("log P2 accepts an empty subject and a missing final NUL") {
+  const auto empty_subject =
+      otter::git::parse_log(log_record(kOid, "0123456", "a", "a@b.c",
+                                      "1700000000", ""));
+  REQUIRE(empty_subject.ok());
+  REQUIRE(empty_subject.entries->size() == 1);
+  CHECK((*empty_subject.entries)[0].subject.empty());
+  CHECK((*empty_subject.entries)[0].author_time == 1700000000);
+
+  std::string no_final_nul =
+      log_record(kOid, "0123456", "a", "a@b.c", "1700000000", "tail");
+  REQUIRE_FALSE(no_final_nul.empty());
+  no_final_nul.pop_back(); // the last record now ends at EOF, not at a NUL
+  const auto unterminated = otter::git::parse_log(no_final_nul);
+  REQUIRE(unterminated.ok());
+  REQUIRE(unterminated.entries->size() == 1);
+  CHECK((*unterminated.entries)[0].subject == "tail");
+
+  // Empty input is an offset past the end, not an error.
+  const auto empty = otter::git::parse_log(std::string_view{});
+  REQUIRE(empty.ok());
+  CHECK(empty.entries->empty());
+}
+
+TEST_CASE("log P3 rejects incomplete records and malformed times") {
+  std::string five_fields;
+  add_field(five_fields, kOid);
+  add_field(five_fields, "0123456");
+  add_field(five_fields, "a");
+  add_field(five_fields, "a@b.c");
+  add_field(five_fields, "1700000000");
+  const auto incomplete = otter::git::parse_log(five_fields);
+  CHECK_FALSE(incomplete.ok());
+  CHECK(incomplete.error.rfind("log: ", 0) == 0);
+
+  const auto bad_time =
+      otter::git::parse_log(log_record(kOid, "0123456", "a", "a@b.c",
+                                      "not-a-time", "subject"));
+  CHECK_FALSE(bad_time.ok());
+  CHECK_FALSE(bad_time.error.empty());
+
+  const auto empty_oid =
+      otter::git::parse_log(log_record("", "0123456", "a", "a@b.c",
+                                      "1700000000", "subject"));
+  CHECK_FALSE(empty_oid.ok());
+  CHECK_FALSE(empty_oid.error.empty());
+}
+
+TEST_CASE("show P4 parses the verified header and every status letter") {
+  // Verified layout: six header fields, then one '\n' attached to the first
+  // token (the chunk reads "\nA"; it is not its own NUL chunk), then
+  // NUL-separated status records. R/C carry a source path.
+  std::string show =
+      show_header(kOid, "0123456", "Otter", "otter@example.com", "1700000000",
+                  "detail subject");
+  show.push_back('\n');
+  add_status(show, "A", {"add.txt"});
+  add_status(show, "M", {"mod.txt"});
+  add_status(show, "D", {"del.txt"});
+  add_status(show, "R100", {"old.txt", "new.txt"});
+  add_status(show, "C75", {"src.txt", "copy.txt"});
+  add_status(show, "T", {"link"});
+  add_status(show, "U", {"conflict.txt"});
+
+  const std::string patch = "diff --git a/add.txt b/add.txt\n+added\n";
+  const auto result = otter::git::parse_show(show, patch);
+  REQUIRE(result.ok());
+  const Commit_detail &detail = *result.detail;
+  CHECK(detail.entry.oid == std::string(kOid));
+  CHECK(detail.entry.short_oid == "0123456");
+  CHECK(detail.entry.author == "Otter");
+  CHECK(detail.entry.email == "otter@example.com");
+  CHECK(detail.entry.author_time == 1700000000);
+  CHECK(detail.entry.subject == "detail subject");
+  CHECK(detail.patch == patch);
+  REQUIRE(detail.files.size() == 7);
+
+  const auto *added = find_file(detail, "add.txt");
+  REQUIRE(added != nullptr);
+  CHECK(added->change == Change::added);
+  CHECK(added->orig_path.empty());
+
+  const auto *modified = find_file(detail, "mod.txt");
+  REQUIRE(modified != nullptr);
+  CHECK(modified->change == Change::modified);
+
+  const auto *deleted = find_file(detail, "del.txt");
+  REQUIRE(deleted != nullptr);
+  CHECK(deleted->change == Change::deleted);
+
+  const auto *renamed = find_file(detail, "new.txt");
+  REQUIRE(renamed != nullptr);
+  CHECK(renamed->change == Change::renamed);
+  CHECK(renamed->orig_path == "old.txt");
+
+  const auto *copied = find_file(detail, "copy.txt");
+  REQUIRE(copied != nullptr);
+  CHECK(copied->change == Change::copied);
+  CHECK(copied->orig_path == "src.txt");
+
+  const auto *type_changed = find_file(detail, "link");
+  REQUIRE(type_changed != nullptr);
+  CHECK(type_changed->change == Change::type_changed);
+
+  const auto *unmerged = find_file(detail, "conflict.txt");
+  REQUIRE(unmerged != nullptr);
+  CHECK(unmerged->change == Change::unmerged);
+}
+
+TEST_CASE("show P5 accepts an empty diff and a missing final NUL") {
+  // An empty diff (for example a clean merge or an empty commit) ends after
+  // the sixth header field and emits no separator.
+  const std::string header_only =
+      show_header(kOid, "0123456", "a", "a@b.c", "1700000000", "empty");
+  const auto empty_diff = otter::git::parse_show(header_only, std::string_view{});
+  REQUIRE(empty_diff.ok());
+  CHECK(empty_diff.detail->files.empty());
+  CHECK(empty_diff.detail->patch.empty());
+  CHECK(empty_diff.detail->entry.subject == "empty");
+
+  // A merge with no combined diff appends one empty -z chunk after the
+  // header; it is still a detail with no files, not a malformed token.
+  std::string merge_shape = header_only;
+  merge_shape.push_back('\0');
+  const auto merge = otter::git::parse_show(merge_shape, std::string_view{});
+  REQUIRE(merge.ok());
+  CHECK(merge.detail->files.empty());
+  CHECK(merge.detail->entry.subject == "empty");
+
+  std::string no_final_nul =
+      show_header(kOid, "0123456", "a", "a@b.c", "1700000000", "one");
+  no_final_nul.push_back('\n');
+  add_status(no_final_nul, "M", {"a.txt"});
+  no_final_nul.pop_back();
+  const auto unterminated = otter::git::parse_show(no_final_nul, "patch");
+  REQUIRE(unterminated.ok());
+  REQUIRE(unterminated.detail->files.size() == 1);
+  CHECK(unterminated.detail->files[0].path == "a.txt");
+}
+
+TEST_CASE("show P6 rejects malformed headers, tokens and truncated triples") {
+  const auto short_header =
+      otter::git::parse_show("only\0three\0fields", std::string_view{});
+  CHECK_FALSE(short_header.ok());
+  CHECK(short_header.error.rfind("show: ", 0) == 0);
+
+  std::string unknown = show_header(kOid, "0123456", "a", "a@b.c",
+                                    "1700000000", "x");
+  unknown.push_back('\n');
+  add_status(unknown, "X", {"x.txt"});
+  const auto unknown_letter = otter::git::parse_show(unknown, {});
+  CHECK_FALSE(unknown_letter.ok());
+
+  // A rename token with only one following path is a truncated triple.
+  std::string truncated = show_header(kOid, "0123456", "a", "a@b.c",
+                                      "1700000000", "x");
+  truncated.push_back('\n');
+  add_status(truncated, "R100", {"only-one.txt"});
+  const auto truncated_triple = otter::git::parse_show(truncated, {});
+  CHECK_FALSE(truncated_triple.ok());
+
+  // An empty change token is malformed, never a skipped record. A lone
+  // trailing empty chunk is the merge-shaped empty diff, so give this one
+  // data after it.
+  std::string empty_token = show_header(kOid, "0123456", "a", "a@b.c",
+                                        "1700000000", "x");
+  empty_token.push_back('\0');
+  add_field(empty_token, "stray");
+  const auto empty_token_result = otter::git::parse_show(empty_token, {});
+  CHECK_FALSE(empty_token_result.ok());
+
+  const auto bad_time =
+      otter::git::parse_show(show_header(kOid, "0123456", "a", "a@b.c", "x",
+                                         "subject"),
+                             {});
+  CHECK_FALSE(bad_time.ok());
+}
+
+// ---------------------------------------------------------------------------
+// Log client seam + Log_cache (L1-L9)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("log L1 a client page is newest-first with parsed fields") {
+  const auto root = make_repo("otter_git_log_l1");
+  for (int i = 0; i < 3; ++i)
+    commit_all(root, "commit " + std::to_string(i), i);
+  const std::string head = head_oid(root);
+
+  otter::git::Client client;
+  const Log_request request = client.request_log(root, 0, 2);
+  REQUIRE(request.slot != nullptr);
+  const Log_snapshot snapshot = settle_log(request.slot);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.failed);
+  REQUIRE(snapshot.page.has_value());
+  const Log_page &page = *snapshot.page;
+  CHECK(page.offset == 0);
+  CHECK(page.limit == 2);
+  CHECK(page.has_more);
+  REQUIRE(page.entries.size() == 2);
+  CHECK(page.entries[0].oid == head);
+  CHECK(page.entries[0].subject == "commit 2");
+  CHECK(page.entries[0].author == "Otter");
+  CHECK(page.entries[0].email == "otter@example.com");
+  CHECK(page.entries[0].author_time == kBaseTime + 2);
+  CHECK(page.entries[0].short_oid.size() >= 7);
+  CHECK(head.rfind(page.entries[0].short_oid, 0) == 0);
+  CHECK(page.entries[1].subject == "commit 1");
+  CHECK(page.entries[1].author_time == kBaseTime + 1);
+}
+
+TEST_CASE("log L2 paging walks offsets and reports the tail") {
+  const auto root = make_repo("otter_git_log_l2");
+  for (int i = 0; i < 3; ++i)
+    commit_all(root, "commit " + std::to_string(i), i);
+
+  otter::git::Client client;
+  const Log_snapshot first = settle_log(client.request_log(root, 0, 2).slot);
+  REQUIRE(first.page.has_value());
+  CHECK(first.page->has_more);
+  REQUIRE(first.page->entries.size() == 2);
+  CHECK(first.page->entries[0].subject == "commit 2");
+  CHECK(first.page->entries[1].subject == "commit 1");
+
+  const Log_snapshot second = settle_log(client.request_log(root, 2, 2).slot);
+  REQUIRE(second.page.has_value());
+  CHECK_FALSE(second.page->has_more);
+  REQUIRE(second.page->entries.size() == 1);
+  CHECK(second.page->entries[0].subject == "commit 0");
+
+  const Log_snapshot past_end = settle_log(client.request_log(root, 10, 2).slot);
+  CHECK_FALSE(past_end.failed);
+  CHECK_FALSE(past_end.no_repo);
+  REQUIRE(past_end.page.has_value());
+  CHECK(past_end.page->entries.empty());
+  CHECK_FALSE(past_end.page->has_more);
+  CHECK(past_end.page->offset == 10);
+}
+
+TEST_CASE("log L3 an empty repository is an ok empty page") {
+  const auto root = make_repo("otter_git_log_l3");
+
+  otter::git::Client client;
+  const Log_snapshot snapshot = settle_log(client.request_log(root, 0, 2).slot);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.failed);
+  REQUIRE(snapshot.page.has_value());
+  CHECK(snapshot.page->entries.empty());
+  CHECK_FALSE(snapshot.page->has_more);
+
+  Log_cache cache(client);
+  cache.bind(root);
+  CHECK(cache.ensure_page(0, 2));
+  REQUIRE(poll_log_cache(cache, [&] { return cache.has_page(0, 2); }));
+  REQUIRE(cache.page(0, 2) != nullptr);
+  CHECK(cache.page(0, 2)->entries.empty());
+  CHECK(cache.submissions() == 1);
+}
+
+TEST_CASE("log L4 a detail lists letters, the rename pair and patch markers") {
+  const auto root = make_repo("otter_git_log_l4");
+  write_file(root / "keep.txt", "keep");
+  write_file(root / "mod.txt", "old");
+  write_file(root / "del.txt", "gone");
+  write_file(root / "old.txt", "renamed body");
+  commit_all(root, "base", 0);
+
+  write_file(root / "mod.txt", "old\nnew line");
+  std::error_code removed_ec;
+  std::filesystem::remove(root / "del.txt", removed_ec);
+  REQUIRE_FALSE(removed_ec);
+  REQUIRE(otter::git::run(root, {"mv", "old.txt", "new.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_file(root / "add.txt", "added");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout).ok());
+  commit_with_date(root, "detail", 1);
+  const std::string head = head_oid(root);
+
+  otter::git::Client client;
+  const Detail_request request = client.request_show(root, head);
+  REQUIRE(request.slot != nullptr);
+  const Detail_snapshot snapshot = settle_detail(request.slot);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.failed);
+  REQUIRE(snapshot.detail.has_value());
+  const Commit_detail &detail = *snapshot.detail;
+  CHECK(detail.entry.oid == head);
+  CHECK(detail.entry.subject == "detail");
+  CHECK(detail.entry.author_time == kBaseTime + 1);
+
+  const auto *modified = find_file(detail, "mod.txt");
+  REQUIRE(modified != nullptr);
+  CHECK(modified->change == Change::modified);
+  const auto *deleted = find_file(detail, "del.txt");
+  REQUIRE(deleted != nullptr);
+  CHECK(deleted->change == Change::deleted);
+  CHECK(deleted->orig_path.empty());
+  const auto *renamed = find_file(detail, "new.txt");
+  REQUIRE(renamed != nullptr);
+  CHECK(renamed->change == Change::renamed);
+  CHECK(renamed->orig_path == "old.txt");
+  const auto *added = find_file(detail, "add.txt");
+  REQUIRE(added != nullptr);
+  CHECK(added->change == Change::added);
+
+  CHECK(detail.patch.find("diff --git") != std::string::npos);
+  CHECK(detail.patch.find("+new line") != std::string::npos);
+  CHECK(detail.patch.find("-gone") != std::string::npos);
+  CHECK(detail.patch.find("+added") != std::string::npos);
+}
+
+TEST_CASE("log L5 invalidate_all refetches pages and keeps details") {
+  const auto root = make_repo("otter_git_log_l5");
+  for (int i = 0; i < 4; ++i)
+    commit_all(root, "commit " + std::to_string(i), i);
+  const std::string head = head_oid(root);
+
+  otter::git::Client client;
+  Log_cache cache(client);
+  cache.bind(root);
+
+  REQUIRE(cache.ensure_page(0, 2));
+  REQUIRE(poll_log_cache(cache, [&] { return cache.has_page(0, 2); }));
+  REQUIRE(cache.ensure_page(2, 2));
+  REQUIRE(poll_log_cache(cache, [&] { return cache.has_page(2, 2); }));
+  REQUIRE(cache.ensure_detail(head));
+  REQUIRE(poll_log_cache(cache, [&] { return cache.detail(head) != nullptr; }));
+  CHECK(cache.submissions() == 3);
+
+  const std::uint64_t before = cache.generation();
+  cache.invalidate_all();
+  CHECK(cache.generation() != before);
+  CHECK_FALSE(cache.has_page(0, 2));
+  CHECK_FALSE(cache.has_page(2, 2));
+
+  // The immutable detail survives, and asking again does not submit.
+  const Commit_detail *kept = cache.detail(head);
+  REQUIRE(kept != nullptr);
+  CHECK(kept->entry.oid == head);
+  CHECK_FALSE(cache.ensure_detail(head));
+  CHECK(cache.submissions() == 3);
+
+  // Pages are cold again and refetch on the next pull.
+  CHECK(cache.ensure_page(0, 2));
+  CHECK(cache.submissions() == 4);
+  REQUIRE(poll_log_cache(cache, [&] { return cache.has_page(0, 2); }));
+}
+
+TEST_CASE("log L6 a zero TTL refetches while the page stays visible") {
+  const auto root = make_repo("otter_git_log_l6");
+  for (int i = 0; i < 4; ++i)
+    commit_all(root, "commit " + std::to_string(i), i);
+
+  otter::git::Client client;
+  Log_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_page(0, 2));
+  REQUIRE(poll_log_cache(cache, [&] { return cache.has_page(0, 2); }));
+  REQUIRE(cache.page(0, 2) != nullptr);
+  const std::size_t before = cache.page(0, 2)->entries.size();
+
+  cache.set_page_ttl(std::chrono::milliseconds(0));
+  CHECK(cache.ensure_page(0, 2)); // expired: a refetch is due
+  // The old page stays visible while the refetch runs.
+  REQUIRE(cache.page(0, 2) != nullptr);
+  CHECK(cache.page(0, 2)->entries.size() == before);
+  CHECK(cache.submissions() == 2);
+  REQUIRE(poll_log_cache(cache, [&] { return !cache.in_flight(); }));
+  CHECK(cache.has_page(0, 2));
+}
+
+TEST_CASE("log L7 whole-page LRU evicts by access order") {
+  const auto root = make_repo("otter_git_log_l7");
+  for (int i = 0; i < 8; ++i)
+    commit_all(root, "commit " + std::to_string(i), i);
+
+  otter::git::Client client;
+  Log_cache cache(client);
+  cache.bind(root);
+  cache.set_budget(4); // two 2-entry pages
+
+  const auto fetch = [&](std::size_t offset) {
+    REQUIRE(cache.ensure_page(offset, 2));
+    REQUIRE(poll_log_cache(cache, [&] { return cache.has_page(offset, 2); }));
+  };
+
+  fetch(0);
+  fetch(2);
+  CHECK(cache.cached_entries() == 4);
+
+  (void)cache.page(0, 2); // touch page 0 so it is no longer the LRU victim
+  fetch(6);               // whole pages only: 4 survives, 2 is evicted
+  CHECK(cache.has_page(0, 2));
+  CHECK(cache.has_page(6, 2));
+  CHECK_FALSE(cache.has_page(2, 2));
+  CHECK_FALSE(cache.has_page(4, 2));
+  CHECK(cache.cached_entries() == 4);
+
+  // A page larger than the whole budget is kept alone, never split.
+  cache.set_budget(1);
+  fetch(2);
+  CHECK(cache.has_page(2, 2));
+  CHECK_FALSE(cache.has_page(0, 2));
+  CHECK_FALSE(cache.has_page(6, 2));
+  CHECK(cache.cached_entries() == 2);
+}
+
+TEST_CASE("log L8 ensures dedupe per key and separate keys both submit") {
+  const auto root = make_repo("otter_git_log_l8");
+  for (int i = 0; i < 6; ++i)
+    commit_all(root, "commit " + std::to_string(i), i);
+
+  otter::git::Client client;
+  Log_cache cache(client);
+  cache.bind(root);
+
+  CHECK(cache.ensure_page(0, 2));
+  CHECK_FALSE(cache.ensure_page(0, 2)); // the same key is still in flight
+  CHECK(cache.ensure_page(2, 2));       // a different key submits too
+  CHECK(cache.submissions() == 2);
+
+  REQUIRE(poll_log_cache(cache, [&] { return !cache.in_flight(); }));
+  CHECK(cache.has_page(0, 2));
+  CHECK(cache.has_page(2, 2));
+  CHECK(cache.submissions() == 2);
+}
+
+TEST_CASE("log L9 rebinding drops old pages and the in-flight page") {
+  const auto repo_a = make_repo("otter_git_log_l9_a");
+  for (int i = 0; i < 3; ++i)
+    commit_all(repo_a, "a-" + std::to_string(i), i);
+  const auto repo_b = make_repo("otter_git_log_l9_b");
+  for (int i = 0; i < 3; ++i)
+    commit_all(repo_b, "b-" + std::to_string(i), i);
+
+  otter::git::Client client;
+  Log_cache cache(client);
+  cache.bind(repo_a);
+  const std::uint64_t generation_a = cache.generation();
+  REQUIRE(cache.ensure_page(0, 2));
+  REQUIRE(cache.in_flight());
+
+  // Rebind before polling: the old job is cancelled and forgotten, and its
+  // result must never install over the new root.
+  cache.bind(repo_b);
+  CHECK(cache.generation() != generation_a);
+  CHECK_FALSE(cache.in_flight());
+  CHECK_FALSE(cache.has_page(0, 2));
+
+  REQUIRE(cache.ensure_page(0, 2));
+  REQUIRE(poll_log_cache(cache, [&] { return cache.has_page(0, 2); }));
+  REQUIRE(cache.page(0, 2) != nullptr);
+  REQUIRE_FALSE(cache.page(0, 2)->entries.empty());
+  CHECK(cache.page(0, 2)->entries[0].subject.rfind("b-", 0) == 0);
+
+  for (int i = 0; i < 20; ++i) {
+    cache.poll();
+    REQUIRE(cache.page(0, 2) != nullptr);
+    CHECK(cache.page(0, 2)->entries[0].subject.rfind("b-", 0) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(cache.submissions() == 2);
+}
+
+TEST_CASE("log L10 a client clamps an oversized page limit") {
+  const auto root = make_repo("otter_git_log_l10");
+  for (int i = 0; i < 3; ++i)
+    commit_all(root, "c" + std::to_string(i), i);
+  otter::git::Client client;
+  const Log_snapshot snapshot =
+      settle_log(client.request_log(root, 0, 5000).slot);
+  REQUIRE(snapshot.page.has_value());
+  CHECK(snapshot.page->limit == 1000);
+  CHECK(snapshot.page->entries.size() == 3);
+  CHECK_FALSE(snapshot.page->has_more);
+}
+
+TEST_CASE("log L11 a zero limit settles an empty page") {
+  const auto root = make_repo("otter_git_log_l11");
+  commit_all(root, "one", 0);
+  otter::git::Client client;
+  const Log_snapshot snapshot =
+      settle_log(client.request_log(root, 0, 0).slot);
+  REQUIRE(snapshot.page.has_value());
+  CHECK(snapshot.page->entries.empty());
+  CHECK_FALSE(snapshot.page->has_more);
+}
+
+TEST_CASE("log L12 log and show classify a non-repository root") {
+  const std::filesystem::path dir =
+      otter::test::fresh_temp_dir("otter_git_log_nonrepo");
+  std::filesystem::create_directories(dir);
+  REQUIRE_FALSE(otter::git::run(dir, {"rev-parse", "--show-toplevel"},
+                                otter::git::k_status_timeout)
+                    .ok());
+  otter::git::Client client;
+  const Log_snapshot log = settle_log(client.request_log(dir, 0, 2).slot);
+  CHECK(log.no_repo);
+  CHECK_FALSE(log.failed);
+  const Detail_snapshot show =
+      settle_detail(client.request_show(dir, std::string(40, 'a')).slot);
+  CHECK(show.no_repo);
+  CHECK_FALSE(show.failed);
+}
+
+TEST_CASE("log L13 a non-hex oid is rejected without spawning git") {
+  const auto root = make_repo("otter_git_log_l13");
+  commit_all(root, "one", 0);
+  otter::git::Client client;
+  const Detail_snapshot snapshot =
+      settle_detail(client.request_show(root, "not-an-oid").slot);
+  CHECK(snapshot.failed);
+  CHECK_FALSE(snapshot.detail.has_value());
+  CHECK_FALSE(snapshot.error.empty());
+}
+
+TEST_CASE("log L14 details dedupe in flight and obey the byte budget") {
+  const auto root = make_repo("otter_git_log_l14");
+  commit_all(root, "one", 0);
+  const std::string first_oid = head_oid(root);
+  commit_all(root, "two", 1);
+  const std::string second_oid = head_oid(root);
+
+  otter::git::Client client;
+  otter::git::Log_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_detail(first_oid));
+  CHECK_FALSE(cache.ensure_detail(first_oid)); // one job per oid
+  CHECK(cache.submissions() == 1);
+  REQUIRE(
+      poll_log_cache(cache, [&] { return cache.detail(first_oid) != nullptr; }));
+
+  // A one-byte budget keeps only the newest detail; the colder oid goes.
+  cache.set_detail_budget(1);
+  REQUIRE(cache.ensure_detail(second_oid));
+  REQUIRE(poll_log_cache(cache,
+                         [&] { return cache.detail(second_oid) != nullptr; }));
+  CHECK(cache.detail(first_oid) == nullptr);
 }

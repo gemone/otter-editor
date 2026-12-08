@@ -19,6 +19,39 @@ namespace {
 
 const otter::log::Logger log_ = {};
 
+// The single pretty-format shared by the log and show commands. `%x00` is
+// git's four-character escape for a NUL byte, not a C string escape: the
+// argv stays NUL-free and git frames the six fields itself.
+constexpr char k_log_format[] =
+    "--format=%H%x00%h%x00%an%x00%ae%x00%at%x00%s";
+
+// A log page is capped so a big ask can never build a huge argv/theoretical
+// capture; the cache's own budget is far below this.
+constexpr std::size_t k_max_log_limit = 1000;
+
+// git refuses an empty history with exit 128 and this phrase; the log is
+// then a valid empty page, not a failure.
+bool is_unborn_head(const Command_result &result) {
+  return result.exit_code == 128 &&
+         result.err.find("does not have any commits") != std::string::npos;
+}
+
+// A commit id is only ever hexadecimal. Anything else (an option, a ref
+// expression, an empty string) is rejected before a process starts, so a
+// caller-supplied id can never inject git options.
+bool is_hex_oid(std::string_view oid) {
+  if (oid.empty())
+    return false;
+  for (const char c : oid) {
+    const bool digit = c >= '0' && c <= '9';
+    const bool lower = c >= 'a' && c <= 'f';
+    const bool upper = c >= 'A' && c <= 'F';
+    if (!digit && !lower && !upper)
+      return false;
+  }
+  return true;
+}
+
 // rev-parse prints one path plus a newline; CRLF appears on Windows builds.
 std::string trim_line(std::string text) {
   while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
@@ -232,6 +265,184 @@ Status_request Client::request_status(std::filesystem::path repo_root) {
         slot->done = true;
       });
   return Status_request{id, std::move(slot)};
+}
+
+Log_request Client::request_log(std::filesystem::path repo_root,
+                                std::size_t offset, std::size_t limit) {
+  if (impl_->shutting_down)
+    return {};
+
+  if (limit > k_max_log_limit)
+    limit = k_max_log_limit;
+
+  auto slot = std::make_shared<Log_slot>();
+  if (limit == 0) {
+    // Nothing to fetch: settle an empty page synchronously so the cache
+    // still reaps it, without starting a git process.
+    std::lock_guard lock(slot->mutex);
+    slot->page = Log_page{{}, offset, 0, false};
+    slot->done = true;
+    return Log_request{0, std::move(slot)};
+  }
+
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root), offset,
+                    limit](std::stop_token stop) {
+        // A cache rebind may cancel this before the lane starts it: skip
+        // the git process and still settle the slot so the owner can reap.
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        // One row past the page tells us whether another page exists.
+        const Command_result result = run(
+            root,
+            {"log", k_log_format, "-z", "-n", std::to_string(limit + 1),
+             "--skip", std::to_string(offset)},
+            k_local_timeout, stop);
+
+        const bool cancelled = stop.stop_requested() || result.cancelled;
+        bool no_repo = false;
+        bool failed = false;
+        std::string error;
+        std::optional<Log_page> page;
+        if (!cancelled) {
+          if (result.output_truncated) {
+            // A cut mid-record would parse as a shorter, silently wrong
+            // history; keep the last good page instead.
+            failed = true;
+            error = "git log output truncated";
+          } else if (!result.ok() && !result.spawn_failed &&
+                     !result.timed_out && result.exit_code == 128 &&
+                     is_not_a_repository(result)) {
+            no_repo = true;
+          } else if (!result.ok() && is_unborn_head(result)) {
+            page = Log_page{{}, offset, limit, false};
+          } else if (!result.ok()) {
+            failed = true;
+            error = result.err.empty() ? "git log failed" : result.err;
+          } else {
+            Log_result parsed = parse_log(result.out);
+            if (!parsed.ok()) {
+              failed = true;
+              error = parsed.error;
+            } else {
+              std::vector<Log_entry> entries = std::move(*parsed.entries);
+              const bool has_more = entries.size() > limit;
+              if (has_more)
+                entries.resize(limit);
+              page = Log_page{std::move(entries), offset, limit, has_more};
+            }
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->page = std::move(page);
+        slot->done = true;
+      });
+  return Log_request{id, std::move(slot)};
+}
+
+Detail_request Client::request_show(std::filesystem::path repo_root,
+                                    std::string oid) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Detail_slot>();
+  if (!is_hex_oid(oid)) {
+    std::lock_guard lock(slot->mutex);
+    slot->failed = true;
+    slot->error = "invalid object id";
+    slot->done = true;
+    return Detail_request{0, std::move(slot)};
+  }
+
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root),
+                    oid = std::move(oid)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        // Two commands on one worker: the header and file list first, then
+        // the patch with the header suppressed.
+        const Command_result header = run(
+            root,
+            {"show", "--name-status", "-z", "--find-renames", k_log_format,
+             oid},
+            k_local_timeout, stop);
+        bool cancelled = stop.stop_requested() || header.cancelled;
+        bool no_repo = false;
+        bool failed = false;
+        std::string error;
+        std::optional<Commit_detail> detail;
+        if (!cancelled) {
+          if (header.output_truncated) {
+            failed = true;
+            error = "git show output truncated";
+          } else if (!header.ok() && !header.spawn_failed &&
+                     !header.timed_out && header.exit_code == 128 &&
+                     is_not_a_repository(header)) {
+            no_repo = true;
+          } else if (!header.ok()) {
+            failed = true;
+            error = header.err.empty() ? "git show failed" : header.err;
+          }
+        }
+
+        if (!cancelled && !no_repo && !failed) {
+          const Command_result patch = run(
+              root,
+              {"show", "--no-color", "--no-ext-diff", "--no-textconv", "-U3",
+               "--format=", oid},
+              k_local_timeout, stop);
+          cancelled = stop.stop_requested() || patch.cancelled;
+          if (!cancelled) {
+            if (patch.output_truncated) {
+              // A truncated patch is unusable; the caller keeps the last
+              // good detail rather than showing a partial diff.
+              failed = true;
+              error = "git show output truncated";
+            } else if (!patch.ok() && !patch.spawn_failed &&
+                       !patch.timed_out && patch.exit_code == 128 &&
+                       is_not_a_repository(patch)) {
+              no_repo = true;
+            } else if (!patch.ok()) {
+              failed = true;
+              error = patch.err.empty() ? "git show failed" : patch.err;
+            } else {
+              Show_result parsed = parse_show(header.out, patch.out);
+              if (!parsed.ok()) {
+                failed = true;
+                error = parsed.error;
+              } else {
+                detail = std::move(parsed.detail);
+              }
+            }
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->detail = std::move(detail);
+        slot->done = true;
+      });
+  return Detail_request{id, std::move(slot)};
 }
 
 bool Client::poll() {

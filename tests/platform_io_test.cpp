@@ -3,12 +3,15 @@
 #include "doctest.h"
 
 #include "env_helper.h"
+#include "platform/file.h"
 #include "platform/file_stat.h"
+#include "platform/path.h"
 
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -123,3 +126,146 @@ TEST_CASE("stat_batch handles an empty request set") {
   const std::array<otter::platform::Stat_batch_request, 1> requests{empty};
   CHECK(otter::platform::stat_batch(requests).empty());
 }
+
+TEST_CASE("a file writes, syncs, reopens and reads back") {
+  const std::filesystem::path dir = make_dir("otter_file_roundtrip");
+  const std::filesystem::path path = dir / "data.bin";
+
+  auto file =
+      otter::platform::File::open(path, otter::platform::File::Mode::write);
+  REQUIRE(file);
+  CHECK(file->valid());
+  CHECK(file->write("hello", 5) == 5);
+  file->sync();
+  file->close();
+  CHECK_FALSE(file->valid());
+
+  file = otter::platform::File::open(path, otter::platform::File::Mode::read);
+  REQUIRE(file);
+  CHECK(file->size() == 5);
+  char buffer[16]{};
+  CHECK(file->read(buffer, sizeof buffer) == 5);
+  CHECK(std::string_view(buffer, 5) == "hello");
+}
+
+TEST_CASE("pread and pwrite address the file without moving the position") {
+  const std::filesystem::path dir = make_dir("otter_file_random");
+  const std::filesystem::path path = dir / "digits.bin";
+
+  auto file =
+      otter::platform::File::open(path, otter::platform::File::Mode::write);
+  REQUIRE(file);
+  REQUIRE(file->write("0123456789", 10) == 10);
+  file->close();
+
+  file = otter::platform::File::open(
+      path, otter::platform::File::Mode::read_write);
+  REQUIRE(file);
+  CHECK(file->pwrite("AB", 2, 4) == 2);
+  CHECK(file->size() == 10);
+  char buffer[4]{};
+  CHECK(file->pread(buffer, 2, 4) == 2);
+  CHECK(std::string_view(buffer, 2) == "AB");
+  // The sequential position was never touched by pread/pwrite.
+  CHECK(file->read(buffer, sizeof buffer) == 4);
+  CHECK(std::string_view(buffer, 4) == "0123");
+}
+
+TEST_CASE("append mode lands every write at the end") {
+  const std::filesystem::path dir = make_dir("otter_file_append");
+  const std::filesystem::path path = dir / "log.txt";
+
+  auto file =
+      otter::platform::File::open(path, otter::platform::File::Mode::write);
+  REQUIRE(file);
+  REQUIRE(file->write("one", 3) == 3);
+  file->close();
+
+  file =
+      otter::platform::File::open(path, otter::platform::File::Mode::append);
+  REQUIRE(file);
+  REQUIRE(file->write("two", 3) == 3);
+  file->close();
+
+  file = otter::platform::File::open(path, otter::platform::File::Mode::read);
+  REQUIRE(file);
+  CHECK(file->size() == 6);
+  char buffer[8]{};
+  CHECK(file->read(buffer, sizeof buffer) == 6);
+  CHECK(std::string_view(buffer, 6) == "onetwo");
+}
+
+TEST_CASE("opening a missing file for reading fails") {
+  const std::filesystem::path dir = make_dir("otter_file_missing");
+  CHECK_FALSE(
+      otter::platform::File::open(dir / "nope.bin",
+                                  otter::platform::File::Mode::read));
+  CHECK_FALSE(
+      otter::platform::File::open(dir / "nope.bin",
+                                  otter::platform::File::Mode::read_write));
+}
+
+TEST_CASE("a missing file can be created in write mode") {
+  const std::filesystem::path dir = make_dir("otter_file_create");
+  const std::filesystem::path path = dir / "new.bin";
+  auto file =
+      otter::platform::File::open(path, otter::platform::File::Mode::write);
+  REQUIRE(file);
+  CHECK(file->size() == 0);
+}
+
+#ifdef _WIN32
+TEST_CASE("the share mask lets another handle rename an open file") {
+  const std::filesystem::path dir = make_dir("otter_file_share");
+  const std::filesystem::path path = dir / "shared.bin";
+  {
+    auto seed =
+        otter::platform::File::open(path, otter::platform::File::Mode::write);
+    REQUIRE(seed);
+    REQUIRE(seed->write("x", 1) == 1);
+  }
+  auto held = otter::platform::File::open(
+      path, otter::platform::File::Mode::read,
+      otter::platform::File::Share::read |
+          otter::platform::File::Share::write |
+          otter::platform::File::Share::delete_);
+  REQUIRE(held);
+  std::error_code ec;
+  std::filesystem::rename(path, dir / "renamed.bin", ec);
+  CHECK_FALSE(ec); // the open handle did not block the rename
+}
+#endif
+
+TEST_CASE("long_path is the identity on POSIX") {
+#ifndef _WIN32
+  const std::filesystem::path path = make_dir("otter_path_plain");
+  CHECK(otter::platform::long_path(path) == path);
+#endif
+}
+
+TEST_CASE("normalize_for_comparison resolves a symlink") {
+#ifndef _WIN32
+  const std::filesystem::path dir = make_dir("otter_path_link");
+  const std::filesystem::path target = dir / "target.txt";
+  write_file(target, "x");
+  const std::filesystem::path link = dir / "link.txt";
+  std::filesystem::create_symlink(target, link);
+  CHECK(otter::platform::normalize_for_comparison(link) ==
+        otter::platform::normalize_for_comparison(target));
+#endif
+}
+
+#ifdef _WIN32
+TEST_CASE("long_path prefixes an absolute path once") {
+  const std::filesystem::path plain = "C:\\dir\\file.txt";
+  const std::filesystem::path prefixed = otter::platform::long_path(plain);
+  CHECK(prefixed.wstring() == L"\\\\?\\C:\\dir\\file.txt");
+  CHECK(otter::platform::long_path(prefixed) == prefixed);
+}
+
+TEST_CASE("long_path maps a UNC path to the UNC prefix form") {
+  const std::filesystem::path unc = "\\\\server\\share\\file.txt";
+  CHECK(otter::platform::long_path(unc).wstring() ==
+        L"\\\\?\\UNC\\server\\share\\file.txt");
+}
+#endif

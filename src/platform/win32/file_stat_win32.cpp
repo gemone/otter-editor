@@ -1,5 +1,6 @@
 #include "platform/file_stat.h"
 
+#include "platform/path.h"
 #include "platform/win32/win32_string.h"
 
 #include <cstdint>
@@ -68,7 +69,7 @@ std::wstring lower(std::wstring_view text) {
 
 std::optional<File_stat> stat(const std::filesystem::path &path) {
   WIN32_FILE_ATTRIBUTE_DATA data{};
-  const std::wstring wide = utf8_to_utf16(path.string());
+  const std::wstring wide = long_path(path).wstring();
   if (!::GetFileAttributesExW(wide.c_str(), GetFileExInfoStandard, &data))
     return std::nullopt;
   return from_data(data);
@@ -88,8 +89,7 @@ stat_batch(std::span<const Stat_batch_request> requests) {
     if (wanted.empty())
       continue;
 
-    const std::wstring pattern =
-        utf8_to_utf16(request.dir.string()) + L"\\*";
+    const std::wstring pattern = long_path(request.dir).wstring() + L"\\*";
     WIN32_FIND_DATAW data{};
     const HANDLE find = ::FindFirstFileW(pattern.c_str(), &data);
     if (find == INVALID_HANDLE_VALUE)

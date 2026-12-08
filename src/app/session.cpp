@@ -102,6 +102,17 @@ Session_layout parse_layout(const nlohmann::json &node, int depth = 0) {
 
 } // namespace
 
+// MSVC's file_time_type clock (std::filesystem::_File_time_clock) has no
+// to_sys; converting through the two clocks' now() pair compiles and is exact
+// on every standard library. Newest-first ordering only needs a stable,
+// comparable key, so the call-pair skew is harmless.
+std::chrono::system_clock::time_point to_system_time(
+    std::filesystem::file_time_type ft) {
+  return std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+      ft - std::filesystem::file_time_type::clock::now() +
+      std::chrono::system_clock::now());
+}
+
 std::string session_file_for_root(const std::string &root) {
   // history::hashed_key_path is the same formula undo_dir_for uses, so both
   // stores keep short, stable, collision-free file names from one source.
@@ -224,7 +235,7 @@ std::vector<Workspace_session_entry> enumerate_workspace_sessions() {
       entry.tab_count += pane.tabs.size();
     entry.mtime_ms = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::file_clock::to_sys(ftime).time_since_epoch())
+            to_system_time(ftime).time_since_epoch())
             .count());
     out.push_back(std::move(entry));
   }

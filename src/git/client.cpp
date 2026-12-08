@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -39,6 +40,64 @@ constexpr std::size_t k_max_log_limit = 1000;
 bool is_unborn_head(const Command_result &result) {
   return result.exit_code == 128 &&
          result.err.find("does not have any commits") != std::string::npos;
+}
+
+// The one status argv shared by request_status and the merge worker: the
+// conflict rows must come from exactly the same shape the cache parses.
+const std::vector<std::string> &status_argv() {
+  static const std::vector<std::string> argv{"status", "--porcelain=v2", "-z",
+                                             "--branch", "-unormal"};
+  return argv;
+}
+
+// The status worker and the merge worker must read a status result the same
+// way: one helper keeps the truncation, no-repository and failure rules
+// identical.
+struct Status_outcome {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<Repo_status> status;
+};
+
+Status_outcome interpret_status(const Command_result &result,
+                                const std::stop_token &stop) {
+  Status_outcome outcome;
+  outcome.cancelled = stop.stop_requested() || result.cancelled;
+  if (outcome.cancelled)
+    return outcome;
+  if (result.output_truncated) {
+    // A prefix cut mid-record would parse as a smaller, silently wrong
+    // repository state; keep the last good snapshot instead.
+    outcome.failed = true;
+    outcome.error = "git status output truncated";
+  } else if (!result.ok() && !result.spawn_failed && !result.timed_out &&
+             result.exit_code == 128 && is_not_a_repository(result)) {
+    outcome.no_repo = true;
+  } else if (!result.ok()) {
+    outcome.failed = true;
+    outcome.error = result.err.empty() ? "git status failed" : result.err;
+  } else {
+    Status_result parsed = parse_status(result.out);
+    if (!parsed.ok()) {
+      outcome.failed = true;
+      outcome.error = parsed.error;
+    } else {
+      outcome.status = std::move(parsed.status);
+    }
+  }
+  return outcome;
+}
+
+// Git's marker files are small plain text (MERGE_HEAD may hold several oids
+// for an octopus merge). A missing or unreadable file is an unset marker.
+std::optional<std::string> read_marker(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.good())
+    return std::nullopt;
+  return std::string(std::istreambuf_iterator<char>(in),
+                     std::istreambuf_iterator<char>());
 }
 
 // A commit id is only ever hexadecimal. Anything else (an option, a ref
@@ -253,34 +312,234 @@ Status_request Client::request_status(std::filesystem::path repo_root) {
           }
         }
         const Command_result result =
-            run(root,
-                {"status", "--porcelain=v2", "-z", "--branch", "-unormal"},
-                k_status_timeout, stop);
+            run(root, status_argv(), k_status_timeout, stop);
+        Status_outcome outcome = interpret_status(result, stop);
 
-        const bool cancelled = stop.stop_requested() || result.cancelled;
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = outcome.cancelled;
+        slot->no_repo = outcome.no_repo;
+        slot->failed = outcome.failed;
+        slot->error = std::move(outcome.error);
+        slot->status = std::move(outcome.status);
+        slot->done = true;
+      });
+  return Status_request{id, std::move(slot)};
+}
+
+Merge_request Client::request_merge_state(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Merge_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
+        // Only the slot and the root are captured: the worker never reaches
+        // back into the client or the cache that owns the policy.
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        const Command_result git_dir_result = run(
+            root, {"rev-parse", "--absolute-git-dir"}, k_status_timeout, stop);
+        bool cancelled = stop.stop_requested() || git_dir_result.cancelled;
         bool no_repo = false;
         bool failed = false;
         std::string error;
-        std::optional<Repo_status> status;
+        std::optional<Merge_state> state;
+        std::filesystem::path git_dir;
+        if (!cancelled) {
+          if (git_dir_result.output_truncated) {
+            failed = true;
+            error = "git rev-parse output truncated";
+          } else if (!git_dir_result.ok() && !git_dir_result.spawn_failed &&
+                     !git_dir_result.timed_out &&
+                     git_dir_result.exit_code == 128 &&
+                     is_not_a_repository(git_dir_result)) {
+            no_repo = true;
+          } else if (!git_dir_result.ok()) {
+            failed = true;
+            error = git_dir_result.err.empty()
+                        ? "git rev-parse --absolute-git-dir failed"
+                        : git_dir_result.err;
+          } else {
+            const std::string dir = trim_line(git_dir_result.out);
+            if (dir.empty()) {
+              failed = true;
+              error = "rev-parse returned an empty git dir";
+            } else {
+              git_dir = std::filesystem::path(dir);
+            }
+          }
+        }
+
+        if (!cancelled && !no_repo && !failed) {
+          // Operation markers only name the operation; they do NOT gate the
+          // status run. Unmerged index rows exist without any marker after
+          // `git revert`, `stash pop`, `apply --3way` or `checkout -m`, and
+          // this seam is what tells the Merge view the index is conflicted.
+          Merge_state merge;
+          const std::optional<std::string> merge_head =
+              read_marker(git_dir / "MERGE_HEAD");
+          if (merge_head) {
+            std::string oid = trim_line(*merge_head);
+            // An octopus merge lists several oids; keep the first.
+            const std::size_t newline = oid.find_first_of("\r\n");
+            if (newline != std::string::npos)
+              oid.resize(newline);
+            if (!oid.empty()) {
+              merge.in_merge = true;
+              merge.merge_head = std::move(oid);
+            }
+          }
+          std::error_code ec;
+          merge.rebasing =
+              std::filesystem::is_directory(git_dir / "rebase-merge", ec) ||
+              std::filesystem::is_directory(git_dir / "rebase-apply", ec);
+          std::error_code exists_ec;
+          merge.cherry_picking =
+              std::filesystem::exists(git_dir / "CHERRY_PICK_HEAD", exists_ec);
+          merge.reverting =
+              std::filesystem::exists(git_dir / "REVERT_HEAD", exists_ec);
+
+          const Command_result status_result =
+              run(root, status_argv(), k_status_timeout, stop);
+          Status_outcome outcome = interpret_status(status_result, stop);
+          cancelled = outcome.cancelled;
+          if (!cancelled) {
+            if (outcome.no_repo) {
+              no_repo = true;
+            } else if (outcome.failed) {
+              failed = true;
+              error = std::move(outcome.error);
+            } else {
+              for (const File_status &file : outcome.status->files) {
+                if (!file.unmerged)
+                  continue;
+                Conflict_file conflict;
+                conflict.path = file.path;
+                conflict.code.push_back(file.raw_x);
+                conflict.code.push_back(file.raw_y);
+                merge.conflicts.push_back(std::move(conflict));
+              }
+              state = std::move(merge);
+            }
+          }
+        }
+
+        if (!cancelled && !no_repo && !failed && state &&
+            !state->conflicts.empty()) {
+          // One unmerged listing fills the stage presence for every conflict.
+          const Command_result stages_result =
+              run(root, {"ls-files", "-u", "-z"}, k_status_timeout, stop);
+          cancelled = stop.stop_requested() || stages_result.cancelled;
+          if (!cancelled) {
+            if (stages_result.output_truncated) {
+              failed = true;
+              error = "git ls-files output truncated";
+            } else if (!stages_result.ok()) {
+              failed = true;
+              error = stages_result.err.empty() ? "git ls-files failed"
+                                                : stages_result.err;
+            } else {
+              Unmerged_stages_result stages =
+                  parse_unmerged_stages(stages_result.out);
+              if (!stages.ok()) {
+                failed = true;
+                error = std::move(stages.error);
+              } else {
+                apply_stage_presence(state->conflicts, *stages.entries);
+              }
+            }
+          }
+        }
+
+        if (cancelled || failed)
+          state.reset();
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->state = std::move(state);
+        slot->done = true;
+      });
+  return Merge_request{id, std::move(slot)};
+}
+
+Stage_request Client::request_stage_blob(std::filesystem::path repo_root,
+                                         std::string path, int stage) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Stage_slot>();
+  const auto settle_failed = [&slot](std::string error) {
+    std::lock_guard lock(slot->mutex);
+    slot->failed = true;
+    slot->error = std::move(error);
+    slot->done = true;
+    return Stage_request{0, std::move(slot)};
+  };
+  // Reject a bad stage or path before any process starts; a NUL inside the
+  // path cannot be expressed in an argv entry.
+  if (stage < 1 || stage > 3)
+    return settle_failed("invalid stage");
+  if (path.empty() || path.find('\0') != std::string::npos)
+    return settle_failed("invalid path");
+
+  const std::string spec = ":" + std::to_string(stage) + ":" + std::move(path);
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root),
+                    spec = std::move(spec)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        const Command_result result =
+            run(root, {"cat-file", "blob", spec}, k_local_timeout, stop);
+        bool cancelled = stop.stop_requested() || result.cancelled;
+        bool no_repo = false;
+        bool failed = false;
+        std::string error;
+        std::optional<std::string> text;
         if (!cancelled) {
           if (result.output_truncated) {
-            // A prefix cut mid-record would parse as a smaller, silently
-            // wrong repository state; keep the last good snapshot instead.
+            // A cut blob is unusable; the caller keeps its last good text.
             failed = true;
-            error = "git status output truncated";
-          } else if (!result.ok() && !result.spawn_failed && !result.timed_out &&
-                     result.exit_code == 128 && is_not_a_repository(result)) {
+            error = "git cat-file output truncated";
+          } else if (result.ok()) {
+            text = std::move(result.out); // may be empty, still present
+          } else if (result.spawn_failed || result.timed_out) {
+            failed = true;
+            error = result.err.empty() ? "git cat-file failed" : result.err;
+          } else if (result.exit_code == 128 && is_not_a_repository(result)) {
             no_repo = true;
-          } else if (!result.ok()) {
-            failed = true;
-            error = result.err.empty() ? "git status failed" : result.err;
           } else {
-            Status_result parsed = parse_status(result.out);
-            if (!parsed.ok()) {
-              failed = true;
-              error = parsed.error;
-            } else {
-              status = std::move(parsed.status);
+            // A non-zero blob read may just mean the stage is absent (a
+            // deleted side). Confirm with -e: a clean "exists" answer means
+            // the stage vanished between the two reads; another non-zero is
+            // an absent stage, not a failure. Exit codes only, never stderr.
+            const Command_result confirm =
+                run(root, {"cat-file", "-e", spec}, k_local_timeout, stop);
+            cancelled = stop.stop_requested() || confirm.cancelled;
+            if (!cancelled) {
+              if (confirm.spawn_failed || confirm.timed_out) {
+                failed = true;
+                error =
+                    confirm.err.empty() ? "git cat-file failed" : confirm.err;
+              } else if (confirm.ok()) {
+                failed = true;
+                error = "stage disappeared during read";
+              }
+              // A non-zero confirm is an absent stage: an ok slot, no text.
             }
           }
         }
@@ -290,10 +549,10 @@ Status_request Client::request_status(std::filesystem::path repo_root) {
         slot->no_repo = no_repo;
         slot->failed = failed;
         slot->error = std::move(error);
-        slot->status = std::move(status);
+        slot->text = std::move(text);
         slot->done = true;
       });
-  return Status_request{id, std::move(slot)};
+  return Stage_request{id, std::move(slot)};
 }
 
 Log_request Client::request_log(std::filesystem::path repo_root,

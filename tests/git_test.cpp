@@ -9,6 +9,7 @@
 #include "git/executor.h"
 #include "git/log.h"
 #include "git/log_cache.h"
+#include "git/merge.h"
 #include "git/patch.h"
 #include "git/presentation.h"
 #include "git/status.h"
@@ -2939,4 +2940,498 @@ TEST_CASE("diff R15 a reversed build applies forward and unstages") {
   CHECK_FALSE(applied.failed);
   CHECK(git_ok(root, {"diff", "--cached", "--", "f.txt"}).out.empty());
   CHECK(git_ok(root, {"show", ":f.txt"}).out == "a\n");
+}
+
+// ---------------------------------------------------------------------------
+// Merge state and stage blobs (G-K6)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Deterministic identity and dates for the commit/merge commands the merge
+// fixtures run directly (commit_with_date covers the plain commits).
+otter::git::Command_result run_identity(const std::filesystem::path &root,
+                                        std::vector<std::string> args,
+                                        int step) {
+  const std::string date = "@" + std::to_string(kBaseTime + step) + " +0000";
+  std::vector<std::string> full{"-c", "user.name=Otter", "-c",
+                                "user.email=otter@example.com"};
+  for (std::string &arg : args)
+    full.push_back(std::move(arg));
+  return otter::git::run(
+      root, full, otter::git::k_local_timeout, {},
+      {{"GIT_AUTHOR_DATE", date}, {"GIT_COMMITTER_DATE", date}});
+}
+
+struct Conflict_repo {
+  std::filesystem::path root;
+  std::string ours_oid;
+  std::string theirs_oid;
+};
+
+// Builds `trunk` and `theirs` from a common base, each changing the same
+// line, then merges theirs into trunk. The merge must stop with exit 1: the
+// conflict is the fixture, not a failure to handle.
+Conflict_repo make_conflict(const std::string &name,
+                            const std::string &rel_path = "a.txt") {
+  Conflict_repo repo;
+  repo.root = make_repo(name);
+  const auto &root = repo.root;
+  write_file(root / rel_path, "base\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "base", 0);
+  git_ok(root, {"branch", "-m", "trunk"});
+
+  git_ok(root, {"checkout", "-b", "theirs"});
+  write_file(root / rel_path, "theirs\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "theirs", 1);
+  repo.theirs_oid = head_oid(root);
+
+  git_ok(root, {"checkout", "trunk"});
+  write_file(root / rel_path, "ours\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "ours", 2);
+  repo.ours_oid = head_oid(root);
+
+  const auto merge = run_identity(
+      root, {"merge", "--no-ff", "-m", "merge theirs", "theirs"}, 3);
+  REQUIRE(merge.exit_code == 1);
+  return repo;
+}
+
+// Theirs deletes the file while ours edits it: porcelain reports "UD", the
+// base and ours stages exist and theirs (stage 3) is absent.
+std::filesystem::path make_delete_modify(const std::string &name) {
+  auto root = make_repo(name);
+  write_file(root / "a.txt", "base\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "base", 0);
+  git_ok(root, {"branch", "-m", "trunk"});
+
+  git_ok(root, {"checkout", "-b", "theirs"});
+  git_ok(root, {"rm", "-q", "a.txt"});
+  commit_with_date(root, "delete", 1);
+
+  git_ok(root, {"checkout", "trunk"});
+  write_file(root / "a.txt", "ours\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "ours", 2);
+
+  const auto merge = run_identity(
+      root, {"merge", "--no-ff", "-m", "merge theirs", "theirs"}, 3);
+  REQUIRE(merge.exit_code == 1);
+  return root;
+}
+
+// Replays a conflicting `theirs` onto `trunk`; the rebase stops with exit 1
+// and leaves a rebase-merge/ marker but no MERGE_HEAD.
+std::filesystem::path make_rebase_conflict(const std::string &name) {
+  auto root = make_repo(name);
+  write_file(root / "a.txt", "base\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "base", 0);
+  git_ok(root, {"branch", "-m", "trunk"});
+
+  git_ok(root, {"checkout", "-b", "theirs"});
+  write_file(root / "a.txt", "theirs\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "theirs", 1);
+
+  git_ok(root, {"checkout", "trunk"});
+  write_file(root / "a.txt", "ours\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "ours", 2);
+
+  git_ok(root, {"checkout", "theirs"});
+  const auto rebase = run_identity(root, {"rebase", "trunk"}, 3);
+  REQUIRE(rebase.exit_code == 1);
+  return root;
+}
+
+struct Merge_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<otter::git::Merge_state> state;
+};
+
+Merge_snapshot settle_merge(
+    const std::shared_ptr<otter::git::Merge_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Merge_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.state = slot->state;
+  return snapshot;
+}
+
+Merge_snapshot fetch_merge_state(otter::git::Client &client,
+                                 const std::filesystem::path &root) {
+  return settle_merge(client.request_merge_state(root).slot);
+}
+
+struct Stage_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::string> text;
+};
+
+Stage_snapshot settle_stage(
+    const std::shared_ptr<otter::git::Stage_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Stage_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.text = slot->text;
+  return snapshot;
+}
+
+Stage_snapshot fetch_stage(otter::git::Client &client,
+                           const std::filesystem::path &root,
+                           std::string path, int stage) {
+  return settle_stage(
+      client.request_stage_blob(root, std::move(path), stage).slot);
+}
+
+// One `git ls-files -u -z` record.
+std::string stage_record(std::string_view mode, std::string_view oid,
+                         std::string_view stage, std::string_view path) {
+  std::string out;
+  out.append(mode.data(), mode.size());
+  out.push_back(' ');
+  out.append(oid.data(), oid.size());
+  out.push_back(' ');
+  out.append(stage.data(), stage.size());
+  out.push_back('\t');
+  out.append(path.data(), path.size());
+  out.push_back('\0');
+  return out;
+}
+
+} // namespace
+
+TEST_CASE("merge M1 an in-progress conflict lists the unmerged row") {
+  const Conflict_repo repo = make_conflict("otter_git_merge_m1");
+  otter::git::Client client;
+  const Merge_snapshot snapshot = fetch_merge_state(client, repo.root);
+
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.failed);
+  REQUIRE(snapshot.state.has_value());
+  const otter::git::Merge_state &state = *snapshot.state;
+  CHECK(state.in_merge);
+  CHECK_FALSE(state.rebasing);
+  CHECK_FALSE(state.cherry_picking);
+  CHECK(state.merge_head == repo.theirs_oid);
+  REQUIRE(state.conflicts.size() == 1);
+  CHECK(state.conflicts[0].path == "a.txt");
+  CHECK(state.conflicts[0].code == "UU");
+  CHECK(state.conflicts[0].has_base);
+  CHECK(state.conflicts[0].has_ours);
+  CHECK(state.conflicts[0].has_theirs);
+}
+
+TEST_CASE("merge M2 stage blobs return base, ours and theirs text") {
+  const Conflict_repo repo = make_conflict("otter_git_merge_m2");
+  otter::git::Client client;
+
+  const Stage_snapshot base = fetch_stage(client, repo.root, "a.txt", 1);
+  REQUIRE_FALSE(base.failed);
+  CHECK_FALSE(base.no_repo);
+  REQUIRE(base.text.has_value());
+  CHECK(*base.text == "base\n");
+
+  const Stage_snapshot ours = fetch_stage(client, repo.root, "a.txt", 2);
+  REQUIRE_FALSE(ours.failed);
+  REQUIRE(ours.text.has_value());
+  CHECK(*ours.text == "ours\n");
+
+  const Stage_snapshot theirs = fetch_stage(client, repo.root, "a.txt", 3);
+  REQUIRE_FALSE(theirs.failed);
+  REQUIRE(theirs.text.has_value());
+  CHECK(*theirs.text == "theirs\n");
+}
+
+TEST_CASE("merge M3 a delete/modify conflict is UD with an absent theirs") {
+  const auto root = make_delete_modify("otter_git_merge_m3");
+  otter::git::Client client;
+
+  const Merge_snapshot snapshot = fetch_merge_state(client, root);
+  REQUIRE_FALSE(snapshot.failed);
+  REQUIRE(snapshot.state.has_value());
+  REQUIRE(snapshot.state->conflicts.size() == 1);
+  const otter::git::Conflict_file &conflict = snapshot.state->conflicts[0];
+  CHECK(conflict.path == "a.txt");
+  CHECK(conflict.code == "UD");
+  CHECK(conflict.has_base);
+  CHECK(conflict.has_ours);
+  CHECK_FALSE(conflict.has_theirs);
+
+  // An absent stage is an ok slot with no text, never a failure.
+  const Stage_snapshot theirs = fetch_stage(client, root, "a.txt", 3);
+  CHECK_FALSE(theirs.failed);
+  CHECK_FALSE(theirs.cancelled);
+  CHECK_FALSE(theirs.text.has_value());
+
+  const Stage_snapshot ours = fetch_stage(client, root, "a.txt", 2);
+  REQUIRE_FALSE(ours.failed);
+  REQUIRE(ours.text.has_value());
+  CHECK(*ours.text == "ours\n");
+}
+
+TEST_CASE("merge M4 a clean repository has no operation state") {
+  otter::git::Client client;
+
+  SUBCASE("with commits") {
+    const auto root = make_repo("otter_git_merge_m4_clean");
+    write_file(root / "a.txt", "hello\n");
+    git_ok(root, {"add", "-A"});
+    commit_with_date(root, "base", 0);
+
+    const Merge_snapshot snapshot = fetch_merge_state(client, root);
+    CHECK_FALSE(snapshot.cancelled);
+    CHECK_FALSE(snapshot.no_repo);
+    CHECK_FALSE(snapshot.failed);
+    REQUIRE(snapshot.state.has_value());
+    CHECK_FALSE(snapshot.state->in_merge);
+    CHECK_FALSE(snapshot.state->rebasing);
+    CHECK_FALSE(snapshot.state->cherry_picking);
+    CHECK(snapshot.state->merge_head.empty());
+    CHECK(snapshot.state->conflicts.empty());
+  }
+
+  SUBCASE("no commits") {
+    const auto root = make_repo("otter_git_merge_m4_empty");
+    const Merge_snapshot snapshot = fetch_merge_state(client, root);
+    CHECK_FALSE(snapshot.no_repo);
+    CHECK_FALSE(snapshot.failed);
+    REQUIRE(snapshot.state.has_value());
+    CHECK_FALSE(snapshot.state->in_merge);
+    CHECK_FALSE(snapshot.state->rebasing);
+    CHECK_FALSE(snapshot.state->cherry_picking);
+    CHECK(snapshot.state->merge_head.empty());
+    CHECK(snapshot.state->conflicts.empty());
+  }
+}
+
+TEST_CASE("merge M5 merge --abort clears the state") {
+  const Conflict_repo repo = make_conflict("otter_git_merge_m5");
+  otter::git::Client client;
+
+  const Merge_snapshot during = fetch_merge_state(client, repo.root);
+  REQUIRE(during.state.has_value());
+  REQUIRE(during.state->in_merge);
+
+  git_ok(repo.root, {"merge", "--abort"});
+
+  const Merge_snapshot after = fetch_merge_state(client, repo.root);
+  CHECK_FALSE(after.failed);
+  REQUIRE(after.state.has_value());
+  CHECK_FALSE(after.state->in_merge);
+  CHECK_FALSE(after.state->rebasing);
+  CHECK_FALSE(after.state->cherry_picking);
+  CHECK(after.state->merge_head.empty());
+  CHECK(after.state->conflicts.empty());
+}
+
+TEST_CASE("merge M6 paths with spaces, UTF-8 and a colon keep their bytes") {
+  {
+    const std::string rel = "dir with space/文 件.txt";
+    const Conflict_repo repo = make_conflict("otter_git_merge_m6_space", rel);
+    otter::git::Client client;
+    const Merge_snapshot snapshot = fetch_merge_state(client, repo.root);
+    REQUIRE_FALSE(snapshot.failed);
+    REQUIRE(snapshot.state.has_value());
+    REQUIRE(snapshot.state->conflicts.size() == 1);
+    CHECK(snapshot.state->conflicts[0].path == rel);
+    CHECK(snapshot.state->conflicts[0].code == "UU");
+
+    const Stage_snapshot ours = fetch_stage(client, repo.root, rel, 2);
+    REQUIRE_FALSE(ours.failed);
+    REQUIRE(ours.text.has_value());
+    CHECK(*ours.text == "ours\n");
+    const Stage_snapshot theirs = fetch_stage(client, repo.root, rel, 3);
+    REQUIRE_FALSE(theirs.failed);
+    REQUIRE(theirs.text.has_value());
+    CHECK(*theirs.text == "theirs\n");
+  }
+
+#ifndef _WIN32
+  {
+    // The `:stage:path` spec puts the path after the second colon, so a colon
+    // inside the path itself must survive. ':' is reserved on NTFS, so the
+    // on-disk fixture only runs on POSIX.
+    const std::string rel = "a:b.txt";
+    const Conflict_repo repo = make_conflict("otter_git_merge_m6_colon", rel);
+    otter::git::Client client;
+    const Merge_snapshot snapshot = fetch_merge_state(client, repo.root);
+    REQUIRE_FALSE(snapshot.failed);
+    REQUIRE(snapshot.state.has_value());
+    REQUIRE(snapshot.state->conflicts.size() == 1);
+    CHECK(snapshot.state->conflicts[0].path == rel);
+
+    const Stage_snapshot ours = fetch_stage(client, repo.root, rel, 2);
+    REQUIRE_FALSE(ours.failed);
+    REQUIRE(ours.text.has_value());
+    CHECK(*ours.text == "ours\n");
+  }
+#endif
+}
+
+TEST_CASE("merge M7 a rebase conflict marks rebasing with no merge head") {
+  const auto root = make_rebase_conflict("otter_git_merge_m7");
+  otter::git::Client client;
+
+  const Merge_snapshot snapshot = fetch_merge_state(client, root);
+  CHECK_FALSE(snapshot.failed);
+  REQUIRE(snapshot.state.has_value());
+  CHECK_FALSE(snapshot.state->in_merge);
+  CHECK(snapshot.state->rebasing);
+  CHECK_FALSE(snapshot.state->cherry_picking);
+  CHECK(snapshot.state->merge_head.empty());
+  REQUIRE(snapshot.state->conflicts.size() == 1);
+  CHECK(snapshot.state->conflicts[0].path == "a.txt");
+  CHECK(snapshot.state->conflicts[0].code == "UU");
+  CHECK(snapshot.state->conflicts[0].has_base);
+  CHECK(snapshot.state->conflicts[0].has_ours);
+  CHECK(snapshot.state->conflicts[0].has_theirs);
+
+  git_ok(root, {"rebase", "--abort"});
+
+  const Merge_snapshot after = fetch_merge_state(client, root);
+  REQUIRE(after.state.has_value());
+  CHECK_FALSE(after.state->rebasing);
+  CHECK_FALSE(after.state->in_merge);
+  CHECK(after.state->conflicts.empty());
+}
+
+TEST_CASE("merge M8 unmerged-stage parsing folds stages and rejects garbage") {
+  // Three rows for one path fold into one entry with every flag.
+  const std::string three =
+      stage_record("100644", kOid, "1", "a.txt") +
+      stage_record("100644", kH1, "2", "a.txt") +
+      stage_record("100644", kH2, "3", "a.txt");
+  const auto parsed = otter::git::parse_unmerged_stages(three);
+  REQUIRE(parsed.ok());
+  REQUIRE(parsed.entries->size() == 1);
+  CHECK((*parsed.entries)[0].path == "a.txt");
+  CHECK((*parsed.entries)[0].has_base);
+  CHECK((*parsed.entries)[0].has_ours);
+  CHECK((*parsed.entries)[0].has_theirs);
+
+  // A path may contain tabs, newlines and UTF-8: only the first TAB splits.
+  const std::string weird_path = "dir/文\t件\n.txt";
+  const auto weird = otter::git::parse_unmerged_stages(
+      stage_record("100644", kOid, "2", weird_path));
+  REQUIRE(weird.ok());
+  REQUIRE(weird.entries->size() == 1);
+  CHECK((*weird.entries)[0].path == weird_path);
+  CHECK((*weird.entries)[0].has_ours);
+  CHECK_FALSE((*weird.entries)[0].has_base);
+
+  // Empty input is an ok, empty list.
+  const auto empty = otter::git::parse_unmerged_stages(std::string_view{});
+  REQUIRE(empty.ok());
+  CHECK(empty.entries->empty());
+
+  // Malformed records are errors, never a silent partial.
+  CHECK_FALSE(otter::git::parse_unmerged_stages("100644 oid 1 a.txt").ok());
+  CHECK_FALSE(otter::git::parse_unmerged_stages(
+                  stage_record("100644", kOid, "4", "a.txt"))
+                  .ok());
+  CHECK_FALSE(
+      otter::git::parse_unmerged_stages(stage_record("100644", kOid, "1", ""))
+          .ok());
+  CHECK_FALSE(
+      otter::git::parse_unmerged_stages("100644 oid\ta.txt").ok());
+}
+
+TEST_CASE("merge M9 a non-repository root reports no_repo") {
+  const std::filesystem::path dir =
+      otter::test::fresh_temp_dir("otter_git_merge_m9");
+  std::filesystem::create_directories(dir);
+  otter::git::Client client;
+  const Merge_snapshot snapshot = fetch_merge_state(client, dir);
+  CHECK(snapshot.no_repo);
+  CHECK_FALSE(snapshot.failed);
+}
+
+TEST_CASE("merge M10 stage requests reject bad arguments synchronously") {
+  const auto root = make_repo("otter_git_merge_m10");
+  otter::git::Client client;
+  for (const auto &[path, stage] :
+       std::vector<std::pair<std::string, int>>{
+           {"a.txt", 0}, {"a.txt", 4}, {"", 2}, {std::string("a\0b", 3), 2}}) {
+    const otter::git::Stage_request request =
+        client.request_stage_blob(root, path, stage);
+    CHECK(request.id == 0);
+    const Stage_snapshot snapshot = settle_stage(request.slot);
+    CHECK(snapshot.failed);
+    CHECK_FALSE(snapshot.text.has_value());
+  }
+}
+
+TEST_CASE("merge M11 a cherry-pick conflict marks cherry_picking") {
+  const auto root = make_repo("otter_git_merge_m11");
+  write_file(root / "a.txt", "base\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "base", 0);
+  git_ok(root, {"branch", "-m", "trunk"});
+  git_ok(root, {"checkout", "-b", "topic"});
+  write_file(root / "a.txt", "topic\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "topic", 1);
+  const std::string topic = head_oid(root);
+  git_ok(root, {"checkout", "trunk"});
+  write_file(root / "a.txt", "trunk\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "trunk", 2);
+
+  const auto pick = run_identity(root, {"cherry-pick", topic}, 3);
+  REQUIRE(pick.exit_code == 1);
+  otter::git::Client client;
+  const Merge_snapshot snapshot = fetch_merge_state(client, root);
+  REQUIRE(snapshot.state.has_value());
+  CHECK(snapshot.state->cherry_picking);
+  CHECK_FALSE(snapshot.state->in_merge);
+  CHECK(snapshot.state->merge_head.empty());
+  REQUIRE(snapshot.state->conflicts.size() == 1);
+  CHECK(snapshot.state->conflicts[0].path == "a.txt");
+  git_ok(root, {"cherry-pick", "--abort"});
+}
+
+TEST_CASE("merge M12 a revert conflict lists its file") {
+  const auto root = make_repo("otter_git_merge_m12");
+  write_file(root / "a.txt", "a\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "one", 0);
+  write_file(root / "a.txt", "b\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "two", 1);
+  const std::string second = head_oid(root);
+  write_file(root / "a.txt", "c\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "three", 2);
+
+  const auto revert = run_identity(root, {"revert", "--no-edit", second}, 3);
+  REQUIRE(revert.exit_code == 1);
+  otter::git::Client client;
+  const Merge_snapshot snapshot = fetch_merge_state(client, root);
+  REQUIRE(snapshot.state.has_value());
+  CHECK(snapshot.state->reverting);
+  CHECK_FALSE(snapshot.state->in_merge);
+  REQUIRE(snapshot.state->conflicts.size() == 1);
+  CHECK(snapshot.state->conflicts[0].path == "a.txt");
+  git_ok(root, {"revert", "--abort"});
 }

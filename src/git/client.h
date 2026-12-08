@@ -11,6 +11,7 @@
 #pragma once
 
 #include "git/log.h"
+#include "git/merge.h"
 #include "git/patch.h"
 #include "git/status.h"
 
@@ -49,6 +50,42 @@ struct Status_slot {
 struct Status_request {
   std::uint64_t id = 0;
   std::shared_ptr<Status_slot> slot;
+};
+
+// Written by the merge worker, read by the caller on the main thread. `state`
+// is present exactly when the operation probe succeeded (including the "no
+// operation in progress" empty state).
+struct Merge_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<Merge_state> state;
+};
+
+struct Merge_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Merge_slot> slot;
+};
+
+// Written by the stage worker, read by the caller on the main thread. `text`
+// is nullopt for an absent stage (not failed) and "" for an empty blob; the
+// flags tell an absent stage from a failure.
+struct Stage_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::string> text;
+};
+
+struct Stage_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Stage_slot> slot;
 };
 
 // One page of commit summaries. `limit` is the clamped row count actually
@@ -146,6 +183,27 @@ public:
   // repository, failed or cancelled. Nothing installs on the client side;
   // State_cache owns that policy. Main thread only.
   Status_request request_status(std::filesystem::path repo_root);
+
+  // Queues an operation probe on the local lane: `rev-parse
+  // --absolute-git-dir`, then the git-dir markers (MERGE_HEAD,
+  // rebase-merge/ or rebase-apply/, CHERRY_PICK_HEAD). When no operation is
+  // in progress the slot settles an empty Merge_state without a status run;
+  // otherwise the worker reads the status snapshot, keeps its unmerged rows
+  // and fills their stage presence from one `git ls-files -u -z`. The worker
+  // settles the slot as ok, no repository, failed or cancelled. Main thread
+  // only.
+  Merge_request request_merge_state(std::filesystem::path repo_root);
+
+  // Queues one conflict stage read on the local lane:
+  //   git cat-file blob :<stage>:<path>
+  // `stage` must be 1, 2 or 3, `path` non-empty and free of embedded NUL;
+  // anything else settles a failed slot without spawning git. A missing
+  // stage is confirmed with `git cat-file -e` and settles ok with no text; a
+  // truncated read, a spawn failure or a timeout settles failed. The worker
+  // settles the slot as ok, no repository, failed or cancelled. Main thread
+  // only.
+  Stage_request request_stage_blob(std::filesystem::path repo_root,
+                                   std::string path, int stage);
 
   // Queues a log page read on the local lane:
   //   git log --format=<six NUL fields> -z -n <limit+1> --skip <offset>

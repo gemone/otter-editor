@@ -15,14 +15,17 @@
 #include "git/patch.h"
 #include "git/refs.h"
 #include "git/status.h"
+#include "git/worktrees.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -228,6 +231,28 @@ struct Tag_request {
   std::shared_ptr<Tag_slot> slot;
 };
 
+// Written by the worktree worker, read by the caller on the main thread.
+// `entries` is present exactly when the listing and its per-record
+// enrichment succeeded; is_current is already set for the queried root.
+struct Worktree_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Worktree_info>> entries;
+};
+
+struct Worktree_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Worktree_slot> slot;
+};
+
+// How `git worktree add` picks the branch to check out. The base revision is
+// optional for new_branch and detached; existing_branch ignores it.
+enum class Worktree_add_mode { existing_branch, new_branch, detached };
+
 // Written by a write worker, read by the caller on the main thread. For a
 // successful write the exit code is 0 and the captured stdout/stderr are
 // kept verbatim; `error` carries stderr (or a short reason) on failure.
@@ -353,6 +378,18 @@ public:
   Stash_request request_stashes(std::filesystem::path repo_root);
   Tag_request request_tags(std::filesystem::path repo_root);
 
+  // Queues a linked-worktree listing on the local lane:
+  //   git worktree list --porcelain -z
+  // Exit 129 (a git too old for -z) retries the same listing without -z and
+  // parses the line framing. The worker then recovers a branch name for a
+  // record detached by an in-progress rebase, marks the record whose root
+  // contains `repo_root` as current, and enriches every non-prunable record
+  // with dirty (status --porcelain non-empty) and unpushed (branch@{u}..
+  // branch non-empty). A failed enrichment probe means false, never a failed
+  // listing. The worker settles the slot as ok, no repository, failed or
+  // cancelled. Main thread only.
+  Worktree_request request_worktrees(std::filesystem::path repo_root);
+
   // Typed writes, all on the local lane with the local timeout. Names are
   // validated before any process starts (non-empty, no NUL, no leading '-',
   // no ASCII control) so a caller-supplied value can never become an
@@ -384,6 +421,37 @@ public:
   Git_request request_tag_create(std::filesystem::path repo_root,
                                  std::string name);
 
+  // Typed worktree writes, all on the local lane with k_worktree_timeout.
+  // Path arguments must be absolute, free of control bytes and must not
+  // begin with '-' (they still follow "--"), so a caller value can never
+  // become an option; a bad path/branch/base/reason settles a failed slot
+  // synchronously with id 0. The add/remove/move writes run a listing
+  // pre-flight on the worker and refuse a nested path, a duplicate branch,
+  // the main worktree, a locked worktree, or (without force) a dirty one
+  // before git runs. Main thread only.
+  Git_request request_worktree_add(std::filesystem::path repo_root,
+                                   std::filesystem::path path,
+                                   Worktree_add_mode mode,
+                                   std::string branch = {},
+                                   std::string base = {});
+  Git_request request_worktree_remove(std::filesystem::path repo_root,
+                                      std::filesystem::path path, bool force);
+  Git_request request_worktree_lock(std::filesystem::path repo_root,
+                                    std::filesystem::path path,
+                                    std::string reason = {});
+  Git_request request_worktree_unlock(std::filesystem::path repo_root,
+                                      std::filesystem::path path);
+  Git_request request_worktree_move(std::filesystem::path repo_root,
+                                    std::filesystem::path from,
+                                    std::filesystem::path to);
+  // Repair reconnects worktree admin data after a manual move/rename. An
+  // empty `paths` runs the bare command (which does NOT repair a moved
+  // worktree); pass the moved worktree's path for that case.
+  Git_request request_worktree_repair(
+      std::filesystem::path repo_root,
+      std::vector<std::filesystem::path> paths = {});
+  Git_request request_worktree_prune(std::filesystem::path repo_root);
+
   // Main-thread frame seam: installs every completed result whose
   // generation is current and drops stale/cancelled ones. Returns true when
   // a current result was installed — including the "no repository" outcome
@@ -414,11 +482,24 @@ public:
   std::uint64_t generation() const;
 
 private:
+  // The outcome of a write's worker-side pre-flight. A refusal is reported
+  // as failed with its message; no process has started at that point.
+  struct Preflight_result {
+    bool cancelled = false;
+    bool no_repo = false;
+    bool failed = false;
+    std::string error;
+  };
+  using Preflight = std::function<Preflight_result(std::stop_token)>;
+
   // Shared exit for the typed writes: runs one argv on the local lane and
-  // settles the slot. Callers validate their arguments before calling.
+  // settles the slot. Callers validate their arguments before calling. An
+  // optional pre-flight runs first on the worker and can settle the slot
+  // without spawning the write.
   Git_request submit_git(std::filesystem::path root,
                          std::vector<std::string> args,
-                         std::chrono::milliseconds timeout);
+                         std::chrono::milliseconds timeout,
+                         Preflight preflight = {});
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

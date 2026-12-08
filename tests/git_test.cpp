@@ -14,6 +14,7 @@
 #include "git/presentation.h"
 #include "git/refs.h"
 #include "git/status.h"
+#include "git/worktrees.h"
 #include "platform/config.h"
 
 #include <atomic>
@@ -4281,4 +4282,723 @@ TEST_CASE("write W8 checkout outside a repository reports no_repo") {
   CHECK_FALSE(snapshot.failed);
   CHECK_FALSE(snapshot.cancelled);
   CHECK(snapshot.exit_code == 128);
+}
+
+namespace {
+
+using otter::git::Worktree_add_mode;
+using otter::git::Worktree_info;
+using otter::git::Worktree_slot;
+
+struct Worktree_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Worktree_info>> entries;
+};
+
+Worktree_snapshot
+settle_worktrees(const std::shared_ptr<Worktree_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Worktree_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.entries = slot->entries;
+  return snapshot;
+}
+
+// A fresh parent directory for a repository and its sibling worktrees.
+std::filesystem::path fresh_parent(const std::string &name) {
+  const std::filesystem::path dir =
+      otter::test::fresh_temp_dir(name);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+// One porcelain record from the same field list. `nul` chooses the -z
+// framing; either way the terminating record boundary is the extra empty
+// token/line.
+std::string worktree_record(const std::vector<std::string> &fields, bool nul) {
+  std::string out;
+  for (const std::string &field : fields) {
+    out += field;
+    out.push_back(nul ? '\0' : '\n');
+  }
+  out.push_back(nul ? '\0' : '\n');
+  return out;
+}
+
+// The same record without its final terminator (the parser must accept it).
+std::string worktree_record_unterminated(const std::vector<std::string> &fields,
+                                         bool nul) {
+  std::string out;
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    out += fields[i];
+    if (i + 1 < fields.size())
+      out.push_back(nul ? '\0' : '\n');
+  }
+  return out;
+}
+
+const Worktree_info *find_worktree(const std::vector<Worktree_info> &entries,
+                                   const std::filesystem::path &path) {
+  const std::filesystem::path wanted =
+      otter::git::canonical_worktree_path(path);
+  for (const Worktree_info &entry : entries) {
+    if (otter::git::canonical_worktree_path(entry.path) == wanted)
+      return &entry;
+  }
+  return nullptr;
+}
+
+int count_main(const std::vector<Worktree_info> &entries) {
+  int count = 0;
+  for (const Worktree_info &entry : entries)
+    count += entry.is_main ? 1 : 0;
+  return count;
+}
+
+std::string utf8_arg(const std::filesystem::path &path) {
+  const std::u8string bytes = path.u8string();
+  return std::string(reinterpret_cast<const char *>(bytes.data()),
+                     bytes.size());
+}
+
+void remove_worktree_force(const std::filesystem::path &root,
+                           const std::filesystem::path &path) {
+  (void)otter::git::run(root,
+                        {"worktree", "remove", "--force", utf8_arg(path)},
+                        otter::git::k_local_timeout);
+}
+
+} // namespace
+
+TEST_CASE("worktree P1 NUL and line framing parse identically") {
+  const std::vector<std::vector<std::string>> records = {
+      {"worktree /repos/main", "HEAD aaaa1111", "branch refs/heads/main"},
+      {"worktree /repos/linked", "HEAD bbbb2222", "branch refs/heads/topic"},
+      {"worktree /repos/detached", "HEAD cccc3333", "detached"},
+      {"worktree /repos/locked", "HEAD dddd4444", "branch refs/heads/locked",
+       "locked held by build"},
+      {"worktree /repos/bare", "bare"},
+      {"worktree /repos/gone", "HEAD eeee5555", "branch refs/heads/gone",
+       "prunable gitdir file points to non-existent location"},
+      {"worktree /repos/other", "HEAD ffff6666", "branch refs/heads/other",
+       "future-label ignored"},
+  };
+
+  std::string nul_raw;
+  std::string line_raw;
+  for (const auto &fields : records) {
+    nul_raw += worktree_record(fields, true);
+    line_raw += worktree_record(fields, false);
+  }
+
+  const auto nul = otter::git::parse_worktrees(nul_raw);
+  const auto line = otter::git::parse_worktrees(line_raw);
+  REQUIRE(nul.ok());
+  REQUIRE(line.ok());
+  REQUIRE(nul.entries->size() == 6);
+  REQUIRE(line.entries->size() == nul.entries->size());
+  for (std::size_t i = 0; i < nul.entries->size(); ++i) {
+    const Worktree_info &a = (*nul.entries)[i];
+    const Worktree_info &b = (*line.entries)[i];
+    CHECK(a.path == b.path);
+    CHECK(a.branch == b.branch);
+    CHECK(a.commit_hash == b.commit_hash);
+    CHECK(a.is_main == b.is_main);
+    CHECK(a.is_locked == b.is_locked);
+    CHECK(a.is_prunable == b.is_prunable);
+    CHECK(a.lock_reason == b.lock_reason);
+  }
+
+  const auto &entries = *nul.entries;
+  CHECK(entries[0].path.generic_string() == "/repos/main");
+  CHECK(entries[0].is_main);
+  CHECK(entries[0].branch == "main");
+  CHECK(entries[0].commit_hash == "aaaa1111");
+  CHECK(count_main(entries) == 1);
+
+  CHECK(entries[1].path.generic_string() == "/repos/linked");
+  CHECK(entries[1].branch == "topic");
+  CHECK_FALSE(entries[1].is_main);
+
+  CHECK(entries[2].path.generic_string() == "/repos/detached");
+  CHECK(entries[2].branch.empty());
+  CHECK(entries[2].commit_hash == "cccc3333");
+
+  CHECK(entries[3].path.generic_string() == "/repos/locked");
+  CHECK(entries[3].is_locked);
+  CHECK(entries[3].lock_reason == "held by build");
+
+  CHECK(entries[4].path.generic_string() == "/repos/gone");
+  CHECK(entries[4].is_prunable);
+  CHECK(entries[4].branch == "gone");
+
+  // The unknown label is ignored and the bare record was skipped.
+  CHECK(entries[5].path.generic_string() == "/repos/other");
+  CHECK(find_worktree(entries, "/repos/bare") == nullptr);
+
+  // A missing final terminator still yields the last record.
+  const auto unterminated_nul = otter::git::parse_worktrees(
+      worktree_record_unterminated(records[1], true));
+  REQUIRE(unterminated_nul.ok());
+  REQUIRE(unterminated_nul.entries->size() == 1);
+  CHECK((*unterminated_nul.entries)[0].branch == "topic");
+  const auto unterminated_line = otter::git::parse_worktrees(
+      worktree_record_unterminated(records[1], false));
+  REQUIRE(unterminated_line.ok());
+  REQUIRE(unterminated_line.entries->size() == 1);
+  CHECK((*unterminated_line.entries)[0].branch == "topic");
+
+  // A non-bare record without HEAD is a hard error in either framing.
+  const auto missing_line =
+      otter::git::parse_worktrees("worktree /repos/x\nbranch refs/heads/main\n\n");
+  CHECK_FALSE(missing_line.ok());
+  CHECK(missing_line.error == "worktree: record without HEAD");
+  std::string missing_nul;
+  missing_nul.append("worktree /repos/x");
+  missing_nul.push_back('\0');
+  missing_nul.append("branch refs/heads/main");
+  missing_nul.push_back('\0');
+  missing_nul.push_back('\0');
+  const auto missing = otter::git::parse_worktrees(missing_nul);
+  CHECK_FALSE(missing.ok());
+  CHECK(missing.error == "worktree: record without HEAD");
+
+  const auto empty = otter::git::parse_worktrees("");
+  REQUIRE(empty.ok());
+  CHECK(empty.entries->empty());
+
+  // The prefix test is component-wise: /a/bc is not inside /a/b.
+  CHECK(otter::git::path_is_within("/a/b", "/a"));
+  CHECK(otter::git::path_is_within("/a", "/a"));
+  CHECK_FALSE(otter::git::path_is_within("/a/bc", "/a/b"));
+  CHECK_FALSE(otter::git::path_is_within("/a", "/a/b"));
+  CHECK_FALSE(otter::git::path_is_within("/a/b", ""));
+}
+
+TEST_CASE("worktree K1 a single main worktree is listed as current") {
+  const auto root = make_commit_repo("otter_git_wt_k1");
+  otter::git::Client client;
+
+  const Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.cancelled);
+  REQUIRE(snapshot.entries->size() == 1);
+
+  const Worktree_info &main = (*snapshot.entries)[0];
+  CHECK(main.is_main);
+  CHECK(main.is_current);
+  CHECK_FALSE(main.is_dirty);
+  CHECK_FALSE(main.has_unpushed);
+  CHECK_FALSE(main.is_locked);
+  CHECK_FALSE(main.is_prunable);
+  CHECK(main.branch == default_branch(root));
+  CHECK(main.commit_hash == head_oid(root));
+  CHECK(otter::git::canonical_worktree_path(main.path) ==
+        otter::git::canonical_worktree_path(root));
+
+  const auto outside = fresh_parent("otter_git_wt_k1_outside");
+  const Worktree_snapshot none =
+      settle_worktrees(client.request_worktrees(outside).slot);
+  CHECK(none.no_repo);
+  CHECK_FALSE(none.failed);
+  CHECK_FALSE(none.cancelled);
+}
+
+TEST_CASE("worktree K2 linked and detached worktrees mark the queried root") {
+  const auto root = make_commit_repo("otter_git_wt_k2");
+  const auto parent = fresh_parent("otter_git_wt_k2_parent");
+  const auto linked = parent / "linked";
+  const auto detached = parent / "detached";
+  git_ok(root, {"branch", "topic"});
+
+  otter::git::Client client;
+  const Git_snapshot linked_add = settle_git(
+      client
+          .request_worktree_add(root, linked,
+                                Worktree_add_mode::existing_branch, "topic")
+          .slot);
+  CHECK_FALSE(linked_add.failed);
+  CHECK(linked_add.exit_code == 0);
+  const Git_snapshot detached_add = settle_git(
+      client
+          .request_worktree_add(root, detached, Worktree_add_mode::detached)
+          .slot);
+  CHECK_FALSE(detached_add.failed);
+  CHECK(detached_add.exit_code == 0);
+
+  const Worktree_snapshot from_main =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(from_main.entries.has_value());
+  REQUIRE(from_main.entries->size() == 3);
+  CHECK(count_main(*from_main.entries) == 1);
+
+  const Worktree_info *main = find_worktree(*from_main.entries, root);
+  REQUIRE(main != nullptr);
+  CHECK(main->is_main);
+  CHECK(main->is_current);
+
+  const Worktree_info *linked_entry =
+      find_worktree(*from_main.entries, linked);
+  REQUIRE(linked_entry != nullptr);
+  CHECK_FALSE(linked_entry->is_main);
+  CHECK_FALSE(linked_entry->is_current);
+  CHECK(linked_entry->branch == "topic");
+
+  const Worktree_info *detached_entry =
+      find_worktree(*from_main.entries, detached);
+  REQUIRE(detached_entry != nullptr);
+  CHECK_FALSE(detached_entry->is_main);
+  CHECK(detached_entry->branch.empty());
+
+  // Querying the linked root marks that worktree, not the main one.
+  const Worktree_snapshot from_linked =
+      settle_worktrees(client.request_worktrees(linked).slot);
+  REQUIRE(from_linked.entries.has_value());
+  const Worktree_info *linked_current =
+      find_worktree(*from_linked.entries, linked);
+  REQUIRE(linked_current != nullptr);
+  CHECK(linked_current->is_current);
+  const Worktree_info *main_not_current =
+      find_worktree(*from_linked.entries, root);
+  REQUIRE(main_not_current != nullptr);
+  CHECK_FALSE(main_not_current->is_current);
+
+  // A workspace root in a subdirectory of the worktree still matches it.
+  const auto subdirectory = linked / "sub";
+  std::filesystem::create_directories(subdirectory);
+  const Worktree_snapshot from_sub =
+      settle_worktrees(client.request_worktrees(subdirectory).slot);
+  REQUIRE(from_sub.entries.has_value());
+  const Worktree_info *sub_current =
+      find_worktree(*from_sub.entries, linked);
+  REQUIRE(sub_current != nullptr);
+  CHECK(sub_current->is_current);
+
+  remove_worktree_force(root, linked);
+  remove_worktree_force(root, detached);
+}
+
+TEST_CASE("worktree K3 only a dirty linked worktree reports dirty") {
+  const auto root = make_commit_repo("otter_git_wt_k3");
+  const auto parent = fresh_parent("otter_git_wt_k3_parent");
+  const auto linked = parent / "linked";
+  git_ok(root, {"branch", "topic"});
+  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+
+  write_file(linked / "a.txt", "dirty\n");
+
+  otter::git::Client client;
+  const Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  REQUIRE(snapshot.entries->size() == 2);
+  const Worktree_info *main = find_worktree(*snapshot.entries, root);
+  const Worktree_info *linked_entry =
+      find_worktree(*snapshot.entries, linked);
+  REQUIRE(main != nullptr);
+  REQUIRE(linked_entry != nullptr);
+  CHECK_FALSE(main->is_dirty);
+  CHECK(linked_entry->is_dirty);
+  CHECK_FALSE(linked_entry->has_unpushed);
+
+  remove_worktree_force(root, linked);
+}
+
+TEST_CASE("worktree K4 unpushed is per branch upstream") {
+  const auto root = make_commit_repo("otter_git_wt_k4");
+  add_fake_remote(root); // the default branch now tracks origin/<base>
+  commit_all(root, "ahead of upstream", 1);
+
+  const auto parent = fresh_parent("otter_git_wt_k4_parent");
+  const auto linked = parent / "linked";
+  git_ok(root, {"branch", "topic"});
+  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+
+  otter::git::Client client;
+  const Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  REQUIRE(snapshot.entries->size() == 2);
+
+  const Worktree_info *main = find_worktree(*snapshot.entries, root);
+  REQUIRE(main != nullptr);
+  CHECK(main->branch == default_branch(root));
+  CHECK(main->has_unpushed);
+
+  const Worktree_info *linked_entry =
+      find_worktree(*snapshot.entries, linked);
+  REQUIRE(linked_entry != nullptr);
+  CHECK(linked_entry->branch == "topic");
+  CHECK_FALSE(linked_entry->has_unpushed); // no upstream at all
+
+  remove_worktree_force(root, linked);
+}
+
+TEST_CASE("worktree K5 lock and unlock carry the reason") {
+  const auto root = make_commit_repo("otter_git_wt_k5");
+  const auto parent = fresh_parent("otter_git_wt_k5_parent");
+  const auto linked = parent / "linked";
+  git_ok(root, {"branch", "topic"});
+  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+
+  otter::git::Client client;
+  const Git_snapshot lock = settle_git(
+      client.request_worktree_lock(root, linked, "held for tests").slot);
+  CHECK_FALSE(lock.failed);
+  CHECK(lock.exit_code == 0);
+
+  Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  const Worktree_info *locked = find_worktree(*snapshot.entries, linked);
+  REQUIRE(locked != nullptr);
+  CHECK(locked->is_locked);
+  CHECK(locked->lock_reason == "held for tests");
+
+  const Git_snapshot unlock =
+      settle_git(client.request_worktree_unlock(root, linked).slot);
+  CHECK_FALSE(unlock.failed);
+  snapshot = settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  const Worktree_info *unlocked = find_worktree(*snapshot.entries, linked);
+  REQUIRE(unlocked != nullptr);
+  CHECK_FALSE(unlocked->is_locked);
+  CHECK(unlocked->lock_reason.empty());
+
+  remove_worktree_force(root, linked);
+}
+
+TEST_CASE("worktree K6 remove refuses a dirty or unpushed worktree") {
+  const auto root = make_commit_repo("otter_git_wt_k6");
+  const auto parent = fresh_parent("otter_git_wt_k6_parent");
+  const auto linked = parent / "linked";
+  git_ok(root, {"branch", "topic"});
+  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+
+  otter::git::Client client;
+  write_file(linked / "a.txt", "changed\n");
+  const Git_snapshot dirty =
+      settle_git(client.request_worktree_remove(root, linked, false).slot);
+  CHECK(dirty.failed);
+  CHECK(dirty.error.find("local changes") != std::string::npos);
+
+  // Clean the worktree, point the branch at a remote-tracking ref and make
+  // one local commit: the branch now has something unpushed.
+  git_ok(linked, {"checkout", "--", "a.txt"});
+  git_ok(root, {"remote", "add", "origin", "https://example.com/k6.git"});
+  const std::string head = head_oid(root);
+  git_ok(root, {"update-ref", "refs/remotes/origin/topic", head});
+  git_ok(root, {"config", "branch.topic.remote", "origin"});
+  git_ok(root, {"config", "branch.topic.merge", "refs/heads/topic"});
+  write_file(linked / "b.txt", "local\n");
+  git_ok(linked, {"add", "-A"});
+  commit_with_date(linked, "local only", 3);
+
+  const Git_snapshot unpushed =
+      settle_git(client.request_worktree_remove(root, linked, false).slot);
+  CHECK(unpushed.failed);
+  CHECK(unpushed.error.find("unpushed commits") != std::string::npos);
+
+  const Git_snapshot forced =
+      settle_git(client.request_worktree_remove(root, linked, true).slot);
+  CHECK_FALSE(forced.failed);
+  CHECK(forced.exit_code == 0);
+
+  const Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  CHECK(snapshot.entries->size() == 1);
+}
+
+TEST_CASE("worktree K7 remove refuses a locked worktree even with force") {
+  const auto root = make_commit_repo("otter_git_wt_k7");
+  const auto parent = fresh_parent("otter_git_wt_k7_parent");
+  const auto linked = parent / "linked";
+  git_ok(root, {"branch", "topic"});
+  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+  git_ok(root, {"worktree", "lock", "--reason", "keep", linked.string()});
+
+  otter::git::Client client;
+  const Git_snapshot refused =
+      settle_git(client.request_worktree_remove(root, linked, true).slot);
+  CHECK(refused.failed);
+  CHECK(refused.error.find("locked") != std::string::npos);
+  CHECK(std::filesystem::exists(linked));
+
+  const Git_snapshot unlock =
+      settle_git(client.request_worktree_unlock(root, linked).slot);
+  CHECK_FALSE(unlock.failed);
+  const Git_snapshot removed =
+      settle_git(client.request_worktree_remove(root, linked, true).slot);
+  CHECK_FALSE(removed.failed);
+  CHECK(removed.exit_code == 0);
+}
+
+TEST_CASE("worktree K8 nested paths and duplicate branches are refused") {
+  const auto root = make_commit_repo("otter_git_wt_k8");
+  const auto parent = fresh_parent("otter_git_wt_k8_parent");
+  otter::git::Client client;
+
+  // The main worktree itself is not a valid add destination.
+  const Git_snapshot equal =
+      settle_git(client
+                     .request_worktree_add(root, root,
+                                           Worktree_add_mode::detached)
+                     .slot);
+  CHECK(equal.failed);
+  CHECK(equal.error == "path is already a worktree");
+
+  // A path inside any listed worktree is refused, and nothing is created.
+  const auto nested = root / "nested" / "wt";
+  const Git_snapshot inside =
+      settle_git(client
+                     .request_worktree_add(root, nested,
+                                           Worktree_add_mode::detached)
+                     .slot);
+  CHECK(inside.failed);
+  CHECK(inside.error == "path is inside an existing worktree");
+  CHECK_FALSE(std::filesystem::exists(nested));
+
+  // A branch checked out in one worktree cannot be added again, whether by
+  // its existing name or as a new branch of the same name.
+  git_ok(root, {"branch", "feature"});
+  const auto first = parent / "first";
+  const Git_snapshot added = settle_git(
+      client
+          .request_worktree_add(root, first,
+                                Worktree_add_mode::existing_branch, "feature")
+          .slot);
+  CHECK_FALSE(added.failed);
+
+  const auto second = parent / "second";
+  const Git_snapshot duplicate = settle_git(
+      client
+          .request_worktree_add(root, second,
+                                Worktree_add_mode::existing_branch, "feature")
+          .slot);
+  CHECK(duplicate.failed);
+  CHECK(duplicate.error == "branch is already checked out in another worktree");
+  CHECK_FALSE(std::filesystem::exists(second));
+
+  const auto third = parent / "third";
+  const Git_snapshot duplicate_new = settle_git(
+      client
+          .request_worktree_add(root, third, Worktree_add_mode::new_branch,
+                                "feature")
+          .slot);
+  CHECK(duplicate_new.failed);
+  CHECK(duplicate_new.error ==
+        "branch is already checked out in another worktree");
+  CHECK_FALSE(std::filesystem::exists(third));
+
+  // A branch name that merely exists (not checked out anywhere) is refused
+  // by git itself, and no directory is left behind.
+  git_ok(root, {"branch", "solo"});
+  const auto solo = parent / "solo-new";
+  const Git_snapshot existing_name = settle_git(
+      client
+          .request_worktree_add(root, solo, Worktree_add_mode::new_branch,
+                                "solo")
+          .slot);
+  CHECK(existing_name.failed);
+  CHECK(existing_name.error.find("already exists") != std::string::npos);
+  CHECK_FALSE(std::filesystem::exists(solo));
+
+  const Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  CHECK(snapshot.entries->size() == 2);
+
+  remove_worktree_force(root, first);
+}
+
+TEST_CASE("worktree K9 move, repair and prune follow the repository") {
+  const auto root = make_commit_repo("otter_git_wt_k9");
+  const auto parent = fresh_parent("otter_git_wt_k9_parent");
+  git_ok(root, {"branch", "topic"});
+  git_ok(root, {"branch", "topic2"});
+
+  otter::git::Client client;
+  const auto first = parent / "first";
+  const auto moved = parent / "moved";
+  git_ok(root, {"worktree", "add", first.string(), "topic"});
+
+  const Git_snapshot move =
+      settle_git(client.request_worktree_move(root, first, moved).slot);
+  CHECK_FALSE(move.failed);
+  CHECK(move.exit_code == 0);
+  Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  CHECK(find_worktree(*snapshot.entries, moved) != nullptr);
+  CHECK(find_worktree(*snapshot.entries, first) == nullptr);
+
+  // Rename the checkout by hand (the admin gitdir still points at the old
+  // path), then repair with the new path.
+  const auto renamed = parent / "renamed";
+  std::filesystem::rename(moved, renamed);
+  const Git_snapshot repair = settle_git(
+      client.request_worktree_repair(root, {renamed}).slot);
+  CHECK_FALSE(repair.failed);
+  CHECK(repair.exit_code == 0);
+  snapshot = settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  CHECK(find_worktree(*snapshot.entries, renamed) != nullptr);
+  CHECK(find_worktree(*snapshot.entries, moved) == nullptr);
+  remove_worktree_force(root, renamed);
+
+  // Deleting a linked worktree's directory leaves a prunable record; prune
+  // removes it.
+  const auto second = parent / "second";
+  git_ok(root, {"worktree", "add", second.string(), "topic2"});
+  std::filesystem::remove_all(second);
+
+  const Worktree_snapshot before =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(before.entries.has_value());
+  REQUIRE(before.entries->size() == 2); // still listed before prune
+  const Worktree_info *stale = find_worktree(*before.entries, second);
+  REQUIRE(stale != nullptr);
+  CHECK(stale->is_prunable);
+
+  const Git_snapshot prune =
+      settle_git(client.request_worktree_prune(root).slot);
+  CHECK_FALSE(prune.failed);
+  CHECK(prune.exit_code == 0);
+  const Worktree_snapshot after =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(after.entries.has_value());
+  CHECK(after.entries->size() == 1);
+}
+
+TEST_CASE("worktree K10 a rebase recovers the branch for both backends") {
+  const auto root = make_commit_repo("otter_git_wt_k10");
+  const std::string base = default_branch(root);
+  git_ok(root, {"branch", "topic"});
+  git_ok(root, {"checkout", "topic"});
+  write_file(root / "a.txt", "topic\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "topic side", 1);
+  git_ok(root, {"checkout", base});
+  write_file(root / "a.txt", "main\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "main side", 2);
+
+  const auto parent = fresh_parent("otter_git_wt_k10_parent");
+  const auto linked = parent / "linked";
+  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+
+  otter::git::Client client;
+
+  // Merge backend: .git/worktrees/<id>/rebase-merge/head-name.
+  const auto merge_rebase = otter::git::run(
+      linked, {"-c", "rebase.backend=merge", "rebase", base},
+      otter::git::k_local_timeout);
+  REQUIRE(merge_rebase.exit_code == 1); // conflict, rebase in progress
+  Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(linked).slot);
+  REQUIRE(snapshot.entries.has_value());
+  const Worktree_info *recovered = find_worktree(*snapshot.entries, linked);
+  REQUIRE(recovered != nullptr);
+  CHECK(recovered->branch == "topic");
+  CHECK(recovered->is_current);
+  CHECK(recovered->is_dirty); // the conflicted index
+  git_ok(linked, {"rebase", "--abort"});
+
+  // Apply backend: .git/worktrees/<id>/rebase-apply/head-name.
+  const auto apply_rebase =
+      otter::git::run(linked, {"rebase", "--apply", base},
+                      otter::git::k_local_timeout);
+  REQUIRE(apply_rebase.exit_code == 1);
+  snapshot = settle_worktrees(client.request_worktrees(linked).slot);
+  REQUIRE(snapshot.entries.has_value());
+  const Worktree_info *apply_recovered =
+      find_worktree(*snapshot.entries, linked);
+  REQUIRE(apply_recovered != nullptr);
+  CHECK(apply_recovered->branch == "topic");
+  CHECK(apply_recovered->is_dirty);
+  git_ok(linked, {"rebase", "--abort"});
+
+  remove_worktree_force(root, linked);
+}
+
+TEST_CASE("worktree K11 a UTF-8 path with a space survives and is current") {
+  const auto root = make_commit_repo("otter_git_wt_k11");
+  const auto parent = fresh_parent("otter_git_wt_k11_parent");
+  const auto linked = parent / "linked worktree \xc3\xbc";
+  git_ok(root, {"branch", "topic"});
+
+  otter::git::Client client;
+  const Git_snapshot added = settle_git(
+      client
+          .request_worktree_add(root, linked,
+                                Worktree_add_mode::existing_branch, "topic")
+          .slot);
+  REQUIRE_FALSE(added.failed);
+  REQUIRE(added.exit_code == 0);
+
+  const Worktree_snapshot snapshot =
+      settle_worktrees(client.request_worktrees(linked).slot);
+  REQUIRE(snapshot.entries.has_value());
+  const Worktree_info *entry = find_worktree(*snapshot.entries, linked);
+  REQUIRE(entry != nullptr);
+  CHECK(entry->branch == "topic");
+  CHECK(entry->is_current);
+  CHECK(entry->path.generic_string().find("linked worktree \xc3\xbc") !=
+        std::string::npos);
+
+  remove_worktree_force(root, linked);
+}
+
+
+TEST_CASE("worktree K12 a new-branch add creates and checks it out") {
+  const auto root = make_commit_repo("otter_git_wt_k12");
+  const auto parent = fresh_parent("otter_git_wt_k12_parent");
+  const auto linked = parent / "linked";
+  const auto linked_base = parent / "linked-base";
+  const std::string base = head_oid(root);
+  otter::git::Client client;
+
+  const Git_snapshot added = settle_git(client.request_worktree_add(
+                                         root, linked,
+                                         otter::git::Worktree_add_mode::
+                                             new_branch,
+                                         "feature-k12")
+                                         .slot);
+  CHECK_FALSE(added.failed);
+
+  Worktree_snapshot list =
+      settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(list.entries.has_value());
+  const Worktree_info *entry = find_worktree(*list.entries, linked);
+  REQUIRE(entry != nullptr);
+  CHECK(entry->branch == "feature-k12");
+
+  // The optional base commit must be honoured (the -b + -- + positional
+  // composition the duplicate-refusal path never exercises).
+  const Git_snapshot with_base = settle_git(
+      client.request_worktree_add(root, linked_base,
+                                  otter::git::Worktree_add_mode::new_branch,
+                                  "feature-k12-b", base)
+          .slot);
+  CHECK_FALSE(with_base.failed);
+  list = settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(list.entries.has_value());
+  const Worktree_info *based = find_worktree(*list.entries, linked_base);
+  REQUIRE(based != nullptr);
+  CHECK(based->branch == "feature-k12-b");
+  CHECK(based->commit_hash == base);
+
+  remove_worktree_force(root, linked);
+  remove_worktree_force(root, linked_base);
 }

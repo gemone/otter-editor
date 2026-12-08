@@ -175,7 +175,8 @@ struct Worktree_info {
 
 - 列表：`git worktree list --porcelain`；跳过 bare；`is_main`＝主仓库路径；
   rebase 中分支名从 `<gitdir>/rebase-merge/head-name` 恢复；
-  dirty＝`status --porcelain` 非空；has_unpushed＝`log @{u}..` 非空。
+  dirty＝`status --porcelain` 非空；has_unpushed＝`log <branch>@{u}..<branch>` 非空
+  （rebase 中 HEAD 分离，裸 `@{u}..` 会失败）。
 - 操作：`worktree add|add -b|add --detach|remove|lock|unlock|move|repair|prune`。
 - 安全约束：
   - 禁止嵌套在主项目目录内；默认 `../<project>-worktrees/<branch>`；

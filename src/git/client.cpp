@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -230,6 +231,189 @@ const std::vector<std::string> &tag_list_argv() {
   return argv;
 }
 
+// The worktree listing, first choice -z. A git too old for -z answers 129;
+// the caller then retries with the line framing the same parser accepts.
+const std::vector<std::string> &worktree_list_argv() {
+  static const std::vector<std::string> argv{"worktree", "list", "--porcelain",
+                                             "-z"};
+  return argv;
+}
+
+const std::vector<std::string> &worktree_list_lines_argv() {
+  static const std::vector<std::string> argv{"worktree", "list", "--porcelain"};
+  return argv;
+}
+
+// A path as UTF-8 bytes for an argv entry: git prints and accepts UTF-8,
+// while path::string() uses the ANSI code page on Windows and may throw for
+// a name outside it.
+std::string path_utf8(const std::filesystem::path &path) {
+  const std::u8string bytes = path.u8string();
+  return std::string(reinterpret_cast<const char *>(bytes.data()),
+                     bytes.size());
+}
+
+// A worktree path that is safe as a positional argument: absolute, no
+// ASCII control (a NUL cannot ride an argv entry), never a leading '-'
+// (which would read as an option even though it follows "--").
+bool valid_worktree_path(const std::filesystem::path &path) {
+  if (!path.is_absolute())
+    return false;
+  std::string text;
+  try {
+    text = path_utf8(path);
+  } catch (const std::exception &) {
+    return false;
+  }
+  if (text.empty() || text.front() == '-')
+    return false;
+  for (const char c : text) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (byte < 0x20 || byte == 0x7f)
+      return false;
+  }
+  return true;
+}
+
+// The listing plus the per-record rebase recovery and current-root mark,
+// without the dirty/unpushed enrichment: the write pre-flight needs the
+// branch and path facts but must not pay for a status/log per worktree.
+struct Collected_worktrees {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::vector<Worktree_info>> entries;
+};
+
+// An in-progress rebase detaches the worktree's HEAD, so the porcelain list
+// reports no branch. The operation markers under the worktree's git dir
+// still name the branch being rebased; both backends are read. A failure
+// leaves the branch empty and never fails the listing.
+void recover_rebase_branch(Worktree_info &entry, const std::stop_token &stop,
+                           bool &cancelled) {
+  const Command_result dir_result = run(
+      entry.path, {"rev-parse", "--absolute-git-dir"}, k_worktree_timeout, stop);
+  if (stop.stop_requested() || dir_result.cancelled) {
+    cancelled = true;
+    return;
+  }
+  if (!dir_result.ok())
+    return;
+  const std::string dir = trim_line(dir_result.out);
+  if (dir.empty())
+    return;
+
+  const std::filesystem::path git_dir(dir);
+  std::optional<std::string> head =
+      read_marker(git_dir / "rebase-merge" / "head-name");
+  if (!head)
+    head = read_marker(git_dir / "rebase-apply" / "head-name");
+  if (!head)
+    return;
+  const std::string name = trim_line(std::move(*head));
+  constexpr std::string_view prefix = "refs/heads/";
+  if (name.starts_with(prefix))
+    entry.branch = name.substr(prefix.size());
+}
+
+Collected_worktrees collect_worktrees(const std::filesystem::path &root,
+                                      const std::stop_token &stop) {
+  Collected_worktrees out;
+  Command_result result =
+      run(root, worktree_list_argv(), k_worktree_timeout, stop);
+  bool cancelled = stop.stop_requested() || result.cancelled;
+  if (!cancelled && !result.ok() && !result.spawn_failed && !result.timed_out &&
+      result.exit_code == 129) {
+    // An old git lacks --porcelain -z; the line framing is the same data.
+    result = run(root, worktree_list_lines_argv(), k_worktree_timeout, stop);
+    cancelled = stop.stop_requested() || result.cancelled;
+  }
+  if (cancelled) {
+    out.cancelled = true;
+    return out;
+  }
+  if (result.output_truncated) {
+    out.failed = true;
+    out.error = "git worktree output truncated";
+    return out;
+  }
+  if (!result.ok() && !result.spawn_failed && !result.timed_out &&
+      result.exit_code == 128 && is_not_a_repository(result)) {
+    out.no_repo = true;
+    return out;
+  }
+  if (!result.ok()) {
+    out.failed = true;
+    out.error = result.err.empty() ? "git worktree failed" : result.err;
+    return out;
+  }
+
+  Worktrees_result parsed = parse_worktrees(result.out);
+  if (!parsed.ok()) {
+    out.failed = true;
+    out.error = std::move(parsed.error);
+    return out;
+  }
+  std::vector<Worktree_info> entries = std::move(*parsed.entries);
+  const std::filesystem::path current = canonical_worktree_path(root);
+  for (Worktree_info &entry : entries) {
+    entry.is_current =
+        path_is_within(current, canonical_worktree_path(entry.path));
+    if (entry.is_prunable || !entry.branch.empty())
+      continue;
+    if (stop.stop_requested()) {
+      out.cancelled = true;
+      return out;
+    }
+    recover_rebase_branch(entry, stop, out.cancelled);
+    if (out.cancelled)
+      return out;
+  }
+  out.entries = std::move(entries);
+  return out;
+}
+
+// Per-record enrichment. A failed probe means "not dirty"/"nothing
+// unpushed", never a failed listing; a stop between steps aborts.
+void enrich_worktrees(std::vector<Worktree_info> &entries,
+                      const std::stop_token &stop, bool &cancelled) {
+  for (Worktree_info &entry : entries) {
+    if (stop.stop_requested()) {
+      cancelled = true;
+      return;
+    }
+    if (entry.is_prunable)
+      continue;
+
+    const Command_result status =
+        run(entry.path, {"status", "--porcelain"}, k_status_timeout, stop);
+    if (stop.stop_requested() || status.cancelled) {
+      cancelled = true;
+      return;
+    }
+    entry.is_dirty = status.ok() && !status.out.empty();
+
+    if (entry.branch.empty())
+      continue;
+    if (stop.stop_requested()) {
+      cancelled = true;
+      return;
+    }
+    // The branch expression, not a bare @{u}: after a rebase the worktree's
+    // HEAD is detached, so @{u} would resolve for the wrong HEAD.
+    const std::string range = entry.branch + "@{u}.." + entry.branch;
+    const Command_result log = run(
+        entry.path, {"log", "--format=%H", "-n", "1", range},
+        k_status_timeout, stop);
+    if (stop.stop_requested() || log.cancelled) {
+      cancelled = true;
+      return;
+    }
+    entry.has_unpushed = log.ok() && !log.out.empty();
+  }
+}
+
 // One outcome for every list worker: truncation loses the whole read, an
 // exit-128 non-repository phrase is "no repository", any other non-zero is a
 // failure carrying stderr, and only an ok read reaches the parser. The slot
@@ -309,6 +493,18 @@ bool valid_url(std::string_view text) {
 // embedded NUL (which an argv entry cannot carry) is rejected.
 bool valid_message(std::string_view text) {
   return text.find('\0') == std::string_view::npos;
+}
+
+// A worktree lock reason is stored by git and re-emitted by `worktree list`.
+// Reject the bytes git would have to C-quote in its line framing (quotes,
+// backslashes, control characters) so editor-set reasons always round-trip.
+bool valid_lock_reason(std::string_view text) {
+  for (const char c : text) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (byte < 0x20 || byte == 0x7f || c == '"' || c == '\\')
+      return false;
+  }
+  return true;
 }
 
 std::string stash_ref(std::size_t index) {
@@ -1203,20 +1399,81 @@ Tag_request Client::request_tags(std::filesystem::path repo_root) {
   return Tag_request{id, std::move(slot)};
 }
 
+Worktree_request Client::request_worktrees(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Worktree_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        Collected_worktrees collected = collect_worktrees(root, stop);
+        bool cancelled = collected.cancelled;
+        bool no_repo = collected.no_repo;
+        bool failed = collected.failed;
+        std::string error = std::move(collected.error);
+        std::optional<std::vector<Worktree_info>> entries;
+        if (!cancelled && !no_repo && !failed) {
+          entries = std::move(collected.entries);
+          bool enriched_cancelled = false;
+          enrich_worktrees(*entries, stop, enriched_cancelled);
+          if (enriched_cancelled) {
+            cancelled = true;
+            entries.reset();
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->entries = std::move(entries);
+        slot->done = true;
+      });
+  return Worktree_request{id, std::move(slot)};
+}
+
 Git_request Client::submit_git(std::filesystem::path root,
                                std::vector<std::string> args,
-                               std::chrono::milliseconds timeout) {
+                               std::chrono::milliseconds timeout,
+                               Preflight preflight) {
   if (impl_->shutting_down)
     return {};
 
   auto slot = std::make_shared<Git_slot>();
   const std::uint64_t id = impl_->executor.submit_task(
       Lane::local,
-      [slot, root = std::move(root), args = std::move(args),
-       timeout](std::stop_token stop) {
+      [slot, root = std::move(root), args = std::move(args), timeout,
+       preflight = std::move(preflight)](std::stop_token stop) {
         {
           std::lock_guard lock(slot->mutex);
           if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        if (preflight) {
+          const Preflight_result outcome = preflight(stop);
+          if (stop.stop_requested() || outcome.cancelled) {
+            std::lock_guard lock(slot->mutex);
+            slot->cancelled = true;
+            slot->done = true;
+            return;
+          }
+          if (outcome.no_repo || outcome.failed) {
+            std::lock_guard lock(slot->mutex);
+            slot->no_repo = outcome.no_repo;
+            slot->failed = outcome.failed;
+            slot->error = outcome.error;
             slot->done = true;
             return;
           }
@@ -1374,6 +1631,288 @@ Git_request Client::request_tag_create(std::filesystem::path repo_root,
     return rejected_git("invalid tag name");
   return submit_git(std::move(repo_root), {"tag", "--", std::move(name)},
                     k_local_timeout);
+}
+
+Git_request Client::request_worktree_add(std::filesystem::path repo_root,
+                                         std::filesystem::path path,
+                                         Worktree_add_mode mode,
+                                         std::string branch, std::string base) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_worktree_path(path))
+    return rejected_git("invalid worktree path");
+  if (mode != Worktree_add_mode::detached && !valid_name(branch))
+    return rejected_git("invalid branch name");
+  if (!base.empty() && !valid_name(base))
+    return rejected_git("invalid base");
+
+  std::vector<std::string> args{"worktree", "add"};
+  switch (mode) {
+  case Worktree_add_mode::existing_branch:
+    args.push_back("--");
+    args.push_back(path_utf8(path));
+    args.push_back(branch);
+    break;
+  case Worktree_add_mode::new_branch:
+    args.push_back("-b");
+    args.push_back(branch);
+    args.push_back("--");
+    args.push_back(path_utf8(path));
+    if (!base.empty())
+      args.push_back(base);
+    break;
+  case Worktree_add_mode::detached:
+    args.push_back("--detach");
+    args.push_back("--");
+    args.push_back(path_utf8(path));
+    if (!base.empty())
+      args.push_back(base);
+    break;
+  }
+
+  auto preflight = [root = repo_root, target = path, mode,
+                    branch](std::stop_token stop) {
+    Preflight_result out;
+    Collected_worktrees listed = collect_worktrees(root, stop);
+    if (listed.cancelled) {
+      out.cancelled = true;
+      return out;
+    }
+    if (listed.no_repo) {
+      out.no_repo = true;
+      return out;
+    }
+    if (listed.failed) {
+      out.failed = true;
+      out.error = std::move(listed.error);
+      return out;
+    }
+
+    const std::filesystem::path canonical_target =
+        canonical_worktree_path(target);
+    const std::string wanted_branch =
+        mode == Worktree_add_mode::detached ? std::string{} : branch;
+    bool duplicate = false;
+    for (const Worktree_info &entry : *listed.entries) {
+      const std::filesystem::path canonical_entry =
+          canonical_worktree_path(entry.path);
+      if (canonical_target == canonical_entry) {
+        out.failed = true;
+        out.error = "path is already a worktree";
+        return out;
+      }
+      if (path_is_within(canonical_target, canonical_entry)) {
+        out.failed = true;
+        out.error = "path is inside an existing worktree";
+        return out;
+      }
+      if (!wanted_branch.empty() && entry.branch == wanted_branch)
+        duplicate = true;
+    }
+    if (duplicate) {
+      out.failed = true;
+      out.error = "branch is already checked out in another worktree";
+    }
+    return out;
+  };
+  return submit_git(std::move(repo_root), std::move(args), k_worktree_timeout,
+                    std::move(preflight));
+}
+
+Git_request Client::request_worktree_remove(std::filesystem::path repo_root,
+                                            std::filesystem::path path,
+                                            bool force) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_worktree_path(path))
+    return rejected_git("invalid worktree path");
+
+  std::vector<std::string> args{"worktree", "remove"};
+  if (force)
+    args.push_back("-f");
+  args.push_back("--");
+  args.push_back(path_utf8(path));
+
+  auto preflight = [root = repo_root, target = path,
+                    force](std::stop_token stop) {
+    Preflight_result out;
+    Collected_worktrees listed = collect_worktrees(root, stop);
+    if (listed.cancelled) {
+      out.cancelled = true;
+      return out;
+    }
+    if (listed.no_repo) {
+      out.no_repo = true;
+      return out;
+    }
+    if (listed.failed) {
+      out.failed = true;
+      out.error = std::move(listed.error);
+      return out;
+    }
+
+    const std::filesystem::path canonical_target =
+        canonical_worktree_path(target);
+    const Worktree_info *found = nullptr;
+    for (const Worktree_info &entry : *listed.entries) {
+      if (canonical_worktree_path(entry.path) == canonical_target) {
+        found = &entry;
+        break;
+      }
+    }
+    if (found == nullptr) {
+      out.failed = true;
+      out.error = "worktree not found";
+      return out;
+    }
+    if (found->is_main) {
+      out.failed = true;
+      out.error = "cannot remove the main worktree";
+      return out;
+    }
+    if (found->is_locked) {
+      out.failed = true;
+      out.error = "worktree is locked; unlock first";
+      return out;
+    }
+    if (found->is_prunable) {
+      out.failed = true;
+      out.error = "worktree is prunable; prune instead";
+      return out;
+    }
+    if (force)
+      return out;
+
+    // Without force a dirty worktree or one with unpushed commits needs the
+    // caller's explicit consent. A failed probe degrades to "clean", so a
+    // broken status never blocks a removal git itself would allow.
+    const Command_result status = run(
+        found->path, {"status", "--porcelain"}, k_status_timeout, stop);
+    if (stop.stop_requested() || status.cancelled) {
+      out.cancelled = true;
+      return out;
+    }
+    if (status.ok() && !status.out.empty()) {
+      out.failed = true;
+      out.error = "worktree has local changes; force required";
+      return out;
+    }
+    if (!found->branch.empty()) {
+      const std::string range = found->branch + "@{u}.." + found->branch;
+      const Command_result log = run(
+          found->path, {"log", "--format=%H", "-n", "1", range},
+          k_status_timeout, stop);
+      if (stop.stop_requested() || log.cancelled) {
+        out.cancelled = true;
+        return out;
+      }
+      if (log.ok() && !log.out.empty()) {
+        out.failed = true;
+        out.error = "worktree has unpushed commits; force required";
+      }
+    }
+    return out;
+  };
+  return submit_git(std::move(repo_root), std::move(args), k_worktree_timeout,
+                    std::move(preflight));
+}
+
+Git_request Client::request_worktree_lock(std::filesystem::path repo_root,
+                                          std::filesystem::path path,
+                                          std::string reason) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_worktree_path(path))
+    return rejected_git("invalid worktree path");
+  if (!valid_lock_reason(reason))
+    return rejected_git("invalid lock reason");
+
+  std::vector<std::string> args{"worktree", "lock"};
+  if (!reason.empty()) {
+    args.push_back("--reason");
+    args.push_back(std::move(reason));
+  }
+  args.push_back("--");
+  args.push_back(path_utf8(path));
+  return submit_git(std::move(repo_root), std::move(args), k_worktree_timeout);
+}
+
+Git_request Client::request_worktree_unlock(std::filesystem::path repo_root,
+                                            std::filesystem::path path) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_worktree_path(path))
+    return rejected_git("invalid worktree path");
+  return submit_git(std::move(repo_root),
+                    {"worktree", "unlock", "--", path_utf8(path)},
+                    k_worktree_timeout);
+}
+
+Git_request Client::request_worktree_move(std::filesystem::path repo_root,
+                                          std::filesystem::path from,
+                                          std::filesystem::path to) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_worktree_path(from) || !valid_worktree_path(to))
+    return rejected_git("invalid worktree path");
+
+  auto preflight = [root = repo_root, destination = to](std::stop_token stop) {
+    Preflight_result out;
+    Collected_worktrees listed = collect_worktrees(root, stop);
+    if (listed.cancelled) {
+      out.cancelled = true;
+      return out;
+    }
+    if (listed.no_repo) {
+      out.no_repo = true;
+      return out;
+    }
+    if (listed.failed) {
+      out.failed = true;
+      out.error = std::move(listed.error);
+      return out;
+    }
+    const std::filesystem::path canonical_destination =
+        canonical_worktree_path(destination);
+    for (const Worktree_info &entry : *listed.entries) {
+      const std::filesystem::path canonical_entry =
+          canonical_worktree_path(entry.path);
+      if (canonical_destination == canonical_entry) {
+        out.failed = true;
+        out.error = "destination is already a worktree";
+        return out;
+      }
+      if (path_is_within(canonical_destination, canonical_entry)) {
+        out.failed = true;
+        out.error = "path is inside an existing worktree";
+        return out;
+      }
+    }
+    return out;
+  };
+  return submit_git(std::move(repo_root),
+                    {"worktree", "move", "--", path_utf8(from), path_utf8(to)},
+                    k_worktree_timeout, std::move(preflight));
+}
+
+Git_request Client::request_worktree_repair(
+    std::filesystem::path repo_root, std::vector<std::filesystem::path> paths) {
+  if (impl_->shutting_down)
+    return {};
+  std::vector<std::string> args{"worktree", "repair", "--"};
+  for (const std::filesystem::path &path : paths) {
+    if (!valid_worktree_path(path))
+      return rejected_git("invalid worktree path");
+    args.push_back(path_utf8(path));
+  }
+  return submit_git(std::move(repo_root), std::move(args), k_worktree_timeout);
+}
+
+Git_request Client::request_worktree_prune(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+  return submit_git(std::move(repo_root), {"worktree", "prune"},
+                    k_worktree_timeout);
 }
 
 bool Client::poll() {

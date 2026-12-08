@@ -9,8 +9,10 @@
 #include "git/executor.h"
 #include "git/log.h"
 #include "git/log_cache.h"
+#include "git/patch.h"
 #include "git/presentation.h"
 #include "git/status.h"
+#include "platform/config.h"
 
 #include <atomic>
 #include <chrono>
@@ -2277,4 +2279,664 @@ TEST_CASE("log L14 details dedupe in flight and obey the byte budget") {
   REQUIRE(poll_log_cache(cache,
                          [&] { return cache.detail(second_oid) != nullptr; }));
   CHECK(cache.detail(first_oid) == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Diff model, parser and staging seams (G-K5, R1-R10)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using otter::git::Diff_line;
+using otter::git::Diff_range;
+using otter::git::File_diff;
+using otter::git::Hunk;
+
+constexpr std::size_t kMissing = static_cast<std::size_t>(-1);
+
+struct Diff_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<File_diff> diff;
+};
+
+Diff_snapshot settle_diff(
+    const std::shared_ptr<otter::git::Diff_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Diff_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.diff = slot->diff;
+  return snapshot;
+}
+
+struct Apply_snapshot {
+  bool cancelled = false;
+  bool failed = false;
+  std::string error;
+};
+
+Apply_snapshot settle_apply(
+    const std::shared_ptr<otter::git::Apply_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Apply_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  return snapshot;
+}
+
+// Runs a test-side git command that must succeed and returns its result.
+otter::git::Command_result git_ok(const std::filesystem::path &root,
+                                  std::vector<std::string> args) {
+  const auto result =
+      otter::git::run(root, args, otter::git::k_local_timeout);
+  REQUIRE(result.ok());
+  return result;
+}
+
+bool has_diff_line(const File_diff &diff, char kind, std::string_view text) {
+  for (const Hunk &hunk : diff.hunks) {
+    for (const Diff_line &line : hunk.lines) {
+      if (line.kind == kind && line.text == text)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Scans raw `git diff` text for one body line, exactly (a prefix match would
+// confuse "+b" with "+bb").
+bool contains_diff_line(std::string_view raw, char kind,
+                        std::string_view text) {
+  std::size_t pos = 0;
+  while (pos < raw.size()) {
+    const std::size_t nl = raw.find('\n', pos);
+    const std::size_t end = nl == std::string_view::npos ? raw.size() : nl;
+    const std::string_view line = raw.substr(pos, end - pos);
+    if (!line.empty() && line.front() == kind && line.substr(1) == text)
+      return true;
+    pos = nl == std::string_view::npos ? raw.size() : nl + 1;
+  }
+  return false;
+}
+
+// The index into hunk.lines of the first line with this kind and text.
+std::size_t change_index(const Hunk &hunk, char kind, std::string_view text) {
+  for (std::size_t i = 0; i < hunk.lines.size(); ++i) {
+    if (hunk.lines[i].kind == kind && hunk.lines[i].text == text)
+      return i;
+  }
+  return kMissing;
+}
+
+std::vector<std::size_t> all_change_indices(const Hunk &hunk) {
+  std::vector<std::size_t> indices;
+  for (std::size_t i = 0; i < hunk.lines.size(); ++i) {
+    if (hunk.lines[i].kind == '+' || hunk.lines[i].kind == '-')
+      indices.push_back(i);
+  }
+  return indices;
+}
+
+std::size_t patch_file_count(const std::filesystem::path &dir) {
+  std::error_code ec;
+  std::filesystem::directory_iterator it(dir, ec);
+  std::size_t count = 0;
+  const std::filesystem::directory_iterator end;
+  while (!ec && it != end) {
+    ++count;
+    it.increment(ec);
+  }
+  return count;
+}
+
+// Points platform::cache_dir() at a fresh directory for one test and puts
+// the previous value back when the case ends (REQUIRE unwinds the stack).
+struct Scoped_cache_dir {
+  std::optional<std::string> previous;
+  explicit Scoped_cache_dir(const std::filesystem::path &dir)
+      : previous(otter::platform::env_var("OTTER_CACHE_DIR")) {
+    otter::test::set_env_var("OTTER_CACHE_DIR", dir.string().c_str());
+  }
+  ~Scoped_cache_dir() {
+    if (previous)
+      otter::test::set_env_var("OTTER_CACHE_DIR", previous->c_str());
+    else
+      otter::test::unset_env_var("OTTER_CACHE_DIR");
+  }
+  Scoped_cache_dir(const Scoped_cache_dir &) = delete;
+  Scoped_cache_dir &operator=(const Scoped_cache_dir &) = delete;
+};
+
+} // namespace
+
+TEST_CASE("diff R1 the four ranges each report the same change") {
+  const auto root = make_repo("otter_git_diff_r1");
+  write_file(root / "a.txt", "line one\nline two\n");
+  commit_all(root, "base", 0);
+  const std::string first = head_oid(root);
+
+  otter::git::Client client;
+
+  write_file(root / "a.txt", "line one\nchanged\n");
+  Diff_snapshot worktree = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "a.txt").slot);
+  REQUIRE(worktree.diff.has_value());
+  CHECK_FALSE(worktree.failed);
+  CHECK(worktree.diff->old_path == "a.txt");
+  CHECK(worktree.diff->new_path == "a.txt");
+  CHECK(has_diff_line(*worktree.diff, '-', "line two"));
+  CHECK(has_diff_line(*worktree.diff, '+', "changed"));
+
+  git_ok(root, {"add", "a.txt"});
+  Diff_snapshot staged = settle_diff(
+      client.request_diff(root, Diff_range::index_vs_head, "a.txt").slot);
+  REQUIRE(staged.diff.has_value());
+  CHECK_FALSE(staged.failed);
+  CHECK(has_diff_line(*staged.diff, '-', "line two"));
+  CHECK(has_diff_line(*staged.diff, '+', "changed"));
+
+  write_file(root / "a.txt", "line one\nchanged again\n");
+  Diff_snapshot head = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_head, "a.txt").slot);
+  REQUIRE(head.diff.has_value());
+  CHECK_FALSE(head.failed);
+  CHECK(has_diff_line(*head.diff, '-', "line two"));
+  CHECK(has_diff_line(*head.diff, '+', "changed again"));
+
+  git_ok(root, {"add", "a.txt"});
+  commit_with_date(root, "second", 1);
+  const std::string second = head_oid(root);
+  Diff_snapshot range = settle_diff(
+      client
+          .request_diff(root, Diff_range::commit_range, "a.txt", first, second)
+          .slot);
+  REQUIRE(range.diff.has_value());
+  CHECK_FALSE(range.failed);
+  CHECK(has_diff_line(*range.diff, '-', "line two"));
+  CHECK(has_diff_line(*range.diff, '+', "changed again"));
+}
+
+TEST_CASE("diff R2 no-index compares an unsaved snapshot and accepts exit 1") {
+  const auto root = make_repo("otter_git_diff_r2");
+  write_file(root / "a.txt", "on disk\n");
+
+  const std::filesystem::path temp_dir =
+      otter::test::fresh_temp_dir("otter_git_diff_r2_snapshot");
+  std::filesystem::create_directories(temp_dir);
+  const std::filesystem::path temp = temp_dir / "unsaved.txt";
+  write_file(temp, "unsaved\n");
+
+  otter::git::Client client;
+  Diff_snapshot snapshot = settle_diff(
+      client.request_diff_no_index(root, temp.string(), "a.txt").slot);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.failed);
+  REQUIRE(snapshot.diff.has_value());
+  CHECK(snapshot.diff->new_path == "a.txt");
+  // --no-index treats the first path as the old side: the snapshot is '-'
+  // and the on-disk path is '+'.
+  CHECK(has_diff_line(*snapshot.diff, '-', "unsaved"));
+  CHECK(has_diff_line(*snapshot.diff, '+', "on disk"));
+  CHECK(std::filesystem::exists(temp)); // the caller owns the snapshot
+}
+
+TEST_CASE("diff R3 the parser tolerates git's boundary shapes") {
+  const std::string no_newline =
+      "diff --git a/n.txt b/n.txt\n"
+      "index 1111111..2222222 100644\n"
+      "--- a/n.txt\n"
+      "+++ b/n.txt\n"
+      "@@ -1 +1 @@\n"
+      "-old\n"
+      "\\ No newline at end of file\n"
+      "+new\n"
+      "\\ No newline at end of file\n";
+  const auto marker = otter::git::parse_unified_diff(no_newline);
+  REQUIRE(marker.ok());
+  REQUIRE(marker.diff->hunks.size() == 1);
+  const auto &marker_lines = marker.diff->hunks[0].lines;
+  REQUIRE(marker_lines.size() == 4);
+  CHECK(marker_lines[0].kind == '-');
+  CHECK(marker_lines[0].text == "old");
+  CHECK(marker_lines[1].kind == '\\');
+  CHECK(marker_lines[1].text == " No newline at end of file");
+  CHECK(marker_lines[2].kind == '+');
+  CHECK(marker_lines[2].text == "new");
+  CHECK(marker_lines[3].kind == '\\');
+
+  const std::string binary =
+      "diff --git a/img.png b/img.png\n"
+      "new file mode 100644\n"
+      "index 0000000..1111111\n"
+      "Binary files /dev/null and b/img.png differ\n";
+  const auto binary_diff = otter::git::parse_unified_diff(binary);
+  REQUIRE(binary_diff.ok());
+  CHECK(binary_diff.diff->binary);
+  CHECK(binary_diff.diff->hunks.empty());
+  CHECK(binary_diff.diff->new_path == "img.png");
+
+  const std::string binary_patch =
+      "diff --git a/x.bin b/x.bin\n"
+      "index 1111111..2222222 100644\n"
+      "GIT binary patch\n"
+      "literal 3\n"
+      "KcmZ?VN0000\n"
+      "\n";
+  const auto binary_patch_diff = otter::git::parse_unified_diff(binary_patch);
+  REQUIRE(binary_patch_diff.ok());
+  CHECK(binary_patch_diff.diff->binary);
+  CHECK(binary_patch_diff.diff->hunks.empty());
+
+  const std::string rename =
+      "diff --git a/old.txt b/new.txt\n"
+      "similarity index 100%\n"
+      "rename from old.txt\n"
+      "rename to new.txt\n";
+  const auto renamed = otter::git::parse_unified_diff(rename);
+  REQUIRE(renamed.ok());
+  CHECK_FALSE(renamed.diff->binary);
+  CHECK(renamed.diff->hunks.empty());
+  CHECK(renamed.diff->old_path == "old.txt");
+  CHECK(renamed.diff->new_path == "new.txt");
+
+  const auto bad_header = otter::git::parse_unified_diff(
+      "diff --git a/x b/x\n"
+      "--- a/x\n"
+      "+++ b/x\n"
+      "@@ -1 +x @@\n");
+  CHECK_FALSE(bad_header.ok());
+  CHECK(bad_header.error.rfind("diff: ", 0) == 0);
+
+  const auto body_before_hunk = otter::git::parse_unified_diff(
+      "diff --git a/x b/x\n"
+      "--- a/x\n"
+      "+++ b/x\n"
+      "+loose\n");
+  CHECK_FALSE(body_before_hunk.ok());
+
+  const auto truncated = otter::git::parse_unified_diff(
+      "diff --git a/x b/x\n"
+      "--- a/x\n"
+      "+++ b/x\n"
+      "@@ -2 +2 @@\n"
+      "-only one line\n");
+  CHECK_FALSE(truncated.ok());
+
+  CHECK_FALSE(otter::git::parse_unified_diff(std::string_view{}).ok());
+}
+
+TEST_CASE("diff R4 one of two added lines stages alone") {
+  const auto root = make_repo("otter_git_diff_r4");
+  write_file(root / "f.txt", "a\n");
+  commit_all(root, "base", 0);
+
+  write_file(root / "f.txt", "a\nb\nc\n");
+  otter::git::Client client;
+  Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  REQUIRE(snapshot.diff->hunks.size() == 1);
+  const Hunk &hunk = snapshot.diff->hunks[0];
+  const std::size_t selected = change_index(hunk, '+', "b");
+  REQUIRE(selected != kMissing);
+
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 0,
+                                    std::span<const std::size_t>(&selected, 1));
+  CHECK_FALSE(patch.empty());
+  Apply_snapshot applied =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(applied.failed);
+  CHECK(applied.error.empty());
+
+  const std::string cached =
+      git_ok(root, {"diff", "--cached", "--", "f.txt"}).out;
+  CHECK(contains_diff_line(cached, '+', "b"));
+  CHECK_FALSE(contains_diff_line(cached, '+', "c"));
+
+  const std::string worktree = git_ok(root, {"diff", "--", "f.txt"}).out;
+  CHECK(contains_diff_line(worktree, '+', "c"));
+  CHECK_FALSE(contains_diff_line(worktree, '+', "b"));
+}
+
+TEST_CASE("diff R5 an unselected deletion becomes context and stays staged") {
+  const auto root = make_repo("otter_git_diff_r5");
+  write_file(root / "f.txt", "a\nb\nc\n");
+  commit_all(root, "base", 0);
+
+  write_file(root / "f.txt", "a\n");
+  otter::git::Client client;
+  Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  REQUIRE(snapshot.diff->hunks.size() == 1);
+  const Hunk &hunk = snapshot.diff->hunks[0];
+  const std::size_t selected = change_index(hunk, '-', "b");
+  REQUIRE(selected != kMissing);
+
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 0,
+                                    std::span<const std::size_t>(&selected, 1));
+  Apply_snapshot applied =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(applied.failed);
+
+  const std::string cached =
+      git_ok(root, {"diff", "--cached", "--", "f.txt"}).out;
+  CHECK(contains_diff_line(cached, '-', "b"));
+  CHECK_FALSE(contains_diff_line(cached, '-', "c"));
+
+  const std::string worktree = git_ok(root, {"diff", "--", "f.txt"}).out;
+  CHECK(contains_diff_line(worktree, '-', "c"));
+  CHECK_FALSE(contains_diff_line(worktree, '-', "b"));
+}
+
+TEST_CASE("diff R6 a whole-hunk stage reverses back to the index") {
+  const auto root = make_repo("otter_git_diff_r6");
+  write_file(root / "f.txt", "a\nb\n");
+  commit_all(root, "base", 0);
+
+  write_file(root / "f.txt", "a\nB\n");
+  otter::git::Client client;
+  Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  REQUIRE(snapshot.diff->hunks.size() == 1);
+  const std::vector<std::size_t> selected =
+      all_change_indices(snapshot.diff->hunks[0]);
+  REQUIRE(selected.size() == 2);
+
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 0, selected);
+  REQUIRE_FALSE(patch.empty());
+  Apply_snapshot staged =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(staged.failed);
+  CHECK_FALSE(git_ok(root, {"diff", "--cached", "--", "f.txt"}).out.empty());
+
+  Apply_snapshot unstaged =
+      settle_apply(client.request_apply_patch(root, patch, true, true).slot);
+  CHECK_FALSE(unstaged.failed);
+  CHECK(git_ok(root, {"diff", "--cached", "--", "f.txt"}).out.empty());
+}
+
+TEST_CASE("diff R7 a line in the second far hunk applies at its offset") {
+  const auto root = make_repo("otter_git_diff_r7");
+  std::vector<std::string> lines;
+  for (int i = 0; i < 50; ++i)
+    lines.push_back("l" + std::to_string(i));
+  std::string content;
+  for (const std::string &line : lines)
+    content += line + "\n";
+  write_file(root / "f.txt", content);
+  commit_all(root, "base", 0);
+
+  lines[2] = "L2";
+  lines[40] = "L40";
+  content.clear();
+  for (const std::string &line : lines)
+    content += line + "\n";
+  write_file(root / "f.txt", content);
+
+  otter::git::Client client;
+  Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  REQUIRE(snapshot.diff->hunks.size() == 2);
+  const Hunk &second = snapshot.diff->hunks[1];
+  const std::size_t selected = change_index(second, '+', "L40");
+  REQUIRE(selected != kMissing);
+
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 1,
+                                    std::span<const std::size_t>(&selected, 1));
+  Apply_snapshot applied =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(applied.failed);
+  CHECK(applied.error.empty());
+
+  const std::string cached =
+      git_ok(root, {"diff", "--cached", "--", "f.txt"}).out;
+  CHECK(contains_diff_line(cached, '+', "L40"));
+  CHECK_FALSE(contains_diff_line(cached, '-', "l40"));
+  CHECK_FALSE(contains_diff_line(cached, '+', "L2"));
+
+  const std::string worktree = git_ok(root, {"diff", "--", "f.txt"}).out;
+  CHECK(contains_diff_line(worktree, '+', "L2"));
+  CHECK_FALSE(contains_diff_line(worktree, '+', "L40"));
+}
+
+TEST_CASE("diff R8 CRLF bytes survive staging through the patch") {
+  const auto root = make_repo("otter_git_diff_r8");
+  git_ok(root, {"config", "core.autocrlf", "false"});
+  write_file(root / "f.txt", "one\r\ntwo\r\n");
+  commit_all(root, "base", 0);
+
+  write_file(root / "f.txt", "one\r\nTWO\r\n");
+  otter::git::Client client;
+  Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  REQUIRE(snapshot.diff->hunks.size() == 1);
+  const Hunk &hunk = snapshot.diff->hunks[0];
+  CHECK(has_diff_line(*snapshot.diff, '-', "two\r"));
+  CHECK(has_diff_line(*snapshot.diff, '+', "TWO\r"));
+
+  const std::vector<std::size_t> selected = all_change_indices(hunk);
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 0, selected);
+  CHECK(patch.find("-two\r\n") != std::string::npos);
+  CHECK(patch.find("+TWO\r\n") != std::string::npos);
+
+  Apply_snapshot applied =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(applied.failed);
+  CHECK(git_ok(root, {"show", ":f.txt"}).out == "one\r\nTWO\r\n");
+}
+
+TEST_CASE("diff R9 an empty selection builds nothing and applies nothing") {
+  const auto root = make_repo("otter_git_diff_r9");
+  write_file(root / "f.txt", "a\n");
+  commit_all(root, "base", 0);
+  write_file(root / "f.txt", "a\nb\n");
+
+  otter::git::Client client;
+  Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  CHECK(otter::git::build_stage_patch(
+            *snapshot.diff, 0, std::span<const std::size_t>{})
+            .empty());
+  const std::size_t out_of_range = 0;
+  CHECK(otter::git::build_stage_patch(
+            *snapshot.diff, 99, std::span<const std::size_t>(&out_of_range, 1))
+            .empty());
+
+  Apply_snapshot empty =
+      settle_apply(client.request_apply_patch(root, "", true, false).slot);
+  CHECK(empty.failed);
+  CHECK(empty.error == "empty patch");
+  CHECK(git_ok(root, {"diff", "--cached", "--", "f.txt"}).out.empty());
+}
+
+TEST_CASE("diff R10 an apply removes its temporary patch file") {
+  const std::filesystem::path cache =
+      otter::test::fresh_temp_dir("otter_git_diff_r10_cache");
+  std::filesystem::create_directories(cache);
+  Scoped_cache_dir scoped(cache);
+  const std::filesystem::path patch_dir = cache / "git-patches";
+
+  const auto root = make_repo("otter_git_diff_r10");
+  write_file(root / "f.txt", "a\n");
+  commit_all(root, "base", 0);
+
+  otter::git::Client client;
+
+  // A rejected patch still had a temp file: failure must clean it up.
+  Apply_snapshot rejected = settle_apply(
+      client.request_apply_patch(root, "not a patch\n", true, false).slot);
+  CHECK(rejected.failed);
+  CHECK(patch_file_count(patch_dir) == 0);
+
+  write_file(root / "f.txt", "a\nb\n");
+  Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  const std::size_t selected = change_index(snapshot.diff->hunks[0], '+', "b");
+  REQUIRE(selected != kMissing);
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 0,
+                                    std::span<const std::size_t>(&selected, 1));
+
+  Apply_snapshot applied =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(applied.failed);
+  CHECK(patch_file_count(patch_dir) == 0);
+  CHECK(contains_diff_line(git_ok(root, {"diff", "--cached", "--", "f.txt"}).out,
+                           '+', "b"));
+}
+
+
+TEST_CASE("diff R11 a no-newline replacement never corrupts the index") {
+  const auto root = make_repo("otter_git_diff_r11");
+  write_file(root / "f.txt", "a\nb\n");
+  commit_all(root, "base", 0);
+  // Replace the last line and drop the trailing newline: the diff carries a
+  // marker after each side. Staging only the '+' must not emit the marker
+  // after the rewritten '-' context (it would concatenate the lines).
+  write_file(root / "f.txt", "a\nc");
+  const Scoped_cache_dir cache_dir(
+      otter::test::fresh_temp_dir("otter_git_diff_r11_cache"));
+
+  otter::git::Client client;
+  const Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  REQUIRE(snapshot.diff->hunks.size() == 1);
+  const Hunk &hunk = snapshot.diff->hunks[0];
+  const std::size_t selected = change_index(hunk, '+', "c");
+  REQUIRE(selected != kMissing);
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 0,
+                                    std::span<const std::size_t>(&selected, 1));
+  CHECK_FALSE(patch.empty());
+  static_cast<void>(
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot));
+
+  const std::string index = git_ok(root, {"show", ":f.txt"}).out;
+  // The corrupted form was "a\nbc\n" (marker emitted after the rewritten
+  // context concatenated the lines). The fixed builder stages c truthfully
+  // without a final newline; a failed apply leaving the index untouched is
+  // the other safe outcome.
+  CHECK(index.find("bc") == std::string::npos);
+  CHECK((index == "a\nb\n" || index == "a\nb\nc"));
+}
+
+TEST_CASE("diff R12 a UTF-8 path diffs and stages") {
+  const auto root = make_repo("otter_git_diff_r12");
+  const std::filesystem::path path = root / "目录 文档.txt";
+  write_file(path, "a\n");
+  commit_all(root, "base", 0);
+  write_file(path, "a\nb\n");
+  const Scoped_cache_dir cache_dir(
+      otter::test::fresh_temp_dir("otter_git_diff_r12_cache"));
+
+  otter::git::Client client;
+  const Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index,
+                          "目录 文档.txt")
+          .slot);
+  REQUIRE(snapshot.diff.has_value());
+  CHECK(snapshot.diff->new_path == "目录 文档.txt");
+  const Hunk &hunk = snapshot.diff->hunks[0];
+  const std::size_t selected = change_index(hunk, '+', "b");
+  REQUIRE(selected != kMissing);
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 0,
+                                    std::span<const std::size_t>(&selected, 1));
+  const Apply_snapshot applied =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(applied.failed);
+  const std::string cached =
+      git_ok(root, {"-c", "core.quotePath=false", "diff", "--cached", "--",
+                    "目录 文档.txt"})
+          .out;
+  CHECK(cached.find("目录") != std::string::npos);
+  CHECK(contains_diff_line(cached, '+', "b"));
+}
+
+TEST_CASE("diff R13 a partial deletion of a worktree-deleted file keeps it") {
+  const auto root = make_repo("otter_git_diff_r13");
+  write_file(root / "f.txt", "a\nb\nc\n");
+  commit_all(root, "base", 0);
+  std::error_code removed_ec;
+  std::filesystem::remove(root / "f.txt", removed_ec);
+  const Scoped_cache_dir cache_dir(
+      otter::test::fresh_temp_dir("otter_git_diff_r13_cache"));
+
+  otter::git::Client client;
+  const Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  REQUIRE(snapshot.diff.has_value());
+  CHECK(snapshot.diff->new_path.empty());
+  const Hunk &hunk = snapshot.diff->hunks[0];
+  const std::size_t selected = change_index(hunk, '-', "b");
+  REQUIRE(selected != kMissing);
+  const std::string patch =
+      otter::git::build_stage_patch(*snapshot.diff, 0,
+                                    std::span<const std::size_t>(&selected, 1));
+  CHECK_FALSE(patch.empty());
+  // The header must keep b/f.txt: the new side still carries the surviving
+  // context lines. A /dev/null header here would delete the whole file.
+  CHECK(patch.find("+++ /dev/null") == std::string::npos);
+  const Apply_snapshot applied =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(applied.failed);
+  const std::string index = git_ok(root, {"show", ":f.txt"}).out;
+  CHECK(index == "a\nc\n");
+}
+
+TEST_CASE("diff R14 a clean file yields an ok diff with no patch") {
+  const auto root = make_repo("otter_git_diff_r14");
+  write_file(root / "f.txt", "a\n");
+  commit_all(root, "base", 0);
+  otter::git::Client client;
+  const Diff_snapshot snapshot = settle_diff(
+      client.request_diff(root, Diff_range::worktree_vs_index, "f.txt").slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.diff.has_value());
+}
+
+TEST_CASE("diff R15 a reversed build applies forward and unstages") {
+  const auto root = make_repo("otter_git_diff_r15");
+  write_file(root / "f.txt", "a\n");
+  commit_all(root, "base", 0);
+  write_file(root / "f.txt", "a\nb\n");
+  git_ok(root, {"add", "f.txt"});
+  const Scoped_cache_dir cache_dir(
+      otter::test::fresh_temp_dir("otter_git_diff_r15_cache"));
+
+  otter::git::Client client;
+  const Diff_snapshot staged = settle_diff(
+      client.request_diff(root, Diff_range::index_vs_head, "f.txt").slot);
+  REQUIRE(staged.diff.has_value());
+  const std::size_t selected = change_index(staged.diff->hunks[0], '+', "b");
+  REQUIRE(selected != kMissing);
+  const std::string patch = otter::git::build_stage_patch(
+      *staged.diff, 0, std::span<const std::size_t>(&selected, 1),
+      /*reverse=*/true);
+  CHECK_FALSE(patch.empty());
+  const Apply_snapshot applied =
+      settle_apply(client.request_apply_patch(root, patch, true, false).slot);
+  CHECK_FALSE(applied.failed);
+  CHECK(git_ok(root, {"diff", "--cached", "--", "f.txt"}).out.empty());
+  CHECK(git_ok(root, {"show", ":f.txt"}).out == "a\n");
 }

@@ -11,6 +11,7 @@
 #pragma once
 
 #include "git/log.h"
+#include "git/patch.h"
 #include "git/status.h"
 
 #include <cstddef>
@@ -93,6 +94,38 @@ struct Detail_request {
   std::shared_ptr<Detail_slot> slot;
 };
 
+// Written by the diff worker, read by the caller on the main thread. `diff`
+// stays nullopt for a clean file (`git diff` printed nothing) as well as
+// when the slot failed; the flags tell the two apart.
+struct Diff_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<File_diff> diff;
+};
+
+struct Diff_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Diff_slot> slot;
+};
+
+// Written by the apply worker, read by the caller on the main thread.
+struct Apply_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool failed = false;
+  std::string error;
+};
+
+struct Apply_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Apply_slot> slot;
+};
+
 class Client {
 public:
   Client();
@@ -129,6 +162,36 @@ public:
   // spawning git, so a crafted id can never become an option. Main thread
   // only.
   Detail_request request_show(std::filesystem::path repo_root, std::string oid);
+
+  // Queues a unified-diff read on the local lane and parses it on the
+  // worker:
+  //   git diff [--cached | HEAD | <a> <b>] --no-color -U3 -- <path>
+  // The worker settles the slot as ok (including an empty diff), no
+  // repository, failed or cancelled. For commit_range both revisions must be
+  // non-empty and must not start with '-' (a revision is never an option).
+  // Main thread only.
+  Diff_request request_diff(std::filesystem::path repo_root, Diff_range range,
+                            std::string path, std::string a = {},
+                            std::string b = {});
+
+  // Queues an unsaved-buffer comparison on the local lane:
+  //   git diff --no-index --no-color -U3 -- <temp_path> <path>
+  // Exit code 1 means "there are differences" and is a success; a larger
+  // code, a spawn failure, a timeout or truncated output is a failure. The
+  // temp file belongs to the caller. Main thread only.
+  Diff_request request_diff_no_index(std::filesystem::path repo_root,
+                                     std::string temp_path, std::string path);
+
+  // Applies `patch_text` to the index (`cached`) or the worktree, optionally
+  // in reverse. The patch is written to a unique file under
+  // platform::cache_dir()/git-patches/ (the runner has no half-close, so
+  // stdin would block) and the file is removed on every path:
+  //   git apply --unidiff-zero [--cached] [-R] --whitespace=nowarn <file>
+  // An empty patch settles failed "empty patch" without starting a process;
+  // the same happens when no cache directory is available. Main thread only.
+  Apply_request request_apply_patch(std::filesystem::path repo_root,
+                                    std::string patch_text, bool cached,
+                                    bool reverse);
 
   // Main-thread frame seam: installs every completed result whose
   // generation is current and drops stale/cancelled ones. Returns true when

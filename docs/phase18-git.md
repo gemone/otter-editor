@@ -137,7 +137,11 @@ struct Repo_status { Branch_status branch; std::vector<File_status> files; };
 - `PatchParser`（独立模块，纯函数）：
   `parse(unified_diff) -> File_diff{hunks{old_start,new_start,lines{kind,text}}}`；
   `build_stage_patch(File_diff, hunk, line_range) -> string`（`--unidiff-zero` 兼容）。
-- 单行 stage：`git apply --cached --unidiff-zero -`（stdin 写 patch）。
+- 单行 stage：patch 写唯一临时文件 → `git apply --cached --unidiff-zero -- <tmp>`
+  （进程层没有 stdin 半关闭，临时文件避免挂起；同理 unstage 用 `-R`）。
+- diff 输出形态固定：`-c core.quotePath=false`（UTF-8 路径原样，不 C 引号化）、
+  `--no-ext-diff --no-textconv`、`--src-prefix=a/ --dst-prefix=b/`（不受用户
+  `diff.noprefix`/`mnemonicPrefix` 配置影响）。
 
 ### G-K6 Merge 数据
 

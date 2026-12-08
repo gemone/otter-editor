@@ -3,13 +3,18 @@
 #include "git/command.h"
 #include "git/executor.h"
 #include "log/log.h"
+#include "platform/config.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -57,6 +62,30 @@ std::string trim_line(std::string text) {
   while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
     text.pop_back();
   return text;
+}
+
+// `git diff` outside a repository refuses with an upper-case phrase (and the
+// usage text) and exits 129; the porcelain commands use the lower-case
+// wording. Both mean "no repository here", never a transient failure.
+bool is_diff_outside_repo(const Command_result &result) {
+  return !result.spawn_failed && !result.timed_out &&
+         (result.exit_code == 128 || result.exit_code == 129) &&
+         (is_not_a_repository(result) ||
+          result.err.find("Not a git repository") != std::string::npos);
+}
+
+// A patch temp file name is unique per process/job: one monotonic sequence
+// plus the wall clock keeps concurrent jobs and two editor instances from
+// colliding in the shared cache directory.
+std::filesystem::path patch_temp_path(const std::filesystem::path &dir) {
+  static std::atomic<std::uint64_t> sequence{0};
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  std::string name = "otter-";
+  name += std::to_string(stamp);
+  name.push_back('-');
+  name += std::to_string(sequence.fetch_add(1));
+  name += ".patch";
+  return dir / name;
 }
 
 // A discovery settles three ways, and the caller must tell them apart: a
@@ -443,6 +472,268 @@ Detail_request Client::request_show(std::filesystem::path repo_root,
         slot->done = true;
       });
   return Detail_request{id, std::move(slot)};
+}
+
+Diff_request Client::request_diff(std::filesystem::path repo_root,
+                                  Diff_range range, std::string path,
+                                  std::string a, std::string b) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Diff_slot>();
+  const auto settle_failed = [&slot](std::string error) {
+    std::lock_guard lock(slot->mutex);
+    slot->failed = true;
+    slot->error = std::move(error);
+    slot->done = true;
+    return Diff_request{0, std::move(slot)};
+  };
+
+  // Pin the output shape against user config: no C-quoted paths (UTF-8
+  // bytes verbatim), no external/textconv drivers, and the a//b/ prefixes
+  // the parser expects even when diff.noprefix or mnemonicPrefix is set.
+  std::vector<std::string> args{"-c",       "core.quotePath=false",
+                                "diff",     "--no-color",
+                                "--no-ext-diff", "--no-textconv",
+                                "--src-prefix=a/", "--dst-prefix=b/"};
+  switch (range) {
+  case Diff_range::worktree_vs_index:
+    break;
+  case Diff_range::index_vs_head:
+    args.push_back("--cached");
+    break;
+  case Diff_range::worktree_vs_head:
+    args.push_back("HEAD");
+    break;
+  case Diff_range::commit_range:
+    // A revision is positional, so a leading '-' would read as an option.
+    if (a.empty() || b.empty() || a.front() == '-' || b.front() == '-')
+      return settle_failed("invalid commit range");
+    args.push_back(std::move(a));
+    args.push_back(std::move(b));
+    break;
+  }
+  args.push_back("-U3");
+  args.push_back("--");
+  args.push_back(std::move(path));
+
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root),
+                    args = std::move(args)](std::stop_token stop) {
+        {
+          // A rebind may cancel this job before the lane starts it; skip the
+          // git process and still settle the slot so the owner can reap.
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        const Command_result result = run(root, args, k_local_timeout, stop);
+        const bool cancelled = stop.stop_requested() || result.cancelled;
+        bool no_repo = false;
+        bool failed = false;
+        std::string error;
+        std::optional<File_diff> diff;
+        if (!cancelled) {
+          if (result.output_truncated) {
+            // A prefix cut mid-hunk would parse as a smaller, wrong diff.
+            failed = true;
+            error = "git diff output truncated";
+          } else if (is_diff_outside_repo(result)) {
+            no_repo = true;
+          } else if (!result.ok()) {
+            failed = true;
+            error = result.err.empty() ? "git diff failed" : result.err;
+          } else if (!result.out.empty()) {
+            Diff_result parsed = parse_unified_diff(result.out);
+            if (!parsed.ok()) {
+              failed = true;
+              error = parsed.error;
+            } else {
+              diff = std::move(parsed.diff);
+            }
+          }
+          // Empty stdout is a clean file: an ok slot with no diff.
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->diff = std::move(diff);
+        slot->done = true;
+      });
+  return Diff_request{id, std::move(slot)};
+}
+
+Diff_request Client::request_diff_no_index(std::filesystem::path repo_root,
+                                           std::string temp_path,
+                                           std::string path) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Diff_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root),
+                    temp = std::move(temp_path),
+                    path = std::move(path)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        const Command_result result =
+            run(root,
+                {"-c", "core.quotePath=false", "diff", "--no-index",
+                 "--no-color", "--no-ext-diff", "--no-textconv",
+                 "--src-prefix=a/", "--dst-prefix=b/", "-U3", "--", temp,
+                 path},
+                k_local_timeout, stop);
+
+        const bool cancelled = stop.stop_requested() || result.cancelled;
+        bool failed = false;
+        std::string error;
+        std::optional<File_diff> diff;
+        if (!cancelled) {
+          if (result.output_truncated) {
+            failed = true;
+            error = "git diff output truncated";
+          } else if (result.spawn_failed || result.timed_out) {
+            failed = true;
+            error = result.err.empty() ? "git diff failed" : result.err;
+          } else if (result.exit_code == 0 || result.exit_code == 1) {
+            if (result.exit_code == 1 && result.out.empty()) {
+              // --no-index reports differences with 1, but a missing path or
+              // a similar error does too; only output proves a real diff.
+              failed = true;
+              error =
+                  result.err.empty() ? "git diff --no-index failed" : result.err;
+            } else if (!result.out.empty()) {
+              Diff_result parsed = parse_unified_diff(result.out);
+              if (!parsed.ok()) {
+                failed = true;
+                error = parsed.error;
+              } else {
+                diff = std::move(parsed.diff);
+              }
+            }
+          } else {
+            failed = true;
+            error = result.err.empty() ? "git diff --no-index failed"
+                                       : result.err;
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->diff = std::move(diff);
+        slot->done = true;
+      });
+  return Diff_request{id, std::move(slot)};
+}
+
+Apply_request Client::request_apply_patch(std::filesystem::path repo_root,
+                                          std::string patch_text, bool cached,
+                                          bool reverse) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Apply_slot>();
+  if (patch_text.empty()) {
+    std::lock_guard lock(slot->mutex);
+    slot->failed = true;
+    slot->error = "empty patch";
+    slot->done = true;
+    return Apply_request{0, std::move(slot)};
+  }
+
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root),
+                    patch = std::move(patch_text), cached,
+                    reverse](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        bool cancelled = false;
+        bool failed = false;
+        std::string error;
+        const std::filesystem::path cache = platform::cache_dir();
+        if (cache.empty()) {
+          failed = true;
+          error = "no cache directory for the patch file";
+        } else {
+          const std::filesystem::path dir = cache / "git-patches";
+          std::error_code ec;
+          std::filesystem::create_directories(dir, ec);
+          if (ec) {
+            failed = true;
+            error = "cannot create the patch directory: " + ec.message();
+          } else {
+            const std::filesystem::path temp = patch_temp_path(dir);
+            bool written = false;
+            {
+              std::ofstream out(temp,
+                                std::ios::binary | std::ios::trunc);
+              if (out.good()) {
+                out.write(patch.data(),
+                          static_cast<std::streamsize>(patch.size()));
+                written = out.good();
+                out.close();
+                written = written && out.good();
+              }
+            }
+            if (!written) {
+              failed = true;
+              error = "cannot write the patch file";
+              std::filesystem::remove(temp, ec);
+            } else {
+              std::vector<std::string> args{"apply", "--unidiff-zero"};
+              if (cached)
+                args.push_back("--cached");
+              if (reverse)
+                args.push_back("-R");
+              args.push_back("--whitespace=nowarn");
+              args.push_back("--");
+              args.push_back(temp.string());
+
+              const Command_result result =
+                  run(root, args, k_local_timeout, stop);
+              std::filesystem::remove(temp, ec); // every path, success or not
+
+              cancelled = stop.stop_requested() || result.cancelled;
+              if (!cancelled) {
+                if (result.output_truncated) {
+                  failed = true;
+                  error = "git apply output truncated";
+                } else if (!result.ok()) {
+                  failed = true;
+                  error = result.err.empty() ? "git apply failed" : result.err;
+                }
+              }
+            }
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->done = true;
+      });
+  return Apply_request{id, std::move(slot)};
 }
 
 bool Client::poll() {

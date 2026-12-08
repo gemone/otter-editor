@@ -40,6 +40,13 @@ struct Command_result {
   }
 };
 
+// A non-repository refusal: git exits 128 and writes this phrase to stderr.
+// Discovery and the status worker treat it as "no repository here", not as a
+// transient failure that must keep the last known state.
+inline bool is_not_a_repository(const Command_result &result) {
+  return result.err.find("not a git repository") != std::string::npos;
+}
+
 // Per-call budgets (phase 18's ruling): a status query is cheap, a local
 // write may take a moment, a network round trip is the only one allowed to
 // wait long. A timeout kills the child (and, on Windows, its tree).

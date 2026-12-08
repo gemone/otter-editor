@@ -3,6 +3,7 @@
 #include "doctest.h"
 
 #include "env_helper.h"
+#include "git/cache.h"
 #include "git/client.h"
 #include "git/command.h"
 #include "git/executor.h"
@@ -12,12 +13,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -971,4 +974,344 @@ TEST_CASE("status T16 tolerates a missing final NUL and ignores unknown keys") {
   const auto empty = otter::git::parse_status(std::string_view{});
   CHECK_FALSE(empty.ok());
   CHECK_FALSE(empty.error.empty());
+}
+
+// ---------------------------------------------------------------------------
+// State cache (G-K3): pull-based TTL, dirty, dedupe, generation, install
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void write_file(const std::filesystem::path &path, std::string_view content) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  REQUIRE(out.good());
+  out.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+// Drains the cache every 5ms until the predicate holds or the deadline
+// passes, then evaluates it once more.
+bool poll_cache(otter::git::State_cache &cache,
+                const std::function<bool()> &predicate,
+                std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    cache.poll();
+    if (predicate())
+      return true;
+    if (std::chrono::steady_clock::now() >= deadline)
+      return predicate();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+} // namespace
+
+TEST_CASE("cache C1 a cold fetch installs the status snapshot") {
+  const auto root = make_repo("otter_git_cache_cold");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  CHECK(cache.ttl() == std::chrono::seconds(5));
+
+  CHECK(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+  REQUIRE(cache.get().has_value());
+  REQUIRE(cache.get()->files.size() == 1);
+  CHECK(cache.get()->files[0].path == "a.txt");
+  CHECK(cache.get()->files[0].worktree == otter::git::Change::untracked);
+  CHECK(cache.submissions() == 1);
+}
+
+TEST_CASE("cache C2 a fresh snapshot is not refetched inside the TTL") {
+  const auto root = make_repo("otter_git_cache_fresh");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+  const otter::git::Repo_status before = *cache.get();
+
+  CHECK_FALSE(cache.ensure_fresh());
+  for (int i = 0; i < 20; ++i) {
+    cache.poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  REQUIRE(cache.get().has_value());
+  CHECK(cache.get()->files.size() == before.files.size());
+  CHECK(cache.get()->files[0].path == before.files[0].path);
+  CHECK(cache.get()->branch.head == before.branch.head);
+  CHECK(cache.submissions() == 1);
+}
+
+TEST_CASE("cache C3 invalidate_status drops the snapshot and refetches") {
+  const auto root = make_repo("otter_git_cache_invalidate");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+
+  cache.invalidate_status();
+  CHECK_FALSE(cache.get().has_value());
+  CHECK(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+  CHECK(cache.submissions() == 2);
+}
+
+TEST_CASE("cache C4 mark_dirty keeps the snapshot visible until the refetch") {
+  const auto root = make_repo("otter_git_cache_dirty");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+
+  cache.mark_dirty();
+  CHECK(cache.get().has_value()); // still visible while dirty
+  CHECK(cache.ensure_fresh());
+  CHECK(cache.get().has_value()); // and while the refetch runs
+  REQUIRE(poll_cache(cache,
+                     [&] { return cache.get().has_value() && !cache.in_flight(); }));
+  CHECK(cache.submissions() == 2);
+}
+
+TEST_CASE("cache C5 one job per bound root dedupes ensure_fresh") {
+  const auto root = make_repo("otter_git_cache_dedupe");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  CHECK(cache.ensure_fresh());
+  CHECK_FALSE(cache.ensure_fresh()); // the first job is still in flight
+  CHECK(cache.submissions() == 1);
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+}
+
+TEST_CASE("cache C6 a failed refetch keeps the last good snapshot") {
+  const auto root = make_repo("otter_git_cache_failure");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+
+  // A corrupt index makes git status fail (not "not a repository"): the
+  // failure must not wipe the installed snapshot.
+  write_file(root / ".git" / "index", "not an index");
+  cache.mark_dirty();
+  CHECK(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+  REQUIRE(cache.get().has_value());
+  REQUIRE(cache.get()->files.size() == 1);
+  CHECK(cache.get()->files[0].path == "a.txt");
+  CHECK(cache.submissions() == 2);
+}
+
+TEST_CASE("cache C7 an empty repository reports an unborn branch and no files") {
+  const auto root = make_repo("otter_git_cache_empty");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+  CHECK(cache.get()->branch.oid.empty());
+  CHECK_FALSE(cache.get()->branch.head.empty());
+  CHECK(cache.get()->files.empty());
+  CHECK(cache.submissions() == 1);
+}
+
+TEST_CASE("cache C8 a non-repository root clears the snapshot") {
+  const std::filesystem::path dir =
+      otter::test::fresh_temp_dir("otter_git_cache_nonrepo");
+  std::filesystem::create_directories(dir);
+  // The fixture must genuinely sit outside any repository: if the temp dir
+  // lives inside one, this failure names the cause instead of a mystery.
+  REQUIRE_FALSE(otter::git::run(dir, {"rev-parse", "--show-toplevel"},
+                                otter::git::k_status_timeout)
+                    .ok());
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(dir);
+  CHECK(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+  CHECK_FALSE(cache.get().has_value());
+  // The TTL gate still applies: a no-repository answer is not retried on
+  // every frame.
+  CHECK_FALSE(cache.ensure_fresh());
+  CHECK(cache.submissions() == 1);
+}
+
+TEST_CASE("cache C9 a zero TTL expires the snapshot immediately") {
+  const auto root = make_repo("otter_git_cache_ttl");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+
+  cache.set_ttl(std::chrono::milliseconds(0));
+  CHECK(cache.ensure_fresh());
+  CHECK(cache.submissions() == 2);
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+}
+
+TEST_CASE("cache C10 rebinding drops the old root's in-flight result") {
+  const auto repo_a = make_repo("otter_git_cache_rebind_a");
+  write_file(repo_a / "a.txt", "from a");
+  const auto repo_b = make_repo("otter_git_cache_rebind_b");
+  write_file(repo_b / "b.txt", "from b");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(repo_a);
+  REQUIRE(cache.ensure_fresh()); // job A is submitted and never polled
+  cache.bind(repo_b);
+  REQUIRE(cache.ensure_fresh());
+  CHECK(cache.submissions() == 2);
+
+  REQUIRE(poll_cache(cache, [&] {
+    const auto &status = cache.get();
+    return status.has_value() && status->files.size() == 1 &&
+           status->files[0].path == "b.txt";
+  }));
+  // A's result may still land after B's: it belongs to the old generation
+  // and must never overwrite the new root.
+  for (int i = 0; i < 20; ++i) {
+    cache.poll();
+    REQUIRE(cache.get().has_value());
+    REQUIRE(cache.get()->files.size() == 1);
+    CHECK(cache.get()->files[0].path == "b.txt");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(cache.submissions() == 2);
+}
+
+TEST_CASE("cache C11 invalidate during a fetch drops the stale result") {
+  const auto root = make_repo("otter_git_cache_stale");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+
+  cache.mark_dirty();
+  REQUIRE(cache.ensure_fresh()); // refetch in flight (submission 2)
+  REQUIRE(cache.in_flight());
+  cache.invalidate_status(); // generation bump while the job runs
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+  // The in-flight result belongs to the dropped generation: never installed.
+  CHECK_FALSE(cache.get().has_value());
+  // ...and the drop marked the cache dirty, so the next pull refetches.
+  CHECK(cache.ensure_fresh());
+  CHECK(cache.submissions() == 3);
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+}
+
+TEST_CASE("cache C12 a non-repository bind recovers on a real repository") {
+  const std::filesystem::path plain =
+      otter::test::fresh_temp_dir("otter_git_cache_recover_nonrepo");
+  std::filesystem::create_directories(plain);
+  const auto repo = make_repo("otter_git_cache_recover_repo");
+  write_file(repo / "b.txt", "b");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(plain);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+  REQUIRE_FALSE(cache.get().has_value());
+
+  cache.bind(repo);
+  CHECK(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+  REQUIRE(cache.get()->files.size() == 1);
+  CHECK(cache.get()->files[0].path == "b.txt");
+}
+
+TEST_CASE("cache C13 dirty set during a fetch survives the install") {
+  const auto root = make_repo("otter_git_cache_dirty_flight");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  cache.mark_dirty(); // while the first job is still in flight
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+  // The install must not swallow the dirt: one more fetch is due.
+  CHECK(cache.ensure_fresh());
+  CHECK(cache.submissions() == 2);
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+}
+
+TEST_CASE("cache C14 a failed fetch recovers once the repository is fixed") {
+  const auto root = make_repo("otter_git_cache_recovery");
+  write_file(root / "a.txt", "hello");
+
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return cache.get().has_value(); }));
+
+  write_file(root / ".git" / "index", "not an index");
+  cache.mark_dirty();
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+  REQUIRE(cache.get().has_value()); // failure kept the old snapshot
+
+  // Repair the index (drop the corrupt file and let `git add` rebuild it)
+  // and pull again.
+  std::error_code removed_ec;
+  std::filesystem::remove(root / ".git" / "index", removed_ec);
+  REQUIRE(otter::git::run(root, {"add", "a.txt"}, otter::git::k_local_timeout)
+              .ok());
+  cache.mark_dirty();
+  REQUIRE(cache.ensure_fresh());
+  REQUIRE(poll_cache(cache, [&] { return !cache.in_flight(); }));
+  REQUIRE(cache.get().has_value());
+  CHECK(cache.get()->files[0].index == otter::git::Change::added);
+  CHECK(cache.submissions() == 3);
+}
+
+TEST_CASE("cache C15 a shut-down client does not wedge the cache") {
+  const auto root = make_repo("otter_git_cache_shutdown");
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  cache.bind(root);
+  client.shutdown();
+
+  // request_status after shutdown submits nothing.
+  CHECK_FALSE(client.request_status(root).slot);
+  // A job the executor may have dropped unstarted is forgotten, not awaited.
+  CHECK_FALSE(cache.ensure_fresh());
+  CHECK_FALSE(cache.poll());
+  CHECK_FALSE(cache.in_flight());
+}
+
+TEST_CASE("cache C16 an unbound cache does no work") {
+  otter::git::Client client;
+  otter::git::State_cache cache(client);
+  CHECK_FALSE(cache.ensure_fresh());
+  CHECK(cache.submissions() == 0);
+  CHECK_FALSE(cache.get().has_value());
+  CHECK_FALSE(cache.in_flight());
 }

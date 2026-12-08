@@ -38,10 +38,6 @@ struct Discovery {
   std::string error;
 };
 
-bool is_not_a_repository(const Command_result &result) {
-  return result.err.find("not a git repository") != std::string::npos;
-}
-
 // Runs the two rev-parse queries as one sequence. The always-on git
 // environment (terminal prompt off, optional locks off) is applied by
 // git::run itself.
@@ -176,6 +172,68 @@ void Client::discover(std::filesystem::path workspace_root) {
       Impl::Pending{impl_->last_id, generation, std::move(slot)});
 }
 
+Status_request Client::request_status(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Status_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
+        // Only the slot and the root are captured: the worker never reaches
+        // back into the client or the cache that owns the policy.
+        {
+          // A rebind may cancel this job before the lane starts it; skip the
+          // git process entirely and settle the slot so the owner can reap.
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+        const Command_result result =
+            run(root,
+                {"status", "--porcelain=v2", "-z", "--branch", "-unormal"},
+                k_status_timeout, stop);
+
+        const bool cancelled = stop.stop_requested() || result.cancelled;
+        bool no_repo = false;
+        bool failed = false;
+        std::string error;
+        std::optional<Repo_status> status;
+        if (!cancelled) {
+          if (result.output_truncated) {
+            // A prefix cut mid-record would parse as a smaller, silently
+            // wrong repository state; keep the last good snapshot instead.
+            failed = true;
+            error = "git status output truncated";
+          } else if (!result.ok() && !result.spawn_failed && !result.timed_out &&
+                     result.exit_code == 128 && is_not_a_repository(result)) {
+            no_repo = true;
+          } else if (!result.ok()) {
+            failed = true;
+            error = result.err.empty() ? "git status failed" : result.err;
+          } else {
+            Status_result parsed = parse_status(result.out);
+            if (!parsed.ok()) {
+              failed = true;
+              error = parsed.error;
+            } else {
+              status = std::move(parsed.status);
+            }
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->status = std::move(status);
+        slot->done = true;
+      });
+  return Status_request{id, std::move(slot)};
+}
+
 bool Client::poll() {
   bool installed = false;
   std::vector<Impl::Pending> still_pending;
@@ -234,5 +292,7 @@ void Client::shutdown() {
 }
 
 std::uint64_t Client::generation() const { return impl_->generation; }
+
+bool Client::shutting_down() const { return impl_->shutting_down; }
 
 } // namespace otter::git

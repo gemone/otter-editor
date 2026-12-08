@@ -37,6 +37,9 @@ const bool g_dummy_env = [] {
   otter::test::set_env_var("SDL_VIDEODRIVER", "dummy");
   otter::test::set_env_var("SDL_AUDIODRIVER", "dummy");
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
+  // No git lanes or discovery processes: these cases construct Apps to test
+  // config, not repository state.
+  otter::test::set_env_var("OTTER_NO_GIT", "1");
   // The session knob stays ON (two cases assert the session file), but its
   // writes land in a private config dir: this suite used to restore and
   // save the DEVELOPER's real workspace session, which is how a test

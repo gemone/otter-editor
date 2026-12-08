@@ -100,6 +100,11 @@ namespace otter::terminal {
 class Terminal_view;
 } // namespace otter::terminal
 
+namespace otter::git {
+class Client;
+class State_cache;
+} // namespace otter::git
+
 namespace otter::platform {
 class Mapped_file;
 }
@@ -427,6 +432,21 @@ public:
   void note_save_for_watch(const std::string &path, std::uint64_t now_ms);
   // The session's path ("" after the open file was deleted on disk).
   const std::string &session_path() const { return tab().session.path(); }
+
+  // -- git status wiring (phase 18, V1a) ----------------------------------
+  // The client/cache pair is null under OTTER_NO_GIT (the headless suites)
+  // and non-null otherwise. Tests read the kernel state through these; V1b's
+  // status bar and tree marks consume the same snapshots.
+  git::Client *git_client() { return git_client_.get(); }
+  const git::Client *git_client() const { return git_client_.get(); }
+  git::State_cache *git_cache() { return git_cache_.get(); }
+  const git::State_cache *git_cache() const { return git_cache_.get(); }
+  // Completed discoveries observed by the service seam (test seam: settles
+  // the "did the constructor path reach install" question without sleeps).
+  std::uint64_t git_install_count() const { return git_install_count_; }
+  // V1a has no UI consumer yet, so status is pull-gated: a test (or V1b)
+  // raises the latch and the service seam starts submitting ensure_fresh.
+  void probe_git_status(bool on = true) { git_status_consumer_ = on; }
 
   // Text state (status display and tests read through these).
   document::Document &document() { return tab().doc; }
@@ -1470,6 +1490,30 @@ private:
   // refreshes): the root changed, so the watched set described the old
   // tree.
   void clear_tree_watches();
+
+  // -- git wiring helpers (app_git.cpp) ------------------------------------
+  // Called at the END of set_workspace (after the tree watches dropped): a
+  // no-op under OTTER_NO_GIT; otherwise submits a discovery for the new root
+  // and drops the previous repository binding immediately so the stale
+  // snapshot never paints during the switch.
+  void git_bind_workspace();
+  // Installs a settled discovery into the cache (and its .git watches) when
+  // the repository root changed. True iff it re-bound.
+  bool git_apply_repo();
+  // True when somebody consumes status right now: no consumer, no git
+  // process.
+  bool git_status_wanted() const;
+  // Lazy-create/reuse the watcher backend (document, tree and git watches
+  // share one backend).
+  file::File_watcher *ensure_watcher();
+  // The repository's common git dir: a linked worktree's git dir names it in
+  // `commondir`; otherwise the git dir itself. Empty outside a repository.
+  std::filesystem::path git_common_dir() const;
+  // Drop and re-register the invalidation targets: `.git/index`, `HEAD`, and
+  // the `refs/heads` / `refs/remotes` directories under the common dir.
+  void git_sync_watches();
+  // Unregister every git watch and forget the record.
+  void git_clear_watches();
   // What a disk change means for the ACTIVE buffer, shared by the live
   // event and the switch-in replay: a deletion, or a change under a dirty
   // buffer, only announces itself (true: the UI changed); a clean buffer
@@ -1690,6 +1734,22 @@ private:
   // open tab's file (one registration each); pending_watch_ is the
   // App-owned trailing debounce (path key -> last event + due time).
   std::unique_ptr<file::File_watcher> watcher_;
+
+  // Git status wiring (phase 18, V1a). The client is declared BEFORE the
+  // cache: the cache holds a non-owning Client reference and a worker may
+  // still be finishing when the cache is destroyed, so the client's
+  // executor must outlive it (~App resets the cache first).
+  std::unique_ptr<git::Client> git_client_;
+  std::unique_ptr<git::State_cache> git_cache_;
+  // Registration record for the repository's invalidation targets
+  // (.git/index, HEAD, refs/heads, refs/remotes); the watcher backend owns
+  // the actual registrations.
+  std::set<std::string> git_watched_;
+  // No snapshot consumer exists in V1a (status bar/tree marks are V1b), so
+  // the default session submits no git status at all.
+  bool git_status_consumer_ = false;
+  // Settled discoveries the service seam installed.
+  std::uint64_t git_install_count_ = 0;
 
   std::map<std::string, detail::Pending_watch_event> pending_watch_;
 

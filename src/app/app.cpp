@@ -5,6 +5,8 @@
 #include "editor/wrap.h"
 #include "file/file.h"
 #include "file/operations.h"
+#include "git/cache.h"
+#include "git/client.h"
 #include "history/blake3.h"
 #include "history/linear_history.h"
 #include "history/paths.h"
@@ -209,6 +211,18 @@ App::App() {  // The tree classifies each listing through the metadata cache: on
   // OTTER_NO_SESSION="" stays enabled.
   const auto no_session = platform::env_var("OTTER_NO_SESSION");
   session_enabled_ = !no_session || no_session->empty();
+
+  // The git kernel is optional and, like the session gate, reads the
+  // environment ONCE: the headless suites run with OTTER_NO_GIT=1 so no App
+  // construction queues rev-parse subprocesses. The client is constructed
+  // BEFORE the cache (the cache holds it by reference) and both before the
+  // startup workspace, so the constructor's set_workspace can submit the
+  // first discovery.
+  const auto no_git = platform::env_var("OTTER_NO_GIT");
+  if (!no_git || no_git->empty()) {
+    git_client_ = std::make_unique<git::Client>();
+    git_cache_ = std::make_unique<git::State_cache>(*git_client_);
+  }
 
   // The startup workspace: OTTER_WORKSPACE (the workspace-root env the
   // launcher contract reserves) first, then OTTER_ROOT (tests and
@@ -467,6 +481,14 @@ void App::acquire_workspace_lock() {
 }
 
 App::~App() {
+  // Stop the git kernel FIRST: its executor joins the lane workers, and the
+  // cache holds a non-owning client reference, so the cache goes before the
+  // client. A worker only touches its own slot, but a join before unrelated
+  // member teardown keeps shutdown deterministic.
+  if (git_client_)
+    git_client_->shutdown();
+  git_cache_.reset();
+  git_client_.reset();
   // Stop the shell BEFORE any other member teardown: librio's IO thread may
   // still call the wake trampoline, and SDL is already gone by the time the
   // panel registry (which owns the view) is destroyed.
@@ -1687,6 +1709,21 @@ bool App::service_timers() {
     }
     if (watch_events_due(watch_now))
       dirty = true;
+  }
+  // Git status: install a settled discovery, then keep the snapshot fresh
+  // only while something consumes it. V1a has no UI consumer, so the latch
+  // stays down and the frame runs no git process; nothing here dirties the
+  // frame because nothing paints.
+  if (git_client_) {
+    if (git_client_->poll()) {
+      ++git_install_count_;
+      static_cast<void>(git_apply_repo());
+    }
+    if (git_cache_) {
+      static_cast<void>(git_cache_->poll());
+      if (git_status_wanted())
+        static_cast<void>(git_cache_->ensure_fresh());
+    }
   }
   // A latched external change on the ACTIVE tab resolves as soon as nothing
   // works on its editor (its own save, an edit job): the switch-in, or the

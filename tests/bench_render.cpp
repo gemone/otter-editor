@@ -42,6 +42,8 @@ int main(int argc, char **argv) {
     set_env("SDL_VIDEODRIVER", "dummy");
   set_env("OTTER_NO_SESSION", "1");
   set_env("OTTER_NO_CONFIG", "1");
+  // A benchmark run must not spawn a discovery subprocess mid-measurement.
+  set_env("OTTER_NO_GIT", "1");
   set_env("OTTER_RENDER_STATS", "1");
 
   // Modes: default = wheel scroll; `edit <path>` = typing burst at a fast

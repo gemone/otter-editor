@@ -43,6 +43,8 @@ const bool g_test_env = [] {
   otter::test::set_env_var(
       "OTTER_DATA_DIR",
       otter::test::fresh_temp_dir("otter_script_test_data").c_str());
+  // App-based cases need no git lanes or discovery processes.
+  otter::test::set_env_var("OTTER_NO_GIT", "1");
   return true;
 }();
 

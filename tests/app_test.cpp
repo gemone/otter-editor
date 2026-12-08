@@ -18,6 +18,9 @@
 #include "document_helpers.h"
 #include "env_helper.h"
 #include "file/file.h"
+#include "git/cache.h"
+#include "git/client.h"
+#include "git/command.h"
 #include "history/paths.h"
 #include "history/transaction.h"
 #include "key/key.h"
@@ -10478,4 +10481,241 @@ TEST_CASE("a held workspace lock makes the instance read-only") {
   CHECK(app.read_only());
   // Read-only touches no shared stores: the session write is refused.
   CHECK_FALSE(app.save_session());
+}
+
+// -- git status wiring (phase 18, V1a) --------------------------------------
+// Real repositories in the system temp dir; discovery and status run on the
+// client's own lane, so the cases pump the service seam until the cache
+// settles instead of sleeping a fixed span.
+
+namespace {
+
+std::filesystem::path make_git_repo(const std::string &name) {
+  const std::filesystem::path root = otter::test::fresh_temp_dir(name);
+  std::filesystem::create_directories(root);
+  REQUIRE(otter::git::run(root, {"init", "-q"}, otter::git::k_local_timeout)
+              .ok());
+  return root;
+}
+
+// One service tick per 5 ms until `pred` holds or the budget runs out. The
+// client's worker threads settle discovery/status on real processes, so the
+// predicate, not a frame count, is the contract.
+template <typename Pred>
+void pump_service_until(
+    App &app, Pred pred,
+    std::chrono::milliseconds budget = std::chrono::seconds(10)) {
+  const auto deadline = std::chrono::steady_clock::now() + budget;
+  while (!pred()) {
+    REQUIRE_MESSAGE(std::chrono::steady_clock::now() < deadline,
+                    "service pump timed out");
+    app.service_frame_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+bool cache_bound_to(const App &app, const std::filesystem::path &root) {
+  if (!app.git_cache()->root())
+    return false;
+  std::error_code ec;
+  // Both sides canonicalized: git may report a differently-cased or 8.3
+  // spelling on Windows.
+  const auto bound = std::filesystem::weakly_canonical(*app.git_cache()->root(), ec);
+  if (ec)
+    return false;
+  return bound == std::filesystem::weakly_canonical(root, ec) && !ec;
+}
+
+} // namespace
+
+TEST_CASE("git: a repository workspace installs and serves a snapshot") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_repo");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  REQUIRE(app.git_client() != nullptr);
+  REQUIRE(app.git_cache() != nullptr);
+  CHECK(app.git_install_count() == 0); // discovery is still queued
+
+  pump_service_until(app, [&] { return cache_bound_to(app, root); });
+  CHECK(app.git_install_count() >= 1);
+  CHECK(app.git_cache()->root().has_value());
+
+  // No UI consumer yet: without the probe latch the cache never submits.
+  CHECK(app.git_cache()->submissions() == 0);
+  app.probe_git_status();
+  pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
+  CHECK(app.git_cache()->submissions() >= 1);
+}
+
+TEST_CASE("git: a non-repository workspace installs nothing and never polls") {
+  REQUIRE(g_dummy_env);
+  const auto dir = otter::test::fresh_temp_dir("otter_app_git_nonrepo");
+  std::filesystem::create_directories(dir);
+  REQUIRE_FALSE(
+      otter::git::run(dir, {"rev-parse", "--show-toplevel"},
+                      otter::git::k_local_timeout)
+          .ok());
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", dir.c_str());
+
+  App app;
+  REQUIRE(app.git_client() != nullptr);
+  pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+  CHECK_FALSE(app.git_client()->repo().has_value());
+  CHECK_FALSE(app.git_cache()->root().has_value());
+
+  app.probe_git_status();
+  for (int i = 0; i < 10; ++i) {
+    app.service_frame_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(app.git_cache()->submissions() == 0);
+}
+
+TEST_CASE("git: a .git index event marks the snapshot dirty") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_event");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  pump_service_until(app, [&] { return cache_bound_to(app, root); });
+  app.probe_git_status();
+  pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
+  REQUIRE(app.watcher() != nullptr);
+  const std::filesystem::path git_dir = app.git_client()->repo()->git_dir;
+  REQUIRE(app.watcher()->watching(git_dir / "index"));
+
+  const std::uint64_t before = app.git_cache()->submissions();
+  app.handle_watch_event({otter::file::Watch_kind::modified,
+                          git_dir / "index"},
+                         otter::history::now_ms());
+  app.service_frame_for_test();
+  CHECK(app.git_cache()->submissions() == before + 1);
+}
+
+TEST_CASE("git: switching workspaces moves the .git watch registrations") {
+  REQUIRE(g_dummy_env);
+  const auto first = make_git_repo("otter_app_git_lifecycle_a");
+  const auto second = make_git_repo("otter_app_git_lifecycle_b");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", first.string().c_str());
+
+  App app;
+  pump_service_until(app, [&] { return cache_bound_to(app, first); });
+  REQUIRE(app.watcher() != nullptr);
+  const std::filesystem::path first_git_dir =
+      app.git_client()->repo()->git_dir;
+  CHECK(app.watcher()->watching(first_git_dir / "index"));
+  CHECK(app.watcher()->watching(first_git_dir / "HEAD"));
+  CHECK(app.watcher()->watching(first_git_dir / "refs" / "heads"));
+
+  REQUIRE(app.set_workspace(second));
+  // The bind drops the old registrations synchronously; the new repository
+  // installs on a later service tick.
+  CHECK_FALSE(app.watcher()->watching(first_git_dir / "index"));
+  CHECK_FALSE(app.watcher()->watching(first_git_dir / "HEAD"));
+  CHECK_FALSE(app.watcher()->watching(first_git_dir / "refs" / "heads"));
+
+  pump_service_until(app, [&] { return cache_bound_to(app, second); });
+  const std::filesystem::path second_git_dir =
+      app.git_client()->repo()->git_dir;
+  CHECK(app.watcher()->watching(second_git_dir / "index"));
+  CHECK(app.watcher()->watching(second_git_dir / "HEAD"));
+  CHECK(app.watcher()->watching(second_git_dir / "refs" / "heads"));
+}
+
+TEST_CASE("git: OTTER_NO_GIT leaves the app without a client or cache") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_disabled");
+  const Scoped_env_var no_git("OTTER_NO_GIT", "1");
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  CHECK(app.git_client() == nullptr);
+  CHECK(app.git_cache() == nullptr);
+  CHECK(app.git_install_count() == 0);
+  // Workspace switching (and everything else) keeps working without git.
+  CHECK(app.set_workspace(root));
+}
+
+TEST_CASE("git: a read-only instance still installs status snapshots") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_readonly");
+  const Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  // Another instance's writer lock, at the exact path the App derives.
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  App app;
+  REQUIRE(app.read_only());
+  // Git reads (discovery and status) are allowed on a read-only instance.
+  pump_service_until(app, [&] { return cache_bound_to(app, root); });
+  app.probe_git_status();
+  pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
+}
+
+TEST_CASE("git: nested ref directories are watched") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_nested_refs");
+  REQUIRE(otter::git::run(root,
+                          {"-c", "user.email=otter@test", "-c",
+                           "user.name=otter", "commit", "--allow-empty", "-m",
+                           "seed"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"branch", "feature/x"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+  App app;
+  pump_service_until(app, [&] { return cache_bound_to(app, root); });
+  REQUIRE(app.watcher() != nullptr);
+  // refs/heads/feature is a DIRECTORY holding the branch file x: watch_dir
+  // on the refs root alone would never see x change.
+  CHECK(app.watcher()->watching(root / ".git" / "refs" / "heads"));
+  CHECK(app.watcher()->watching(root / ".git" / "refs" / "heads" / "feature"));
+}
+
+TEST_CASE("git: a linked worktree watches the common refs directory") {
+  REQUIRE(g_dummy_env);
+  const auto main_repo = make_git_repo("otter_app_git_wt_main");
+  REQUIRE(otter::git::run(main_repo,
+                          {"-c", "user.email=otter@test", "-c",
+                           "user.name=otter", "commit", "--allow-empty", "-m",
+                           "seed"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::filesystem::path worktree =
+      otter::test::fresh_temp_dir("otter_app_git_wt_link");
+  std::filesystem::create_directories(worktree.parent_path());
+  std::error_code ec;
+  std::filesystem::remove_all(worktree, ec); // worktree add wants it absent
+  REQUIRE(otter::git::run(main_repo, {"worktree", "add", worktree.string(),
+                                      "HEAD"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", worktree.string().c_str());
+  App app;
+  pump_service_until(app, [&] { return cache_bound_to(app, worktree); });
+  REQUIRE(app.watcher() != nullptr);
+  // Branch refs live in the MAIN repository's common dir, not in
+  // .git/worktrees/<name>.
+  CHECK(app.watcher()->watching(main_repo / ".git" / "refs" / "heads"));
+  CHECK_FALSE(app.watcher()->watching(worktree / ".git" / "refs" / "heads"));
 }

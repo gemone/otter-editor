@@ -5,6 +5,7 @@
 #include "editor/wrap.h"
 #include "file/file.h"
 #include "file/operations.h"
+#include "git/cache.h"
 #include "history/blake3.h"
 #include "history/linear_history.h"
 #include "history/paths.h"
@@ -149,6 +150,32 @@ void App::handle_watch_event(const file::Watch_event &event,
         detail::Tree_pending_refresh &pending = tree_pending_[parent];
         pending.due_ms = now_ms + kWatchDebounceMs;
       }
+    }
+  }
+  // Git invalidation: an event for a watched repository file (index/HEAD)
+  // or for an entry inside a watched refs directory marks the snapshot
+  // dirty. This route does not return here: the same path can be an open
+  // document too, and the event must reach that policy as well.
+  const std::string parent = watch_key(event.path.parent_path());
+  if (git_cache_ && git_cache_->root() &&
+      (((!key.empty()) && git_watched_.contains(key)) ||
+       (!parent.empty() && git_watched_.contains(parent)))) {
+    git_cache_->mark_dirty();
+    // A new nested ref directory (refs/heads/feature) arrives as a child
+    // event of a refs root; re-register so the new directory's files are
+    // event-fresh too. The handler runs on poll()'s returned copy, so
+    // mutating the registration set here is safe.
+    const std::filesystem::path common = git_common_dir();
+    if (!common.empty()) {
+      const std::string refs = watch_key(common / "refs");
+      const std::string heads = watch_key(common / "refs" / "heads");
+      const std::string remotes = watch_key(common / "refs" / "remotes");
+      const auto names_root = [&](const std::string &name) {
+        return !name.empty() &&
+               (name == refs || name == heads || name == remotes);
+      };
+      if (names_root(key) || names_root(parent))
+        git_sync_watches();
     }
   }
   // Every open tab's file is watched in this detail; an event for a path
@@ -1343,6 +1370,9 @@ bool App::set_workspace(const std::filesystem::path &dir) {
   // A workspace change moves the session file's identity (the hash key),
   // so the change is a session change too.
   note_session_change();
+  // Git discovery runs last: the workspace root is settled and the previous
+  // repository binding (and its .git watches) must not survive the switch.
+  git_bind_workspace();
   return true;
 }
 

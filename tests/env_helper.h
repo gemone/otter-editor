@@ -129,6 +129,11 @@ inline bool headless_app_env(const char *data_dir_name) {
   // the developer's real config dir, and a pre-existing session file must
   // not reshape a suite's expected tab list. session_test opts out.
   set_env_var("OTTER_NO_SESSION", "1");
+  // The git kernel is off in the headless env: every App construction would
+  // otherwise queue a rev-parse discovery, so ~300 app-level cases would
+  // spawn subprocesses and threads they never assert on. The git wiring
+  // cases opt out per case.
+  set_env_var("OTTER_NO_GIT", "1");
   // The startup dashboard is off in tests: suites pin layouts, focus and
   // editor geometry against the default startup tree. The dashboard suite
   // opts out of this opt-out.

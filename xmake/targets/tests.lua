@@ -100,6 +100,9 @@ otter_test("watcher", "file")
 -- compiles into the process target (see platform.lua).
 otter_test("platform", {"platform", "process"})
 ship_assets(target("test_platform"), false, true)
+-- Platform I/O: file metadata (single and batched) and, as it lands, the
+-- file/lock/cache/executor layer from the Windows I/O document.
+otter_test("platform_io", {"platform"})
 otter_test("command", "command")
 otter_test("key", "key")
 otter_test("alias", "key")

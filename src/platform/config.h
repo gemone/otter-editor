@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -35,6 +37,19 @@ struct Error {
 };
 
 template <class T> using Result = std::expected<T, Error>;
+
+// Hard limits for the I/O layer (the Windows I/O document's step 9). A
+// limit is a backstop, never a tuning knob: exceeding one degrades
+// gracefully (LRU evict, truncate, clamp) instead of growing without bound.
+namespace limits {
+
+inline constexpr std::size_t k_file_stat_cache_max_entries = 100'000;
+inline constexpr std::chrono::milliseconds k_file_stat_cache_ttl{5'000};
+inline constexpr std::size_t k_io_executor_threads = 4;
+inline constexpr int k_atomic_rename_max_retries = 5;
+inline constexpr std::chrono::milliseconds k_atomic_rename_initial_retry{10};
+
+} // namespace limits
 
 inline std::string message(const Error &error) {
   const char *what = "cannot create directory: ";

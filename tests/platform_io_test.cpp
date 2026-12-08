@@ -7,15 +7,18 @@
 #include "platform/file.h"
 #include "platform/file_lock.h"
 #include "platform/file_stat.h"
+#include "platform/file_stat_cache.h"
 #include "platform/path.h"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -343,3 +346,117 @@ TEST_CASE("long_path maps a UNC path to the UNC prefix form") {
         L"\\\\?\\UNC\\server\\share\\file.txt");
 }
 #endif
+
+TEST_CASE("the stat cache serves a second read without touching the disk") {
+  const std::filesystem::path dir = make_dir("otter_cache_hit");
+  const std::filesystem::path path = dir / "notes.txt";
+  write_file(path, "aaaa");
+
+  otter::platform::File_stat_cache cache;
+  const auto first = cache.get(path);
+  REQUIRE(first.has_value());
+  CHECK(first->size == 4);
+  CHECK(cache.miss_count() == 1);
+
+  write_file(path, "bbbbbb"); // the file changed behind the cache's back
+  const auto second = cache.get(path);
+  REQUIRE(second.has_value());
+  CHECK(second->size == 4); // still the cached value
+  CHECK(cache.hit_count() == 1);
+
+  cache.invalidate(path);
+  const auto third = cache.get(path);
+  REQUIRE(third.has_value());
+  CHECK(third->size == 6);
+}
+
+TEST_CASE("the stat cache's TTL expires a stale entry") {
+  const std::filesystem::path dir = make_dir("otter_cache_ttl");
+  const std::filesystem::path path = dir / "notes.txt";
+  write_file(path, "a");
+
+  otter::platform::File_stat_cache cache(100, std::chrono::milliseconds(20));
+  REQUIRE(cache.get(path).has_value());
+  write_file(path, "ab");
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  const auto fresh = cache.get(path);
+  REQUIRE(fresh.has_value());
+  CHECK(fresh->size == 2);
+}
+
+TEST_CASE("the batch query stats only the misses") {
+  const std::filesystem::path dir = make_dir("otter_cache_batch");
+  const std::filesystem::path first = dir / "a.txt";
+  const std::filesystem::path second = dir / "b.txt";
+  write_file(first, "1");
+  write_file(second, "22");
+
+  otter::platform::File_stat_cache cache;
+  const std::vector<std::filesystem::path> paths{first, second};
+  const std::span<const std::filesystem::path> span(paths);
+  const auto cold = cache.get_batch(span);
+  REQUIRE(cold.size() == 2);
+  CHECK(cold.at(first.string()).size == 1);
+  CHECK(cold.at(second.string()).size == 2);
+  CHECK(cache.miss_count() == 2);
+  CHECK(cache.hit_count() == 0);
+
+  const auto warm = cache.get_batch(span);
+  REQUIRE(warm.size() == 2);
+  CHECK(cache.hit_count() == 2);
+  CHECK(cache.miss_count() == 2); // no new disk query
+}
+
+TEST_CASE("invalidate_dir drops only that directory's children") {
+  const std::filesystem::path first_dir = make_dir("otter_cache_dir_a");
+  const std::filesystem::path second_dir = make_dir("otter_cache_dir_b");
+  const std::filesystem::path first = first_dir / "a.txt";
+  const std::filesystem::path second = second_dir / "b.txt";
+  write_file(first, "1");
+  write_file(second, "2");
+
+  otter::platform::File_stat_cache cache;
+  REQUIRE(cache.get(first).has_value());
+  REQUIRE(cache.get(second).has_value());
+  REQUIRE(cache.entry_count() == 2);
+
+  cache.invalidate_dir(first_dir);
+  CHECK(cache.entry_count() == 1);
+  REQUIRE(cache.get(second).has_value());
+  CHECK(cache.hit_count() == 1); // still cached
+  REQUIRE(cache.get(first).has_value());
+  CHECK(cache.miss_count() == 3); // re-stat'ed after the invalidation
+}
+
+TEST_CASE("invalidate_prefix drops every key beneath it") {
+  const std::filesystem::path dir = make_dir("otter_cache_prefix");
+  write_file(dir / "a.txt", "1");
+  write_file(dir / "ab.txt", "2");
+  otter::platform::File_stat_cache cache;
+  REQUIRE(cache.get(dir / "a.txt").has_value());
+  REQUIRE(cache.get(dir / "ab.txt").has_value());
+  REQUIRE(cache.entry_count() == 2);
+  cache.invalidate_prefix(dir / "a");
+  CHECK(cache.entry_count() == 0);
+}
+
+TEST_CASE("the LRU bound evicts the oldest entry") {
+  const std::filesystem::path dir = make_dir("otter_cache_lru");
+  const std::filesystem::path first = dir / "first.txt";
+  const std::filesystem::path second = dir / "second.txt";
+  const std::filesystem::path third = dir / "third.txt";
+  write_file(first, "1");
+  write_file(second, "2");
+  write_file(third, "3");
+
+  otter::platform::File_stat_cache cache(2);
+  REQUIRE(cache.get(first).has_value());
+  REQUIRE(cache.get(second).has_value());
+  REQUIRE(cache.get(third).has_value());
+  CHECK(cache.entry_count() == 2); // first was evicted
+
+  write_file(first, "changed-size");
+  const auto reloaded = cache.get(first);
+  REQUIRE(reloaded.has_value());
+  CHECK(reloaded->size == 12); // a fresh stat, not the evicted entry
+}

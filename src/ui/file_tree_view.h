@@ -68,6 +68,12 @@ public:
   using Filetree_decorate =
       std::function<std::optional<std::string>(const Filetree_row &)>;
 
+  // One row's status mark (0 = none): 'U', 'M', 'A', 'D', 'R', 'C', 'T' or
+  // '?'. The App's git provider resolves the exact path, so the view stays
+  // script- and git-agnostic; `is_dir` lets a provider colour a directory
+  // row from its aggregate mark. A null lookup disables the mark column.
+  using Mark_lookup = std::function<char(const std::filesystem::path &, bool)>;
+
   explicit File_tree_view(file::Tree &tree);
 
   Widget_kind kind() const override { return Widget_kind::filetree; }
@@ -127,6 +133,10 @@ public:
   void set_decorate(Filetree_decorate decorate) {
     decorate_ = std::move(decorate);
   }
+  // The git status marks: installed by the App once a snapshot yields a
+  // non-empty table, cleared when it empties. The callback is read per drawn
+  // row only, so a live map needs no re-install on every content change.
+  void set_marks(Mark_lookup marks) { marks_ = std::move(marks); }
 
   // Observable state (tests; the Lua binding).
   std::size_t first_row() const { return first_row_; }
@@ -195,6 +205,7 @@ private:
   Filetree_ask_begin ask_begin_;
   Filetree_ask_end ask_end_;
   Filetree_decorate decorate_;
+  Mark_lookup marks_;
   std::size_t first_row_ = 0;
   // Full rows the last geometry/render pass actually drew. A click in the
   // partial strip below them must not resolve to an undrawn row.

@@ -274,6 +274,9 @@ public:
   // loop's own call site is quit-gated, so a test that queues a deferred
   // jump and then quits would never drain it).
   void service_frame_for_test() { static_cast<void>(service_timers()); }
+  // Same seam with the redraw signal exposed: the git display tests assert
+  // that the tick which installs a new snapshot returns dirty.
+  bool service_timers_for_test() { return service_timers(); }
 
   // Open-or-switch: a file already open in a tab switches to it; otherwise
   // the file opens in a NEW tab (an untitled, clean active tab is a
@@ -433,10 +436,10 @@ public:
   // The session's path ("" after the open file was deleted on disk).
   const std::string &session_path() const { return tab().session.path(); }
 
-  // -- git status wiring (phase 18, V1a) ----------------------------------
+  // -- git status wiring (phase 18) ---------------------------------------
   // The client/cache pair is null under OTTER_NO_GIT (the headless suites)
-  // and non-null otherwise. Tests read the kernel state through these; V1b's
-  // status bar and tree marks consume the same snapshots.
+  // and non-null otherwise. Tests read the kernel state through these; the
+  // status bar and tree marks read the derived state below.
   git::Client *git_client() { return git_client_.get(); }
   const git::Client *git_client() const { return git_client_.get(); }
   git::State_cache *git_cache() { return git_cache_.get(); }
@@ -444,9 +447,19 @@ public:
   // Completed discoveries observed by the service seam (test seam: settles
   // the "did the constructor path reach install" question without sleeps).
   std::uint64_t git_install_count() const { return git_install_count_; }
-  // V1a has no UI consumer yet, so status is pull-gated: a test (or V1b)
-  // raises the latch and the service seam starts submitting ensure_fresh.
-  void probe_git_status(bool on = true) { git_status_consumer_ = on; }
+
+  // -- git status presentation (phase 18, V1b) -----------------------------
+  // The status bar's branch label and the tree's mark table, both derived
+  // from the cache snapshot on the service tick. `git_display_updates`
+  // counts the ticks that actually changed them (the redraw signal).
+  const std::string &git_branch_text() const { return git_branch_text_; }
+  // The mark for a tree node path (0 = none). The row's own normalized path
+  // hits the map directly; a differing spelling takes the lexical fallback.
+  char git_mark_at(const std::filesystem::path &path) const;
+  std::uint64_t git_display_updates() const { return git_display_updates_; }
+  // The branch text the last drawn frame painted (empty = the segment was
+  // hidden or fitted away). Tests assert the segment without pixel access.
+  const std::string &drawn_git_branch() const { return drawn_git_branch_; }
 
   // Text state (status display and tests read through these).
   document::Document &document() { return tab().doc; }
@@ -1500,9 +1513,19 @@ private:
   // Installs a settled discovery into the cache (and its .git watches) when
   // the repository root changed. True iff it re-bound.
   bool git_apply_repo();
-  // True when somebody consumes status right now: no consumer, no git
-  // process.
+  // True when status is consumed right now: a bound repository outside the
+  // startup dashboard. Both the status bar and the tree marks read it.
   bool git_status_wanted() const;
+  // Re-derive the branch label and the mark table from the installed
+  // snapshot. Cheap early-out until something invalidated the display
+  // (a rebind, an install, a workspace/tree-root move). True iff the
+  // derived state changed and a redraw is due.
+  bool git_update_display();
+  // Install (active) or drop (inactive) the mark lookup on every live file
+  // tree panel: called when the active state flips and by the panel
+  // installer so a later panel inherits the provider.
+  void git_sync_marks_provider();
+  void git_apply_marks(ui::File_tree_view &view);
   // Lazy-create/reuse the watcher backend (document, tree and git watches
   // share one backend).
   file::File_watcher *ensure_watcher();
@@ -1735,7 +1758,7 @@ private:
   // App-owned trailing debounce (path key -> last event + due time).
   std::unique_ptr<file::File_watcher> watcher_;
 
-  // Git status wiring (phase 18, V1a). The client is declared BEFORE the
+  // Git status wiring (phase 18). The client is declared BEFORE the
   // cache: the cache holds a non-owning Client reference and a worker may
   // still be finishing when the cache is destroyed, so the client's
   // executor must outlive it (~App resets the cache first).
@@ -1745,11 +1768,20 @@ private:
   // (.git/index, HEAD, refs/heads, refs/remotes); the watcher backend owns
   // the actual registrations.
   std::set<std::string> git_watched_;
-  // No snapshot consumer exists in V1a (status bar/tree marks are V1b), so
-  // the default session submits no git status at all.
-  bool git_status_consumer_ = false;
   // Settled discoveries the service seam installed.
   std::uint64_t git_install_count_ = 0;
+  // Derived display state (V1b): the status bar label and the tree mark
+  // table. Both are rebuilt only when `git_display_stale_` is set (a rebind,
+  // an install, a workspace/tree-root move); the mark provider reads the map
+  // live, so content changes need no re-install.
+  std::string git_branch_text_;
+  std::map<std::filesystem::path, char> git_marks_;
+  bool git_display_stale_ = true;
+  bool git_marks_active_ = false;
+  std::uint64_t git_display_updates_ = 0;
+  // The cache generation the derived display was built from: a bump (bind or
+  // invalidate) marks the display stale even when no install follows.
+  std::uint64_t git_display_generation_ = 0;
 
   std::map<std::string, detail::Pending_watch_event> pending_watch_;
 
@@ -1809,6 +1841,9 @@ private:
   // built-in segments drew): the fitted slot answer, so tests can assert
   // the ruling-9 fit/truncation without pixel access.
   std::string drawn_statusline_;
+  // The branch segment the last drawn frame painted (empty = hidden, fitted
+  // away, or the Lua slot/dashboard owned the row).
+  std::string drawn_git_branch_;
   // One "history is not durable" notice per session (the journal's
   // write_failed latch stays set once tripped).
   bool history_error_noted_ = false;

@@ -48,6 +48,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #ifndef _WIN32
@@ -10498,6 +10499,33 @@ std::filesystem::path make_git_repo(const std::string &name) {
   return root;
 }
 
+// The branch name is the one the tests assert on, independent of the host's
+// init.defaultBranch.
+void force_branch_main(const std::filesystem::path &root) {
+  REQUIRE(otter::git::run(root, {"symbolic-ref", "HEAD", "refs/heads/main"},
+                          otter::git::k_local_timeout)
+              .ok());
+}
+
+void commit_all(const std::filesystem::path &root, const char *message) {
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root,
+                          {"-c", "user.email=otter@test", "-c",
+                           "user.name=otter", "commit", "-q", "-m", message},
+                          otter::git::k_local_timeout)
+              .ok());
+}
+
+void write_repo_file(const std::filesystem::path &path,
+                     std::string_view content) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  REQUIRE(out.good());
+  out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  REQUIRE(out.good());
+}
+
 // One service tick per 5 ms until `pred` holds or the budget runs out. The
 // client's worker threads settle discovery/status on real processes, so the
 // predicate, not a frame count, is the contract.
@@ -10543,9 +10571,8 @@ TEST_CASE("git: a repository workspace installs and serves a snapshot") {
   CHECK(app.git_install_count() >= 1);
   CHECK(app.git_cache()->root().has_value());
 
-  // No UI consumer yet: without the probe latch the cache never submits.
-  CHECK(app.git_cache()->submissions() == 0);
-  app.probe_git_status();
+  // A bound repository is a real consumer now: the service seam submits the
+  // first status on its own.
   pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
   CHECK(app.git_cache()->submissions() >= 1);
 }
@@ -10567,7 +10594,7 @@ TEST_CASE("git: a non-repository workspace installs nothing and never polls") {
   CHECK_FALSE(app.git_client()->repo().has_value());
   CHECK_FALSE(app.git_cache()->root().has_value());
 
-  app.probe_git_status();
+  // No bound repository: nothing consumes status, so nothing is submitted.
   for (int i = 0; i < 10; ++i) {
     app.service_frame_for_test();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -10583,7 +10610,6 @@ TEST_CASE("git: a .git index event marks the snapshot dirty") {
 
   App app;
   pump_service_until(app, [&] { return cache_bound_to(app, root); });
-  app.probe_git_status();
   pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
   REQUIRE(app.watcher() != nullptr);
   const std::filesystem::path git_dir = app.git_client()->repo()->git_dir;
@@ -10662,7 +10688,6 @@ TEST_CASE("git: a read-only instance still installs status snapshots") {
   REQUIRE(app.read_only());
   // Git reads (discovery and status) are allowed on a read-only instance.
   pump_service_until(app, [&] { return cache_bound_to(app, root); });
-  app.probe_git_status();
   pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
 }
 
@@ -10718,4 +10743,187 @@ TEST_CASE("git: a linked worktree watches the common refs directory") {
   // .git/worktrees/<name>.
   CHECK(app.watcher()->watching(main_repo / ".git" / "refs" / "heads"));
   CHECK_FALSE(app.watcher()->watching(worktree / ".git" / "refs" / "heads"));
+}
+
+TEST_CASE("git: marks follow a re-rooted file tree") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_reroot");
+  std::filesystem::create_directories(root / "src");
+  {
+    std::ofstream out(root / "src" / "a.txt", std::ios::binary);
+    out << "one";
+  }
+  // Tracked then modified: an UNTRACKED subdirectory would collapse to one
+  // "src/" record (-unormal), while a modified tracked file is a file row.
+  REQUIRE(otter::git::run(root, {"add", "src/a.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  {
+    std::ofstream out(root / "src" / "a.txt", std::ios::binary);
+    out << "two";
+  }
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+  App app;
+  pump_service_until(app, [&] { return cache_bound_to(app, root); });
+  // add-then-modify is an AM record: the file letter precedence keeps A.
+  pump_service_until(app,
+                     [&] { return app.git_mark_at(root / "src" / "a.txt") == 'A'; });
+
+  // Re-root the tree at the subdirectory: keys must re-base onto it instead
+  // of joining a workspace-relative path onto the new root (which would key
+  // src/src/a.txt and lose the mark).
+  app.set_file_tree_root(root / "src");
+  pump_service_until(app, [&] {
+    return app.git_mark_at(root / "src" / "a.txt") == 'A';
+  });
+  CHECK(app.git_mark_at(root / "src" / "src" / "a.txt") == 0);
+}
+
+TEST_CASE("git: statusbar segment shows the branch after a frame") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_segment");
+  force_branch_main(root);
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  pump_service_until(app, [&] {
+    return app.git_cache()->get().has_value() &&
+           app.git_branch_text() == "main";
+  });
+  CHECK(app.git_branch_text() == "main");
+
+  // The service tick derives the text; a frame is what paints it.
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  app.pump_frame_for_test();
+  CHECK_FALSE(app.drawn_git_branch().empty());
+  CHECK(app.drawn_git_branch().rfind("main", 0) == 0);
+}
+
+TEST_CASE("git: statusbar segment hides outside a repository") {
+  REQUIRE(g_dummy_env);
+  const auto root = otter::test::fresh_temp_dir("otter_app_git_segment_none");
+  std::filesystem::create_directories(root);
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.c_str());
+
+  App app;
+  pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+  CHECK(app.git_branch_text().empty());
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  app.pump_frame_for_test();
+  CHECK(app.drawn_git_branch().empty());
+}
+
+TEST_CASE("git: tree marks cover a file, an aggregated dir and untracked") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_marks");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "one");
+  write_repo_file(root / "sub" / "b.txt", "two");
+  commit_all(root, "seed");
+  // One worktree modification, one inside a subdirectory (the directory row
+  // aggregates to M) and one untracked directory (-unormal reports "build/").
+  write_repo_file(root / "a.txt", "one changed");
+  write_repo_file(root / "sub" / "b.txt", "two changed");
+  write_repo_file(root / "build" / "out.txt", "artifact");
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+  App app;
+  pump_service_until(app, [&] {
+    return app.git_mark_at(root / "a.txt") == 'M' &&
+           app.git_mark_at(root / "sub") == 'M' &&
+           app.git_mark_at(root / "build") == '?';
+  });
+  CHECK(app.git_mark_at(root / "a.txt") == 'M');
+  CHECK(app.git_mark_at(root / "sub") == 'M');
+  // The untracked directory marks the directory itself, not a file row.
+  CHECK(app.git_mark_at(root / "build") == '?');
+  CHECK(app.git_mark_at(root / "build" / "out.txt") == 0);
+  CHECK(app.git_mark_at(root / "missing.txt") == 0);
+}
+
+TEST_CASE("git: a changed snapshot redraws, an identical one does not") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_redraw");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "one");
+  commit_all(root, "seed");
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+  App app;
+  pump_service_until(app, [&] {
+    return app.git_cache()->get().has_value() &&
+           app.git_branch_text() == "main";
+  });
+  const std::uint64_t first = app.git_display_updates();
+  CHECK(first >= 1);
+
+  // Inside the TTL nothing refetches: the counter must not move.
+  for (int i = 0; i < 3; ++i) {
+    static_cast<void>(app.service_timers_for_test());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(app.git_display_updates() == first);
+
+  // Force one fetch that installs the SAME snapshot: the comparison must
+  // swallow it (no redraw).
+  const auto submissions = app.git_cache()->submissions();
+  app.git_cache()->mark_dirty();
+  pump_service_until(app, [&] {
+    return app.git_cache()->submissions() > submissions &&
+           !app.git_cache()->in_flight();
+  });
+  CHECK(app.git_display_updates() == first);
+
+  // A new untracked file changes the mark table: the installing tick must
+  // report dirty.
+  write_repo_file(root / "new.txt", "fresh");
+  app.git_cache()->mark_dirty();
+  bool redraw = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (app.git_display_updates() == first) {
+    REQUIRE_MESSAGE(std::chrono::steady_clock::now() < deadline,
+                    "redraw pump timed out");
+    redraw = app.service_timers_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(app.git_display_updates() == first + 1);
+  CHECK(redraw);
+}
+
+TEST_CASE("git: a linked worktree names itself in the branch label") {
+  REQUIRE(g_dummy_env);
+  const auto main_repo = make_git_repo("otter_app_git_wt_label_main");
+  REQUIRE(otter::git::run(main_repo,
+                          {"-c", "user.email=otter@test", "-c",
+                           "user.name=otter", "commit", "--allow-empty", "-m",
+                           "seed"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::filesystem::path worktree =
+      otter::test::fresh_temp_dir("otter_app_git_wt_label");
+  std::error_code ec;
+  std::filesystem::remove_all(worktree, ec); // worktree add wants it absent
+  REQUIRE(otter::git::run(main_repo, {"worktree", "add", worktree.string(),
+                                      "HEAD"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", worktree.string().c_str());
+  App app;
+  pump_service_until(app, [&] {
+    return app.git_cache()->get().has_value() &&
+           app.git_branch_text().find(" wt:") != std::string::npos;
+  });
+  const std::string expected = " wt:" + worktree.filename().string();
+  CHECK(app.git_branch_text().find(expected) != std::string::npos);
 }

@@ -1344,6 +1344,9 @@ void App::set_file_tree_root(const std::filesystem::path &path) {
   // set_root clears the selection; the panel re-clamps its scroll offset on
   // its next geometry/render pass, so no stale row index survives the swap.
   file_tree_.set_root(path);
+  // The mark keys are tree-root-relative: a re-rooted tree needs a rebuild
+  // even when the repository and snapshot stayed the same.
+  git_display_stale_ = true;
   // The watched set described the old root: drop it (registrations and any
   // queued refreshes). The reconcile re-adds after the new root's first
   // generation bump.

@@ -2127,6 +2127,10 @@ void App::install_filetree_asks(ui::File_tree_view &view) {
   view.set_ask_end([this] { filetree_asks_end(); });
   view.set_decorate(
       [this](const ui::Filetree_row &row) { return filetree_decorate(row); });
+  // A panel created after the snapshot settled inherits the mark provider
+  // here; the active flip only walks the panels that already exist.
+  if (git_marks_active_)
+    git_apply_marks(view);
 }
 
 App::Editor_pane *App::strip_at(float x, float y) {

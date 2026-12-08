@@ -73,6 +73,46 @@ bool icon_key_is_extension(std::string_view key) {
                           Icon_map::classify(key) != File_category::unknown);
 }
 
+// The status mark colours, resolved once per render pass (the keys are
+// frame-invariant). `status.fg` is the shared fallback: a theme that omits a
+// message/diagnostic key still marks the row legibly.
+struct Mark_palette {
+  render::Color error;
+  render::Color warn;
+  render::Color success;
+  render::Color info;
+  render::Color base;
+};
+
+Mark_palette mark_palette(const render::StyleTable *styles) {
+  const render::Color base = resolve_color(styles, "status.fg", kLineNoCurFg);
+  return Mark_palette{
+      resolve_color(styles, "diag.error", base),
+      resolve_color(styles, "message.warn", base),
+      resolve_color(styles, "message.success", base),
+      resolve_color(styles, "message.info", base),
+      base,
+  };
+}
+
+render::Color mark_color(const Mark_palette &palette, char mark) {
+  switch (mark) {
+  case 'U':
+  case 'D':
+    return palette.error;
+  case 'M':
+    return palette.warn;
+  case 'A':
+    return palette.success;
+  case 'R':
+  case 'C':
+  case 'T':
+    return palette.info;
+  default:
+    return palette.base; // '?' and anything the provider invents
+  }
+}
+
 // The style a glyph-only override inherits: the category's built-in style for
 // an extension key, the current resolution (exact name or category) for a
 // file name. Using the live map means repeated overrides keep accumulating.
@@ -127,6 +167,13 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
   const float cell_width = backend.measure_text("M");
   const float icon_width = 2.0f * cell_width;
   const float gap = cell_width;
+  // A mark occupies one fixed cell after the icon plus the same gap, so the
+  // name column never shifts as marks appear/disappear. No lookup installed
+  // (the common no-git path) keeps the byte-identical [icon][gap][name] row.
+  const bool marks_on = static_cast<bool>(marks_);
+  const float mark_advance = marks_on ? cell_width + gap : 0.0f;
+  const Mark_palette palette = marks_on ? mark_palette(chrome.styles)
+                                        : Mark_palette{};
   const std::size_t last = first_row_ + drawn_rows_;
   const float right = rect.x + rect.w;
   // Passed to text_fit per row; hoisted so the truncation search does not
@@ -181,7 +228,21 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
         indent + glyph_width <= right)
       backend.draw_text(indent, y, icon.glyph,
                         icon_color(chrome.styles, icon.style));
-    const float name_left = indent + icon_width + gap;
+    // Resolve the mark before the filetree.render ask: the ask may replace a
+    // directory's name mid-pass, but the mark column is built-in.
+    const char mark = marks_on ? marks_(node.path, node.is_dir) : 0;
+    if (mark != 0) {
+      const char text[1] = {mark};
+      const std::string_view glyph(text, 1);
+      const float mark_left = indent + icon_width + gap;
+      if (mark_left + measure_text(glyph) <= right)
+        backend.draw_text(mark_left, y, glyph, mark_color(palette, mark));
+    }
+    const float name_left = indent + icon_width + gap + mark_advance;
+    // A directory row with an aggregate mark tints its name too: the icon
+    // alone is easy to miss when the row is many levels deep.
+    const render::Color name_color =
+        node.is_dir && mark != 0 ? mark_color(palette, mark) : name;
     const float available = right - name_left;
     if (available > 0.0f) {
       std::string_view label = node.name;
@@ -210,10 +271,10 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
       const float ellipsis_width = backend.measure_text(ellipsis);
       const auto fitted =
           text_fit::ellipsize(label, available, ellipsis_width, measure_text);
-      backend.draw_text(name_left, y, fitted.prefix, name);
+      backend.draw_text(name_left, y, fitted.prefix, name_color);
       if (fitted.truncated)
         backend.draw_text(name_left + measure_text(fitted.prefix), y, ellipsis,
-                          name);
+                          name_color);
     }
   }
   if (asks)

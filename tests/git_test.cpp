@@ -7,6 +7,7 @@
 #include "git/client.h"
 #include "git/command.h"
 #include "git/executor.h"
+#include "git/presentation.h"
 #include "git/status.h"
 
 #include <atomic>
@@ -1314,4 +1315,231 @@ TEST_CASE("cache C16 an unbound cache does no work") {
   CHECK(cache.submissions() == 0);
   CHECK_FALSE(cache.get().has_value());
   CHECK_FALSE(cache.in_flight());
+}
+
+// -- presentation: status-bar label and tree marks (V1b) -------------------
+
+namespace {
+
+using otter::git::Branch_status;
+using otter::git::build_status_marks;
+using otter::git::format_branch_label;
+using otter::git::Status_marks;
+
+constexpr std::string_view kArrowUp = "\xe2\x86\x91";
+constexpr std::string_view kArrowDown = "\xe2\x86\x93";
+
+otter::git::File_status plain(std::string path, Change index,
+                              Change worktree, bool unmerged = false) {
+  otter::git::File_status file;
+  file.path = std::move(path);
+  file.index = index;
+  file.worktree = worktree;
+  file.unmerged = unmerged;
+  return file;
+}
+
+} // namespace
+
+TEST_CASE("presentation: the branch label matrix") {
+  Branch_status branch;
+  branch.head = "main";
+
+  const std::string up(kArrowUp);
+  const std::string down(kArrowDown);
+
+  CHECK(format_branch_label(branch, "", false, false) == "main");
+
+  branch.ahead = 2;
+  CHECK(format_branch_label(branch, "", false, false) == "main " + up + "2");
+  branch.ahead = 0;
+
+  branch.behind = 1;
+  CHECK(format_branch_label(branch, "", false, false) == "main " + down + "1");
+  branch.behind = 0;
+
+  branch.ahead = 2;
+  branch.behind = 1;
+  CHECK(format_branch_label(branch, "", false, false) ==
+        "main " + up + "2 " + down + "1");
+  branch.ahead = 0;
+  branch.behind = 0;
+
+  branch.detached = true;
+  branch.head.clear();
+  branch.oid = std::string(kOid);
+  CHECK(format_branch_label(branch, "", false, false) == "HEAD@0123456");
+  branch.oid.clear();
+  CHECK(format_branch_label(branch, "", false, false) == "HEAD");
+  branch.detached = false;
+  branch.head = "main";
+
+  CHECK(format_branch_label(branch, "feature", false, false) ==
+        "main wt:feature");
+  CHECK(format_branch_label(branch, "", true, false) == "main MERGING");
+  CHECK(format_branch_label(branch, "", false, true) == "main REBASING");
+  // Merging wins when a repository somehow reports both.
+  CHECK(format_branch_label(branch, "", true, true) == "main MERGING");
+
+  Branch_status unborn;
+  CHECK(format_branch_label(unborn, "", false, false).empty());
+}
+
+TEST_CASE("presentation: a modified file marks its row and its parent") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path tree = repo;
+  otter::git::Repo_status status;
+  status.files.push_back(plain("a.txt", Change::none, Change::modified));
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  REQUIRE(marks.size() == 1);
+  CHECK(marks.at(tree / "a.txt") == 'M');
+  // The tree root itself is never a row: no aggregate key.
+  CHECK(marks.count(tree) == 0);
+}
+
+TEST_CASE("presentation: a directory aggregates the strongest child mark") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path tree = repo;
+  otter::git::Repo_status status;
+  status.files.push_back(plain("sub/a.txt", Change::added, Change::none));
+  status.files.push_back(plain("sub/b.txt", Change::none, Change::modified));
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  // M outranks A, so the mixed directory stays M.
+  CHECK(marks.at(tree / "sub") == 'M');
+  CHECK(marks.at(tree / "sub" / "a.txt") == 'A');
+  CHECK(marks.at(tree / "sub" / "b.txt") == 'M');
+}
+
+TEST_CASE("presentation: a conflict promotes its directory to U") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path tree = repo;
+  otter::git::Repo_status status;
+  status.files.push_back(
+      plain("sub/a.txt", Change::none, Change::modified));
+  status.files.push_back(
+      plain("sub/c.txt", Change::unmerged, Change::unmerged, true));
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  CHECK(marks.at(tree / "sub") == 'U');
+  CHECK(marks.at(tree / "sub" / "c.txt") == 'U');
+}
+
+TEST_CASE("presentation: an untracked directory marks the directory row") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path tree = repo;
+  otter::git::Repo_status status;
+  status.files.push_back(
+      plain("build/", Change::none, Change::untracked));
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  REQUIRE(marks.size() == 1);
+  CHECK(marks.at(tree / "build") == '?');
+  // No file key inside the directory is invented for the one record.
+  CHECK(marks.count(tree / "build" / "x.o") == 0);
+}
+
+TEST_CASE("presentation: marks re-base onto a tree rooted below the workspace") {
+  const std::filesystem::path repo = "/repo";
+  const std::filesystem::path tree = "/repo/src";
+  otter::git::Repo_status status;
+  status.files.push_back(
+      plain("src/a.cpp", Change::none, Change::modified));
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  // The key must sit under the TREE root, not workspace-relative again.
+  CHECK(marks.at(tree / "a.cpp") == 'M');
+  CHECK(marks.count(tree / "src" / "a.cpp") == 0);
+}
+
+TEST_CASE("presentation: marks re-base onto a tree above the workspace") {
+  const std::filesystem::path repo = "/repo";
+  const std::filesystem::path workspace = "/repo/src";
+  const std::filesystem::path tree = "/repo";
+  otter::git::Repo_status status;
+  status.files.push_back(
+      plain("src/a.cpp", Change::none, Change::modified));
+  status.files.push_back(plain("top.txt", Change::none, Change::modified));
+
+  const Status_marks marks =
+      build_status_marks(status, repo, workspace, tree);
+  CHECK(marks.at(tree / "src" / "a.cpp") == 'M');
+  CHECK(marks.at(tree / "src") == 'M'); // ancestor inside the tree
+  // Outside the workspace: no row may show it.
+  CHECK(marks.count(tree / "top.txt") == 0);
+}
+
+TEST_CASE("presentation: a rename marks only the new path") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path tree = repo;
+  otter::git::Repo_status status;
+  otter::git::File_status renamed =
+      plain("new.txt", Change::renamed, Change::none);
+  renamed.orig_path = "old.txt";
+  status.files.push_back(renamed);
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  CHECK(marks.at(tree / "new.txt") == 'R');
+  CHECK(marks.count(tree / "old.txt") == 0);
+}
+
+TEST_CASE("presentation: a deletion marks D and a directory prefers A") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path tree = repo;
+  otter::git::Repo_status status;
+  status.files.push_back(plain("gone.txt", Change::none, Change::deleted));
+  status.files.push_back(plain("sub/added.txt", Change::added, Change::none));
+  status.files.push_back(
+      plain("sub/deleted.txt", Change::none, Change::deleted));
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  CHECK(marks.at(tree / "gone.txt") == 'D');
+  // A and D share rank 3; the directory tie goes to A.
+  CHECK(marks.at(tree / "sub") == 'A');
+}
+
+TEST_CASE("presentation: rename/copy/type changes aggregate as M") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path tree = repo;
+  otter::git::Repo_status status;
+  status.files.push_back(plain("sub/r.txt", Change::renamed, Change::none));
+  status.files.push_back(plain("sub/c.txt", Change::copied, Change::none));
+  status.files.push_back(
+      plain("sub/t.txt", Change::none, Change::type_changed));
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  CHECK(marks.at(tree / "sub/r.txt") == 'R');
+  CHECK(marks.at(tree / "sub/c.txt") == 'C');
+  CHECK(marks.at(tree / "sub/t.txt") == 'T');
+  CHECK(marks.at(tree / "sub") == 'M');
+}
+
+TEST_CASE("presentation: components join without a raw git string") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path tree = repo;
+  otter::git::Repo_status status;
+  status.files.push_back(
+      plain("src/deep/a.cpp", Change::none, Change::modified));
+
+  const Status_marks marks = build_status_marks(status, repo, repo, tree);
+  CHECK(marks.at(tree / "src" / "deep" / "a.cpp") == 'M');
+  CHECK(marks.at(tree / "src" / "deep") == 'M');
+  CHECK(marks.at(tree / "src") == 'M');
+}
+
+TEST_CASE("presentation: a repository above the workspace marks only inside") {
+  const std::filesystem::path repo = "repo";
+  const std::filesystem::path workspace = repo / "sub";
+  const std::filesystem::path tree = workspace;
+  otter::git::Repo_status status;
+  status.files.push_back(plain("sub/a.txt", Change::none, Change::modified));
+  status.files.push_back(plain("other/b.txt", Change::none, Change::modified));
+  // Exactly the workspace relative path is not a row.
+  status.files.push_back(plain("sub", Change::none, Change::modified));
+
+  const Status_marks marks = build_status_marks(status, repo, workspace, tree);
+  REQUIRE(marks.size() == 1);
+  CHECK(marks.at(tree / "a.txt") == 'M');
+  CHECK(marks.count(tree / "b.txt") == 0);
 }

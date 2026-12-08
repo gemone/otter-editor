@@ -1,11 +1,13 @@
-// Git status wiring for the App (phase 18, V1a): workspace discovery,
-// repository install, `.git` watch invalidation and the service-seam poll.
+// Git status wiring for the App (phase 18): workspace discovery, repository
+// install, `.git` watch invalidation, the service-seam poll, and (V1b) the
+// derived display state the status bar and the file tree consume.
 //
-// No UI consumes the snapshot yet (the status bar segment and tree marks are
-// V1b), so the frame cadence stays pull-gated: nothing here dirties the
-// frame, and no git status job is submitted until a consumer raises the
-// probe latch. The .git watches degrade to the cache's TTL when the watcher
-// is absent or a registration fails.
+// Refresh cadence: while a repository is bound and the startup dashboard is
+// not engaged, every service tick calls ensure_fresh(); the cache's 5 s TTL
+// (and its dirty flag) throttle the actual `git status` subprocess, so an
+// idle repository pays one status per five seconds, not one per frame. The
+// `.git` watches degrade to that TTL when the watcher is absent or a
+// registration fails.
 
 #include "app/app.h"
 
@@ -21,10 +23,14 @@
 #include "app/app_internal.h"
 #include "git/cache.h"
 #include "git/client.h"
+#include "git/presentation.h"
+#include "ui/file_tree_view.h"
 
+#include <filesystem>
 #include <fstream>
 #include <optional>
 #include <string>
+#include <system_error>
 
 namespace otter::app {
 using namespace detail;
@@ -48,6 +54,10 @@ void App::git_bind_workspace() {
   // the snapshot now so the discovery's install is the only writer.
   if (git_cache_ && git_cache_->root())
     git_cache_->bind(std::nullopt);
+  // The workspace moved even when the repository did not (a subdirectory
+  // switch inside one repo): the tree root and the workspace filter both
+  // changed, so the derived label and marks are stale regardless.
+  git_display_stale_ = true;
   git_clear_watches();
 }
 
@@ -60,15 +70,105 @@ bool App::git_apply_repo() {
   if (git_cache_->root() == root)
     return false;
   git_cache_->bind(root);
+  git_display_stale_ = true;
   git_sync_watches();
   return true;
 }
 
 bool App::git_status_wanted() const {
-  // No consumer means no git process. The dashboard owns the window before
-  // a workspace is engaged and never pays for a status either.
-  return git_status_consumer_ && git_cache_ && git_cache_->root() &&
-         !dashboard_active();
+  // The status bar and the tree marks are real consumers now: a bound
+  // repository outside the startup dashboard always wants a snapshot. The
+  // dashboard owns the window before a workspace is engaged and never pays
+  // for a status either.
+  return git_cache_ && git_cache_->root() && !dashboard_active();
+}
+
+char App::git_mark_at(const std::filesystem::path &path) const {
+  // Test/Lua accessor, not the per-frame path: normalize the argument once,
+  // then one exact lookup.
+  const auto it = git_marks_.find(path.lexically_normal());
+  return it == git_marks_.end() ? 0 : it->second;
+}
+
+bool App::git_update_display() {
+  // Runs once per service tick; the derivation (a filesystem probe and a full
+  // mark rebuild) runs only after something invalidated it.
+  if (!git_display_stale_)
+    return false;
+  git_display_stale_ = false;
+
+  const git::Repo_status *status =
+      git_cache_ && git_cache_->get() ? &*git_cache_->get() : nullptr;
+  std::string label;
+  git::Status_marks marks;
+  if (status != nullptr) {
+    std::filesystem::path git_dir;
+    if (git_client_ && git_client_->repo())
+      git_dir = git_client_->repo()->git_dir;
+    std::error_code ec;
+    // The porcelain headers never carry an in-progress operation; the git
+    // dir's own files do.
+    const bool merging =
+        !git_dir.empty() &&
+        std::filesystem::exists(git_dir / "MERGE_HEAD", ec);
+    ec.clear();
+    const bool rebasing =
+        !git_dir.empty() &&
+        (std::filesystem::exists(git_dir / "rebase-merge", ec) ||
+         std::filesystem::exists(git_dir / "rebase-apply", ec));
+    // A linked worktree's git dir lives under the main repository's
+    // .git/worktrees/<name>; the label names it, the main worktree stays bare.
+    std::string worktree_name;
+    const std::filesystem::path common = git_common_dir();
+    if (!git_dir.empty() && !common.empty() && common != git_dir)
+      worktree_name = path_string(git_dir.filename()).value_or("");
+    label = git::format_branch_label(status->branch, worktree_name, merging,
+                                     rebasing);
+    // The tree root may differ from the workspace (otter.filetree.set_root):
+    // the marks are keyed in the tree's spelling so the rows hit directly.
+    if (git_cache_->root() && !file_tree_.root().empty())
+      marks = git::build_status_marks(*status, *git_cache_->root(),
+                                      workspace_root_, file_tree_.root());
+  }
+
+  const bool label_changed = label != git_branch_text_;
+  const bool marks_changed =
+      git_marks_.size() != marks.size() || git_marks_ != marks;
+  if (!label_changed && !marks_changed)
+    return false;
+
+  git_branch_text_ = std::move(label);
+  git_marks_ = std::move(marks);
+  ++git_display_updates_;
+  // The mark provider reads git_marks_ live, so only the empty/non-empty
+  // flip needs the file tree panels touched.
+  const bool active = !git_marks_.empty();
+  if (active != git_marks_active_) {
+    git_marks_active_ = active;
+    git_sync_marks_provider();
+  }
+  return true;
+}
+
+void App::git_sync_marks_provider() {
+  for (ui::Panel *panel : focus_manager_.all_panels())
+    if (auto *view = panel->content_as<ui::File_tree_view>())
+      git_apply_marks(*view);
+}
+
+void App::git_apply_marks(ui::File_tree_view &view) {
+  if (!git_marks_active_) {
+    view.set_marks({});
+    return;
+  }
+  // The lambda resolves through the live map: a changed snapshot repaints
+  // with no re-install (the rows are looked up only when drawn). The tree's
+  // nodes carry normalized absolute paths, so this is one exact find per
+  // drawn row and no lexical pass on a clean (unmarked) row.
+  view.set_marks([this](const std::filesystem::path &path, bool) {
+    const auto it = git_marks_.find(path);
+    return it == git_marks_.end() ? '\0' : it->second;
+  });
 }
 
 std::filesystem::path App::git_common_dir() const {

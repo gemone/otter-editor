@@ -706,12 +706,35 @@ void App::draw() {
     // segment and the right-aligned line count (both are in the material)
     segment(statusline, status_fg);
     drawn_statusline_ = statusline;
+    drawn_git_branch_.clear();
   } else {
     drawn_statusline_.clear();
     const std::string total_shown =
         fit_status_text(*backend_, total, window_width - 2.0f * kMargin);
     total_w = backend_->measure_text(total_shown);
-    right_reserve = total_w;
+    // The git branch rides to the LEFT of the right-aligned line count: it
+    // reserves its own width (plus the gap) so the left lane fits around
+    // both. It appears only outside the dashboard and only when the left
+    // lane keeps its minimum (a narrow window hides it instead of squeezing
+    // the position/mode text).
+    constexpr float kBranchGap = 24.0f;
+    constexpr float kStatusLeftLaneMin = 240.0f;
+    const std::string branch = git_branch_text();
+    std::string branch_shown;
+    float branch_w = 0.0f;
+    if (!branch.empty() && !dashboard_active()) {
+      const float room = window_width - 2.0f * kMargin - total_w -
+                         kBranchGap - kStatusLeftLaneMin;
+      if (room > 0.0f)
+        branch_shown = fit_status_text(*backend_, branch, room);
+    }
+    if (!branch_shown.empty()) {
+      branch_w = backend_->measure_text(branch_shown);
+      right_reserve = total_w + kBranchGap + branch_w;
+    } else {
+      right_reserve = total_w;
+    }
+    drawn_git_branch_ = branch_shown;
     const std::string pos = "Ln " + std::to_string(st.cursor_line + 1) +
                             ", Col " + std::to_string(st.cursor_char_col + 1);
     segment(pos, status_fg);
@@ -745,6 +768,11 @@ void App::draw() {
     // built-in segment is drawn only in this branch.
     segment(tab_status_text(), status_accent);
     total_w = backend_->measure_text(total_shown);
+    // The branch paints between the free left lane and the line count.
+    if (!branch_shown.empty())
+      backend_->draw_text(window_width - kMargin - total_w - kBranchGap -
+                              branch_w,
+                          status_y, branch_shown, status_accent);
     backend_->draw_text(window_width - kMargin - total_w, status_y, total_shown,
                         status_fg);
   }
@@ -764,8 +792,11 @@ void App::draw() {
   const render::Color lane_color =
       toast != nullptr ? message_color(toast->severity) : kNoticeFg;
   if (!lane.empty()) {
+    // Bound by the reserved right lane (line count PLUS the branch segment),
+    // not total_w: before V1b they were equal, and using total_w would let a
+    // wide notice paint over the branch.
     const float gap =
-        window_width - kMargin - total_w - left - 2.0f * kNoticePadding;
+        window_width - kMargin - right_reserve - left - 2.0f * kNoticePadding;
     if (gap > 0.0f) {
       const std::string notice = fit_status_text(*backend_, lane, gap);
       if (!notice.empty()) {

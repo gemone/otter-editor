@@ -1710,17 +1710,29 @@ bool App::service_timers() {
     if (watch_events_due(watch_now))
       dirty = true;
   }
-  // Git status: install a settled discovery, then keep the snapshot fresh
-  // only while something consumes it. V1a has no UI consumer, so the latch
-  // stays down and the frame runs no git process; nothing here dirties the
-  // frame because nothing paints.
+  // Git status: install a settled discovery, re-derive the branch label and
+  // the tree marks from an installed snapshot, and keep the snapshot fresh
+  // while a repository is bound (the status bar and the tree are consumers).
+  // The cache's TTL throttles the actual subprocess, so this tick is cheap on
+  // an idle repository; only a derived-state change dirties the frame.
   if (git_client_) {
     if (git_client_->poll()) {
       ++git_install_count_;
       static_cast<void>(git_apply_repo());
     }
     if (git_cache_) {
-      static_cast<void>(git_cache_->poll());
+      // A generation bump (bind, invalidate_status/all) may drop the visible
+      // snapshot without a poll install; rebuild the derived display so the
+      // branch and marks cannot linger stale.
+      const std::uint64_t generation = git_cache_->generation();
+      if (generation != git_display_generation_) {
+        git_display_generation_ = generation;
+        git_display_stale_ = true;
+      }
+      if (git_cache_->poll())
+        git_display_stale_ = true;
+      if (git_update_display())
+        dirty = true;
       if (git_status_wanted())
         static_cast<void>(git_cache_->ensure_fresh());
     }

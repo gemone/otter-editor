@@ -170,9 +170,68 @@ local function failure_text(result, fallback)
   return fallback
 end
 
--- One write job: exit 0 refreshes the cache (the panel rebuilds from the new
--- install); a cancellation is silent (the workspace moved); the failure
--- posts git's stderr, else the command's fallback line.
+-- A Stash command needs a STASH row (the ref is positional: an empty one
+-- would name nothing, and git would act on stash@{0} by accident).
+local function stash_selection()
+  local row = otter.git.panel_selection()
+  if row ~= nil and row.tab == "stash" and row.ref ~= nil
+     and row.ref ~= "" then
+    return row
+  end
+  post("warn", "Select a stash row")
+  return nil
+end
+
+-- The typed stash writes take a numeric index; the panel row carries the
+-- ref, so parse it back (the kernel validates the ref shape again). Returns
+-- nil plus the reason a malformed or out-of-range ref cannot be submitted.
+local function stash_index(ref)
+  local digits = string.match(ref, "^stash@{(%d+)}$")
+  if digits == nil then
+    return nil, "Stash reference is not a number"
+  end
+  local index = tonumber(digits)
+  if index == nil or index > 1000000000 then
+    return nil, "Stash reference is out of range"
+  end
+  return index
+end
+
+local function worktree_selection()
+  local row = otter.git.panel_selection()
+  if row ~= nil and row.tab == "worktrees" and row.path ~= nil
+     and row.path ~= "" then
+    return row
+  end
+  post("warn", "Select a worktree row")
+  return nil
+end
+
+-- One typed write job: exit 0 refreshes the cache (the panel rebuilds from
+-- the new install, including tabs the porcelain bytes never changed) and
+-- posts the success line; a cancellation is silent; the failure posts git's
+-- stderr, else the command's fallback line.
+local function run_typed(submit, fallback, success)
+  local id = submit(function(result)
+    if result.cancelled then
+      return
+    end
+    if result.code == 0 then
+      otter.git.refresh_status()
+      post("info", success)
+    else
+      post("error", failure_text(result, fallback))
+    end
+  end)
+  if id == 0 then
+    post("warn", "Git is unavailable")
+  end
+  return id
+end
+
+-- One write job through the raw runner: exit 0 refreshes the cache (the
+-- panel rebuilds from the new install); a cancellation is silent (the
+-- workspace moved); the failure posts git's stderr, else the fallback line.
 local function run_write(args, fallback)
   otter.git.run_async(args, function(result)
     if result.cancelled then
@@ -342,6 +401,171 @@ otter.command.register("git_checkout_branch", {
   end,
 })
 
+-- -- G-V2c-2: stash and worktree actions ---------------------------------
+
+otter.command.register("git_stash_pop", {
+  description = "Git: pop the selected stash",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = stash_selection()
+    if row == nil then return end
+    local index, why = stash_index(row.ref)
+    if index == nil then
+      post("warn", why)
+      return
+    end
+    local id = otter.git.stash_pop(index, function(result)
+      if result.cancelled then
+        return
+      end
+      if result.code == 0 then
+        otter.git.refresh_status()
+        post("info", "Stash popped")
+        return
+      end
+      -- git may print the marker to stdout and the "entry is kept" summary
+      -- to stderr: scan both. The merge view is a marker-aware buffer, not an
+      -- auto-opening pane, so the contract is a notice plus a status refresh
+      -- (the unmerged rows become actionable on the Status tab).
+      local err = result.err or ""
+      local out = result.out or ""
+      if string.find(err, "CONFLICT", 1, true) ~= nil
+         or string.find(out, "CONFLICT", 1, true) ~= nil then
+        otter.git.refresh_status()
+        post("warn", "Stash pop left conflicts; resolve them from the Status tab")
+        return
+      end
+      post("error", failure_text(result, "git stash pop failed"))
+    end)
+    if id == 0 then
+      post("warn", "Git is unavailable")
+    end
+  end,
+})
+
+otter.command.register("git_stash_apply", {
+  description = "Git: apply the selected stash",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = stash_selection()
+    if row == nil then return end
+    local index, why = stash_index(row.ref)
+    if index == nil then
+      post("warn", why)
+      return
+    end
+    local id = otter.git.stash_apply(index, function(result)
+      if result.cancelled then
+        return
+      end
+      if result.code == 0 then
+        otter.git.refresh_status()
+        post("info", "Stash applied")
+      else
+        post("error", failure_text(result, "git stash apply failed"))
+      end
+    end)
+    if id == 0 then
+      post("warn", "Git is unavailable")
+    end
+  end,
+})
+
+otter.command.register("git_stash_drop", {
+  description = "Git: drop the selected stash",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = stash_selection()
+    if row == nil then return end
+    local ref = row.ref
+    local index = stash_index(ref)
+    if index == nil then
+      post("warn", "Stash reference is not a number")
+      return
+    end
+    otter.message.post("warn", "Drop stash " .. ref .. "?", {
+      source = "git",
+      actions = {
+        {
+          label = "Drop",
+          run = function()
+            -- The read-only latch is taken once at startup, but the card may
+            -- sit while the mode never changes; keep the guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            run_typed(function(cb) return otter.git.stash_drop(index, cb) end,
+                      "git stash drop failed", "Stash dropped")
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
+otter.command.register("git_worktree_remove", {
+  description = "Git: remove the selected worktree",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = worktree_selection()
+    if row == nil then return end
+    if row.current then
+      post("warn", "Cannot remove the current worktree")
+      return
+    end
+    local path = row.path
+    otter.message.post("warn", "Remove worktree " .. path .. "?", {
+      source = "git",
+      actions = {
+        {
+          label = "Remove",
+          run = function()
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            -- force = false: the kernel refuses a dirty/unpushed/locked
+            -- worktree with git's message (a forced removal is not in scope).
+            run_typed(function(cb) return otter.git.worktree_remove(path, cb) end,
+                      "git worktree remove failed", "Worktree removed")
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
+otter.command.register("git_worktree_lock", {
+  description = "Git: lock the selected worktree",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = worktree_selection()
+    if row == nil then return end
+    run_typed(function(cb) return otter.git.worktree_lock(row.path, cb) end,
+              "git worktree lock failed", "Worktree locked")
+  end,
+})
+
+otter.command.register("git_worktree_unlock", {
+  description = "Git: unlock the selected worktree",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = worktree_selection()
+    if row == nil then return end
+    run_typed(function(cb) return otter.git.worktree_unlock(row.path, cb) end,
+              "git worktree unlock failed", "Worktree unlocked")
+  end,
+})
+
 -- -- V2c-1: the panel's context menu (declarative) -----------------------
 
 -- Copies the selected History row's full oid to the system clipboard.
@@ -365,7 +589,7 @@ otter.command.register("git_copy_hash", {
 -- otter.git.menu names an already-registered command per row; the App
 -- resolves the names at open time and skips unknown ones. Only absent tabs
 -- are filled, so a user table assigned before this plugin runs replaces a
--- tab wholesale. Remotes/Stash/Worktrees keep no menu in this slice.
+-- tab wholesale. Remotes keeps no menu.
 local menu = otter.git.menu
 if menu ~= nil then
   if menu.status == nil then
@@ -385,6 +609,21 @@ if menu ~= nil then
     menu.history = {
       { label = "Open commit", command = "git_panel_open" },
       { label = "Copy hash",   command = "git_copy_hash" },
+    }
+  end
+  if menu.stash == nil then
+    menu.stash = {
+      { label = "View diff", command = "git_panel_open" },
+      { label = "Pop",       command = "git_stash_pop" },
+      { label = "Apply",     command = "git_stash_apply" },
+      { label = "Drop",      command = "git_stash_drop" },
+    }
+  end
+  if menu.worktrees == nil then
+    menu.worktrees = {
+      { label = "Remove", command = "git_worktree_remove" },
+      { label = "Lock",   command = "git_worktree_lock" },
+      { label = "Unlock", command = "git_worktree_unlock" },
     }
   end
 end

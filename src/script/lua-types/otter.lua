@@ -901,6 +901,52 @@ function otter.git.read_only() end
 ---@return boolean
 function otter.git.panel_toggle() end
 
+---Pop stash entry `index` (0 is the newest): restores it to the worktree
+---and drops the entry. cb receives the same result table as run_async.
+---Returns the job id, or 0 when no job was submitted (bad index, no
+---session/repository).
+---@param index integer
+---@param cb function
+---@return integer
+function otter.git.stash_pop(index, cb) end
+
+---Apply stash entry `index` to the worktree but keep the entry. cb receives
+---the same result table as run_async; returns the job id or 0.
+---@param index integer
+---@param cb function
+---@return integer
+function otter.git.stash_apply(index, cb) end
+
+---Drop stash entry `index` without restoring it. cb receives the same
+---result table as run_async; returns the job id or 0.
+---@param index integer
+---@param cb function
+---@return integer
+function otter.git.stash_drop(index, cb) end
+
+---Remove the linked worktree at `path` (never the main or current one; a
+---dirty/unpushed/locked worktree is refused with git's message). cb receives
+---the same result table as run_async; returns the job id or 0 (a relative or
+---empty path, no session/repository).
+---@param path string
+---@param cb function
+---@return integer
+function otter.git.worktree_remove(path, cb) end
+
+---Lock the worktree at `path` (reversible). cb receives the same result
+---table as run_async; returns the job id or 0.
+---@param path string
+---@param cb function
+---@return integer
+function otter.git.worktree_lock(path, cb) end
+
+---Unlock the worktree at `path`. cb receives the same result table as
+---run_async; returns the job id or 0.
+---@param path string
+---@param cb function
+---@return integer
+function otter.git.worktree_unlock(path, cb) end
+
 -- otter.git.menu: the panel's context menu, declarative data (G-V2c-1). The
 -- bindings create an empty table on every state build; providers assign
 -- per-tab arrays. A right-press over a non-header row builds the active tab's
@@ -908,8 +954,8 @@ function otter.git.panel_toggle() end
 -- absent, so a user table assigned first replaces a tab wholesale.
 --
 -- Key = lowercase tab contract name ("status" | "branches" | "remotes" |
--- "history" | "stash" | "worktrees"). This slice consults only status,
--- branches and history; the other tabs build no menu.
+-- "history" | "stash" | "worktrees"). The reader consults status, branches,
+-- history, stash and worktrees; Remotes builds no menu.
 -- Value = a 1-based array (ipairs order) of tables with a non-empty string
 -- `label` and a non-empty string `command`. The command must name a
 -- registered otter.command at open time; unknown names are skipped (one log

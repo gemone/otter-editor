@@ -12359,7 +12359,7 @@ TEST_CASE("git panel: Enter on a History row opens a read-only commit buffer") {
   CHECK(app.tab_count() == before + 1);
 }
 
-TEST_CASE("git panel: the Stash tab lists stashes and Enter is a notice") {
+TEST_CASE("git panel: the Stash tab lists stashes and Enter opens the patch") {
   REQUIRE(g_dummy_env);
   Diff_repo repo("otter_app_git_panel_stash");
   force_branch_main(repo.root);
@@ -12389,9 +12389,57 @@ TEST_CASE("git panel: the Stash tab lists stashes and Enter is a notice") {
 
   const std::size_t tabs = app.tab_count();
   otter::test::run_command(app, "list_activate");
-  CHECK(app.status_notice() == "Stash diff arrives with the stash-show read");
-  CHECK(app.tab_count() == tabs);
+  // A second Enter while the read is still in flight is a no-op: one buffer.
+  otter::test::run_command(app, "list_activate");
+  pump_service_until(app, [&] { return app.tab_count() == tabs + 1; });
+  CHECK(app.editor().read_only());
+  CHECK_FALSE(app.document().modified());
+  CHECK(app.tab_display_name(app.active_tab_index()) == "stash@{0} (stash)");
+  const std::string text = otter::test::text_of(app.document());
+  CHECK(text.find("@@") != std::string::npos);
+  CHECK(text.find("stashed change") != std::string::npos);
   CHECK(app.diff_pair_count() == 0);
+
+  // A repeat Enter focuses the same buffer instead of opening a second one.
+  otter::test::run_command(app, "list_activate");
+  pump_service_for(app, std::chrono::milliseconds(100));
+  CHECK(app.tab_count() == tabs + 1);
+}
+
+TEST_CASE("git panel: a stash read outside a repository reports it") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_stash_no_repo");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "stashed\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "loss"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+
+  // The row came from a read of the real repository; the patch read now runs
+  // where git no longer finds one.
+  std::error_code ec;
+  std::filesystem::rename(repo.root / ".git", repo.root / ".git-hidden", ec);
+  REQUIRE_FALSE(ec);
+  const std::size_t tabs = app.tab_count();
+  otter::test::run_command(app, "list_activate");
+  pump_service_until(app, [&] { return app.status_notice() == "No repository"; });
+  CHECK(app.tab_count() == tabs);
+
+  std::filesystem::rename(repo.root / ".git-hidden", repo.root / ".git", ec);
+  REQUIRE_FALSE(ec);
 }
 
 TEST_CASE("git panel: the Worktrees tab lists linked worktrees and Enter is a "
@@ -12939,6 +12987,17 @@ void show_git_panel(App &app, const std::filesystem::path &root) {
                      [&] { return app.git_panel_view()->rows().size() >= 2; });
 }
 
+// A clean worktree (no Status rows): the cache binds, the panel toggles, and
+// the caller pumps the tab it needs.
+void show_git_panel_clean(App &app, const std::filesystem::path &root) {
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  REQUIRE(app.git_panel_view() != nullptr);
+}
+
 } // namespace
 
 TEST_CASE("git menu: refusals leave the panel untouched") {
@@ -12990,7 +13049,7 @@ TEST_CASE("git menu: refusals leave the panel untouched") {
   CHECK(view->selected() == selected_before);
 }
 
-TEST_CASE("git menu: the three tabs build their own cards") {
+TEST_CASE("git menu: the five tabs build their own cards") {
   REQUIRE(g_dummy_env);
   const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr); // built-in on
   Diff_repo repo("otter_app_git_menu_tabs");
@@ -13048,6 +13107,46 @@ TEST_CASE("git menu: the three tabs build their own cards") {
   REQUIRE(app.popup_count() == 1);
   CHECK(app.popup_action_count() == 2);
   CHECK(app.popup_front_title() == short_oid);
+  otter::sdl::push_key(otter::sdl::Key::escape);
+  app.pump_frame_for_test();
+  REQUIRE(app.popup_count() == 0);
+
+  // Stash: View diff / Pop / Apply / Drop, titled by the stash ref.
+  write_repo_file(repo.root / "a.txt", "stashed change\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "menu stash"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_panel_go_to(app, 4);
+  REQUIRE(view->active_tab_name() == "stash");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows()[0].id == "stash@{0}");
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_action_count() == 4);
+  CHECK(app.popup_front_title() == "stash@{0}");
+  otter::sdl::push_key(otter::sdl::Key::escape);
+  app.pump_frame_for_test();
+  REQUIRE(app.popup_count() == 0);
+
+  // Worktrees: Remove / Lock / Unlock, titled by the worktree path.
+  const std::filesystem::path sibling =
+      otter::test::fresh_temp_dir("otter_app_git_menu_tabs_wt");
+  REQUIRE(otter::git::run(repo.root, {"worktree", "add", sibling.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_panel_go_to(app, 5);
+  REQUIRE(view->active_tab_name() == "worktrees");
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  std::size_t sibling_index = 0;
+  for (std::size_t i = 0; i < view->rows().size(); ++i)
+    if (path_same(view->rows()[i].id, sibling))
+      sibling_index = i;
+  REQUIRE(path_same(view->rows()[sibling_index].id, sibling));
+  const std::string wait_title = view->rows()[sibling_index].id;
+  right_press_git_row(app, *view, sibling_index);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_action_count() == 3);
+  CHECK(app.popup_front_title() == wait_title);
 }
 
 TEST_CASE("git menu: the picked entry acts on the pointer row") {
@@ -13213,4 +13312,288 @@ TEST_CASE("git menu: without the plugin a right press opens nothing") {
   right_press_git_row(app, *view, 1);
   CHECK(app.popup_count() == 0);
   CHECK(view->selected() == 1);
+}
+
+// -- G-V2c-2: stash and worktree row actions --------------------------------
+
+TEST_CASE("git menu: View diff opens the read-only stash patch buffer") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_stash_view");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "stashed line\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "view"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel_clean(app, repo.root);
+  auto *view = app.git_panel_view();
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const std::size_t before = app.tab_count();
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(0); // View diff: the Enter path
+  pump_service_until(app, [&] { return app.tab_count() == before + 1; });
+  CHECK(app.editor().read_only());
+  CHECK_FALSE(app.document().modified());
+  CHECK(app.tab_display_name(app.active_tab_index()) == "stash@{0} (stash)");
+  const std::string text = otter::test::text_of(app.document());
+  CHECK(text.find("@@") != std::string::npos);
+  CHECK(text.find("stashed line") != std::string::npos);
+}
+
+TEST_CASE("git menu: Drop confirms and removes the stash") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_stash_drop");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "stashed line\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "drop"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel_clean(app, repo.root);
+  auto *view = app.git_panel_view();
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Cancel keeps the entry.
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(3); // Drop
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "Drop stash stash@{0}?");
+  CHECK(app.popup_action_count() == 2);
+  app.popup_run_action(1); // Cancel
+  CHECK(app.popup_count() == 0);
+  const auto kept =
+      otter::git::run(repo.root, {"stash", "list"}, otter::git::k_status_timeout);
+  REQUIRE(kept.ok());
+  CHECK_FALSE(kept.out.empty());
+
+  // Confirm removes it; the panel refetches to the empty Stash tab.
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(3);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(0); // Drop
+  pump_service_until(app, [&] {
+    return view->rows().empty() && view->empty_text() == "No stashes";
+  });
+  const auto dropped =
+      otter::git::run(repo.root, {"stash", "list"}, otter::git::k_status_timeout);
+  REQUIRE(dropped.ok());
+  CHECK(dropped.out.empty());
+}
+
+TEST_CASE("git menu: Pop conflicts post a notice and refresh the Status tab") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_stash_pop");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "base\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "stashed\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "pop"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(repo.root / "a.txt", "committed\n");
+  commit_all(repo.root, "conflicting");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel_clean(app, repo.root);
+  auto *view = app.git_panel_view();
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(1); // Pop
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() &&
+           history.front().text ==
+               "Stash pop left conflicts; resolve them from the Status tab";
+  });
+
+  // The entry is kept (git's pop-on-conflict behavior).
+  const auto stashes =
+      otter::git::run(repo.root, {"stash", "list"}, otter::git::k_status_timeout);
+  REQUIRE(stashes.ok());
+  CHECK_FALSE(stashes.out.empty());
+
+  // The refresh made the unmerged row actionable on the Status tab.
+  git_panel_go_to(app, 0);
+  pump_service_until(app, [&] { return snapshot_lists_unmerged(app, "a.txt"); });
+}
+
+TEST_CASE("git menu: worktree Lock, Unlock and Remove act on the row") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_worktree");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  const std::filesystem::path sibling =
+      otter::test::fresh_temp_dir("otter_app_git_menu_worktree_sibling");
+  REQUIRE(otter::git::run(repo.root, {"worktree", "add", sibling.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel_clean(app, repo.root);
+  auto *view = app.git_panel_view();
+  git_panel_go_to(app, 5);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const auto sibling_index = [&]() -> std::size_t {
+    for (std::size_t i = 0; i < view->rows().size(); ++i)
+      if (path_same(view->rows()[i].id, sibling))
+        return i;
+    return view->rows().size();
+  };
+  const auto sibling_locked = [&]() -> bool {
+    for (const auto &row : view->rows())
+      if (path_same(row.id, sibling))
+        return row.locked;
+    return false;
+  };
+  REQUIRE(sibling_index() < view->rows().size());
+  const std::string path_text = view->rows()[sibling_index()].id;
+
+  right_press_git_row(app, *view, sibling_index());
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(1); // Lock
+  pump_service_until(app, [&] { return sibling_locked(); });
+
+  right_press_git_row(app, *view, sibling_index());
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(2); // Unlock
+  pump_service_until(app, [&] {
+    return sibling_index() < view->rows().size() && !sibling_locked();
+  });
+
+  right_press_git_row(app, *view, sibling_index());
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(0); // Remove
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "Remove worktree " + path_text + "?");
+  CHECK(app.popup_action_count() == 2);
+  app.popup_run_action(0); // Remove (force = false)
+  pump_service_until(app, [&] {
+    return view->rows().size() == 1 && sibling_index() >= view->rows().size();
+  });
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(sibling, ec));
+}
+
+TEST_CASE("git menu: the current worktree is refused") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_worktree_current");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  const std::filesystem::path sibling =
+      otter::test::fresh_temp_dir("otter_app_git_menu_wt_current_sibling");
+  REQUIRE(otter::git::run(repo.root, {"worktree", "add", sibling.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel_clean(app, repo.root);
+  auto *view = app.git_panel_view();
+  git_panel_go_to(app, 5);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  std::size_t current_index = view->rows().size();
+  for (std::size_t i = 0; i < view->rows().size(); ++i)
+    if (view->rows()[i].current)
+      current_index = i;
+  REQUIRE(current_index < view->rows().size());
+
+  right_press_git_row(app, *view, current_index);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(0); // Remove
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() &&
+           history.front().text == "Cannot remove the current worktree";
+  });
+  CHECK(app.popup_count() == 0); // no confirmation card
+  std::error_code ec;
+  CHECK(std::filesystem::exists(sibling, ec));
+}
+
+TEST_CASE("git menu: a read-only instance refuses the stash action") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  // The workspace writer lock only runs with persistence on.
+  const Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+
+  Diff_repo repo("otter_app_git_menu_stash_readonly");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "stashed\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "guard"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  // Another instance's writer lock, at the exact path the App derives.
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", repo.root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  App app;
+  REQUIRE(app.read_only());
+  load_git_plugin(app, repo.root);
+  show_git_panel_clean(app, repo.root);
+  auto *view = app.git_panel_view();
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(3); // Drop
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() && history.front().text == "Read-only instance";
+  });
+  CHECK(app.popup_count() == 0); // refused before the confirmation card
+  const auto stashes =
+      otter::git::run(repo.root, {"stash", "list"}, otter::git::k_status_timeout);
+  REQUIRE(stashes.ok());
+  CHECK_FALSE(stashes.out.empty());
 }

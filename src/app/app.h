@@ -114,7 +114,9 @@ struct Branch_status;
 struct Commit_detail;
 struct Diff_slot;
 struct Git_slot;
+struct Git_request;
 struct Remote_slot;
+struct Stash_patch_slot;
 struct Stash_slot;
 struct Worktree_slot;
 } // namespace otter::git
@@ -496,6 +498,21 @@ public:
   // no bound repository, shutting down, or a null slot).
   bool git_run_argv(std::uint64_t job_id, std::vector<std::string> args);
   bool git_run_shell(std::uint64_t job_id, std::string command_line);
+  // The typed write transports (G-V2c-2) behind the otter.git.stash_* and
+  // otter.git.worktree_* bindings: each submits the matching kernel write
+  // against the bound root and stores its slot for the service drain. False
+  // when the request was refused (no kernel/root, shutting down) and no
+  // callback is coming.
+  bool git_stash_pop(std::uint64_t job_id, std::size_t index);
+  bool git_stash_apply(std::uint64_t job_id, std::size_t index);
+  bool git_stash_drop(std::uint64_t job_id, std::size_t index);
+  bool git_worktree_remove(std::uint64_t job_id, std::filesystem::path path);
+  bool git_worktree_lock(std::uint64_t job_id, std::filesystem::path path);
+  bool git_worktree_unlock(std::uint64_t job_id, std::filesystem::path path);
+  // Stores one typed request beside the raw jobs. A synchronously rejected
+  // write (a failed slot with id 0) is still stored so its error reaches the
+  // Lua callback; a null slot (shutting down) returns false.
+  bool git_submit_typed(std::uint64_t job_id, git::Git_request request);
   // Marks the entry cancel-requested (its callback already left the engine
   // registry); true iff the job was pending. The process is not killed.
   bool git_cancel_job(std::uint64_t job_id);
@@ -2052,6 +2069,16 @@ private:
   // The commit whose detail an Enter asked for before the read settled: the
   // poll opens its generated buffer once the detail installs.
   std::optional<std::string> git_pending_commit_oid_;
+  // One in-flight stash patch read: the ref names the row Enter pressed, the
+  // generation guards a workspace move, and the slot is polled here (never
+  // by Client::poll). Reset on a generation change and on panel destruction
+  // so a late settle cannot open a buffer for the previous workspace.
+  struct Stash_patch_pending {
+    std::string ref;
+    std::uint64_t generation = 0;
+    std::shared_ptr<git::Stash_patch_slot> slot;
+  };
+  std::optional<Stash_patch_pending> git_stash_patch_;
   // The status install sequence the Log_cache pages belong to. Watched on the
   // service tick so a commit made while the panel is destroyed still retires
   // the pages.
@@ -2074,6 +2101,12 @@ private:
   void git_panel_history_more();
   // Open (or focus) the generated read-only buffer for one commit detail.
   void open_commit_detail(const git::Commit_detail &detail);
+  // Drain the in-flight stash patch read: a settled slot opens the generated
+  // read-only buffer, or reports the failure. True when the state changed.
+  bool service_git_stash_patch();
+  // Open (or focus) the generated read-only buffer for one stash patch,
+  // titled "<ref> (stash)".
+  void open_stash_patch(const std::string &ref, std::string text);
   // Find a tab by its display name and make it active; false when absent.
   bool focus_tab_named(const std::string &name);
   void git_panel_activate(const ui::Git_view::Row &row);

@@ -717,8 +717,9 @@ void App::open_git_menu() {
   if (pressed.header)
     return; // headers open nothing
   const std::string tab = view->active_tab_name();
-  if (tab != "status" && tab != "branches" && tab != "history")
-    return; // Remotes/Stash/Worktrees build nothing (V2c-2 owns them)
+  if (tab != "status" && tab != "branches" && tab != "history" &&
+      tab != "stash" && tab != "worktrees")
+    return; // Remotes build nothing (no row actions in this slice)
   const script::Git_menu_build build =
       script_->build_git_menu(tab, kPopupActionSlots);
   if (!build.skipped.empty()) {
@@ -767,8 +768,10 @@ void App::open_git_menu() {
     title = pressed.path;
   else if (tab == "branches")
     title = pressed.name;
-  else
+  else if (tab == "history")
     title = pressed.id.substr(0, 7); // the short oid
+  else
+    title = pressed.id; // the stash ref / the worktree path
   if (title.empty())
     title = pressed.text;
   static_cast<void>(view->select_row(*row));

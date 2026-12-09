@@ -3797,6 +3797,27 @@ Tag_snapshot settle_tags(const std::shared_ptr<otter::git::Tag_slot> &slot) {
   return snapshot;
 }
 
+struct Stash_patch_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::string> patch;
+};
+
+Stash_patch_snapshot
+settle_stash_patch(const std::shared_ptr<otter::git::Stash_patch_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Stash_patch_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.patch = slot->patch;
+  return snapshot;
+}
+
 struct Git_snapshot {
   bool cancelled = false;
   bool no_repo = false;
@@ -4304,6 +4325,88 @@ TEST_CASE("write W5 stash push, apply keeps, drop removes and pop restores") {
   REQUIRE(stashes.entries->size() == 2);
   REQUIRE(find_stash(*stashes.entries, "stash@{0}") != nullptr);
   REQUIRE(find_stash(*stashes.entries, "stash@{1}") != nullptr);
+}
+
+TEST_CASE("stash patch S1 a stashed change reads back as raw patch text") {
+  const auto root = make_commit_repo("otter_git_stash_patch_s1");
+  write_file(root / "a.txt", "stashed line\n");
+  git_ok(root, {"stash", "push", "-m", "S1"});
+
+  otter::git::Client client;
+  const Stash_patch_snapshot snapshot =
+      settle_stash_patch(client.request_stash_patch(root, "stash@{0}").slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.cancelled);
+  REQUIRE(snapshot.patch.has_value());
+  CHECK(snapshot.patch->find("@@") != std::string::npos);
+  CHECK(snapshot.patch->find("stashed line") != std::string::npos);
+}
+
+TEST_CASE("stash patch S2 a malformed ref settles failed with id zero") {
+  const auto root = make_commit_repo("otter_git_stash_patch_s2");
+  otter::git::Client client;
+  const std::vector<std::string> bad = {"HEAD",      "stash@{0",
+                                        "stash@{}",  "stash@{0}x",
+                                        "stash@{ 0}", "-p"};
+  for (const std::string &ref : bad) {
+    const otter::git::Stash_patch_request request =
+        client.request_stash_patch(root, ref);
+    CHECK(request.id == 0);
+    REQUIRE(request.slot != nullptr);
+    const Stash_patch_snapshot snapshot = settle_stash_patch(request.slot);
+    CHECK(snapshot.failed);
+    CHECK_FALSE(snapshot.no_repo);
+    CHECK_FALSE(snapshot.cancelled);
+    CHECK(snapshot.error == "invalid stash reference");
+    CHECK_FALSE(snapshot.patch.has_value());
+  }
+}
+
+TEST_CASE("stash patch S3 a missing stash is a failure, not a no-repo") {
+  const auto root = make_commit_repo("otter_git_stash_patch_s3");
+  otter::git::Client client;
+  const Stash_patch_snapshot snapshot =
+      settle_stash_patch(client.request_stash_patch(root, "stash@{0}").slot);
+  CHECK(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.error.empty());
+  CHECK_FALSE(snapshot.patch.has_value());
+}
+
+TEST_CASE("stash patch S4 a non-repository root reports no_repo") {
+  const auto dir = otter::test::fresh_temp_dir("otter_git_stash_patch_s4");
+  std::filesystem::create_directories(dir);
+  otter::git::Client client;
+  const Stash_patch_snapshot snapshot =
+      settle_stash_patch(client.request_stash_patch(dir, "stash@{0}").slot);
+  CHECK(snapshot.no_repo);
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.patch.has_value());
+}
+
+TEST_CASE("stash patch S5 a truncated capture fails") {
+  const auto root = make_commit_repo("otter_git_stash_patch_s5");
+  // Distinct-enough content above the runner's 8 MiB capture cap: the stored
+  // prefix would cut a hunk in half, so the read must fail instead of
+  // handing back a partial patch.
+  std::string big;
+  big.reserve(9 * 1024 * 1024 + 64);
+  for (int i = 0; i < 3'000'000; ++i)
+    big += "line\n";
+  write_file(root / "a.txt", big);
+  git_ok(root, {"stash", "push", "-m", "big"});
+
+  otter::git::Client client;
+  const Stash_patch_snapshot snapshot =
+      settle_stash_patch(client.request_stash_patch(root, "stash@{0}").slot);
+  CHECK(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK(snapshot.error.find("truncated") != std::string::npos);
+  CHECK_FALSE(snapshot.patch.has_value());
 }
 
 TEST_CASE("write W6 tag create reports a short oid and a duplicate fails") {

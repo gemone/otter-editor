@@ -220,6 +220,24 @@ struct Stash_request {
   std::shared_ptr<Stash_slot> slot;
 };
 
+// Written by the stash-patch worker, read by the caller on the main thread.
+// `patch` is present exactly when the read succeeded (an empty string is a
+// valid empty patch); the flags tell an empty patch from a failure.
+struct Stash_patch_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::string> patch;
+};
+
+struct Stash_patch_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Stash_patch_slot> slot;
+};
+
 struct Tag_slot {
   std::mutex mutex;
   bool done = false;
@@ -382,6 +400,17 @@ public:
   Remote_request request_remotes(std::filesystem::path repo_root);
   Stash_request request_stashes(std::filesystem::path repo_root);
   Tag_request request_tags(std::filesystem::path repo_root);
+
+  // Queues one stash patch read on the local lane:
+  //   git -c core.quotePath=false stash show -p --no-color --no-ext-diff
+  //       --no-textconv -U3 <ref>
+  // `ref` must be exactly stash@{<digits>} (anything else settles failed with
+  // id 0 without spawning git, so a caller value can never become an option).
+  // Exit 0 is ok, including an empty patch. A truncated capture fails (a
+  // prefix cut mid-hunk is unusable). The worker settles the slot as ok,
+  // no repository, failed or cancelled. Main thread only.
+  Stash_patch_request request_stash_patch(std::filesystem::path repo_root,
+                                          std::string ref);
 
   // Queues a linked-worktree listing on the local lane:
   //   git worktree list --porcelain -z

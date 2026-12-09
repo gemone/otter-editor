@@ -285,6 +285,74 @@ bool App::git_run_shell(std::uint64_t job_id, std::string command_line) {
   return true;
 }
 
+bool App::git_submit_typed(std::uint64_t job_id, git::Git_request request) {
+  if (request.slot == nullptr)
+    return false; // shutting down: no slot, no callback
+  // A synchronously rejected write (id 0, a settled failed slot) is kept the
+  // same way: its error must reach the Lua callback.
+  git_pending_[job_id] =
+      Git_pending_job{std::move(request.slot),
+                      git_cache_ != nullptr ? git_cache_->generation() : 0,
+                      false};
+  return true;
+}
+
+bool App::git_stash_pop(std::uint64_t job_id, std::size_t index) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_stash_pop(*git_cache_->root(), index));
+}
+
+bool App::git_stash_apply(std::uint64_t job_id, std::size_t index) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_stash_apply(*git_cache_->root(), index));
+}
+
+bool App::git_stash_drop(std::uint64_t job_id, std::size_t index) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_stash_drop(*git_cache_->root(), index));
+}
+
+bool App::git_worktree_remove(std::uint64_t job_id,
+                              std::filesystem::path path) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id,
+      git_client_->request_worktree_remove(*git_cache_->root(), std::move(path),
+                                           false));
+}
+
+bool App::git_worktree_lock(std::uint64_t job_id,
+                            std::filesystem::path path) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id,
+      git_client_->request_worktree_lock(*git_cache_->root(), std::move(path)));
+}
+
+bool App::git_worktree_unlock(std::uint64_t job_id,
+                              std::filesystem::path path) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id,
+      git_client_->request_worktree_unlock(*git_cache_->root(),
+                                           std::move(path)));
+}
+
 bool App::git_cancel_job(std::uint64_t job_id) {
   const auto it = git_pending_.find(job_id);
   if (it == git_pending_.end())

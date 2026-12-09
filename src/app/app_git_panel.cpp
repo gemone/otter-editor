@@ -275,6 +275,9 @@ bool App::git_panel_sync() {
     git_panel_tabs_.history_has_more = false;
     git_panel_tabs_.history_empty.clear();
     git_pending_commit_oid_.reset();
+    git_stash_patch_.reset();
+    if (status_notice_ == "Loading stash…")
+      status_notice_.clear();
     git_panel_tabs_.status_empty.clear();
     rebuild_git_panel_rows();
     git_panel_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
@@ -702,6 +705,64 @@ void App::open_commit_detail(const git::Commit_detail &detail) {
   static_cast<void>(open_buffer_text(title, std::move(text), true));
 }
 
+bool App::service_git_stash_patch() {
+  if (!git_stash_patch_)
+    return false;
+  const std::string ref = git_stash_patch_->ref;
+  const std::uint64_t generation = git_stash_patch_->generation;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::optional<std::string> patch;
+  {
+    std::lock_guard lock(git_stash_patch_->slot->mutex);
+    done = git_stash_patch_->slot->done;
+    cancelled = git_stash_patch_->slot->cancelled;
+    no_repo = git_stash_patch_->slot->no_repo;
+    failed = git_stash_patch_->slot->failed;
+    error = git_stash_patch_->slot->error;
+    if (done)
+      patch = git_stash_patch_->slot->patch; // copy under the worker's lock
+  }
+  if (!done)
+    return false;
+  const bool stale =
+      git_cache_ == nullptr || git_cache_->generation() != generation;
+  git_stash_patch_.reset();
+  if (cancelled || stale) {
+    // The workspace moved (or the job was killed): its bytes name the old
+    // repository, so no buffer opens.
+    if (status_notice_ == "Loading stash…")
+      status_notice_.clear();
+    return true;
+  }
+  if (failed) {
+    note_git_panel_failure("git stash show failed", error);
+    status_notice_ = error;
+    return true;
+  }
+  if (no_repo) {
+    status_notice_ = "No repository";
+    return true;
+  }
+  open_stash_patch(ref, patch ? std::move(*patch) : std::string{});
+  if (status_notice_ == "Loading stash…")
+    status_notice_.clear();
+  return true;
+}
+
+void App::open_stash_patch(const std::string &ref, std::string text) {
+  const std::string title = ref + " (stash)";
+  if (focus_tab_named(title))
+    return; // a racing Enter already opened it: focus, never duplicate
+  if (text.empty())
+    text = "(no changes)";
+  if (!open_buffer_text(title, std::move(text), true))
+    status_notice_ = "Cannot open the stash diff";
+}
+
 bool App::focus_tab_named(const std::string &name) {
   for (const auto &tab : tabs_) {
     if (tab->session.display_name() != name)
@@ -1027,9 +1088,31 @@ void App::git_panel_activate(const ui::Git_view::Row &row) {
     return;
   }
   if (git_panel_tabs_.active == kStashTab) {
-    // The kernel has no `stash show -p` request, and request_show refuses a
-    // non-hex ref like stash@{0}; the diff lands with the stash-show read.
-    status_notice_ = "Stash diff arrives with the stash-show read";
+    const std::string &ref = row.id;
+    if (ref.empty())
+      return;
+    // Dedupe by title, exactly like a commit detail: the same stash is one
+    // buffer, and a racing second Enter must not queue a second read.
+    const std::string title = ref + " (stash)";
+    if (focus_tab_named(title))
+      return;
+    if (git_stash_patch_ && git_stash_patch_->ref == ref)
+      return; // already loading
+    if (!git_client_ || !git_cache_ || !git_cache_->root()) {
+      status_notice_ = "No repository";
+      return;
+    }
+    git::Stash_patch_request request =
+        git_client_->request_stash_patch(*git_cache_->root(), ref);
+    if (request.slot == nullptr) {
+      status_notice_ = "Stash diff unavailable";
+      return;
+    }
+    // Keep even a synchronously rejected read (id 0): its error is reported
+    // by the service drain like any worker failure.
+    git_stash_patch_ = Stash_patch_pending{ref, git_cache_->generation(),
+                                           std::move(request.slot)};
+    status_notice_ = "Loading stash…";
     return;
   }
   if (git_panel_tabs_.active == kWorktreesTab) {

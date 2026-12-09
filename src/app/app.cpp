@@ -1844,6 +1844,8 @@ bool App::service_timers() {
   // typed reads; a settled detail opens its pending buffer here.
   if (service_git_panel_history())
     dirty = true;
+  if (service_git_stash_patch())
+    dirty = true;
   if (git_panel_sync())
     dirty = true;
   // Script engine per-frame tick: the load queue drains, mergeable

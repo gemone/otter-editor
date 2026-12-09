@@ -512,6 +512,28 @@ std::string stash_ref(std::size_t index) {
   return "stash@{" + std::to_string(index) + "}";
 }
 
+// A stash reference is exactly stash@{<digits>}: a ref expression, an
+// option or an empty string is rejected before a process starts, so a
+// caller-supplied value can never become an option. The digit bound is
+// defense only (no repository has a billion stashes).
+bool valid_stash_ref(std::string_view ref) {
+  constexpr std::string_view prefix = "stash@{";
+  if (ref.size() <= prefix.size() + 1)
+    return false;
+  if (ref.substr(0, prefix.size()) != prefix)
+    return false;
+  if (ref.back() != '}')
+    return false;
+  const std::string_view digits =
+      ref.substr(prefix.size(), ref.size() - prefix.size() - 1);
+  if (digits.empty() || digits.size() > 20)
+    return false;
+  for (const char c : digits)
+    if (c < '0' || c > '9')
+      return false;
+  return true;
+}
+
 // A synchronously rejected write still returns a settleable slot (id 0) so
 // the caller's poll path is uniform with a submitted job.
 Git_request rejected_git(std::string error) {
@@ -1381,6 +1403,71 @@ Stash_request Client::request_stashes(std::filesystem::path repo_root) {
         settle_list(*slot, result, stop, "stash", parse_stashes);
       });
   return Stash_request{id, std::move(slot)};
+}
+
+Stash_patch_request Client::request_stash_patch(
+    std::filesystem::path repo_root, std::string ref) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Stash_patch_slot>();
+  if (!valid_stash_ref(ref)) {
+    std::lock_guard lock(slot->mutex);
+    slot->failed = true;
+    slot->error = "invalid stash reference";
+    slot->done = true;
+    return {0, std::move(slot)};
+  }
+
+  // Pin the output shape against user config exactly like request_diff: no
+  // C-quoted paths, no external/textconv drivers, readable three-line
+  // context. The ref is the last positional and cannot start with '-'.
+  std::vector<std::string> args{"-c",       "core.quotePath=false",
+                                "stash",    "show",
+                                "-p",       "--no-color",
+                                "--no-ext-diff", "--no-textconv",
+                                "-U3",      std::move(ref)};
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root),
+                    args = std::move(args)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        const Command_result result = run(root, args, k_local_timeout, stop);
+        const bool cancelled = stop.stop_requested() || result.cancelled;
+        bool no_repo = false;
+        bool failed = false;
+        std::string error;
+        std::optional<std::string> patch;
+        if (!cancelled) {
+          if (result.output_truncated) {
+            // A prefix cut mid-hunk is not a usable patch.
+            failed = true;
+            error = "git stash show output truncated";
+          } else if (is_diff_outside_repo(result)) {
+            no_repo = true;
+          } else if (!result.ok()) {
+            failed = true;
+            error = result.err.empty() ? "git stash show failed" : result.err;
+          } else {
+            patch = std::move(result.out); // an empty patch is ok
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->patch = std::move(patch);
+        slot->done = true;
+      });
+  return Stash_patch_request{id, std::move(slot)};
 }
 
 Tag_request Client::request_tags(std::filesystem::path repo_root) {

@@ -4976,6 +4976,138 @@ TEST_CASE("git seam: run_async completes only on the service pump") {
   CHECK(view["R2"]["code"].get<int>() == 0);
 }
 
+TEST_CASE("git bindings: typed stash writes drop through the kernel") {
+  const auto root = make_git_repo("otter_script_git_typed_stash");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  git_write(root / "a.txt", "stashed\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-m", "typed"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    DROP_ID = otter.git.stash_drop(0, function(r) DROP = r end)
+    BAD_ID = otter.git.stash_pop("x", function(r) BAD_RAN = true end)
+    NEG_ID = otter.git.stash_drop(-1, function(r) NEG_RAN = true end)
+  )lua");
+  CHECK(lua_integer(view, "DROP_ID") > 0);
+  CHECK(lua_integer(view, "BAD_ID") == 0);
+  CHECK(lua_integer(view, "NEG_ID") == 0);
+  pump_service_until(app,
+                     [&] { return lua_type(view, "DROP") == sol::type::table; });
+  const sol::table dropped = view["DROP"];
+  CHECK(dropped["code"].get<int>() == 0);
+  CHECK_FALSE(dropped["cancelled"].get<bool>());
+  const auto listed =
+      otter::git::run(root, {"stash", "list"}, otter::git::k_status_timeout);
+  REQUIRE(listed.ok());
+  CHECK(listed.out.empty());
+
+  // A second drop on the now-empty stack settles non-zero with git's text.
+  view.safe_script(R"lua(
+    DROP2_ID = otter.git.stash_drop(0, function(r) DROP2 = r end)
+  )lua");
+  CHECK(lua_integer(view, "DROP2_ID") > 0);
+  pump_service_until(
+      app, [&] { return lua_type(view, "DROP2") == sol::type::table; });
+  const sol::table second = view["DROP2"];
+  CHECK(second["code"].get<int>() != 0);
+  const std::string text = second["err"].get<std::string>() +
+                           second["out"].get<std::string>();
+  CHECK_FALSE(text.empty());
+
+  // The rejected calls never registered a callback.
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK(lua_type(view, "BAD_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "NEG_RAN") == sol::type::nil);
+}
+
+TEST_CASE("git bindings: typed worktree writes lock, unlock and remove") {
+  const auto root = make_git_repo("otter_script_git_typed_worktree");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  const std::filesystem::path sibling =
+      otter::test::fresh_temp_dir("otter_script_git_typed_wt");
+  REQUIRE(otter::git::run(root, {"worktree", "add", sibling.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view["WT"] = sibling.string();
+  view["MAIN"] = root.string();
+
+  view.safe_script(R"lua(
+    LOCK_ID = otter.git.worktree_lock(WT, function(r) LOCK = r end)
+  )lua");
+  CHECK(lua_integer(view, "LOCK_ID") > 0);
+  pump_service_until(app,
+                     [&] { return lua_type(view, "LOCK") == sol::type::table; });
+  CHECK(view["LOCK"]["code"].get<int>() == 0);
+  const auto locked =
+      otter::git::run(root, {"worktree", "list", "--porcelain"},
+                      otter::git::k_status_timeout);
+  REQUIRE(locked.ok());
+  CHECK(locked.out.find("locked") != std::string::npos);
+
+  view.safe_script(R"lua(
+    UNLOCK_ID = otter.git.worktree_unlock(WT, function(r) UNLOCK = r end)
+  )lua");
+  pump_service_until(
+      app, [&] { return lua_type(view, "UNLOCK") == sol::type::table; });
+  CHECK(view["UNLOCK"]["code"].get<int>() == 0);
+  const auto unlocked =
+      otter::git::run(root, {"worktree", "list", "--porcelain"},
+                      otter::git::k_status_timeout);
+  REQUIRE(unlocked.ok());
+  CHECK(unlocked.out.find("locked") == std::string::npos);
+
+  view.safe_script(R"lua(
+    REMOVE_ID = otter.git.worktree_remove(WT, function(r) REMOVE = r end)
+  )lua");
+  pump_service_until(
+      app, [&] { return lua_type(view, "REMOVE") == sol::type::table; });
+  CHECK(view["REMOVE"]["code"].get<int>() == 0);
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(sibling, ec));
+
+  view.safe_script(R"lua(
+    MAIN_ID = otter.git.worktree_remove(MAIN, function(r) MAIN_RESULT = r end)
+  )lua");
+  pump_service_until(app, [&] {
+    return lua_type(view, "MAIN_RESULT") == sol::type::table;
+  });
+  const sol::table main_result = view["MAIN_RESULT"];
+  CHECK(main_result["code"].get<int>() != 0);
+  CHECK(main_result["err"].get<std::string>().find(
+            "cannot remove the main worktree") != std::string::npos);
+}
+
 TEST_CASE("git seam: malformed requests return zero and drop the callback") {
   const auto root = make_git_repo("otter_script_git_bad");
   force_branch_main(root);
@@ -5868,6 +6000,29 @@ TEST_CASE("git actions: a read-only instance refuses every write") {
   auto staged = otter::git::run(root, {"diff", "--cached", "--name-only"},
                                 otter::git::k_status_timeout);
   CHECK(staged.out.empty());
+
+  // The stash commands share the same read-only guard: Drop refuses before
+  // its confirmation card and the entry survives. The handler runs
+  // synchronously, so the check needs no wait (and cannot ride a stale
+  // history entry, which the identical-text dedup would keep front-most).
+  git_write(root / "a.txt", "stashed\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-m", "read-only"},
+                          otter::git::k_local_timeout)
+              .ok());
+  while (app.git_panel_active_tab() != 4) {
+    view.safe_script(
+        "assert(otter.command.execute('git_panel_next_tab') == true)");
+  }
+  pump_service_until(app, [&] { return panel->rows().size() == 1; });
+  view.safe_script("assert(otter.command.execute('git_stash_drop') == true)");
+  CHECK(app.popup_count() == 0); // the guard refused before the card
+  const auto *current = app.notifications().current();
+  REQUIRE(current != nullptr);
+  CHECK(current->text == "Read-only instance");
+  const auto stashes =
+      otter::git::run(root, {"stash", "list"}, otter::git::k_status_timeout);
+  REQUIRE(stashes.ok());
+  CHECK_FALSE(stashes.out.empty());
 }
 
 TEST_CASE("git actions: a failed commit surfaces git's stderr") {
@@ -6412,7 +6567,7 @@ TEST_CASE("git menu: max_rows truncates and reports it") {
   CHECK(build.truncated);
 }
 
-TEST_CASE("git menu: the built-in plugin fills the three tab tables") {
+TEST_CASE("git menu: the built-in plugin fills the five tab tables") {
   const auto root = make_git_repo("otter_v2c1_menu_plugin");
   force_branch_main(root);
   git_write(root / "a.txt", "one\n");
@@ -6458,8 +6613,12 @@ TEST_CASE("git menu: the built-in plugin fills the three tab tables") {
   CHECK(names("history") ==
         std::vector<std::string>{"git_panel_open", "git_copy_hash"});
   CHECK(names("remotes").empty());
-  CHECK(names("stash").empty());
-  CHECK(names("worktrees").empty());
+  CHECK(names("stash") ==
+        std::vector<std::string>{"git_panel_open", "git_stash_pop",
+                                 "git_stash_apply", "git_stash_drop"});
+  CHECK(names("worktrees") ==
+        std::vector<std::string>{"git_worktree_remove", "git_worktree_lock",
+                                 "git_worktree_unlock"});
 }
 
 TEST_CASE("git menu: without the plugin the tables stay empty") {

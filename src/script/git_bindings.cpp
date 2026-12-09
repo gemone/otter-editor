@@ -9,6 +9,8 @@
 #include "ui/git_view.h"
 
 #include <cstddef>
+#include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -58,6 +60,58 @@ std::uint64_t start_git_job(ScriptEngine &engine, app::App &app,
 
 // The active tab label in the contract's spelling ("status", "branches",
 // "remotes"): the view's own lowercase mapping (Git_view::active_tab_name).
+
+// A typed write's index argument: a non-negative integral Lua number within
+// a sane bound. Wrong type, a negative value, a fractional value or an
+// out-of-range one is misuse (one warning, no job), matching run_async's
+// value contract.
+std::optional<std::size_t> stash_index_arg(sol::object value) {
+  if (value.get_type() != sol::type::number)
+    return std::nullopt;
+  const double raw = value.as<double>();
+  if (!(raw >= 0.0) || raw > 1'000'000'000.0 || raw != std::floor(raw))
+    return std::nullopt;
+  return static_cast<std::size_t>(raw);
+}
+
+// A typed worktree path argument: a non-empty, absolute, representable
+// UTF-8 path. Empty/unrepresentable/relative is misuse (one warning, no
+// job); the kernel validates again, but the seam should fail early.
+std::optional<std::filesystem::path> worktree_path_arg(sol::object value) {
+  if (value.get_type() != sol::type::string)
+    return std::nullopt;
+  const auto text = value.as<std::string>();
+  auto path = path_from_utf8(text);
+  if (!path || path->empty() || path->is_relative())
+    return std::nullopt;
+  return path;
+}
+
+// The shared typed-write seam: validate the one positional argument, then
+// hand the App a job id. Misuse is one warning and id 0 (no callback), the
+// same value contract as run_async.
+template <class Value, class Submit>
+std::uint64_t typed_git_job(ScriptEngine &engine, app::App *app,
+                            std::string_view where, sol::object arg,
+                            sol::protected_function callback,
+                            std::optional<Value> (*validate)(sol::object),
+                            Submit submit) {
+  return guarded(where, std::uint64_t{0}, [&]() -> std::uint64_t {
+    if (app == nullptr) {
+      log_.warning("{}: no editor session", where);
+      return 0;
+    }
+    const auto value = validate(arg);
+    if (!value) {
+      log_.warning("{}: invalid argument", where);
+      return 0;
+    }
+    return start_git_job(engine, *app, std::move(callback),
+                         [app, value = *value, &submit](std::uint64_t id) {
+                           return submit(*app, id, value);
+                         });
+  });
+}
 
 } // namespace
 
@@ -359,6 +413,95 @@ void Git_bindings::bind_all(sol::state &lua) {
             });
       });
   record_api_entry(manifest, "git.run_shell_async", "line:string, cb:function",
+                   "integer");
+
+  // Typed writes (G-V2c-2): the kernel's stash/worktree writes carry the
+  // G-K8 safeguards (path validation, the worktree remove pre-flight), so
+  // the seam exposes them as typed functions instead of raw argv. Each
+  // returns the job id or 0 (misuse/no session/no job); the callback gets
+  // the same {code, out, err, timed_out, cancelled} table as run_async.
+  git.set_function(
+      "stash_pop",
+      [app, &engine](sol::object index_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::size_t>(
+            engine, app, "otter.git.stash_pop", index_obj, std::move(cb),
+            &stash_index_arg, [](app::App &a, std::uint64_t id,
+                                 std::size_t index) {
+              return a.git_stash_pop(id, index);
+            });
+      });
+  record_api_entry(manifest, "git.stash_pop", "index:integer, cb:function",
+                   "integer");
+
+  git.set_function(
+      "stash_apply",
+      [app, &engine](sol::object index_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::size_t>(
+            engine, app, "otter.git.stash_apply", index_obj, std::move(cb),
+            &stash_index_arg, [](app::App &a, std::uint64_t id,
+                                 std::size_t index) {
+              return a.git_stash_apply(id, index);
+            });
+      });
+  record_api_entry(manifest, "git.stash_apply", "index:integer, cb:function",
+                   "integer");
+
+  git.set_function(
+      "stash_drop",
+      [app, &engine](sol::object index_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::size_t>(
+            engine, app, "otter.git.stash_drop", index_obj, std::move(cb),
+            &stash_index_arg, [](app::App &a, std::uint64_t id,
+                                 std::size_t index) {
+              return a.git_stash_drop(id, index);
+            });
+      });
+  record_api_entry(manifest, "git.stash_drop", "index:integer, cb:function",
+                   "integer");
+
+  git.set_function(
+      "worktree_remove",
+      [app, &engine](sol::object path_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::filesystem::path>(
+            engine, app, "otter.git.worktree_remove", path_obj, std::move(cb),
+            &worktree_path_arg, [](app::App &a, std::uint64_t id,
+                                   const std::filesystem::path &path) {
+              return a.git_worktree_remove(id, path);
+            });
+      });
+  record_api_entry(manifest, "git.worktree_remove", "path:string, cb:function",
+                   "integer");
+
+  git.set_function(
+      "worktree_lock",
+      [app, &engine](sol::object path_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::filesystem::path>(
+            engine, app, "otter.git.worktree_lock", path_obj, std::move(cb),
+            &worktree_path_arg, [](app::App &a, std::uint64_t id,
+                                   const std::filesystem::path &path) {
+              return a.git_worktree_lock(id, path);
+            });
+      });
+  record_api_entry(manifest, "git.worktree_lock", "path:string, cb:function",
+                   "integer");
+
+  git.set_function(
+      "worktree_unlock",
+      [app, &engine](sol::object path_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::filesystem::path>(
+            engine, app, "otter.git.worktree_unlock", path_obj, std::move(cb),
+            &worktree_path_arg, [](app::App &a, std::uint64_t id,
+                                   const std::filesystem::path &path) {
+              return a.git_worktree_unlock(id, path);
+            });
+      });
+  record_api_entry(manifest, "git.worktree_unlock", "path:string, cb:function",
                    "integer");
 
   // otter.git.cancel(id): drop the callback and mark the App entry. The

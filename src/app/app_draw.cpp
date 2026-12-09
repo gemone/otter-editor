@@ -1081,6 +1081,11 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
                              "History", "Stash",    "Worktrees"};
     git_panel_loads_.clear();
     git_pending_commit_oid_.reset();
+    git_stash_patch_.reset();
+    if (status_notice_ == "Loading commit…")
+      status_notice_.clear();
+    if (status_notice_ == "Loading stash…")
+      status_notice_.clear();
     git_panel_generation_ =
         git_cache_ != nullptr ? git_cache_->generation() : 0;
     git_panel_events_ =
@@ -1129,7 +1134,10 @@ bool App::destroy_panel(const std::string &id) {
     // A detail resolving after the panel closed must not open a buffer, and
     // its "Loading commit…" notice would outlive its tab.
     git_pending_commit_oid_.reset();
+    git_stash_patch_.reset();
     if (status_notice_ == "Loading commit…")
+      status_notice_.clear();
+    if (status_notice_ == "Loading stash…")
       status_notice_.clear();
   }
   // The drag's hit points into panel_layout_; remove_leaf can destroy the

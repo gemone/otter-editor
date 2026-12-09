@@ -6014,11 +6014,21 @@ TEST_CASE("git actions: a read-only instance refuses every write") {
         "assert(otter.command.execute('git_panel_next_tab') == true)");
   }
   pump_service_until(app, [&] { return panel->rows().size() == 1; });
+  const auto &before_history = app.notifications().history();
+  const std::uint64_t before_id =
+      before_history.empty() ? 0 : before_history.front().id;
+  const std::size_t before_count =
+      before_history.empty() ? 0 : before_history.front().count;
   view.safe_script("assert(otter.command.execute('git_stash_drop') == true)");
   CHECK(app.popup_count() == 0); // the guard refused before the card
-  const auto *current = app.notifications().current();
-  REQUIRE(current != nullptr);
-  CHECK(current->text == "Read-only instance");
+  const auto &history = app.notifications().history();
+  REQUIRE(!history.empty());
+  CHECK(history.front().text == "Read-only instance");
+  // The refusal is a NEW post (new id) or was deduplicated into the visible
+  // one (same id, higher count); an unchanged entry would mean it never ran.
+  const bool refreshed = history.front().id != before_id ||
+                         history.front().count > before_count;
+  CHECK(refreshed);
   const auto stashes =
       otter::git::run(root, {"stash", "list"}, otter::git::k_status_timeout);
   REQUIRE(stashes.ok());

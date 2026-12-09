@@ -1084,8 +1084,7 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     git_stash_patch_.reset();
     if (status_notice_ == "Loading commit…")
       status_notice_.clear();
-    if (status_notice_ == "Loading stash…")
-      status_notice_.clear();
+    clear_stash_loading_notice();
     git_panel_generation_ =
         git_cache_ != nullptr ? git_cache_->generation() : 0;
     git_panel_events_ =
@@ -1137,8 +1136,7 @@ bool App::destroy_panel(const std::string &id) {
     git_stash_patch_.reset();
     if (status_notice_ == "Loading commit…")
       status_notice_.clear();
-    if (status_notice_ == "Loading stash…")
-      status_notice_.clear();
+    clear_stash_loading_notice();
   }
   // The drag's hit points into panel_layout_; remove_leaf can destroy the
   // hit's split node (a single-child collapse), so the drag ends BEFORE the

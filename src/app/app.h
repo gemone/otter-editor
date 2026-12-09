@@ -2107,6 +2107,9 @@ private:
   // Open (or focus) the generated read-only buffer for one stash patch,
   // titled "<ref> (stash)".
   void open_stash_patch(const std::string &ref, std::string text);
+  // Clear either stash-loading notice ("Loading stash…" or the refusal that
+  // a different read was still in flight) once the read is no longer.
+  void clear_stash_loading_notice();
   // Find a tab by its display name and make it active; false when absent.
   bool focus_tab_named(const std::string &name);
   void git_panel_activate(const ui::Git_view::Row &row);

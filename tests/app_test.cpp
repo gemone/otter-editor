@@ -12442,6 +12442,45 @@ TEST_CASE("git panel: a stash read outside a repository reports it") {
   REQUIRE_FALSE(ec);
 }
 
+TEST_CASE("git panel: a second stash Enter while one is loading is refused") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_stash_twice");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "first stash\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "first"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(repo.root / "b.txt", "second stash\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-u", "-m", "second"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  REQUIRE(view->rows()[0].id == "stash@{0}");
+
+  const std::size_t tabs = app.tab_count();
+  otter::test::run_command(app, "list_activate"); // stash@{0} starts loading
+  REQUIRE(view->select_row(1));                   // stash@{1}
+  otter::test::run_command(app, "list_activate");
+  CHECK(app.status_notice() == "A stash diff is still loading");
+  pump_service_until(app, [&] { return app.tab_count() == tabs + 1; });
+  // The first read still lands: one buffer, for the first stash.
+  CHECK(app.tab_display_name(app.active_tab_index()) == "stash@{0} (stash)");
+  // The refusal notice retires with the read it described.
+  CHECK(app.status_notice() != "A stash diff is still loading");
+}
+
 TEST_CASE("git panel: the Worktrees tab lists linked worktrees and Enter is a "
           "notice") {
   REQUIRE(g_dummy_env);

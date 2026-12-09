@@ -276,8 +276,7 @@ bool App::git_panel_sync() {
     git_panel_tabs_.history_empty.clear();
     git_pending_commit_oid_.reset();
     git_stash_patch_.reset();
-    if (status_notice_ == "Loading stash…")
-      status_notice_.clear();
+    clear_stash_loading_notice();
     git_panel_tabs_.status_empty.clear();
     rebuild_git_panel_rows();
     git_panel_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
@@ -705,6 +704,12 @@ void App::open_commit_detail(const git::Commit_detail &detail) {
   static_cast<void>(open_buffer_text(title, std::move(text), true));
 }
 
+void App::clear_stash_loading_notice() {
+  if (status_notice_ == "Loading stash…" ||
+      status_notice_ == "A stash diff is still loading")
+    status_notice_.clear();
+}
+
 bool App::service_git_stash_patch() {
   if (!git_stash_patch_)
     return false;
@@ -734,8 +739,7 @@ bool App::service_git_stash_patch() {
   if (cancelled || stale) {
     // The workspace moved (or the job was killed): its bytes name the old
     // repository, so no buffer opens.
-    if (status_notice_ == "Loading stash…")
-      status_notice_.clear();
+    clear_stash_loading_notice();
     return true;
   }
   if (failed) {
@@ -748,8 +752,7 @@ bool App::service_git_stash_patch() {
     return true;
   }
   open_stash_patch(ref, patch ? std::move(*patch) : std::string{});
-  if (status_notice_ == "Loading stash…")
-    status_notice_.clear();
+  clear_stash_loading_notice();
   return true;
 }
 
@@ -1096,8 +1099,14 @@ void App::git_panel_activate(const ui::Git_view::Row &row) {
     const std::string title = ref + " (stash)";
     if (focus_tab_named(title))
       return;
-    if (git_stash_patch_ && git_stash_patch_->ref == ref)
-      return; // already loading
+    if (git_stash_patch_) {
+      if (git_stash_patch_->ref == ref)
+        return; // already loading this one
+      // One in-flight read: reuse a ready buffer already open for the other
+      // stash; otherwise say why nothing happened instead of dropping it.
+      status_notice_ = "A stash diff is still loading";
+      return;
+    }
     if (!git_client_ || !git_cache_ || !git_cache_->root()) {
       status_notice_ = "No repository";
       return;

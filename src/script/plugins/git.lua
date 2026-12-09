@@ -481,9 +481,9 @@ otter.command.register("git_stash_drop", {
     local row = stash_selection()
     if row == nil then return end
     local ref = row.ref
-    local index = stash_index(ref)
+    local index, why = stash_index(ref)
     if index == nil then
-      post("warn", "Stash reference is not a number")
+      post("warn", why)
       return
     end
     otter.message.post("warn", "Drop stash " .. ref .. "?", {

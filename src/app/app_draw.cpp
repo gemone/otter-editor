@@ -5,6 +5,7 @@
 #include "editor/wrap.h"
 #include "file/file.h"
 #include "file/operations.h"
+#include "git/cache.h"
 #include "history/blake3.h"
 #include "history/linear_history.h"
 #include "history/paths.h"
@@ -1050,6 +1051,10 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
         [this](const std::string &path) { git_panel_activate(path); });
     view->bind_default_keys(commands_);
     git_panel_ = view.get();
+    // A recreate (script rollback, a destroy+create pair) must not show a
+    // blank view until the next install paints rows.
+    rebuild_git_panel_rows();
+    git_panel_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
     content = std::move(view);
   } else if (kind == "placeholder") {
     content = std::make_unique<ui::Placeholder_view>(id);

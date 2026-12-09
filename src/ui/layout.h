@@ -85,6 +85,11 @@ public:
   // stage-16 pane split refuses to grow past its configured limit.
   std::size_t depth() const;
 
+  // True when any leaf in this subtree names `id`. A wholesale layout swap
+  // (otter.layout.set) uses it to retire App-wired panels the new tree
+  // omits.
+  bool contains_leaf(std::string_view id) const;
+
   // Fill `out` with each visible leaf's rectangle. Hidden leaves do not
   // take part at all: the remaining siblings grow proportionally.
   using Visible = std::function<bool(std::string_view)>;

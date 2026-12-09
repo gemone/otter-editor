@@ -11521,8 +11521,7 @@ TEST_CASE("git panel: the toggle docks left of the editor and shows rows") {
   write_repo_file(repo.root / "a.txt", "one changed\n"); // unstaged
   write_repo_file(repo.root / "new.txt", "n\n");          // untracked
 
-  App app;
-  otter::test::hide_files_panel(app);
+  App app; // the files sidebar stays visible: the default docking shape
   pump_service_until(app, [&] {
     return cache_bound_to(app, repo.root) &&
            app.git_cache()->get().has_value();
@@ -11542,12 +11541,25 @@ TEST_CASE("git panel: the toggle docks left of the editor and shows rows") {
   CHECK(view->rows()[4].path == "new.txt");
   CHECK(view->selected() == 1); // the first file row, not the header
 
-  // Docked between the (hidden) files leaf and the editor column.
+  // Docked between the files sidebar and the editor column, spanning the
+  // FULL height (a leaf split inside the column would only be as tall as
+  // the editor).
+  const otter::ui::Rect files_rect = panel_of(app, "files")->rect();
   const otter::ui::Rect git_rect = panel_of(app, "git")->rect();
   const otter::ui::Rect editor_rect = panel_of(app, "editor")->rect();
   CHECK_FALSE(git_rect.empty());
-  CHECK(git_rect.x < editor_rect.x);
+  CHECK(files_rect.x + files_rect.w <= git_rect.x + 0.5f);
   CHECK(git_rect.x + git_rect.w <= editor_rect.x + 0.5f);
+  CHECK(git_rect.y == doctest::Approx(files_rect.y));
+  CHECK(git_rect.h == doctest::Approx(files_rect.h));
+
+  // A visible sibling below the editor (the output log) keeps the panel
+  // full-height while the editor shrinks.
+  REQUIRE(app.set_panel_visible("output", true));
+  const otter::ui::Rect git_wide = panel_of(app, "git")->rect();
+  const otter::ui::Rect editor_shrunk = panel_of(app, "editor")->rect();
+  CHECK(editor_shrunk.h < git_wide.h);
+  CHECK(git_wide.h == doctest::Approx(panel_of(app, "files")->rect().h));
 
   // The terminal-toggle shape: focused+visible hides, then shows again.
   REQUIRE(app.git_panel_toggle());
@@ -11704,4 +11716,102 @@ TEST_CASE("git panel: the C++ default keys drive the focused list") {
   CHECK(app.git_panel_view()->rows()[app.git_panel_view()->selected()].path ==
         "b.txt");
   CHECK(app.git_panel_view()->selected() != before);
+}
+
+TEST_CASE("git panel: an untracked row opens an empty-vs-worktree pair") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_untracked");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "new.txt", "n\n");            // untracked file
+  write_repo_file(repo.root / "dir" / "x.txt", "x\n");      // untracked dir
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 3; });
+  REQUIRE(view->rows()[1].path == "dir/");
+  REQUIRE(view->rows()[2].path == "new.txt");
+
+  // An untracked directory row is a notice, never a diff.
+  REQUIRE(view->selected() == 1);
+  otter::test::run_command(app, "list_activate");
+  CHECK(app.status_notice() == "Untracked directory: dir/");
+  CHECK(app.diff_pair_count() == 0);
+
+  // The untracked file diffs as empty vs its worktree bytes.
+  otter::test::run_command(app, "list_next");
+  REQUIRE(view->rows()[view->selected()].path == "new.txt");
+  otter::test::run_command(app, "list_activate");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/ (index)");
+  CHECK(otter::test::text_of(app.document()).empty());
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "b/new.txt (worktree)");
+  CHECK(otter::test::text_of(app.document()) == "n\n");
+}
+
+TEST_CASE("git panel: a destroyed panel recreates with fresh rows") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_destroy");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "a changed\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  pump_service_until(app, [&] { return app.git_panel_view()->rows().size() == 2; });
+  const std::string panel_id(panel_of(app, "git")->id());
+  CHECK(panel_id == "git");
+
+  REQUIRE(app.destroy_panel("git"));
+  CHECK(app.git_panel_view() == nullptr);
+
+  // Recreated lazily: same id, rows rebuilt at once, re-docked (a non-empty
+  // rect), not a blank view.
+  REQUIRE(app.git_panel_toggle());
+  REQUIRE(app.git_panel_view() != nullptr);
+  CHECK(app.git_panel_view()->rows().size() == 2);
+  CHECK_FALSE(panel_of(app, "git")->rect().empty());
+}
+
+TEST_CASE("git panel: a layout swap that omits it resets the dock") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_layout_set");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "a changed\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  pump_service_until(app, [&] { return app.git_panel_view()->rows().size() == 2; });
+
+  // otter.layout.set replaces the tree: the omitted git panel goes hidden
+  // and the next toggle re-docks it instead of focusing an empty slot.
+  app.set_panel_layout(otter::app::make_default_panel_layout());
+  CHECK_FALSE(panel_of(app, "git")->visible());
+  CHECK(panel_of(app, "git")->rect().empty());
+  REQUIRE(app.git_panel_toggle());
+  CHECK(panel_of(app, "git")->visible());
+  CHECK_FALSE(panel_of(app, "git")->rect().empty());
 }

@@ -15,10 +15,14 @@
 #include "git/cache.h"
 #include "git/client.h"
 #include "git/diff_map.h"
+#include "platform/config.h"
 #include "ui/editor_view.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <fstream>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -115,10 +119,49 @@ Side_poll poll_git_side(const std::shared_ptr<git::Git_slot> &slot) {
   return out;
 }
 
+// The empty side of an untracked comparison: a zero-byte file under the
+// cache dir. The client's --no-index request takes a caller-owned temp path;
+// service_diff_jobs removes it when the diff settles (an aborted quit may
+// leave one zero-byte file behind, which is harmless).
+std::filesystem::path make_untracked_temp() {
+  const std::filesystem::path cache = platform::cache_dir();
+  if (cache.empty())
+    return {};
+  const std::filesystem::path dir = cache / "git-diff";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec)
+    return {};
+  static std::atomic<std::uint64_t> sequence{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path file =
+      dir / ("untracked-" + std::to_string(stamp) + "-" +
+             std::to_string(sequence.fetch_add(1)) + ".tmp");
+  std::ofstream out(file, std::ios::binary | std::ios::trunc);
+  if (!out.good())
+    return {};
+  out.close();
+  if (!out.good())
+    return {};
+  return file;
+}
+
 } // namespace
 
 bool App::open_diff(std::string path, git::Diff_range range, std::string a,
                     std::string b) {
+  return open_diff_impl(std::move(path), range, std::move(a), std::move(b),
+                        /*untracked=*/false);
+}
+
+bool App::open_diff_untracked(std::string path) {
+  return open_diff_impl(std::move(path), git::Diff_range::worktree_vs_index,
+                        std::string{}, std::string{}, /*untracked=*/true);
+}
+
+bool App::open_diff_impl(std::string path, git::Diff_range range, std::string a,
+                         std::string b, bool untracked) {
   if (path.empty() || path.find('\0') != std::string::npos) {
     status_notice_ = "No file path";
     return false;
@@ -139,7 +182,7 @@ bool App::open_diff(std::string path, git::Diff_range range, std::string a,
   // A live pair for the identical request is re-focused, never duplicated.
   for (const Diff_pair &pair : diff_pairs_) {
     if (pair.path == path && pair.range == range && pair.a == a &&
-        pair.b == b && reuse_diff_pair(pair)) {
+        pair.b == b && pair.untracked == untracked && reuse_diff_pair(pair)) {
       return true;
     }
   }
@@ -149,14 +192,10 @@ bool App::open_diff(std::string path, git::Diff_range range, std::string a,
   // be dropped, so it never answers the new request.
   for (const Diff_build &build : diff_builds_)
     if (build.path == path && build.range == range && build.a == a &&
-        build.b == b && build.generation == cache->generation())
+        build.b == b && build.untracked == untracked &&
+        build.generation == cache->generation())
       return true;
-  git::Diff_request request =
-      client->request_diff(*cache->root(), range, path, a, b);
-  if (request.slot == nullptr || request.id == 0) {
-    status_notice_ = "Cannot read the diff";
-    return false;
-  }
+
   Diff_build build;
   build.id = next_diff_id_++;
   build.path = std::move(path);
@@ -164,6 +203,32 @@ bool App::open_diff(std::string path, git::Diff_range range, std::string a,
   build.a = std::move(a);
   build.b = std::move(b);
   build.generation = cache->generation();
+  build.untracked = untracked;
+
+  git::Diff_request request;
+  if (untracked) {
+    // `git diff` has no index side for a file git does not know: compare an
+    // empty temp file against the worktree path with --no-index (exit 1
+    // means "there are differences", which the client treats as success).
+    build.temp_path = make_untracked_temp();
+    if (build.temp_path.empty()) {
+      status_notice_ = "Cannot read the diff";
+      return false;
+    }
+    request = client->request_diff_no_index(*cache->root(), build.temp_path,
+                                            build.path);
+  } else {
+    request = client->request_diff(*cache->root(), range, build.path, build.a,
+                                   build.b);
+  }
+  if (request.slot == nullptr || request.id == 0) {
+    if (!build.temp_path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(build.temp_path, ec);
+    }
+    status_notice_ = "Cannot read the diff";
+    return false;
+  }
   build.diff_slot = std::move(request.slot);
   diff_builds_.push_back(std::move(build));
   return true;
@@ -174,9 +239,9 @@ std::size_t App::diff_pair_count() {
   return diff_pairs_.size();
 }
 
-void App::service_diff_jobs() {
+bool App::service_diff_jobs() {
   if (diff_builds_.empty())
-    return;
+    return false;
   // Pick one build with a settled stage. Building a pair opens tabs and
   // fires hooks (which may queue another diff), so a local moved-out copy
   // keeps this pass independent of vector reallocation.
@@ -209,7 +274,7 @@ void App::service_diff_jobs() {
     }
   }
   if (pick == diff_builds_.size())
-    return;
+    return false;
   Diff_build build = std::move(diff_builds_[pick]);
   diff_builds_.erase(diff_builds_.begin() +
                      static_cast<std::ptrdiff_t>(pick));
@@ -219,10 +284,12 @@ void App::service_diff_jobs() {
   // side texts in the new workspace.
   if (git_cache_ == nullptr || !git_cache_->root() ||
       build.generation != git_cache_->generation())
-    return;
+    return true; // the stale build went away
 
   bool keep = true;
+  bool acted = false;
   if (!build.diff_settled) {
+    acted = true; // every path below settles, fails or drops the build
     std::optional<git::File_diff> diff;
     bool cancelled = false;
     bool no_repo = false;
@@ -235,6 +302,13 @@ void App::service_diff_jobs() {
       failed = build.diff_slot->failed;
       error = build.diff_slot->error;
       diff = std::move(build.diff_slot->diff);
+    }
+    // The untracked form's empty side file has done its job once the diff
+    // settled, whatever the outcome.
+    if (!build.temp_path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(build.temp_path, ec);
+      build.temp_path.clear();
     }
     if (cancelled ||
         (git_cache_ != nullptr && build.generation != git_cache_->generation())) {
@@ -252,8 +326,10 @@ void App::service_diff_jobs() {
       status_notice_ = "Binary file: " + build.path;
       keep = false;
     } else {
-      build.old_path = diff->old_path;
-      build.new_path = diff->new_path;
+      // The no-index diff names the empty temp as its old side; the pair's
+      // old side is empty by definition, and the new side is the path.
+      build.old_path = build.untracked ? std::string{} : diff->old_path;
+      build.new_path = build.untracked ? build.path : diff->new_path;
       build.diff = std::move(*diff);
       build.diff_settled = true;
       keep = start_diff_side_fetches(build);
@@ -265,7 +341,7 @@ void App::service_diff_jobs() {
       Side_poll side = poll_git_side(build.old_slot);
       if (side.pending) {
         diff_builds_.push_back(std::move(build));
-        return;
+        return acted;
       }
       if (!side.ok) {
         status_notice_ =
@@ -274,13 +350,14 @@ void App::service_diff_jobs() {
       } else {
         build.old_text = std::move(side.text);
         build.old_ready = true;
+        acted = true;
       }
     }
     if (keep && build.new_slot && !build.new_ready) {
       Side_poll side = poll_git_side(build.new_slot);
       if (side.pending) {
         diff_builds_.push_back(std::move(build));
-        return;
+        return acted;
       }
       if (!side.ok) {
         status_notice_ =
@@ -289,6 +366,7 @@ void App::service_diff_jobs() {
       } else {
         build.new_text = std::move(side.text);
         build.new_ready = true;
+        acted = true;
       }
     }
   }
@@ -299,6 +377,7 @@ void App::service_diff_jobs() {
   }
   if (keep)
     diff_builds_.push_back(std::move(build));
+  return true; // built a pair or dropped the build with a notice
 }
 
 bool App::start_diff_side_fetches(Diff_build &build) {
@@ -470,6 +549,7 @@ bool App::build_diff_pair(Diff_build &build) {
   pair.a = build.a;
   pair.b = build.b;
   pair.generation = build.generation;
+  pair.untracked = build.untracked;
   pair.diff = std::move(build.diff);
   diff_pairs_.push_back(std::move(pair));
   return true;

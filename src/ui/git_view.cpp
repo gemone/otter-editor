@@ -28,14 +28,15 @@ void Git_view::set_tabs(std::vector<std::string> tabs) {
 }
 
 void Git_view::set_rows(std::vector<Row> rows) {
-  // The selected path survives a rebuild (the snapshot refreshes in place);
-  // a vanished row falls back to the first file row.
+  // The selected path survives a rebuild (the snapshot refreshes in place)
+  // and so does the viewport offset — a rebuild is not a scroll reset. A
+  // vanished row falls back to the first file row; the next paint reveals a
+  // changed selection.
   std::string keep;
   if (const Row *current = selected_row())
     keep = current->path;
   rows_ = std::move(rows);
   selected_ = 0;
-  first_ = 0;
   if (!keep.empty()) {
     for (std::size_t i = 0; i < rows_.size(); ++i)
       if (!rows_[i].header && rows_[i].path == keep) {
@@ -140,8 +141,13 @@ bool Git_view::on_mouse_press(float /*local_x*/, float local_y,
                               unsigned /*clicks*/, std::uint8_t /*mods*/) {
   if (line_h_ <= 0.0f || viewport_rows_ == 0)
     return false;
+  // Clamp the hit to the rows actually painted: a press in the partial
+  // strip below the last full row must not activate an undrawn row.
+  const std::size_t remaining =
+      first_ < rows_.size() ? rows_.size() - first_ : 0;
+  const std::size_t painted = std::min(viewport_rows_, remaining);
   const auto hit = list_view::row_at(local_y - rows_top_, line_h_, first_,
-                                     rows_.size());
+                                     first_ + painted);
   if (!hit)
     return false;
   if (rows_[*hit].header)
@@ -165,11 +171,28 @@ void Git_view::render(render::Backend &backend, const Rect &rect,
   const render::Color dim = dim_color(chrome.styles);
   const render::Color sel =
       chrome_color(chrome.styles, "panel", "git", "selection", kCurrentLineBg);
+  const float dots_w = backend.measure_text("\xe2\x80\xa6");
+  // Fit one piece into `room` with an ellipsis. A piece that already fits is
+  // returned untouched (no needless truncation at the last pixel); a room
+  // narrower than the ellipsis itself draws nothing rather than an ellipsis
+  // past the edge.
+  const auto fit = [&](const std::string &piece, float room) -> std::string {
+    if (room <= 0.0f)
+      return {};
+    if (backend.measure_text(piece) <= room)
+      return piece;
+    if (room <= dots_w)
+      return {};
+    const auto prefix = text_fit::fit_prefix(
+        piece, room, dots_w, [&backend](std::string_view part) {
+          return backend.measure_text(part);
+        });
+    return std::string(prefix) + "\xe2\x80\xa6";
+  };
 
   // The tab strip: one row high, the active (first) tab carrying the
   // selection wash so the strip reads as chrome, not content.
   float tab_x = rect.x + pad;
-  const float dots_w = backend.measure_text("\xe2\x80\xa6");
   for (std::size_t i = 0; i < tabs_.size(); ++i) {
     const float width = backend.measure_text(tabs_[i]);
     const bool active = i == 0;
@@ -178,65 +201,62 @@ void Git_view::render(render::Backend &backend, const Rect &rect,
     backend.draw_text(tab_x, rect.y, tabs_[i], active ? text : dim);
     tab_x += width + 18.0f;
   }
-  rows_top_ = rect.y + line_h + 4.0f;
+  // Stored RECT-LOCAL: the press hit-test subtracts it from a local y.
+  rows_top_ = line_h + 4.0f;
   line_h_ = line_h;
+  const float rows_y = rect.y + rows_top_;
 
   if (rows_.empty()) {
     viewport_rows_ = 0;
     if (!empty_text_.empty()) {
-      std::string fitted = empty_text_;
-      const auto prefix = text_fit::fit_prefix(
-          fitted, rect.w - pad * 2, dots_w,
-          [&backend](std::string_view piece) {
-            return backend.measure_text(piece);
-          });
-      if (prefix.size() < fitted.size())
-        fitted = std::string(prefix) + "\xe2\x80\xa6";
-      backend.draw_text(rect.x + pad, rows_top_, fitted, dim);
+      const std::string fitted = fit(empty_text_, rect.w - pad * 2);
+      if (!fitted.empty())
+        backend.draw_text(rect.x + pad, rows_y, fitted, dim);
     }
     return;
   }
 
-  const float rows_area = rect.y + rect.h - rows_top_;
-  viewport_rows_ = rows_area > 0.0f
-                       ? static_cast<std::size_t>(rows_area / line_h)
-                       : 0;
+  const float rows_area = rect.h - rows_top_;
+  viewport_rows_ =
+      rows_area > 0.0f ? static_cast<std::size_t>(rows_area / line_h) : 0;
   const std::size_t count = rows_.size();
   first_ = list_view::clamp_first_row(first_, count, viewport_rows_);
-  if (viewport_rows_ > 0 && selected_ < first_)
-    first_ = selected_;
-  if (viewport_rows_ > 0 && selected_ >= first_ + viewport_rows_)
-    first_ = selected_ - viewport_rows_ + 1;
+  // Only a CHANGED selection scrolls the window to itself: wheel/viewport
+  // scrolling past the selection must survive the next frame.
+  if (selected_ != painted_selected_) {
+    if (viewport_rows_ > 0 && selected_ < first_)
+      first_ = selected_;
+    if (viewport_rows_ > 0 && selected_ >= first_ + viewport_rows_)
+      first_ = selected_ - viewport_rows_ + 1;
+    painted_selected_ = selected_;
+  }
 
   const Mark_palette palette = mark_palette(chrome.styles);
   for (std::size_t i = 0; i < viewport_rows_ && first_ + i < count; ++i) {
     const std::size_t index = first_ + i;
     const Row &row = rows_[index];
-    const float y = rows_top_ + static_cast<float>(i) * line_h;
+    const float y = rows_y + static_cast<float>(i) * line_h;
     if (index == selected_ && !row.header)
       backend.draw_rect(rect.x, y, rect.w, line_h, sel);
     if (row.header) {
-      backend.draw_text(rect.x + pad, y, row.text, dim);
+      backend.draw_text(rect.x + pad, y, fit(row.text, rect.w - pad * 2), dim);
       continue;
     }
-    // The two porcelain letters take the status colour; the path follows in
-    // the panel's text colour and truncates on the right edge.
-    const std::string prefix = row.text.substr(0, std::min<std::size_t>(2, row.text.size()));
-    const char mark = row.index != ' ' ? row.index : row.worktree;
+    // The two porcelain letters take the status colour; a conflict row
+    // reads as 'U' whichever column carries it (the tree marks agree).
+    const std::string prefix =
+        row.text.substr(0, std::min<std::size_t>(2, row.text.size()));
+    const char mark = row.index == 'U' || row.worktree == 'U'
+                          ? 'U'
+                          : (row.index != ' ' ? row.index : row.worktree);
     backend.draw_text(rect.x + pad, y, prefix, mark_color(palette, mark));
     if (row.text.size() <= 2)
       continue;
     const float prefix_w = backend.measure_text(prefix);
-    std::string rest = row.text.substr(2);
-    const float room = rect.x + rect.w - pad - (rect.x + pad + prefix_w);
-    const auto fitted = text_fit::fit_prefix(
-        rest, room, dots_w,
-        [&backend](std::string_view piece) {
-          return backend.measure_text(piece);
-        });
-    if (fitted.size() < rest.size())
-      rest = std::string(fitted) + "\xe2\x80\xa6";
-    backend.draw_text(rect.x + pad + prefix_w, y, rest, text);
+    const std::string rest = fit(row.text.substr(2),
+                                 rect.w - pad * 2 - prefix_w);
+    if (!rest.empty())
+      backend.draw_text(rect.x + pad + prefix_w, y, rest, text);
   }
 }
 

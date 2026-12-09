@@ -1820,9 +1820,11 @@ bool App::service_timers() {
   service_git_jobs();
   // The diff split view's pipeline: a settled diff starts the side fetches,
   // a settled side fetch advances the pair build — all on this thread.
-  service_diff_jobs();
+  if (service_diff_jobs())
+    dirty = true;
   // The git panel derives its rows from the snapshot on installs only.
-  git_panel_sync();
+  if (git_panel_sync())
+    dirty = true;
   // Script engine per-frame tick: the load queue drains, mergeable
   // hooks fire, and (once a second) a memory verdict lands — the first
   // hard one reloads Lua, a second disables it (ruling 10).

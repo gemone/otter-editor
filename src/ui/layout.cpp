@@ -98,6 +98,15 @@ std::size_t Layout_node::depth() const {
   return deepest + 1;
 }
 
+bool Layout_node::contains_leaf(std::string_view id) const {
+  if (is_leaf())
+    return panel_id_ == id;
+  for (const Layout_node &child : children_)
+    if (child.contains_leaf(id))
+      return true;
+  return false;
+}
+
 bool Layout_node::split_leaf(std::string_view panel_id, std::string new_id,
                              Split_direction direction, bool new_first) {
   const auto make_replacement = [&] {

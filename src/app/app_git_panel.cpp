@@ -52,41 +52,53 @@ bool App::git_panel_toggle() {
     return true;
   }
   if (!git_panel_placed_) {
-    // Dock left of the editor column: a row split with the git leaf first.
-    // A custom layout without an editor leaf falls back to the focused
-    // editor pane's container.
-    bool split =
-        panel_layout_.split_leaf("editor", "git", ui::Split_direction::row,
-                                 /*new_first=*/true);
-    if (!split) {
-      Editor_pane *pane = focused_editor_pane();
-      split = pane != nullptr &&
-              panel_layout_.split_leaf(pane->id, "git",
-                                       ui::Split_direction::row,
-                                       /*new_first=*/true);
-    }
-    if (!split) {
-      status_notice_ = "Cannot place the git panel";
-      return false;
+    // Dock as a FULL-HEIGHT left column: splitting the editor leaf would
+    // make the panel only as tall as the editor, leaving the terminal and
+    // output beside nothing. The tree is rebuilt with the git leaf beside
+    // the top-level sidebar slot: right after a leading "files" leaf (the
+    // default [files | editor column] shape), otherwise at the left edge.
+    std::vector<ui::Layout_node> children;
+    const std::span<const ui::Layout_node> existing = panel_layout_.children();
+    const bool leading_files =
+        !panel_layout_.is_leaf() && !existing.empty() &&
+        existing.front().is_leaf() && existing.front().panel_id() == "files";
+    if (leading_files) {
+      children.push_back(ui::Layout_node(existing.front()));
+      children.push_back(ui::Layout_node::leaf("git", 1.0f));
+      for (std::size_t i = 1; i < existing.size(); ++i)
+        children.push_back(ui::Layout_node(existing[i]));
+      set_panel_layout(ui::Layout_node::split(ui::Split_direction::row,
+                                              std::move(children)));
+    } else if (panel_layout_.is_leaf() ||
+               panel_layout_.direction() != ui::Split_direction::row) {
+      children.push_back(ui::Layout_node::leaf("git", 1.0f));
+      children.push_back(std::move(panel_layout_));
+      set_panel_layout(ui::Layout_node::split(ui::Split_direction::row,
+                                              std::move(children)));
+    } else {
+      children.push_back(ui::Layout_node::leaf("git", 1.0f));
+      for (const ui::Layout_node &child : existing)
+        children.push_back(ui::Layout_node(child));
+      set_panel_layout(ui::Layout_node::split(ui::Split_direction::row,
+                                              std::move(children)));
     }
     git_panel_placed_ = true;
-    layout_dirty_ = true;
-    recompute_layout_rects();
   }
   set_panel_visible("git", true);
   focus_manager_.set_focus("git");
   return true;
 }
 
-void App::git_panel_sync() {
+bool App::git_panel_sync() {
   if (git_panel_ == nullptr)
-    return;
+    return false;
   const std::uint64_t seq =
       git_cache_ != nullptr ? git_cache_->install_seq() : 0;
   if (seq == git_panel_seq_)
-    return;
+    return false;
   git_panel_seq_ = seq;
   rebuild_git_panel_rows();
+  return true;
 }
 
 void App::rebuild_git_panel_rows() {
@@ -121,19 +133,32 @@ void App::rebuild_git_panel_rows() {
 void App::git_panel_activate(const std::string &path) {
   if (git_cache_ == nullptr || !git_cache_->root())
     return;
-  // Staged rows compare the index against HEAD; unstaged/untracked and
-  // conflicted rows compare the worktree against the index.
+  // -unormal reports an untracked directory as one "dir/" record: there is
+  // no file to diff.
+  if (!path.empty() && path.back() == '/') {
+    status_notice_ = "Untracked directory: " + path;
+    return;
+  }
+  // Staged rows compare the index against HEAD; unstaged and conflicted
+  // rows compare the worktree against the index; an untracked file has no
+  // index side at all, so it takes the empty-vs-worktree form.
   git::Diff_range range = git::Diff_range::worktree_vs_index;
+  bool untracked = false;
   if (const auto &snapshot = git_cache_->get()) {
     for (const git::File_status &file : snapshot->files) {
       if (file.path != path)
         continue;
-      if (!file.unmerged && file.index != git::Change::none)
+      if (file.worktree == git::Change::untracked)
+        untracked = true;
+      else if (!file.unmerged && file.index != git::Change::none)
         range = git::Diff_range::index_vs_head;
       break;
     }
   }
-  static_cast<void>(open_diff(path, range));
+  if (untracked)
+    static_cast<void>(open_diff_untracked(path));
+  else
+    static_cast<void>(open_diff(path, range));
 }
 
 } // namespace otter::app

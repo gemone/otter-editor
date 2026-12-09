@@ -509,6 +509,10 @@ public:
   // split).
   bool open_diff(std::string path, git::Diff_range range, std::string a = {},
                  std::string b = {});
+  // The untracked-file form: `git diff` has no index side for a file git
+  // does not know, so the pair is built from an empty temp file against the
+  // worktree path (--no-index, exit 1 is a difference).
+  bool open_diff_untracked(std::string path);
   // Test seam: how many live diff pairs the App records (dead sides are
   // pruned first).
   std::size_t diff_pair_count();
@@ -975,6 +979,14 @@ public:
   void set_panel_layout(ui::Layout_node layout) {
     end_seam_drag();
     panel_layout_ = std::move(layout);
+    // An App-wired lazily docked panel the new tree omits must not stay
+    // "placed": a visible panel with no leaf would accept focus with an
+    // empty rect and the toggle would never re-dock it.
+    if (git_panel_ != nullptr && !panel_layout_.contains_leaf("git")) {
+      git_panel_placed_ = false;
+      if (ui::Panel *panel = focus_manager_.find("git"))
+        panel->set_visible(false);
+    }
     layout_dirty_ = true;
     recompute_layout_rects();
   }
@@ -1875,6 +1887,7 @@ private:
     // makes the pair stale (its bytes name the old repository), so reuse
     // and sync never treat it as the current repository's view.
     std::uint64_t generation = 0;
+    bool untracked = false;
     git::File_diff diff;
   };
   // One in-flight open_diff: the first-stage diff request, then up to two
@@ -1887,6 +1900,10 @@ private:
     std::string a;
     std::string b;
     std::uint64_t generation = 0;
+    // True for the untracked form: stage one diffs an empty temp file
+    // against the path; the temp is removed when the diff settles.
+    bool untracked = false;
+    std::string temp_path;
     std::shared_ptr<git::Diff_slot> diff_slot;
     bool diff_settled = false;
     std::shared_ptr<git::Git_slot> old_slot;
@@ -1915,11 +1932,17 @@ private:
   ui::Git_view *git_panel_ = nullptr;
   std::uint64_t git_panel_seq_ = 0;
   bool git_panel_placed_ = false;
-  void git_panel_sync();
+  // True when the rows were rebuilt (the service tick redraws).
+  bool git_panel_sync();
   void rebuild_git_panel_rows();
   void git_panel_activate(const std::string &path);
   // Drain finished diff jobs (beside service_git_jobs on the service tick).
-  void service_diff_jobs();
+  // True when a stage advanced (the service tick redraws).
+  bool service_diff_jobs();
+  // The one open_diff body (the public forms only choose the stage-one
+  // request: a range diff or the untracked no-index form).
+  bool open_diff_impl(std::string path, git::Diff_range range, std::string a,
+                      std::string b, bool untracked);
   // Queue both side fetches for a settled diff (the show argv or the
   // worktree read). False means a status notice was set and the build must
   // be dropped.

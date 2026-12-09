@@ -175,6 +175,8 @@ void State_cache::mark_dirty() { impl_->dirty = true; }
 
 void State_cache::invalidate_status() {
   ++impl_->generation;
+  if (impl_->snapshot.has_value())
+    ++impl_->installs; // get() changes: drop any derived material too
   impl_->snapshot.reset();
   impl_->dirty = true;
 }

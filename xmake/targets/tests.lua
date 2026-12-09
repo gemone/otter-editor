@@ -130,6 +130,9 @@ otter_test("focus", "ui")
 -- SDL-free ui target (render::Backend is a header-only interface), so this
 -- suite links no SDL/freetype and opens no window.
 otter_test("output_view", "ui")
+-- The git panel content: row geometry, wheel scrolling, rect-local press
+-- hit-testing and rebuild selection preservation against a recording Backend.
+otter_test("git_view", {"ui_panel", "render"})
 -- Terminal core: key/mod/UTF-8 vocabulary plus a gated real-PTY smoke
 -- (OTTER_TERMINAL=1); the default suite never spawns a shell.
 otter_test("terminal", "terminal")

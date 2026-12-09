@@ -78,10 +78,15 @@ private:
   std::size_t selected_ = 0;
   std::size_t first_ = 0;
   // Render-time metrics reused by the press hit-test (there is no backend at
-  // press time): the rows band's top within the panel and the row pitch.
+  // press time): the rows band's top RELATIVE to the panel rect and the row
+  // pitch.
   float rows_top_ = 0.0f;
   float line_h_ = 0.0f;
   std::size_t viewport_rows_ = 0;
+  // The selection the last paint revealed: only a CHANGED selection scrolls
+  // the window to itself, so wheel/viewport scrolling past it survives the
+  // next frame.
+  std::size_t painted_selected_ = static_cast<std::size_t>(-1);
   keymap::Keymap keymap_;
   std::function<void(const std::string &)> activate_;
 };

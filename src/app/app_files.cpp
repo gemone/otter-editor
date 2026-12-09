@@ -788,6 +788,9 @@ void App::start_file_copy(bool move) {
 bool App::start_save(const std::string &path, bool save_as) {
   if (save_)
     return false;
+  // Any save start clears the last failure: the save-all batch reads it only
+  // for the write it just waited on.
+  last_save_failed_path_.clear();
   // Two tabs must never name one file: the watch registration, the disk
   // watcher's owner routing and the open-or-switch lookup all key by it.
   if (save_as) {
@@ -1005,6 +1008,7 @@ bool App::service_save() {
   const std::uint64_t owner_id = owner->id;
 
   if (!outcome->written) {
+    last_save_failed_path_ = path;
     const std::string why = file::message(outcome->written.error());
     log_.error("save failed for " + path + ": " + why);
     // Keep the sticky error (the failure must not vanish on its own) and
@@ -1186,6 +1190,101 @@ bool App::service_save() {
     } else {
       request_quit();
     }
+  }
+  return true;
+}
+
+bool App::git_save_all_dirty(std::uint64_t job_id) {
+  if (save_all_)
+    return false;
+  // A failed write from an earlier, unrelated save must not abort this batch.
+  last_save_failed_path_.clear();
+  Save_all_job job;
+  job.callback_id = job_id;
+  job.generation = git_cache_ ? git_cache_->generation() : 0;
+  job.started_tab = tab().id;
+  // Pathless (untitled) dirty buffers are skipped: their bytes are not on
+  // disk, so a stash has nothing to preserve for them (documented non-goal).
+  for (const auto &candidate : tabs_) {
+    if (!candidate->session.has_path() || !unsaved(*candidate) ||
+        candidate->editor.read_only())
+      continue;
+    job.queue.push_back(candidate->id);
+  }
+  save_all_ = std::move(job);
+  return true;
+}
+
+bool App::service_save_all() {
+  if (!save_all_)
+    return false;
+  const std::uint64_t generation = git_cache_ ? git_cache_->generation() : 0;
+  if (save_all_->generation != generation) {
+    // The workspace moved: the batch (and its callback) belong to the old
+    // repository. Settle cancelled without touching the tabs.
+    const std::uint64_t callback_id = save_all_->callback_id;
+    save_all_.reset();
+    if (script_ != nullptr) {
+      script::Git_job_result result;
+      result.cancelled = true;
+      script_->complete_git_job(callback_id, std::move(result));
+    }
+    return true;
+  }
+  if (save_)
+    return false; // the in-flight write completes first
+  if (!last_save_failed_path_.empty()) {
+    save_all_->failed_path = std::move(last_save_failed_path_);
+    last_save_failed_path_.clear();
+  }
+
+  std::string failed = std::move(save_all_->failed_path);
+  if (failed.empty()) {
+    while (!save_all_->queue.empty()) {
+      const std::uint64_t tab_id = save_all_->queue.front();
+      save_all_->queue.erase(save_all_->queue.begin());
+      // A user hook (on_save, on_tab_switched) can close tabs mid-batch:
+      // every id is re-located, and a stale one is skipped.
+      Tab *candidate = find_tab_by_id(tab_id);
+      if (candidate == nullptr)
+        continue;
+      if (!candidate->session.has_path() || !unsaved(*candidate) ||
+          candidate->editor.read_only())
+        continue; // already saved, or changed identity meanwhile
+      if (!activate_for_save_by_id(tab_id)) {
+        // The helper may run Lua (on_tab_switched): re-locate for the path.
+        if (Tab *current = find_tab_by_id(tab_id))
+          failed = current->session.path();
+        break;
+      }
+      Tab *current = find_tab_by_id(tab_id);
+      if (current == nullptr)
+        continue;
+      const std::string path = current->session.path();
+      if (!start_save(path, false)) {
+        failed = path;
+        break;
+      }
+      return true; // wait for this write's outcome
+    }
+  }
+
+  // The queue drained (or a save/activation failed): restore the tab the
+  // batch started on, then settle the callback exactly once.
+  const std::uint64_t callback_id = save_all_->callback_id;
+  const std::uint64_t started_tab = save_all_->started_tab;
+  save_all_.reset();
+  if (find_tab_by_id(started_tab) != nullptr)
+    static_cast<void>(activate_for_save_by_id(started_tab));
+  if (script_ != nullptr) {
+    script::Git_job_result result;
+    if (failed.empty()) {
+      result.code = 0;
+    } else {
+      result.code = 1;
+      result.err = std::move(failed);
+    }
+    script_->complete_git_job(callback_id, std::move(result));
   }
   return true;
 }

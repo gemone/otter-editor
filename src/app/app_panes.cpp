@@ -1143,9 +1143,10 @@ void App::finish_buffer_swap(
   // below depends on HOW the buffer opened, not on the (then empty) handle.
   const bool streamed = mapped != nullptr;
   drop_buffer_surfaces();
-  // A file-backed buffer is always editable: the slot may have held a
-  // generated read-only buffer before (placeholder or reopen).
-  t.editor.set_read_only(false);
+  // A file-backed buffer is always editable, except while G-L3's smart
+  // checkout/merge edit lock is on (the swap must not slip an editable
+  // buffer under the stashed operation).
+  t.editor.set_read_only(git_edit_lock_);
   // The bytes are about to be replaced wholesale, so even a latched
   // response that somehow survived the swaps in between can never answer
   // for the new body — the belt-and-braces reset (the latch normally only
@@ -1443,6 +1444,12 @@ bool App::resolve_external_change() {
     return false;
   const Tab::External_change kind = t.external_change;
   t.external_change = Tab::External_change::none;
+  // G-L3's edit lock freezes every buffer for the stash/operation window:
+  // re-arm the latch and let the first tick after the release adopt it.
+  if (git_edit_lock_) {
+    t.external_change = kind;
+    return false;
+  }
   if (announce_change(kind))
     return true;
   // The adopt re-reads the buffer in place; while an edit or the tab's own
@@ -1487,7 +1494,7 @@ bool App::open_buffer_text(std::string name, std::string text,
     syntax_.park(syntax_tab_->id, syntax_tab_->doc);
   append_tab();
   Tab &t = tab();
-  t.editor.set_read_only(read_only);
+  t.editor.set_read_only(read_only || git_edit_lock_);
   t.session.adopt_title(std::move(name));
   // Rebind the body BEFORE set_text streams its change events, exactly like
   // finish_buffer_swap: no pane may observe the new bytes through an old
@@ -1507,6 +1514,43 @@ bool App::document_read_only(const document::Document &doc) const {
     if (&tab->doc == &doc)
       return tab->editor.read_only();
   return false;
+}
+
+// G-L3's edit lock: latch every open buffer read-only for the smart
+// checkout/merge window, remembering each tab's prior state by id. The lock
+// also blocks save_file and Lua doc writes (both consult read_only), and
+// does not touch the workspace-level read_only_ latch.
+bool App::git_set_edit_lock(bool on) {
+  if (on) {
+    if (git_edit_lock_)
+      return true;
+    git_edit_lock_prior_.clear();
+    git_edit_lock_prior_.reserve(tabs_.size());
+    for (const auto &tab : tabs_) {
+      git_edit_lock_prior_.emplace_back(tab->id, tab->editor.read_only());
+      tab->editor.set_read_only(true);
+    }
+    git_edit_lock_ = true;
+    return true;
+  }
+  if (!git_edit_lock_)
+    return true;
+  for (const auto &tab : tabs_) {
+    // A tab opened while locked has no prior entry: a file-backed buffer
+    // becomes editable again, a generated (pathless) read-only buffer stays
+    // read-only.
+    bool restored = tab->session.has_path() ? false : tab->editor.read_only();
+    for (const auto &[id, prior] : git_edit_lock_prior_) {
+      if (id != tab->id)
+        continue;
+      restored = prior;
+      break;
+    }
+    tab->editor.set_read_only(restored);
+  }
+  git_edit_lock_prior_.clear();
+  git_edit_lock_ = false;
+  return true;
 }
 
 // The one opened-hook policy (see open_fresh_tab/open_tab): the restore's

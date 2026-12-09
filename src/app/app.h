@@ -109,6 +109,7 @@ class Client;
 class Log_cache;
 class State_cache;
 enum class Accept_side : std::uint8_t;
+enum class Overwrite_op : std::uint8_t;
 struct Branch_slot;
 struct Branch_status;
 struct Commit_detail;
@@ -506,6 +507,16 @@ public:
   bool git_stash_pop(std::uint64_t job_id, std::size_t index);
   bool git_stash_apply(std::uint64_t job_id, std::size_t index);
   bool git_stash_drop(std::uint64_t job_id, std::size_t index);
+  // G-L3 smart checkout/merge transports. A non-mutating verdict (0 clean,
+  // 1 would_overwrite with a NUL path list in `out`, 2 worktree_elsewhere
+  // with the worktree path), a stash push, the sequential save-all batch and
+  // the per-tab edit lock. Each returns false when refused (no kernel/root,
+  // shutting down, or a save-all batch already running).
+  bool git_would_overwrite(std::uint64_t job_id, std::string target,
+                           git::Overwrite_op op);
+  bool git_stash_push(std::uint64_t job_id, std::string message);
+  bool git_save_all_dirty(std::uint64_t job_id);
+  bool git_set_edit_lock(bool on);
   bool git_worktree_remove(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_lock(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_unlock(std::uint64_t job_id, std::filesystem::path path);
@@ -1860,6 +1871,10 @@ private:
   bool start_save(const std::string &path, bool save_as);
   // Poll the worker; true when the job finished (success or failure).
   bool service_save();
+  // The smart checkout/merge save-all batch: one dirty path-backed tab at a
+  // time through activate_for_save_by_id + start_save; completion (or the
+  // abort path) settles the queued otter.git job. True when it progressed.
+  bool service_save_all();
   void stop_save();
   int save_percent() const;
   // A successful write: anchor the journal, or persist a RAM journal that
@@ -1948,6 +1963,12 @@ private:
     bool cancel_requested = false;
   };
   std::map<std::uint64_t, Git_pending_job> git_pending_;
+  // G-L3 edit lock: every tab's Editor::read_only is latched on for the
+  // stash/operation window and restored by id. A tab opened while locked
+  // (not in the prior list) becomes editable again on release unless it is
+  // a generated (pathless) read-only buffer.
+  bool git_edit_lock_ = false;
+  std::vector<std::pair<std::uint64_t, bool>> git_edit_lock_prior_;
 
   // -- diff view pipeline (app_diff.cpp, V3b) ------------------------------
   // One pair of generated side tabs and the panes that show them. `diff`
@@ -2212,6 +2233,22 @@ private:
   std::string deferred_unlink_;
   // In-flight background save (null when idle); quit waits for it.
   std::unique_ptr<detail::Save_job> save_;
+  // G-L3's sequential save-all batch (the otter.git.save_all_dirty transport):
+  // one dirty path-backed tab at a time, settled through the git-job
+  // callback registry. The generation is the cache's at submission (a
+  // workspace move settles it cancelled); started_tab is restored best
+  // effort after the queue drains; failed_path is the abort reason.
+  struct Save_all_job {
+    std::uint64_t callback_id = 0;
+    std::vector<std::uint64_t> queue;
+    std::uint64_t generation = 0;
+    std::uint64_t started_tab = 0;
+    std::string failed_path;
+  };
+  std::optional<Save_all_job> save_all_;
+  // Set by a failed save in service_save, cleared by the next start_save: a
+  // batch that sees it aborts instead of saving the remaining tabs.
+  std::string last_save_failed_path_;
   bool quit_after_save_ = false;
   // quit_forget arrived while saving: discard after the anchor lands (the
   // discard must move the journal to the snapshot seq, not the old base).

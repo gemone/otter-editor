@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (213 rows at this revision: 198 dotted declarations + 15 doc: rows) by
+-- (217 rows at this revision: 202 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -948,6 +948,37 @@ function otter.git.worktree_lock(path, cb) end
 ---@param cb function
 ---@return integer
 function otter.git.worktree_unlock(path, cb) end
+
+---Non-mutating smart-checkout/merge probe (G-L3). `op` is "checkout" or
+---"merge". The callback's result code is 0 (clean), 1 (would_overwrite;
+---`out` is a NUL-separated list of overlapping paths) or 2
+---(worktree_elsewhere; `out` is the worktree path). Any other code is a
+---failure carrying git's stderr. Returns the job id or 0.
+---@param target string
+---@param op string
+---@param cb function
+---@return integer
+function otter.git.would_overwrite(target, op, cb) end
+
+---Stash the worktree changes (`git stash push -u -m message`). cb receives
+---the same result table as run_async; returns the job id or 0.
+---@param message string
+---@param cb function
+---@return integer
+function otter.git.stash_push(message, cb) end
+
+---Save every dirty file-backed buffer, one write at a time (an untitled
+---buffer is skipped). cb receives code 0 when the batch drained, or code 1
+---with the failing path in `err`; returns the job id or 0.
+---@param cb function
+---@return integer
+function otter.git.save_all_dirty(cb) end
+
+---Latch every open buffer read-only (on) or restore the prior state (off)
+---for the smart checkout/merge window; false on a wrong argument type.
+---@param on boolean
+---@return boolean
+function otter.git.edit_lock(on) end
 
 -- otter.git.menu: the panel's context menu, declarative data (G-V2c-1). The
 -- bindings create an empty table on every state build; providers assign

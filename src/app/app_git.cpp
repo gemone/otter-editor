@@ -321,6 +321,25 @@ bool App::git_stash_drop(std::uint64_t job_id, std::size_t index) {
       job_id, git_client_->request_stash_drop(*git_cache_->root(), index));
 }
 
+bool App::git_would_overwrite(std::uint64_t job_id, std::string target,
+                              git::Overwrite_op op) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_would_overwrite(*git_cache_->root(),
+                                                   std::move(target), op));
+}
+
+bool App::git_stash_push(std::uint64_t job_id, std::string message) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id,
+      git_client_->request_stash_push(*git_cache_->root(), std::move(message)));
+}
+
 bool App::git_worktree_remove(std::uint64_t job_id,
                               std::filesystem::path path) {
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||

@@ -1652,6 +1652,10 @@ bool App::service_timers() {
     if (service_save())
       dirty = true;
   }
+  // G-L3's smart-checkout save-all batch: advances one dirty tab at a time
+  // (and settles its callback once the queue drains).
+  if (service_save_all())
+    dirty = true;
   // The debounce runs BEFORE a query exists (the first query is born here),
   // so it cannot live inside the search_.query gate below.
   service_search_debounce();

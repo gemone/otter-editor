@@ -20,9 +20,11 @@
 #include "git/worktrees.h"
 #include "platform/config.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -6042,3 +6044,387 @@ TEST_CASE("merge markers: boundary lines and a nested start") {
             "<<<<<<< A\nx\n=======\ny\n=======\nz\n>>>>>>> B\n")
             .empty());
 }
+
+// ---------------------------------------------------------------------------
+// G-L3: the overwrite verdict (pure truth table)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+otter::git::File_status
+overwrite_row(std::string path, otter::git::Change index,
+              otter::git::Change worktree, bool unmerged = false,
+              std::string orig = {}) {
+  otter::git::File_status row;
+  row.path = std::move(path);
+  row.index = index;
+  row.worktree = worktree;
+  row.unmerged = unmerged;
+  row.orig_path = std::move(orig);
+  return row;
+}
+
+otter::git::Repo_status
+status_with(std::vector<otter::git::File_status> files) {
+  otter::git::Repo_status status;
+  status.files = std::move(files);
+  return status;
+}
+
+std::vector<std::string> paths_of(std::initializer_list<const char *> items) {
+  std::vector<std::string> out;
+  for (const char *item : items)
+    out.push_back(item);
+  return out;
+}
+
+} // namespace
+
+TEST_CASE("overwrite O1 a clean tree never overwrites") {
+  const Repo_status status = status_with({});
+  const std::vector<std::string> touched = paths_of({"a.txt"});
+  const std::vector<std::string> tracked = paths_of({"a.txt"});
+  const auto verdict = otter::git::evaluate_overwrite(
+      status, touched, tracked, {}, "feature", otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::clean);
+  CHECK(verdict.exit_code() == 0);
+  CHECK(verdict.paths.empty());
+}
+
+TEST_CASE("overwrite O2 a dirty path the target does not touch is clean") {
+  const Repo_status status = status_with(
+      {overwrite_row("b.txt", otter::git::Change::none,
+                     otter::git::Change::modified)});
+  const std::vector<std::string> touched = paths_of({"a.txt"});
+  const auto verdict = otter::git::evaluate_overwrite(
+      status, touched, {}, {}, "feature", otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::clean);
+}
+
+TEST_CASE("overwrite O3 a dirty overlap is an overwrite") {
+  const Repo_status status = status_with(
+      {overwrite_row("a.txt", otter::git::Change::none,
+                     otter::git::Change::modified)});
+  const std::vector<std::string> touched = paths_of({"a.txt"});
+  const auto verdict = otter::git::evaluate_overwrite(
+      status, touched, {}, {}, "feature", otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+  CHECK(verdict.exit_code() == 1);
+  REQUIRE(verdict.paths.size() == 1);
+  CHECK(verdict.paths[0] == "a.txt");
+  CHECK(verdict.payload() == "a.txt");
+}
+
+TEST_CASE("overwrite O4 a staged-only change and an unmerged row count") {
+  const std::vector<std::string> touched = paths_of({"a.txt", "b.txt"});
+  const Repo_status staged = status_with(
+      {overwrite_row("a.txt", otter::git::Change::modified,
+                     otter::git::Change::none)});
+  auto verdict = otter::git::evaluate_overwrite(
+      staged, touched, {}, {}, "feature", otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+
+  const Repo_status unmerged = status_with({overwrite_row(
+      "b.txt", otter::git::Change::unmerged, otter::git::Change::unmerged,
+      true)});
+  verdict = otter::git::evaluate_overwrite(
+      unmerged, touched, {}, {}, "feature", otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+  REQUIRE(verdict.paths.size() == 1);
+  CHECK(verdict.paths[0] == "b.txt");
+}
+
+TEST_CASE("overwrite O5 an untracked collision with a target-tracked path "
+          "counts") {
+  const Repo_status status = status_with(
+      {overwrite_row("a.txt", otter::git::Change::none,
+                     otter::git::Change::untracked)});
+  const std::vector<std::string> touched; // the target does not change a.txt
+  const std::vector<std::string> tracked = paths_of({"a.txt", "b.txt"});
+  auto verdict = otter::git::evaluate_overwrite(
+      status, touched, tracked, {}, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+  REQUIRE(verdict.paths.size() == 1);
+  CHECK(verdict.paths[0] == "a.txt");
+
+  const Repo_status unrelated = status_with(
+      {overwrite_row("other.txt", otter::git::Change::none,
+                     otter::git::Change::untracked)});
+  verdict = otter::git::evaluate_overwrite(
+      unrelated, touched, tracked, {}, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::clean);
+}
+
+TEST_CASE("overwrite O6 a deletion in the target collides with a local "
+          "modification") {
+  const Repo_status status = status_with(
+      {overwrite_row("gone.txt", otter::git::Change::none,
+                     otter::git::Change::modified)});
+  const std::vector<std::string> touched = paths_of({"gone.txt"});
+  const auto verdict = otter::git::evaluate_overwrite(
+      status, touched, {}, {}, "feature", otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+}
+
+TEST_CASE("overwrite O7 either side of a rename collides") {
+  const Repo_status status = status_with({overwrite_row(
+      "new.txt", otter::git::Change::renamed, otter::git::Change::none, false,
+      "old.txt")});
+  auto verdict = otter::git::evaluate_overwrite(
+      status, paths_of({"old.txt"}), {}, {}, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+  verdict = otter::git::evaluate_overwrite(
+      status, paths_of({"new.txt"}), {}, {}, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+  verdict = otter::git::evaluate_overwrite(
+      status, paths_of({"elsewhere.txt"}), {}, {}, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::clean);
+}
+
+TEST_CASE("overwrite O8 ignored rows never count") {
+  const Repo_status status = status_with(
+      {overwrite_row("a.txt", otter::git::Change::none,
+                     otter::git::Change::ignored),
+       overwrite_row("b.txt", otter::git::Change::ignored,
+                     otter::git::Change::none)});
+  const std::vector<std::string> touched = paths_of({"a.txt", "b.txt"});
+  const std::vector<std::string> tracked = paths_of({"a.txt", "b.txt"});
+  const auto verdict = otter::git::evaluate_overwrite(
+      status, touched, tracked, {}, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::clean);
+}
+
+TEST_CASE("overwrite O9 a merge uses the same overlap but never reports a "
+          "worktree") {
+  otter::git::Worktree_info elsewhere;
+  elsewhere.branch = "feature";
+  elsewhere.is_current = false;
+  elsewhere.path = "/tmp/somewhere";
+  const std::vector<otter::git::Worktree_info> worktrees{elsewhere};
+  const Repo_status status = status_with(
+      {overwrite_row("a.txt", otter::git::Change::none,
+                     otter::git::Change::modified)});
+
+  // A branch checked out elsewhere is legal to merge: no exit 2.
+  auto verdict = otter::git::evaluate_overwrite(
+      status, paths_of({"b.txt"}), {}, worktrees, "feature",
+      otter::git::Overwrite_op::merge);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::clean);
+
+  verdict = otter::git::evaluate_overwrite(
+      status, paths_of({"a.txt"}), {}, worktrees, "feature",
+      otter::git::Overwrite_op::merge);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+
+  // A checkout does report it, before any dirtiness is considered.
+  verdict = otter::git::evaluate_overwrite(
+      status, paths_of({"a.txt"}), {}, worktrees, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::worktree_elsewhere);
+  CHECK(verdict.exit_code() == 2);
+}
+
+TEST_CASE("overwrite O10 the current worktree branch is a clean checkout") {
+  otter::git::Worktree_info current;
+  current.branch = "feature";
+  current.is_current = true;
+  const Repo_status status = status_with(
+      {overwrite_row("a.txt", otter::git::Change::none,
+                     otter::git::Change::modified)});
+  const std::vector<otter::git::Worktree_info> worktrees{current};
+  const auto verdict = otter::git::evaluate_overwrite(
+      status, paths_of({"a.txt"}), {}, worktrees, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::clean);
+}
+
+TEST_CASE("overwrite O11 paths are sorted, deduped and capped at 50") {
+  std::vector<otter::git::File_status> files;
+  std::vector<std::string> touched;
+  for (int i = 0; i < 60; ++i) {
+    char name[16];
+    std::snprintf(name, sizeof(name), "f%02d.txt", i);
+    files.push_back(overwrite_row(name, otter::git::Change::none,
+                                  otter::git::Change::modified));
+    touched.push_back(name);
+  }
+  // A duplicate in both the dirty set and the touched set (rename source)
+  // must collapse.
+  files.push_back(overwrite_row("b.txt", otter::git::Change::none,
+                                otter::git::Change::modified));
+  touched.push_back("b.txt");
+  touched.push_back("b.txt");
+  const auto verdict = otter::git::evaluate_overwrite(
+      status_with(std::move(files)), touched, {}, {}, "feature",
+      otter::git::Overwrite_op::checkout);
+  CHECK(verdict.kind == otter::git::Overwrite_kind::would_overwrite);
+  REQUIRE(verdict.paths.size() == 50);
+  CHECK(std::is_sorted(verdict.paths.begin(), verdict.paths.end()));
+  CHECK(std::adjacent_find(verdict.paths.begin(), verdict.paths.end()) ==
+        verdict.paths.end());
+}
+
+// ---------------------------------------------------------------------------
+// G-L3: the client probe (end to end)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("overwrite W1 the client probe reports clean for a matching tree") {
+  const auto root = make_commit_repo("otter_git_overwrite_clean");
+  const std::string base = current_branch(root);
+  git_ok(root, {"branch", "feature"});
+  otter::git::Client client;
+
+  auto snapshot = settle_git(client
+                                 .request_would_overwrite(
+                                     root, "feature",
+                                     otter::git::Overwrite_op::checkout)
+                                 .slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK(snapshot.exit_code == 0);
+  CHECK(snapshot.out.empty());
+  CHECK_FALSE(base.empty());
+}
+
+TEST_CASE("overwrite W2 the client probe reports an overlap and an untracked "
+          "collision") {
+  const auto root = make_commit_repo("otter_git_overwrite_dirty");
+  const std::string base = current_branch(root);
+  git_ok(root, {"checkout", "-q", "-b", "feature"});
+  write_file(root / "a.txt", "feature\n");
+  write_file(root / "c.txt", "tracked in feature\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "feature edit", 1);
+  git_ok(root, {"checkout", "-q", base});
+
+  // One local modification on a path the target changes.
+  write_file(root / "a.txt", "local\n");
+  otter::git::Client client;
+  auto snapshot = settle_git(client
+                                 .request_would_overwrite(
+                                     root, "feature",
+                                     otter::git::Overwrite_op::checkout)
+                                 .slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 1);
+  CHECK(snapshot.out == "a.txt");
+
+  // An untracked path the target adds: checkout would refuse to clobber it.
+  git_ok(root, {"checkout", "-q", "--", "a.txt"});
+  write_file(root / "c.txt", "untracked local\n");
+  snapshot = settle_git(client
+                            .request_would_overwrite(
+                                root, "feature",
+                                otter::git::Overwrite_op::checkout)
+                            .slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 1);
+  CHECK(snapshot.out == "c.txt");
+}
+
+TEST_CASE("overwrite W2b a rename in the target attributes both sides") {
+  const auto root = make_commit_repo("otter_git_overwrite_rename");
+  const std::string base = current_branch(root);
+  git_ok(root, {"checkout", "-q", "-b", "feature"});
+  git_ok(root, {"mv", "a.txt", "renamed.txt"});
+  commit_with_date(root, "feature rename", 1);
+  git_ok(root, {"checkout", "-q", base});
+
+  // The local modification sits on the rename SOURCE: the -z name-status
+  // record must contribute both sides for the intersection to see it.
+  write_file(root / "a.txt", "local\n");
+  otter::git::Client client;
+  const auto snapshot = settle_git(client
+                                       .request_would_overwrite(
+                                           root, "feature",
+                                           otter::git::Overwrite_op::checkout)
+                                       .slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 1);
+  CHECK(snapshot.out == "a.txt");
+}
+
+TEST_CASE("overwrite W3 the client probe reports a linked worktree") {  const auto root = make_commit_repo("otter_git_overwrite_worktree");
+  const std::string base = current_branch(root);
+  git_ok(root, {"branch", "feature"});
+  const std::filesystem::path parent =
+      otter::test::fresh_temp_dir("otter_git_overwrite_wt");
+  std::filesystem::create_directories(parent);
+  const std::filesystem::path linked = parent / "linked";
+  git_ok(root, {"worktree", "add", linked.string(), "feature"});
+
+  otter::git::Client client;
+  const auto snapshot = settle_git(
+      client
+          .request_would_overwrite(root, "feature",
+                                   otter::git::Overwrite_op::checkout)
+          .slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 2);
+  const std::u8string bytes = linked.u8string();
+  CHECK(snapshot.out ==
+        std::string(reinterpret_cast<const char *>(bytes.data()),
+                    bytes.size()));
+  CHECK(current_branch(root) == base);
+  git_ok(root, {"worktree", "remove", "--force", linked.string()});
+}
+
+TEST_CASE("overwrite W4 the client probe reports a merge already up to date "
+          "and a merge overlap") {
+  const auto root = make_commit_repo("otter_git_overwrite_merge");
+  const std::string base = current_branch(root);
+  git_ok(root, {"branch", "feature"});
+  otter::git::Client client;
+
+  // feature == HEAD: the merge is "Already up to date".
+  auto snapshot = settle_git(
+      client
+          .request_would_overwrite(root, "feature",
+                                   otter::git::Overwrite_op::merge)
+          .slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 0);
+
+  // feature changes b.txt; a local edit on b.txt overlaps.
+  git_ok(root, {"checkout", "-q", "feature"});
+  write_file(root / "b.txt", "feature\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "feature b", 1);
+  git_ok(root, {"checkout", "-q", base});
+  write_file(root / "b.txt", "local\n");
+  snapshot = settle_git(
+      client
+          .request_would_overwrite(root, "feature",
+                                   otter::git::Overwrite_op::merge)
+          .slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 1);
+  CHECK(snapshot.out == "b.txt");
+}
+
+TEST_CASE("overwrite W5 the client probe rejects an invalid target without a "
+          "process") {
+  const auto root = make_commit_repo("otter_git_overwrite_invalid");
+  otter::git::Client client;
+  for (const char *bad : {"", "-x", std::string("\x01").c_str()}) {
+    const auto request = client.request_would_overwrite(
+        root, bad, otter::git::Overwrite_op::checkout);
+    CHECK(request.id == 0);
+    const auto snapshot = settle_git(request.slot);
+    CHECK(snapshot.failed);
+    CHECK(snapshot.exit_code == -1);
+  }
+  const std::string with_nul("a\0b", 3);
+  const auto request = client.request_would_overwrite(
+      root, with_nul, otter::git::Overwrite_op::checkout);
+  CHECK(request.id == 0);
+  const auto snapshot = settle_git(request.slot);
+  CHECK(snapshot.failed);
+}
+

@@ -6619,7 +6619,7 @@ TEST_CASE("git menu: the built-in plugin fills the five tab tables") {
         std::vector<std::string>{"git_stage", "git_unstage", "git_discard",
                                  "git_panel_open"});
   CHECK(names("branches") ==
-        std::vector<std::string>{"git_checkout_branch"});
+        std::vector<std::string>{"git_checkout_branch", "git_merge_branch"});
   CHECK(names("history") ==
         std::vector<std::string>{"git_panel_open", "git_copy_hash"});
   CHECK(names("remotes").empty());
@@ -7127,4 +7127,504 @@ TEST_CASE("git custom commands: a reload resets the table to empty") {
       "RESET_OK = type(otter.git.custom_commands) == 'table' and "
       "#otter.git.custom_commands == 0");
   CHECK(view["RESET_OK"].get<bool>());
+}
+
+// ---------------------------------------------------------------------------
+// G-L3: the smart checkout/merge state machine
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string read_bytes(const std::filesystem::path &path) {
+  std::ifstream in(path, std::ios::binary);
+  REQUIRE(in.good());
+  return std::string(std::istreambuf_iterator<char>(in),
+                     std::istreambuf_iterator<char>());
+}
+
+std::string git_text(const std::filesystem::path &root,
+                     std::vector<std::string> args) {
+  const auto result =
+      otter::git::run(root, args, otter::git::k_status_timeout);
+  REQUIRE(result.ok());
+  std::string text = result.out;
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+    text.pop_back();
+  return text;
+}
+
+bool unmerged_present(const otter::app::App &app) {
+  if (app.git_cache() == nullptr || !app.git_cache()->get())
+    return false;
+  for (const otter::git::File_status &file : app.git_cache()->get()->files)
+    if (file.unmerged)
+      return true;
+  return false;
+}
+
+bool notice_contains(const otter::app::App &app, std::string_view part) {
+  const auto &history = app.notifications().history();
+  return !history.empty() &&
+         history.front().text.find(part) != std::string::npos;
+}
+
+bool stash_empty(const std::filesystem::path &root) {
+  return git_text(root, {"stash", "list", "--format=%gd"}).empty();
+}
+
+// The full plugin fixture: real client, built-in git plugin loaded, the
+// cache bound and one snapshot installed before the case body runs.
+struct Smart_app {
+  otter::test::Scoped_env_var no_git{"OTTER_NO_GIT", nullptr};
+  otter::test::Scoped_env_var no_plugin{"OTTER_NO_PLUGIN", nullptr};
+  otter::test::Scoped_env_var no_config{"OTTER_NO_CONFIG", "1"};
+  otter::test::Scoped_env_var no_session{"OTTER_NO_SESSION", "1"};
+  otter::test::Scoped_env_var no_dashboard{"OTTER_NO_DASHBOARD", "1"};
+  otter::test::Scoped_env_var no_res{"OTTER_RESOURCE_DIR", nullptr};
+  otter::test::Leader_guard leader{"<space>"};
+  otter::test::Scoped_env_var workspace;
+  otter::app::App app;
+
+  explicit Smart_app(const std::filesystem::path &root)
+      : workspace("OTTER_ROOT", root.string().c_str()) {
+    const auto exe_dir = otter::platform::executable_dir();
+    app.script()->loader()->load_all(exe_dir.string());
+    pump_service_until(app, [&] {
+      return app.script()->loader()->is_loaded("git") &&
+             cache_bound_to(app, root);
+    });
+    pump_service_until(app,
+                       [&] { return app.git_cache()->get().has_value(); });
+  }
+};
+
+otter::ui::Git_view *open_branches(otter::app::App &app, std::size_t rows) {
+  REQUIRE(app.git_panel_toggle());
+  auto *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_step(app, "git_panel_next_tab");
+  pump_service_until(app, [&] { return panel->rows().size() == rows; });
+  return panel;
+}
+
+void select_branch_row(otter::ui::Git_view *panel, const std::string &name) {
+  const std::string wanted = "  " + name;
+  for (std::size_t i = 0; i < panel->rows().size(); ++i) {
+    if (panel->rows()[i].text != wanted)
+      continue;
+    REQUIRE(panel->select_row(i));
+    return;
+  }
+  FAIL("branch row not found");
+}
+
+void execute_command(otter::app::App &app, const char *name) {
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(std::string("assert(otter.command.execute('") + name +
+                   "') == true)");
+}
+
+} // namespace
+
+TEST_CASE("git smart: a clean merge merges the selected branch") {
+  const auto root = make_git_repo("otter_l3_merge_clean");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "b.txt", "feature\n");
+  commit_all(root, "feature work");
+  const std::string feature_oid =
+      git_text(root, {"rev-parse", "refs/heads/feature"});
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_merge_branch");
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Merged feature"); });
+  CHECK(git_text(root, {"rev-parse", "HEAD"}) == feature_oid);
+  CHECK(read_bytes(root / "b.txt") == "feature\n");
+  CHECK(stash_empty(root));
+}
+
+TEST_CASE("git smart: a plain merge conflict is noticed without a stash") {
+  const auto root = make_git_repo("otter_l3_merge_conflict");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nmain\n");
+  commit_all(root, "main edit");
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_merge_branch");
+  // The PLAIN conflict text: the stashed branch appends the
+  // "your local changes stay stashed" clause, so an exact match pins which
+  // branch of the state machine ran.
+  pump_service_until(fx.app, [&] {
+    const auto &history = fx.app.notifications().history();
+    return !history.empty() &&
+           history.front().text == "Merge conflicts — resolve them from the "
+                                   "Status tab";
+  });
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+  CHECK(stash_empty(root));
+  CHECK_FALSE(fx.app.editor().read_only());
+}
+
+TEST_CASE("git smart: an overlap confirms, stashes, checks out and restores") {
+  const auto root = make_git_repo("otter_l3_checkout_stash");
+  force_branch_main(root);
+  git_write(root / "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A local edit on line 1 overlaps the target's touched path but not its
+  // hunk (line 7), so the pop applies cleanly after the checkout.
+  git_write(root / "a.txt", "local\nl2\nl3\nl4\nl5\nl6\nl7\n");
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.load_file((root / "a.txt").string()));
+  REQUIRE(fx.app.editor().on_text_input("X"));
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_checkout_branch");
+
+  pump_service_until(fx.app, [&] { return !fx.app.popup_action_labels().empty(); });
+  const std::vector<std::string> labels = fx.app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Stash & check out");
+  CHECK(labels[1] == "Cancel");
+  fx.app.popup_run_action(0);
+
+  pump_service_until(fx.app,
+                     [&] { return checked_out_branch(root) == "feature"; });
+  pump_service_until(
+      fx.app,
+      [&] { return notice_contains(fx.app, "(local changes restored)"); });
+  CHECK(read_bytes(root / "a.txt") == "Xlocal\nl2\nl3\nl4\nl5\nl6\nfeature\n");
+  CHECK(stash_empty(root));
+  CHECK_FALSE(fx.app.editor().read_only());
+  CHECK_FALSE(fx.app.document_read_only(fx.app.document()));
+}
+
+TEST_CASE("git smart: a pre-existing stash survives the smart flow") {
+  const auto root = make_git_repo("otter_l3_checkout_user_stash");
+  force_branch_main(root);
+  git_write(root / "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // The user's own stash (an unrelated file) is the only entry beforehand.
+  git_write(root / "b.txt", "user\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-u", "-m", "keep me"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A fresh, non-overlapping local change trips the probe.
+  git_write(root / "a.txt", "local\nl2\nl3\nl4\nl5\nl6\nl7\n");
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_checkout_branch");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  fx.app.popup_run_action(0);
+
+  pump_service_until(fx.app,
+                     [&] { return checked_out_branch(root) == "feature"; });
+  pump_service_until(
+      fx.app,
+      [&] { return notice_contains(fx.app, "(local changes restored)"); });
+  CHECK(read_bytes(root / "a.txt") == "local\nl2\nl3\nl4\nl5\nl6\nfeature\n");
+  // Only the flow's own entry was popped: the user's stash is untouched.
+  const std::string list = git_text(root, {"stash", "list", "--format=%gs"});
+  CHECK(list.find("keep me") != std::string::npos);
+  CHECK(list.find("otter-smart-checkout") == std::string::npos);
+}
+
+TEST_CASE("git smart: an overlapping hunk leaves the stash and conflicts") {
+  const auto root = make_git_repo("otter_l3_checkout_pop_conflict");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // The same line the target changes: the pop cannot merge it.
+  git_write(root / "a.txt", "one\nlocal\n");
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_checkout_branch");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  fx.app.popup_run_action(0);
+
+  pump_service_until(
+      fx.app,
+      [&] { return notice_contains(fx.app, "local changes left conflicts"); });
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+  CHECK_FALSE(stash_empty(root));
+  CHECK_FALSE(fx.app.editor().read_only());
+}
+
+TEST_CASE("git smart: a failing checkout pops the stash back") {
+  const auto root = make_git_repo("otter_l3_checkout_fails");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "local\ntwo\n");
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.load_file((root / "a.txt").string()));
+  REQUIRE(fx.app.editor().on_text_input("X"));
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_checkout_branch");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+
+  // The branch vanishes between the probe and the confirmation.
+  REQUIRE(otter::git::run(root, {"branch", "-D", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  fx.app.popup_run_action(0);
+
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "did not match"); });
+  CHECK(checked_out_branch(root) == "main");
+  CHECK(read_bytes(root / "a.txt") == "Xlocal\ntwo\n");
+  CHECK(stash_empty(root));
+  CHECK_FALSE(fx.app.editor().read_only());
+}
+
+TEST_CASE("git smart: a branch checked out elsewhere offers a workspace "
+          "switch") {
+  const auto root = make_git_repo("otter_l3_worktree_elsewhere");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::filesystem::path linked =
+      otter::test::fresh_temp_dir("otter_l3_worktree_linked");
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string(), "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_checkout_branch");
+
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  const std::vector<std::string> labels = fx.app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Switch workspace");
+  CHECK(labels[1] == "Cancel");
+  CHECK(checked_out_branch(root) == "main"); // never force-checked out here
+
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    return otter::git::canonical_worktree_path(fx.app.workspace_root()) ==
+           otter::git::canonical_worktree_path(linked);
+  });
+  CHECK(notice_contains(fx.app, "Workspace: "));
+}
+
+TEST_CASE("git smart: a read-only instance refuses the merge before any card") {
+  const auto root = make_git_repo("otter_l3_merge_readonly");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+  auto *panel = open_branches(app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(app, "git_merge_branch");
+  pump_service_until(
+      app, [&] { return notice_contains(app, "Read-only instance"); });
+  CHECK(app.popup_count() == 0);
+  CHECK(checked_out_branch(root) == "main");
+}
+
+TEST_CASE("git smart: save_all_dirty saves file tabs, skips untitled, reports "
+          "a failure") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const std::filesystem::path root =
+      otter::test::fresh_temp_dir("otter_l3_save_all");
+  std::filesystem::create_directories(root / "sub");
+  {
+    std::ofstream out(root / "one.txt", std::ios::binary);
+    out << "one\n";
+    std::ofstream second(root / "two.txt", std::ios::binary);
+    second << "two\n";
+    std::ofstream third(root / "sub" / "three.txt", std::ios::binary);
+    third << "three\n";
+  }
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+
+  REQUIRE(app.load_file((root / "one.txt").string()));
+  // A real input edit marks the buffer unsaved (the doc-level insert does
+  // not move the editor's journal anchor).
+  REQUIRE(app.editor().on_text_input("A"));
+  REQUIRE(app.load_file((root / "two.txt").string()));
+  REQUIRE(app.editor().on_text_input("B"));
+  REQUIRE(app.tab_new());
+  REQUIRE(app.editor().on_text_input("untitled"));
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(
+      "SA_DONE, SA_CODE, SA_ERR = false, -1, ''\n"
+      "otter.git.save_all_dirty(function(r)\n"
+      "  SA_DONE, SA_CODE, SA_ERR = true, r.code, r.err or ''\n"
+      "end)");
+  pump_service_until(app, [&] { return view["SA_DONE"].get<bool>(); });
+  CHECK(view["SA_CODE"].get<int>() == 0);
+  CHECK(read_bytes(root / "one.txt") == "Aone\n");
+  CHECK(read_bytes(root / "two.txt") == "Btwo\n");
+  // The untitled tab was skipped: its bytes never reached a path.
+  CHECK_FALSE(std::filesystem::exists(root / "untitled"));
+
+  // A save whose parent directory vanished fails the batch with its path.
+  REQUIRE(app.load_file((root / "sub" / "three.txt").string()));
+  REQUIRE(app.editor().on_text_input("C"));
+  std::error_code ec;
+  std::filesystem::remove_all(root / "sub", ec);
+  REQUIRE_FALSE(ec);
+  view.safe_script(
+      "SA_DONE, SA_CODE, SA_ERR = false, -1, ''\n"
+      "otter.git.save_all_dirty(function(r)\n"
+      "  SA_DONE, SA_CODE, SA_ERR = true, r.code, r.err or ''\n"
+      "end)");
+  pump_service_until(app, [&] { return view["SA_DONE"].get<bool>(); });
+  CHECK(view["SA_CODE"].get<int>() == 1);
+  CHECK(view["SA_ERR"].get<std::string>().find("three.txt") !=
+        std::string::npos);
+}
+
+TEST_CASE("git smart: edit_lock refuses writes and restores the prior state") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const std::filesystem::path root =
+      otter::test::fresh_temp_dir("otter_l3_edit_lock");
+  std::filesystem::create_directories(root);
+  {
+    std::ofstream out(root / "a.txt", std::ios::binary);
+    out << "one\n";
+    std::ofstream other(root / "b.txt", std::ios::binary);
+    other << "two\n";
+  }
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  REQUIRE(app.load_file((root / "a.txt").string()));
+  CHECK_FALSE(app.editor().read_only());
+
+  CHECK(script_value<bool>(*app.script(), "return otter.git.edit_lock(true)"));
+  CHECK(app.editor().read_only());
+  CHECK_FALSE(script_error(*app.script(), "otter.buffer.insert(0, 'x')").empty());
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.git.edit_lock(false)"));
+  CHECK_FALSE(app.editor().read_only());
+  script_ok(*app.script(), "otter.buffer.insert(0, 'x')");
+
+  // A generated read-only buffer stays read-only across a lock round trip;
+  // a file opened WHILE locked becomes editable on release.
+  REQUIRE(app.open_buffer_text("generated", "diff\n", /*read_only=*/true));
+  const std::size_t generated = app.active_tab_index();
+  CHECK(script_value<bool>(*app.script(), "return otter.git.edit_lock(true)"));
+  REQUIRE(app.load_file((root / "b.txt").string()));
+  CHECK(app.editor().read_only()); // a file adopted under the lock
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.git.edit_lock(false)"));
+  CHECK(app.tab_count() >= 2);
+  CHECK_FALSE(app.editor().read_only()); // the file tab is editable again
+  // The generated tab (pathless, read-only) kept its latch.
+  REQUIRE(app.switch_tab(generated));
+  CHECK(app.editor().read_only());
+  CHECK(script_value<bool>(*app.script(), "return otter.git.edit_lock(false)"));
 }

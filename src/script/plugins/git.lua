@@ -512,32 +512,439 @@ otter.command.register("git_commit", {
   end,
 })
 
--- Checks out the branch selected on the panel's Branches tab. The Status
--- tab carries no branch name, so the command refuses there; the panel's
--- activate callback runs this command by name on Enter.
+-- -- G-L3: smart checkout / smart merge ----------------------------------
+
+-- One operation at a time. `stage` is "probe" (an async probe is in
+-- flight), "card" (a confirmation is up), "save"/"lock"/"stash"/"op"/
+-- "restore" (the stashed sequence is running) or nil when idle. A dismissed
+-- card (Esc runs no action) is healed on the next attempt: a modal card
+-- owns the keyboard, so a "card"-stage record can only be stale.
+local smart = nil
+local run_stashed, run_stashed_op, confirm_stashed, worktree_elsewhere
+
+local function post_op(severity, text)
+  otter.message.post(severity, text, { source = "git" })
+end
+
+-- The terminal exit of every smart path: clear the operation, release the
+-- edit lock exactly once, and post only a non-empty message (a cancelled
+-- callback clears silently).
+local function finish(severity, text)
+  local job = smart
+  smart = nil
+  if job ~= nil and job.locked then
+    otter.git.edit_lock(false)
+  end
+  if text ~= nil and text ~= "" then
+    post_op(severity, text)
+  end
+end
+
+local function begin_smart(kind, target)
+  if smart ~= nil then
+    if smart.stage == "card" then
+      smart = nil
+    else
+      post_op("warn", "A git operation is already running")
+      return nil
+    end
+  end
+  local job = {
+    kind = kind,
+    target = target,
+    verb = kind == "merge" and "merge" or "check out",
+    locked = false,
+    stage = "probe",
+  }
+  smart = job
+  return job
+end
+
+-- The probe's `out` is a NUL-separated path list.
+local function split_nul(text)
+  local out = {}
+  if text == nil or text == "" then
+    return out
+  end
+  local start = 1
+  while true do
+    local at = string.find(text, "\0", start, true)
+    if at == nil then
+      out[#out + 1] = string.sub(text, start)
+      break
+    end
+    out[#out + 1] = string.sub(text, start, at - 1)
+    start = at + 1
+  end
+  return out
+end
+
+-- A merge or stash-pop conflict names itself in either stream.
+local function has_conflict(result)
+  local err = result.err or ""
+  local out = result.out or ""
+  local needles = { "CONFLICT", "Automatic merge failed", "needs merge" }
+  for _, needle in ipairs(needles) do
+    if string.find(err, needle, 1, true) ~= nil
+       or string.find(out, needle, 1, true) ~= nil then
+      return true
+    end
+  end
+  return false
+end
+
+local function success_text(job)
+  if job.kind == "merge" then
+    return "Merged " .. job.target
+  end
+  return "Checked out " .. job.target
+end
+
+local function command_name(job)
+  if job.kind == "merge" then
+    return "merge"
+  end
+  return "checkout"
+end
+
+local function op_args(job)
+  if job.kind == "merge" then
+    return { "merge", "--no-edit", job.target }
+  end
+  return { "checkout", job.target }
+end
+
+-- The plain path (no local changes at risk): one operation, then a notice.
+local function run_plain(job)
+  job.stage = "op"
+  local id = otter.git.run_async(op_args(job), function(result)
+    if result.cancelled then
+      finish(nil, nil)
+      return
+    end
+    if result.code == 0 then
+      otter.git.refresh_status()
+      finish("info", success_text(job))
+      return
+    end
+    if job.kind == "merge" and has_conflict(result) then
+      otter.git.refresh_status()
+      finish("warn", "Merge conflicts — resolve them from the Status tab")
+      return
+    end
+    finish("error", failure_text(result,
+                                 "git " .. command_name(job) .. " failed"))
+  end)
+  if id == 0 then
+    finish("warn", "Git is unavailable")
+  end
+end
+
+local function smart_checkout(target)
+  if not writable() then return end
+  local current = snapshot()
+  if current ~= nil and current.branch ~= nil
+     and current.branch.head == target then
+    post_op("info", "Already on " .. target)
+    return
+  end
+  local job = begin_smart("checkout", target)
+  if job == nil then return end
+  local id = otter.git.would_overwrite(target, "checkout", function(result)
+    if result.cancelled then
+      finish(nil, nil)
+      return
+    end
+    if result.code == 0 then
+      run_plain(job)
+    elseif result.code == 1 then
+      confirm_stashed(job, split_nul(result.out))
+    elseif result.code == 2 then
+      worktree_elsewhere(job, result.out)
+    else
+      finish("error", failure_text(result, "git checkout probe failed"))
+    end
+  end)
+  if id == 0 then
+    finish("warn", "Git is unavailable")
+  end
+end
+
+local function smart_merge(source)
+  if not writable() then return end
+  local job = begin_smart("merge", source)
+  if job == nil then return end
+  local id = otter.git.would_overwrite(source, "merge", function(result)
+    if result.cancelled then
+      finish(nil, nil)
+      return
+    end
+    if result.code == 0 then
+      run_plain(job)
+    elseif result.code == 1 then
+      confirm_stashed(job, split_nul(result.out))
+    elseif result.code == 2 then
+      worktree_elsewhere(job, result.out)
+    else
+      finish("error", failure_text(result, "git merge probe failed"))
+    end
+  end)
+  if id == 0 then
+    finish("warn", "Git is unavailable")
+  end
+end
+
+-- The confirmation: only offered when the probe named overlapping paths.
+confirm_stashed = function(job, paths)
+  job.stage = "card"
+  local body = "These local changes would be overwritten:\n"
+    .. table.concat(paths, "\n")
+    .. "\n\nOtter will save every buffer, stash the changes, " .. job.verb
+    .. " " .. job.target .. ", then restore them."
+  if job.kind == "merge" then
+    body = body .. "\nIf the merge conflicts, the stash stays stashed."
+  end
+  otter.message.post("warn",
+    "Stash local changes and " .. job.verb .. " " .. job.target .. "?", {
+      source = "git",
+      actions = {
+        {
+          label = "Stash & " .. job.verb,
+          run = function()
+            -- The card can sit while the mode never changes; keep the
+            -- read-only guard's contract.
+            if otter.git.read_only() then
+              post_op("warn", "Read-only instance")
+              return
+            end
+            run_stashed(job)
+          end,
+        },
+        { label = "Cancel", run = function() finish(nil, nil) end },
+      },
+    })
+end
+
+-- A branch checked out elsewhere is never force-checked out here: switching
+-- the workspace is the safe path (the same body the Worktrees Enter uses).
+worktree_elsewhere = function(job, path)
+  job.stage = "card"
+  otter.message.post("warn",
+    job.target .. " is checked out in another worktree", {
+      source = "git",
+      actions = {
+        {
+          label = "Switch workspace",
+          run = function()
+            if path == nil or path == "" then
+              finish("warn", "The worktree path is unavailable")
+              return
+            end
+            if otter.workspace.set_root(path) then
+              post_op("info", "Workspace: " .. path)
+            else
+              post_op("warn", "Cannot switch to " .. path)
+            end
+            finish(nil, nil)
+          end,
+        },
+        { label = "Cancel", run = function() finish(nil, nil) end },
+      },
+    })
+end
+
+-- The operation after the stash. On success the stash is popped back; on a
+-- merge conflict the stash STAYS (the conflict needs the clean tree the
+-- user resolves from the Status tab); on any other failure the pop restores
+-- the user's changes before the error is reported. When the tree was clean
+-- after save-all (git created no entry), there is nothing to pop: a pop
+-- would take an UNRELATED older stash.
+run_stashed_op = function(job)
+  job.stage = "op"
+  local op_id = otter.git.run_async(op_args(job), function(result)
+    if result.cancelled then
+      finish(nil, nil)
+      return
+    end
+    if result.code ~= 0 and job.kind == "merge" and has_conflict(result) then
+      otter.git.refresh_status()
+      finish("warn", "Merge conflicts — resolve them from the Status tab; "
+                       .. "your local changes stay stashed")
+      return
+    end
+
+    local op_failed = result.code ~= 0
+    local op_text = failure_text(result,
+                                 "git " .. command_name(job) .. " failed")
+    if not job.stashed then
+      if op_failed then
+        finish("error", op_text)
+      else
+        finish("info", success_text(job))
+      end
+      return
+    end
+    job.stage = "restore"
+    local pop_id = otter.git.stash_pop(0, function(popped)
+      if popped.cancelled then
+        finish(nil, nil)
+        return
+      end
+      otter.git.refresh_status()
+      if op_failed then
+        if popped.code == 0 then
+          finish("error", op_text)
+        else
+          finish("error", op_text
+                           .. " (restoring local changes also failed; the "
+                           .. "stash is kept)")
+        end
+        return
+      end
+      if popped.code == 0 then
+        finish("info", success_text(job) .. " (local changes restored)")
+      elseif has_conflict(popped) then
+        finish("warn", success_text(job) .. "; local changes left conflicts"
+                         .. " — resolve them from the Status tab (the stash "
+                         .. "entry is kept)")
+      else
+        finish("error", success_text(job)
+                          .. " (restoring local changes failed; the stash is "
+                          .. "kept)")
+      end
+    end)
+    if pop_id == 0 then
+      if op_failed then
+        finish("error", op_text
+                         .. " (restoring local changes also failed; the stash "
+                         .. "is kept)")
+      else
+        finish("error", success_text(job)
+                          .. " (restoring local changes failed; the stash is "
+                          .. "kept)")
+      end
+    end
+  end)
+  if op_id == 0 then
+    finish("warn", "Git is unavailable")
+  end
+end
+
+-- The current stash tip oid ("" when there is none). Comparing it before and
+-- after `stash push` tells whether the push actually created an entry: git
+-- exits 0 with "No local changes to save" (and creates nothing) when the
+-- tree is clean — popping then would take an unrelated older stash.
+local function stash_tip(cb)
+  local id = otter.git.run_async({ "stash", "list", "--format=%H", "-n", "1" },
+    function(result)
+      if result.cancelled then
+        cb(nil, true)
+        return
+      end
+      local oid = ""
+      if result.code == 0 and result.out ~= nil then
+        oid = string.match(result.out, "%x+") or ""
+      end
+      cb(oid, false)
+    end)
+  if id == 0 then
+    cb(nil, true) -- no job, no callback: settle as cancelled so the lock releases
+  end
+end
+
+run_stashed = function(job)
+  smart = job
+  job.stage = "save"
+  local id = otter.git.save_all_dirty(function(result)
+    if result.cancelled then
+      finish(nil, nil)
+      return
+    end
+    if result.code ~= 0 then
+      local why = result.err
+      if why == nil or why == "" then
+        why = "a buffer"
+      end
+      finish("error", "Cannot " .. job.verb .. ": saving " .. why .. " failed")
+      return
+    end
+    job.stage = "lock"
+    if not otter.git.edit_lock(true) then
+      finish("error", "Cannot " .. job.verb
+                       .. ": the edit lock is unavailable")
+      return
+    end
+    job.locked = true
+    job.stage = "stash"
+    stash_tip(function(before, cancelled)
+      if cancelled then
+        finish(nil, nil)
+        return
+      end
+      local stash_id = otter.git.stash_push("otter-smart-checkout",
+        function(pushed)
+          if pushed.cancelled then
+            finish(nil, nil)
+            return
+          end
+          if pushed.code ~= 0 then
+            finish("error", failure_text(pushed, "git stash failed"))
+            return
+          end
+          stash_tip(function(after, cancelled2)
+            if cancelled2 then
+              finish(nil, nil)
+              return
+            end
+            job.stashed = after ~= nil and after ~= "" and after ~= before
+            run_stashed_op(job)
+          end)
+        end)
+      if stash_id == 0 then
+        finish("warn", "Git is unavailable")
+      end
+    end)
+  end)
+  if id == 0 then
+    finish("warn", "Git is unavailable")
+  end
+end
+
+-- A smart action needs a BRANCH row: the Status tab carries no branch name.
+local function branch_selection()
+  local row = otter.git.panel_selection()
+  if row ~= nil and row.tab == "branches" and row.name ~= nil
+     and row.name ~= "" then
+    return row
+  end
+  post_op("warn", "No branch selected")
+  return nil
+end
+
+-- Checks out the branch selected on the panel's Branches tab through the
+-- smart flow (plain when the tree is clean, a stash round trip otherwise).
+-- The panel's activate callback runs this command by name on Enter.
 otter.command.register("git_checkout_branch", {
   description = "Git: check out the selected branch",
   category = "git",
   handler = function()
     if not writable() then return end
-    local row = otter.git.panel_selection()
-    if row == nil or row.tab ~= "branches" or row.name == nil
-       or row.name == "" then
-      post("warn", "No branch selected")
-      return
-    end
-    local name = row.name
-    otter.git.run_async({ "checkout", name }, function(result)
-      if result.cancelled then
-        return
-      end
-      if result.code == 0 then
-        otter.git.refresh_status()
-        post("info", "Checked out " .. name)
-      else
-        post("error", failure_text(result, "git checkout failed"))
-      end
-    end)
+    local row = branch_selection()
+    if row == nil then return end
+    smart_checkout(row.name)
+  end,
+})
+
+-- Merges the branch selected on the panel's Branches tab into HEAD through
+-- the same smart flow. Enter stays checkout; the context menu offers Merge.
+otter.command.register("git_merge_branch", {
+  description = "Git: merge the selected branch into HEAD",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = branch_selection()
+    if row == nil then return end
+    smart_merge(row.name)
   end,
 })
 
@@ -743,6 +1150,7 @@ if menu ~= nil then
   if menu.branches == nil then
     menu.branches = {
       { label = "Checkout", command = "git_checkout_branch" },
+      { label = "Merge",    command = "git_merge_branch" },
     }
   end
   if menu.history == nil then

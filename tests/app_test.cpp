@@ -13197,7 +13197,7 @@ TEST_CASE("git menu: the five tabs build their own cards") {
   app.pump_frame_for_test();
   REQUIRE(app.popup_count() == 0);
 
-  // Branches: one Checkout row titled by the branch name.
+  // Branches: Checkout and Merge rows titled by the branch name.
   otter::test::run_command(app, "git_panel_next_tab");
   pump_service_until(app, [&] { return view->rows().size() == 2; });
   REQUIRE(view->active_tab_name() == "branches");
@@ -13205,7 +13205,7 @@ TEST_CASE("git menu: the five tabs build their own cards") {
   REQUIRE_FALSE(branch.empty());
   right_press_git_row(app, *view, 0);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 1);
+  CHECK(app.popup_action_count() == 2);
   CHECK(app.popup_front_title() == branch);
   otter::sdl::push_key(otter::sdl::Key::escape);
   app.pump_frame_for_test();

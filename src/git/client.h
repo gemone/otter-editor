@@ -14,6 +14,7 @@
 #include "git/editor.h"
 #include "git/log.h"
 #include "git/merge.h"
+#include "git/overwrite.h"
 #include "git/patch.h"
 #include "git/refs.h"
 #include "git/status.h"
@@ -423,6 +424,18 @@ public:
   // listing. The worker settles the slot as ok, no repository, failed or
   // cancelled. Main thread only.
   Worktree_request request_worktrees(std::filesystem::path repo_root);
+
+  // Non-mutating checkout/merge overwrite probe on the local lane. Settles the
+  // Git_slot with failed=false and exit_code 0 (clean) / 1 (would_overwrite) /
+  // 2 (worktree_elsewhere); `out` is the NUL-separated overlap or the worktree
+  // path. A real failure settles failed=true with git's stderr. Invalid target
+  // (empty, NUL, leading '-', control byte) settles failed synchronously with
+  // id 0. The verdict comes from the status-dirty intersection with the
+  // target's touched paths (a diff --quiet family cannot attribute a
+  // difference to a dirty path and cannot see untracked collisions); a merge
+  // whose source is already an ancestor of HEAD is clean outright.
+  Git_request request_would_overwrite(std::filesystem::path repo_root,
+                                      std::string target, Overwrite_op op);
 
   // Typed writes, all on the local lane with the local timeout. Names are
   // validated before any process starts (non-empty, no NUL, no leading '-',

@@ -694,6 +694,10 @@ void ScriptEngine::reload() {
     // A prompt waiting for the service tick holds callbacks of the dying
     // state; drop them while the state can still free them.
     app_->clear_pending_prompt();
+    // A smart git flow that held the edit lock is gone with its callbacks:
+    // its finish() can no longer run, so release the lock here (every buffer
+    // would otherwise stay read-only).
+    app_->git_set_edit_lock(false);
   }
   lua_.reset();
   // A rebuild failure leaves Lua absent (the same contract as the first

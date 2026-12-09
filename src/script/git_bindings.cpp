@@ -2,6 +2,7 @@
 
 #include "app/app.h"
 #include "git/cache.h"
+#include "git/overwrite.h"
 #include "git/patch.h"
 #include "script/binding_support.h"
 #include "script/git_jobs.h"
@@ -104,6 +105,14 @@ std::optional<std::filesystem::path> worktree_path_arg(sol::object value) {
   if (!path || path->empty() || path->is_relative())
     return std::nullopt;
   return path;
+}
+
+// A stash message is any string (git accepts an empty -m value); only a
+// non-string is misuse.
+std::optional<std::string> stash_message_arg(sol::object value) {
+  if (value.get_type() != sol::type::string)
+    return std::nullopt;
+  return value.as<std::string>();
 }
 
 // The shared typed-write seam: validate the one positional argument, then
@@ -525,6 +534,101 @@ void Git_bindings::bind_all(sol::state &lua) {
       });
   record_api_entry(manifest, "git.worktree_unlock", "path:string, cb:function",
                    "integer");
+
+  // otter.git.would_overwrite(target, op, cb): the non-mutating G-L3 probe.
+  // op is "checkout" or "merge"; the callback's code is 0 (clean), 1
+  // (would_overwrite; out is a NUL-separated path list) or 2
+  // (worktree_elsewhere; out is the worktree path). Anything else is a
+  // failure carrying git's stderr.
+  git.set_function(
+      "would_overwrite",
+      [app, &engine](sol::object target_obj, sol::object op_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return guarded("otter.git.would_overwrite", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning("otter.git.would_overwrite: no editor "
+                                        "session");
+                           return 0;
+                         }
+                         const auto target =
+                             read_string("otter.git.would_overwrite",
+                                         target_obj);
+                         if (!target)
+                           return 0;
+                         const auto op_text =
+                             read_string("otter.git.would_overwrite", op_obj);
+                         if (!op_text)
+                           return 0;
+                         git::Overwrite_op op = git::Overwrite_op::checkout;
+                         if (*op_text == "checkout") {
+                           op = git::Overwrite_op::checkout;
+                         } else if (*op_text == "merge") {
+                           op = git::Overwrite_op::merge;
+                         } else {
+                           log_.warning("otter.git.would_overwrite: op must be "
+                                        "'checkout' or 'merge'");
+                           return 0;
+                         }
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, target = *target, op](std::uint64_t id) {
+                               return app->git_would_overwrite(id, target, op);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.would_overwrite",
+                   "target:string, op:string, cb:function", "integer");
+
+  // otter.git.stash_push(message, cb): `git stash push -u -m <message>`.
+  git.set_function(
+      "stash_push",
+      [app, &engine](sol::object message_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::string>(
+            engine, app, "otter.git.stash_push", message_obj, std::move(cb),
+            &stash_message_arg,
+            [](app::App &a, std::uint64_t id, const std::string &message) {
+              return a.git_stash_push(id, message);
+            });
+      });
+  record_api_entry(manifest, "git.stash_push", "message:string, cb:function",
+                   "integer");
+
+  // otter.git.save_all_dirty(cb): save every dirty path-backed tab, one
+  // write at a time. code 0 when the batch drained; code 1 with the failing
+  // path in `err` when a save was refused or failed.
+  git.set_function(
+      "save_all_dirty",
+      [app, &engine](sol::protected_function cb) -> std::uint64_t {
+        return guarded("otter.git.save_all_dirty", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning(
+                               "otter.git.save_all_dirty: no editor session");
+                           return 0;
+                         }
+                         return start_git_job(engine, *app, std::move(cb),
+                                              [app](std::uint64_t id) {
+                                                return app->git_save_all_dirty(
+                                                    id);
+                                              });
+                       });
+      });
+  record_api_entry(manifest, "git.save_all_dirty", "cb:function", "integer");
+
+  // otter.git.edit_lock(on): latch every buffer read-only (or restore it).
+  // Wrong type: one warning, false.
+  git.set_function("edit_lock", [app](sol::object value) -> bool {
+    return guarded("otter.git.edit_lock", false, [&]() -> bool {
+      if (app == nullptr)
+        return warn_false("otter.git.edit_lock", "no editor session");
+      if (value.get_type() != sol::type::boolean)
+        return warn_false("otter.git.edit_lock", "argument must be a boolean");
+      return app->git_set_edit_lock(value.as<bool>());
+    });
+  });
+  record_api_entry(manifest, "git.edit_lock", "on:boolean", "boolean");
 
   // otter.git.cancel(id): drop the callback and mark the App entry. The
   // process is not killed (Client has no per-job cancel); a running command

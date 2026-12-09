@@ -534,6 +534,120 @@ bool valid_stash_ref(std::string_view ref) {
   return true;
 }
 
+// A NUL-terminated record list as emitted by the -z reads. A trailing NUL
+// leaves no extra empty token (the loop stops at the end of the input).
+std::vector<std::string> split_nul_tokens(std::string_view raw) {
+  std::vector<std::string> out;
+  std::size_t start = 0;
+  while (start < raw.size()) {
+    const std::size_t at = raw.find('\0', start);
+    if (at == std::string_view::npos) {
+      out.emplace_back(raw.substr(start));
+      break;
+    }
+    out.emplace_back(raw.substr(start, at - start));
+    start = at + 1;
+  }
+  return out;
+}
+
+struct Path_list {
+  bool ok = false;
+  std::vector<std::string> paths;
+  std::string error;
+};
+
+// `git diff --name-status -z`: `<status>\0<path>\0` per record, with a
+// rename/copy carrying `<R###|C###>\0<old>\0<new>\0`. Both rename sides are
+// at risk for an overwrite.
+Path_list parse_name_status(std::string_view raw) {
+  Path_list out;
+  const std::vector<std::string> tokens = split_nul_tokens(raw);
+  std::size_t i = 0;
+  while (i < tokens.size()) {
+    if (tokens[i].empty()) { // a trailing NUL's artefact
+      ++i;
+      continue;
+    }
+    const std::string &status = tokens[i];
+    const char kind = status.front();
+    const bool pair = kind == 'R' || kind == 'C';
+    const std::size_t needed = pair ? 2 : 1;
+    if (i + needed >= tokens.size()) {
+      out.error = "malformed git diff --name-status output";
+      return out;
+    }
+    if (pair) {
+      if (tokens[i + 1].empty() || tokens[i + 2].empty()) {
+        out.error = "malformed rename record in git diff --name-status";
+        return out;
+      }
+      out.paths.push_back(tokens[i + 1]); // source
+      out.paths.push_back(tokens[i + 2]); // destination
+    } else {
+      if (tokens[i + 1].empty()) {
+        out.error = "malformed path in git diff --name-status";
+        return out;
+      }
+      out.paths.push_back(tokens[i + 1]);
+    }
+    i += needed + 1;
+  }
+  out.ok = true;
+  return out;
+}
+
+// `git ls-tree -r -z --name-only`: one path token per record.
+Path_list parse_name_list(std::string_view raw) {
+  Path_list out;
+  out.ok = true;
+  for (std::string &path : split_nul_tokens(raw))
+    if (!path.empty())
+      out.paths.push_back(std::move(path));
+  return out;
+}
+
+// One outcome for the probe's read commands: the shared "no repository"
+// phrases, truncation and cancellation rules, with the generic failure text.
+enum class Probe_state { ok, cancelled, no_repo, failed };
+
+struct Probe_outcome {
+  Probe_state state = Probe_state::failed;
+  std::string error;
+};
+
+Probe_outcome interpret_probe(const Command_result &result,
+                              const std::stop_token &stop,
+                              std::string_view label, bool diff_phrases) {
+  Probe_outcome out;
+  if (stop.stop_requested() || result.cancelled) {
+    out.state = Probe_state::cancelled;
+    return out;
+  }
+  if (result.output_truncated) {
+    out.error = "git " + std::string(label) + " output truncated";
+    return out;
+  }
+  if (result.ok()) {
+    out.state = Probe_state::ok;
+    return out;
+  }
+  if (!result.spawn_failed && !result.timed_out &&
+      result.exit_code == 128 && is_not_a_repository(result)) {
+    out.state = Probe_state::no_repo;
+    return out;
+  }
+  if (diff_phrases && is_diff_outside_repo(result)) {
+    out.state = Probe_state::no_repo;
+    return out;
+  }
+  out.error = result.timed_out
+                  ? "git command timed out"
+                  : (result.err.empty() ? "git " + std::string(label) + " failed"
+                                        : result.err);
+  return out;
+}
+
 // A synchronously rejected write still returns a settleable slot (id 0) so
 // the caller's poll path is uniform with a submitted job.
 Git_request rejected_git(std::string error) {
@@ -1531,6 +1645,216 @@ Worktree_request Client::request_worktrees(std::filesystem::path repo_root) {
         slot->done = true;
       });
   return Worktree_request{id, std::move(slot)};
+}
+
+Git_request Client::request_would_overwrite(std::filesystem::path repo_root,
+                                            std::string target,
+                                            Overwrite_op op) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(target))
+    return rejected_git("invalid target");
+
+  auto slot = std::make_shared<Git_slot>();
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root),
+                    target = std::move(target), op](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        const auto settle = [&slot](bool cancelled, bool no_repo, bool failed,
+                                    std::string error,
+                                    const Overwrite_verdict *verdict) {
+          std::lock_guard lock(slot->mutex);
+          slot->cancelled = cancelled;
+          slot->no_repo = no_repo;
+          slot->failed = failed;
+          slot->error = std::move(error);
+          if (!cancelled && !no_repo && !failed && verdict != nullptr) {
+            slot->exit_code = verdict->exit_code();
+            slot->out = verdict->payload();
+          }
+          slot->done = true;
+        };
+
+        std::vector<Worktree_info> worktree_entries;
+        if (op == Overwrite_op::checkout) {
+          Collected_worktrees listed = collect_worktrees(root, stop);
+          if (listed.cancelled) {
+            settle(true, false, false, {}, nullptr);
+            return;
+          }
+          if (listed.no_repo) {
+            settle(false, true, false, {}, nullptr);
+            return;
+          }
+          if (listed.failed) {
+            settle(false, false, true, std::move(listed.error), nullptr);
+            return;
+          }
+          worktree_entries = std::move(*listed.entries);
+          // Branch identity short-circuits both ways: the branch checked out
+          // here is a no-op, and one checked out elsewhere is reported before
+          // any status read.
+          for (const Worktree_info &entry : worktree_entries) {
+            if (entry.branch != target)
+              continue;
+            Overwrite_verdict verdict;
+            if (!entry.is_current) {
+              verdict.kind = Overwrite_kind::worktree_elsewhere;
+              verdict.worktree = entry.path;
+            }
+            settle(false, false, false, {}, &verdict);
+            return;
+          }
+        } else {
+          // A merge whose source is already an ancestor of HEAD is "Already
+          // up to date" and cannot overwrite anything, dirty tree or not.
+          const Command_result ancestor =
+              run(root, {"merge-base", "--is-ancestor", target, "HEAD"},
+                  k_local_timeout, stop);
+          if (ancestor.ok()) {
+            const Overwrite_verdict verdict;
+            settle(false, false, false, {}, &verdict);
+            return;
+          }
+          if (ancestor.cancelled || stop.stop_requested()) {
+            settle(true, false, false, {}, nullptr);
+            return;
+          }
+          // Exit 1 means "not an ancestor" (a real merge), not a failure.
+          if (ancestor.spawn_failed || ancestor.timed_out ||
+              ancestor.exit_code != 1) {
+            const Probe_outcome outcome =
+                interpret_probe(ancestor, stop, "merge-base", false);
+            settle(outcome.state == Probe_state::cancelled,
+                   outcome.state == Probe_state::no_repo,
+                   outcome.state == Probe_state::failed, outcome.error,
+                   nullptr);
+            return;
+          }
+        }
+
+        const Command_result status_result =
+            run(root, status_argv(), k_local_timeout, stop);
+        const Status_outcome status = interpret_status(status_result, stop);
+        if (status.cancelled) {
+          settle(true, false, false, {}, nullptr);
+          return;
+        }
+        if (status.no_repo) {
+          settle(false, true, false, {}, nullptr);
+          return;
+        }
+        if (status.failed) {
+          settle(false, false, true, status.error, nullptr);
+          return;
+        }
+
+        // The local side is dirty when any staged, unstaged or unmerged row
+        // exists; untracked rows ride their own set. Ignored rows never
+        // count.
+        bool dirty = false;
+        bool untracked = false;
+        for (const File_status &file : status.status->files) {
+          if (file.index == Change::ignored || file.worktree == Change::ignored)
+            continue;
+          if (file.index == Change::untracked ||
+              file.worktree == Change::untracked) {
+            untracked = true;
+            dirty = true;
+            continue;
+          }
+          if (file.unmerged || file.index != Change::none ||
+              file.worktree != Change::none)
+            dirty = true;
+        }
+        if (!dirty) {
+          const Overwrite_verdict verdict;
+          settle(false, false, false, {}, &verdict);
+          return;
+        }
+
+        // The touched set: both sides of a rename/copy, HEAD..target for a
+        // checkout and HEAD...source for a merge.
+        std::vector<std::string> touched_args{"diff", "--name-status", "-z"};
+        if (op == Overwrite_op::checkout) {
+          touched_args.push_back("HEAD");
+          touched_args.push_back(target);
+        } else {
+          touched_args.push_back("HEAD..." + target);
+        }
+        touched_args.push_back("--");
+        const Command_result touched_result =
+            run(root, touched_args, k_local_timeout, stop);
+        const Probe_outcome touched_outcome =
+            interpret_probe(touched_result, stop, "diff", true);
+        if (touched_outcome.state != Probe_state::ok) {
+          settle(touched_outcome.state == Probe_state::cancelled,
+                 touched_outcome.state == Probe_state::no_repo,
+                 touched_outcome.state == Probe_state::failed,
+                 touched_outcome.error, nullptr);
+          return;
+        }
+        const Path_list touched = parse_name_status(touched_result.out);
+        if (!touched.ok) {
+          settle(false, false, true, touched.error, nullptr);
+          return;
+        }
+
+        // Only an untracked row can collide with a path the target tracks
+        // without touching it (a target change is already in `touched`).
+        Path_list tracked;
+        tracked.ok = true;
+        if (untracked) {
+          const Command_result tree_result =
+              run(root, {"ls-tree", "-r", "-z", "--name-only", target},
+                  k_local_timeout, stop);
+          if (tree_result.output_truncated) {
+            if (stop.stop_requested() || tree_result.cancelled) {
+              settle(true, false, false, {}, nullptr);
+              return;
+            }
+            // A repository too large for the shared capture cap: fail safe
+            // (the user confirms a stash) rather than blocking every smart
+            // operation. The collision set is the local untracked paths.
+            Overwrite_verdict verdict;
+            verdict.kind = Overwrite_kind::would_overwrite;
+            for (const File_status &file : status.status->files)
+              if (file.worktree == Change::untracked)
+                verdict.paths.push_back(file.path);
+            std::sort(verdict.paths.begin(), verdict.paths.end());
+            verdict.paths.erase(
+                std::unique(verdict.paths.begin(), verdict.paths.end()),
+                verdict.paths.end());
+            if (verdict.paths.size() > 50)
+              verdict.paths.resize(50);
+            settle(false, false, false, {}, &verdict);
+            return;
+          }
+          const Probe_outcome tree_outcome =
+              interpret_probe(tree_result, stop, "ls-tree", false);
+          if (tree_outcome.state != Probe_state::ok) {
+            settle(tree_outcome.state == Probe_state::cancelled,
+                   tree_outcome.state == Probe_state::no_repo,
+                   tree_outcome.state == Probe_state::failed,
+                   tree_outcome.error, nullptr);
+            return;
+          }
+          tracked = parse_name_list(tree_result.out);
+        }
+
+        const Overwrite_verdict verdict = evaluate_overwrite(
+            *status.status, touched.paths, tracked.paths, worktree_entries,
+            target, op);
+        settle(false, false, false, {}, &verdict);
+      });
+  return Git_request{id, std::move(slot)};
 }
 
 Git_request Client::submit_runner(

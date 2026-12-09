@@ -2,11 +2,13 @@
 
 #include "app/app.h"
 #include "git/cache.h"
+#include "git/patch.h"
 #include "script/binding_support.h"
 #include "script/git_jobs.h"
 #include "script/script.h"
 
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -284,6 +286,64 @@ void Git_bindings::bind_all(sol::state &lua) {
     });
   });
   record_api_entry(manifest, "git.cancel", "id:integer", "boolean");
+
+  // otter.git.diff(range, path[, a[, b]]): open (or re-focus) the read-only
+  // split view. Wrong types raise through sol (a number cannot name a
+  // range); an unknown range, a missing session/repository or a refused
+  // request is a value (false + one warning, the K9 error policy). "range"
+  // requires both revisions.
+  git.set_function(
+      "diff",
+      [app](sol::object range_obj, sol::object path_obj, sol::object a_obj,
+            sol::object b_obj) -> bool {
+        // Validate the scalar arguments BEFORE guarded: a wrong type is a
+        // script error (sol surfaces the throw), not the value contract.
+        if (range_obj.get_type() != sol::type::string)
+          throw std::invalid_argument(
+              "otter.git.diff: range must be a string");
+        if (path_obj.get_type() != sol::type::string)
+          throw std::invalid_argument("otter.git.diff: path must be a string");
+        const auto optional_string = [](const sol::object &value,
+                                        const char *what) {
+          if (!value.valid() || value.get_type() == sol::type::lua_nil)
+            return std::string{};
+          if (value.get_type() != sol::type::string)
+            throw std::invalid_argument(std::string("otter.git.diff: ") +
+                                        what + " must be a string");
+          return value.as<std::string>();
+        };
+        const std::string range = range_obj.as<std::string>();
+        const std::string path = path_obj.as<std::string>();
+        const std::string a = optional_string(a_obj, "a");
+        const std::string b = optional_string(b_obj, "b");
+
+        if (app == nullptr)
+          return warn_false("otter.git.diff", "no editor session");
+        git::Diff_range kind;
+        if (range == "worktree") {
+          kind = git::Diff_range::worktree_vs_index;
+        } else if (range == "index") {
+          kind = git::Diff_range::index_vs_head;
+        } else if (range == "head") {
+          kind = git::Diff_range::worktree_vs_head;
+        } else if (range == "range") {
+          kind = git::Diff_range::commit_range;
+        } else {
+          log_.warning("otter.git.diff: unknown range '{}'", range);
+          return false;
+        }
+        if (app->git_client() == nullptr || app->git_cache() == nullptr ||
+            !app->git_cache()->root())
+          return warn_false("otter.git.diff", "no repository");
+        return guarded("otter.git.diff", false, [&]() -> bool {
+          if (!app->open_diff(path, kind, a, b))
+            return warn_false("otter.git.diff", "request refused");
+          return true;
+        });
+      });
+  record_api_entry(manifest, "git.diff",
+                   "range:string, path:string, a?:string, b?:string",
+                   "boolean");
 }
 
 } // namespace otter::script

@@ -5375,3 +5375,85 @@ TEST_CASE("git plugin: on_git_repo loads it and on_git_status keeps it fresh") {
           "untracked 0 conflicts 0");
   }
 }
+
+// ---------------------------------------------------------------------------
+// otter.git.diff (G-V3b)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git seam: diff opens the two side tabs") {
+  const auto root = make_git_repo("otter_script_git_diff");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "init");
+  git_write(root / "a.txt", "one\nTWO\n");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app, [&] { return cache_bound_to(app, root); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("OK = otter.git.diff('worktree', 'a.txt')");
+  CHECK(view["OK"].get<bool>());
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  CHECK(app.editor_pane_count() == 2);
+  CHECK(app.tab_count() == 2);
+  CHECK(app.tab_display_name(1) == "a/a.txt (index)");
+}
+
+TEST_CASE("git seam: diff rejects an unknown range and wrong types") {
+  const auto root = make_git_repo("otter_script_git_diff_bad");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  git_write(root / "a.txt", "two\n");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app, [&] { return cache_bound_to(app, root); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("BAD = otter.git.diff('bogus', 'a.txt')");
+  CHECK_FALSE(view["BAD"].get<bool>());
+  // Wrong types raise through sol (the K9 error policy).
+  const sol::protected_function_result raised = view.safe_script(
+      "otter.git.diff(1, 'a.txt')", sol::script_pass_on_error);
+  CHECK_FALSE(raised.valid());
+  // "range" without both revisions is refused, not queued.
+  view.safe_script("MISSING = otter.git.diff('range', 'a.txt', 'HEAD')");
+  CHECK_FALSE(view["MISSING"].get<bool>());
+  CHECK(app.editor_pane_count() == 1);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.diff_pair_count() == 0);
+}
+
+TEST_CASE("git seam: diff returns false without the kernel") {
+  const auto root = make_git_repo("otter_script_git_diff_nogit");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("NOK = otter.git.diff('worktree', 'a.txt')");
+  CHECK_FALSE(view["NOK"].get<bool>());
+  CHECK(app.tab_count() == 1);
+}

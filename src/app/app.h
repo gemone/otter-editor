@@ -41,6 +41,7 @@
 #include "file/fuzzy.h"
 #include "file/tree.h"
 #include "file/watcher.h"
+#include "git/patch.h"
 #include "history/anchor.h"
 #include "history/nav_entry.h"
 #include "platform/file_lock.h"
@@ -104,6 +105,7 @@ namespace otter::git {
 class Client;
 class State_cache;
 struct Branch_status;
+struct Diff_slot;
 struct Git_slot;
 } // namespace otter::git
 
@@ -496,6 +498,21 @@ public:
   // The branch text the last drawn frame painted (empty = the segment was
   // hidden or fitted away). Tests assert the segment without pixel access.
   const std::string &drawn_git_branch() const { return drawn_git_branch_; }
+
+  // -- diff split view (phase 18, V3b) ------------------------------------
+  // Main thread. Opens (or re-focuses) a two-pane row split showing the diff
+  // of `path` for `range`. The unified diff and both side texts are fetched
+  // asynchronously on the service tick (service_diff_jobs); this call only
+  // validates and queues. False with a status notice when the request cannot
+  // start (no repository, commit_range without both revisions, a refused
+  // split).
+  bool open_diff(std::string path, git::Diff_range range, std::string a = {},
+                 std::string b = {});
+  // Test seam: how many live diff pairs the App records (dead sides are
+  // pruned first).
+  std::size_t diff_pair_count();
+  // Test seam: run the sync pass a scroll command runs after moving a view.
+  void after_view_scroll_for_test() { after_view_scroll(); }
 
   // Text state (status display and tests read through these).
   document::Document &document() { return tab().doc; }
@@ -1829,6 +1846,73 @@ private:
   };
   std::map<std::uint64_t, Git_pending_job> git_pending_;
 
+  // -- diff view pipeline (app_diff.cpp, V3b) ------------------------------
+  // One pair of generated side tabs and the panes that show them. `diff`
+  // rides along because sync scrolling maps through its hunks; the record
+  // lives until either tab dies (prune) or the workspace generation moves.
+  struct Diff_pair {
+    std::uint64_t left_tab = 0;
+    std::uint64_t right_tab = 0;
+    std::string left_pane;
+    std::string right_pane;
+    std::string path;
+    git::Diff_range range = git::Diff_range::worktree_vs_index;
+    std::string a;
+    std::string b;
+    // The cache generation the pair was built under: a workspace switch
+    // makes the pair stale (its bytes name the old repository), so reuse
+    // and sync never treat it as the current repository's view.
+    std::uint64_t generation = 0;
+    git::File_diff diff;
+  };
+  // One in-flight open_diff: the first-stage diff request, then up to two
+  // side fetches (the old side by `git show`, the new side by show or a
+  // direct worktree read). Every stage settles on the main thread.
+  struct Diff_build {
+    std::uint64_t id = 0;
+    std::string path;
+    git::Diff_range range = git::Diff_range::worktree_vs_index;
+    std::string a;
+    std::string b;
+    std::uint64_t generation = 0;
+    std::shared_ptr<git::Diff_slot> diff_slot;
+    bool diff_settled = false;
+    std::shared_ptr<git::Git_slot> old_slot;
+    std::shared_ptr<git::Git_slot> new_slot;
+    bool old_ready = false;
+    bool new_ready = false;
+    std::string old_text;
+    std::string new_text;
+    std::string old_path;
+    std::string new_path;
+    git::File_diff diff;
+  };
+  std::vector<Diff_build> diff_builds_;
+  std::vector<Diff_pair> diff_pairs_;
+  // The pane the last diff build put its right side in: a rebuild after a
+  // side closed reuses it instead of nesting another split (repeated
+  // open/close cycles would otherwise hit the pane/depth caps). The id
+  // stays valid until the user closes that pane (split ids are never
+  // reused).
+  std::string diff_right_pane_;
+  std::uint64_t next_diff_id_ = 1;
+  // Drain finished diff jobs (beside service_git_jobs on the service tick).
+  void service_diff_jobs();
+  // Queue both side fetches for a settled diff (the show argv or the
+  // worktree read). False means a status notice was set and the build must
+  // be dropped.
+  bool start_diff_side_fetches(Diff_build &build);
+  // Build the row split and its two generated tabs, then record the pair.
+  // False means the split or a side-tab open was refused (notice set).
+  bool build_diff_pair(Diff_build &build);
+  // Focus an existing pair's two panes (true when both tabs and panes are
+  // still alive); false leaves the record to the caller.
+  bool reuse_diff_pair(const Diff_pair &pair);
+  // Drop records whose side tabs no longer exist.
+  void prune_diff_pairs();
+  // Mirror the focused pane's anchor through a live pair (true = handled).
+  bool sync_diff_scroll();
+
   std::map<std::string, detail::Pending_watch_event> pending_watch_;
 
   static constexpr std::size_t kMaxTreeWatchDirs = 64;
@@ -2365,6 +2449,10 @@ private:
       property_scratch_;
   void sync_viewport_group();
   void after_view_scroll() {
+    // A live diff pair owns its two panes: the mapped anchor wins over the
+    // generic same-buffer mirror (the sides are different buffers anyway).
+    if (sync_diff_scroll())
+      return;
     if (viewport_sync_)
       sync_viewport_group();
   }

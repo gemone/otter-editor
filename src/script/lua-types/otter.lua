@@ -859,6 +859,18 @@ function otter.git.run_shell_async(line, cb) end
 ---@return boolean
 function otter.git.cancel(id) end
 
+---Open (or re-focus) a two-pane read-only diff split for `path`. range is
+---"worktree" (worktree vs index), "index" (index vs HEAD), "head" (worktree
+---vs HEAD) or "range" (requires a and b). False with one warning when the
+---request is refused: an unknown range, no session/repository, or a diff that
+---cannot start.
+---@param range string
+---@param path string
+---@param a string?
+---@param b string?
+---@return boolean
+function otter.git.diff(range, path, a, b) end
+
 -- otter.command: the command registry (names resolve to opaque ids).
 
 ---@param name string

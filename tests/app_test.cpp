@@ -11185,3 +11185,311 @@ TEST_CASE("on_tab_opened fires for a generated buffer") {
   CHECK(view["GEN_OPENED"].get<int>() == 1);
   CHECK(view["GEN_PATH"].get<std::string>().empty());
 }
+
+// -- diff split view (phase 18, V3b) ---------------------------------------
+
+namespace {
+
+// A repository with one committed file the case then modifies, and the App
+// pointed at it with the git kernel on. The service pump waits for the
+// discovery install so open_diff() has a bound root.
+struct Diff_repo {
+  std::filesystem::path root;
+  otter::test::Scoped_env_var no_git{"OTTER_NO_GIT", nullptr};
+  otter::test::Scoped_env_var workspace;
+
+  explicit Diff_repo(const std::string &name)
+      : root(make_git_repo(name)),
+        workspace("OTTER_ROOT", root.string().c_str()) {}
+};
+
+} // namespace
+
+TEST_CASE("diff view: a worktree range opens two read-only side tabs") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_worktree");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\ntwo\nthree\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one\nTWO\nthree\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+
+  REQUIRE(app.open_diff("a.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  // The split made a second pane; the LEFT (original) pane is focused last
+  // and holds the user's tab plus the old side.
+  CHECK(app.editor_pane_count() == 2);
+  CHECK(app.tab_count() == 2);
+  CHECK(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(0) == "Untitled"); // the user's tab survives
+  CHECK(app.tab_display_name(1) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.tab_document(1)) == "one\ntwo\nthree\n");
+  CHECK(app.tab_path(1).empty());
+  CHECK(app.editor().read_only());
+
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_count() == 2);
+  CHECK(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(1) == "b/a.txt (worktree)");
+  CHECK(otter::test::text_of(app.tab_document(1)) == "one\nTWO\nthree\n");
+  CHECK(app.editor().read_only());
+}
+
+TEST_CASE("diff view: scrolling the anchor maps through the hunk") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_scroll");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "s.txt",
+                  "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n");
+  commit_all(repo.root, "base");
+  // Delete line 4: every line after it shifts up by one on the new side.
+  write_repo_file(repo.root / "s.txt", "l1\nl2\nl3\nl5\nl6\nl7\nl8\nl9\nl10\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.open_diff("s.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  // Old line 9 (0-based 8) is after the hunk: new line 8 (0-based 7).
+  app.editor_panel_at(0).set_scroll_anchor({8, 0});
+  app.after_view_scroll_for_test();
+  CHECK(app.editor_panel_at(1).scroll_anchor().line == 7);
+
+  // A context line INSIDE the hunk pairs 1:1 (old l3 = new l3).
+  app.editor_panel_at(0).set_scroll_anchor({2, 0});
+  app.after_view_scroll_for_test();
+  CHECK(app.editor_panel_at(1).scroll_anchor().line == 2);
+
+  // The deleted line anchors at the deletion point: old l4 -> new l4 (l5).
+  app.editor_panel_at(0).set_scroll_anchor({3, 0});
+  app.after_view_scroll_for_test();
+  CHECK(app.editor_panel_at(1).scroll_anchor().line == 3);
+
+  // The reverse direction: new line 8 maps back to old line 9.
+  otter::test::run_command(app, "window_next");
+  app.editor_panel_at(1).set_scroll_anchor({7, 0});
+  app.after_view_scroll_for_test();
+  CHECK(app.editor_panel_at(0).scroll_anchor().line == 8);
+}
+
+TEST_CASE("diff view: an added file has an empty left side") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_added");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "base.txt", "base\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "new.txt", "new\n");
+  REQUIRE(otter::git::run(repo.root, {"add", "new.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.open_diff("new.txt", otter::git::Diff_range::worktree_vs_head));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  CHECK(app.tab_display_name(1) == "a/ (HEAD)");
+  CHECK(otter::test::text_of(app.tab_document(1)).empty());
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(1) == "b/new.txt (worktree)");
+  CHECK(otter::test::text_of(app.tab_document(1)) == "new\n");
+}
+
+TEST_CASE("diff view: a deleted file has an empty right side") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_deleted");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "gone.txt", "gone\n");
+  commit_all(repo.root, "base");
+  std::error_code ec;
+  std::filesystem::remove(repo.root / "gone.txt", ec);
+  REQUIRE_FALSE(ec);
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.open_diff("gone.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  CHECK(app.tab_display_name(1) == "a/gone.txt (index)");
+  CHECK(otter::test::text_of(app.tab_document(1)) == "gone\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(1) == "b/ (worktree)");
+  CHECK(otter::test::text_of(app.tab_document(1)).empty());
+}
+
+TEST_CASE("diff view: a binary change posts a notice and opens no tabs") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_binary");
+  force_branch_main(repo.root);
+  const std::string first("ab\0cd\n", 6);
+  const std::string second("ab\0XY\n", 6);
+  write_repo_file(repo.root / "bin.dat", first);
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "bin.dat", second);
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.open_diff("bin.dat", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app,
+                     [&] { return app.status_notice() == "Binary file: bin.dat"; });
+  CHECK(app.editor_pane_count() == 1);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.diff_pair_count() == 0);
+}
+
+TEST_CASE("diff view: a clean file posts No changes and opens no tabs") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_clean");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "clean.txt", "same\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.open_diff("clean.txt",
+                        otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] {
+    return app.status_notice() == "No changes: clean.txt";
+  });
+  CHECK(app.editor_pane_count() == 1);
+  CHECK(app.tab_count() == 1);
+  CHECK(app.diff_pair_count() == 0);
+}
+
+TEST_CASE("diff view: reopening re-focuses, a dead side rebuilds the pair") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_reopen");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "r.txt", "one\ntwo\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "r.txt", "one\nTWO\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.open_diff("r.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  REQUIRE(app.editor_pane_count() == 2);
+  REQUIRE(app.tab_count() == 2);
+
+  // Identical (path, range): no duplicate tabs, no extra pane.
+  CHECK(app.open_diff("r.txt", otter::git::Diff_range::worktree_vs_index));
+  CHECK(app.editor_pane_count() == 2);
+  CHECK(app.tab_count() == 2);
+  CHECK(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(1) == "a/r.txt (index)");
+  CHECK(app.diff_pair_count() == 1);
+
+  // Close one side: the pair prunes, and the next open builds a fresh one
+  // in the SAME split (the right pane is reused, never nested).
+  REQUIRE(app.close_tab(1));
+  CHECK(app.diff_pair_count() == 0);
+  CHECK(app.open_diff("r.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  CHECK(app.editor_pane_count() == 2); // reused pane, no nested split
+  CHECK(app.tab_count() == 2);
+  CHECK(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(1) == "a/r.txt (index)");
+  CHECK(otter::test::text_of(app.tab_document(1)) == "one\ntwo\n");
+
+  // A second cycle behaves identically: repeated open/close never
+  // accumulates panes or generated tabs.
+  REQUIRE(app.close_tab(1));
+  CHECK(app.open_diff("r.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  CHECK(app.editor_pane_count() == 2);
+  CHECK(app.tab_count() == 2);
+}
+
+TEST_CASE("diff view: neither side lands in the session file") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const std::string config =
+      otter::test::fresh_temp_dir("otter_diff_session_config");
+  std::filesystem::create_directories(config);
+  const Scoped_env_var config_dir("OTTER_CONFIG_DIR", config.c_str());
+  Diff_repo repo("otter_app_diff_session");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "s.txt", "one\ntwo\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "s.txt", "one\nTWO\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.open_diff("s.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  REQUIRE(app.save_session());
+  const std::string json =
+      otter::test::read_file(app.session_file_path());
+  CHECK(json.find("a/s.txt (index)") == std::string::npos);
+  CHECK(json.find("b/s.txt (worktree)") == std::string::npos);
+}
+
+TEST_CASE("diff view: an identical request in flight is not queued twice") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_dedupe");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "d.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "d.txt", "ONE\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  // Both calls land before the service tick reads the settled diff: the
+  // second must ride the queued build, not start another split.
+  REQUIRE(app.open_diff("d.txt", otter::git::Diff_range::worktree_vs_index));
+  REQUIRE(app.open_diff("d.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  CHECK(app.diff_pair_count() == 1);
+  CHECK(app.editor_pane_count() == 2); // one split, not two
+  CHECK(app.tab_count() == 2);         // one side tab per pane
+}
+
+TEST_CASE("diff view: a workspace switch retires the old pair") {
+  REQUIRE(g_dummy_env);
+  const auto root_a = make_git_repo("otter_app_diff_switch_a");
+  force_branch_main(root_a);
+  write_repo_file(root_a / "s.txt", "A-index\n");
+  commit_all(root_a, "base a");
+  write_repo_file(root_a / "s.txt", "A-work\n");
+  const auto root_b = make_git_repo("otter_app_diff_switch_b");
+  force_branch_main(root_b);
+  write_repo_file(root_b / "s.txt", "B-index\n");
+  commit_all(root_b, "base b");
+  write_repo_file(root_b / "s.txt", "B-work\n");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root_a.string().c_str());
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, root_a); });
+  REQUIRE(app.open_diff("s.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  REQUIRE(app.tab_display_name(app.active_tab_index()) == "a/s.txt (index)");
+  REQUIRE(otter::test::text_of(app.document()) == "A-index\n");
+
+  // The old pair shows the old repository: it must not answer the same
+  // request in the new workspace. The fresh pair reads the new index.
+  REQUIRE(app.set_workspace(root_b));
+  pump_service_until(app, [&] { return cache_bound_to(app, root_b); });
+  CHECK(app.diff_pair_count() == 0); // stale pair retired by the prune
+  REQUIRE(app.open_diff("s.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/s.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "B-index\n");
+  CHECK(app.document().modified() == false);
+  CHECK(app.editor().read_only());
+}

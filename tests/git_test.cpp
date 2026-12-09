@@ -6,6 +6,7 @@
 #include "git/cache.h"
 #include "git/client.h"
 #include "git/command.h"
+#include "git/diff_map.h"
 #include "git/editor.h"
 #include "git/executor.h"
 #include "git/log.h"
@@ -2944,6 +2945,162 @@ TEST_CASE("diff R15 a reversed build applies forward and unstages") {
   CHECK_FALSE(applied.failed);
   CHECK(git_ok(root, {"diff", "--cached", "--", "f.txt"}).out.empty());
   CHECK(git_ok(root, {"show", ":f.txt"}).out == "a\n");
+}
+
+// ---------------------------------------------------------------------------
+// Diff view line map (G-V3b)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// One hunk in the shape the diff viewer pairs:
+//   @@ -3,4 +3,5 @@   c / -d / +D / +X / e / f
+// old 3..6 are c,d,e,f; new 3..7 are c,D,X,e,f.
+File_diff context_hunk_diff() {
+  File_diff diff;
+  diff.old_path = "f.txt";
+  diff.new_path = "f.txt";
+  Hunk hunk;
+  hunk.old_start = 3;
+  hunk.old_lines = 4;
+  hunk.new_start = 3;
+  hunk.new_lines = 5;
+  hunk.lines = {
+      {' ', "c"}, {'-', "d"}, {'+', "D"}, {'+', "X"}, {' ', "e"}, {' ', "f"},
+  };
+  diff.hunks.push_back(hunk);
+  return diff;
+}
+
+// Two hunks whose first one shifts the second by one line:
+//   @@ -2,2 +2,3 @@  -b / +B / +X / ' ' c   (delta +1)
+//   @@ -8,2 +9,2 @@  -h / +H / ' ' i         (delta  0)
+File_diff cumulative_hunks_diff() {
+  File_diff diff;
+  Hunk first;
+  first.old_start = 2;
+  first.old_lines = 2;
+  first.new_start = 2;
+  first.new_lines = 3;
+  first.lines = {{'-', "b"}, {'+', "B"}, {'+', "X"}, {' ', "c"}};
+  Hunk second;
+  second.old_start = 8;
+  second.old_lines = 2;
+  second.new_start = 9;
+  second.new_lines = 2;
+  second.lines = {{'-', "h"}, {'+', "H"}, {' ', "i"}};
+  diff.hunks = {first, second};
+  diff.old_path = "f.txt";
+  diff.new_path = "f.txt";
+  return diff;
+}
+
+} // namespace
+
+TEST_CASE("diff map M1 context pairs and runs map per the hunk walk") {
+  const File_diff diff = context_hunk_diff();
+  using otter::git::map_line;
+  const std::int64_t target = 20; // wide enough to expose the +1 shift
+  // Unchanged regions before the hunk shift by nothing.
+  CHECK(map_line(diff, true, 1, target) == 1);
+  CHECK(map_line(diff, true, 2, target) == 2);
+  // Context lines pair 1:1.
+  CHECK(map_line(diff, true, 3, target) == 3);
+  CHECK(map_line(diff, true, 5, target) == 6);
+  CHECK(map_line(diff, true, 6, target) == 7);
+  // A deleted old line maps to the new_pos current at its run (the first
+  // added line).
+  CHECK(map_line(diff, true, 4, target) == 4);
+  // Outside after the hunk: cumulative delta +1.
+  CHECK(map_line(diff, true, 7, target) == 8);
+  CHECK(map_line(diff, true, 10, target) == 11);
+}
+
+TEST_CASE("diff map M2 an added new line maps to old_pos at its run") {
+  const File_diff diff = context_hunk_diff();
+  using otter::git::map_line;
+  const std::int64_t target = 20;
+  // Context pairs back the other way.
+  CHECK(map_line(diff, false, 3, target) == 3);
+  CHECK(map_line(diff, false, 6, target) == 5);
+  CHECK(map_line(diff, false, 7, target) == 6);
+  // Both added lines sit after the deleted run, whose walk left old_pos at
+  // the next surviving old line (5).
+  CHECK(map_line(diff, false, 4, target) == 5);
+  CHECK(map_line(diff, false, 5, target) == 5);
+  // Outside after: undo the +1 delta.
+  CHECK(map_line(diff, false, 8, target) == 7);
+  CHECK(map_line(diff, false, 1, target) == 1);
+}
+
+TEST_CASE("diff map M3 multiple hunks accumulate the direction delta") {
+  const File_diff diff = cumulative_hunks_diff();
+  using otter::git::map_line;
+  const std::int64_t target = 21;
+  // Old -> new: the first hunk adds a line, so everything after it moves
+  // down by one.
+  CHECK(map_line(diff, true, 1, target) == 1);
+  CHECK(map_line(diff, true, 2, target) == 2); // deleted b -> first new
+  CHECK(map_line(diff, true, 3, target) == 4); // context c
+  CHECK(map_line(diff, true, 4, target) == 5); // between hunks, +1
+  CHECK(map_line(diff, true, 7, target) == 8);
+  CHECK(map_line(diff, true, 8, target) == 9); // deleted h -> H
+  CHECK(map_line(diff, true, 9, target) == 10);
+  CHECK(map_line(diff, true, 10, target) == 11); // after both, +1
+  CHECK(map_line(diff, true, 20, target) == 21);
+  // New -> old: the same hunks subtract in reverse.
+  CHECK(map_line(diff, false, 5, target) == 4);
+  // The deleted h advances old_pos first; the added H maps to the current
+  // old position (the next surviving old line, 9).
+  CHECK(map_line(diff, false, 9, target) == 9);
+  CHECK(map_line(diff, false, 10, target) == 9); // context i
+  CHECK(map_line(diff, false, 11, target) == 10);
+  CHECK(map_line(diff, false, 21, target) == 20);
+}
+
+TEST_CASE("diff map M4 a metadata-only diff maps by identity") {
+  File_diff diff;
+  diff.old_path = "old.txt";
+  diff.new_path = "new.txt";
+  using otter::git::map_line;
+  for (std::int64_t line = 1; line <= 5; ++line) {
+    CHECK(map_line(diff, true, line, 5) == line);
+    CHECK(map_line(diff, false, line, 5) == line);
+  }
+}
+
+TEST_CASE("diff map M5 results clamp to the target side's line count") {
+  const File_diff diff = context_hunk_diff();
+  using otter::git::map_line;
+  // An empty side is line 1; a far line clamps at the target's last line.
+  CHECK(map_line(diff, true, 10, 1) == 1);
+  CHECK(map_line(diff, false, 10, 1) == 1);
+  CHECK(map_line(diff, true, 10, 5) == 5);
+  CHECK(map_line(diff, false, 1, 3) == 1);
+  CHECK(map_line(diff, true, 1, 8) == 1);
+  CHECK(map_line(diff, false, 9, 8) == 8);
+}
+
+TEST_CASE("diff map M6 parses git's output and maps through it") {
+  const std::string raw =
+      "diff --git a/x.txt b/x.txt\n"
+      "index 1111111..2222222 100644\n"
+      "--- a/x.txt\n"
+      "+++ b/x.txt\n"
+      "@@ -1,3 +1,4 @@\n"
+      " one\n"
+      " two\n"
+      "+inserted\n"
+      " three\n";
+  const auto parsed = otter::git::parse_unified_diff(raw);
+  REQUIRE(parsed.ok());
+  using otter::git::map_line;
+  const File_diff &diff = *parsed.diff;
+  CHECK(map_line(diff, true, 1, 4) == 1);
+  CHECK(map_line(diff, true, 3, 4) == 4); // three moved down one
+  CHECK(map_line(diff, true, 2, 4) == 2); // two before the insertion
+  CHECK(map_line(diff, false, 4, 3) == 3); // three back
+  CHECK(map_line(diff, false, 3, 3) == 3); // inserted -> next old line
 }
 
 // ---------------------------------------------------------------------------

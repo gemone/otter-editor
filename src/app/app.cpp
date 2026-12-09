@@ -1818,6 +1818,9 @@ bool App::service_timers() {
   // script tick: a callback can queue another job, and a lazy plugin the
   // loader drains this frame still exists for the next tick.
   service_git_jobs();
+  // The diff split view's pipeline: a settled diff starts the side fetches,
+  // a settled side fetch advances the pair build — all on this thread.
+  service_diff_jobs();
   // Script engine per-frame tick: the load queue drains, mergeable
   // hooks fire, and (once a second) a memory verdict lands — the first
   // hard one reloads Lua, a second disables it (ruling 10).

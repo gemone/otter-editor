@@ -200,6 +200,54 @@ TEST_CASE("git view: rows survive a rebuild and long text is truncated") {
   CHECK(ellipsized);
 }
 
+TEST_CASE("git view: row_under maps the painted band rect-locally") {
+  Recording_backend backend;
+  // 40px tall: two rows fit, so scroll_down can move the window.
+  auto view = make_view(backend, 20, 40.0f);
+  // rows_top_ = line_height + 4 = 14; row 0 is local y 14..24.
+  REQUIRE(view.row_under(15.0f).has_value()); // the header
+  CHECK(*view.row_under(15.0f) == 0);
+  CHECK(*view.row_under(25.0f) == 1); // f0.txt
+  CHECK_FALSE(view.row_under(5.0f).has_value());  // the tab strip
+  CHECK_FALSE(view.row_under(60.0f).has_value()); // past the painted rows
+
+  // The mapping follows a scrolled window.
+  view.scroll_down();
+  REQUIRE(view.first_row() == 1);
+  CHECK(*view.row_under(25.0f) == 2); // f1.txt
+
+  // The rect's screen y never enters the math: re-render lower on screen and
+  // the same local ys hit the same rows.
+  otter::ui::Chrome chrome;
+  view.render(backend, {0.0f, 200.0f, 300.0f, 40.0f}, chrome);
+  CHECK(*view.row_under(25.0f) == 2);
+}
+
+TEST_CASE("git view: select_row takes file rows and refuses headers/out of range") {
+  Recording_backend backend;
+  auto view = make_view(backend, 3);
+  REQUIRE(view.selected() == 1);
+
+  CHECK_FALSE(view.select_row(0)); // a group header selects nothing
+  CHECK(view.selected() == 1);
+  CHECK_FALSE(view.select_row(99)); // out of range
+  CHECK(view.selected() == 1);
+  CHECK(view.select_row(2));
+  CHECK(view.selected() == 2);
+}
+
+TEST_CASE("git view: active_tab_name lowercases the strip label") {
+  Recording_backend backend;
+  auto view = make_view(backend, 1);
+  CHECK(view.active_tab_name() == "status");
+
+  otter::ui::Git_view other("git");
+  other.set_tabs({"Branches"});
+  CHECK(other.active_tab_name() == "branches");
+  other.set_active_tab(7); // out of range: no name
+  CHECK(other.active_tab_name().empty());
+}
+
 TEST_CASE("git view: an unmerged row paints as a conflict verbatim") {
   Recording_backend backend;
   otter::ui::Git_view view("git");

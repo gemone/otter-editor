@@ -8,8 +8,6 @@
 #include "script/script.h"
 #include "ui/git_view.h"
 
-#include <algorithm>
-#include <cctype>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -59,19 +57,7 @@ std::uint64_t start_git_job(ScriptEngine &engine, app::App &app,
 }
 
 // The active tab label in the contract's spelling ("status", "branches",
-// "remotes"), or empty when the view has no such tab.
-std::string active_panel_tab(const ui::Git_view &panel) {
-  const std::vector<std::string> &tabs = panel.tabs();
-  const std::size_t active = panel.active_tab();
-  if (active >= tabs.size())
-    return {};
-  std::string name = tabs[active];
-  std::transform(name.begin(), name.end(), name.begin(),
-                 [](unsigned char c) {
-                   return static_cast<char>(std::tolower(c));
-                 });
-  return name;
-}
+// "remotes"): the view's own lowercase mapping (Git_view::active_tab_name).
 
 } // namespace
 
@@ -195,6 +181,10 @@ void Git_bindings::bind_all(sol::state &lua) {
 
   sol::table otter = lua["otter"].get_or_create<sol::table>();
   sol::table git = otter["git"].get_or_create<sol::table>();
+  // The panel's context menu is declarative data (G-V2c-1): a plain field, an
+  // empty table on every state build. Providers assign per-tab arrays; the
+  // reader (ScriptEngine::build_git_menu) consults status/branches/history.
+  git["menu"] = lua.create_table();
 
   // otter.git.status(): nil when no session, no kernel (OTTER_NO_GIT), no
   // bound repository, or no snapshot installed yet. ensure_fresh() only
@@ -235,7 +225,7 @@ void Git_bindings::bind_all(sol::state &lua) {
           const ui::Git_view *panel = app->git_panel_view();
           if (panel == nullptr)
             return sol::make_object(view, sol::lua_nil);
-          const std::string tab = active_panel_tab(*panel);
+          const std::string tab = panel->active_tab_name();
           if (tab != "status" && tab != "branches" && tab != "history" &&
               tab != "stash" && tab != "worktrees")
             return sol::make_object(view, sol::lua_nil);

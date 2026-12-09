@@ -342,6 +342,53 @@ otter.command.register("git_checkout_branch", {
   end,
 })
 
+-- -- V2c-1: the panel's context menu (declarative) -----------------------
+
+-- Copies the selected History row's full oid to the system clipboard.
+otter.command.register("git_copy_hash", {
+  description = "Git: copy the selected commit hash",
+  category = "git",
+  handler = function()
+    local row = otter.git.panel_selection()
+    if row == nil or row.tab ~= "history" or row.oid == nil or row.oid == "" then
+      post("warn", "No commit selected")
+      return
+    end
+    if not otter.clipboard.set(row.oid) then
+      post("warn", "Clipboard unavailable")
+      return
+    end
+    post("info", "Copied " .. row.oid)
+  end,
+})
+
+-- otter.git.menu names an already-registered command per row; the App
+-- resolves the names at open time and skips unknown ones. Only absent tabs
+-- are filled, so a user table assigned before this plugin runs replaces a
+-- tab wholesale. Remotes/Stash/Worktrees keep no menu in this slice.
+local menu = otter.git.menu
+if menu ~= nil then
+  if menu.status == nil then
+    menu.status = {
+      { label = "Stage",     command = "git_stage" },
+      { label = "Unstage",   command = "git_unstage" },
+      { label = "Discard",   command = "git_discard" },
+      { label = "Open diff", command = "git_panel_open" },
+    }
+  end
+  if menu.branches == nil then
+    menu.branches = {
+      { label = "Checkout", command = "git_checkout_branch" },
+    }
+  end
+  if menu.history == nil then
+    menu.history = {
+      { label = "Open commit", command = "git_panel_open" },
+      { label = "Copy hash",   command = "git_copy_hash" },
+    }
+  end
+end
+
 -- After the commands: the binding walker resolves command names at bind time
 -- and throws on an unknown one.
 otter.keymap.bind({

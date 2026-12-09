@@ -1564,6 +1564,7 @@ private:
   void open_mx();
   void prompt_submit();
   void open_filetree_menu();
+  void open_git_menu();
   void begin_block_select();
   void open_recent_other();
   void cancel_pending();
@@ -2076,6 +2077,10 @@ private:
   // Find a tab by its display name and make it active; false when absent.
   bool focus_tab_named(const std::string &name);
   void git_panel_activate(const ui::Git_view::Row &row);
+  // Run the selected row's activation path on a copy (the git_panel_open
+  // command): the same body Enter uses, without re-deriving the range/detail
+  // logic. A header or missing panel is a no-op.
+  void git_panel_open_selected();
   // Tab switching: wrap around, paint the active index, push that tab's
   // rows, and queue its read when it has not loaded yet.
   void git_panel_next_tab();

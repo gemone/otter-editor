@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "key/alias.h"
+#include "command/command.h"
 
 namespace otter::app {
 class App;
@@ -148,6 +149,24 @@ struct Menu_row {
 // warning is rate-limited here in script/, not the App.
 struct Menu_build {
   std::vector<Menu_action> rows;
+  bool truncated = false;
+};
+
+// One resolved git context-menu row: a label plus the registered command it
+// runs. Unlike Menu_action the row carries no ActionRegistry ref — the App
+// executes the command by id at pick time (and re-checks it there).
+struct Git_menu_action {
+  std::string label;
+  command::CommandId command = 0;
+};
+
+// The git panel's per-tab menu build: rows from otter.git.menu[tab] whose
+// command names resolve, in table order (capped at the caller's slot count),
+// plus the names that did not resolve. The truncation warning is rate-limited
+// inside script/, like Menu_build's.
+struct Git_menu_build {
+  std::vector<Git_menu_action> rows;
+  std::vector<std::string> skipped; // unregistered command names, in order
   bool truncated = false;
 };
 
@@ -359,6 +378,15 @@ public:
   // no sol handle leaves script/. An uninitialized state builds nothing.
   Menu_build build_menu(const Menu_row &row, std::size_t max_rows);
 
+  // The git panel's context-menu rows for one tab: read otter.git.menu[tab]
+  // (a 1-based array of {label, command}), resolve every command name
+  // against the App's registry, and return the ids. Unknown names are
+  // skipped and collected; malformed entries are ignored; an overflow past
+  // max_rows sets truncated. The live table is read whole per call and no
+  // sol handle is stored. An uninitialized state (or a null App) builds
+  // nothing.
+  Git_menu_build build_git_menu(std::string_view tab, std::size_t max_rows);
+
   // The binding-time key alias registry (expand_key_name resolves
   // through it; rollback snapshots/restores it). Engine-owned since A4:
   // the old otter::lua Binder owned it, so multiple load_config calls
@@ -480,6 +508,10 @@ private:
   // cadence): a context menu reopens often and the cap fires on every open
   // once a config out-registers the slots.
   std::chrono::steady_clock::time_point menu_truncate_warn_{};
+  // The git menu's own one-line-per-second truncation latch (same cadence as
+  // the file tree's above; a separate latch so the two surfaces do not
+  // silence each other).
+  std::chrono::steady_clock::time_point git_menu_truncate_warn_{};
   RuleRegistry rules_;
   MemoryGuard memory_;
   ConfigStore config_;

@@ -1306,7 +1306,9 @@ focus_files	panel	Focus the file tree
 focus_next_panel	panel	Focus the next visible panel
 focus_prev_panel	panel	Focus the previous visible panel
 fuzzy_find	fuzzy	Find a file by fuzzy name (Ctrl-Shift-P)
+git_menu	mouse	Open the git panel context menu for the row under the pointer
 git_panel_next_tab	panel	Git panel: activate the next tab
+git_panel_open	panel	Git panel: open the selected row
 git_panel_prev_tab	panel	Git panel: activate the previous tab
 git_panel_toggle	panel	Show or hide the git panel
 insert_newline	edit	Insert a newline
@@ -12885,4 +12887,330 @@ TEST_CASE("merge accept: the last accept stages the resolved path") {
     return !history.empty() &&
            history.front().text == "Conflicts resolved: conflict.txt staged";
   });
+}
+
+// -- git panel context menu (G-V2c-1) ---------------------------------------
+
+namespace {
+
+// The y of a painted row in screen coordinates. The press must land on the
+// row's band: rows_top = line_h + 4, rect-local, and the view stores
+// first_row.
+float git_row_y(App &app, const otter::ui::Git_view &view, std::size_t index) {
+  const otter::ui::Rect rect = panel_of(app, "git")->rect();
+  const float h = app.line_height();
+  REQUIRE(h > 0.0f);
+  REQUIRE(index >= view.first_row());
+  return rect.y + (h + 4.0f) +
+         static_cast<float>(index - view.first_row()) * h + h / 2.0f;
+}
+
+void right_press_git_row(App &app, const otter::ui::Git_view &view,
+                         std::size_t index) {
+  const otter::ui::Rect rect = panel_of(app, "git")->rect();
+  push_right_press(rect.x + 4.0f, git_row_y(app, view, index));
+  app.pump_frame_for_test();
+}
+
+// Load the built-in git plugin against the repository at `root` (the
+// on_git_repo trigger fires once discovery installs).
+void load_git_plugin(App &app, const std::filesystem::path &root) {
+  const auto base = otter::sdl::base_path();
+  REQUIRE(base);
+  app.script()->loader()->load_all(*base);
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+}
+
+// One modified file committed at HEAD, the panel toggled and its rows
+// pumped: `rows` is header + file (size 2), selected lands on the file.
+// Callers with more files pump the exact size themselves.
+void show_git_panel(App &app, const std::filesystem::path &root) {
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  REQUIRE(app.git_panel_view() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_panel_view()->rows().size() >= 2; });
+}
+
+} // namespace
+
+TEST_CASE("git menu: refusals leave the panel untouched") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_menu_refusals");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app; // plugin off (the suite's default)
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+  REQUIRE(view->selected() == 1);
+  const std::size_t selected_before = view->selected();
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  const float h = app.line_height();
+  REQUIRE(h > 0.0f);
+  const otter::ui::Rect git_rect = panel_of(app, "git")->rect();
+
+  // The tab strip: above rows_top, no row.
+  push_right_press(git_rect.x + 4.0f, git_rect.y + h / 2.0f);
+  app.pump_frame_for_test();
+  CHECK(app.popup_count() == 0);
+  CHECK(view->selected() == selected_before);
+
+  // A group header opens nothing and does not move the selection.
+  right_press_git_row(app, *view, 0);
+  CHECK(app.popup_count() == 0);
+  CHECK(view->selected() == selected_before);
+
+  // The blank strip below the painted rows.
+  push_right_press(git_rect.x + 4.0f, git_rect.y + git_rect.h - h / 2.0f);
+  app.pump_frame_for_test();
+  CHECK(app.popup_count() == 0);
+  CHECK(view->selected() == selected_before);
+
+  // Over the editor: the press focuses the editor, no menu.
+  const otter::ui::Rect editor_rect = panel_of(app, "editor")->rect();
+  push_right_press(editor_rect.x + editor_rect.w / 2.0f,
+                   editor_rect.y + editor_rect.h / 2.0f);
+  app.pump_frame_for_test();
+  CHECK(app.popup_count() == 0);
+  REQUIRE(app.focus_manager().focus() != nullptr);
+  CHECK(app.focus_manager().focus()->id() == "editor");
+  CHECK(view->selected() == selected_before);
+}
+
+TEST_CASE("git menu: the three tabs build their own cards") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr); // built-in on
+  Diff_repo repo("otter_app_git_menu_tabs");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+  REQUIRE(otter::git::run(repo.root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  load_git_plugin(app, repo.root);
+  REQUIRE(app.commands().find_by_name("git_menu") != nullptr);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+  const std::string path = view->rows()[1].path;
+  REQUIRE(path == "a.txt");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Status: Stage / Unstage / Discard / Open diff, titled by the path.
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_action_count() == 4);
+  CHECK(app.popup_front_title() == path);
+  otter::sdl::push_key(otter::sdl::Key::escape);
+  app.pump_frame_for_test();
+  REQUIRE(app.popup_count() == 0);
+
+  // Branches: one Checkout row titled by the branch name.
+  otter::test::run_command(app, "git_panel_next_tab");
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  REQUIRE(view->active_tab_name() == "branches");
+  const std::string branch = view->rows()[0].name;
+  REQUIRE_FALSE(branch.empty());
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_action_count() == 1);
+  CHECK(app.popup_front_title() == branch);
+  otter::sdl::push_key(otter::sdl::Key::escape);
+  app.pump_frame_for_test();
+  REQUIRE(app.popup_count() == 0);
+
+  // History: Open commit / Copy hash, titled by the short oid.
+  otter::test::run_command(app, "git_panel_next_tab"); // remotes
+  otter::test::run_command(app, "git_panel_next_tab"); // history
+  pump_service_until(app, [&] { return !view->rows().empty(); });
+  REQUIRE(view->active_tab_name() == "history");
+  const std::string short_oid = view->rows()[0].id.substr(0, 7);
+  REQUIRE_FALSE(short_oid.empty());
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_action_count() == 2);
+  CHECK(app.popup_front_title() == short_oid);
+}
+
+TEST_CASE("git menu: the picked entry acts on the pointer row") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_pointer");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  write_repo_file(repo.root / "b.txt", "b\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "a changed\n");
+  write_repo_file(repo.root / "b.txt", "b changed\n");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  pump_service_until(app, [&] { return view->rows().size() == 3; });
+  REQUIRE(view->selected() == 1); // a.txt
+  REQUIRE(view->rows()[1].path == "a.txt");
+  REQUIRE(view->rows()[2].path == "b.txt");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Right-press b.txt while a.txt is selected: the selection moves to the
+  // pointer row, and slot 0 (Stage) acts on it.
+  right_press_git_row(app, *view, 2);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "b.txt");
+  REQUIRE(view->selected() == 2);
+  app.popup_run_action(0);
+  CHECK(app.popup_count() == 0);
+  CHECK(view->selected() == 2);
+  pump_service_until(app, [&] {
+    const auto staged = otter::git::run(repo.root,
+                                        {"diff", "--cached", "--name-only"},
+                                        otter::git::k_status_timeout);
+    return staged.ok() && staged.out.find("b.txt") != std::string::npos;
+  });
+  // The panel regroups from the refreshed snapshot: b.txt is staged.
+  pump_service_until(app, [&] {
+    return view->rows().size() == 4 && view->rows()[0].text == "Staged (1)";
+  });
+  CHECK(view->rows()[1].path == "b.txt");
+}
+
+TEST_CASE("git menu: Discard reuses the confirmation card") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_discard");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(2); // Discard
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "Discard changes to a.txt?");
+  CHECK(app.popup_action_count() == 2);
+  app.popup_run_action(1); // Cancel
+  CHECK(app.popup_count() == 0);
+  CHECK(otter::test::read_file((repo.root / "a.txt").string()) ==
+        "one changed\n");
+}
+
+TEST_CASE("git menu: Open diff and Open commit run the Enter action") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_open");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Status: "Open diff" (slot 3) is the Enter path on the pressed row.
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(3);
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+
+  // History: "Open commit" (slot 0) opens the same detail buffer as Enter.
+  REQUIRE(app.focus_manager().set_focus("git"));
+  git_panel_go_to(app, 3);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  const std::size_t before = app.tab_count();
+  right_press_git_row(app, *view, 0);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(0);
+  pump_service_until(app, [&] { return app.tab_count() == before + 1; });
+  CHECK(app.editor().read_only());
+  CHECK(app.tab_display_name(app.active_tab_index()).find(" (commit)") !=
+        std::string::npos);
+}
+
+TEST_CASE("git menu: an unknown command is skipped and named") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_menu_unknown");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app; // plugin off: the test assigns the table
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script(R"lua(
+    otter.git.menu.status = {
+      { label = "Probe", command = "list_next" },
+      { label = "Gone",  command = "no_such_cmd" },
+    }
+  )lua");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_action_count() == 1); // only the resolvable row
+  CHECK(app.status_notice().find("no_such_cmd") != std::string::npos);
+}
+
+TEST_CASE("git menu: without the plugin a right press opens nothing") {
+  REQUIRE(g_dummy_env); // OTTER_NO_PLUGIN: no status table exists
+  Diff_repo repo("otter_app_git_menu_noplugin");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app;
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+  REQUIRE(view->selected() == 1);
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  right_press_git_row(app, *view, 1);
+  CHECK(app.popup_count() == 0);
+  CHECK(view->selected() == 1);
 }

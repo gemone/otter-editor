@@ -8,6 +8,7 @@
 #include "ui/text_fit.h"
 
 #include <algorithm>
+#include <cctype>
 #include <string_view>
 #include <utility>
 
@@ -30,6 +31,23 @@ void Git_view::set_tabs(std::vector<std::string> tabs) {
 }
 
 void Git_view::set_active_tab(std::size_t index) { active_tab_ = index; }
+
+bool Git_view::select_row(std::size_t index) {
+  if (index >= rows_.size() || rows_[index].header)
+    return false;
+  selected_ = index;
+  return true;
+}
+
+std::string Git_view::active_tab_name() const {
+  if (active_tab_ >= tabs_.size())
+    return {};
+  std::string name = tabs_[active_tab_];
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return name;
+}
 
 void Git_view::set_rows(std::vector<Row> rows) {
   // The selected row survives a rebuild by its most specific identity: a
@@ -158,6 +176,7 @@ void Git_view::bind_default_keys(const command::CommandRegistry &commands) {
       {"k", "list_prev"},          {"<up>", "list_prev"},
       {"<ret>", "list_activate"},  {"<wheel-up>", "list_scroll_up"},
       {"<wheel-down>", "list_scroll_down"},
+      {"<mouse-right>", "git_menu"},
       {"]", "git_panel_next_tab"}, {"[", "git_panel_prev_tab"},
       {"<tab>", "git_panel_next_tab"},
       {"shift-<tab>", "git_panel_prev_tab"},
@@ -165,17 +184,21 @@ void Git_view::bind_default_keys(const command::CommandRegistry &commands) {
   bind_defaults(keymap_, commands, kDefaults);
 }
 
-bool Git_view::on_mouse_press(float /*local_x*/, float local_y, unsigned clicks,
-                              std::uint8_t /*mods*/) {
+std::optional<std::size_t> Git_view::row_under(float local_y) const {
   if (line_h_ <= 0.0f || viewport_rows_ == 0)
-    return false;
+    return std::nullopt;
   // Clamp the hit to the rows actually painted: a press in the partial
   // strip below the last full row must not activate an undrawn row.
   const std::size_t remaining =
       first_ < rows_.size() ? rows_.size() - first_ : 0;
   const std::size_t painted = std::min(viewport_rows_, remaining);
-  const auto hit = list_view::row_at(local_y - rows_top_, line_h_, first_,
-                                     first_ + painted);
+  return list_view::row_at(local_y - rows_top_, line_h_, first_,
+                           first_ + painted);
+}
+
+bool Git_view::on_mouse_press(float /*local_x*/, float local_y, unsigned clicks,
+                              std::uint8_t /*mods*/) {
+  const auto hit = row_under(local_y);
   if (!hit)
     return false;
   if (rows_[*hit].header)

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -62,6 +63,17 @@ public:
   keymap::Keymap *key_layer() override { return &keymap_; }
   bool on_mouse_press(float local_x, float local_y, unsigned clicks,
                       std::uint8_t mods) override;
+
+  // The visible row under a panel-local y: the same window on_mouse_press
+  // hit-tests (the last paint's metrics). No row above the strip, below the
+  // painted rows or before the first paint.
+  std::optional<std::size_t> row_under(float local_y) const;
+  // Select a valid non-header row without activating it (the context menu's
+  // pointer-row gesture). A header or an out-of-range index changes nothing.
+  bool select_row(std::size_t index);
+  // The active tab's contract name, lowercased ("status", "branches", ...);
+  // empty when the strip has no such tab.
+  std::string active_tab_name() const;
 
   void set_tabs(std::vector<std::string> tabs);
   // How many leading bytes of a row carry the porcelain XY pair (2 for the

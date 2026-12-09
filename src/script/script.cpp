@@ -561,6 +561,76 @@ Menu_build ScriptEngine::build_menu(const Menu_row &row,
   return out;
 }
 
+Git_menu_build ScriptEngine::build_git_menu(const std::string_view tab,
+                                            const std::size_t max_rows) {
+  Git_menu_build out;
+  if (lua_ == nullptr || app_ == nullptr)
+    return out; // no state, or no registry to resolve names against
+  sol::state_view view(lua_->sol());
+  try {
+    const sol::object menu_obj = view["otter"]["git"]["menu"];
+    if (menu_obj.get_type() != sol::type::table)
+      return out;
+    const sol::object tab_obj = menu_obj.as<sol::table>()[std::string(tab)];
+    if (tab_obj.get_type() != sol::type::table)
+      return out; // no array for this tab: nothing to build
+    const sol::table entries = tab_obj.as<sol::table>();
+    const std::size_t count = entries.size();
+    std::string unknown;
+    for (std::size_t i = 1; i <= count; ++i) {
+      // Declarative data, not a callback contract: a malformed entry is
+      // ignored silently rather than reported.
+      const sol::object entry_obj = entries[i];
+      if (entry_obj.get_type() != sol::type::table)
+        continue;
+      const sol::table entry = entry_obj.as<sol::table>();
+      const sol::object label_obj = entry["label"];
+      const sol::object command_obj = entry["command"];
+      if (label_obj.get_type() != sol::type::string ||
+          command_obj.get_type() != sol::type::string)
+        continue;
+      const std::string label = label_obj.as<std::string>();
+      const std::string name = command_obj.as<std::string>();
+      if (label.empty() || name.empty())
+        continue;
+      const command::Command *cmd = app_->commands().find_by_name(name);
+      if (cmd == nullptr) {
+        out.skipped.push_back(name);
+        if (!unknown.empty())
+          unknown += ", ";
+        unknown += name;
+        continue;
+      }
+      if (out.rows.size() >= max_rows) {
+        out.truncated = true;
+        break;
+      }
+      out.rows.push_back(Git_menu_action{label, cmd->id});
+    }
+    // One line per build naming every skipped command: the menu is small and
+    // the user should learn the whole typo set from one open.
+    if (!unknown.empty())
+      log_.warning("git menu '{}': unknown commands: {}", tab, unknown);
+  } catch (const sol::error &e) {
+    log_.warning("git menu '{}': {}", tab, e.what());
+    return Git_menu_build{};
+  } catch (const std::exception &e) {
+    log_.warning("git menu '{}': {}", tab, e.what());
+    return Git_menu_build{};
+  }
+  if (out.truncated) {
+    // At most one line per second (the build_menu cadence): a context menu
+    // reopens often.
+    const auto now = std::chrono::steady_clock::now();
+    if (git_menu_truncate_warn_ == std::chrono::steady_clock::time_point{} ||
+        now - git_menu_truncate_warn_ >= std::chrono::seconds(1)) {
+      git_menu_truncate_warn_ = now;
+      log_.warning("git menu '{}': truncated to {} rows", tab, max_rows);
+    }
+  }
+  return out;
+}
+
 void ScriptEngine::reload() {
   if (modes_ == nullptr || lua_ == nullptr)
     return; // never built: nothing to reload

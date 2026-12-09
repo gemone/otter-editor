@@ -677,6 +677,16 @@ void App::setup_keymap() {
               "panel", [this] { git_panel_next_tab(); });
   add_command("git_panel_prev_tab", "Git panel: activate the previous tab",
               "panel", [this] { git_panel_prev_tab(); });
+  // The Enter path on the selected row (the context menu's "Open diff" /
+  // "Open commit" rows share it with list_activate).
+  add_command("git_panel_open", "Git panel: open the selected row", "panel",
+              [this] { git_panel_open_selected(); });
+  // The panel's context-menu gesture: a panel-layer row (the view is created
+  // lazily, so Git_view::bind_default_keys binds it) and a registry name for
+  // Lua rebinds, exactly like filetree_menu.
+  add_command("git_menu",
+              "Open the git panel context menu for the row under the pointer",
+              "mouse", [this] { open_git_menu(); });
   // -- file operations --------------------------------------------------------
   // Category "panel": like a focus move, an operation must not drag the body
   // caret into view. Defaults come from the focused tree selection or the

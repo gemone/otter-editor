@@ -963,6 +963,20 @@ void App::rebuild_git_panel_rows() {
     git_panel_push_active_rows();
 }
 
+void App::git_panel_open_selected() {
+  if (git_panel_ == nullptr)
+    return;
+  const std::size_t selected = git_panel_->selected();
+  if (selected >= git_panel_->rows().size())
+    return;
+  // The row is COPIED: activation may rebuild the material (a refresh, a tab
+  // switch), and the reference would dangle.
+  const ui::Git_view::Row row = git_panel_->rows()[selected];
+  if (row.header)
+    return;
+  git_panel_activate(row);
+}
+
 void App::git_panel_activate(const ui::Git_view::Row &row) {
   if (git_panel_ == nullptr)
     return;

@@ -58,6 +58,18 @@ using namespace detail;
 
 namespace {
 
+// The pressed row's stable identity per git-panel tab: what a context-menu
+// action must still find selected when it is picked (an async install may
+// have rebuilt the rows and clamped the selection elsewhere meanwhile).
+const std::string &git_row_identity(const ui::Git_view::Row &row,
+                                    const std::string &tab) {
+  if (tab == "status")
+    return row.path;
+  if (tab == "branches")
+    return row.name;
+  return row.id;
+}
+
 std::string action_row_text(std::string_view tag, std::string_view label) {
   return "[" + std::string(tag) + "] " + std::string(label);
 }
@@ -671,6 +683,96 @@ void App::open_filetree_menu() {
     card.push_back(std::move(row_action));
   }
   open_context_menu(node.name, std::move(card));
+}
+
+// The git panel's context-menu gesture (G-V2c-1): the file tree's guards in
+// the same order, then the active tab decides whether a card exists at all.
+// A right press is a selection gesture: the pointer row becomes the selected
+// row before the card opens, and only when a card actually opens, so the
+// menu-less right-click (Remotes/Stash/Worktrees, no plugin) is a no-op.
+void App::open_git_menu() {
+  if (script_ == nullptr)
+    return; // no engine, no menu
+  ui::Git_view *view = focused_git_view();
+  if (view == nullptr)
+    return; // the menu is a panel-layer gesture
+  ui::Panel *slot = focus_manager_.focus();
+  if (slot == nullptr)
+    return;
+  // The pointer must be inside the focused panel's rect: a stale by-name
+  // invocation with the pointer elsewhere is a silent no-op (the right-press
+  // path focuses the panel under the pointer before dispatching).
+  ui::Panel *hit = hit_panel(pointer_x_, pointer_y_);
+  if (hit == nullptr || hit != slot)
+    return;
+  const auto row = view->row_under(pointer_y_ - slot->rect().y);
+  if (!row)
+    return; // the tab strip or the blank strip below the rows
+  const std::vector<ui::Git_view::Row> &rows = view->rows();
+  if (*row >= rows.size())
+    return;
+  // A COPY: build_git_menu reads live user Lua, and a metatable could run a
+  // command that rebuilds the panel's rows out from under this reference.
+  const ui::Git_view::Row pressed = rows[*row];
+  if (pressed.header)
+    return; // headers open nothing
+  const std::string tab = view->active_tab_name();
+  if (tab != "status" && tab != "branches" && tab != "history")
+    return; // Remotes/Stash/Worktrees build nothing (V2c-2 owns them)
+  const script::Git_menu_build build =
+      script_->build_git_menu(tab, kPopupActionSlots);
+  if (!build.skipped.empty()) {
+    std::string names;
+    for (const std::string &name : build.skipped) {
+      if (!names.empty())
+        names += ", ";
+      names += name;
+    }
+    status_notice_ = "Git menu: unknown command " + names;
+  }
+  if (build.rows.empty())
+    return; // nothing registered: never move the selection
+  std::vector<Popup_action> card;
+  card.reserve(build.rows.size());
+  // The card outlives async installs that rebuild the rows: every action
+  // re-checks that the selected row is still the one the card was opened on,
+  // so Stage/Open never act on a clamped-away neighbor.
+  const std::string expected_identity = git_row_identity(pressed, tab);
+  for (const script::Git_menu_action &menu : build.rows) {
+    Popup_action action;
+    action.label = menu.label;
+    // The command id is re-checked at pick time: a reload/rollback may have
+    // retired it between open and pick.
+    const command::CommandId id = menu.command;
+    action.run = [this, id, tab, expected_identity]() {
+      ui::Git_view *current = git_panel_view();
+      if (current == nullptr || current->active_tab_name() != tab ||
+          current->selected() >= current->rows().size() ||
+          git_row_identity(current->rows()[current->selected()], tab) !=
+              expected_identity) {
+        status_notice_ = "Git row changed; reopen the menu";
+        return;
+      }
+      if (commands_.get(id) == nullptr) {
+        status_notice_ = "Git action is unavailable";
+        return;
+      }
+      if (auto ran = commands_.execute(id); !ran)
+        status_notice_ = "Git action failed";
+    };
+    card.push_back(std::move(action));
+  }
+  std::string title;
+  if (tab == "status")
+    title = pressed.path;
+  else if (tab == "branches")
+    title = pressed.name;
+  else
+    title = pressed.id.substr(0, 7); // the short oid
+  if (title.empty())
+    title = pressed.text;
+  static_cast<void>(view->select_row(*row));
+  open_context_menu(std::move(title), std::move(card));
 }
 
 void App::open_context_menu(std::string title,

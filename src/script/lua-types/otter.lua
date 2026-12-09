@@ -901,6 +901,35 @@ function otter.git.read_only() end
 ---@return boolean
 function otter.git.panel_toggle() end
 
+-- otter.git.menu: the panel's context menu, declarative data (G-V2c-1). The
+-- bindings create an empty table on every state build; providers assign
+-- per-tab arrays. A right-press over a non-header row builds the active tab's
+-- card from this table; the built-in plugin fills only tabs that are still
+-- absent, so a user table assigned first replaces a tab wholesale.
+--
+-- Key = lowercase tab contract name ("status" | "branches" | "remotes" |
+-- "history" | "stash" | "worktrees"). This slice consults only status,
+-- branches and history; the other tabs build no menu.
+-- Value = a 1-based array (ipairs order) of tables with a non-empty string
+-- `label` and a non-empty string `command`. The command must name a
+-- registered otter.command at open time; unknown names are skipped (one log
+-- line and one status notice per open) and never shown. At most nine rows
+-- render; extras truncate with one warning per second.
+-- otter.git.menu = {
+--   status = {
+--     { label = "Stage",     command = "git_stage" },
+--     { label = "Unstage",   command = "git_unstage" },
+--     { label = "Discard",   command = "git_discard" },
+--     { label = "Open diff", command = "git_panel_open" },
+--   },
+--   branches = { { label = "Checkout", command = "git_checkout_branch" } },
+--   history = {
+--     { label = "Open commit", command = "git_panel_open" },
+--     { label = "Copy hash",   command = "git_copy_hash" },
+--   },
+-- }
+otter.git.menu = {}
+
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay
 -- protected Lua functions held by the dialog; on_submit receives the final
 -- line (possibly empty).

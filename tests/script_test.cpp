@@ -6343,3 +6343,134 @@ TEST_CASE("git actions: a branches selection never touches the index") {
            history_now.front().text == "Checked out feature";
   });
 }
+
+// ---------------------------------------------------------------------------
+// G-V2c-1: the git panel's declarative context menu
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git menu: the declarative table resolves commands and skips unknowns") {
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.command.register("menu_probe", { handler = function() end })
+    otter.git.menu = {
+      status = {
+        { label = "Probe", command = "menu_probe" },
+        { label = "Gone", command = "no_such" },
+        { label = 7, command = "menu_probe" },
+        { label = "NoCommand" },
+        { command = "menu_probe" },
+        "junk",
+      },
+    }
+  )lua");
+
+  const otter::script::Git_menu_build build =
+      app.script()->build_git_menu("status", 9);
+  REQUIRE(build.rows.size() == 1);
+  CHECK(build.rows[0].label == "Probe");
+  const otter::command::Command *probe =
+      app.commands().find_by_name("menu_probe");
+  REQUIRE(probe != nullptr);
+  CHECK(build.rows[0].command == probe->id);
+  REQUIRE(build.skipped.size() == 1);
+  CHECK(build.skipped[0] == "no_such");
+  CHECK_FALSE(build.truncated);
+
+  // A tab with no array builds nothing; a non-table menu degrades to empty.
+  CHECK(app.script()->build_git_menu("mystery", 9).rows.empty());
+  view.safe_script("otter.git.menu = 'nope'");
+  CHECK(app.script()->build_git_menu("status", 9).rows.empty());
+}
+
+TEST_CASE("git menu: max_rows truncates and reports it") {
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.command.register("menu_probe", { handler = function() end })
+    otter.git.menu = {
+      status = {
+        { label = "One", command = "menu_probe" },
+        { label = "Two", command = "menu_probe" },
+        { label = "Three", command = "menu_probe" },
+      },
+    }
+  )lua");
+  const otter::script::Git_menu_build build =
+      app.script()->build_git_menu("status", 2);
+  REQUIRE(build.rows.size() == 2);
+  CHECK(build.rows[0].label == "One");
+  CHECK(build.rows[1].label == "Two");
+  CHECK(build.truncated);
+}
+
+TEST_CASE("git menu: the built-in plugin fills the three tab tables") {
+  const auto root = make_git_repo("otter_v2c1_menu_plugin");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  const otter::test::Leader_guard leader("<space>");
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+
+  const auto names = [&](std::string_view tab) {
+    std::vector<std::string> out;
+    const otter::script::Git_menu_build build =
+        app.script()->build_git_menu(tab, 9);
+    for (const otter::script::Git_menu_action &row : build.rows) {
+      const otter::command::Command *cmd = app.commands().get(row.command);
+      REQUIRE(cmd != nullptr); // every id resolves against the registry
+      out.push_back(cmd->name);
+    }
+    return out;
+  };
+
+  CHECK(names("status") ==
+        std::vector<std::string>{"git_stage", "git_unstage", "git_discard",
+                                 "git_panel_open"});
+  CHECK(names("branches") ==
+        std::vector<std::string>{"git_checkout_branch"});
+  CHECK(names("history") ==
+        std::vector<std::string>{"git_panel_open", "git_copy_hash"});
+  CHECK(names("remotes").empty());
+  CHECK(names("stash").empty());
+  CHECK(names("worktrees").empty());
+}
+
+TEST_CASE("git menu: without the plugin the tables stay empty") {
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  CHECK(view["otter"]["git"]["menu"].get_type() == sol::type::table);
+  const sol::table menu = view["otter"]["git"]["menu"];
+  CHECK_FALSE(menu["status"].valid());
+  CHECK(app.script()->build_git_menu("status", 9).rows.empty());
+}

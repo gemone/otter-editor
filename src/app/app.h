@@ -105,6 +105,7 @@ class Terminal_view;
 namespace otter::git {
 class Client;
 class State_cache;
+enum class Accept_side : std::uint8_t;
 struct Branch_status;
 struct Diff_slot;
 struct Git_slot;
@@ -141,6 +142,15 @@ struct Script_action {
   std::string key;
   std::uint64_t ref = 0;
 };
+
+// Spans covering the marker LINES of conflict regions in [from, to), with
+// face "diag.error": one span per marker line (the label included, the
+// newline excluded). The scan walks only the lines the range covers, so the
+// draw path pays one line probe per visible line. Empty when the range holds
+// no marker line.
+std::vector<document::PropertySpan> merge_marker_spans(std::string_view text,
+                                                       std::size_t from,
+                                                       std::size_t to);
 
 // Fixed slots per card; extras are dropped with a log line.
 inline constexpr std::size_t kPopupActionSlots = 9;
@@ -1976,6 +1986,24 @@ private:
   void prune_diff_pairs();
   // Mirror the focused pane's anchor through a live pair (true = handled).
   bool sync_diff_scroll();
+
+  // -- merge view (app_merge.cpp, G-V4) ------------------------------------
+  // The shared body behind merge_accept_ours/theirs/both: the region under
+  // the caret is replaced in one undo group; when the buffer no longer
+  // carries markers and its path is an unmerged row, the file is staged.
+  void merge_accept(git::Accept_side side);
+  // Queue `git add -- <path>` for a resolved conflict file. The path is the
+  // snapshot's repo-relative spelling, matched against the tab's file.
+  void queue_merge_stage(const Tab &source);
+  // Drain settled stage jobs beside service_diff_jobs. True when a stage
+  // settled or was dropped (the service tick may redraw).
+  bool service_merge_stages();
+  struct Merge_stage_job {
+    std::shared_ptr<git::Git_slot> slot;
+    std::uint64_t generation = 0;
+    std::string path;
+  };
+  std::vector<Merge_stage_job> merge_stages_;
 
   std::map<std::string, detail::Pending_watch_event> pending_watch_;
 

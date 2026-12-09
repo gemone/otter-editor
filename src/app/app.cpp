@@ -1830,6 +1830,10 @@ bool App::service_timers() {
   // a settled side fetch advances the pair build — all on this thread.
   if (service_diff_jobs())
     dirty = true;
+  // Resolved merge conflicts stage beside the diff pipeline; a settled
+  // `git add` refreshes the status snapshot through mark_dirty().
+  if (service_merge_stages())
+    dirty = true;
   // The git panel derives its rows from the snapshot on installs only.
   if (git_panel_sync())
     dirty = true;

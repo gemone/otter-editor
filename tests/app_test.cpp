@@ -21,6 +21,7 @@
 #include "git/cache.h"
 #include "git/client.h"
 #include "git/command.h"
+#include "git/merge_markers.h"
 #include "history/paths.h"
 #include "history/transaction.h"
 #include "key/key.h"
@@ -1330,6 +1331,9 @@ lsp_signature_help	lsp	Show signature help (LSP)
 macro_play_last	macro	Play the last recorded macro (@)
 macro_repeat_last	macro	Replay the last macro
 macro_toggle_recording	macro	Start or stop recording a macro (q)
+merge_accept_both	app	Merge: keep both sides
+merge_accept_ours	app	Merge: take our side of the conflict
+merge_accept_theirs	app	Merge: take their side
 messages	app	Messages: show the recent message history
 mouse_add_cursor	mouse	Add a cursor at the pointer
 mouse_block_select	mouse	Begin a block (rect) selection at the pointer
@@ -11895,4 +11899,248 @@ TEST_CASE("git panel: a layout swap that omits it resets the dock") {
   REQUIRE(app.git_panel_toggle());
   CHECK(panel_of(app, "git")->visible());
   CHECK_FALSE(panel_of(app, "git")->rect().empty());
+}
+
+// -- merge view (phase 18, G-V4) -------------------------------------------
+
+namespace {
+
+struct Merge_repo {
+  std::filesystem::path root;
+  otter::test::Scoped_env_var no_git{"OTTER_NO_GIT", nullptr};
+  otter::test::Scoped_env_var workspace;
+
+  explicit Merge_repo(const std::string &name)
+      : root(make_git_repo(name)),
+        workspace("OTTER_ROOT", root.string().c_str()) {}
+};
+
+void run_git(const std::filesystem::path &root,
+             const std::vector<std::string> &args) {
+  REQUIRE(
+      otter::git::run(root, args, otter::git::k_local_timeout).ok());
+}
+
+// Two branches edit the same paths; the failed merge leaves git's markers in
+// the worktree and unmerged rows in the index.
+void make_conflicts(const std::filesystem::path &root,
+                    const std::vector<std::string> &paths,
+                    const std::vector<std::string> &bases,
+                    const std::vector<std::string> &ours,
+                    const std::vector<std::string> &theirs) {
+  REQUIRE(paths.size() == bases.size());
+  REQUIRE(paths.size() == ours.size());
+  REQUIRE(paths.size() == theirs.size());
+  force_branch_main(root);
+  for (std::size_t i = 0; i < paths.size(); ++i)
+    write_repo_file(root / paths[i], bases[i]);
+  commit_all(root, "base");
+  run_git(root, {"checkout", "-q", "-b", "feature"});
+  for (std::size_t i = 0; i < paths.size(); ++i)
+    write_repo_file(root / paths[i], theirs[i]);
+  commit_all(root, "theirs");
+  run_git(root, {"checkout", "-q", "main"});
+  for (std::size_t i = 0; i < paths.size(); ++i)
+    write_repo_file(root / paths[i], ours[i]);
+  commit_all(root, "ours");
+  REQUIRE_FALSE(
+      otter::git::run(root, {"merge", "feature"}, otter::git::k_local_timeout)
+          .ok());
+}
+
+void pump_conflict_snapshot(App &app, const std::filesystem::path &root) {
+  pump_service_until(app, [&] {
+    if (!cache_bound_to(app, root))
+      return false;
+    const auto &snapshot = app.git_cache()->get();
+    if (!snapshot)
+      return false;
+    for (const otter::git::File_status &file : snapshot->files)
+      if (file.unmerged)
+        return true;
+    return false;
+  });
+}
+
+bool snapshot_lists_unmerged(App &app, const std::string &path) {
+  const auto &snapshot = app.git_cache()->get();
+  if (!snapshot)
+    return false;
+  for (const otter::git::File_status &file : snapshot->files)
+    if (file.unmerged && file.path == path)
+      return true;
+  return false;
+}
+
+} // namespace
+
+TEST_CASE("merge marker spans cover marker lines and exclude the newline") {
+  const std::string text = "zero\n"
+                           "<<<<<<< HEAD\n"
+                           "ours\n"
+                           "=======\n"
+                           "theirs\n"
+                           ">>>>>>> feature\n"
+                           "last\n";
+  const auto spans = otter::app::merge_marker_spans(text, 0, text.size());
+  REQUIRE(spans.size() == 3);
+  const std::string start_marker = "<<<<<<< HEAD";
+  const std::string separator_marker = "=======";
+  const std::string end_marker = ">>>>>>> feature";
+  CHECK(spans[0].start_byte == text.find("<<<<<<<"));
+  CHECK(spans[0].end_byte == spans[0].start_byte + start_marker.size());
+  CHECK(spans[1].start_byte == text.find("======="));
+  CHECK(spans[1].end_byte == spans[1].start_byte + separator_marker.size());
+  CHECK(spans[2].start_byte == text.find(">>>>>>>"));
+  CHECK(spans[2].end_byte == spans[2].start_byte + end_marker.size());
+  for (const otter::document::PropertySpan &span : spans) {
+    CHECK(span.priority == 20);
+    CHECK(span.source == "merge-marker");
+    CHECK(std::get<std::string>(span.props.at("face")) == "diag.error");
+  }
+
+  // Empty and marker-free ranges produce nothing.
+  CHECK(otter::app::merge_marker_spans(text, 0, 5).empty());
+  CHECK(otter::app::merge_marker_spans(text, text.size(), text.size()).empty());
+  CHECK(otter::app::merge_marker_spans("<<<<<<<< nope\n", 0, 15).empty());
+
+  // A range that starts inside the ours line sees the later marker lines
+  // whole and does not reach back to the start marker.
+  const auto partial = otter::app::merge_marker_spans(
+      text, text.find("ours"), text.find("last"));
+  REQUIRE(partial.size() == 2);
+  CHECK(partial[0].start_byte == text.find("======="));
+  CHECK(partial[1].start_byte == text.find(">>>>>>>"));
+}
+
+TEST_CASE("merge accept: ours replaces the region as one undo step") {
+  REQUIRE(g_dummy_env);
+  Merge_repo repo("otter_app_merge_ours");
+  make_conflicts(repo.root, {"conflict.txt"}, {"base\n"}, {"ours\n"},
+                 {"theirs\n"});
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_conflict_snapshot(app, repo.root);
+  REQUIRE(app.load_file((repo.root / "conflict.txt").string()));
+
+  const std::string original = text_of(app.document());
+  const auto regions = otter::git::find_conflict_regions(original);
+  REQUIRE(regions.size() == 1);
+  REQUIRE(app.editor().select_range(regions.front().begin + 7,
+                                    regions.front().begin + 7));
+  otter::test::run_command(app, "merge_accept_ours");
+  CHECK(text_of(app.document()) == "ours\n");
+
+  // The whole marker block came back with ONE undo; redo reapplies it.
+  otter::test::run_command(app, "undo");
+  CHECK(text_of(app.document()) == original);
+  otter::test::run_command(app, "redo");
+  CHECK(text_of(app.document()) == "ours\n");
+}
+
+TEST_CASE("merge accept: theirs and both keep exactly the chosen sides") {
+  REQUIRE(g_dummy_env);
+  Merge_repo repo("otter_app_merge_sides");
+  make_conflicts(repo.root, {"a.txt", "b.txt"}, {"base-a\n", "base-b\n"},
+                 {"ours-a\n", "ours-b\n"}, {"theirs-a\n", "theirs-b\n"});
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_conflict_snapshot(app, repo.root);
+
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  auto regions = otter::git::find_conflict_regions(text_of(app.document()));
+  REQUIRE(regions.size() == 1);
+  REQUIRE(app.editor().select_range(regions.front().begin + 7,
+                                    regions.front().begin + 7));
+  otter::test::run_command(app, "merge_accept_theirs");
+  CHECK(text_of(app.document()) == "theirs-a\n");
+
+  REQUIRE(app.load_file((repo.root / "b.txt").string()));
+  regions = otter::git::find_conflict_regions(text_of(app.document()));
+  REQUIRE(regions.size() == 1);
+  REQUIRE(app.editor().select_range(regions.front().begin + 7,
+                                    regions.front().begin + 7));
+  otter::test::run_command(app, "merge_accept_both");
+  CHECK(text_of(app.document()) == "ours-b\ntheirs-b\n");
+}
+
+TEST_CASE("merge accept: no region under the cursor leaves the text") {
+  REQUIRE(g_dummy_env);
+  const std::string path =
+      otter::test::write_file("otter_app_merge_plain.txt", "plain\n");
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  REQUIRE(app.editor().select_range(0, 0));
+
+  otter::test::run_command(app, "merge_accept_theirs");
+  CHECK(app.status_notice() == "No conflict at the cursor");
+  CHECK(text_of(app.document()) == "plain\n");
+}
+
+TEST_CASE("merge accept: a read-only buffer is refused") {
+  REQUIRE(g_dummy_env);
+  const std::string text = "<<<<<<< HEAD\n"
+                           "ours\n"
+                           "=======\n"
+                           "theirs\n"
+                           ">>>>>>> feature\n";
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.open_buffer_text("merge-result", text, /*read_only=*/true));
+
+  otter::test::run_command(app, "merge_accept_ours");
+  CHECK(app.status_notice() == "Read-only buffer");
+  CHECK(text_of(app.document()) == text);
+}
+
+TEST_CASE("merge accept: the last accept stages the resolved path") {
+  REQUIRE(g_dummy_env);
+  Merge_repo repo("otter_app_merge_stage");
+  // The two edited lines sit far enough apart that git keeps two separate
+  // conflict regions (adjacent hunks coalesce into one).
+  make_conflicts(repo.root, {"conflict.txt"},
+                 {"one\nbase-one\nthree\nfour\nfive\nsix\nseven\n"
+                  "eight\nbase-two\nnine\n"},
+                 {"one\nours-one\nthree\nfour\nfive\nsix\nseven\n"
+                  "eight\nours-two\nnine\n"},
+                 {"one\ntheirs-one\nthree\nfour\nfive\nsix\nseven\n"
+                  "eight\ntheirs-two\nnine\n"});
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_conflict_snapshot(app, repo.root);
+  REQUIRE(app.load_file((repo.root / "conflict.txt").string()));
+
+  auto regions = otter::git::find_conflict_regions(text_of(app.document()));
+  REQUIRE(regions.size() == 2);
+  REQUIRE(app.editor().select_range(regions[0].begin + 7,
+                                    regions[0].begin + 7));
+  otter::test::run_command(app, "merge_accept_ours");
+  // One region remains: the file is not staged yet.
+  CHECK(snapshot_lists_unmerged(app, "conflict.txt"));
+  CHECK(text_of(app.document()).find("<<<<<<<") != std::string::npos);
+
+  regions = otter::git::find_conflict_regions(text_of(app.document()));
+  REQUIRE(regions.size() == 1);
+  REQUIRE(app.editor().select_range(regions.front().begin + 7,
+                                    regions.front().begin + 7));
+  otter::test::run_command(app, "merge_accept_theirs");
+  CHECK(text_of(app.document()) ==
+        "one\nours-one\nthree\nfour\nfive\nsix\nseven\neight\n"
+        "theirs-two\nnine\n");
+
+  // The last accept queued `git add -- conflict.txt`; the service tick
+  // settles it and the status snapshot loses the unmerged row.
+  pump_service_until(app, [&] {
+    const auto staged =
+        otter::git::run(repo.root, {"diff", "--cached", "--name-only"},
+                        otter::git::k_local_timeout);
+    return staged.ok() && staged.out.find("conflict.txt") != std::string::npos;
+  });
+  pump_service_until(
+      app, [&] { return !snapshot_lists_unmerged(app, "conflict.txt"); });
+  CHECK(app.status_notice() == "Conflicts resolved: conflict.txt staged");
 }

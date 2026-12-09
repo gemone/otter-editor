@@ -400,6 +400,19 @@ void App::draw() {
           "face", render::capture_style(applied_theme_, syntax_span.scope));
       properties.append(std::move(prop));
     }
+    // Merge result markers (G-V4): the ACTIVE pane's marker lines get the
+    // diagnostic face above the syntax/Lua text faces (diagnostics keep
+    // priority 100); the window copy bounds the scan to the visible bytes.
+    if (pane_tab == &tab() && span.last_byte > span.first_byte) {
+      const std::string marker_window =
+          pane_tab->doc.text_in_range(span.first_byte, span.last_byte);
+      for (document::PropertySpan prop :
+           merge_marker_spans(marker_window, 0, marker_window.size())) {
+        prop.start_byte += span.first_byte;
+        prop.end_byte += span.first_byte;
+        properties.append(std::move(prop));
+      }
+    }
     if (render_stats &&
         span_build_begin != std::chrono::steady_clock::time_point{}) {
       g_render_stats.span_build_ns += static_cast<std::uint64_t>(

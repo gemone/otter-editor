@@ -12,6 +12,7 @@
 #include "git/log.h"
 #include "git/log_cache.h"
 #include "git/merge.h"
+#include "git/merge_markers.h"
 #include "git/patch.h"
 #include "git/presentation.h"
 #include "git/refs.h"
@@ -5722,4 +5723,178 @@ TEST_CASE("git panel rows carry no header for empty groups") {
 TEST_CASE("git panel rows are empty for a clean snapshot") {
   otter::git::Repo_status status;
   CHECK(otter::git::build_git_panel_rows(status).empty());
+}
+
+// -- merge markers (G-V4) --------------------------------------------------
+
+TEST_CASE("merge markers: one region parses labels and accepts each side") {
+  using otter::git::Accept_side;
+  const std::string text = "before\n"
+                           "<<<<<<< HEAD\n"
+                           "our line\n"
+                           "=======\n"
+                           "their line\n"
+                           ">>>>>>> feature\n"
+                           "after\n";
+  const auto regions = otter::git::find_conflict_regions(text);
+  REQUIRE(regions.size() == 1);
+  const otter::git::Conflict_region &region = regions.front();
+  const std::size_t start_line = text.find("<<<<<<<");
+  const std::size_t separator_line = text.find("=======");
+  const std::size_t end_line = text.find(">>>>>>>");
+  const std::size_t after_end = text.find('\n', end_line) + 1;
+  CHECK(region.begin == start_line);
+  CHECK(region.ours_end == separator_line);
+  CHECK(region.separator == separator_line);
+  CHECK(region.end == after_end);
+  CHECK(region.ours_label == "HEAD");
+  CHECK(region.theirs_label == "feature");
+  CHECK(otter::git::has_conflict_markers(text));
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::ours) ==
+        "our line\n");
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::theirs) ==
+        "their line\n");
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::both) ==
+        "our line\ntheir line\n");
+}
+
+TEST_CASE("merge markers: diff3 base is excluded from the accepted sides") {
+  using otter::git::Accept_side;
+  const std::string text = "<<<<<<< HEAD\n"
+                           "ours\n"
+                           "||||||| base\n"
+                           "base\n"
+                           "=======\n"
+                           "theirs\n"
+                           ">>>>>>> topic\n";
+  const auto regions = otter::git::find_conflict_regions(text);
+  REQUIRE(regions.size() == 1);
+  const otter::git::Conflict_region &region = regions.front();
+  CHECK(region.ours_end == text.find("|||||||"));
+  CHECK(region.separator == text.find("======="));
+  CHECK(region.end == text.size());
+  CHECK(region.ours_label == "HEAD");
+  CHECK(region.theirs_label == "topic");
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::ours) ==
+        "ours\n");
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::theirs) ==
+        "theirs\n");
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::both) ==
+        "ours\ntheirs\n");
+}
+
+TEST_CASE("merge markers: malformed sequences yield no region") {
+  // Empty input.
+  CHECK(otter::git::find_conflict_regions("").empty());
+  CHECK_FALSE(otter::git::has_conflict_markers(""));
+  // Unclosed: no separator, no end.
+  CHECK(otter::git::find_conflict_regions("<<<<<<< HEAD\nours\n").empty());
+  // No separator.
+  CHECK(otter::git::find_conflict_regions(
+            "<<<<<<< HEAD\nours\n>>>>>>> topic\n")
+            .empty());
+  // No end marker.
+  CHECK(otter::git::find_conflict_regions(
+            "<<<<<<< HEAD\nours\n=======\ntheirs\n")
+            .empty());
+  // Misordered: the end marker precedes the separator.
+  CHECK(otter::git::find_conflict_regions(
+            "<<<<<<< HEAD\nours\n>>>>>>> topic\n=======\ntheirs\n")
+            .empty());
+  // Eight '<' is ordinary text, not the 7-character prefix.
+  CHECK(otter::git::find_conflict_regions(
+            "<<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n")
+            .empty());
+  // Marker characters not at a line start are ordinary text.
+  CHECK(otter::git::find_conflict_regions(
+            "x <<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n")
+            .empty());
+}
+
+TEST_CASE("merge markers: multiple regions stay ordered and disjoint") {
+  using otter::git::Accept_side;
+  const std::string text = "a\n"
+                           "<<<<<<< A\n"
+                           "one\n"
+                           "=======\n"
+                           "two\n"
+                           ">>>>>>> B\n"
+                           "mid\n"
+                           "<<<<<<< C\n"
+                           "three\n"
+                           "=======\n"
+                           "four\n"
+                           ">>>>>>> D\n"
+                           "z\n";
+  const auto regions = otter::git::find_conflict_regions(text);
+  REQUIRE(regions.size() == 2);
+  CHECK(regions[0].begin < regions[0].end);
+  CHECK(regions[0].end <= regions[1].begin);
+  CHECK(regions[0].ours_label == "A");
+  CHECK(regions[0].theirs_label == "B");
+  CHECK(regions[1].ours_label == "C");
+  CHECK(regions[1].theirs_label == "D");
+  CHECK(otter::git::accept_replacement(text, regions[0], Accept_side::ours) ==
+        "one\n");
+  CHECK(otter::git::accept_replacement(text, regions[1],
+                                       Accept_side::theirs) == "four\n");
+}
+
+TEST_CASE("merge markers: CRLF offsets, labels and replacements") {
+  using otter::git::Accept_side;
+  const std::string text = "<<<<<<< HEAD\r\n"
+                           "ours\r\n"
+                           "=======\r\n"
+                           "theirs\r\n"
+                           ">>>>>>> feature\r\n";
+  const auto regions = otter::git::find_conflict_regions(text);
+  REQUIRE(regions.size() == 1);
+  const otter::git::Conflict_region &region = regions.front();
+  CHECK(region.begin == 0);
+  CHECK(region.ours_end == text.find("======="));
+  CHECK(region.end == text.size());
+  CHECK(region.ours_label == "HEAD");
+  CHECK(region.theirs_label == "feature");
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::ours) ==
+        "ours\r\n");
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::theirs) ==
+        "theirs\r\n");
+  CHECK(otter::git::accept_replacement(text, region, Accept_side::both) ==
+        "ours\r\ntheirs\r\n");
+}
+
+TEST_CASE("merge markers: empty sides accept as empty bytes") {
+  using otter::git::Accept_side;
+  const std::string empty_ours = "<<<<<<< O\n=======\nT\n>>>>>>> X\n";
+  auto regions = otter::git::find_conflict_regions(empty_ours);
+  REQUIRE(regions.size() == 1);
+  CHECK(otter::git::accept_replacement(empty_ours, regions.front(),
+                                       Accept_side::ours) == "");
+  CHECK(otter::git::accept_replacement(empty_ours, regions.front(),
+                                       Accept_side::theirs) == "T\n");
+  CHECK(otter::git::accept_replacement(empty_ours, regions.front(),
+                                       Accept_side::both) == "T\n");
+
+  const std::string empty_theirs = "<<<<<<< O\nO\n=======\n>>>>>>> X\n";
+  regions = otter::git::find_conflict_regions(empty_theirs);
+  REQUIRE(regions.size() == 1);
+  CHECK(otter::git::accept_replacement(empty_theirs, regions.front(),
+                                       Accept_side::ours) == "O\n");
+  CHECK(otter::git::accept_replacement(empty_theirs, regions.front(),
+                                       Accept_side::theirs) == "");
+  CHECK(otter::git::accept_replacement(empty_theirs, regions.front(),
+                                       Accept_side::both) == "O\n");
+
+  const std::string empty_both = "<<<<<<< O\n=======\n>>>>>>> X\n";
+  regions = otter::git::find_conflict_regions(empty_both);
+  REQUIRE(regions.size() == 1);
+  CHECK(otter::git::accept_replacement(empty_both, regions.front(),
+                                       Accept_side::both) == "");
+  // The 7-byte prefix needs no separator space; the label follows it.
+  const std::string tight =
+      "<<<<<<<O\nO\n=======\nT\n>>>>>>>X\n";
+  regions = otter::git::find_conflict_regions(tight);
+  REQUIRE(regions.size() == 1);
+  CHECK(regions.front().ours_label == "O");
+  CHECK(regions.front().theirs_label == "X");
 }

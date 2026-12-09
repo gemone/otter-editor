@@ -5,6 +5,7 @@
 #include "editor/wrap.h"
 #include "file/file.h"
 #include "file/operations.h"
+#include "git/merge_markers.h"
 #include "history/blake3.h"
 #include "history/linear_history.h"
 #include "history/paths.h"
@@ -561,6 +562,13 @@ void App::setup_keymap() {
        ap(&App::open_mx)},
       {"prompt_submit", "detail::Prompt: submit the edited text", Cat::app,
        ap(&App::prompt_submit)},
+      // -- merge view (G-V4): Accept commands, no default chords --------------
+      {"merge_accept_ours", "Merge: take our side of the conflict", Cat::app,
+       ap(&App::merge_accept, git::Accept_side::ours)},
+      {"merge_accept_theirs", "Merge: take their side", Cat::app,
+       ap(&App::merge_accept, git::Accept_side::theirs)},
+      {"merge_accept_both", "Merge: keep both sides", Cat::app,
+       ap(&App::merge_accept, git::Accept_side::both)},
   };
   // One loop turns the table into registry rows. A duplicate row name is
   // the registry's logged error; a bad category is impossible by

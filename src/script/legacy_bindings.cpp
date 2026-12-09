@@ -984,7 +984,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
         std::string title = title_obj.as<std::string>();
         sol::protected_function on_submit =
             submit_obj.as<sol::protected_function>();
-        app->open_text_prompt(
+        return app->open_text_prompt(
             std::move(title), std::move(initial),
             [submit = std::move(on_submit)](const std::string &text) mutable {
               const sol::protected_function_result r = submit(text);
@@ -995,7 +995,6 @@ void Legacy_bindings::bind_all(sol::state &lua) {
               }
             },
             std::move(on_cancel));
-        return true;
       });
   record_api_entry(manifest, "prompt.ask",
                    "title:string, on_submit:function, opts?:table", "boolean");

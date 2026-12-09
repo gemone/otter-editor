@@ -1069,6 +1069,14 @@ bool App::service_save() {
     // Edits made while the worker wrote are not in the file: keep dirty.
     if (at_saved_revision)
       owner->doc.mark_clean();
+    // A resolved conflict waits for exactly this: the disk now carries the
+    // resolved bytes, so the `git add` can run.
+    if (at_saved_revision && !merge_stage_after_save_.empty() &&
+        merge_stage_after_save_ == path) {
+      std::string stage_path = merge_stage_after_save_;
+      merge_stage_after_save_.clear();
+      queue_merge_stage(std::move(stage_path));
+    }
     // The notice lane belongs to the ACTIVE tab: a background owner's
     // completion leaves whatever the user is looking at alone.
     if (owner == &tab())

@@ -14,6 +14,7 @@
 
 #include "app/progress.h"
 #include "document/document.h"
+#include "document/property.h"
 #include "editor/display_map.h"
 #include "editor/editor.h"
 #include "file/file.h"
@@ -48,6 +49,12 @@ public:
   // time; only its notice waits for the switch-in).
   enum class External_change : std::uint8_t { none, modified, deleted };
   External_change external_change = External_change::none;
+
+  // Merge-marker spans derived from this buffer (G-V4), cached by revision
+  // and rebuilt only while the repository reports unmerged rows. The draw
+  // clips them to each pane's visible window.
+  std::uint64_t merge_marker_revision = static_cast<std::uint64_t>(-1);
+  std::vector<document::PropertySpan> merge_marker_spans;
 
   // The top row shown when this tab was last active. A switch-in hands it
   // back to Editor_view::attach; a replaced buffer (open, reload) starts at

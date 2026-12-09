@@ -74,41 +74,41 @@ bool marker_prefix(std::string_view text, std::size_t start,
 
 } // namespace
 
-std::vector<document::PropertySpan> merge_marker_spans(std::string_view text,
-                                                       std::size_t from,
-                                                       std::size_t to) {
+std::vector<document::PropertySpan> merge_marker_spans(std::string_view text) {
+  // Derived from the parsed regions, never from prefixes alone: a divider
+  // or an RST underline is not a conflict. One span per marker line (the
+  // '|||||||' base line included when diff3), CR/LF excluded.
   std::vector<document::PropertySpan> spans;
-  to = std::min(to, text.size());
-  from = std::min(from, text.size());
-  if (from >= to)
-    return spans;
-  // Start at the line holding `from`; the scan touches only lines that
-  // intersect [from, to).
-  std::size_t pos = from;
-  while (pos > 0 && text[pos - 1] != '\n')
-    --pos;
-  while (pos < to) {
-    const std::size_t newline = text.find('\n', pos);
-    const std::size_t raw_end =
-        newline == std::string_view::npos ? text.size() : newline;
-    std::size_t end = raw_end;
-    if (end > pos && text[end - 1] == '\r')
+  const auto line_start_of = [](std::string_view body, std::size_t pos) {
+    while (pos > 0 && body[pos - 1] != '\n')
+      --pos;
+    return pos;
+  };
+  const auto add_line = [&](std::string_view body, std::size_t line_start) {
+    const std::size_t newline = body.find('\n', line_start);
+    std::size_t end = newline == std::string_view::npos ? body.size() : newline;
+    if (end > line_start && body[end - 1] == '\r')
       --end;
-    if (end > from && marker_prefix(text, pos, raw_end)) {
-      document::PropertySpan span;
-      span.start_byte = pos;
-      span.end_byte = end;
-      span.source = "merge-marker";
-      // Over the text faces (syntax, Lua rules and LSP land at 10) so the
-      // marker line reads even inside highlighted code; diagnostics (100)
-      // still paint over it.
-      span.priority = 20;
-      span.props.emplace("face", std::string("diag.error"));
-      spans.push_back(std::move(span));
-    }
-    if (newline == std::string_view::npos)
-      break;
-    pos = newline + 1;
+    document::PropertySpan span;
+    span.start_byte = line_start;
+    span.end_byte = end;
+    span.source = "merge-marker";
+    // Over the text faces (syntax, Lua rules and LSP land at 10) so the
+    // marker line reads even inside highlighted code; diagnostics (100)
+    // still paint over it.
+    span.priority = 20;
+    span.props.emplace("face", std::string("diag.error"));
+    spans.push_back(std::move(span));
+  };
+  for (const git::Conflict_region &region : git::find_conflict_regions(text)) {
+    add_line(text, region.begin);
+    if (region.ours_end != region.separator)
+      add_line(text, region.ours_end); // the diff3 base marker line
+    add_line(text, region.separator);
+    const std::size_t end_line = region.end > 0 && text[region.end - 1] == '\n'
+                                     ? region.end - 1
+                                     : region.end;
+    add_line(text, line_start_of(text, end_line));
   }
   return spans;
 }
@@ -143,18 +143,34 @@ void App::merge_accept(git::Accept_side side) {
   if (git::has_conflict_markers(
           active.doc.text_in_range(0, active.doc.byte_length())))
     return;
-  queue_merge_stage(active);
+  // The stage must read the RESOLVED bytes: save the buffer first and let
+  // the save completion queue the add (staging the disk now would stage the
+  // marker file that git wrote).
+  if (!active.session.has_path()) {
+    status_notice_ = "Save the file before staging it";
+    return;
+  }
+  merge_stage_after_save_ = active.session.path();
+  if (!start_save(active.session.path(), /*save_as=*/false))
+    merge_stage_after_save_.clear(); // start_save posted its own refusal
 }
 
-void App::queue_merge_stage(const Tab &source) {
+void App::queue_merge_stage(std::string path) {
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return;
-  const std::optional<git::Repo_status> &snapshot = git_cache_->get();
-  if (!snapshot)
+  // "At most a few" (the plan): a stalled lane must not grow this forever.
+  constexpr std::size_t kMax_merge_stages = 8;
+  if (merge_stages_.size() >= kMax_merge_stages) {
+    post_message(Severity::warn, "Too many pending stages");
     return;
-  const std::filesystem::path relative =
-      repo_relative(source.session.path(), *git_cache_->root());
+  }
+  const std::optional<git::Repo_status> &snapshot = git_cache_->get();
+  if (!snapshot) {
+    post_message(Severity::warn, "No status snapshot to stage from");
+    return;
+  }
+  const std::filesystem::path relative = repo_relative(path, *git_cache_->root());
   if (relative.empty())
     return;
   for (const git::File_status &file : snapshot->files) {
@@ -167,18 +183,21 @@ void App::queue_merge_stage(const Tab &source) {
     const git::Git_request request =
         git_client_->request_raw(*git_cache_->root(), {"add", "--", file.path});
     if (request.slot && request.id != 0)
-      merge_stages_.push_back(
-          Merge_stage_job{request.slot, git_cache_->generation(), file.path});
+      merge_stages_.push_back(Merge_stage_job{
+          request.slot, *git_cache_->root(), file.path});
     return;
   }
+  post_message(Severity::info, "The file is no longer unmerged");
 }
-
 bool App::service_merge_stages() {
   if (merge_stages_.empty())
     return false;
   bool acted = false;
-  const std::uint64_t generation =
-      git_cache_ ? git_cache_->generation() : 0;
+  // The root, not the generation: invalidate_status bumps the generation
+  // without moving the workspace, and the add still belongs to the repo.
+  const std::filesystem::path root =
+      git_cache_ && git_cache_->root() ? *git_cache_->root()
+                                       : std::filesystem::path{};
   for (auto it = merge_stages_.begin(); it != merge_stages_.end();) {
     bool done = false;
     bool cancelled = false;
@@ -198,7 +217,7 @@ bool App::service_merge_stages() {
       continue;
     }
     // A cancelled job or a workspace move drops without a notice.
-    if (cancelled || !git_cache_ || it->generation != generation) {
+    if (cancelled || root.empty() || it->root != root) {
       it = merge_stages_.erase(it);
       acted = true;
       continue;

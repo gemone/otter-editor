@@ -11974,7 +11974,7 @@ bool snapshot_lists_unmerged(App &app, const std::string &path) {
 
 } // namespace
 
-TEST_CASE("merge marker spans cover marker lines and exclude the newline") {
+TEST_CASE("merge marker spans cover marker lines from parsed regions") {
   const std::string text = "zero\n"
                            "<<<<<<< HEAD\n"
                            "ours\n"
@@ -11982,7 +11982,7 @@ TEST_CASE("merge marker spans cover marker lines and exclude the newline") {
                            "theirs\n"
                            ">>>>>>> feature\n"
                            "last\n";
-  const auto spans = otter::app::merge_marker_spans(text, 0, text.size());
+  const auto spans = otter::app::merge_marker_spans(text);
   REQUIRE(spans.size() == 3);
   const std::string start_marker = "<<<<<<< HEAD";
   const std::string separator_marker = "=======";
@@ -11999,18 +11999,11 @@ TEST_CASE("merge marker spans cover marker lines and exclude the newline") {
     CHECK(std::get<std::string>(span.props.at("face")) == "diag.error");
   }
 
-  // Empty and marker-free ranges produce nothing.
-  CHECK(otter::app::merge_marker_spans(text, 0, 5).empty());
-  CHECK(otter::app::merge_marker_spans(text, text.size(), text.size()).empty());
-  CHECK(otter::app::merge_marker_spans("<<<<<<<< nope\n", 0, 15).empty());
-
-  // A range that starts inside the ours line sees the later marker lines
-  // whole and does not reach back to the start marker.
-  const auto partial = otter::app::merge_marker_spans(
-      text, text.find("ours"), text.find("last"));
-  REQUIRE(partial.size() == 2);
-  CHECK(partial[0].start_byte == text.find("======="));
-  CHECK(partial[1].start_byte == text.find(">>>>>>>"));
+  // Marker-shaped lines OUTSIDE a region (a divider, an RST underline, an
+  // unclosed start) paint nothing: the spans derive from the parser.
+  CHECK(otter::app::merge_marker_spans("title\n=======\nbody\n").empty());
+  CHECK(otter::app::merge_marker_spans("<<<<<<<< nope\n=======\n").empty());
+  CHECK(otter::app::merge_marker_spans("<<<<<<< A\nunclosed\n").empty());
 }
 
 TEST_CASE("merge accept: ours replaces the region as one undo step") {
@@ -12132,8 +12125,9 @@ TEST_CASE("merge accept: the last accept stages the resolved path") {
         "one\nours-one\nthree\nfour\nfive\nsix\nseven\neight\n"
         "theirs-two\nnine\n");
 
-  // The last accept queued `git add -- conflict.txt`; the service tick
-  // settles it and the status snapshot loses the unmerged row.
+  // The last accept saves the buffer, and the save completion stages it;
+  // the service tick settles that add and the status snapshot loses the
+  // unmerged row.
   pump_service_until(app, [&] {
     const auto staged =
         otter::git::run(repo.root, {"diff", "--cached", "--name-only"},
@@ -12142,5 +12136,22 @@ TEST_CASE("merge accept: the last accept stages the resolved path") {
   });
   pump_service_until(
       app, [&] { return !snapshot_lists_unmerged(app, "conflict.txt"); });
-  CHECK(app.status_notice() == "Conflicts resolved: conflict.txt staged");
+  // The STAGED blob is the resolved bytes, never the marker file the merge
+  // left on disk.
+  const auto blob =
+      otter::git::run(repo.root, {"show", ":conflict.txt"},
+                      otter::git::k_local_timeout);
+  REQUIRE(blob.ok());
+  CHECK(blob.out ==
+        "one\nours-one\nthree\nfour\nfive\nsix\nseven\neight\n"
+        "theirs-two\nnine\n");
+  CHECK(blob.out.find("<<<<<<<") == std::string::npos);
+  CHECK(blob.out.find(">>>>>>>") == std::string::npos);
+  // The success notice is in the history (the status line itself can hold
+  // an unrelated notice by the time the save/add land).
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() &&
+           history.front().text == "Conflicts resolved: conflict.txt staged";
+  });
 }

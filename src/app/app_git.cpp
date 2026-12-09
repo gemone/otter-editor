@@ -58,6 +58,8 @@ void App::git_bind_workspace() {
   // switch inside one repo): the tree root and the workspace filter both
   // changed, so the derived label and marks are stale regardless.
   git_display_stale_ = true;
+  // A pending post-save stage names a path in the OLD workspace.
+  merge_stage_after_save_.clear();
   git_clear_watches();
 }
 

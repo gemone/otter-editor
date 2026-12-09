@@ -402,16 +402,33 @@ void App::draw() {
     }
     // Merge result markers (G-V4): the ACTIVE pane's marker lines get the
     // diagnostic face above the syntax/Lua text faces (diagnostics keep
-    // priority 100); the window copy bounds the scan to the visible bytes.
-    if (pane_tab == &tab() && span.last_byte > span.first_byte) {
-      const std::string marker_window =
-          pane_tab->doc.text_in_range(span.first_byte, span.last_byte);
-      for (document::PropertySpan prop :
-           merge_marker_spans(marker_window, 0, marker_window.size())) {
-        prop.start_byte += span.first_byte;
-        prop.end_byte += span.first_byte;
-        properties.append(std::move(prop));
+    // priority 100). The spans are derived from the parsed regions once per
+    // revision (the repo must report unmerged rows) and clipped to this
+    // pane's visible window — no per-frame document copy.
+    if (pane_tab == &tab()) {
+      if (pane_tab->merge_marker_revision != revision) {
+        pane_tab->merge_marker_spans.clear();
+        bool unmerged = false;
+        if (git_cache_ != nullptr) {
+          const auto &snapshot = git_cache_->get();
+          if (snapshot) {
+            for (const git::File_status &file : snapshot->files)
+              if (file.unmerged) {
+                unmerged = true;
+                break;
+              }
+          }
+        }
+        if (unmerged) {
+          const std::string text =
+              pane_tab->doc.text_in_range(0, pane_tab->doc.byte_length());
+          pane_tab->merge_marker_spans = merge_marker_spans(text);
+        }
+        pane_tab->merge_marker_revision = revision;
       }
+      for (const document::PropertySpan &prop : pane_tab->merge_marker_spans)
+        if (prop.start_byte < span.last_byte && prop.end_byte > span.first_byte)
+          properties.append(prop);
     }
     if (render_stats &&
         span_build_begin != std::chrono::steady_clock::time_point{}) {

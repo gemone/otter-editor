@@ -5898,3 +5898,44 @@ TEST_CASE("merge markers: empty sides accept as empty bytes") {
   CHECK(regions.front().ours_label == "O");
   CHECK(regions.front().theirs_label == "X");
 }
+
+TEST_CASE("merge markers: boundary lines and a nested start") {
+  using otter::git::Accept_side;
+  using otter::git::accept_replacement;
+  using otter::git::find_conflict_regions;
+  using otter::git::has_conflict_markers;
+
+  // An end marker at EOF with no trailing newline still closes the region
+  // and the theirs side excludes the marker line.
+  const std::string eof_text = "<<<<<<< A\nx\n=======\ny\n>>>>>>> B";
+  auto regions = find_conflict_regions(eof_text);
+  REQUIRE(regions.size() == 1);
+  CHECK(regions.front().end == eof_text.size());
+  CHECK(accept_replacement(eof_text, regions.front(), Accept_side::theirs) ==
+        "y\n");
+
+  // Eight '<', '=' or '>' are ordinary text, never markers.
+  const std::string eight = "<<<<<<<< nope\n=======\ny\n>>>>>>>> nope\n";
+  CHECK(find_conflict_regions(eight).empty());
+  CHECK_FALSE(has_conflict_markers(eight));
+
+  // A separator as the final line opens nothing (no end marker).
+  CHECK(find_conflict_regions("<<<<<<< A\nx\n=======\n").empty());
+
+  // A nested start inside the theirs section closes nothing of its own; the
+  // outer candidate is discarded and the inner markers form their own
+  // region (hand-edited input, but the regions must never overlap).
+  const std::string nested =
+      "<<<<<<< A\nx\n=======\ny\n<<<<<<< B\nz\n=======\nw\n>>>>>>> D\n";
+  regions = find_conflict_regions(nested);
+  REQUIRE(regions.size() == 1);
+  CHECK(regions.front().ours_label == "B");
+  CHECK(regions.front().theirs_label == "D");
+  CHECK(accept_replacement(nested, regions.front(), Accept_side::both) ==
+        "z\nw\n");
+
+  // A second separator discards the candidate: never a partial region.
+  CHECK(find_conflict_regions(
+            "<<<<<<< A\nx\n=======\ny\n=======\nz\n>>>>>>> B\n")
+            .empty());
+}

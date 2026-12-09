@@ -143,14 +143,12 @@ struct Script_action {
   std::uint64_t ref = 0;
 };
 
-// Spans covering the marker LINES of conflict regions in [from, to), with
-// face "diag.error": one span per marker line (the label included, the
-// newline excluded). The scan walks only the lines the range covers, so the
-// draw path pays one line probe per visible line. Empty when the range holds
-// no marker line.
-std::vector<document::PropertySpan> merge_marker_spans(std::string_view text,
-                                                       std::size_t from,
-                                                       std::size_t to);
+// Spans covering every marker LINE of the conflict regions in the whole
+// text, with face "diag.error" (one span per marker line, the label
+// included, CR/LF excluded). Derived from the parsed regions, so a divider
+// or an RST underline is never painted. The App caches the result per tab
+// revision and clips it to each pane's visible window.
+std::vector<document::PropertySpan> merge_marker_spans(std::string_view text);
 
 // Fixed slots per card; extras are dropped with a log line.
 inline constexpr std::size_t kPopupActionSlots = 9;
@@ -1992,18 +1990,21 @@ private:
   // the caret is replaced in one undo group; when the buffer no longer
   // carries markers and its path is an unmerged row, the file is staged.
   void merge_accept(git::Accept_side side);
-  // Queue `git add -- <path>` for a resolved conflict file. The path is the
-  // snapshot's repo-relative spelling, matched against the tab's file.
-  void queue_merge_stage(const Tab &source);
+  // Queue `git add -- <path>` for a resolved conflict file. The caller
+  // saves the buffer first; the snapshot's unmerged row is the gate.
+  void queue_merge_stage(std::string path);
   // Drain settled stage jobs beside service_diff_jobs. True when a stage
   // settled or was dropped (the service tick may redraw).
   bool service_merge_stages();
   struct Merge_stage_job {
     std::shared_ptr<git::Git_slot> slot;
-    std::uint64_t generation = 0;
+    std::filesystem::path root; // the workspace the add belongs to
     std::string path;
   };
   std::vector<Merge_stage_job> merge_stages_;
+  // A resolved path waiting for its save to land before `git add` runs (the
+  // disk must carry the resolved bytes, not the marker file).
+  std::string merge_stage_after_save_;
 
   std::map<std::string, detail::Pending_watch_event> pending_watch_;
 

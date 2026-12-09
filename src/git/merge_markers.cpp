@@ -1,6 +1,7 @@
 #include "git/merge_markers.h"
 
 #include <algorithm>
+#include <optional>
 #include <string_view>
 
 namespace otter::git {
@@ -90,67 +91,58 @@ std::string slice(std::string_view text, std::size_t begin, std::size_t end) {
 } // namespace
 
 std::vector<Conflict_region> find_conflict_regions(std::string_view text) {
-  std::vector<Conflict_region> regions;
-  std::size_t pos = 0;
-  while (pos < text.size()) {
-    const Line first = line_at(text, pos);
-    if (marker_at(text, first) != Marker::ours) {
-      pos = first.next;
-      continue;
-    }
-
-    // The ours section runs to the separator; a diff3 base marker inside it
-    // ends the ours bytes and starts the base bytes.
+  // One forward pass: each line is visited once, so malformed input (a
+  // forest of unclosed starts) stays O(n). An already-open candidate is
+  // discarded by a new start marker, a second separator or a base marker
+  // after the separator; a stray end marker closes nothing.
+  struct Candidate {
+    Line first;
     std::size_t base_start = std::string_view::npos;
-    std::size_t separator_start = std::string_view::npos;
-    bool malformed = false;
-    for (std::size_t q = first.next; q < text.size();) {
-      const Line line = line_at(text, q);
-      const Marker marker = marker_at(text, line);
-      if (marker == Marker::separator) {
-        separator_start = line.start;
-        break;
+    std::size_t separator = std::string_view::npos;
+  };
+  std::optional<Candidate> open;
+  std::vector<Conflict_region> regions;
+  for (std::size_t pos = 0; pos < text.size();) {
+    const Line line = line_at(text, pos);
+    switch (marker_at(text, line)) {
+    case Marker::ours:
+      open = Candidate{line};
+      break;
+    case Marker::base:
+      if (open) {
+        if (open->separator != std::string_view::npos)
+          open.reset(); // misordered: base belongs before the separator
+        else if (open->base_start == std::string_view::npos)
+          open->base_start = line.start;
       }
-      if (marker == Marker::ours || marker == Marker::theirs) {
-        malformed = true; // out of order before the separator
-        break;
+      break;
+    case Marker::separator:
+      if (open) {
+        if (open->separator != std::string_view::npos)
+          open.reset(); // a second separator: never a partial region
+        else
+          open->separator = line.start;
       }
-      if (marker == Marker::base && base_start == std::string_view::npos)
-        base_start = line.start;
-      q = line.next;
-    }
-    if (malformed || separator_start == std::string_view::npos) {
-      pos = first.next; // never a partial region
-      continue;
-    }
-
-    const Line separator_line = line_at(text, separator_start);
-    std::size_t end = std::string_view::npos;
-    Line end_line;
-    for (std::size_t q = separator_line.next; q < text.size();) {
-      const Line line = line_at(text, q);
-      if (marker_at(text, line) == Marker::theirs) {
-        end_line = line;
-        end = line.next;
-        break;
+      break;
+    case Marker::theirs:
+      if (open && open->separator != std::string_view::npos) {
+        Conflict_region region;
+        region.begin = open->first.start;
+        region.ours_end = open->base_start != std::string_view::npos
+                              ? open->base_start
+                              : open->separator;
+        region.separator = open->separator;
+        region.end = line.next;
+        region.ours_label = marker_label(text, open->first);
+        region.theirs_label = marker_label(text, line);
+        regions.push_back(std::move(region));
       }
-      q = line.next;
+      open.reset();
+      break;
+    case Marker::none:
+      break;
     }
-    if (end == std::string_view::npos) {
-      pos = first.next; // unclosed
-      continue;
-    }
-
-    Conflict_region region;
-    region.begin = first.start;
-    region.ours_end = base_start != std::string_view::npos ? base_start
-                                                           : separator_start;
-    region.separator = separator_start;
-    region.end = end;
-    region.ours_label = marker_label(text, first);
-    region.theirs_label = marker_label(text, end_line);
-    regions.push_back(std::move(region));
-    pos = end;
+    pos = line.next;
   }
   return regions;
 }

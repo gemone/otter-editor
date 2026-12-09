@@ -103,6 +103,37 @@ inline void unset_env_var(const char *name) {
 #endif
 }
 
+// RAII for an env-var window: the ctor sets one variable (nullptr unsets)
+// and the dtor restores the PREVIOUS state, so a throwing test body — or a
+// failed REQUIRE, which unwinds — cannot leak the override into the rest
+// of the suite. Shared by the app reload tests and the git seam cases.
+class Scoped_env_var {
+public:
+  Scoped_env_var(const char *name, const char *value) : name_(name) {
+    if (const char *prev = std::getenv(name)) {
+      had_value_ = true;
+      previous_ = prev;
+    }
+    if (value != nullptr)
+      set_env_var(name, value);
+    else
+      unset_env_var(name);
+  }
+  ~Scoped_env_var() {
+    if (had_value_)
+      set_env_var(name_, previous_.c_str());
+    else
+      unset_env_var(name_);
+  }
+  Scoped_env_var(const Scoped_env_var &) = delete;
+  Scoped_env_var &operator=(const Scoped_env_var &) = delete;
+
+private:
+  const char *name_;
+  bool had_value_ = false;
+  std::string previous_;
+};
+
 // The headless App environment, shared by the app-level suites: SDL dummy
 // drivers, no user config or plugin (modal cases load the plugin
 // explicitly), quiet logging, no session file, and a fresh OTTER_DATA_DIR

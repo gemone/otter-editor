@@ -3,6 +3,7 @@
 #include "script/buffer_bindings.h"
 #include "script/doc_usertype.h"
 #include "script/editor_bindings.h"
+#include "script/git_bindings.h"
 #include "script/history_bindings.h"
 #include "script/hook_bindings.h"
 #include "script/language_bindings.h"
@@ -46,6 +47,7 @@ void ApiBindings::bind_all(LuaState &state) {
   History_bindings(engine_, &manifest_).bind_all(lua);
   Search_bindings(engine_, &manifest_).bind_all(lua);
   Message_bindings(engine_, &manifest_).bind_all(lua);
+  Git_bindings(engine_, &manifest_).bind_all(lua);
   Legacy_bindings(engine_, &manifest_).bind_all(lua);
 }
 

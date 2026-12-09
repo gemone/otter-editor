@@ -46,6 +46,15 @@ public:
   // Remove everything (the reload path).
   void clear();
 
+  // True when any registration point carries this event name: the emit
+  // path uses it to skip building argument tables nobody consumes.
+  bool has(std::string_view name) const {
+    for (const Entry &entry : entries_)
+      if (entry.key.name == name)
+        return true;
+    return false;
+  }
+
   // Fire the hook. Every registered callback runs in its own protected
   // call; returning boolean `false` is the only stop signal (nil, no
   // return value and any other value keep propagating). Returns true when

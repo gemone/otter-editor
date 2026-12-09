@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "git/command.h"
 #include "git/log.h"
 #include "git/merge.h"
 #include "git/patch.h"
@@ -30,6 +31,8 @@
 #include <vector>
 
 namespace otter::git {
+
+enum class Lane : std::uint8_t; // executor.h defines the enumerators
 
 struct Repo_info {
   std::filesystem::path root; // rev-parse --show-toplevel
@@ -268,6 +271,7 @@ struct Git_slot {
   std::string out;
   std::string err;
   int exit_code = -1;
+  bool timed_out = false;
 };
 
 struct Git_request {
@@ -452,6 +456,21 @@ public:
       std::vector<std::filesystem::path> paths = {});
   Git_request request_worktree_prune(std::filesystem::path repo_root);
 
+  // Raw transport for the Lua seam (G-K9). `request_raw` runs the argv
+  // untouched (never split) on the local lane; `request_shell` runs the
+  // line through the platform shell. Both validate synchronously — an
+  // empty argv, an embedded NUL or an empty line settles a failed slot
+  // with id 0 — and then follow submit_git's settle rules (no repository,
+  // truncated output, spawn failure, timeout). No pre-flight: callers own
+  // their command's semantics. Main thread only.
+  Git_request request_raw(std::filesystem::path repo_root,
+                          std::vector<std::string> args,
+                          std::chrono::milliseconds timeout = k_local_timeout);
+  Git_request request_shell(std::filesystem::path repo_root,
+                            std::string command_line,
+                            std::chrono::milliseconds timeout =
+                                k_network_timeout);
+
   // Main-thread frame seam: installs every completed result whose
   // generation is current and drops stale/cancelled ones. Returns true when
   // a current result was installed — including the "no repository" outcome
@@ -492,10 +511,16 @@ private:
   };
   using Preflight = std::function<Preflight_result(std::stop_token)>;
 
-  // Shared exit for the typed writes: runs one argv on the local lane and
-  // settles the slot. Callers validate their arguments before calling. An
-  // optional pre-flight runs first on the worker and can settle the slot
-  // without spawning the write.
+  // The shared worker exit: runs `run` on the local lane and settles the
+  // slot. `run` already owns its root, argv and timeout. An optional
+  // pre-flight runs first on the worker and can settle the slot without
+  // spawning the command.
+  Git_request submit_runner(Lane lane,
+                            std::function<Command_result(std::stop_token)> run,
+                            Preflight preflight = {});
+
+  // Shared entry for the typed writes: validates nothing itself; callers
+  // validate their arguments before calling.
   Git_request submit_git(std::filesystem::path root,
                          std::vector<std::string> args,
                          std::chrono::milliseconds timeout,

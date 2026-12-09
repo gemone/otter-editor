@@ -1441,17 +1441,16 @@ Worktree_request Client::request_worktrees(std::filesystem::path repo_root) {
   return Worktree_request{id, std::move(slot)};
 }
 
-Git_request Client::submit_git(std::filesystem::path root,
-                               std::vector<std::string> args,
-                               std::chrono::milliseconds timeout,
-                               Preflight preflight) {
+Git_request Client::submit_runner(
+    Lane lane, std::function<Command_result(std::stop_token)> run,
+    Preflight preflight) {
   if (impl_->shutting_down)
     return {};
 
   auto slot = std::make_shared<Git_slot>();
   const std::uint64_t id = impl_->executor.submit_task(
-      Lane::local,
-      [slot, root = std::move(root), args = std::move(args), timeout,
+      lane,
+      [slot, run = std::move(run),
        preflight = std::move(preflight)](std::stop_token stop) {
         {
           std::lock_guard lock(slot->mutex);
@@ -1479,7 +1478,7 @@ Git_request Client::submit_git(std::filesystem::path root,
           }
         }
 
-        const Command_result result = run(root, args, timeout, stop);
+        const Command_result result = run(stop);
         // A killed write is reported as cancelled, but the child may have
         // mutated something before the signal landed: the caller must treat a
         // cancelled write as "unknown outcome", not as "nothing happened".
@@ -1514,9 +1513,61 @@ Git_request Client::submit_git(std::filesystem::path root,
         slot->out = std::move(result.out);
         slot->err = std::move(result.err);
         slot->exit_code = result.exit_code;
+        slot->timed_out = result.timed_out;
         slot->done = true;
       });
   return Git_request{id, std::move(slot)};
+}
+
+Git_request Client::submit_git(std::filesystem::path root,
+                               std::vector<std::string> args,
+                               std::chrono::milliseconds timeout,
+                               Preflight preflight) {
+  // The lambda captures a COPY: argument evaluation order is unspecified,
+  // so capturing `root` while also moving it into arg 1 could race the move.
+  const std::filesystem::path work_root = root;
+  return submit_runner(
+      Lane::local,
+      [work_root, args = std::move(args),
+       timeout](std::stop_token stop) -> Command_result {
+        return run(work_root, args, timeout, stop);
+      },
+      std::move(preflight));
+}
+
+Git_request Client::request_raw(std::filesystem::path repo_root,
+                                std::vector<std::string> args,
+                                std::chrono::milliseconds timeout) {
+  if (args.empty())
+    return rejected_git("empty argv");
+  for (const std::string &arg : args)
+    if (arg.find('\0') != std::string::npos)
+      return rejected_git("argument contains a null byte");
+  const std::filesystem::path work_root = repo_root;
+  return submit_runner(
+      Lane::local,
+      [work_root, args = std::move(args),
+       timeout](std::stop_token stop) -> Command_result {
+        return run(work_root, args, timeout, stop);
+      });
+}
+
+Git_request Client::request_shell(std::filesystem::path repo_root,
+                                  std::string command_line,
+                                  std::chrono::milliseconds timeout) {
+  if (command_line.empty())
+    return rejected_git("empty command line");
+  if (command_line.find('\0') != std::string::npos)
+    return rejected_git("command line contains a null byte");
+  const std::filesystem::path work_root = repo_root;
+  // A custom shell command may run for minutes; the network lane keeps it
+  // off the local FIFO that status/ref/log/write jobs share.
+  return submit_runner(
+      Lane::network,
+      [work_root, line = std::move(command_line),
+       timeout](std::stop_token stop) -> Command_result {
+        return run_shell(work_root, line, timeout, stop);
+      });
 }
 
 Git_request Client::request_checkout(std::filesystem::path repo_root,

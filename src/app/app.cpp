@@ -1729,8 +1729,18 @@ bool App::service_timers() {
         git_display_generation_ = generation;
         git_display_stale_ = true;
       }
-      if (git_cache_->poll())
+      if (git_cache_->poll()) {
         git_display_stale_ = true;
+        // An install is the on_git_status point (G-K9): the snapshot is
+        // copied and its operation flags filled BEFORE any callback, so the
+        // hook carries the same table otter.git.status() would return.
+        if (git_cache_->get()) {
+          git::Repo_status copy = *git_cache_->get();
+          git_fill_operation_flags(copy.branch);
+          if (script_ != nullptr)
+            script_->emit_git_status(copy);
+        }
+      }
       if (git_update_display())
         dirty = true;
       if (git_status_wanted())
@@ -1804,6 +1814,10 @@ bool App::service_timers() {
   // here, outside the manager's client iteration.
   if (lsp_.tick())
     dirty = true;
+  // otter.git completions dispatch here, on the main thread and BEFORE the
+  // script tick: a callback can queue another job, and a lazy plugin the
+  // loader drains this frame still exists for the next tick.
+  service_git_jobs();
   // Script engine per-frame tick: the load queue drains, mergeable
   // hooks fire, and (once a second) a memory verdict lands — the first
   // hard one reloads Lua, a second disables it (ruling 10).

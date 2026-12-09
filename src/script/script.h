@@ -48,6 +48,10 @@ namespace otter::syntax {
 class Syntax_engine;
 } // namespace otter::syntax
 
+namespace otter::git {
+struct Repo_status;
+} // namespace otter::git
+
 namespace otter::script {
 
 // LuaState, ApiBindings (api_bindings.h), ModeManager (mode_manager.h)
@@ -57,6 +61,7 @@ class ApiBindings;
 class ModeManager;
 class ScriptLoader;
 class Grammar_loader; // language_bindings.h, included by script.cpp
+class Git_jobs;       // git_jobs.h, included by script.cpp
 // The doc usertype payload (doc_usertype.h, included by script.cpp): the
 // engine tracks every live one so a closed document nulls them out.
 struct Doc_handle;
@@ -144,6 +149,18 @@ struct Menu_row {
 struct Menu_build {
   std::vector<Menu_action> rows;
   bool truncated = false;
+};
+
+// One finished otter.git job, in the App's sol-free vocabulary (G-K9, D3):
+// the App reads the slot and the engine turns this into the callback's
+// {code, out, err, timed_out, cancelled} table. code is -1 when the job
+// never ran or was killed; a cancelled result carries no output.
+struct Git_job_result {
+  std::string out;
+  std::string err;
+  int code = -1;
+  bool timed_out = false;
+  bool cancelled = false;
 };
 
 // The engine owns the Lua state and every registry. Construction never
@@ -370,6 +387,28 @@ public:
     return hooks_.emit(name, mode_stack, std::forward<Args>(args)...);
   }
 
+  // -- the git seam (G-K9) ------------------------------------------------
+  // A monotonic job id: never reset by reload(), so a late completion of a
+  // job whose callback the reload dropped is an unknown id, not a collision
+  // with a freshly registered one.
+  std::uint64_t next_git_job() { return ++git_job_seq_; }
+
+  // The pending-callback registry (null before initialize(); binders only
+  // run after it exists).
+  Git_jobs *git_jobs() { return git_jobs_.get(); }
+
+  // Main-thread completion seam: the App reads a settled slot and hands the
+  // sol-free result here. An unknown id (cancelled, reloaded, already
+  // completed) is a no-op. A throwing callback is logged (rate limited) and
+  // dropped; the engine keeps running.
+  void complete_git_job(std::uint64_t id, Git_job_result result);
+
+  // Main-thread install seam: fires on_git_status along the global
+  // registration with the §七 snapshot table (the same shape status()
+  // returns). The table is built BEFORE any callback runs, so a callback
+  // that rebinds the cache can never dangle the reference.
+  void emit_git_status(const git::Repo_status &status);
+
   // Ruling 10's second-chance reload: the whole Lua side rebuilds — the
   // five registries, the loader's tables, the state itself, and every
   // App-side artifact the dying generation created (script commands and
@@ -479,6 +518,12 @@ private:
   // The loader's `on` trigger note, installed when the loader is
   // created (a std::function keeps script.h free of loader.h).
   std::function<void(std::string_view)> on_trigger_note_;
+  // The otter.git pending callbacks (G-K9): sol handles of the CURRENT
+  // state. Declared after lua_ (destroyed before it) and cleared by
+  // reload() while the state is alive. git_job_seq_ deliberately survives
+  // a reload (see next_git_job).
+  std::uint64_t git_job_seq_ = 0;
+  std::unique_ptr<Git_jobs> git_jobs_;
   // The C++-only baseline (take_snapshot before the first Lua ran):
   // reload() sweeps the App registries back to it. Kept behind a
   // pointer (rollback.h stays out of this header); declared last so it

@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (209 rows at this revision: 194 dotted declarations + 15 doc: rows) by
+-- (213 rows at this revision: 198 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -39,6 +39,7 @@ otter.event = {}
 otter.file = {}
 otter.filetree = {}
 otter.fuzzy = {}
+otter.git = {}
 otter.history = {}
 otter.hook = {}
 otter.key = {}
@@ -818,6 +819,45 @@ function otter.fuzzy.ready() end
 ---Request a fresh background scan of the tree root.
 ---@return boolean
 function otter.fuzzy.rebuild() end
+
+-- otter.git: the Lua seam over the git kernel. The status snapshot is a
+-- deep copy (safe to hold); the async runners execute on the main-thread
+-- frame pump, so the callback never runs inside the call that registered
+-- it. Without a session, a kernel (OTTER_NO_GIT) or a bound repository the
+-- readers answer nil / 0 / false.
+
+---The installed status snapshot, or nil while cold, outside a repository or
+---without the git kernel. {branch = {head, detached, oid, upstream, ahead,
+---behind, merging, rebasing, cherry_picking, reverting}, files = {{path,
+---index, worktree, unmerged, orig_path?}}}. Index/worktree are one-letter
+---porcelain columns (" " for the unchanged side); a rename/copy row carries
+---orig_path. Queues a refresh but never blocks.
+---@return table|nil
+function otter.git.status() end
+
+---Run `git <args>` (argv, never split) on the local lane; cb receives
+---{code, out, err, timed_out, cancelled} on the next main-thread pump.
+---Returns the job id, or 0 when no job was submitted (no session, no bound
+---repository, bad argv).
+---@param args table
+---@param cb function
+---@return integer
+function otter.git.run_async(args, cb) end
+
+---Run `line` through the platform shell with {{file}} {{line}} {{branch}}
+---{{commit}} {{repo_root}} {{worktree_path}} substituted first; values are
+---not quoted for the shell. cb receives the same result table as run_async.
+---Returns the job id, or 0 when no job was submitted.
+---@param line string
+---@param cb function
+---@return integer
+function otter.git.run_shell_async(line, cb) end
+
+---Cancel a pending job: its callback is dropped and never runs. The shell
+---process itself is not killed; true iff a pending job was found.
+---@param id integer
+---@return boolean
+function otter.git.cancel(id) end
 
 -- otter.command: the command registry (names resolve to opaque ids).
 

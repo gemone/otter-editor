@@ -6,9 +6,14 @@
 #include "app/app.h"
 #include "document/document.h"
 #include "env_helper.h"
+#include "git/cache.h"
+#include "git/client.h"
+#include "git/command.h"
 #include "platform/config.h"
 #include "script/action_registry.h"
 #include "script/config_store.h"
+#include "script/git_bindings.h"
+#include "script/git_jobs.h"
 #include "script/hook_dispatcher.h"
 #include "script/memory_guard.h"
 #include "script/mode_key.h"
@@ -23,7 +28,10 @@
 #include <sol/sol.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <map>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -4683,4 +4691,563 @@ TEST_CASE("the editor view knobs reach every pane") {
   CHECK(app.editor_panel_at(1).caret_style() ==
         otter::ui::Editor_view::Caret_style::underline);
   CHECK(app.editor_panel_at(1).tab_width() == 3);
+}
+
+// ---------------------------------------------------------------------------
+// otter.git seam (G-K9)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::filesystem::path make_git_repo(const std::string &name) {
+  const std::filesystem::path root = otter::test::fresh_temp_dir(name);
+  std::filesystem::create_directories(root);
+  REQUIRE(otter::git::run(root, {"init", "-q"}, otter::git::k_local_timeout)
+              .ok());
+  return root;
+}
+
+void force_branch_main(const std::filesystem::path &root) {
+  REQUIRE(otter::git::run(root, {"symbolic-ref", "HEAD", "refs/heads/main"},
+                          otter::git::k_local_timeout)
+              .ok());
+}
+
+void git_write(const std::filesystem::path &path, std::string_view body) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  REQUIRE(out.good());
+  out.write(body.data(), static_cast<std::streamsize>(body.size()));
+  REQUIRE(out.good());
+}
+
+void commit_all(const std::filesystem::path &root, const char *message) {
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root,
+                          {"-c", "user.email=otter@test", "-c",
+                           "user.name=otter", "commit", "-q", "-m", message},
+                          otter::git::k_local_timeout)
+              .ok());
+}
+
+std::string git_head_oid(const std::filesystem::path &root) {
+  const auto result =
+      otter::git::run(root, {"rev-parse", "HEAD"}, otter::git::k_status_timeout);
+  REQUIRE(result.ok());
+  std::string oid = result.out;
+  while (!oid.empty() && (oid.back() == '\n' || oid.back() == '\r'))
+    oid.pop_back();
+  return oid;
+}
+
+template <typename Pred>
+void pump_service_until(
+    otter::app::App &app, Pred pred,
+    std::chrono::milliseconds budget = std::chrono::seconds(10)) {
+  const auto deadline = std::chrono::steady_clock::now() + budget;
+  while (!pred()) {
+    REQUIRE_MESSAGE(std::chrono::steady_clock::now() < deadline,
+                    "service pump timed out");
+    app.service_frame_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+bool cache_bound_to(const otter::app::App &app,
+                    const std::filesystem::path &root) {
+  if (app.git_cache() == nullptr || !app.git_cache()->root())
+    return false;
+  std::error_code ec;
+  const auto bound =
+      std::filesystem::weakly_canonical(*app.git_cache()->root(), ec);
+  if (ec)
+    return false;
+  return bound == std::filesystem::weakly_canonical(root, ec) && !ec;
+}
+
+long long lua_integer(sol::state_view view, const char *name) {
+  return view[name].get<long long>();
+}
+
+sol::type lua_type(sol::state_view view, const char *name) {
+  const sol::type type = view[name].get_type();
+  // An absent global reads as `none` through the proxy; the tests mean
+  // "Lua nil" for both spellings.
+  return type == sol::type::none ? sol::type::nil : type;
+}
+
+} // namespace
+
+TEST_CASE("git job registry stores, completes, drops and clears") {
+  sol::state lua;
+  lua.open_libraries(sol::lib::base, sol::lib::table);
+  otter::script::Git_jobs jobs;
+
+  lua.safe_script("function collect(r) LAST = r.code end");
+  jobs.add(1, lua["collect"]);
+  CHECK(jobs.has(1));
+  sol::table args = lua.create_table();
+  args["code"] = 7;
+  jobs.complete(1, args);
+  CHECK_FALSE(jobs.has(1));
+  CHECK(lua["LAST"].get<int>() == 7);
+
+  // drop: no invoke; complete of a dropped id is a no-op.
+  lua.safe_script("DROPPED = false");
+  lua.safe_script("function dropped(r) DROPPED = true end");
+  jobs.add(2, lua["dropped"]);
+  jobs.drop(2);
+  jobs.complete(2, args);
+  CHECK_FALSE(lua["DROPPED"].get<bool>());
+
+  // A throwing callback is dropped and the next one still runs.
+  lua.safe_script("function boom(r) error('boom') end");
+  lua.safe_script("function fine(r) FINE = true end");
+  jobs.add(3, lua["boom"]);
+  jobs.add(4, lua["fine"]);
+  jobs.complete(3, args);
+  jobs.complete(4, args);
+  CHECK(lua["FINE"].get<bool>());
+
+  jobs.add(5, lua["collect"]);
+  jobs.clear();
+  CHECK_FALSE(jobs.has(5));
+}
+
+TEST_CASE("git context substitution covers the six tokens") {
+  using otter::script::Git_context;
+  using otter::script::substitute_git_context;
+  Git_context context;
+  context.file = "/work/a b.txt";
+  context.line = "12";
+  context.branch = "main";
+  context.commit = "abc123";
+  context.repo_root = "/work";
+  context.worktree_path = "/work/sub";
+  CHECK(substitute_git_context(
+            "{{file}}|{{line}}|{{branch}}|{{commit}}|{{repo_root}}|"
+            "{{worktree_path}}",
+            context) ==
+        "/work/a b.txt|12|main|abc123|/work|/work/sub");
+  // Repeats substitute every occurrence; unknown tokens stay verbatim.
+  CHECK(substitute_git_context("{{branch}} {{branch}} {{nope}}", context) ==
+        "main main {{nope}}");
+  // Empty values become empty strings (no placeholder residue).
+  Git_context empty;
+  CHECK(substitute_git_context("[{{file}}][{{line}}]", empty) == "[][]");
+  // An unterminated opener is text.
+  CHECK(substitute_git_context("x {{file", context) == "x {{file");
+}
+
+TEST_CASE("git seam: status returns the documented snapshot") {
+  const auto root = make_git_repo("otter_script_git_status");
+  force_branch_main(root);
+  git_write(root / "alpha.txt", "one\n");
+  git_write(root / "beta.txt", "two\n");
+  git_write(root / "old.txt", "three\n");
+  commit_all(root, "init");
+  const std::string oid = git_head_oid(root);
+
+  // One row per state: " M" (worktree), "M " (index), "A " (index) and a
+  // staged rename ("R " with the old path in orig_path).
+  git_write(root / "alpha.txt", "one changed\n");
+  git_write(root / "beta.txt", "two changed\n");
+  REQUIRE(otter::git::run(root, {"add", "beta.txt"}, otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "added.txt", "new\n");
+  REQUIRE(
+      otter::git::run(root, {"add", "added.txt"}, otter::git::k_local_timeout)
+          .ok());
+  REQUIRE(otter::git::run(root, {"mv", "old.txt", "new.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+
+  {
+    const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                                root.string().c_str());
+    otter::app::App app;
+    REQUIRE(app.script() != nullptr);
+    sol::state_view view(app.script()->lua_state()->raw());
+    // Cold: nothing is installed before a service pump.
+    view.safe_script("COLD = otter.git.status()");
+    CHECK(lua_type(view, "COLD") == sol::type::nil);
+
+    pump_service_until(
+        app, [&] { return app.git_cache()->get().has_value(); });
+    view.safe_script("SNAPSHOT = otter.git.status()");
+    REQUIRE(lua_type(view, "SNAPSHOT") == sol::type::table);
+    const sol::table snapshot = view["SNAPSHOT"];
+    const sol::table branch = snapshot["branch"];
+    CHECK(branch["head"].get<std::string>() == "main");
+    CHECK_FALSE(branch["detached"].get<bool>());
+    CHECK(branch["oid"].get<std::string>() == oid);
+    CHECK(branch["upstream"].get<std::string>().empty());
+    CHECK_FALSE(branch["merging"].get<bool>());
+    CHECK_FALSE(branch["rebasing"].get<bool>());
+    CHECK_FALSE(branch["cherry_picking"].get<bool>());
+    // No model field / REVERT_HEAD wiring yet: the key stays truthful (D8).
+    CHECK_FALSE(branch["reverting"].get<bool>());
+
+    const sol::table files = snapshot["files"];
+    std::map<std::string, sol::table> rows;
+    for (std::size_t i = 1; i <= files.size(); ++i) {
+      const sol::table row = files[i];
+      rows.emplace(row["path"].get<std::string>(), row);
+    }
+    REQUIRE(rows.contains("alpha.txt"));
+    CHECK(rows["alpha.txt"]["index"].get<std::string>() == " ");
+    CHECK(rows["alpha.txt"]["worktree"].get<std::string>() == "M");
+    CHECK_FALSE(rows["alpha.txt"]["unmerged"].get<bool>());
+    CHECK(rows["beta.txt"]["index"].get<std::string>() == "M");
+    CHECK(rows["beta.txt"]["worktree"].get<std::string>() == " ");
+    CHECK(rows["added.txt"]["index"].get<std::string>() == "A");
+    CHECK(rows["added.txt"]["worktree"].get<std::string>() == " ");
+    REQUIRE(rows.contains("new.txt"));
+    CHECK(rows["new.txt"]["index"].get<std::string>() == "R");
+    CHECK(rows["new.txt"]["worktree"].get<std::string>() == " ");
+    CHECK(rows["new.txt"]["orig_path"].get<std::string>() == "old.txt");
+  }
+
+  // Outside a repository the kernel installs nothing: status() is nil.
+  {
+    const std::string dir = otter::test::fresh_temp_dir("otter_script_git_none");
+    std::filesystem::create_directories(dir);
+    const otter::test::Scoped_env_var workspace("OTTER_ROOT", dir.c_str());
+    otter::app::App app;
+    REQUIRE(app.script() != nullptr);
+    pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script("NONE = otter.git.status()");
+    CHECK(lua_type(view, "NONE") == sol::type::nil);
+  }
+}
+
+TEST_CASE("git seam: run_async completes only on the service pump") {
+  const auto root = make_git_repo("otter_script_git_run");
+  force_branch_main(root);
+  git_write(root / "a.txt", "a\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    JOB1 = otter.git.run_async({"rev-parse", "--is-inside-work-tree"},
+                               function(r) R1 = r end)
+  )lua");
+  const long long first = lua_integer(view, "JOB1");
+  CHECK(first > 0);
+  // The callback never runs inside the registering call.
+  CHECK(lua_type(view, "R1") == sol::type::nil);
+
+  pump_service_until(app, [&] { return lua_type(view, "R1") == sol::type::table; });
+  const sol::table r1 = view["R1"];
+  CHECK(r1["code"].get<int>() == 0);
+  CHECK(r1["out"].get<std::string>().find("true") != std::string::npos);
+  CHECK_FALSE(r1["cancelled"].get<bool>());
+  CHECK_FALSE(r1["timed_out"].get<bool>());
+
+  view.safe_script(R"lua(
+    JOB2 = otter.git.run_async({"rev-parse", "HEAD"},
+                               function(r) R2 = r end)
+  )lua");
+  CHECK(lua_integer(view, "JOB2") > first);
+  pump_service_until(app, [&] { return lua_type(view, "R2") == sol::type::table; });
+  CHECK(view["R2"]["code"].get<int>() == 0);
+}
+
+TEST_CASE("git seam: malformed requests return zero and drop the callback") {
+  const auto root = make_git_repo("otter_script_git_bad");
+  force_branch_main(root);
+  git_write(root / "a.txt", "a\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    EMPTY_ID = otter.git.run_async({}, function(r) EMPTY_RAN = true end)
+    EMPTY_LINE = otter.git.run_shell_async("", function(r) LINE_RAN = true end)
+    NUL_ARG = otter.git.run_async({"rev-parse", "a\0b"},
+                                  function(r) NUL_RAN = true end)
+  )lua");
+  CHECK(lua_integer(view, "EMPTY_ID") == 0);
+  CHECK(lua_integer(view, "EMPTY_LINE") == 0);
+  CHECK(lua_integer(view, "NUL_ARG") == 0);
+
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK(lua_type(view, "EMPTY_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "LINE_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "NUL_RAN") == sol::type::nil);
+}
+
+TEST_CASE("git seam: run_shell_async runs the shell and substitutes tokens") {
+  const auto root = make_git_repo("otter_script_git_shell");
+  force_branch_main(root);
+  git_write(root / "a.txt", "a\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    SHELL_ID = otter.git.run_shell_async("git --version",
+                                         function(r) SHELL_RESULT = r end)
+  )lua");
+  CHECK(lua_integer(view, "SHELL_ID") > 0);
+  pump_service_until(
+      app, [&] { return lua_type(view, "SHELL_RESULT") == sol::type::table; });
+  const sol::table result = view["SHELL_RESULT"];
+  CHECK(result["code"].get<int>() == 0);
+  CHECK(result["out"].get<std::string>().find("git version") !=
+        std::string::npos);
+
+#ifndef _WIN32
+  // Substitution: branch and repo root reach the shell verbatim (values are
+  // not pre-quoted; this line quotes them itself).
+  const std::string canonical =
+      std::filesystem::weakly_canonical(root).string();
+  view.safe_script(R"lua(
+    SUBST_ID = otter.git.run_shell_async(
+      "printf '%s|%s' '{{branch}}' '{{repo_root}}'",
+      function(r) SUBST_RESULT = r end)
+  )lua");
+  pump_service_until(app, [&] {
+    return lua_type(view, "SUBST_RESULT") == sol::type::table;
+  });
+  const sol::table substituted = view["SUBST_RESULT"];
+  CHECK(substituted["code"].get<int>() == 0);
+  CHECK(substituted["out"].get<std::string>() == "main|" + canonical);
+#endif
+}
+
+TEST_CASE("git seam: cancel drops the callback without killing the shell") {
+  const auto root = make_git_repo("otter_script_git_cancel");
+  force_branch_main(root);
+  git_write(root / "a.txt", "a\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    CANCEL_RAN = false
+    CANCEL_ID = otter.git.run_shell_async("git cat-file --batch",
+                                          function(r) CANCEL_RAN = true end)
+    CANCEL_OK = otter.git.cancel(CANCEL_ID)
+  )lua");
+  const long long id = lua_integer(view, "CANCEL_ID");
+  REQUIRE(id > 0);
+  CHECK(view["CANCEL_OK"].get<bool>());
+  CHECK_FALSE(app.script()->git_jobs()->has(static_cast<std::uint64_t>(id)));
+
+  // The service seam erases the App entry; the callback never runs. The
+  // blocked shell dies with ~App (Client::shutdown), so the case ends.
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK_FALSE(view["CANCEL_RAN"].get<bool>());
+}
+
+TEST_CASE("git seam: a throwing callback does not poison the next job") {
+  const auto root = make_git_repo("otter_script_git_throw");
+  force_branch_main(root);
+  git_write(root / "a.txt", "a\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    FIRST_RAN = false
+    SECOND_RAN = false
+    otter.git.run_async({"rev-parse", "HEAD"}, function(r)
+      FIRST_RAN = true
+      error("boom")
+    end)
+    otter.git.run_async({"rev-parse", "HEAD"},
+                        function(r) SECOND_RAN = true end)
+  )lua");
+  pump_service_until(app, [&] { return view["SECOND_RAN"].get<bool>(); });
+  CHECK(view["FIRST_RAN"].get<bool>());
+  view.safe_script("AFTER = 1 + 1");
+  CHECK(view["AFTER"].get<int>() == 2);
+}
+
+TEST_CASE("git seam: reload drops pending callbacks") {
+  const auto root = make_git_repo("otter_script_git_reload");
+  force_branch_main(root);
+  git_write(root / "a.txt", "a\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  std::uint64_t id = 0;
+  {
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script(R"lua(
+      RELOAD_RAN = false
+      RELOAD_ID = otter.git.run_shell_async("git cat-file --batch",
+                                            function(r) RELOAD_RAN = true end)
+    )lua");
+    id = static_cast<std::uint64_t>(lua_integer(view, "RELOAD_ID"));
+    REQUIRE(id > 0);
+  }
+  app.script()->reload();
+  CHECK_FALSE(app.script()->git_jobs()->has(id));
+
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+}
+
+TEST_CASE("git seam: repo and status hooks fire once per root") {
+  const std::string nonrepo = otter::test::fresh_temp_dir("otter_script_git_hooks_none");
+  std::filesystem::create_directories(nonrepo);
+  const auto repo_a = make_git_repo("otter_script_git_hooks_a");
+  force_branch_main(repo_a);
+  git_write(repo_a / "a.txt", "a\n");
+  commit_all(repo_a, "init");
+  const auto repo_b = make_git_repo("otter_script_git_hooks_b");
+  force_branch_main(repo_b);
+  git_write(repo_b / "b.txt", "b\n");
+  commit_all(repo_b, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT", nonrepo.c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    REPO_COUNT = 0
+    STATUS_COUNT = 0
+    otter.event.on("on_git_repo", function() REPO_COUNT = REPO_COUNT + 1 end)
+    otter.event.on("on_git_status", function(s)
+      STATUS_COUNT = STATUS_COUNT + 1
+      LAST_STATUS = s
+    end)
+  )lua");
+
+  pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+  CHECK(lua_integer(view, "REPO_COUNT") == 0);
+
+  REQUIRE(app.set_workspace(repo_a));
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo_a) && lua_integer(view, "REPO_COUNT") >= 1;
+  });
+  CHECK(lua_integer(view, "REPO_COUNT") == 1);
+  pump_service_until(app, [&] { return lua_integer(view, "STATUS_COUNT") >= 1; });
+  {
+    const sol::table last = view["LAST_STATUS"];
+    CHECK(last["branch"]["head"].get<std::string>() == "main");
+    CHECK(last["files"].get_type() == sol::type::table);
+  }
+  // mark_dirty forces one refetch: the hook fires again with the new table.
+  const long long status_before = lua_integer(view, "STATUS_COUNT");
+  app.git_cache()->mark_dirty();
+  pump_service_until(
+      app, [&] { return lua_integer(view, "STATUS_COUNT") > status_before; });
+
+  // Re-discovering the SAME root installs again but is not a repo change.
+  const std::uint64_t installs = app.git_install_count();
+  app.git_client()->discover(repo_a);
+  pump_service_until(app,
+                     [&] { return app.git_install_count() > installs; });
+  CHECK(lua_integer(view, "REPO_COUNT") == 1);
+
+  REQUIRE(app.set_workspace(repo_b));
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo_b) && lua_integer(view, "REPO_COUNT") >= 2;
+  });
+  CHECK(lua_integer(view, "REPO_COUNT") == 2);
+}
+
+TEST_CASE("git seam: OTTER_NO_GIT degrades to nil and 0 but binds") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const std::string dir = otter::test::fresh_temp_dir("otter_script_git_nogit");
+  std::filesystem::create_directories(dir);
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT", dir.c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  CHECK(app.git_client() == nullptr);
+  CHECK(app.git_cache() == nullptr);
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    NOGIT_STATUS = otter.git.status()
+    NOGIT_ID = otter.git.run_async({"status"}, function(r) end)
+    NOGIT_SHELL = otter.git.run_shell_async("echo x", function(r) end)
+    NOGIT_CANCEL = otter.git.cancel(1)
+    NOGIT_TABLE = type(otter.git)
+  )lua");
+  CHECK(lua_type(view, "NOGIT_STATUS") == sol::type::nil);
+  CHECK(lua_integer(view, "NOGIT_ID") == 0);
+  CHECK(lua_integer(view, "NOGIT_SHELL") == 0);
+  CHECK_FALSE(view["NOGIT_CANCEL"].get<bool>());
+  CHECK(view["NOGIT_TABLE"].get<std::string>() == "table");
 }

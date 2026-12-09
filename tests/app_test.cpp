@@ -58,6 +58,7 @@
 
 using otter::app::App;
 using otter::sdl::Key;
+using otter::test::Scoped_env_var;
 using otter::test::push_alt;
 using otter::test::push_alt_x;
 using otter::test::push_forget;
@@ -9442,37 +9443,6 @@ TEST_CASE("rollback restores the snapshot's kind when a script re-creates "
   // The re-assert laid the snapshot tree back out: notes is placed again.
   CHECK_FALSE(notes->rect().empty());
 }
-
-// RAII for the reload tests' config-env windows: each guard sets one
-// variable in the ctor (nullptr unsets) and restores the PREVIOUS state in
-// the dtor, so a throwing reload() — or a failed REQUIRE, which unwinds —
-// cannot leak the override, or OTTER_NO_CONFIG's absence, into the rest of
-// the suite (the later cases need the headless escapes in force).
-struct Scoped_env_var {
-  Scoped_env_var(const char *name, const char *value) : name_(name) {
-    if (const char *prev = std::getenv(name)) {
-      had_value_ = true;
-      previous_ = prev;
-    }
-    if (value != nullptr)
-      otter::test::set_env_var(name, value);
-    else
-      otter::test::unset_env_var(name);
-  }
-  ~Scoped_env_var() {
-    if (had_value_)
-      otter::test::set_env_var(name_, previous_.c_str());
-    else
-      otter::test::unset_env_var(name_);
-  }
-  Scoped_env_var(const Scoped_env_var &) = delete;
-  Scoped_env_var &operator=(const Scoped_env_var &) = delete;
-
-private:
-  const char *name_;
-  bool had_value_ = false;
-  std::string previous_;
-};
 
 TEST_CASE("reload sweeps the layout back to the baseline, then config "
           "files re-apply") {

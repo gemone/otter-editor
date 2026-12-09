@@ -5,11 +5,15 @@
 #include "script/api_bindings.h"
 #include "script/binding_support.h"
 #include "script/doc_usertype.h"
+#include "script/git_bindings.h"
+#include "script/git_jobs.h"
 #include "script/language_bindings.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
 #include "script/rollback.h"
 #include "ui/file_tree_view.h"
+
+#include "git/status.h"
 
 #include "log/log.h"
 
@@ -51,6 +55,37 @@ std::string ScriptEngine::string_answer_or_empty(const Slot_result &hit) {
   return hit.value.get<std::string>(0);
 }
 
+void ScriptEngine::complete_git_job(std::uint64_t id, Git_job_result result) {
+  // An unknown id is the reload/cancel/late-completion path: the callback
+  // died with its generation, so there is nothing to invoke. A disabled
+  // engine (memory circuit breaker) must not run Lua either.
+  if (lua_ == nullptr || memory_.disabled() || git_jobs_ == nullptr ||
+      !git_jobs_->has(id))
+    return;
+  sol::state_view lua(lua_->sol());
+  sol::table args = lua.create_table();
+  args["code"] = result.code;
+  args["out"] = std::move(result.out);
+  args["err"] = std::move(result.err);
+  args["timed_out"] = result.timed_out;
+  args["cancelled"] = result.cancelled;
+  git_jobs_->complete(id, args);
+}
+
+void ScriptEngine::emit_git_status(const git::Repo_status &status) {
+  // No subscriber and the build is pure overhead on the install cadence;
+  // a disabled engine must not run Lua (memory circuit breaker).
+  if (lua_ == nullptr || memory_.disabled() ||
+      !hooks_.has("on_git_status"))
+    return;
+  // The table is built BEFORE any callback runs (one shape source with
+  // otter.git.status(), D5): a callback that rebinds the cache can never
+  // dangle the model reference the table was copied from.
+  sol::state_view lua(lua_->sol());
+  sol::table table = git_status_table(lua, status);
+  emit_hook("on_git_status", std::span<const std::string>{}, table);
+}
+
 bool ScriptEngine::build_state() {
   auto state = std::make_unique<LuaState>();
   // The guard registers with the state before any script can run.
@@ -85,6 +120,10 @@ bool ScriptEngine::initialize() {
   // reachable from the very first bind pass).
   if (grammar_loader_ == nullptr)
     grammar_loader_ = std::make_unique<Grammar_loader>(*this);
+  // The otter.git callback registry holds sol handles, so it exists before
+  // the first bind pass; reload() keeps it and clears it in place.
+  if (git_jobs_ == nullptr)
+    git_jobs_ = std::make_unique<Git_jobs>();
   if (lua_ != nullptr)
     return true;
   // The C++-only baseline, captured before the first Lua ran (the App's
@@ -530,6 +569,10 @@ void ScriptEngine::reload() {
   // registry — touching a closed state corrupts the heap). The
   // registries refill from the baseline below.
   hooks_.clear();
+  // Pending otter.git callbacks are handles of the dying state too: drop
+  // them before the state closes (the completions become unknown ids).
+  if (git_jobs_ != nullptr)
+    git_jobs_->clear();
   slots_.clear();
   // Bump BEFORE clearing: every ref the dying generation handed to the App
   // then reads stale_generation (the App's cards are pruned below, inside

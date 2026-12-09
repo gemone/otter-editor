@@ -103,6 +103,8 @@ class Terminal_view;
 namespace otter::git {
 class Client;
 class State_cache;
+struct Branch_status;
+struct Git_slot;
 } // namespace otter::git
 
 namespace otter::platform {
@@ -447,6 +449,25 @@ public:
   // Completed discoveries observed by the service seam (test seam: settles
   // the "did the constructor path reach install" question without sleeps).
   std::uint64_t git_install_count() const { return git_install_count_; }
+
+  // -- otter.git transport (G-K9) -----------------------------------------
+  // The App owns the pending-job table (plain slot/generation/cancel state,
+  // no sol); the binder registers the Lua callback with the engine and
+  // calls these. Completions dispatch from service_git_jobs() on the main
+  // thread. Each runner returns false when the job was refused (no kernel,
+  // no bound repository, shutting down, or a null slot).
+  bool git_run_argv(std::uint64_t job_id, std::vector<std::string> args);
+  bool git_run_shell(std::uint64_t job_id, std::string command_line);
+  // Marks the entry cancel-requested (its callback already left the engine
+  // registry); true iff the job was pending. The process is not killed.
+  bool git_cancel_job(std::uint64_t job_id);
+  // Main-thread frame seam: settles finished jobs into engine callbacks.
+  void service_git_jobs();
+  // The active caret's 1-based line (the {{line}} custom-command token).
+  std::size_t current_cursor_line() const;
+  // Fills the §七 operation flags from the per-worktree git dir (a display
+  // hint; the probe can race a concurrent git write).
+  void git_fill_operation_flags(git::Branch_status &branch) const;
 
   // -- git status presentation (phase 18, V1b) -----------------------------
   // The status bar's branch label and the tree's mark table, both derived
@@ -1782,6 +1803,16 @@ private:
   // The cache generation the derived display was built from: a bump (bind or
   // invalidate) marks the display stale even when no install follows.
   std::uint64_t git_display_generation_ = 0;
+  // Pending otter.git jobs (G-K9): the worker's slot, the cache generation
+  // the job was submitted under (a workspace move cancels it), and the
+  // explicit-cancel latch (erased without a callback). Plain state: no sol
+  // type reaches the App; service_git_jobs() drains it on the main thread.
+  struct Git_pending_job {
+    std::shared_ptr<git::Git_slot> slot;
+    std::uint64_t generation = 0;
+    bool cancel_requested = false;
+  };
+  std::map<std::uint64_t, Git_pending_job> git_pending_;
 
   std::map<std::string, detail::Pending_watch_event> pending_watch_;
 

@@ -3646,6 +3646,7 @@ struct Git_snapshot {
   std::string out;
   std::string err;
   int exit_code = -1;
+  bool timed_out = false;
 };
 
 Git_snapshot settle_git(const std::shared_ptr<Git_slot> &slot) {
@@ -3659,6 +3660,7 @@ Git_snapshot settle_git(const std::shared_ptr<Git_slot> &slot) {
   snapshot.out = slot->out;
   snapshot.err = slot->err;
   snapshot.exit_code = slot->exit_code;
+  snapshot.timed_out = slot->timed_out;
   return snapshot;
 }
 
@@ -5001,4 +5003,107 @@ TEST_CASE("worktree K12 a new-branch add creates and checks it out") {
 
   remove_worktree_force(root, linked);
   remove_worktree_force(root, linked_base);
+}
+
+// ---------------------------------------------------------------------------
+// raw transport (G-K9)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("raw R1 runs the argv untouched and keeps stdout intact") {
+  const auto root = make_repo("otter_git_raw_ok");
+  otter::git::Client client;
+  const otter::git::Git_request request = client.request_raw(
+      root, {"rev-parse", "--is-inside-work-tree"});
+  CHECK(request.id > 0);
+  REQUIRE(request.slot != nullptr);
+  const Git_snapshot snapshot = settle_git(request.slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK(snapshot.exit_code == 0);
+  CHECK(snapshot.out == "true\n");
+}
+
+TEST_CASE("raw R2 rejects an empty argv and embedded NULs without spawning") {
+  const auto root = make_repo("otter_git_raw_invalid");
+  otter::git::Client client;
+
+  const otter::git::Git_request empty = client.request_raw(root, {});
+  CHECK(empty.id == 0);
+  REQUIRE(empty.slot != nullptr);
+  const Git_snapshot empty_snapshot = settle_git(empty.slot);
+  CHECK(empty_snapshot.failed);
+  CHECK(empty_snapshot.error == "empty argv");
+
+  const std::string with_nul("sta\0tus", 6);
+  const otter::git::Git_request nul =
+      client.request_raw(root, {"status", with_nul});
+  CHECK(nul.id == 0);
+  const Git_snapshot nul_snapshot = settle_git(nul.slot);
+  CHECK(nul_snapshot.failed);
+  CHECK(nul_snapshot.error == "argument contains a null byte");
+
+  const otter::git::Git_request no_line = client.request_shell(root, "");
+  CHECK(no_line.id == 0);
+  const Git_snapshot no_line_snapshot = settle_git(no_line.slot);
+  CHECK(no_line_snapshot.failed);
+  CHECK(no_line_snapshot.error == "empty command line");
+
+  const std::string nul_line("echo a\0b", 8);
+  const otter::git::Git_request line_nul =
+      client.request_shell(root, nul_line);
+  CHECK(line_nul.id == 0);
+  const Git_snapshot line_nul_snapshot = settle_git(line_nul.slot);
+  CHECK(line_nul_snapshot.failed);
+  CHECK(line_nul_snapshot.error == "command line contains a null byte");
+}
+
+TEST_CASE("raw R3 the shell captures flushed stdout") {
+  const auto root = make_repo("otter_git_raw_shell");
+  otter::git::Client client;
+  const otter::git::Git_request request =
+      client.request_shell(root, "echo otter-raw-shell");
+  CHECK(request.id > 0);
+  REQUIRE(request.slot != nullptr);
+  const Git_snapshot snapshot = settle_git(request.slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 0);
+  CHECK(snapshot.out.find("otter-raw-shell") != std::string::npos);
+}
+
+TEST_CASE("raw R4 a short timeout settles the shell timed_out") {
+  const auto root = make_repo("otter_git_raw_timeout");
+  otter::git::Client client;
+  // cat-file --batch blocks on stdin (never half-closed by the runner): only
+  // the deadline can end it, on both the POSIX shell and cmd.exe.
+  const otter::git::Git_request request = client.request_shell(
+      root, "git cat-file --batch", std::chrono::milliseconds(10));
+  REQUIRE(request.slot != nullptr);
+  const Git_snapshot snapshot = settle_git(request.slot);
+  CHECK(snapshot.timed_out);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK(snapshot.failed);
+  CHECK(snapshot.error == "git command timed out");
+}
+
+TEST_CASE("raw R5 shutdown while a shell runs settles cancelled") {
+  const auto root = make_repo("otter_git_raw_shutdown");
+  otter::git::Client client;
+  // The marker makes "the child is running" deterministic: once the file
+  // exists, the shell has reached the blocking command. Both /bin/sh and
+  // cmd.exe parse the redirection and `&&`.
+  const otter::git::Git_request request =
+      client.request_shell(root, "echo started>raw-marker && git cat-file --batch");
+  REQUIRE(request.slot != nullptr);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!std::filesystem::exists(root / "raw-marker")) {
+    REQUIRE_MESSAGE(std::chrono::steady_clock::now() < deadline,
+                    "the shell never reached the blocking command");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  client.shutdown();
+  const Git_snapshot snapshot = settle_git(request.slot);
+  CHECK(snapshot.cancelled);
+  CHECK_FALSE(snapshot.timed_out);
 }

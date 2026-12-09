@@ -72,6 +72,10 @@ bool App::git_apply_repo() {
   git_cache_->bind(root);
   git_display_stale_ = true;
   git_sync_watches();
+  // A NEW non-null root is the lazy plugin trigger (G-L1's on = list): the
+  // same-root re-apply above returns early, so the hook fires once per root.
+  if (root)
+    emit_script_hook(*this, "on_git_repo");
   return true;
 }
 
@@ -105,25 +109,18 @@ bool App::git_update_display() {
     std::filesystem::path git_dir;
     if (git_client_ && git_client_->repo())
       git_dir = git_client_->repo()->git_dir;
-    std::error_code ec;
     // The porcelain headers never carry an in-progress operation; the git
-    // dir's own files do.
-    const bool merging =
-        !git_dir.empty() &&
-        std::filesystem::exists(git_dir / "MERGE_HEAD", ec);
-    ec.clear();
-    const bool rebasing =
-        !git_dir.empty() &&
-        (std::filesystem::exists(git_dir / "rebase-merge", ec) ||
-         std::filesystem::exists(git_dir / "rebase-apply", ec));
+    // dir's own files do (one probe shared with otter.git.status()).
+    git::Branch_status branch = status->branch;
+    git_fill_operation_flags(branch);
     // A linked worktree's git dir lives under the main repository's
     // .git/worktrees/<name>; the label names it, the main worktree stays bare.
     std::string worktree_name;
     const std::filesystem::path common = git_common_dir();
     if (!git_dir.empty() && !common.empty() && common != git_dir)
       worktree_name = path_string(git_dir.filename()).value_or("");
-    label = git::format_branch_label(status->branch, worktree_name, merging,
-                                     rebasing);
+    label = git::format_branch_label(branch, worktree_name, branch.merging,
+                                     branch.rebasing);
     // The tree root may differ from the workspace (otter.filetree.set_root):
     // the marks are keyed in the tree's spelling so the rows hit directly.
     if (git_cache_->root() && !file_tree_.root().empty())
@@ -249,6 +246,124 @@ void App::git_clear_watches() {
     for (const std::string &key : git_watched_)
       watcher_->unwatch(key);
   git_watched_.clear();
+}
+
+bool App::git_run_argv(std::uint64_t job_id, std::vector<std::string> args) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  const git::Git_request request =
+      git_client_->request_raw(*git_cache_->root(), std::move(args));
+  if (request.slot == nullptr || request.id == 0)
+    return false; // refused synchronously (bad argv) or shutting down
+  git_pending_[job_id] =
+      Git_pending_job{std::move(request.slot), git_cache_->generation(), false};
+  return true;
+}
+
+bool App::git_run_shell(std::uint64_t job_id, std::string command_line) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  const git::Git_request request =
+      git_client_->request_shell(*git_cache_->root(), std::move(command_line));
+  if (request.slot == nullptr || request.id == 0)
+    return false; // refused synchronously (bad argv) or shutting down
+  git_pending_[job_id] =
+      Git_pending_job{std::move(request.slot), git_cache_->generation(), false};
+  return true;
+}
+
+bool App::git_cancel_job(std::uint64_t job_id) {
+  const auto it = git_pending_.find(job_id);
+  if (it == git_pending_.end())
+    return false;
+  it->second.cancel_requested = true;
+  return true;
+}
+
+void App::service_git_jobs() {
+  if (git_pending_.empty())
+    return;
+  // TWO phases (collect, erase, then dispatch): a callback may safely call
+  // run_async/cancel, which mutate the table again.
+  struct Finished_job {
+    std::uint64_t id = 0;
+    script::Git_job_result result;
+  };
+  std::vector<Finished_job> finished;
+  for (auto it = git_pending_.begin(); it != git_pending_.end();) {
+    Git_pending_job &pending = it->second;
+    if (pending.cancel_requested) {
+      it = git_pending_.erase(it); // explicit cancel: no callback
+      continue;
+    }
+    bool done = false;
+    bool cancelled = false;
+    bool failed = false;
+    bool timed_out = false;
+    std::string error;
+    std::string out;
+    std::string err;
+    int code = -1;
+    {
+      std::lock_guard lock(pending.slot->mutex);
+      done = pending.slot->done;
+      cancelled = pending.slot->cancelled;
+      failed = pending.slot->failed;
+      timed_out = pending.slot->timed_out;
+      error = pending.slot->error;
+      out = pending.slot->out;
+      err = pending.slot->err;
+      code = pending.slot->exit_code;
+    }
+    if (!done) {
+      ++it;
+      continue;
+    }
+    script::Git_job_result result;
+    const std::uint64_t generation = git_cache_ ? git_cache_->generation() : 0;
+    if (cancelled || generation != pending.generation) {
+      // A killed command or a workspace move: the callback learns the job
+      // was cancelled and must not touch the UI's repository state.
+      result.cancelled = true;
+    } else {
+      result.out = std::move(out);
+      result.err = std::move(err);
+      // The worker's `error` is the failure reason; git's stderr wins when
+      // it wrote one.
+      if (result.err.empty() && (failed || timed_out))
+        result.err = std::move(error);
+      result.code = code;
+      result.timed_out = timed_out;
+    }
+    finished.push_back(Finished_job{it->first, std::move(result)});
+    it = git_pending_.erase(it);
+  }
+  if (script_ != nullptr)
+    for (Finished_job &job : finished)
+      script_->complete_git_job(job.id, std::move(job.result));
+}
+
+std::size_t App::current_cursor_line() const {
+  return tab().editor.cursor().line(tab().doc) + 1;
+}
+
+void App::git_fill_operation_flags(git::Branch_status &branch) const {
+  branch.merging = false;
+  branch.rebasing = false;
+  branch.cherry_picking = false;
+  if (!git_client_ || !git_client_->repo())
+    return;
+  const std::filesystem::path &git_dir = git_client_->repo()->git_dir;
+  std::error_code ec;
+  branch.merging = std::filesystem::exists(git_dir / "MERGE_HEAD", ec);
+  ec.clear();
+  branch.rebasing = std::filesystem::exists(git_dir / "rebase-merge", ec) ||
+                    std::filesystem::exists(git_dir / "rebase-apply", ec);
+  ec.clear();
+  branch.cherry_picking =
+      std::filesystem::exists(git_dir / "CHERRY_PICK_HEAD", ec);
 }
 
 } // namespace otter::app

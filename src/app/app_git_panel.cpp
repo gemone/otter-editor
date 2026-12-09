@@ -1,10 +1,12 @@
-// The git panel (phase 18, V2a/V2b-1): the lazily created singleton, its
-// layout docking, the tab strip (Status/Branches/Remotes) and each tab's
-// material. The view is dumb presentation; this module derives the Status
-// rows from the State_cache snapshot on installs, drains the typed Branches
-// and Remotes reads on the service tick, and routes row activation by tab
-// (Status opens the diff split, Branches runs the plugin's checkout, Remotes
-// is read-only).
+// The git panel (phase 18, V2a/V2b): the lazily created singleton, its
+// layout docking, the six-tab strip (Status/Branches/Remotes/History/Stash/
+// Worktrees) and each tab's material. The view is dumb presentation; this
+// module derives the Status rows from the State_cache snapshot on installs,
+// drains the typed Branches/Remotes/Stash/Worktree reads on the service tick,
+// drives History through Log_cache (pages plus commit details), and routes
+// row activation by tab (Status opens the diff split, Branches runs the
+// plugin's checkout, Remotes/Stash/Worktrees are read-only notices, History
+// opens a generated commit buffer).
 //
 // The panel is not part of the default startup layout: the first toggle
 // splits the editor leaf once (left docking) and every later show reuses that
@@ -15,19 +17,24 @@
 
 #include "git/cache.h"
 #include "git/client.h"
+#include "git/log_cache.h"
 #include "git/presentation.h"
 #include "git/refs.h"
+#include "git/worktrees.h"
 #include "log/log.h"
 #include "ui/git_view.h"
 #include "ui/panel.h"
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace otter::app {
@@ -37,6 +44,38 @@ namespace {
 constexpr std::size_t kStatusTab = 0;
 constexpr std::size_t kBranchesTab = 1;
 constexpr std::size_t kRemotesTab = 2;
+constexpr std::size_t kHistoryTab = 3;
+constexpr std::size_t kStashTab = 4;
+constexpr std::size_t kWorktreesTab = 5;
+
+// The porcelain letter for one changed-file state (the Commit_detail lines
+// read "<letter> <path>"). Local to the panel: the kernel's presentation
+// helper keeps its mapping private to the status rows.
+char change_letter(git::Change change) {
+  switch (change) {
+  case git::Change::none:
+    return ' ';
+  case git::Change::modified:
+    return 'M';
+  case git::Change::added:
+    return 'A';
+  case git::Change::deleted:
+    return 'D';
+  case git::Change::renamed:
+    return 'R';
+  case git::Change::copied:
+    return 'C';
+  case git::Change::type_changed:
+    return 'T';
+  case git::Change::untracked:
+    return '?';
+  case git::Change::ignored:
+    return '!';
+  case git::Change::unmerged:
+    return 'U';
+  }
+  return ' ';
+}
 
 // The branch list keeps the parser's order (it already sorts by refname) and
 // skips remote-tracking refs: this tab is the local checkout surface.
@@ -74,6 +113,59 @@ build_remote_rows(const std::vector<git::Remote_entry> &entries) {
     rows.push_back(std::move(row));
   }
   return rows;
+}
+
+// "<ref> <message> (<date>)"; an empty message keeps "<ref> (<date>)".
+std::vector<ui::Git_view::Row>
+build_stash_rows(const std::vector<git::Stash_entry> &entries) {
+  std::vector<ui::Git_view::Row> rows;
+  rows.reserve(entries.size());
+  for (const git::Stash_entry &stash : entries) {
+    ui::Git_view::Row row;
+    row.id = stash.ref;
+    row.message = stash.message;
+    row.text = stash.ref;
+    if (!stash.message.empty())
+      row.text += " " + stash.message;
+    row.text += " (" + stash.date + ")";
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+// "<branch-or-(detached)> <path>" plus " [current]"/" [dirty]"/" [locked]".
+std::vector<ui::Git_view::Row>
+build_worktree_rows(const std::vector<git::Worktree_info> &entries) {
+  std::vector<ui::Git_view::Row> rows;
+  rows.reserve(entries.size());
+  for (const git::Worktree_info &worktree : entries) {
+    ui::Git_view::Row row;
+    row.branch =
+        worktree.branch.empty() ? std::string("(detached)") : worktree.branch;
+    row.id = worktree.path.string();
+    row.current = worktree.is_current;
+    row.dirty = worktree.is_dirty;
+    row.locked = worktree.is_locked;
+    row.text = row.branch + " " + row.id;
+    if (row.current)
+      row.text += " [current]";
+    if (row.dirty)
+      row.text += " [dirty]";
+    if (row.locked)
+      row.text += " [locked]";
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+ui::Git_view::Row make_history_row(const git::Log_entry &entry) {
+  ui::Git_view::Row row;
+  row.id = entry.oid;
+  row.subject = entry.subject;
+  row.text = entry.short_oid;
+  if (!entry.subject.empty())
+    row.text += " " + entry.subject;
+  return row;
 }
 
 } // namespace
@@ -173,9 +265,16 @@ bool App::git_panel_sync() {
     git_panel_loads_.clear();
     git_panel_tabs_.branch_rows.clear();
     git_panel_tabs_.remote_rows.clear();
+    git_panel_tabs_.history_rows.clear();
+    git_panel_tabs_.stash_rows.clear();
+    git_panel_tabs_.worktree_rows.clear();
     git_panel_tabs_.branches_loaded = false;
     git_panel_tabs_.remotes_loaded = false;
-    git_panel_tabs_.status_rows.clear();
+    git_panel_tabs_.stashes_loaded = false;
+    git_panel_tabs_.worktrees_loaded = false;
+    git_panel_tabs_.history_has_more = false;
+    git_panel_tabs_.history_empty.clear();
+    git_pending_commit_oid_.reset();
     git_panel_tabs_.status_empty.clear();
     rebuild_git_panel_rows();
     git_panel_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
@@ -194,24 +293,48 @@ bool App::git_panel_sync() {
     return changed;
   git_panel_seq_ = seq;
   git_panel_events_ = events;
-  // Every install or external event invalidates both ref lists: a branch can
-  // appear or vanish with no porcelain change at all. An in-flight read of
-  // either kind settles with pre-change bytes, so latch a re-request on it —
-  // including reads of an inactive tab. The visible tab refetches now (bounded
-  // by the event cadence, never a poll of its own); a hidden panel pays
-  // nothing until the show path reloads it.
+  // Every install or external event invalidates the typed lists: a branch,
+  // stash or worktree can appear or vanish with no porcelain change at all.
+  // An in-flight read of any kind settles with pre-change bytes, so latch a
+  // re-request on it — including reads of an inactive tab. The visible tab
+  // refetches now (bounded by the event cadence, never a poll of its own); a
+  // hidden panel pays nothing until the show path reloads it.
   git_panel_tabs_.branches_loaded = false;
   git_panel_tabs_.remotes_loaded = false;
+  git_panel_tabs_.stashes_loaded = false;
+  git_panel_tabs_.worktrees_loaded = false;
   for (Git_panel_load &load : git_panel_loads_)
     load.again = true;
+  // History is driven by Log_cache: a content install (a commit, checkout,
+  // reset) retires the cached pages; details stay immutable. The invalidation
+  // itself lives in service_git_panel_history so a commit made while the panel
+  // is destroyed still retires the pages; here the visible tab only asks for
+  // the fresh first page.
+  if (content_changed && git_log_cache_ != nullptr)
+    git_panel_tabs_.history_has_more = false;
   if (content_changed)
     rebuild_git_panel_rows();
   const ui::Panel *panel = focus_manager_.find("git");
   if (panel != nullptr && panel->visible()) {
-    if (git_panel_tabs_.active == kBranchesTab)
+    switch (git_panel_tabs_.active) {
+    case kBranchesTab:
       git_panel_refetch_branches();
-    else if (git_panel_tabs_.active == kRemotesTab)
+      break;
+    case kRemotesTab:
       git_panel_refetch_remotes();
+      break;
+    case kHistoryTab:
+      git_panel_request_active_load();
+      break;
+    case kStashTab:
+      git_panel_refetch_stashes();
+      break;
+    case kWorktreesTab:
+      git_panel_refetch_worktrees();
+      break;
+    default:
+      break;
+    }
     git_panel_push_active_rows();
   }
   return true;
@@ -235,6 +358,24 @@ void App::git_panel_refetch_remotes() {
   static_cast<void>(git_panel_request_remotes());
 }
 
+void App::git_panel_refetch_stashes() {
+  for (Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::stashes) {
+      load.again = true; // settle first: the in-flight result is stale
+      return;
+    }
+  static_cast<void>(git_panel_request_stashes());
+}
+
+void App::git_panel_refetch_worktrees() {
+  for (Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::worktrees) {
+      load.again = true;
+      return;
+    }
+  static_cast<void>(git_panel_request_worktrees());
+}
+
 bool App::service_git_panel_loads() {
   if (git_panel_loads_.empty())
     return false;
@@ -244,6 +385,8 @@ bool App::service_git_panel_loads() {
   bool active_changed = false;
   bool reload_branches = false;
   bool reload_remotes = false;
+  bool reload_stashes = false;
+  bool reload_worktrees = false;
   for (auto it = git_panel_loads_.begin(); it != git_panel_loads_.end();) {
     Git_panel_load &load = *it;
     if (load.generation != generation) {
@@ -252,20 +395,22 @@ bool App::service_git_panel_loads() {
       it = git_panel_loads_.erase(it);
       continue;
     }
-    if (load.kind == Git_panel_load::Kind::branches) {
+    bool done = false;
+    bool cancelled = false;
+    bool failed = false;
+    std::string error;
+    switch (load.kind) {
+    case Git_panel_load::Kind::branches: {
       std::optional<std::vector<git::Branch_entry>> entries;
-      bool done = false;
-      bool cancelled = false;
-      bool failed = false;
-      std::string error;
       {
-        std::lock_guard lock(load.branch->mutex);
-        done = load.branch->done;
-        cancelled = load.branch->cancelled;
-        failed = load.branch->failed;
-        error = load.branch->error;
+        const auto &slot = std::get<std::shared_ptr<git::Branch_slot>>(load.slot);
+        std::lock_guard lock(slot->mutex);
+        done = slot->done;
+        cancelled = slot->cancelled;
+        failed = slot->failed;
+        error = slot->error;
         if (done)
-          entries = load.branch->entries; // copy under the worker's lock
+          entries = slot->entries; // copy under the worker's lock
       }
       if (!done) {
         ++it;
@@ -296,20 +441,19 @@ bool App::service_git_panel_loads() {
         git_panel_tabs_.branches_loaded = false;
         reload_branches = true;
       }
-    } else {
+      break;
+    }
+    case Git_panel_load::Kind::remotes: {
       std::optional<std::vector<git::Remote_entry>> entries;
-      bool done = false;
-      bool cancelled = false;
-      bool failed = false;
-      std::string error;
       {
-        std::lock_guard lock(load.remote->mutex);
-        done = load.remote->done;
-        cancelled = load.remote->cancelled;
-        failed = load.remote->failed;
-        error = load.remote->error;
+        const auto &slot = std::get<std::shared_ptr<git::Remote_slot>>(load.slot);
+        std::lock_guard lock(slot->mutex);
+        done = slot->done;
+        cancelled = slot->cancelled;
+        failed = slot->failed;
+        error = slot->error;
         if (done)
-          entries = load.remote->entries;
+          entries = slot->entries;
       }
       if (!done) {
         ++it;
@@ -336,6 +480,87 @@ bool App::service_git_panel_loads() {
         git_panel_tabs_.remotes_loaded = false;
         reload_remotes = true;
       }
+      break;
+    }
+    case Git_panel_load::Kind::stashes: {
+      std::optional<std::vector<git::Stash_entry>> entries;
+      {
+        const auto &slot = std::get<std::shared_ptr<git::Stash_slot>>(load.slot);
+        std::lock_guard lock(slot->mutex);
+        done = slot->done;
+        cancelled = slot->cancelled;
+        failed = slot->failed;
+        error = slot->error;
+        if (done)
+          entries = slot->entries;
+      }
+      if (!done) {
+        ++it;
+        continue;
+      }
+      if (cancelled) {
+        it = git_panel_loads_.erase(it);
+        continue;
+      }
+      if (failed) {
+        note_git_panel_failure("git stash read failed", error);
+        if (load.again)
+          reload_stashes = true;
+        it = git_panel_loads_.erase(it);
+        continue;
+      }
+      git_panel_tabs_.stash_rows.clear();
+      if (entries)
+        git_panel_tabs_.stash_rows = build_stash_rows(*entries);
+      git_panel_tabs_.stashes_loaded = true;
+      if (git_panel_tabs_.active == kStashTab)
+        active_changed = true;
+      if (load.again) {
+        git_panel_tabs_.stashes_loaded = false;
+        reload_stashes = true;
+      }
+      break;
+    }
+    case Git_panel_load::Kind::worktrees: {
+      std::optional<std::vector<git::Worktree_info>> entries;
+      {
+        const auto &slot =
+            std::get<std::shared_ptr<git::Worktree_slot>>(load.slot);
+        std::lock_guard lock(slot->mutex);
+        done = slot->done;
+        cancelled = slot->cancelled;
+        failed = slot->failed;
+        error = slot->error;
+        if (done)
+          entries = slot->entries;
+      }
+      if (!done) {
+        ++it;
+        continue;
+      }
+      if (cancelled) {
+        it = git_panel_loads_.erase(it);
+        continue;
+      }
+      if (failed) {
+        note_git_panel_failure("git worktree read failed", error);
+        if (load.again)
+          reload_worktrees = true;
+        it = git_panel_loads_.erase(it);
+        continue;
+      }
+      git_panel_tabs_.worktree_rows.clear();
+      if (entries)
+        git_panel_tabs_.worktree_rows = build_worktree_rows(*entries);
+      git_panel_tabs_.worktrees_loaded = true;
+      if (git_panel_tabs_.active == kWorktreesTab)
+        active_changed = true;
+      if (load.again) {
+        git_panel_tabs_.worktrees_loaded = false;
+        reload_worktrees = true;
+      }
+      break;
+    }
     }
     changed = true;
     it = git_panel_loads_.erase(it);
@@ -346,13 +571,155 @@ bool App::service_git_panel_loads() {
   // cannot spawn a new one on every event.
   const ui::Panel *panel = focus_manager_.find("git");
   const bool visible = panel != nullptr && panel->visible();
-  if (reload_branches && visible && git_panel_tabs_.active == kBranchesTab)
-    static_cast<void>(git_panel_request_branches());
-  if (reload_remotes && visible && git_panel_tabs_.active == kRemotesTab)
-    static_cast<void>(git_panel_request_remotes());
+  if (visible) {
+    if (reload_branches && git_panel_tabs_.active == kBranchesTab)
+      static_cast<void>(git_panel_request_branches());
+    if (reload_remotes && git_panel_tabs_.active == kRemotesTab)
+      static_cast<void>(git_panel_request_remotes());
+    if (reload_stashes && git_panel_tabs_.active == kStashTab)
+      static_cast<void>(git_panel_request_stashes());
+    if (reload_worktrees && git_panel_tabs_.active == kWorktreesTab)
+      static_cast<void>(git_panel_request_worktrees());
+  }
   if (active_changed)
     git_panel_push_active_rows();
   return changed;
+}
+
+bool App::service_git_panel_history() {
+  if (git_log_cache_ == nullptr)
+    return false;
+  bool changed = false;
+  // Retire the cached pages on a status content install regardless of the
+  // panel's existence: a commit made while the panel is destroyed must not
+  // leave a stale page inside the 60s TTL for the recreated panel.
+  const std::uint64_t install_seq =
+      git_cache_ != nullptr ? git_cache_->install_seq() : 0;
+  if (install_seq != git_log_cache_seq_) {
+    git_log_cache_seq_ = install_seq;
+    git_log_cache_->invalidate_all();
+    git_panel_tabs_.history_has_more = false;
+    changed = true;
+  }
+  const bool installed = git_log_cache_->poll();
+  const ui::Panel *panel = focus_manager_.find("git");
+  const bool visible = panel != nullptr && panel->visible();
+  if (installed) {
+    changed = true;
+    if (visible && git_panel_tabs_.active == kHistoryTab)
+      git_panel_push_active_rows();
+  }
+  if (git_pending_commit_oid_) {
+    if (const git::Commit_detail *detail =
+            git_log_cache_->detail(*git_pending_commit_oid_)) {
+      open_commit_detail(*detail);
+      git_pending_commit_oid_.reset();
+      changed = true;
+    } else if (!git_log_cache_->in_flight()) {
+      // The read settled without a detail: give up instead of waiting behind
+      // the cache's backoff with "Loading commit…" stuck on screen.
+      note_git_panel_failure("git show failed", *git_pending_commit_oid_);
+      git_pending_commit_oid_.reset();
+      if (status_notice_ == "Loading commit…")
+        status_notice_.clear();
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+void App::rebuild_git_panel_history_rows() {
+  auto &tabs = git_panel_tabs_;
+  const std::size_t limit = git::Log_cache::k_default_page;
+  const bool no_repo =
+      git_log_cache_ == nullptr || !git_log_cache_->root();
+  const git::Log_page *first =
+      no_repo ? nullptr : git_log_cache_->page(0, limit);
+  if (first == nullptr) {
+    // Cold, invalidated or no repository: keep the last good list (a failed
+    // or pending refresh must not blank the tab) and report why it is empty.
+    tabs.history_empty = no_repo ? "No repository" : "Loading history…";
+    return;
+  }
+  std::vector<ui::Git_view::Row> rows;
+  std::set<std::string> seen;
+  std::size_t offset = 0;
+  bool has_more = false;
+  while (true) {
+    const git::Log_page *page =
+        offset == 0 ? first : git_log_cache_->page(offset, limit);
+    if (page == nullptr)
+      break;
+    for (const git::Log_entry &entry : page->entries) {
+      // Defensive: a refreshed page overlapping an appended one must not
+      // duplicate a commit row.
+      if (seen.insert(entry.oid).second)
+        rows.push_back(make_history_row(entry));
+    }
+    has_more = page->has_more;
+    if (!page->has_more || page->entries.empty())
+      break;
+    offset += page->entries.size();
+  }
+  tabs.history_rows = std::move(rows);
+  tabs.history_has_more = has_more;
+  tabs.history_empty = tabs.history_rows.empty() ? "No commits" : "";
+}
+
+void App::git_panel_history_more() {
+  if (git_log_cache_ == nullptr || git_panel_tabs_.active != kHistoryTab)
+    return;
+  if (!git_panel_tabs_.history_has_more)
+    return;
+  static_cast<void>(git_log_cache_->ensure_page(
+      git_panel_tabs_.history_rows.size(), git::Log_cache::k_default_page));
+}
+
+void App::open_commit_detail(const git::Commit_detail &detail) {
+  // The buffer is arriving; retire the "Loading commit…" notice it carried.
+  if (status_notice_ == "Loading commit…")
+    status_notice_.clear();
+  const std::string title = detail.entry.short_oid + " (commit)";
+  if (focus_tab_named(title))
+    return; // the same commit is already open: focus it, never duplicate it
+  std::string text;
+  text += "commit " + detail.entry.oid + "\n";
+  text += "Author: " + detail.entry.author + " " + detail.entry.email + "\n\n";
+  text += detail.entry.subject + "\n\n";
+  for (const git::Changed_file &file : detail.files) {
+    text += change_letter(file.change);
+    text += ' ';
+    const bool renamed = file.change == git::Change::renamed ||
+                         file.change == git::Change::copied;
+    if (renamed && !file.orig_path.empty())
+      text += file.orig_path + " -> " + file.path;
+    else
+      text += file.path;
+    text += '\n';
+  }
+  text += '\n';
+  text += detail.patch;
+  static_cast<void>(open_buffer_text(title, std::move(text), true));
+}
+
+bool App::focus_tab_named(const std::string &name) {
+  for (const auto &tab : tabs_) {
+    if (tab->session.display_name() != name)
+      continue;
+    Editor_pane *owner = pane_for_tab(tab->id);
+    if (owner == nullptr)
+      continue;
+    if (focus_manager_.focus() != owner->container)
+      focus_manager_.set_focus(owner->id);
+    for (std::size_t i = 0; i < owner->tabs.size(); ++i) {
+      if (owner->tabs[i]->id != tab->id)
+        continue;
+      if (owner->tabs.active != i)
+        static_cast<void>(switch_tab(i));
+      return true;
+    }
+  }
+  return false;
 }
 
 void App::note_git_panel_failure(std::string_view what,
@@ -418,6 +785,31 @@ void App::git_panel_push_active_rows() {
                                      : "Loading remotes…");
     git_panel_->set_rows(git_panel_tabs_.remote_rows);
     return;
+  case kHistoryTab:
+    // Log_cache is the source: rebuild from the cached pages before painting
+    // so a revisit within the TTL shows the loaded list, not "Loading…".
+    rebuild_git_panel_history_rows();
+    git_panel_->set_empty_text(git_panel_tabs_.history_empty);
+    git_panel_->set_rows(git_panel_tabs_.history_rows);
+    return;
+  case kStashTab:
+    if (no_repo)
+      git_panel_->set_empty_text("No repository");
+    else
+      git_panel_->set_empty_text(git_panel_tabs_.stashes_loaded
+                                     ? "No stashes"
+                                     : "Loading stashes…");
+    git_panel_->set_rows(git_panel_tabs_.stash_rows);
+    return;
+  case kWorktreesTab:
+    if (no_repo)
+      git_panel_->set_empty_text("No repository");
+    else
+      git_panel_->set_empty_text(git_panel_tabs_.worktrees_loaded
+                                     ? "No worktrees"
+                                     : "Loading worktrees…");
+    git_panel_->set_rows(git_panel_tabs_.worktree_rows);
+    return;
   default:
     git_panel_->set_empty_text(git_panel_tabs_.status_empty);
     git_panel_->set_rows(git_panel_tabs_.status_rows);
@@ -436,6 +828,21 @@ void App::git_panel_request_active_load() {
   case kRemotesTab:
     if (!git_panel_tabs_.remotes_loaded)
       static_cast<void>(git_panel_request_remotes());
+    return;
+  case kHistoryTab:
+    // The TTL policy lives in Log_cache: ensure_page is a no-op while a cold
+    // or in-flight page covers the request.
+    if (git_log_cache_ != nullptr)
+      static_cast<void>(git_log_cache_->ensure_page(
+          0, git::Log_cache::k_default_page));
+    return;
+  case kStashTab:
+    if (!git_panel_tabs_.stashes_loaded)
+      static_cast<void>(git_panel_request_stashes());
+    return;
+  case kWorktreesTab:
+    if (!git_panel_tabs_.worktrees_loaded)
+      static_cast<void>(git_panel_request_worktrees());
     return;
   default:
     return;
@@ -458,7 +865,7 @@ bool App::git_panel_request_branches() {
   Git_panel_load load;
   load.kind = Git_panel_load::Kind::branches;
   load.generation = git_cache_->generation();
-  load.branch = std::move(request.slot);
+  load.slot = std::move(request.slot);
   git_panel_loads_.push_back(std::move(load));
   ++git_panel_branch_loads_;
   return true;
@@ -478,9 +885,49 @@ bool App::git_panel_request_remotes() {
   Git_panel_load load;
   load.kind = Git_panel_load::Kind::remotes;
   load.generation = git_cache_->generation();
-  load.remote = std::move(request.slot);
+  load.slot = std::move(request.slot);
   git_panel_loads_.push_back(std::move(load));
   ++git_panel_remote_loads_;
+  return true;
+}
+
+bool App::git_panel_request_stashes() {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  for (const Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::stashes)
+      return true;
+  git::Stash_request request =
+      git_client_->request_stashes(*git_cache_->root());
+  if (request.slot == nullptr || request.id == 0)
+    return false;
+  Git_panel_load load;
+  load.kind = Git_panel_load::Kind::stashes;
+  load.generation = git_cache_->generation();
+  load.slot = std::move(request.slot);
+  git_panel_loads_.push_back(std::move(load));
+  ++git_panel_stash_loads_;
+  return true;
+}
+
+bool App::git_panel_request_worktrees() {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  for (const Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::worktrees)
+      return true;
+  git::Worktree_request request =
+      git_client_->request_worktrees(*git_cache_->root());
+  if (request.slot == nullptr || request.id == 0)
+    return false;
+  Git_panel_load load;
+  load.kind = Git_panel_load::Kind::worktrees;
+  load.generation = git_cache_->generation();
+  load.slot = std::move(request.slot);
+  git_panel_loads_.push_back(std::move(load));
+  ++git_panel_worktree_loads_;
   return true;
 }
 
@@ -516,11 +963,11 @@ void App::rebuild_git_panel_rows() {
     git_panel_push_active_rows();
 }
 
-void App::git_panel_activate(const std::string &path) {
+void App::git_panel_activate(const ui::Git_view::Row &row) {
   if (git_panel_ == nullptr)
     return;
   // The row's meaning comes from the tab, not the callback payload: the ref
-  // lists carry no path.
+  // lists carry no path and the data tabs carry their identity in `id`.
   if (git_panel_tabs_.active == kBranchesTab) {
     // A single click only selects the row; the keyboard (Enter) and the
     // double click run the checkout (docs/phase18-git.md: click views,
@@ -542,6 +989,40 @@ void App::git_panel_activate(const std::string &path) {
     status_notice_ = "Remotes are read-only here";
     return;
   }
+  if (git_panel_tabs_.active == kHistoryTab) {
+    const std::string &oid = row.id;
+    if (oid.empty() || git_log_cache_ == nullptr)
+      return;
+    // A cached detail is immutable: open it at once. Otherwise ask and keep
+    // the oid; the service tick opens the buffer when the read installs.
+    if (const git::Commit_detail *detail = git_log_cache_->detail(oid)) {
+      open_commit_detail(*detail);
+      return;
+    }
+    const bool submitted = git_log_cache_->ensure_detail(oid);
+    if (!submitted && !git_log_cache_->in_flight()) {
+      // The cache declined (no repository, or a backoff from a recent
+      // failure): no read is coming, so do not park a "Loading commit…".
+      status_notice_ = "Commit detail unavailable";
+      return;
+    }
+    if (!git_pending_commit_oid_ || *git_pending_commit_oid_ != oid) {
+      git_pending_commit_oid_ = oid;
+      status_notice_ = "Loading commit…";
+    }
+    return;
+  }
+  if (git_panel_tabs_.active == kStashTab) {
+    // The kernel has no `stash show -p` request, and request_show refuses a
+    // non-hex ref like stash@{0}; the diff lands with the stash-show read.
+    status_notice_ = "Stash diff arrives with the stash-show read";
+    return;
+  }
+  if (git_panel_tabs_.active == kWorktreesTab) {
+    status_notice_ = "Worktree switching arrives with the workspace slice";
+    return;
+  }
+  const std::string &path = row.path;
   if (git_cache_ == nullptr || !git_cache_->root())
     return;
   // -unormal reports an untracked directory as one "dir/" record: there is

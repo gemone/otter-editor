@@ -4,8 +4,9 @@
 // a widget-local key layer, rect-local hit-testing and the shared row-window
 // arithmetic (ui/list_view.h).
 //
-// V2a ships one tab ("Status"); the strip is data so later slices append
-// Branches/Remotes/History/Stash/Worktrees without reshaping the view.
+// V2a shipped the Status material; V2b appended the Branches/Remotes/History/
+// Stash/Worktrees tabs. The strip is data, so a later slice only changes the
+// names the App pushes.
 
 #pragma once
 
@@ -32,6 +33,20 @@ public:
     // The ref-list identity: a branch's short name (no marker or upstream
     // suffix) on the Branches tab; empty on status and remotes rows.
     std::string name;
+    // The stable identity the history/stash/worktrees tabs carry when they
+    // have no path or name: the commit oid (History), the stash ref (Stash)
+    // or the worktree path string (Worktrees). Selection preservation keys
+    // path, else name, else id, else text.
+    std::string id;
+    // Structured payload for panel_selection (the data tabs): the History
+    // commit subject, the Stash %gs message, and the Worktrees branch plus
+    // its state flags. Empty/false on the other tabs.
+    std::string subject;
+    std::string message;
+    std::string branch;
+    bool current = false;
+    bool dirty = false;
+    bool locked = false;
     char index = ' '; // porcelain letters, for the row colour
     char worktree = ' ';
     // True for an unmerged row: it paints as a conflict ('U') whichever
@@ -63,8 +78,7 @@ public:
   // lands on the first row.
   void set_rows(std::vector<Row> rows);
   void set_empty_text(std::string text) { empty_text_ = std::move(text); }
-  void
-  set_activate(std::function<void(const std::string &)> activate) {
+  void set_activate(std::function<void(const Row &)> activate) {
     activate_ = std::move(activate);
   }
   void bind_default_keys(const command::CommandRegistry &commands);
@@ -75,6 +89,15 @@ public:
   // Viewport scrolling without moving the selection (the wheel commands).
   void scroll_up();
   void scroll_down();
+  // True when the painted window already reaches the last row (the History
+  // tab appends its next page from here). A press before any paint has no
+  // viewport height, so only the very last row counts as the bottom.
+  bool at_bottom() const {
+    if (rows_.empty())
+      return true;
+    const std::size_t visible = viewport_rows_ > 0 ? viewport_rows_ : 1;
+    return first_ + visible >= rows_.size();
+  }
 
   // Test seams.
   const std::vector<Row> &rows() const { return rows_; }
@@ -127,7 +150,7 @@ private:
   std::size_t painted_selected_ = static_cast<std::size_t>(-1);
   unsigned activate_clicks_ = 0;
   keymap::Keymap keymap_;
-  std::function<void(const std::string &)> activate_;
+  std::function<void(const Row &)> activate_;
 };
 
 } // namespace otter::ui

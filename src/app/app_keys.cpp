@@ -659,6 +659,10 @@ void App::setup_keymap() {
               [this] {
                 if (ui::Git_view *git = focused_git_view()) {
                   git->scroll_down();
+                  // The History tab pages its commit list when the painted
+                  // window reaches the last row.
+                  if (git->at_bottom())
+                    git_panel_history_more();
                   return;
                 }
                 if (auto *panel = focused_file_tree())

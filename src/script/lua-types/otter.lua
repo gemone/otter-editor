@@ -873,11 +873,14 @@ function otter.git.diff(range, path, a, b) end
 
 ---The selected row of the panel's active tab, or nil when the panel does not
 ---exist, the tab has no selection concept (Remotes), or the selection is a
----group header. tab is "status" | "branches" | "remotes". The Status table
----carries {tab, path, index, worktree, unmerged, group}; group is "staged" |
----"unstaged" | "conflicts" (an index letter other than space is staged unless
----the row is unmerged). The Branches table carries {tab, name}, name being
----the branch without the current marker or upstream suffix.
+---group header. tab is "status" | "branches" | "history" | "stash" |
+---"worktrees". The Status table carries {tab, path, index, worktree, unmerged,
+---group}; group is "staged" | "unstaged" | "conflicts" (an index letter other
+---than space is staged unless the row is unmerged). The Branches table carries
+---{tab, name}, name being the branch without the current marker or upstream
+---suffix. The History table carries {tab, oid, subject}; Stash {tab, ref,
+---message}; Worktrees {tab, path, branch, current, dirty, locked} (path is the
+---worktree root, branch is "(detached)" when HEAD is detached).
 ---@return table|nil
 function otter.git.panel_selection() end
 

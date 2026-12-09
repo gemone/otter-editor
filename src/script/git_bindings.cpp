@@ -222,8 +222,9 @@ void Git_bindings::bind_all(sol::state &lua) {
 
   // otter.git.panel_selection(): the selected row of the panel's ACTIVE tab,
   // or nil. The tab drives the shape: the Status table keeps its porcelain
-  // fields, Branches answer {tab, name}, Remotes have no selection concept.
-  // A header (and a missing panel) answers nil.
+  // fields, Branches answer {tab, name}, History {tab, oid, subject}, Stash
+  // {tab, ref, message}, Worktrees the branch/state tuple, and Remotes have
+  // no selection concept. A header (and a missing panel) answers nil.
   git.set_function("panel_selection", [app](sol::this_state ts) -> sol::object {
     sol::state_view view(ts);
     return guarded(
@@ -235,7 +236,8 @@ void Git_bindings::bind_all(sol::state &lua) {
           if (panel == nullptr)
             return sol::make_object(view, sol::lua_nil);
           const std::string tab = active_panel_tab(*panel);
-          if (tab != "status" && tab != "branches")
+          if (tab != "status" && tab != "branches" && tab != "history" &&
+              tab != "stash" && tab != "worktrees")
             return sol::make_object(view, sol::lua_nil);
           const std::vector<ui::Git_view::Row> &rows = panel->rows();
           const std::size_t selected = panel->selected();
@@ -246,6 +248,24 @@ void Git_bindings::bind_all(sol::state &lua) {
           out["tab"] = tab;
           if (tab == "branches") {
             out["name"] = row.name;
+            return sol::make_object(view, out);
+          }
+          if (tab == "history") {
+            out["oid"] = row.id;
+            out["subject"] = row.subject;
+            return sol::make_object(view, out);
+          }
+          if (tab == "stash") {
+            out["ref"] = row.id;
+            out["message"] = row.message;
+            return sol::make_object(view, out);
+          }
+          if (tab == "worktrees") {
+            out["path"] = row.id;
+            out["branch"] = row.branch;
+            out["current"] = row.current;
+            out["dirty"] = row.dirty;
+            out["locked"] = row.locked;
             return sol::make_object(view, out);
           }
           out["path"] = row.path;

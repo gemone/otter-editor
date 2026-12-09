@@ -1077,8 +1077,10 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     // A fresh model: the strip starts on Status and the ref lists load when
     // their tab first activates (or on the next install).
     git_panel_tabs_ = Git_panel_tabs{};
-    git_panel_tabs_.names = {"Status", "Branches", "Remotes"};
+    git_panel_tabs_.names = {"Status",  "Branches", "Remotes",
+                             "History", "Stash",    "Worktrees"};
     git_panel_loads_.clear();
+    git_pending_commit_oid_.reset();
     git_panel_generation_ =
         git_cache_ != nullptr ? git_cache_->generation() : 0;
     git_panel_events_ =
@@ -1086,7 +1088,7 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     view->set_tabs(git_panel_tabs_.names);
     view->set_active_tab(git_panel_tabs_.active);
     view->set_activate(
-        [this](const std::string &path) { git_panel_activate(path); });
+        [this](const ui::Git_view::Row &row) { git_panel_activate(row); });
     view->bind_default_keys(commands_);
     git_panel_ = view.get();
     // A recreate (script rollback, a destroy+create pair) must not show a
@@ -1124,6 +1126,11 @@ bool App::destroy_panel(const std::string &id) {
       panel != nullptr && panel->content_as<ui::Git_view>() == git_panel_) {
     git_panel_ = nullptr;
     git_panel_placed_ = false;
+    // A detail resolving after the panel closed must not open a buffer, and
+    // its "Loading commit…" notice would outlive its tab.
+    git_pending_commit_oid_.reset();
+    if (status_notice_ == "Loading commit…")
+      status_notice_.clear();
   }
   // The drag's hit points into panel_layout_; remove_leaf can destroy the
   // hit's split node (a single-child collapse), so the drag ends BEFORE the

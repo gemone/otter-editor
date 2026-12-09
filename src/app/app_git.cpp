@@ -23,6 +23,7 @@
 #include "app/app_internal.h"
 #include "git/cache.h"
 #include "git/client.h"
+#include "git/log_cache.h"
 #include "git/presentation.h"
 #include "ui/file_tree_view.h"
 
@@ -54,6 +55,8 @@ void App::git_bind_workspace() {
   // the snapshot now so the discovery's install is the only writer.
   if (git_cache_ && git_cache_->root())
     git_cache_->bind(std::nullopt);
+  if (git_log_cache_ && git_log_cache_->root())
+    git_log_cache_->bind(std::nullopt);
   // The workspace moved even when the repository did not (a subdirectory
   // switch inside one repo): the tree root and the workspace filter both
   // changed, so the derived label and marks are stale regardless.
@@ -69,9 +72,15 @@ bool App::git_apply_repo() {
   std::optional<std::filesystem::path> root;
   if (const auto &repo = git_client_->repo())
     root = repo->root;
-  if (git_cache_->root() == root)
+  if (git_cache_->root() == root) {
+    // Keep the log cache bound to the same root even if only it moved.
+    if (git_log_cache_ && git_log_cache_->root() != root)
+      git_log_cache_->bind(root);
     return false;
+  }
   git_cache_->bind(root);
+  if (git_log_cache_ && git_log_cache_->root() != root)
+    git_log_cache_->bind(root);
   git_display_stale_ = true;
   git_sync_watches();
   // A NEW non-null root is the lazy plugin trigger (G-L1's on = list): the

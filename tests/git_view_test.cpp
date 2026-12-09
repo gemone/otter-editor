@@ -120,9 +120,9 @@ TEST_CASE("git view: press hit-testing is rect-local and clamps to rows") {
   auto view = make_view(backend, 3); // header + 3 file rows in 100px
   int activated = 0;
   std::string activated_path;
-  view.set_activate([&](const std::string &path) {
+  view.set_activate([&](const otter::ui::Git_view::Row &row) {
     ++activated;
-    activated_path = path;
+    activated_path = row.path;
   });
 
   // rows_top_ = line_height + 4 = 14; row 0 is y 14..24.
@@ -149,7 +149,8 @@ TEST_CASE("git view: a press reports its clicks and reset clears the scroll") {
   Recording_backend backend;
   auto view = make_view(backend, 30);
   unsigned seen = 99;
-  view.set_activate([&](const std::string &) { seen = view.activate_clicks(); });
+  view.set_activate(
+      [&](const otter::ui::Git_view::Row &) { seen = view.activate_clicks(); });
 
   view.on_mouse_press(5.0f, 25.0f, 1, 0); // row 1, single click
   CHECK(seen == 1);

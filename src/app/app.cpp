@@ -7,6 +7,7 @@
 #include "file/operations.h"
 #include "git/cache.h"
 #include "git/client.h"
+#include "git/log_cache.h"
 #include "history/blake3.h"
 #include "history/linear_history.h"
 #include "history/paths.h"
@@ -222,6 +223,7 @@ App::App() {  // The tree classifies each listing through the metadata cache: on
   if (!no_git || no_git->empty()) {
     git_client_ = std::make_unique<git::Client>();
     git_cache_ = std::make_unique<git::State_cache>(*git_client_);
+    git_log_cache_ = std::make_unique<git::Log_cache>(*git_client_);
   }
 
   // The startup workspace: OTTER_WORKSPACE (the workspace-root env the
@@ -487,6 +489,7 @@ App::~App() {
   // member teardown keeps shutdown deterministic.
   if (git_client_)
     git_client_->shutdown();
+  git_log_cache_.reset();
   git_cache_.reset();
   git_client_.reset();
   // Stop the shell BEFORE any other member teardown: librio's IO thread may
@@ -1836,6 +1839,10 @@ bool App::service_timers() {
     dirty = true;
   // The git panel derives its rows from the snapshot on installs only.
   if (service_git_panel_loads())
+    dirty = true;
+  // The History tab's Log_cache (pages and commit details) drains beside the
+  // typed reads; a settled detail opens its pending buffer here.
+  if (service_git_panel_history())
     dirty = true;
   if (git_panel_sync())
     dirty = true;

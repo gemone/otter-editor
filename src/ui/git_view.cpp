@@ -32,29 +32,42 @@ void Git_view::set_tabs(std::vector<std::string> tabs) {
 void Git_view::set_active_tab(std::size_t index) { active_tab_ = index; }
 
 void Git_view::set_rows(std::vector<Row> rows) {
-  // The selected path survives a rebuild (the snapshot refreshes in place)
-  // and so does the viewport offset — a rebuild is not a scroll reset. A
-  // vanished row falls back to the first file row; the next paint reveals a
-  // changed selection.
+  // The selected row survives a rebuild by its most specific identity: a
+  // file path, else a ref name, else the data tabs' id, else the text
+  // fallback the ref rows used before ids existed. The viewport offset
+  // survives too — a rebuild is not a scroll reset. A vanished row falls
+  // back to the first file row; the next paint reveals a changed selection.
   std::string keep_path;
+  std::string keep_name;
+  std::string keep_id;
   std::string keep_text;
   if (const Row *current = selected_row()) {
     keep_path = current->path;
-    if (keep_path.empty())
-      keep_text = current->text; // ref rows: the stable identity is the text
+    keep_name = current->name;
+    keep_id = current->id;
+    if (keep_path.empty() && keep_name.empty() && keep_id.empty())
+      keep_text = current->text;
   }
   rows_ = std::move(rows);
   selected_ = 0;
-  if (!keep_path.empty() || !keep_text.empty()) {
-    for (std::size_t i = 0; i < rows_.size(); ++i) {
-      if (rows_[i].header)
-        continue;
-      if ((!keep_path.empty() && rows_[i].path == keep_path) ||
-          (!keep_text.empty() && rows_[i].text == keep_text)) {
-        selected_ = i;
-        return;
-      }
-    }
+  const auto find_by = [this](auto pred) -> std::size_t {
+    for (std::size_t i = 0; i < rows_.size(); ++i)
+      if (!rows_[i].header && pred(rows_[i]))
+        return i;
+    return rows_.size();
+  };
+  std::size_t found = rows_.size();
+  if (!keep_path.empty())
+    found = find_by([&](const Row &r) { return r.path == keep_path; });
+  if (found == rows_.size() && !keep_name.empty())
+    found = find_by([&](const Row &r) { return r.name == keep_name; });
+  if (found == rows_.size() && !keep_id.empty())
+    found = find_by([&](const Row &r) { return r.id == keep_id; });
+  if (found == rows_.size() && !keep_text.empty())
+    found = find_by([&](const Row &r) { return r.text == keep_text; });
+  if (found != rows_.size()) {
+    selected_ = found;
+    return;
   }
   clamp_selection();
 }
@@ -123,7 +136,7 @@ void Git_view::list_prev() {
 void Git_view::list_activate() {
   if (const Row *row = selected_row())
     if (activate_)
-      activate_(row->path);
+      activate_(*row);
 }
 
 void Git_view::scroll_up() {

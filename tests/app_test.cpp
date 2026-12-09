@@ -11628,7 +11628,7 @@ TEST_CASE("git panel: the toggle docks left of the editor and shows rows") {
   REQUIRE(view != nullptr);
   pump_service_until(app, [&] { return view->rows().size() == 5; });
 
-  CHECK(view->tabs().size() == 3);
+  CHECK(view->tabs().size() == 6);
   CHECK(view->tabs().front() == "Status");
   REQUIRE(view->rows().size() == 5);
   CHECK(view->rows()[0].text == "Staged (1)");
@@ -11931,10 +11931,13 @@ TEST_CASE("git panel: the tab strip switches and wraps through the C++ keys") {
   REQUIRE(app.git_panel_toggle());
   auto *view = app.git_panel_view();
   REQUIRE(view != nullptr);
-  REQUIRE(view->tabs().size() == 3);
+  REQUIRE(view->tabs().size() == 6);
   CHECK(view->tabs()[0] == "Status");
   CHECK(view->tabs()[1] == "Branches");
   CHECK(view->tabs()[2] == "Remotes");
+  CHECK(view->tabs()[3] == "History");
+  CHECK(view->tabs()[4] == "Stash");
+  CHECK(view->tabs()[5] == "Worktrees");
   CHECK(view->active_tab() == 0);
   CHECK(app.git_panel_active_tab() == 0);
 
@@ -11953,14 +11956,24 @@ TEST_CASE("git panel: the tab strip switches and wraps through the C++ keys") {
   // A backward step from the first tab wraps to the last one.
   otter::sdl::push_raw_key('[');
   app.pump_frame_for_test();
-  CHECK(view->active_tab() == 2);
-  CHECK(app.git_panel_active_tab() == 2);
+  CHECK(view->active_tab() == 5);
+  CHECK(app.git_panel_active_tab() == 5);
 
   // <tab> wraps forward from the last tab back to the first.
   otter::sdl::push_raw_key(otter::key::kTab);
   app.pump_frame_for_test();
   CHECK(view->active_tab() == 0);
   CHECK(app.git_panel_active_tab() == 0);
+
+  // `]` wraps through all six tabs: 1, 2, 3, 4, 5, then back to 0.
+  for (std::size_t expect = 1; expect <= 5; ++expect) {
+    otter::sdl::push_raw_key(']');
+    app.pump_frame_for_test();
+    CHECK(view->active_tab() == expect);
+  }
+  otter::sdl::push_raw_key(']');
+  app.pump_frame_for_test();
+  CHECK(view->active_tab() == 0);
 }
 
 TEST_CASE("git panel: the Branches tab lists local refs with the current "
@@ -12225,6 +12238,398 @@ TEST_CASE("git panel: showing a hidden panel reloads its stale ref tab") {
     return false;
   });
   CHECK(app.git_panel_branch_loads() > loads);
+}
+
+// -- git panel data tabs (phase 18, V2b-2) ---------------------------------
+
+namespace {
+
+std::string trimmed_git_out(const std::filesystem::path &root,
+                            const std::vector<std::string> &args) {
+  const auto result = otter::git::run(root, args, otter::git::k_local_timeout);
+  REQUIRE(result.ok());
+  std::string out = result.out;
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
+    out.pop_back();
+  return out;
+}
+
+bool path_same(const std::filesystem::path &a,
+               const std::filesystem::path &b) {
+  std::error_code ec;
+  const auto left = std::filesystem::weakly_canonical(a, ec);
+  if (ec)
+    return false;
+  const auto right = std::filesystem::weakly_canonical(b, ec);
+  return !ec && left == right;
+}
+
+// Forward-step the git panel to `index` through its own command (the key
+// path is covered by the tab-strip case).
+void git_panel_go_to(App &app, std::size_t index) {
+  while (app.git_panel_active_tab() != index)
+    otter::test::run_command(app, "git_panel_next_tab");
+}
+
+} // namespace
+
+TEST_CASE("git panel: the History tab lists commits and a commit refreshes it") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_history");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  const std::string short_oid =
+      trimmed_git_out(repo.root, {"rev-parse", "--short", "HEAD"});
+  const std::string oid = trimmed_git_out(repo.root, {"rev-parse", "HEAD"});
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 3);
+  REQUIRE(view->active_tab() == 3);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  CHECK(view->rows()[0].id == oid);
+  CHECK(view->rows()[0].text == short_oid + " base");
+  CHECK(view->rows()[0].path.empty());
+  CHECK(view->rows()[0].subject == "base");
+
+  // A new commit changes the status install; Log_cache invalidates and the
+  // visible History tab refetches (newest first).
+  write_repo_file(repo.root / "a.txt", "two\n");
+  commit_all(repo.root, "second");
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  CHECK(view->rows()[0].subject == "second");
+  CHECK(view->rows()[1].subject == "base");
+  CHECK(view->rows()[0].id != view->rows()[1].id);
+}
+
+TEST_CASE("git panel: Enter on a History row opens a read-only commit buffer") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_detail");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\ntwo\nthree\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one\nTWO\nthree\n");
+  commit_all(repo.root, "second");
+  const std::string short_oid =
+      trimmed_git_out(repo.root, {"rev-parse", "--short", "HEAD"});
+  const std::string oid = trimmed_git_out(repo.root, {"rev-parse", "HEAD"});
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 3);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  REQUIRE(view->rows()[0].subject == "second");
+
+  const std::size_t before = app.tab_count();
+  otter::test::run_command(app, "list_activate");
+  pump_service_until(app, [&] { return app.tab_count() == before + 1; });
+
+  CHECK(app.editor().read_only());
+  CHECK(app.document().modified() == false);
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        short_oid + " (commit)");
+  const std::string text = otter::test::text_of(app.document());
+  CHECK(text.find("commit " + oid) != std::string::npos);
+  CHECK(text.find("Author: otter otter@test") != std::string::npos);
+  CHECK(text.find("second") != std::string::npos);
+  CHECK(text.find("M a.txt") != std::string::npos);
+  CHECK(text.find("@@") != std::string::npos);
+  CHECK(text.find("TWO") != std::string::npos);
+
+  // A repeat Enter focuses the same buffer instead of opening a second one.
+  otter::test::run_command(app, "list_activate");
+  pump_service_for(app, std::chrono::milliseconds(100));
+  CHECK(app.tab_count() == before + 1);
+}
+
+TEST_CASE("git panel: the Stash tab lists stashes and Enter is a notice") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_stash");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "stashed change\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "my stash"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 4);
+  REQUIRE(view->active_tab() == 4);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  CHECK(view->rows()[0].id == "stash@{0}");
+  CHECK(view->rows()[0].text.rfind("stash@{0}", 0) == 0);
+  CHECK(view->rows()[0].text.find("my stash") != std::string::npos);
+  CHECK(view->rows()[0].message.find("my stash") != std::string::npos);
+
+  const std::size_t tabs = app.tab_count();
+  otter::test::run_command(app, "list_activate");
+  CHECK(app.status_notice() == "Stash diff arrives with the stash-show read");
+  CHECK(app.tab_count() == tabs);
+  CHECK(app.diff_pair_count() == 0);
+}
+
+TEST_CASE("git panel: the Worktrees tab lists linked worktrees and Enter is a "
+          "notice") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_worktrees");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  const std::filesystem::path sibling =
+      otter::test::fresh_temp_dir("otter_app_git_panel_worktree_sibling");
+  REQUIRE(otter::git::run(repo.root, {"worktree", "add", sibling.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 5);
+  REQUIRE(view->active_tab() == 5);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  // The main checkout is the current one; the linked sibling names its
+  // branch and path.
+  REQUIRE(view->rows()[0].current);
+  CHECK(path_same(view->rows()[0].id, repo.root));
+  CHECK(view->rows()[0].text.find("[current]") != std::string::npos);
+  bool saw_sibling = false;
+  for (const otter::ui::Git_view::Row &row : view->rows()) {
+    if (!path_same(row.id, sibling))
+      continue;
+    saw_sibling = true;
+    CHECK(row.current == false);
+    CHECK_FALSE(row.branch.empty());
+    CHECK(row.text.find(sibling.filename().string()) != std::string::npos);
+  }
+  CHECK(saw_sibling);
+
+  const std::size_t tabs = app.tab_count();
+  otter::test::run_command(app, "list_activate");
+  CHECK(app.status_notice() ==
+        "Worktree switching arrives with the workspace slice");
+  CHECK(app.tab_count() == tabs);
+}
+
+TEST_CASE("git panel: an install refreshes the visible Stash tab, showing "
+          "reloads it") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_stash_refresh");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "stash one\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "one"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  const std::uint64_t loads = app.git_panel_stash_loads();
+  REQUIRE(loads >= 1);
+
+  // A second stash with the tab visible: the install invalidates and the
+  // visible tab refetches.
+  write_repo_file(repo.root / "a.txt", "stash two\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "two"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.git_cache()->mark_dirty();
+  pump_service_until(app, [&] { return app.git_panel_stash_loads() > loads; });
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  // Hidden, a new stash invalidates the list but pays no refetch.
+  REQUIRE(app.git_panel_toggle()); // hides (the panel is focused)
+  write_repo_file(repo.root / "a.txt", "stash three\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "three"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::uint64_t hidden_loads = app.git_panel_stash_loads();
+  app.git_cache()->mark_dirty();
+  pump_service_for(app, std::chrono::milliseconds(300));
+  CHECK(app.git_panel_stash_loads() == hidden_loads);
+
+  // Showing again repaints and reloads the invalidated tab.
+  REQUIRE(app.git_panel_toggle());
+  pump_service_until(app,
+                     [&] { return app.git_panel_stash_loads() > hidden_loads; });
+  pump_service_until(app, [&] { return view->rows().size() == 3; });
+  CHECK(view->rows()[0].id == "stash@{0}");
+}
+
+TEST_CASE("git panel: a workspace switch drops and reloads the data tabs") {
+  REQUIRE(g_dummy_env);
+  const auto repo_a = make_git_repo("otter_app_git_panel_data_a");
+  force_branch_main(repo_a);
+  write_repo_file(repo_a / "a.txt", "one\n");
+  commit_all(repo_a, "base a");
+  write_repo_file(repo_a / "a.txt", "stash a\n");
+  REQUIRE(otter::git::run(repo_a, {"stash", "push", "-m", "stash a"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::filesystem::path sibling =
+      otter::test::fresh_temp_dir("otter_app_git_panel_data_a_wt");
+  REQUIRE(otter::git::run(repo_a, {"worktree", "add", sibling.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const auto repo_b = make_git_repo("otter_app_git_panel_data_b");
+  force_branch_main(repo_b);
+  write_repo_file(repo_b / "b.txt", "b\n");
+  commit_all(repo_b, "base b");
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", repo_a.string().c_str());
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo_a) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+
+  // History (repo_a's subject), Stash (one entry) and Worktrees (two).
+  git_panel_go_to(app, 3);
+  pump_service_until(app, [&] {
+    return view->rows().size() == 1 &&
+           view->rows()[0].subject == "base a";
+  });
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  CHECK(view->rows()[0].id == "stash@{0}");
+  git_panel_go_to(app, 5);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  REQUIRE(app.set_workspace(repo_b));
+  pump_service_until(app, [&] { return cache_bound_to(app, repo_b); });
+
+  // The active Worktrees tab drops repo_a's rows and reloads repo_b's single
+  // checkout.
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  CHECK(path_same(view->rows()[0].id, repo_b));
+
+  // History reloads from the new root.
+  git_panel_go_to(app, 3);
+  pump_service_until(app, [&] {
+    return view->rows().size() == 1 &&
+           view->rows()[0].subject == "base b";
+  });
+  CHECK(view->rows()[0].text.find("base a") == std::string::npos);
+
+  // Stash has no entries in repo_b.
+  git_panel_go_to(app, 4);
+  pump_service_until(app, [&] { return view->empty_text() == "No stashes"; });
+  CHECK(view->rows().empty());
+}
+
+TEST_CASE("git panel: a failed commit detail read clears the loading notice") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_detail_fail");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 3);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+
+  // Make the detail read fail: the repository stops being one. The failure
+  // must not park "Loading commit…" behind the cache's retry backoff.
+  std::error_code ec;
+  std::filesystem::rename(repo.root / ".git", repo.root / ".git-hidden", ec);
+  REQUIRE_FALSE(ec);
+  otter::test::run_command(app, "list_activate");
+  pump_service_until(app, [&] {
+    return app.status_notice().find("Loading commit…") == std::string::npos;
+  });
+  // The list itself is untouched (the last good page stays visible).
+  CHECK(view->rows().size() == 1);
+
+  std::filesystem::rename(repo.root / ".git-hidden", repo.root / ".git", ec);
+  REQUIRE_FALSE(ec);
+}
+
+TEST_CASE("git panel: a commit made while the panel is destroyed refreshes "
+          "history") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_destroy_commit");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 3);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+
+  REQUIRE(app.destroy_panel("git"));
+  CHECK(app.git_panel_view() == nullptr);
+  write_repo_file(repo.root / "b.txt", "b\n");
+  commit_all(repo.root, "second");
+  app.git_cache()->mark_dirty();
+  // The tick keeps running with no panel: the new install retires the pages.
+  pump_service_for(app, std::chrono::milliseconds(400));
+
+  REQUIRE(app.git_panel_toggle());
+  view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 3);
+  pump_service_until(app, [&] {
+    return view->rows().size() == 2 && view->rows()[0].subject == "second";
+  });
 }
 
 // -- merge view (phase 18, G-V4) -------------------------------------------

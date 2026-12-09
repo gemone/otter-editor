@@ -6022,6 +6022,76 @@ TEST_CASE("git bindings: panel_selection reports the active tab and name") {
   CHECK(lua_type(view, "SEL_REMOTE") == sol::type::nil);
 }
 
+TEST_CASE("git bindings: panel_selection reports history, stash and worktree "
+          "rows") {
+  const auto root = make_git_repo("otter_l2_data_selection");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string oid = git_head_oid(root);
+  git_write(root / "a.txt", "stashed\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-m", "my stash"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  otter::ui::Git_view *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+
+  // History: {tab, oid, subject}.
+  git_panel_step(app, "git_panel_next_tab");
+  git_panel_step(app, "git_panel_next_tab");
+  git_panel_step(app, "git_panel_next_tab");
+  REQUIRE(panel->active_tab() == 3);
+  pump_service_until(app, [&] { return panel->rows().size() == 1; });
+  view.safe_script("SEL_HISTORY = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL_HISTORY") == sol::type::table);
+  CHECK(view["SEL_HISTORY"]["tab"].get<std::string>() == "history");
+  CHECK(view["SEL_HISTORY"]["oid"].get<std::string>() == oid);
+  CHECK(view["SEL_HISTORY"]["subject"].get<std::string>() == "base");
+
+  // Stash: {tab, ref, message}; %gs prefixes "On main: ".
+  git_panel_step(app, "git_panel_next_tab");
+  REQUIRE(panel->active_tab() == 4);
+  pump_service_until(app, [&] { return panel->rows().size() == 1; });
+  view.safe_script("SEL_STASH = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL_STASH") == sol::type::table);
+  CHECK(view["SEL_STASH"]["tab"].get<std::string>() == "stash");
+  CHECK(view["SEL_STASH"]["ref"].get<std::string>() == "stash@{0}");
+  CHECK(view["SEL_STASH"]["message"].get<std::string>().find("my stash") !=
+        std::string::npos);
+
+  // Worktrees: {tab, path, branch, current, dirty, locked}.
+  git_panel_step(app, "git_panel_next_tab");
+  REQUIRE(panel->active_tab() == 5);
+  pump_service_until(app, [&] { return panel->rows().size() == 1; });
+  view.safe_script("SEL_WT = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL_WT") == sol::type::table);
+  CHECK(view["SEL_WT"]["tab"].get<std::string>() == "worktrees");
+  CHECK(view["SEL_WT"]["branch"].get<std::string>() == "main");
+  CHECK(view["SEL_WT"]["current"].get<bool>());
+  CHECK_FALSE(view["SEL_WT"]["dirty"].get<bool>());
+  CHECK_FALSE(view["SEL_WT"]["locked"].get<bool>());
+  const std::string path = view["SEL_WT"]["path"].get<std::string>();
+  std::error_code ec;
+  CHECK(std::filesystem::weakly_canonical(path, ec) ==
+        std::filesystem::weakly_canonical(root, ec));
+}
+
 TEST_CASE("git actions: git_checkout_branch checks out the selected branch") {
   const auto root = make_git_repo("otter_l2_checkout");
   force_branch_main(root);

@@ -244,8 +244,9 @@ otter.command.register("git_discard", {
         {
           label = "Discard",
           run = function()
-            -- The card may sit a while: another instance can take the
-            -- workspace between the command and the choice.
+            -- The read-only latch is fixed when the instance starts (the
+            -- workspace lock is taken once), but the card may sit while the
+            -- mode never changes; keep the check for the guard's contract.
             if otter.git.read_only() then
               post("warn", "Read-only instance")
               return

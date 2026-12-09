@@ -173,7 +173,11 @@ bool App::enter_redirect(std::string_view target) {
 bool App::open_prompt(detail::Prompt prompt) {
   if (prompt_cancel_in_flight_) {
     // Requested from a prompt's own cancel hook: the switch that is running
-    // this exit would overwrite the new state, so it waits for the tick.
+    // this exit would overwrite the new state, so it waits for the tick. A
+    // second request displaces the parked one: its cancel runs so Lua can
+    // release whatever it set up.
+    if (pending_prompt_ && pending_prompt_->cancel)
+      pending_prompt_->cancel();
     pending_prompt_ = std::move(prompt);
     return true;
   }

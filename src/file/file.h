@@ -15,6 +15,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace otter::file {
 
@@ -107,7 +108,15 @@ public:
   [[nodiscard]] Result<std::string> load(const std::string &path);
 
   // Adopt a path without reading it (the caller mapped the file itself).
-  void adopt(const std::string &path) { path_ = path; }
+  // The path is the identity now: a synthetic title (adopt_title) goes.
+  void adopt(const std::string &path) {
+    path_ = path;
+    title_.clear();
+  }
+
+  // A buffer with no path can still have a display title (a generated diff
+  // side). Empty means display_name() derives from the path as today.
+  void adopt_title(std::string title) { title_ = std::move(title); }
 
   const std::string &path() const { return path_; }
   bool has_path() const { return !path_.empty(); }
@@ -116,6 +125,7 @@ public:
 
 private:
   std::string path_;
+  std::string title_;
 };
 
 } // namespace otter::file

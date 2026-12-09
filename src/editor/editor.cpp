@@ -325,6 +325,8 @@ Editor_state Editor::state() const {
 }
 
 bool Editor::on_text_input(std::string_view text) {
+  if (read_only_)
+    return false;
   if (text.empty())
     return false;
   // a newline-carrying input (enter, multi-line paste) is its own undo
@@ -499,6 +501,8 @@ bool Editor::on_key_action(Key_action key, bool extend) {
   }
 
   case Key_action::backspace: {
+    if (read_only_)
+      return false;
     std::vector<Edit_intent> intents;
     intents.reserve(active_selections().size());
     for (std::size_t i = 0; i < active_selections().size(); ++i) {
@@ -537,6 +541,8 @@ bool Editor::on_key_action(Key_action key, bool extend) {
   }
 
   case Key_action::del: {
+    if (read_only_)
+      return false;
     std::vector<Edit_intent> intents;
     intents.reserve(active_selections().size());
     for (std::size_t i = 0; i < active_selections().size(); ++i) {
@@ -576,6 +582,8 @@ bool Editor::on_key_action(Key_action key, bool extend) {
   }
 
   case Key_action::enter: {
+    if (read_only_)
+      return false;
     // (B3, ruling 7) auto-indent: the new line starts at the computed
     // columns. One text input call = one undo group; the caret lands
     // after the inserted blanks (the first non-blank position).
@@ -592,6 +600,8 @@ bool Editor::on_key_action(Key_action key, bool extend) {
     return on_text_input(text);
   }
   case Key_action::tab: {
+    if (read_only_)
+      return false;
     // (B3, ruling 7) tab SETS the current line's indent to the computed
     // columns (pad or trim the leading blanks); typing spaces is gone.
     const std::size_t line = primary().caret.line(doc_);
@@ -612,6 +622,8 @@ std::size_t Editor::default_indent(std::size_t line) const {
 }
 
 bool Editor::set_line_indent(std::size_t line, int columns) {
+  if (read_only_)
+    return false;
   if (columns < 0 || !doc_.line_exists(line))
     return false;
   const std::size_t target = static_cast<std::size_t>(columns);
@@ -635,6 +647,8 @@ bool Editor::set_line_indent(std::size_t line, int columns) {
 
 bool Editor::apply_replacements(std::vector<Text_replacement> rows,
                                 std::string_view tag) {
+  if (read_only_)
+    return false;
   if (rows.empty())
     return false;
   // The batch must be ascending, in bounds and pairwise disjoint in the
@@ -915,6 +929,8 @@ std::string Editor::word_at(std::size_t byte) const {
 bool Editor::replace_ranges(
     const std::vector<std::pair<std::size_t, std::size_t>> &ranges,
     std::string_view text, std::string_view tag) {
+  if (read_only_)
+    return false;
   if (ranges.empty() || !select_ranges(ranges))
     return false;
   std::vector<Edit_intent> intents;
@@ -1194,6 +1210,8 @@ bool Editor::move_line_smart_start(bool extend) {
 }
 
 bool Editor::paste_before(std::string_view text) {
+  if (read_only_)
+    return false;
   if (text.empty())
     return false;
   close_group();
@@ -1216,6 +1234,8 @@ bool Editor::paste_before(std::string_view text) {
 }
 
 bool Editor::join_lines() {
+  if (read_only_)
+    return false;
   close_group();
   bool any = false;
   std::vector<Edit_intent> intents;
@@ -1306,6 +1326,8 @@ bool Editor::move_doc_end(bool extend) {
 }
 
 bool Editor::delete_to_line_end() {
+  if (read_only_)
+    return false;
   std::vector<Edit_intent> intents;
   intents.reserve(active_selections().size());
   for (std::size_t i = 0; i < active_selections().size(); ++i) {
@@ -1337,6 +1359,8 @@ bool Editor::delete_to_line_end() {
 }
 
 bool Editor::delete_line() {
+  if (read_only_)
+    return false;
   std::vector<Edit_intent> intents;
   intents.reserve(active_selections().size());
   for (std::size_t i = 0; i < active_selections().size(); ++i) {
@@ -1366,6 +1390,8 @@ bool Editor::delete_line() {
 }
 
 bool Editor::delete_word_forward() {
+  if (read_only_)
+    return false;
   std::vector<Edit_intent> intents;
   intents.reserve(active_selections().size());
   for (std::size_t i = 0; i < active_selections().size(); ++i) {
@@ -1414,6 +1440,8 @@ std::string Editor::yank_line() {
 }
 
 bool Editor::paste(std::string_view text) {
+  if (read_only_)
+    return false;
   if (text.empty())
     return false; // nothing pasted: the typing burst keeps running
   close_group();  // the paste is its own undo step, never a typing merge
@@ -1425,6 +1453,8 @@ bool Editor::paste(std::string_view text) {
 }
 
 bool Editor::paste_after(std::string_view text) {
+  if (read_only_)
+    return false;
   if (text.empty())
     return false;
   close_group();
@@ -1457,6 +1487,8 @@ bool Editor::paste_after(std::string_view text) {
 }
 
 bool Editor::delete_selection() {
+  if (read_only_)
+    return false;
   if (!has_selection())
     return false;
   std::vector<Edit_intent> intents;
@@ -1562,6 +1594,8 @@ std::optional<std::string> Editor::copy_selection() const {
 }
 
 std::optional<std::string> Editor::cut_selection() {
+  if (read_only_)
+    return std::nullopt; // a cut is an edit; the caller keeps the buffer
   auto text = copy_selection();
   if (!text)
     return std::nullopt;
@@ -1706,6 +1740,8 @@ bool Editor::paste_unnamed() { return begin_paste(/*linewise=*/false); }
 bool Editor::paste_unnamed_after() { return begin_paste(/*linewise=*/true); }
 
 bool Editor::begin_paste(bool linewise) {
+  if (read_only_)
+    return false;
   const Register &reg = registers_[0];
   if (reg.parts.empty())
     return false;
@@ -1911,7 +1947,7 @@ bool Editor::begin_paste(bool linewise) {
 }
 
 void Editor::advance_paste() {
-  if (paste_ == nullptr)
+  if (read_only_ || paste_ == nullptr)
     return;
   Stream_view_guard view_guard(*this);
   const auto apply = [this](const Chunk_queue::Slice &piece) {
@@ -2129,6 +2165,8 @@ void Editor::finish_paste() {
 }
 
 bool Editor::paste_parts(bool linewise) {
+  if (read_only_)
+    return false;
   // The small-register paths: line-wise materializes once (its
   // per-selection placement needs the whole payload), char-wise streams
   // the parts through on_text_input.
@@ -2239,6 +2277,10 @@ void Editor::write_yank_register_parts(std::vector<history::Text_slot> parts,
 
 void Editor::apply_edits(std::vector<Edit_intent> intents, std::string_view tag,
                          bool mergeable) {
+  // Defensive latch: every command funnel ends here, so no future entry
+  // point can slip a mutation past the read-only buffer.
+  if (read_only_)
+    return;
   if (intents.empty())
     return;
   if (!mergeable)
@@ -2508,6 +2550,10 @@ private:
 } // namespace
 
 bool Editor::undo() {
+  // A read-only buffer never journals an edit; a journal attached before
+  // the latch was set must not rewrite the bytes either.
+  if (read_only_)
+    return false;
   if (!bulk_.empty() || has_pending_edit_job()) {
     queued_undo_ = true;
     return false;
@@ -2571,6 +2617,8 @@ bool Editor::undo() {
 }
 
 bool Editor::redo() {
+  if (read_only_)
+    return false;
   if (!bulk_.empty() || has_pending_edit_job()) {
     queued_redo_ = true;
     return false;

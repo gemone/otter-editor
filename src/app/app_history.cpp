@@ -161,16 +161,36 @@ bool App::write_session_file(std::uint64_t now_ms) {
   for (const auto &pane : editor_panes_) {
     Session_pane saved;
     saved.id = pane->id;
-    saved.active_tab = pane->tabs.active;
-    for (Tab *t : pane->tabs) {
+    // The saved index names the ROWS below, not the live tab list: a
+    // skipped tab (a generated read-only buffer, a clean untitled) shifts
+    // every later row. Track the active tab's row while the rows are
+    // built; a skipped ACTIVE tab points at the nearest preceding row
+    // (restore clamps the rest).
+    saved.active_tab = 0;
+    for (std::size_t index = 0; index < pane->tabs.size(); ++index) {
+      Tab *t = pane->tabs[index];
+      const bool active = index == pane->tabs.active;
+      // A generated buffer is not restorable by path: it carries no path to
+      // reopen and a synthetic title is not a location. Never persist it
+      // (not even as a placeholder row).
+      if (t->editor.read_only()) {
+        if (active && !saved.tabs.empty())
+          saved.active_tab = saved.tabs.size() - 1;
+        continue;
+      }
       // A clean untitled tab carries nothing restorable: no path to reopen,
       // and buffer content was never persisted — its row would only
       // resurrect an empty Untitled on every relaunch (and each relaunch
       // re-saves it, so a fresh start could never shake it). A dirty
       // untitled keeps its row: it restores as a fresh placeholder, same as
       // a hand-edited empty-path row.
-      if (t->session.path().empty() && !unsaved(*t))
+      if (t->session.path().empty() && !unsaved(*t)) {
+        if (active && !saved.tabs.empty())
+          saved.active_tab = saved.tabs.size() - 1;
         continue;
+      }
+      if (active)
+        saved.active_tab = saved.tabs.size();
       Session_tab entry;
       entry.path = t->session.path(); // empty = untitled (restored fresh)
       const editor::Cursor &caret = t->editor.cursor(pane->view_slot);

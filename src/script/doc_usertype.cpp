@@ -1,5 +1,6 @@
 #include "script/doc_usertype.h"
 
+#include "app/app.h"
 #include "document/document.h"
 #include "script/mode_manager.h"
 
@@ -24,6 +25,12 @@ const document::Document &checked(const Doc_handle &self) {
 document::Document &checked_writable(Doc_handle &self) {
   if (self.engine->render_phase())
     throw std::invalid_argument("buffer is read-only during rendering");
+  // The per-buffer latch (a generated diff side, V3): direct doc writes
+  // from rules and built-in commands must not bypass it, or a read-only
+  // buffer could be edited into a state that saves refuse and closes trap.
+  app::App *app = self.engine->app();
+  if (app != nullptr && app->document_read_only(*self.doc))
+    throw std::invalid_argument("buffer is read-only");
   return const_cast<document::Document &>(checked(self));
 }
 

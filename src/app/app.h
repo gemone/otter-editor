@@ -289,6 +289,21 @@ public:
   // the ACTIVE tab.
   bool load_file(const std::string &path);
 
+  // Open `text` as a named, generated buffer in a NEW tab of the focused
+  // editor pane and make it active. The buffer has no path, so it gets no
+  // undo journal, file watcher, recent-files record, session row, LSP
+  // <path> binding or streaming path; `name` is its synthetic display
+  // title. read_only must be true for generated buffers in V3 (the
+  // parameter exists so V4 can open an editable result buffer through the
+  // same seam). The user's current tab is never consumed.
+  bool open_buffer_text(std::string name, std::string text, bool read_only);
+
+  // The per-buffer read-only latch, resolved through the document's owning
+  // tab. The Lua doc-write bindings (otter.buffer.insert/erase and the doc
+  // usertype) consult this so a generated buffer cannot be edited through
+  // the script surface; an unknown document is not read-only.
+  bool document_read_only(const document::Document &doc) const;
+
   // -- tabs (stage 14) -----------------------------------------------------
   // Every tab keeps its own cursor, scroll, selection, undo journal and
   // view state; switching rebinds the shared surfaces (editor body, syntax

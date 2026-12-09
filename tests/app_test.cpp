@@ -11000,3 +11000,188 @@ TEST_CASE("git plugin: dashboard cold status degrades cleanly") {
   REQUIRE_FALSE(history.empty());
   CHECK(history.front().text == "git: no repository status available");
 }
+
+// -- generated buffers (phase 18, V3a) --------------------------------------
+
+TEST_CASE("open_buffer_text opens a named generated buffer read-only") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string name = "a/example.txt (HEAD)";
+  const std::string text = "alpha\nbeta\ngamma\n";
+
+  REQUIRE(app.open_buffer_text(name, text, /*read_only=*/true));
+
+  CHECK(app.tab_count() == 2); // the seed tab survives; the buffer appends
+  CHECK(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(1) == name);
+  CHECK(otter::test::text_of(app.document()) == text);
+  CHECK(app.editor().read_only());
+  CHECK_FALSE(app.document().modified());
+  CHECK(app.session_path().empty());
+  CHECK(app.tab_path(1).empty());
+  CHECK_FALSE(app.tab_dirty(1));
+  // The user's original tab stays untouched behind it.
+  CHECK_FALSE(app.tab_document(0).modified());
+}
+
+TEST_CASE("a generated buffer rejects typed input and save") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string text = "alpha\nbeta\n";
+  REQUIRE(app.open_buffer_text("b/example.txt (worktree)", text, true));
+
+  // Save is refused before any path/dialog exists.
+  otter::test::run_command(app, "save_file");
+  CHECK(app.status_notice() == "Read-only buffer");
+  CHECK(app.popup_count() == 0);
+  CHECK(app.session_path().empty());
+
+  // A typed event through the loop is a rejected no-op. run() is the
+  // window-creating path the event loop needs (pump_frame_for_test alone
+  // assumes run() already built one).
+  otter::sdl::push_text_input("X");
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(otter::test::text_of(app.document()) == text);
+  CHECK_FALSE(app.document().modified());
+  CHECK_FALSE(app.editor().on_text_input("Y"));
+  // No journal entries backed the generated body, so undo is a no-op too.
+  CHECK_FALSE(app.editor().undo());
+  CHECK(otter::test::text_of(app.document()) == text);
+}
+
+TEST_CASE("a generated buffer closes clean with no card") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.open_buffer_text("a/generated (index)", "x\n", true));
+  REQUIRE(app.tab_count() == 2);
+  REQUIRE_FALSE(app.tab_dirty(1));
+
+  CHECK(app.close_tab(1));
+  CHECK(app.tab_count() == 1);
+  CHECK(app.popup_count() == 0); // no unsaved-changes card
+}
+
+TEST_CASE("two open_buffer_text calls make independent tabs") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.open_buffer_text("same name", "one\n", true));
+  REQUIRE(app.open_buffer_text("same name", "two\n", true));
+
+  CHECK(app.tab_count() == 3); // seed + two generated buffers
+  CHECK(app.tab_display_name(1) == "same name");
+  CHECK(app.tab_display_name(2) == "same name");
+  CHECK(otter::test::text_of(app.tab_document(1)) == "one\n");
+  CHECK(otter::test::text_of(app.tab_document(2)) == "two\n");
+  CHECK(app.active_tab_index() == 2);
+}
+
+TEST_CASE("a generated buffer stays out of the session file") {
+  REQUIRE(g_dummy_env);
+  // The suite's headless env turns sessions off; this case pins its own
+  // config dir and opts back in before constructing the App.
+  const Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const std::string config =
+      otter::test::fresh_temp_dir("otter_generated_session_config");
+  std::filesystem::create_directories(config);
+  const Scoped_env_var config_dir("OTTER_CONFIG_DIR", config.c_str());
+  const std::string root =
+      otter::test::fresh_temp_dir("otter_generated_session_root");
+  std::filesystem::create_directories(root);
+  const Scoped_env_var workspace("OTTER_ROOT", root.c_str());
+
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.open_buffer_text("a/file (HEAD)", "alpha\n", true));
+    REQUIRE(app.save_session());
+    const std::string json = otter::test::read_file(app.session_file_path());
+    CHECK(json.find("a/file (HEAD)") == std::string::npos);
+    CHECK(json.find("alpha") == std::string::npos);
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.restore_session(); // no row resurrects the generated buffer
+    CHECK(app.tab_count() == 1);
+    CHECK_FALSE(app.editor().read_only());
+  }
+}
+
+TEST_CASE("a generated buffer refuses the Lua doc-write surface") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string text = "alpha\nbeta\n";
+  REQUIRE(app.open_buffer_text("a/lua (HEAD)", text, true));
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  // otter.buffer.* and the doc usertype share checked_writable: a rule or a
+  // built-in command (org todo cycling, checkbox toggling) that writes the
+  // document directly must be refused exactly like typing.
+  const sol::protected_function_result inserted = view.safe_script(
+      "otter.buffer.insert(0, 'X')", sol::script_pass_on_error);
+  CHECK_FALSE(inserted.valid());
+  const sol::protected_function_result erased =
+      view.safe_script("otter.buffer.erase(0, 1)", sol::script_pass_on_error);
+  CHECK_FALSE(erased.valid());
+  CHECK(otter::test::text_of(app.document()) == text);
+  CHECK_FALSE(app.document().modified());
+}
+
+TEST_CASE("a generated buffer refuses save-as before the dialog") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.open_buffer_text("b/pick (worktree)", "x\n", true));
+
+  otter::test::run_command(app, "save_file_as");
+  CHECK(app.status_notice() == "Read-only buffer");
+  CHECK(app.popup_count() == 0);
+}
+
+TEST_CASE("opening a file never consumes a generated buffer") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string path =
+      otter::test::write_file("otter_generated_open.txt", "file\n");
+  REQUIRE(app.open_buffer_text("a/gen (HEAD)", "gen\n", true));
+  REQUIRE(app.tab_count() == 2);
+
+  // The generated tab is content, not the startup placeholder: the file
+  // appends instead of replacing it, and the fresh tab is editable (the
+  // read-only latch belongs to the buffer, not the slot).
+  REQUIRE(app.load_file(path));
+  CHECK(app.tab_count() == 3);
+  CHECK(app.tab_display_name(1) == "a/gen (HEAD)");
+  CHECK(app.tab_path(1).empty());
+  CHECK(app.tab_path(2) == path);
+  CHECK(app.active_tab_index() == 2);
+  CHECK_FALSE(app.editor().read_only());
+  CHECK(app.editor().on_text_input("Z")); // the new file takes edits
+  CHECK(otter::test::text_of(app.document()) == "Zfile\n");
+}
+
+TEST_CASE("on_tab_opened fires for a generated buffer") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    GEN_OPENED = 0
+    GEN_PATH = "unset"
+    otter.hook.add("on_tab_opened", function(path)
+      GEN_OPENED = GEN_OPENED + 1
+      GEN_PATH = path
+    end)
+  )lua");
+
+  REQUIRE(app.open_buffer_text("a/hook (HEAD)", "h\n", true));
+  CHECK(view["GEN_OPENED"].get<int>() == 1);
+  CHECK(view["GEN_PATH"].get<std::string>().empty());
+}

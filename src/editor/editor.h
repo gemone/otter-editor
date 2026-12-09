@@ -148,6 +148,15 @@ public:
   // selection.
   bool on_key_action(Key_action key, bool extend = false);
 
+  // -- read-only latch (phase 18, V3a) --------------------------------------
+  // Per Editor (one per Tab), so two panes showing the same buffer share it.
+  // Every mutating entry point returns false (cut_selection returns nullopt)
+  // without touching the bytes, throwing or posting a notice — the caller
+  // decides the UX. Motions, selections, search, yank and scroll keep
+  // working, and toggling the latch off restores editing.
+  void set_read_only(bool on) { read_only_ = on; }
+  bool read_only() const { return read_only_; }
+
   // Place the caret at a byte offset (mouse click). extend = shift+click:
   // the caret moves and the existing anchor is kept (or is armed at the old
   // caret when nothing was selected). A plain click drops extra cursors.
@@ -785,6 +794,9 @@ public:
   bool typing_continues_ = false;
   // The indent ask-point (ruling 7); null = the built-in default.
   Indent_provider indent_provider_;
+  // The per-buffer read-only latch. Every mutation funnel checks it; the
+  // commands keep returning false rather than silently no-oping.
+  bool read_only_ = false;
 };
 
 } // namespace otter::editor

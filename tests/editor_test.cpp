@@ -3541,6 +3541,124 @@ TEST_CASE("reset drops every view slot's caret") {
   CHECK(editor.cursor(1).byte() == 0);
 }
 
+// -- per-buffer read-only latch (phase 18, V3a) ----------------------------
+
+TEST_CASE("read-only rejects every mutating entry point") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "alpha\nbeta\ngamma\n");
+  doc.mark_clean();
+  // Fill the unnamed register while editing is still allowed.
+  REQUIRE(editor.select_range(0, 5));
+  REQUIRE(editor.yank_selection().has_value());
+  REQUIRE(editor.select_range(2, 2));
+
+  CHECK_FALSE(editor.read_only());
+  editor.set_read_only(true);
+  REQUIRE(editor.read_only());
+
+  const std::string before = doc.text_in_range(0, doc.byte_length());
+
+  // typing and the key-action mutators
+  CHECK_FALSE(editor.on_text_input("X"));
+  CHECK_FALSE(editor.on_key_action(Key_action::backspace));
+  CHECK_FALSE(editor.on_key_action(Key_action::del));
+  CHECK_FALSE(editor.on_key_action(Key_action::enter));
+  CHECK_FALSE(editor.on_key_action(Key_action::tab));
+
+  // command-surface mutators
+  CHECK_FALSE(editor.delete_to_line_end());
+  CHECK_FALSE(editor.delete_line());
+  CHECK_FALSE(editor.delete_word_forward());
+  CHECK_FALSE(editor.paste_after("Z"));
+  CHECK_FALSE(editor.paste_before("Z"));
+  CHECK_FALSE(editor.paste("Z"));
+  CHECK_FALSE(editor.join_lines());
+  CHECK_FALSE(editor.set_line_indent(0, 4));
+  CHECK_FALSE(editor.apply_replacements(
+      {otter::editor::Text_replacement{0, 1, "Q"}}, "format"));
+
+  // a live selection survives, but deleting/replacing it is refused
+  REQUIRE(editor.select_range(0, 5));
+  CHECK_FALSE(editor.delete_selection());
+  CHECK_FALSE(editor.cut_selection().has_value());
+  CHECK_FALSE(editor.replace_ranges({{0, 5}}, "Q", "rename"));
+
+  // the register paste commands are refused even with a filled register
+  CHECK_FALSE(editor.paste_unnamed());
+  CHECK_FALSE(editor.paste_unnamed_after());
+  CHECK_FALSE(editor.begin_paste(/*linewise=*/false));
+  CHECK_FALSE(editor.paste_parts(/*linewise=*/false));
+
+  CHECK(doc.text_in_range(0, doc.byte_length()) == before);
+  CHECK_FALSE(doc.modified());
+  // No rejected edit recorded anything: undo/redo are no-ops and the bytes
+  // stay.
+  CHECK_FALSE(editor.undo());
+  CHECK_FALSE(editor.redo());
+  CHECK(doc.text_in_range(0, doc.byte_length()) == before);
+  CHECK_FALSE(doc.modified());
+}
+
+TEST_CASE("read-only keeps yank and motion; toggling off restores editing") {
+  Document doc;
+  Editor editor(doc);
+  doc.insert(0, "one two\nthree\n");
+  doc.mark_clean();
+  editor.set_read_only(true);
+
+  // copy/yank stay available (only cuts are edits)
+  REQUIRE(editor.select_range(0, 3));
+  CHECK(editor.yank_selection().has_value());
+  CHECK(editor.copy_selection() == std::string("one"));
+  editor.on_click(0);
+  CHECK(editor.yank_line() == "one two\n");
+
+  // motions and selections still move
+  editor.on_click(0);
+  CHECK(editor.move_word_forward());
+  CHECK(editor.move_doc_end());
+  CHECK(editor.select_line());
+  CHECK(editor.has_selection());
+  CHECK(editor.clear_selection());
+
+  // the latch is not a one-way door
+  editor.set_read_only(false);
+  CHECK_FALSE(editor.read_only());
+  editor.on_click(0);
+  CHECK(editor.on_text_input("Q"));
+  CHECK(doc.text_in_range(0, 1) == "Q");
+  CHECK(doc.modified());
+}
+
+TEST_CASE("read-only freezes an in-flight progressive paste") {
+  Document doc;
+  Editor editor(doc);
+  const std::string big(2u << 20, 'p');
+  doc.insert(0, big);
+  doc.mark_clean();
+  // Yank the whole buffer: over the inline cap it streams into the payload
+  // store, so the register holds references rather than bytes.
+  REQUIRE(editor.select_range(0, big.size()));
+  (void)editor.yank_selection();
+  editor.wait_pending_edits();
+  REQUIRE(editor.select_range(0, 0));
+  REQUIRE(editor.paste_unnamed()); // > 1 MiB: progressive
+  REQUIRE(editor.paste_active());
+  const std::size_t streamed = doc.byte_length();
+  REQUIRE(streamed > big.size());
+
+  editor.set_read_only(true);
+  editor.advance_paste(); // no-op under the latch
+  CHECK(doc.byte_length() == streamed);
+
+  // Releasing the latch lets the same job drain again.
+  editor.set_read_only(false);
+  while (editor.paste_active())
+    editor.advance_paste();
+  CHECK(doc.byte_length() == big.size() * 2);
+}
+
 TEST_CASE("a streaming paste keeps its originating view slot") {
   const std::string dir =
       otter::test::fresh_temp_dir("otter_paste_slot_affinity");

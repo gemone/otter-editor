@@ -852,6 +852,12 @@ void App::setup_keymap() {
 
   // -- files ------------------------------------------------------------------
   add_command("save_file_as", "Save to a chosen path", "file", [this] {
+    // The dialog must not even open for a buffer that can never be
+    // written: a generated read-only buffer has no target path.
+    if (tab().editor.read_only()) {
+      status_notice_ = "Read-only buffer";
+      return;
+    }
     dialog_intent_ = detail::Dialog_intent::save_as;
     dialog_.show_save(*window_);
   });

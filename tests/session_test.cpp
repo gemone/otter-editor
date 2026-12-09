@@ -1162,3 +1162,40 @@ TEST_CASE("a deeply nested session layout degrades instead of overflowing") {
     CHECK(app.editor_pane_count() == 1);
   }
 }
+
+TEST_CASE("a skipped read-only tab keeps the saved active row aligned") {
+  REQUIRE(g_env);
+  const std::string root = make_root("otter_session_generated_active_root");
+  const std::string a = write_in(root, "a.txt", "a\n");
+  const std::string b = write_in(root, "b.txt", "b\n");
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    REQUIRE(app.open_buffer_text("a/generated (HEAD)", "x\n", true));
+    REQUIRE(app.load_file(a)); // appends: the generated tab is not a
+                               // placeholder to consume
+    REQUIRE(app.load_file(b));
+    REQUIRE(app.switch_tab(2)); // a.txt active, with b.txt after it
+    CHECK(app.tab_path(2) == a);
+    CHECK(app.save_session());
+
+    const auto data =
+        otter::app::parse_session(read_file(app.session_file_path()));
+    REQUIRE(data.has_value());
+    REQUIRE(data->panes.size() == 1);
+    const auto &pane = data->panes.front();
+    REQUIRE(pane.tabs.size() == 2); // the generated row and the seed are gone
+    CHECK(pane.tabs[0].path == a);
+    CHECK(pane.tabs[1].path == b);
+    // The live index was 2 (a.txt); in the filtered rows that is row 0.
+    CHECK(pane.active_tab == 0);
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    app.restore_session();
+    CHECK(app.tab_count() == 2);
+    CHECK(app.active_tab_index() == 0);
+    CHECK(app.session_path() == a);
+  }
+}

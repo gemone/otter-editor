@@ -1104,7 +1104,11 @@ bool App::open_tab(const std::string &path) {
   // buffer. The scratch session carries the heap read's path adoption.
   const bool pane_empty = focused_editor_pane()->tabs.empty();
   const bool placeholder = !pane_empty && !tab().restored_placeholder &&
-                           !tab().session.has_path() && !doc_dirty();
+                           !tab().session.has_path() && !doc_dirty() &&
+                           // A generated read-only buffer is content, not
+                           // an empty scratch slot: opening a file must
+                           // append, never consume the diff side.
+                           !tab().editor.read_only();
   if (!placeholder) {
     // An empty pane has no outgoing buffer to park: append straight in.
     if (!pane_empty) {
@@ -1139,6 +1143,9 @@ void App::finish_buffer_swap(
   // below depends on HOW the buffer opened, not on the (then empty) handle.
   const bool streamed = mapped != nullptr;
   drop_buffer_surfaces();
+  // A file-backed buffer is always editable: the slot may have held a
+  // generated read-only buffer before (placeholder or reopen).
+  t.editor.set_read_only(false);
   // The bytes are about to be replaced wholesale, so even a latched
   // response that somehow survived the swaps in between can never answer
   // for the new body — the belt-and-braces reset (the latch normally only
@@ -1459,6 +1466,47 @@ void App::open_fresh_tab(Tab_origin origin) {
   append_tab();
   rebind_active_surfaces();
   note_tab_opened(origin, std::string_view{});
+}
+
+// A generated buffer (a diff side, V4) is a NEW tab: the active tab is
+// never consumed. Only the body wiring runs; every path-keyed side effect
+// (journal, watcher, recent files, session row, LSP binding, streaming) is
+// skipped because the session has no path. The latch goes on before the
+// bytes land so no event can interleave an edit into the generated body.
+bool App::open_buffer_text(std::string name, std::string text,
+                           bool read_only) {
+  if (refuse_if_streaming())
+    return false;
+  // Content takes the window: a generated buffer must not load behind the
+  // startup dashboard (the same field-report shape as load_file).
+  if (dashboard_active_)
+    exit_dashboard_to_default();
+  park_active_tab();
+  // The outgoing buffer's parse survives the switch (open_tab's park).
+  if (syntax_tab_ != nullptr)
+    syntax_.park(syntax_tab_->id, syntax_tab_->doc);
+  append_tab();
+  Tab &t = tab();
+  t.editor.set_read_only(read_only);
+  t.session.adopt_title(std::move(name));
+  // Rebind the body BEFORE set_text streams its change events, exactly like
+  // finish_buffer_swap: no pane may observe the new bytes through an old
+  // attachment. open_syntax_for resolves a pathless buffer to plain text.
+  rebind_active_surfaces();
+  t.doc.set_text(text);
+  t.doc.mark_clean();
+  note_tab_opened(Tab_origin::user_open, std::string_view{});
+  return true;
+}
+
+bool App::document_read_only(const document::Document &doc) const {
+  // The latch lives on the per-buffer Editor (one per tab, shared by every
+  // pane showing the buffer). Resolving by document identity also covers a
+  // script holding a background buffer's handle.
+  for (const auto &tab : tabs_)
+    if (&tab->doc == &doc)
+      return tab->editor.read_only();
+  return false;
 }
 
 // The one opened-hook policy (see open_fresh_tab/open_tab): the restore's
@@ -2195,6 +2243,12 @@ bool App::open_path(const std::filesystem::path &path) {
 }
 
 void App::save_file() {
+  if (tab().editor.read_only()) {
+    // A generated buffer has no path to save onto and must never reach the
+    // save-as dialog: refuse with the one wording the seam promises.
+    status_notice_ = "Read-only buffer";
+    return;
+  }
   if (tab().editor.has_pending_edit_job()) {
     status_notice_ = "Cutting... save when it finishes";
     return;
@@ -2213,6 +2267,10 @@ void App::save_file() {
 }
 
 void App::save_file_as(const std::string &path) {
+  if (tab().editor.read_only()) {
+    status_notice_ = "Read-only buffer";
+    return;
+  }
   if (tab().editor.has_pending_edit_job()) {
     status_notice_ = "Cutting... save when it finishes";
     return;

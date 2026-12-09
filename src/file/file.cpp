@@ -400,10 +400,13 @@ Result<std::string> File_session::load(const std::string &path) {
   if (!content)
     return std::unexpected(content.error());
   path_ = path;
+  title_.clear(); // the path replaces any synthetic title
   return std::move(*content);
 }
 
 std::string File_session::display_name() const {
+  if (!title_.empty())
+    return title_;
   if (path_.empty())
     return "Untitled";
   const auto pos = path_.find_last_of("/\\"); // both separators, portable

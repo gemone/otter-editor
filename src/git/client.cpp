@@ -1,6 +1,7 @@
 #include "git/client.h"
 
 #include "git/command.h"
+#include "git/editor.h"
 #include "git/executor.h"
 #include "log/log.h"
 #include "platform/config.h"
@@ -569,7 +570,11 @@ struct Client::Impl {
   }
 };
 
-Client::Client() : impl_(std::make_unique<Impl>()) {}
+Client::Client() : impl_(std::make_unique<Impl>()) {
+  // Sessions left behind by a crashed editor are useless and unbounded;
+  // reaping them is cheap and must never affect startup.
+  sweep_stale_editor_dirs();
+}
 Client::~Client() = default;
 
 void Client::discover(std::filesystem::path workspace_root) {
@@ -1519,6 +1524,82 @@ Git_request Client::submit_runner(
   return Git_request{id, std::move(slot)};
 }
 
+Editor_request Client::submit_editor(
+    Lane lane, std::function<Command_result(std::stop_token)> run,
+    std::shared_ptr<Editor_slot> slot) {
+  if (impl_->shutting_down)
+    return {};
+
+  const std::uint64_t id = impl_->executor.submit_task(
+      lane, [slot, run = std::move(run)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        try {
+        const Command_result result = run(stop);
+        const bool cancelled = stop.stop_requested() || result.cancelled;
+        bool timed_out = false;
+        bool failed = false;
+        std::string error;
+        if (!cancelled) {
+          if (result.timed_out) {
+            // A timed-out editor is a failure whose reason is the deadline;
+            // the caller still gets the flag so it can say "timeout".
+            timed_out = true;
+            failed = true;
+            error = "git command timed out";
+          } else if (!result.ok()) {
+            failed = true;
+            error = result.output_truncated
+                        ? "git output truncated"
+                        : (result.err.empty() ? "git command failed"
+                                              : result.err);
+          }
+          // Exit 0 with a truncated capture is still a successful edit: the
+          // output is tiny and the message already round-tripped.
+        }
+
+        // Cleanup precedes the publish: the caller must never observe a
+        // settled slot while its session directory is still on disk.
+        std::filesystem::path dir;
+        {
+          std::lock_guard lock(slot->mutex);
+          dir = slot->dir;
+        }
+        editor_detail::remove_dir_quiet(dir);
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->timed_out = timed_out;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->out = std::move(result.out);
+        slot->err = std::move(result.err);
+        slot->exit_code = result.exit_code;
+        slot->done = true;
+        } catch (...) {
+          // Every outcome settles once: a throw between publishing the dir
+          // and the settle must not leave callers polling forever.
+          std::filesystem::path dir;
+          {
+            std::lock_guard lock(slot->mutex);
+            dir = slot->dir;
+          }
+          editor_detail::remove_dir_quiet(dir);
+          std::lock_guard lock(slot->mutex);
+          slot->failed = true;
+          slot->error = "editor session failed unexpectedly";
+          slot->done = true;
+        }
+      });
+  return Editor_request{id, std::move(slot)};
+}
+
 Git_request Client::submit_git(std::filesystem::path root,
                                std::vector<std::string> args,
                                std::chrono::milliseconds timeout,
@@ -1568,6 +1649,59 @@ Git_request Client::request_shell(std::filesystem::path repo_root,
        timeout](std::stop_token stop) -> Command_result {
         return run_shell(work_root, line, timeout, stop);
       });
+}
+
+Editor_request Client::request_editor(std::filesystem::path repo_root,
+                                      std::vector<std::string> args,
+                                      std::chrono::milliseconds timeout) {
+  if (impl_->shutting_down)
+    return {};
+  if (args.empty())
+    return {};
+  for (const std::string &arg : args)
+    if (arg.find('\0') != std::string::npos)
+      return {};
+
+  auto slot = std::make_shared<Editor_slot>();
+  const std::filesystem::path work_root = repo_root;
+  return submit_editor(
+      Lane::network,
+      [work_root, args = std::move(args), timeout,
+       slot](std::stop_token stop) -> Command_result {
+        // A setup failure is reported through the runner's spawn_failed
+        // path so the caller sees one settle shape for every outcome.
+        Command_result setup_failure;
+        setup_failure.spawn_failed = true;
+
+        const std::filesystem::path cache = platform::cache_dir();
+        if (cache.empty()) {
+          setup_failure.err = "no cache directory";
+          return setup_failure;
+        }
+        const std::filesystem::path dir = editor_detail::make_editor_dir(cache);
+        if (dir.empty()) {
+          setup_failure.err = "cannot create the editor session directory";
+          return setup_failure;
+        }
+        if (!editor_detail::write_script(dir)) {
+          editor_detail::remove_dir_quiet(dir);
+          setup_failure.err = "cannot write the editor helper script";
+          return setup_failure;
+        }
+
+        // Published before git starts: the caller polls this path to learn
+        // when the helper is waiting for an answer.
+        {
+          std::lock_guard lock(slot->mutex);
+          slot->dir = dir;
+        }
+
+        const std::string editor =
+            editor_detail::editor_env_value(editor_detail::script_path(dir));
+        return run(work_root, args, timeout, stop,
+                   {{"GIT_EDITOR", editor}, {"GIT_SEQUENCE_EDITOR", editor}});
+      },
+      std::move(slot));
 }
 
 Git_request Client::request_checkout(std::filesystem::path repo_root,

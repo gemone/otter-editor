@@ -54,6 +54,9 @@ inline constexpr std::chrono::milliseconds k_status_timeout{10'000};
 inline constexpr std::chrono::milliseconds k_local_timeout{30'000};
 inline constexpr std::chrono::milliseconds k_worktree_timeout{10'000};
 inline constexpr std::chrono::milliseconds k_network_timeout{120'000};
+// An interactive editor may legitimately stay open for a long time; ten
+// minutes is the kernel's backstop, not a prompt.
+inline constexpr std::chrono::milliseconds k_editor_timeout{600'000};
 
 // Runs `git <args>` with `repo` as the working directory (empty = inherit).
 // A requested stop kills the child and reports cancelled. Every call

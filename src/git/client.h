@@ -11,6 +11,7 @@
 #pragma once
 
 #include "git/command.h"
+#include "git/editor.h"
 #include "git/log.h"
 #include "git/merge.h"
 #include "git/patch.h"
@@ -471,6 +472,23 @@ public:
                             std::chrono::milliseconds timeout =
                                 k_network_timeout);
 
+  // Interactive git (G-K10/D17): runs `args` with GIT_EDITOR and
+  // GIT_SEQUENCE_EDITOR pointed at a per-session helper script under
+  // platform::cache_dir()/git-editor/. The helper copies git's file into
+  // message.txt, writes `request`, and waits up to ten minutes for
+  // complete(dir, accept) to publish `done`/`exit`; user text only travels
+  // through files, never through a shell. The job runs on the network lane
+  // (a waiting editor must not block local status/writes) and `timeout` is
+  // the hard backstop. An empty argv or an embedded NUL settles
+  // synchronously with id 0 and a null slot. The session directory is
+  // removed before the slot settles, so `done` implies the directory is
+  // gone. shutdown() cancels a waiting editor; cancel(id) cannot (editor
+  // jobs are not discovery requests), so the owner waits on the slot.
+  // Main thread only.
+  Editor_request request_editor(
+      std::filesystem::path repo_root, std::vector<std::string> args,
+      std::chrono::milliseconds timeout = k_editor_timeout);
+
   // Main-thread frame seam: installs every completed result whose
   // generation is current and drops stale/cancelled ones. Returns true when
   // a current result was installed — including the "no repository" outcome
@@ -518,6 +536,14 @@ private:
   Git_request submit_runner(Lane lane,
                             std::function<Command_result(std::stop_token)> run,
                             Preflight preflight = {});
+
+  // The shared worker exit for the interactive editor: runs `run` (which
+  // builds the session and launches git), removes the session directory it
+  // published, and only then settles `slot`. Running cleanup before the
+  // settle is what makes "done implies the directory is gone" true.
+  Editor_request submit_editor(
+      Lane lane, std::function<Command_result(std::stop_token)> run,
+      std::shared_ptr<Editor_slot> slot);
 
   // Shared entry for the typed writes: validates nothing itself; callers
   // validate their arguments before calling.

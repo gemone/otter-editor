@@ -6,6 +6,7 @@
 #include "git/cache.h"
 #include "git/client.h"
 #include "git/command.h"
+#include "git/editor.h"
 #include "git/executor.h"
 #include "git/log.h"
 #include "git/log_cache.h"
@@ -5106,4 +5107,397 @@ TEST_CASE("raw R5 shutdown while a shell runs settles cancelled") {
   const Git_snapshot snapshot = settle_git(request.slot);
   CHECK(snapshot.cancelled);
   CHECK_FALSE(snapshot.timed_out);
+}
+
+// ---------------------------------------------------------------------------
+// Interactive GIT_EDITOR bridge (G-K10): session protocol, accept/reject,
+// timeout, shutdown and the startup sweep. Every case points
+// OTTER_CACHE_DIR at its own directory so the shared harness cache is never
+// touched.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Editor_snapshot {
+  bool cancelled = false;
+  bool timed_out = false;
+  bool failed = false;
+  std::string error;
+  std::string out;
+  std::string err;
+  int exit_code = -1;
+};
+
+Editor_snapshot settle_editor(
+    const std::shared_ptr<otter::git::Editor_slot> &slot) {
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Editor_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.timed_out = slot->timed_out;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.out = slot->out;
+  snapshot.err = slot->err;
+  snapshot.exit_code = slot->exit_code;
+  return snapshot;
+}
+
+std::filesystem::path editor_dir(
+    const std::shared_ptr<otter::git::Editor_slot> &slot) {
+  std::lock_guard lock(slot->mutex);
+  return slot->dir;
+}
+
+// Waits until the helper has published the request marker, then returns the
+// session directory. Empty on the deadline.
+std::filesystem::path wait_editor_request(
+    const otter::git::Editor_request &request,
+    std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    const std::filesystem::path dir = editor_dir(request.slot);
+    if (!dir.empty() && otter::git::request_present(dir))
+      return dir;
+    if (std::chrono::steady_clock::now() >= deadline)
+      return {};
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+// Identity flags plus gpg signing off, so the case does not depend on the
+// machine's global git config.
+std::vector<std::string> editor_identity_args() {
+  return {"-c", "user.name=Otter", "-c", "user.email=otter@example.com",
+          "-c", "commit.gpgsign=false"};
+}
+
+// The repository has one commit and one staged change, so `commit` reaches
+// the editor deterministically.
+std::filesystem::path staged_repo(const std::string &name) {
+  const auto root = make_repo(name);
+  commit_all(root, "base", 0);
+  write_file(root / "staged.txt", "staged change\n");
+  git_ok(root, {"add", "staged.txt"});
+  return root;
+}
+
+} // namespace
+
+TEST_CASE("editor E1 an accepted message runs the commit") {
+  const Scoped_cache_dir cache(
+      otter::test::fresh_temp_dir("otter_git_editor_accept_cache"));
+  const auto root = make_repo("otter_git_editor_accept");
+  write_file(root / "a.txt", "hello\n");
+  git_ok(root, {"add", "a.txt"});
+
+  otter::git::Client client;
+  std::vector<std::string> args = editor_identity_args();
+  args.push_back("commit");
+  const otter::git::Editor_request request =
+      client.request_editor(root, std::move(args));
+  REQUIRE(request.id > 0);
+  REQUIRE(request.slot != nullptr);
+
+  const std::filesystem::path dir = wait_editor_request(request);
+  REQUIRE_FALSE(dir.empty());
+  CHECK(otter::git::request_present(request.slot));
+  REQUIRE(std::filesystem::exists(dir / "message.txt"));
+
+  CHECK(otter::git::complete(dir, true, "subject line\n"));
+  const Editor_snapshot snapshot = settle_editor(request.slot);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.timed_out);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 0);
+  // %B reproduces the stored body; git's record terminator adds one '\n'.
+  CHECK(git_ok(root, {"log", "-1", "--format=%B"}).out == "subject line\n\n");
+  CHECK_FALSE(std::filesystem::exists(dir));
+}
+
+TEST_CASE("editor E2 a rejected message fails the commit and keeps HEAD") {
+  const Scoped_cache_dir cache(
+      otter::test::fresh_temp_dir("otter_git_editor_reject_cache"));
+  const auto root = staged_repo("otter_git_editor_reject");
+  const std::string head = head_oid(root);
+
+  otter::git::Client client;
+  std::vector<std::string> args = editor_identity_args();
+  args.push_back("commit");
+  const otter::git::Editor_request request =
+      client.request_editor(root, std::move(args));
+  REQUIRE(request.id > 0);
+  const std::filesystem::path dir = wait_editor_request(request);
+  REQUIRE_FALSE(dir.empty());
+
+  CHECK(otter::git::complete(dir, false));
+  const Editor_snapshot snapshot = settle_editor(request.slot);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.timed_out);
+  CHECK(snapshot.failed);
+  CHECK(snapshot.exit_code != 0);
+  CHECK(head_oid(root) == head);
+  CHECK_FALSE(std::filesystem::exists(dir));
+}
+
+TEST_CASE("editor E3 a UTF-8 message round-trips byte for byte") {
+  const Scoped_cache_dir cache(
+      otter::test::fresh_temp_dir("otter_git_editor_utf8_cache"));
+  const auto root = make_repo("otter_git_editor_utf8");
+  write_file(root / "a.txt", "hello\n");
+  git_ok(root, {"add", "a.txt"});
+
+  otter::git::Client client;
+  std::vector<std::string> args = editor_identity_args();
+  args.push_back("commit");
+  const otter::git::Editor_request request =
+      client.request_editor(root, std::move(args));
+  REQUIRE(request.id > 0);
+  const std::filesystem::path dir = wait_editor_request(request);
+  REQUIRE_FALSE(dir.empty());
+
+  const std::string message =
+      "\xE7\x89\x88\xE6\x9C\xAC: \xE4\xBF\xAE\xE5\xA4\x8D \xC3\xA9 "
+      "\xE2\x80\x94\n\nbody line\n";
+  CHECK(otter::git::complete(dir, true, message));
+  const Editor_snapshot snapshot = settle_editor(request.slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 0);
+  CHECK(git_ok(root, {"log", "-1", "--format=%B"}).out == message + "\n");
+}
+
+TEST_CASE("editor E4 an empty argv or a NUL is rejected synchronously") {
+  const Scoped_cache_dir cache(
+      otter::test::fresh_temp_dir("otter_git_editor_invalid_cache"));
+  const auto root = make_repo("otter_git_editor_invalid");
+  otter::git::Client client;
+
+  const otter::git::Editor_request empty = client.request_editor(root, {});
+  CHECK(empty.id == 0);
+  CHECK(empty.slot == nullptr);
+
+  const std::string with_nul("comm\0it", 7);
+  const otter::git::Editor_request nul =
+      client.request_editor(root, {"commit", with_nul});
+  CHECK(nul.id == 0);
+  CHECK(nul.slot == nullptr);
+}
+
+TEST_CASE("editor E5 rebase -i drops the middle commit") {
+  const Scoped_cache_dir cache(
+      otter::test::fresh_temp_dir("otter_git_editor_rebase_cache"));
+  const auto root = make_repo("otter_git_editor_rebase");
+  commit_all(root, "one", 0);
+  commit_all(root, "two", 1);
+  const std::string middle_oid = head_oid(root); // the commit to drop
+  commit_all(root, "three", 2);
+
+  otter::git::Client client;
+  std::vector<std::string> args = editor_identity_args();
+  args.insert(args.end(), {"rebase", "-i", "HEAD~2"});
+  const otter::git::Editor_request request =
+      client.request_editor(root, std::move(args));
+  REQUIRE(request.id > 0);
+  const std::filesystem::path dir = wait_editor_request(request);
+  REQUIRE_FALSE(dir.empty());
+
+  const std::string todo = read_text(dir / "message.txt");
+  REQUIRE(todo.find("pick ") != std::string::npos);
+  REQUIRE(todo.find(middle_oid.substr(0, 7)) != std::string::npos);
+
+  // Keep every line except the accepted middle commit's pick.
+  std::string filtered;
+  bool dropped = false;
+  std::size_t start = 0;
+  while (start < todo.size()) {
+    std::size_t end = todo.find('\n', start);
+    if (end == std::string::npos)
+      end = todo.size();
+    const std::string line = todo.substr(start, end - start);
+    start = end + 1;
+    if (!dropped && line.rfind("pick ", 0) == 0 &&
+        line.find(middle_oid.substr(0, 7)) != std::string::npos) {
+      dropped = true;
+      continue;
+    }
+    filtered += line;
+    filtered.push_back('\n');
+  }
+  REQUIRE(dropped);
+
+  CHECK(otter::git::complete(dir, true, filtered));
+  const Editor_snapshot snapshot = settle_editor(request.slot);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK_FALSE(snapshot.timed_out);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 0);
+  CHECK(git_ok(root, {"log", "--format=%s"}).out == "three\none\n");
+  CHECK_FALSE(std::filesystem::exists(root / "commit-1.txt"));
+  CHECK(std::filesystem::exists(root / "commit-0.txt"));
+  CHECK(std::filesystem::exists(root / "commit-2.txt"));
+  CHECK_FALSE(std::filesystem::exists(dir));
+}
+
+TEST_CASE("editor E6 a short timeout settles timed_out and keeps HEAD") {
+  const Scoped_cache_dir cache(
+      otter::test::fresh_temp_dir("otter_git_editor_timeout_cache"));
+  const auto root = staged_repo("otter_git_editor_timeout");
+  const std::string head = head_oid(root);
+
+  otter::git::Client client;
+  std::vector<std::string> args = editor_identity_args();
+  args.push_back("commit");
+  const otter::git::Editor_request request =
+      client.request_editor(root, std::move(args),
+                            std::chrono::milliseconds(300));
+  REQUIRE(request.id > 0);
+  // The session directory is published before git starts, so cleanup is
+  // asserted without racing the 300ms deadline for the request marker.
+  const Editor_snapshot snapshot = settle_editor(request.slot);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK(snapshot.timed_out);
+  CHECK(snapshot.failed);
+  CHECK(snapshot.error.find("timed out") != std::string::npos);
+  const std::filesystem::path dir = editor_dir(request.slot);
+  CHECK_FALSE(dir.empty());
+  CHECK_FALSE(std::filesystem::exists(dir));
+  CHECK(head_oid(root) == head);
+}
+
+TEST_CASE("editor E7 shutdown cancels a waiting editor") {
+  const Scoped_cache_dir cache(
+      otter::test::fresh_temp_dir("otter_git_editor_shutdown_cache"));
+  const auto root = staged_repo("otter_git_editor_shutdown");
+  const std::string head = head_oid(root);
+
+  otter::git::Client client;
+  std::vector<std::string> args = editor_identity_args();
+  args.push_back("commit");
+  const otter::git::Editor_request request =
+      client.request_editor(root, std::move(args));
+  REQUIRE(request.id > 0);
+  const std::filesystem::path dir = wait_editor_request(request);
+  REQUIRE_FALSE(dir.empty());
+
+  client.shutdown();
+  const Editor_snapshot snapshot = settle_editor(request.slot);
+  CHECK(snapshot.cancelled);
+  CHECK_FALSE(snapshot.timed_out);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(head_oid(root) == head);
+  CHECK_FALSE(std::filesystem::exists(dir));
+}
+
+TEST_CASE("editor E8 the sweep removes only stale session directories") {
+  const std::filesystem::path cache_root =
+      otter::test::fresh_temp_dir("otter_git_editor_sweep_cache");
+  const Scoped_cache_dir cache(cache_root);
+  const std::filesystem::path base = cache_root / "git-editor";
+  std::filesystem::create_directories(base / "git-edit-old");
+  std::filesystem::create_directories(base / "git-edit-fresh");
+  std::filesystem::create_directories(base / "unrelated");
+  const auto old_time =
+      std::filesystem::file_time_type::clock::now() - std::chrono::hours(2);
+  std::filesystem::last_write_time(base / "git-edit-old", old_time);
+
+  CHECK(otter::git::sweep_stale_editor_dirs() == 1);
+  CHECK_FALSE(std::filesystem::exists(base / "git-edit-old"));
+  CHECK(std::filesystem::exists(base / "git-edit-fresh"));
+  CHECK(std::filesystem::exists(base / "unrelated"));
+}
+
+TEST_CASE("editor E9 a reword rebase drives two editor rounds") {
+  const Scoped_cache_dir cache(
+      otter::test::fresh_temp_dir("otter_git_editor_reword_cache"));
+  const auto root = make_repo("otter_git_editor_reword");
+  for (const auto &[file, msg, step] :
+       std::vector<std::tuple<std::string, std::string, int>>{
+           {"one.txt", "one", 0}, {"two.txt", "two", 1},
+           {"three.txt", "three", 2}}) {
+    write_file(root / file, msg + "\n");
+    git_ok(root, {"add", "-A"});
+    commit_with_date(root, msg, step);
+  }
+
+  otter::git::Client client;
+  std::vector<std::string> args = editor_identity_args();
+  for (const char *extra : {"rebase", "-i", "HEAD~2"})
+    args.emplace_back(extra);
+  const otter::git::Editor_request request =
+      client.request_editor(root, std::move(args));
+  REQUIRE(request.id > 0);
+
+  const std::filesystem::path dir = wait_editor_request(request);
+  REQUIRE_FALSE(dir.empty());
+  std::string todo = read_text(dir / "message.txt");
+  // Lines are "pick <short-oid> <subject>": reword the "three" commit.
+  std::size_t line = 0;
+  bool rewound = false;
+  while (line < todo.size()) {
+    const std::size_t end = todo.find('\n', line);
+    const std::string_view row(todo.data() + line,
+                               (end == std::string::npos ? todo.size() : end) -
+                                   line);
+    if (row.find(" three") != std::string_view::npos &&
+        row.rfind("pick ", 0) == 0) {
+      todo.replace(line, 4, "reword");
+      rewound = true;
+      break;
+    }
+    if (end == std::string::npos)
+      break;
+    line = end + 1;
+  }
+  REQUIRE(rewound);
+  CHECK(otter::git::complete(dir, true, todo));
+
+  // reword opens a SECOND round for the commit message. Wait for the helper
+  // to consume round one first: writing the next message while the old
+  // request marker is still visible would overwrite the todo being read.
+  const auto consumed = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(10);
+  while (otter::git::request_present(dir) &&
+         std::chrono::steady_clock::now() < consumed)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const std::filesystem::path second = wait_editor_request(request);
+  REQUIRE_FALSE(second.empty());
+  CHECK(otter::git::complete(second, true, "reworded three\n"));
+
+  const Editor_snapshot snapshot = settle_editor(request.slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 0);
+  CHECK(git_ok(root, {"log", "-1", "--format=%s"}).out == "reworded three\n");
+  CHECK(git_ok(root, {"rev-list", "--count", "HEAD"}).out == "3\n");
+}
+
+TEST_CASE("editor E10 a missing cache directory fails the session") {
+  const std::filesystem::path blocker =
+      otter::test::fresh_temp_dir("otter_git_editor_nocache");
+  {
+    std::ofstream out(blocker, std::ios::binary);
+    out << "not a directory";
+  }
+  const otter::test::Scoped_env_var cache("OTTER_CACHE_DIR",
+                                          blocker.string().c_str());
+  const auto root = make_repo("otter_git_editor_nocache_repo");
+  otter::git::Client client;
+  std::vector<std::string> args = editor_identity_args();
+  args.push_back("commit");
+  const otter::git::Editor_request request =
+      client.request_editor(root, std::move(args));
+  REQUIRE(request.id > 0);
+  const Editor_snapshot snapshot = settle_editor(request.slot);
+  CHECK(snapshot.failed);
+  CHECK_FALSE(snapshot.timed_out);
+  CHECK_FALSE(snapshot.error.empty());
+}
+
+TEST_CASE("editor E11 complete refuses a removed session directory") {
+  const std::filesystem::path dir =
+      otter::test::fresh_temp_dir("otter_git_editor_gone");
+  std::filesystem::create_directories(dir);
+  CHECK(otter::git::complete(dir, true, "x"));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  CHECK_FALSE(otter::git::complete(dir, true, "x"));
 }

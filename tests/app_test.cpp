@@ -12481,8 +12481,8 @@ TEST_CASE("git panel: a second stash Enter while one is loading is refused") {
   CHECK(app.status_notice() != "A stash diff is still loading");
 }
 
-TEST_CASE("git panel: the Worktrees tab lists linked worktrees and Enter is a "
-          "notice") {
+TEST_CASE("git panel: the Worktrees tab lists linked worktrees and Enter "
+          "switches the workspace") {
   REQUIRE(g_dummy_env);
   Diff_repo repo("otter_app_git_panel_worktrees");
   force_branch_main(repo.root);
@@ -12523,11 +12523,87 @@ TEST_CASE("git panel: the Worktrees tab lists linked worktrees and Enter is a "
   }
   CHECK(saw_sibling);
 
+  // Enter on the sibling row switches the workspace: the existing
+  // set_workspace does the rediscovery and the session identity follows.
+  std::size_t sibling_row = view->rows().size();
+  for (std::size_t i = 0; i < view->rows().size(); ++i)
+    if (path_same(view->rows()[i].id, sibling))
+      sibling_row = i;
+  REQUIRE(sibling_row < view->rows().size());
+  const std::string sibling_id = view->rows()[sibling_row].id;
+  REQUIRE(view->select_row(sibling_row));
   const std::size_t tabs = app.tab_count();
   otter::test::run_command(app, "list_activate");
-  CHECK(app.status_notice() ==
-        "Worktree switching arrives with the workspace slice");
-  CHECK(app.tab_count() == tabs);
+  CHECK(app.status_notice() == "Workspace: " + sibling_id);
+  pump_service_until(app, [&] { return cache_bound_to(app, sibling); });
+  CHECK(app.tab_count() == tabs); // a switch, not a new tab
+}
+
+TEST_CASE("git panel: a missing worktree directory and a single click do not "
+          "switch") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_worktree_guards");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  const std::filesystem::path sibling =
+      otter::test::fresh_temp_dir("otter_app_git_panel_worktree_guard_wt");
+  REQUIRE(otter::git::run(repo.root, {"worktree", "add", sibling.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, 5);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  std::size_t sibling_row = view->rows().size();
+  for (std::size_t i = 0; i < view->rows().size(); ++i)
+    if (path_same(view->rows()[i].id, sibling))
+      sibling_row = i;
+  REQUIRE(sibling_row < view->rows().size());
+  REQUIRE(view->select_row(sibling_row));
+
+  // A single click only selects. A regression would call set_workspace
+  // synchronously, so the notice and the root are compared immediately —
+  // no wall-clock window to outrun.
+  const std::string notice_before = app.status_notice();
+  const std::string root_before = app.workspace_root_string();
+  view->activate_for_test(/*clicks=*/1);
+  CHECK(app.status_notice() == notice_before);
+  CHECK(app.workspace_root_string() == root_before);
+  CHECK(cache_bound_to(app, repo.root));
+
+  // Enter on the CURRENT checkout is a no-op (no rebind, no notice).
+  REQUIRE(view->select_row(0));
+  REQUIRE(view->rows()[0].current);
+  const std::string current_notice = app.status_notice();
+  const std::string current_root = app.workspace_root_string();
+  otter::test::run_command(app, "list_activate");
+  // Nothing changed synchronously: the current row short-circuits.
+  CHECK(app.workspace_root_string() == current_root);
+  CHECK(app.status_notice() == current_notice);
+  CHECK(cache_bound_to(app, repo.root));
+
+  // A vanished directory is refused before set_workspace can fail obscurely.
+  std::error_code ec;
+  std::filesystem::remove_all(sibling, ec);
+  REQUIRE_FALSE(ec);
+  // Back to the sibling row (the current-row check above moved the selection).
+  sibling_row = view->rows().size();
+  for (std::size_t i = 0; i < view->rows().size(); ++i)
+    if (path_same(view->rows()[i].id, sibling))
+      sibling_row = i;
+  REQUIRE(sibling_row < view->rows().size());
+  REQUIRE(view->select_row(sibling_row));
+  otter::test::run_command(app, "list_activate");
+  CHECK(app.status_notice() == "Worktree directory is missing");
+  CHECK(cache_bound_to(app, repo.root));
 }
 
 TEST_CASE("git panel: an install refreshes the visible Stash tab, showing "

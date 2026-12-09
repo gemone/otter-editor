@@ -1125,7 +1125,29 @@ void App::git_panel_activate(const ui::Git_view::Row &row) {
     return;
   }
   if (git_panel_tabs_.active == kWorktreesTab) {
-    status_notice_ = "Worktree switching arrives with the workspace slice";
+    // A single click only selects (the Branches rule); Enter and the double
+    // click switch the workspace. The switch is the existing set_workspace:
+    // rediscovery, generation bump and session identity follow from it.
+    if (git_panel_->activate_clicks() == 1)
+      return;
+    // The target is COPIED: set_workspace runs discovery and a future
+    // synchronous rebuild here would dangle this row reference.
+    const std::string target = row.id;
+    if (target.empty() || row.current)
+      return; // a header/missing row, or already the current checkout
+    std::error_code ec;
+    if (!std::filesystem::is_directory(target, ec)) {
+      // A removed path reports ENOENT (not an error for the user): only a
+      // real access failure is "unavailable".
+      const bool gone = !ec || ec == std::errc::no_such_file_or_directory ||
+                        ec == std::errc::not_a_directory;
+      status_notice_ = gone ? "Worktree directory is missing"
+                            : "Worktree directory is unavailable";
+      return;
+    }
+    status_notice_ =
+        set_workspace(target) ? "Workspace: " + target
+                              : "Cannot switch to " + target;
     return;
   }
   const std::string &path = row.path;

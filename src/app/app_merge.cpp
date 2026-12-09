@@ -54,24 +54,6 @@ std::filesystem::path repo_relative(const std::string &path,
   return relative.lexically_normal();
 }
 
-// True when a line begins with one of git's four 7-character marker
-// prefixes. Eight '<' (or '=') is ordinary text.
-bool marker_prefix(std::string_view text, std::size_t start,
-                   std::size_t content_end) {
-  if (content_end - start < 7)
-    return false;
-  static constexpr std::string_view kPrefixes[] = {
-      "<<<<<<<", "|||||||", "=======", ">>>>>>>"};
-  for (const std::string_view prefix : kPrefixes) {
-    if (text.substr(start, 7) != prefix)
-      continue;
-    if (content_end > start + 7 && text[start + 7] == prefix.front())
-      return false;
-    return true;
-  }
-  return false;
-}
-
 } // namespace
 
 std::vector<document::PropertySpan> merge_marker_spans(std::string_view text) {
@@ -150,9 +132,27 @@ void App::merge_accept(git::Accept_side side) {
     status_notice_ = "Save the file before staging it";
     return;
   }
-  merge_stage_after_save_ = active.session.path();
-  if (!start_save(active.session.path(), /*save_as=*/false))
-    merge_stage_after_save_.clear(); // start_save posted its own refusal
+  // A vector: two tabs can resolve before either save completes.
+  merge_stage_after_save_.push_back(active.session.path());
+  // A refused start (another save in flight) keeps the pending path: the
+  // next successful save of this file stages the resolved bytes.
+  static_cast<void>(start_save(active.session.path(), /*save_as=*/false));
+}
+
+bool App::merge_tab_conflicted(const Tab &tab) const {
+  if (git_cache_ == nullptr || !git_cache_->root())
+    return false;
+  const std::optional<git::Repo_status> &snapshot = git_cache_->get();
+  if (!snapshot || !tab.session.has_path())
+    return false;
+  const std::filesystem::path relative =
+      repo_relative(tab.session.path(), *git_cache_->root());
+  if (relative.empty())
+    return false;
+  for (const git::File_status &file : snapshot->files)
+    if (file.unmerged && relative == from_git_path(file.path))
+      return true;
+  return false;
 }
 
 void App::queue_merge_stage(std::string path) {

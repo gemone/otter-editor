@@ -406,25 +406,23 @@ void App::draw() {
     // revision (the repo must report unmerged rows) and clipped to this
     // pane's visible window — no per-frame document copy.
     if (pane_tab == &tab()) {
-      if (pane_tab->merge_marker_revision != revision) {
+      const std::uint64_t install =
+          git_cache_ != nullptr ? git_cache_->install_seq() : 0;
+      // The install sequence joins the revision: a cold bind/install after
+      // the first draw must re-evaluate the unmerged gate, and a cleared
+      // snapshot must retire the spans.
+      if (pane_tab->merge_marker_revision != revision ||
+          pane_tab->merge_marker_install != install) {
         pane_tab->merge_marker_spans.clear();
-        bool unmerged = false;
-        if (git_cache_ != nullptr) {
-          const auto &snapshot = git_cache_->get();
-          if (snapshot) {
-            for (const git::File_status &file : snapshot->files)
-              if (file.unmerged) {
-                unmerged = true;
-                break;
-              }
-          }
-        }
-        if (unmerged) {
+        constexpr std::uint64_t kMax_marker_scan = 8u * 1024u * 1024u;
+        if (merge_tab_conflicted(*pane_tab) &&
+            pane_tab->doc.byte_length() <= kMax_marker_scan) {
           const std::string text =
               pane_tab->doc.text_in_range(0, pane_tab->doc.byte_length());
           pane_tab->merge_marker_spans = merge_marker_spans(text);
         }
         pane_tab->merge_marker_revision = revision;
+        pane_tab->merge_marker_install = install;
       }
       for (const document::PropertySpan &prop : pane_tab->merge_marker_spans)
         if (prop.start_byte < span.last_byte && prop.end_byte > span.first_byte)

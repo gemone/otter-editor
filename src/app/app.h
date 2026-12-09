@@ -2002,9 +2002,13 @@ private:
     std::string path;
   };
   std::vector<Merge_stage_job> merge_stages_;
-  // A resolved path waiting for its save to land before `git add` runs (the
-  // disk must carry the resolved bytes, not the marker file).
-  std::string merge_stage_after_save_;
+  // Resolved paths waiting for their save to land before `git add` runs
+  // (the disk must carry the resolved bytes, not the marker file). A
+  // vector: two tabs can resolve before either save completes.
+  std::vector<std::string> merge_stage_after_save_;
+  // True when the tab's file is one of the snapshot's unmerged rows (the
+  // marker-paint gate; the path conversion lives beside queue_merge_stage).
+  bool merge_tab_conflicted(const Tab &tab) const;
 
   std::map<std::string, detail::Pending_watch_event> pending_watch_;
 

@@ -1071,11 +1071,14 @@ bool App::service_save() {
       owner->doc.mark_clean();
     // A resolved conflict waits for exactly this: the disk now carries the
     // resolved bytes, so the `git add` can run.
-    if (at_saved_revision && !merge_stage_after_save_.empty() &&
-        merge_stage_after_save_ == path) {
-      std::string stage_path = merge_stage_after_save_;
-      merge_stage_after_save_.clear();
-      queue_merge_stage(std::move(stage_path));
+    if (at_saved_revision) {
+      const auto pending = std::find(merge_stage_after_save_.begin(),
+                                     merge_stage_after_save_.end(), path);
+      if (pending != merge_stage_after_save_.end()) {
+        std::string stage_path = *pending;
+        merge_stage_after_save_.erase(pending);
+        queue_merge_stage(std::move(stage_path));
+      }
     }
     // The notice lane belongs to the ACTIVE tab: a background owner's
     // completion leaves whatever the user is looking at alone.

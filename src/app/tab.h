@@ -54,6 +54,9 @@ public:
   // and rebuilt only while the repository reports unmerged rows. The draw
   // clips them to each pane's visible window.
   std::uint64_t merge_marker_revision = static_cast<std::uint64_t>(-1);
+  // The cache's install sequence the spans were derived under: a cold
+  // bind/install after the first draw re-evaluates the unmerged gate.
+  std::uint64_t merge_marker_install = static_cast<std::uint64_t>(-1);
   std::vector<document::PropertySpan> merge_marker_spans;
 
   // The top row shown when this tab was last active. A switch-in hands it

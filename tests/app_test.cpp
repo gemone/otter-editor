@@ -11401,6 +11401,15 @@ TEST_CASE("diff view: reopening re-focuses, a dead side rebuilds the pair") {
   CHECK(app.tab_display_name(1) == "a/r.txt (index)");
   CHECK(otter::test::text_of(app.tab_document(1)) == "one\ntwo\n");
 
+  // The surviving side of the dead pair was retired: the reused right pane
+  // holds the carried user tab plus exactly one side, not a stack of stale
+  // snapshots.
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_count() == 2);
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "b/r.txt (worktree)");
+  otter::test::run_command(app, "window_next"); // back to the left pane
+
   // A second cycle behaves identically: repeated open/close never
   // accumulates panes or generated tabs.
   REQUIRE(app.close_tab(1));

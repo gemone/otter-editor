@@ -1722,7 +1722,13 @@ bool App::teardown_tab(std::uint64_t tab_id) {
   // latch (same-tab re-entry would recurse teardown → hook → teardown).
   tab_closing_ = &t;
   const std::string teardown_pane_id = pane->id;
-  static_cast<void>(emit_script_hook(*this, "on_tab_closed", tab_path(index)));
+  // The hook argument comes from the LOCATED tab: `index` belongs to the
+  // pane found above, which is not necessarily the focused one (a diff
+  // pair's side can sit in a background pane) — tab_path() reads the
+  // focused pane and would index a different tab list.
+  static_cast<void>(emit_script_hook(
+      *this, "on_tab_closed",
+      t.session.has_path() ? t.session.path() : std::string{}));
   tab_closing_ = nullptr;
   // Re-locate after the hook ran Lua (see dying_id): a handler may have
   // closed THIS pane (window_close), which would leave `pane` dangling.

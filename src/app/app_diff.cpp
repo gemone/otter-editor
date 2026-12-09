@@ -133,8 +133,10 @@ bool App::open_diff(std::string path, git::Diff_range range, std::string a,
     status_notice_ = "Not a git repository";
     return false;
   }
-  // A live pair for the identical request is re-focused, never duplicated.
+  // Prune first: a half-dead pair's surviving side is retired there, so a
+  // rebuild reuses the pane without stacking another stale snapshot.
   prune_diff_pairs();
+  // A live pair for the identical request is re-focused, never duplicated.
   for (const Diff_pair &pair : diff_pairs_) {
     if (pair.path == path && pair.range == range && pair.a == a &&
         pair.b == b && reuse_diff_pair(pair)) {
@@ -395,6 +397,7 @@ bool App::build_diff_pair(Diff_build &build) {
   // split (repeated cycles would hit the pane/depth caps and orphan
   // generated tabs).
   Editor_pane *right = nullptr;
+  bool created_split = false;
   if (!diff_right_pane_.empty() && diff_right_pane_ != left_id) {
     for (const auto &pane : editor_panes_)
       if (pane->id == diff_right_pane_)
@@ -415,15 +418,21 @@ bool App::build_diff_pair(Diff_build &build) {
       status_notice_ = "Cannot split this editor pane";
       return false;
     }
+    created_split = true;
     diff_right_pane_ = right->id;
   }
   const std::string right_id = right->id;
 
-  // A refusal after the split must not leave a half-built pair: closing
-  // the new pane destroys its generated tab (the carried user tab is also
-  // in the left pane, so the close keeps it) and removes the split.
+  // A refusal must not leave a half-built pair: the side tab opened in THIS
+  // build is destroyed, and a split created in THIS build is collapsed
+  // (its only other tab is the carried user tab, still held by the left
+  // pane). A pane reused from an earlier pair is never closed — it may
+  // hold clean user tabs of its own.
+  std::uint64_t opened_side = 0;
   const auto abandon = [&]() {
-    if (focus_manager_.set_focus(right_id))
+    if (opened_side != 0)
+      static_cast<void>(teardown_tab(opened_side));
+    if (created_split && focus_manager_.set_focus(right_id))
       close_focused_editor_pane();
     return false;
   };
@@ -438,7 +447,8 @@ bool App::build_diff_pair(Diff_build &build) {
     status_notice_ = "Cannot open the diff side";
     return abandon();
   }
-  const std::uint64_t right_tab = tab().id;
+  opened_side = tab().id;
+  const std::uint64_t right_tab = opened_side;
   if (!focus_manager_.set_focus(left_id) || focused_editor_pane() == nullptr ||
       focused_editor_pane()->id != left_id) {
     status_notice_ = "Cannot focus the diff pane";
@@ -512,14 +522,31 @@ void App::prune_diff_pairs() {
         return pane->tabs.holds_id(tab_id);
     return false;
   };
-  diff_pairs_.erase(
-      std::remove_if(diff_pairs_.begin(), diff_pairs_.end(),
-                     [&](const Diff_pair &pair) {
-                       return !bound || pair.generation != generation ||
-                              !alive(pair.left_pane, pair.left_tab) ||
-                              !alive(pair.right_pane, pair.right_tab);
-                     }),
-      diff_pairs_.end());
+  // A half-dead pair (one side closed) leaves the other side's generated
+  // tab behind; retiring it here keeps a rebuild from stacking stale
+  // snapshots into the reused pane. The survivors are collected first —
+  // teardown_tab runs user hooks, and a hook may call back in.
+  std::vector<std::uint64_t> retiring;
+  for (auto it = diff_pairs_.begin(); it != diff_pairs_.end();) {
+    const bool left = alive(it->left_pane, it->left_tab);
+    const bool right = alive(it->right_pane, it->right_tab);
+    if (!bound || it->generation != generation) {
+      it = diff_pairs_.erase(it); // stale workspace: keep both snapshots
+      continue;
+    }
+    if (!left && !right) {
+      it = diff_pairs_.erase(it);
+      continue;
+    }
+    if (left && right) {
+      ++it;
+      continue;
+    }
+    retiring.push_back(left ? it->left_tab : it->right_tab);
+    it = diff_pairs_.erase(it);
+  }
+  for (const std::uint64_t tab_id : retiring)
+    static_cast<void>(teardown_tab(tab_id));
 }
 
 bool App::sync_diff_scroll() {

@@ -210,11 +210,15 @@ bool App::open_diff_impl(std::string path, git::Diff_range range, std::string a,
     // `git diff` has no index side for a file git does not know: compare an
     // empty temp file against the worktree path with --no-index (exit 1
     // means "there are differences", which the client treats as success).
-    build.temp_path = make_untracked_temp();
-    if (build.temp_path.empty()) {
+    const std::filesystem::path temp = make_untracked_temp();
+    if (temp.empty()) {
       status_notice_ = "Cannot read the diff";
       return false;
     }
+    // The client's request takes the path's narrow spelling (the std::string
+    // member keeps the temp removable; std::filesystem::path does not
+    // convert to std::string on MSVC).
+    build.temp_path = temp.string();
     request = client->request_diff_no_index(*cache->root(), build.temp_path,
                                             build.path);
   } else {
@@ -283,8 +287,14 @@ bool App::service_diff_jobs() {
   // fetch was pending must drop the build, never open the old repository's
   // side texts in the new workspace.
   if (git_cache_ == nullptr || !git_cache_->root() ||
-      build.generation != git_cache_->generation())
-    return true; // the stale build went away
+      build.generation != git_cache_->generation()) {
+    // The stale build went away; its untracked temp file goes with it.
+    if (!build.temp_path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(build.temp_path, ec);
+    }
+    return true;
+  }
 
   bool keep = true;
   bool acted = false;

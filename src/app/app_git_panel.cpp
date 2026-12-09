@@ -119,6 +119,7 @@ void App::rebuild_git_panel_rows() {
       out.path = row.path;
       out.index = row.index;
       out.worktree = row.worktree;
+      out.unmerged = row.unmerged;
       rows.push_back(std::move(out));
     }
     if (rows.empty())

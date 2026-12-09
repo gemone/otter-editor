@@ -246,9 +246,12 @@ void Git_view::render(render::Backend &backend, const Rect &rect,
     // reads as 'U' whichever column carries it (the tree marks agree).
     const std::string prefix =
         row.text.substr(0, std::min<std::size_t>(2, row.text.size()));
-    const char mark = row.index == 'U' || row.worktree == 'U'
+    const char mark = row.unmerged
                           ? 'U'
-                          : (row.index != ' ' ? row.index : row.worktree);
+                          : (row.index == 'U' || row.worktree == 'U'
+                                 ? 'U'
+                                 : (row.index != ' ' ? row.index
+                                                     : row.worktree));
     backend.draw_text(rect.x + pad, y, prefix, mark_color(palette, mark));
     if (row.text.size() <= 2)
       continue;

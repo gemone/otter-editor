@@ -178,3 +178,42 @@ TEST_CASE("git view: rows survive a rebuild and long text is truncated") {
       ellipsized = true;
   CHECK(ellipsized);
 }
+
+TEST_CASE("git view: an unmerged row paints as a conflict verbatim") {
+  Recording_backend backend;
+  otter::ui::Git_view view("git");
+  view.set_tabs({"Status"});
+  std::vector<otter::ui::Git_view::Row> rows;
+  rows.push_back(header_row("Conflicts (2)"));
+  otter::ui::Git_view::Row both_added;
+  both_added.text = "AA both.txt";
+  both_added.path = "both.txt";
+  both_added.index = 'A';
+  both_added.worktree = 'A';
+  both_added.unmerged = true;
+  rows.push_back(both_added);
+  otter::ui::Git_view::Row both_unmerged;
+  both_unmerged.text = "UU plain.txt";
+  both_unmerged.path = "plain.txt";
+  both_unmerged.index = 'U';
+  both_unmerged.worktree = 'U';
+  both_unmerged.unmerged = true;
+  rows.push_back(both_unmerged);
+  view.set_rows(std::move(rows));
+  otter::ui::Chrome chrome;
+  view.render(backend, {0.0f, 0.0f, 300.0f, 100.0f}, chrome);
+
+  const otter::render::Color *added = nullptr;
+  const otter::render::Color *unmerged = nullptr;
+  for (const auto &run : backend.texts) {
+    if (run.text == "AA")
+      added = &run.color;
+    if (run.text == "UU")
+      unmerged = &run.color;
+  }
+  REQUIRE(added != nullptr);
+  REQUIRE(unmerged != nullptr);
+  CHECK(added->r == unmerged->r);
+  CHECK(added->g == unmerged->g);
+  CHECK(added->b == unmerged->b);
+}

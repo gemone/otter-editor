@@ -31,6 +31,9 @@ public:
     std::string path; // the file row's path; empty on headers
     char index = ' '; // porcelain letters, for the row colour
     char worktree = ' ';
+    // True for an unmerged row: it paints as a conflict ('U') whichever
+    // letters its porcelain code carries (AA, DD, AU...).
+    bool unmerged = false;
   };
 
   explicit Git_view(std::string id);

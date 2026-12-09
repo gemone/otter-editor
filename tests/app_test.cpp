@@ -10897,3 +10897,106 @@ TEST_CASE("git: a linked worktree names itself in the branch label") {
   const std::string expected = " wt:" + worktree.filename().string();
   CHECK(app.git_branch_text().find(expected) != std::string::npos);
 }
+
+// ---------------------------------------------------------------------------
+// git plugin (G-L1): key-trigger replay, the plugin gate and the dashboard
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git plugin: the real key press loads, replays and runs the row") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  otter::test::Leader_guard leader("<space>");
+  App app;
+  otter::test::hide_files_panel(app);
+  // App::run scans the assets; these cases assert the pending set before the
+  // loop, so run the established scan explicitly (it re-runs inside run()).
+  const auto base = otter::sdl::base_path();
+  REQUIRE(base);
+  app.script()->loader()->load_all(*base);
+  CHECK(app.script()->loader()->pending_count() == 1);
+
+  otter::sdl::push_raw_key(' '); // Space misses every layer -> keys trigger
+  otter::sdl::push_raw_key('g'); // replay opened the <leader>g prefix
+  otter::sdl::push_raw_key('s'); // executes `git`
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  CHECK(app.script()->loader()->is_loaded("git"));
+  CHECK(app.script()->loader()->pending_count() == 0);
+  CHECK(
+      app.base_keymap().lookup(otter::test::seq_of("<space> g s")).has_value());
+  const auto &history = app.notifications().history();
+  REQUIRE_FALSE(history.empty());
+  CHECK(history.front().text == "git: no repository status available");
+}
+
+TEST_CASE("git plugin: OTTER_NO_PLUGIN keeps the kernel UI, drops Lua") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_plugin_off");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "one\n");
+  commit_all(root, "seed");
+  write_repo_file(root / "a.txt", "one changed\n"); // unstaged M
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);   // real client
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1"); // plugins off
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  pump_service_until(app, [&] {
+    return app.git_branch_text() == "main" &&
+           app.git_mark_at(root / "a.txt") == 'M';
+  });
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  app.pump_frame_for_test();
+  CHECK(app.drawn_git_branch().rfind("main", 0) == 0);
+
+  // The Lua action surface is absent; the kernel UI above kept working.
+  CHECK(app.script()->loader()->pending_count() == 0);
+  CHECK_FALSE(app.script()->loader()->is_loaded("git"));
+  CHECK(app.commands().find_by_name("git") == nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("NO_PLUGIN_GIT = otter.command.execute('git')");
+  CHECK_FALSE(view["NO_PLUGIN_GIT"].get<bool>());
+}
+
+TEST_CASE("git plugin: dashboard cold status degrades cleanly") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_dashboard_cold");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "a\n");
+  commit_all(root, "seed");
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", nullptr);
+  const Scoped_env_var no_session("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  // This case never runs the loop; scan the assets here so the on_git_repo
+  // trigger can load the pending plugin during the discovery pump.
+  const auto base = otter::sdl::base_path();
+  REQUIRE(base);
+  app.script()->loader()->load_all(*base);
+  app.enter_dashboard(false); // main.cpp does this, not the constructor
+  REQUIRE(app.dashboard_active());
+
+  // Discovery installs, but the dashboard suppresses status consumption.
+  pump_service_until(app, [&] {
+    return app.git_install_count() >= 1 && cache_bound_to(app, root);
+  });
+  CHECK_FALSE(app.git_cache()->get().has_value());
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("assert(otter.command.execute('git') == true)");
+  const auto &history = app.notifications().history();
+  REQUIRE_FALSE(history.empty());
+  CHECK(history.front().text == "git: no repository status available");
+}

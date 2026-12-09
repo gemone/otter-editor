@@ -20,6 +20,9 @@ function ship_script_assets(target)
                           {rootdir = path.join(os.projectdir(), "xmake", "modules")})
     assets.ship_builtin(target)
     assets.ship_types(target)
+    -- The built-in plugins: the loader's built-in root is
+    -- <resource_root>/plugins, and the tests' resource root is their exe dir.
+    assets.ship_plugins(target)
 end
 
 -- The shipped example config the end-to-end example test loads. Replace

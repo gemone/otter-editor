@@ -278,8 +278,9 @@ builtin/plugins/git.lua          唯一入口（lazy）
 
 ### G-L1 骨架与懒加载
 
-- `git.lua` 插件清单：`lazy = true`，`on = {"on_git_repo"}`，`cmd = {"git"}`，
-  `keys = {"<leader>g"}`；首个触发载入，内部 require 其余子模块。
+- `git.lua` 插件清单（任一 trigger 即懒加载）：`on = {"on_git_repo"}`，
+  `cmd = {"git", "git_files"}`，`keys = {"<leader>g"}`；首个触发载入。L1 为
+  单文件（loader 暂无插件内 require 机制，子模块拆分待机制落地）。
 - 注册：`:git <subcommand>` 命令族（status/branch/checkout/commit/stash/worktree/…）；
   默认键位进 `default_keymap.lua` + C++ 兜底 + D2 表三处一致。
 - 非仓库 workspace：永不加载（App 测试钉住）。

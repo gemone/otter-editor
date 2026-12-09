@@ -9,6 +9,7 @@
 #include "git/cache.h"
 #include "git/client.h"
 #include "git/command.h"
+#include "key_helpers.h"
 #include "platform/config.h"
 #include "script/action_registry.h"
 #include "script/config_store.h"
@@ -5250,4 +5251,127 @@ TEST_CASE("git seam: OTTER_NO_GIT degrades to nil and 0 but binds") {
   CHECK(lua_integer(view, "NOGIT_SHELL") == 0);
   CHECK_FALSE(view["NOGIT_CANCEL"].get<bool>());
   CHECK(view["NOGIT_TABLE"].get<std::string>() == "table");
+}
+
+// ---------------------------------------------------------------------------
+// git plugin (G-L1): the lazy triggers against real repositories
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git plugin: a non-repo workspace never auto-loads") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const std::string nonrepo = otter::test::fresh_temp_dir("otter_l1_nonrepo");
+  std::filesystem::create_directories(nonrepo);
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT", nonrepo.c_str());
+
+  otter::app::App app;
+  // App::run scans the assets; these cases drive the service seam directly,
+  // so run the established scan explicitly (§4).
+  const auto exe_dir = otter::platform::executable_dir();
+  REQUIRE_FALSE(exe_dir.empty());
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  REQUIRE(loader->pending_count() == 1);
+  CHECK_FALSE(loader->is_loaded("git"));
+  CHECK(app.commands().find_by_name("git") == nullptr);
+  CHECK_FALSE(
+      app.base_keymap().lookup(otter::test::seq_of("<space> g s")).has_value());
+
+  // Discovery settles with no repository: there is no on_git_repo to fire,
+  // so the body must still never run on its own.
+  pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+  CHECK(loader->pending_count() == 1);
+  CHECK_FALSE(loader->is_loaded("git"));
+  CHECK(app.commands().find_by_name("git") == nullptr);
+  CHECK_FALSE(
+      app.base_keymap().lookup(otter::test::seq_of("<space> g s")).has_value());
+}
+
+TEST_CASE("git plugin: on_git_repo loads it and on_git_status keeps it fresh") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const std::string nonrepo = otter::test::fresh_temp_dir("otter_l1_switch");
+  std::filesystem::create_directories(nonrepo);
+  {
+    const otter::test::Scoped_env_var workspace("OTTER_ROOT", nonrepo.c_str());
+
+    otter::app::App app;
+    const auto exe_dir = otter::platform::executable_dir();
+    REQUIRE_FALSE(exe_dir.empty());
+    app.script()->loader()->load_all(exe_dir.string());
+    auto *loader = app.script()->loader();
+    REQUIRE(loader != nullptr);
+    REQUIRE(loader->pending_count() == 1);
+    CHECK_FALSE(loader->is_loaded("git"));
+    pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+    CHECK(loader->pending_count() == 1);
+    CHECK_FALSE(loader->is_loaded("git"));
+
+    // -- T6a: on_git_repo is the lazy load trigger ----------------------
+    const auto repo_a = make_git_repo("otter_l1_repo_a");
+    force_branch_main(repo_a);
+    git_write(repo_a / "a.txt", "a\n");
+    commit_all(repo_a, "init");
+    git_write(repo_a / "a.txt", "a changed\n"); // unstaged modification
+
+    REQUIRE(app.set_workspace(repo_a));
+    pump_service_until(app, [&] {
+      return loader->is_loaded("git") && cache_bound_to(app, repo_a);
+    });
+    pump_service_until(app,
+                       [&] { return app.git_cache()->get().has_value(); });
+    CHECK(loader->pending_count() == 0);
+    CHECK(app.commands().find_by_name("git") != nullptr);
+
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script("assert(otter.command.execute('git') == true)");
+    const auto &history = app.notifications().history();
+    REQUIRE_FALSE(history.empty());
+    CHECK(history.front().text ==
+          "git: main | upstream - | ahead 0 behind 0 | staged 0 unstaged 1 "
+          "untracked 0 conflicts 0");
+
+    // -- T6b: on_git_status updates the hook cache (same root) ----------
+    git_write(repo_a / "new.txt", "new\n");
+    app.git_cache()->mark_dirty();
+    pump_service_until(app, [&] {
+      const auto &snapshot = app.git_cache()->get();
+      return snapshot && snapshot->files.size() == 2;
+    });
+    view.safe_script("assert(otter.command.execute('git') == true)");
+    REQUIRE_FALSE(history.empty());
+    CHECK(history.front().text ==
+          "git: main | upstream - | ahead 0 behind 0 | staged 0 unstaged 1 "
+          "untracked 1 conflicts 0");
+
+    // A root switch rebinds the cache; the command follows the new repo.
+    const auto repo_b = make_git_repo("otter_l1_repo_b");
+    REQUIRE(otter::git::run(repo_b, {"symbolic-ref", "HEAD", "refs/heads/topic"},
+                            otter::git::k_local_timeout)
+                .ok());
+    git_write(repo_b / "b.txt", "b\n");
+    commit_all(repo_b, "init");
+
+    REQUIRE(app.set_workspace(repo_b));
+    pump_service_until(app, [&] {
+      return cache_bound_to(app, repo_b) &&
+             app.git_cache()->get().has_value();
+    });
+    view.safe_script("assert(otter.command.execute('git') == true)");
+    REQUIRE_FALSE(history.empty());
+    CHECK(history.front().text ==
+          "git: topic | upstream - | ahead 0 behind 0 | staged 0 unstaged 0 "
+          "untracked 0 conflicts 0");
+  }
 }

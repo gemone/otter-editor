@@ -2051,3 +2051,197 @@ otter.lsp.register_server("clangd", {
 
   otter::test::set_env_var("OTTER_NO_CONFIG", "1");
 }
+
+// ---------------------------------------------------------------------------
+// git plugin (G-L1): the lazy skeleton, its read-only commands and key rows
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git plugin: the cmd trigger loads git and degrades without git") {
+  REQUIRE(g_dummy_env);
+  otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  // Config-suite Apps scan their Lua assets through run(); these cases use
+  // the established explicit path (§4) so the probe runs without an app loop.
+  (void)load_builtin_assets(app);
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+
+  // The scan probes the shipped file but the body never runs.
+  REQUIRE(loader->pending_count() == 1);
+  CHECK_FALSE(loader->is_loaded("git"));
+  CHECK(app.commands().find_by_name("git") == nullptr);
+
+  // The execute miss point drains the pending plugin and retries.
+  run_lua(app, "assert(otter.command.execute('git') == true)");
+  CHECK(loader->is_loaded("git"));
+  CHECK(loader->pending_count() == 0);
+  CHECK(app.commands().find_by_name("git") != nullptr);
+
+  const auto &history = app.notifications().history();
+  REQUIRE_FALSE(history.empty());
+  CHECK(history.front().text == "git: no repository status available");
+  CHECK(history.front().source == "git");
+}
+
+TEST_CASE("git plugin: the keys trigger loads and arms the rows") {
+  REQUIRE(g_dummy_env);
+  otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  (void)load_builtin_assets(app);
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  REQUIRE(loader->pending_count() == 1);
+
+  // Only a sequence's FIRST key matches: `g` alone is not the trigger.
+  CHECK_FALSE(loader->note_keys_trigger(otter::test::key_of("g")));
+  CHECK(loader->note_keys_trigger(otter::test::key_of("<space>")));
+  CHECK(loader->queued_count() == 1);
+  (void)loader->drain();
+  CHECK(loader->is_loaded("git"));
+  CHECK(loader->pending_count() == 0);
+
+  CHECK(bound_command(app, "<space> g s") == "git");
+  CHECK(bound_command(app, "<space> g f") == "git_files");
+}
+
+TEST_CASE("git plugin: reload clears the plugin, commands and rows") {
+  REQUIRE(g_dummy_env);
+  otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  (void)load_builtin_assets(app);
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+
+  run_lua(app, "assert(otter.command.execute('git') == true)");
+  REQUIRE(loader->is_loaded("git"));
+
+  // Never hold a state_view across reload (sol2 v3.5 registry hazard): the
+  // run_lua helper re-fetches the engine's state on every call.
+  app.script()->reload();
+  loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  CHECK_FALSE(loader->is_loaded("git"));
+  CHECK(loader->pending_count() == 1);
+  CHECK(app.commands().find_by_name("git") == nullptr);
+  CHECK_FALSE(
+      app.base_keymap().lookup(otter::test::seq_of("<space> g s")).has_value());
+
+  // The second `cmd` name pins the fresh generation too.
+  run_lua(app, "assert(otter.command.execute('git_files') == true)");
+  CHECK(loader->is_loaded("git"));
+  CHECK(app.commands().find_by_name("git_files") != nullptr);
+  const auto &history = app.notifications().history();
+  REQUIRE_FALSE(history.empty());
+  CHECK(history.front().text == "git: no repository status available");
+  CHECK(history.front().source == "git");
+}
+
+TEST_CASE("git plugin: hook payload shape and state keeping") {
+  REQUIRE(g_dummy_env);
+  otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  (void)load_builtin_assets(app);
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  run_lua(app, "assert(otter.command.execute('git') == true)");
+  REQUIRE(loader->is_loaded("git"));
+
+  // No kernel snapshot exists under OTTER_NO_GIT: the command answers from
+  // this hook payload alone (§七 shape).
+  run_lua(app, R"lua(
+otter.hook.emit("on_git_status", {
+  branch = { head = "synthetic", detached = false, oid = "abcdef0",
+             upstream = "origin/synthetic", ahead = 3, behind = 2,
+             merging = false, rebasing = false, cherry_picking = false },
+  files = {
+    { path = "staged.txt",   index = "M", worktree = " ", unmerged = false },
+    { path = "work.txt",     index = " ", worktree = "M", unmerged = false },
+    { path = "new.txt",      index = " ", worktree = "?", unmerged = false },
+    { path = "conflict.txt", index = "U", worktree = "U", unmerged = true  },
+  },
+})
+)lua");
+
+  run_lua(app, "assert(otter.command.execute('git') == true)");
+  const auto &history = app.notifications().history();
+  REQUIRE_FALSE(history.empty());
+  CHECK(history.front().text ==
+        "git: synthetic | upstream origin/synthetic | ahead 3 behind 2 | "
+        "staged 1 unstaged 1 untracked 1 conflicts 1");
+
+  run_lua(app, "assert(otter.command.execute('git_files') == true)");
+  const auto &lines = app.output_panel().lines();
+  REQUIRE(lines.size() == 5);
+  CHECK(lines[0] == "git files (4):");
+  CHECK(lines[1] == "UU conflict.txt");
+  CHECK(lines[2] == " ? new.txt");
+  CHECK(lines[3] == "M  staged.txt");
+  CHECK(lines[4] == " M work.txt");
+}
+
+TEST_CASE("git plugin: git_files caps the list, marks renames, never clears") {
+  REQUIRE(g_dummy_env);
+  otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  (void)load_builtin_assets(app);
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  run_lua(app, "assert(otter.command.execute('git') == true)");
+  REQUIRE(loader->is_loaded("git"));
+
+  // The panel already holds foreign output: the handler may only append.
+  run_lua(app, "assert(otter.output.append('MARKER'))");
+  // 203 rows: one rename (sorts first, the 'R' + " <- " spelling) and 202
+  // plain modifications. The cap keeps the first 200 and counts the rest.
+  run_lua(app, R"lua(
+local files = {
+  { path = "a_renamed.txt", index = "R", worktree = " ", unmerged = false,
+    orig_path = "old.txt" },
+}
+for i = 1, 202 do
+  files[#files + 1] = { path = string.format("f%03d.txt", i), index = "M",
+                        worktree = " ", unmerged = false }
+end
+otter.hook.emit("on_git_status", {
+  branch = { head = "cap", detached = false, oid = "abcdef0", upstream = "",
+             ahead = 0, behind = 0, merging = false, rebasing = false,
+             cherry_picking = false },
+  files = files,
+})
+assert(otter.command.execute('git_files') == true)
+)lua");
+
+  const auto &lines = app.output_panel().lines();
+  REQUIRE(lines.size() == 203); // marker + header + 200 rows + tail
+  CHECK(lines[0] == "MARKER"); // the handler never cleared the panel
+  CHECK(lines[1] == "git files (203):");
+  CHECK(lines[2] == "R  a_renamed.txt <- old.txt");
+  CHECK(lines[3] == "M  f001.txt");
+  CHECK(lines[201] == "M  f199.txt"); // the 200th row: rows 2..201
+  CHECK(lines[202] == "... 3 more");
+}

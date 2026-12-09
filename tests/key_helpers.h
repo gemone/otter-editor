@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -26,5 +27,21 @@ seq_of(std::string_view spec,
   REQUIRE(parsed);
   return std::move(*parsed);
 }
+
+// Sets the process-global leader for one case and restores it. The plugin
+// `keys` trigger is parsed at probe time, so the leader must be Space BEFORE
+// the App is constructed; other suites change the leader globally.
+class Leader_guard {
+public:
+  explicit Leader_guard(std::string_view spec) : previous_(key::leader_key()) {
+    key::set_leader(key_of(spec));
+  }
+  ~Leader_guard() { key::set_leader(previous_); }
+  Leader_guard(const Leader_guard &) = delete;
+  Leader_guard &operator=(const Leader_guard &) = delete;
+
+private:
+  key::Key previous_;
+};
 
 } // namespace otter::test

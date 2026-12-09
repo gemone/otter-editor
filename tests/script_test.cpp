@@ -6643,3 +6643,488 @@ TEST_CASE("git menu: without the plugin the tables stay empty") {
   CHECK_FALSE(menu["status"].valid());
   CHECK(app.script()->build_git_menu("status", 9).rows.empty());
 }
+
+// ---------------------------------------------------------------------------
+// G-L4: custom commands (otter.git.custom_commands)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git custom commands: the picker lists the live entries") {
+  const auto root = make_git_repo("otter_g4_picker");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.git.custom_commands = {
+      { name = "First", command = "echo one" },
+      { name = "Second", command = "echo two", confirm = true },
+    }
+  )lua");
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "Custom git commands");
+  REQUIRE(app.popup_action_count() == 2);
+  const std::vector<std::string> labels = app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "First");
+  CHECK(labels[1] == "Second");
+  app.popup_dismiss(false);
+}
+
+TEST_CASE("git custom commands: malformed entries are skipped and named") {
+  const auto root = make_git_repo("otter_g4_malformed");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.git.custom_commands = {
+      "not a table",
+      { name = "", command = "echo x" },
+      { name = "No command", command = "" },
+      { name = "Good", command = "echo hi" },
+    }
+  )lua");
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+
+  REQUIRE(app.popup_action_count() == 1);
+  const std::vector<std::string> labels = app.popup_action_labels();
+  REQUIRE(labels.size() == 1);
+  CHECK(labels[0] == "Good");
+  CHECK(app.popup_front_title() == "Custom git commands");
+
+  bool named = false;
+  for (const otter::app::Message &message : app.notifications().history()) {
+    const bool one = message.text.find("#1") != std::string::npos;
+    const bool two = message.text.find("#2") != std::string::npos;
+    const bool three = message.text.find("#3") != std::string::npos;
+    if (one && two && three)
+      named = true;
+  }
+  CHECK(named);
+  app.popup_dismiss(false);
+
+  // A holey table is read by its integer keys, not truncated at the gap.
+  view.safe_script(R"lua(
+    otter.git.custom_commands = {
+      [1] = { name = "First", command = "echo 1" },
+      [3] = { name = "Third", command = "echo 3" },
+    }
+  )lua");
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+  const std::vector<std::string> holey = app.popup_action_labels();
+  REQUIRE(holey.size() == 2);
+  CHECK(holey[0] == "First");
+  CHECK(holey[1] == "Third");
+  app.popup_dismiss(false);
+}
+
+TEST_CASE("git custom commands: ten valid entries keep nine and name the "
+          "overflow") {
+  const auto root = make_git_repo("otter_g4_cap");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    local entries = {}
+    for i = 1, 10 do
+      entries[i] = { name = "cmd" .. i, command = "echo " .. i }
+    end
+    otter.git.custom_commands = entries
+  )lua");
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+
+  REQUIRE(app.popup_action_count() == 9);
+  const std::vector<std::string> labels = app.popup_action_labels();
+  REQUIRE(labels.size() == 9);
+  CHECK(labels.front() == "cmd1");
+  CHECK(labels.back() == "cmd9");
+
+  bool warned = false;
+  for (const otter::app::Message &message : app.notifications().history()) {
+    if (message.text.find("hidden") != std::string::npos) {
+      if (message.text.find("cmd10") != std::string::npos)
+        warned = true;
+    }
+  }
+  CHECK(warned);
+  app.popup_dismiss(false);
+}
+
+TEST_CASE("git custom commands: confirm gates the shell and Cancel runs "
+          "nothing") {
+  const auto root = make_git_repo("otter_g4_confirm");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.git.custom_commands = {
+      { name = "Toucher", command = "echo ran > otter_custom_marker.txt",
+        confirm = true },
+    }
+  )lua");
+  // A fixed service window for the negative assertions: the tick runs and the
+  // wall clock passes, so a submitted shell would have had time to land.
+  const auto pump_for = [&](std::chrono::milliseconds span) {
+    const auto deadline = std::chrono::steady_clock::now() + span;
+    while (std::chrono::steady_clock::now() < deadline) {
+      app.service_frame_for_test();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+  REQUIRE(app.popup_action_count() == 1);
+
+  // Picking the entry opens the nested card and runs nothing yet.
+  app.popup_run_action(0);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "Run Toucher?");
+  REQUIRE(app.popup_action_count() == 2);
+  pump_for(std::chrono::milliseconds(120));
+  CHECK_FALSE(std::filesystem::exists(root / "otter_custom_marker.txt"));
+
+  // Cancel (slot 2) drops the card and still runs nothing. A control shell
+  // command queued behind the (would-be) cancel proves the lane drained: the
+  // absence check cannot be escaped by a slow spawn.
+  app.popup_run_action(1);
+  CHECK(app.popup_count() == 0);
+  view.safe_script(
+      "otter.git.run_shell_async('echo sync > otter_control_marker.txt', "
+      "function() end)");
+  const auto control = root / "otter_control_marker.txt";
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(10);
+  while (!std::filesystem::exists(control)) {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    app.service_frame_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK_FALSE(std::filesystem::exists(root / "otter_custom_marker.txt"));
+  std::filesystem::remove(control);
+}
+
+TEST_CASE("git custom commands: success posts the output line, failure the "
+          "stderr") {
+  const auto root = make_git_repo("otter_g4_exec");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.git.custom_commands = {
+      { name = "Greet", command = "echo hello {{branch}}" },
+      { name = "Boom", command = "git nonexistent-subcommand" },
+    }
+  )lua");
+
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+  app.popup_run_action(0);
+  pump_service_until(app, [&] {
+    for (const otter::app::Message &message : app.notifications().history())
+      if (message.text == "hello main")
+        return true;
+    return false;
+  });
+
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+  app.popup_run_action(1);
+  pump_service_until(app, [&] {
+    for (const otter::app::Message &message : app.notifications().history())
+      if (message.text.find("not a git command") != std::string::npos)
+        return true;
+    return false;
+  });
+}
+
+TEST_CASE("git custom commands: tokens follow the History and Branches "
+          "selection") {
+  const auto root = make_git_repo("otter_g4_context");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "first");
+  const std::string first_oid = git_head_oid(root);
+  git_write(root / "a.txt", "two\n");
+  commit_all(root, "second");
+  const std::string head_oid = git_head_oid(root);
+  REQUIRE(otter::git::run(root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+  REQUIRE(app.git_panel_toggle());
+  otter::ui::Git_view *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+
+  const auto next_tab = [&] {
+    const otter::command::Command *command =
+        app.commands().find_by_name("git_panel_next_tab");
+    REQUIRE(command != nullptr);
+    REQUIRE(app.commands().execute(command->id).has_value());
+  };
+  const auto notice_seen = [&](const std::string &text) {
+    for (const otter::app::Message &message : app.notifications().history())
+      if (message.text == text)
+        return true;
+    return false;
+  };
+
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  // History: selecting the OLDER row makes {{commit}} that oid, not HEAD.
+  while (panel->active_tab() != 3)
+    next_tab();
+  pump_service_until(app, [&] { return panel->rows().size() == 2; });
+  REQUIRE(panel->rows()[1].id == first_oid);
+  REQUIRE(panel->select_row(1));
+  view.safe_script(R"lua(
+    otter.git.custom_commands = { { name = "Echo", command = "echo {{commit}}" } }
+  )lua");
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+  app.popup_run_action(0);
+  pump_service_until(app, [&] { return notice_seen(first_oid); });
+
+  // Back on Status the same token is HEAD again.
+  while (panel->active_tab() != 0)
+    next_tab();
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+  app.popup_run_action(0);
+  pump_service_until(app, [&] { return notice_seen(head_oid); });
+
+  // Branches: the selected name wins over the installed head.
+  while (panel->active_tab() != 1)
+    next_tab();
+  pump_service_until(app, [&] {
+    for (const otter::ui::Git_view::Row &row : panel->rows())
+      if (row.name == "feature")
+        return true;
+    return false;
+  });
+  std::size_t feature_row = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (panel->rows()[i].name == "feature")
+      feature_row = i;
+  REQUIRE(feature_row < panel->rows().size());
+  REQUIRE(panel->select_row(feature_row));
+  view.safe_script(R"lua(
+    otter.git.custom_commands = { { name = "Echo", command = "echo {{branch}}" } }
+  )lua");
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+  app.popup_run_action(0);
+  pump_service_until(app, [&] { return notice_seen("feature"); });
+
+  while (panel->active_tab() != 0)
+    next_tab();
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+  app.popup_run_action(0);
+  pump_service_until(app, [&] { return notice_seen("main"); });
+}
+
+TEST_CASE("git custom commands: a read-only instance refuses the picker") {
+  const auto root = make_git_repo("otter_g4_read_only");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  // The workspace writer lock only runs with persistence on.
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.git.custom_commands = { { name = "Anything", command = "echo x" } }
+  )lua");
+  view.safe_script(
+      "assert(otter.command.execute('git_custom_commands') == true)");
+
+  CHECK(app.popup_count() == 0);
+  REQUIRE_FALSE(app.notifications().history().empty());
+  CHECK(app.notifications().history().front().text == "Read-only instance");
+}
+
+TEST_CASE("git custom commands: a reload resets the table to empty") {
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  {
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script("otter.git.custom_commands = { { name = 'X', "
+                     "command = 'echo x' } }");
+    CHECK(view["otter"]["git"]["custom_commands"].get_type() ==
+          sol::type::table);
+  }
+  app.script()->reload();
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(
+      "RESET_OK = type(otter.git.custom_commands) == 'table' and "
+      "#otter.git.custom_commands == 0");
+  CHECK(view["RESET_OK"].get<bool>());
+}

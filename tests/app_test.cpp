@@ -13636,3 +13636,126 @@ TEST_CASE("git menu: a read-only instance refuses the stash action") {
   REQUIRE(stashes.ok());
   CHECK_FALSE(stashes.out.empty());
 }
+
+// ---------------------------------------------------------------------------
+// git custom commands (G-L4): the picker path through the App
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git custom commands: the App picker lists and runs entries") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+  Diff_repo repo("otter_app_g4_picker");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "init");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.git.custom_commands = {
+      { name = "Greet", command = "echo app-custom" },
+      { name = "Oops", command = "git nonexistent-subcommand" },
+    }
+  )lua");
+  const otter::command::Command *command =
+      app.commands().find_by_name("git_custom_commands");
+  REQUIRE(command != nullptr);
+  REQUIRE(app.commands().execute(command->id).has_value());
+
+  CHECK(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "Custom git commands");
+  REQUIRE(app.popup_action_count() == 2);
+  const std::vector<std::string> labels = app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Greet");
+  CHECK(labels[1] == "Oops");
+
+  app.popup_run_action(0);
+  pump_service_until(app, [&] {
+    for (const otter::app::Message &message : app.notifications().history())
+      if (message.text == "app-custom")
+        return true;
+    return false;
+  });
+}
+
+TEST_CASE("git custom commands: confirm Run runs and Cancel runs nothing") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+  Diff_repo repo("otter_app_g4_confirm");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "init");
+  const std::filesystem::path marker = repo.root / "otter_custom_marker.txt";
+
+  App app;
+  load_git_plugin(app, repo.root);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.git.custom_commands = {
+      { name = "Toucher", command = "echo ran > otter_custom_marker.txt",
+        confirm = true },
+    }
+  )lua");
+  const otter::command::Command *command =
+      app.commands().find_by_name("git_custom_commands");
+  REQUIRE(command != nullptr);
+  const auto open_picker = [&] {
+    REQUIRE(app.commands().execute(command->id).has_value());
+    REQUIRE(app.popup_count() == 1);
+    REQUIRE(app.popup_action_count() == 1);
+  };
+
+  // Run: the nested card gates the shell, then the command lands.
+  open_picker();
+  app.popup_run_action(0);
+  REQUIRE(app.popup_front_title() == "Run Toucher?");
+  REQUIRE(app.popup_action_count() == 2);
+  app.popup_run_action(0);
+  pump_service_until(app, [&] { return std::filesystem::exists(marker); });
+  pump_service_until(app, [&] {
+    for (const otter::app::Message &message : app.notifications().history())
+      if (message.text == "Toucher: done")
+        return true;
+    return false;
+  });
+  REQUIRE(std::filesystem::remove(marker));
+
+  // Cancel: same gate, no shell, no file. A control shell queued behind the
+  // (would-be) cancel proves the lane drained, so a slow spawn cannot let a
+  // regression escape the absence check.
+  open_picker();
+  app.popup_run_action(0);
+  REQUIRE(app.popup_front_title() == "Run Toucher?");
+  app.popup_run_action(1);
+  CHECK(app.popup_count() == 0);
+  view.safe_script(
+      "otter.git.run_shell_async('echo sync > otter_control_marker.txt', "
+      "function() end)");
+  const std::filesystem::path control = repo.root / "otter_control_marker.txt";
+  pump_service_until(app, [&] { return std::filesystem::exists(control); });
+  CHECK_FALSE(std::filesystem::exists(marker));
+  std::filesystem::remove(control);
+}
+
+TEST_CASE("git custom commands: without the plugin the command is absent") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  App app;
+  CHECK(app.commands().find_by_name("git_custom_commands") == nullptr);
+}

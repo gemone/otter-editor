@@ -517,6 +517,16 @@ std::size_t App::popup_action_count() const {
   return popups_.empty() ? 0 : popups_.front().actions.size();
 }
 
+std::vector<std::string> App::popup_action_labels() const {
+  std::vector<std::string> labels;
+  if (popups_.empty())
+    return labels;
+  labels.reserve(popups_.front().actions.size());
+  for (const Popup_action &action : popups_.front().actions)
+    labels.push_back(action.label);
+  return labels;
+}
+
 bool App::handle_action_card_key(const key::Key &k) {
   // Only the LIVE card owns the keyboard; a deferred card (opened mid-M-x or
   // behind a prompt) must let the character reach that surface instead.

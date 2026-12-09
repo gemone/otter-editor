@@ -1336,6 +1336,9 @@ public:
   // Action slots on the live card (test seam: production input goes through
   // popup_run_action).
   std::size_t popup_action_count() const;
+  // Test seam: the live card's action labels in slot order (empty when no
+  // card or no actions).
+  std::vector<std::string> popup_action_labels() const;
   // Queue a non-modal card (title + body). It joins the same queue but never
   // takes the keyboard: no state switch, no dimming, no IME/focus move. It
   // stays until Esc or a click dismisses it; a modal queued behind it waits

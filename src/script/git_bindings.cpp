@@ -25,6 +25,13 @@ namespace {
 // from the INSTALLED snapshot ("" when cold or detached); `repo_root` is
 // the cache's bound root, `worktree_path` the workspace root — the two may
 // be a subdirectory apart.
+//
+// The panel selection refines the two ref tokens ONLY while its tab is
+// active: a History selection supplies the commit oid, a Branches selection
+// the branch name. Everywhere else (and on a header/missing panel)
+// `{{commit}}`/`{{branch}}` mean HEAD, as before. The substitution happens
+// at run_shell_async call time, so a tab switch between opening a picker and
+// picking its row is honoured.
 Git_context git_context_for(app::App &app) {
   Git_context context;
   context.file = app.canon_path_or_same(app.session_path());
@@ -36,6 +43,18 @@ Git_context git_context_for(app::App &app) {
     }
     if (cache->root())
       context.repo_root = path_to_utf8(*cache->root()).value_or("");
+  }
+  if (ui::Git_view *panel = app.git_panel_view(); panel != nullptr) {
+    const std::string tab = panel->active_tab_name();
+    const std::vector<ui::Git_view::Row> &rows = panel->rows();
+    const std::size_t selected = panel->selected();
+    if (selected < rows.size() && !rows[selected].header) {
+      const ui::Git_view::Row &row = rows[selected];
+      if (tab == "history" && !row.id.empty())
+        context.commit = row.id;
+      else if (tab == "branches" && !row.name.empty())
+        context.branch = row.name;
+    }
   }
   context.worktree_path = app.workspace_root_string();
   return context;
@@ -239,6 +258,9 @@ void Git_bindings::bind_all(sol::state &lua) {
   // empty table on every state build. Providers assign per-tab arrays; the
   // reader (ScriptEngine::build_git_menu) consults status/branches/history.
   git["menu"] = lua.create_table();
+  // The custom command table (G-L4): another plain field, reset to empty on
+  // every state build; the git plugin reads it live when its picker opens.
+  git["custom_commands"] = lua.create_table();
 
   // otter.git.status(): nil when no session, no kernel (OTTER_NO_GIT), no
   // bound repository, or no snapshot installed yet. ensure_fresh() only

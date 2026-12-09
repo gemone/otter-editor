@@ -846,7 +846,9 @@ function otter.git.run_async(args, cb) end
 
 ---Run `line` through the platform shell with {{file}} {{line}} {{branch}}
 ---{{commit}} {{repo_root}} {{worktree_path}} substituted first; values are
----not quoted for the shell. cb receives the same result table as run_async.
+---not quoted for the shell. {{commit}}/{{branch}} follow the git panel's
+---History/Branches selection while that tab is active; elsewhere they mean
+---HEAD. cb receives the same result table as run_async.
 ---Returns the job id, or 0 when no job was submitted.
 ---@param line string
 ---@param cb function
@@ -975,6 +977,36 @@ function otter.git.worktree_unlock(path, cb) end
 --   },
 -- }
 otter.git.menu = {}
+
+-- otter.git.custom_commands: the declarative custom-command table (G-L4).
+-- The bindings create an empty table on every state build; a config assigns
+-- it and the git plugin reads it LIVE when the `<leader>g X` picker opens.
+--
+-- A 1-based array of {name, command, confirm?} tables. `name` and `command`
+-- must be non-empty strings; entries are read by their positive integer keys
+-- in ascending order (a holey table is not truncated). `confirm` truthy
+-- opens a `Run <name>?` card
+-- before the shell runs. Any other fields (including a documentation-only
+-- `context` list) are ignored: the tokens below substitute inline.
+--
+-- `command` runs through the platform shell (cmd.exe on Windows, /bin/sh
+-- elsewhere) from the repository root, with {{file}} {{line}} {{branch}}
+-- {{commit}} {{repo_root}} {{worktree_path}} substituted verbatim (no shell
+-- quoting is attempted — quote the tokens yourself). {{commit}}/
+-- {{branch}} follow the git panel's History/Branches selection while that
+-- tab is active; elsewhere they mean HEAD.
+--
+-- Malformed entries are skipped with one warning that names them; more than
+-- nine valid entries render the first nine, with one warning naming the
+-- hidden ones. An empty/missing/non-table value is `No git custom commands`.
+-- Success posts the first non-empty output line; a failed exit posts the
+-- command's stderr (else stdout), and a timeout posts `<name>: timed out`.
+-- otter.git.custom_commands = {
+--   { name = "Push with lease", command = "git push --force-with-lease",
+--     confirm = true },
+--   { name = "Open in GitHub", command = "gh browse {{file}}" },
+-- }
+otter.git.custom_commands = {}
 
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay
 -- protected Lua functions held by the dialog; on_submit receives the final

@@ -11,8 +11,8 @@
 -- Keys: the panel is a lazily created singleton, so it has no startup layer
 -- to bind. The actions join the global <leader>g group instead. The L1 rows
 -- stay as they were (s = summary, f = file list); the actions take different
--- letters: a add (stage), r reset (unstage), x discard, A stage all,
--- R unstage all, c commit, t toggle the panel.
+-- letters: a add (stage), r reset (unstage), x discard, X custom commands
+-- (G-L4), A stage all, R unstage all, c commit, t toggle the panel.
 --
 -- The declaration must stay the first statement: the loader's probe executes
 -- the file in a throwaway environment and aborts on this call, so the body
@@ -169,6 +169,146 @@ local function failure_text(result, fallback)
   end
   return fallback
 end
+
+-- -- G-L4: custom commands ------------------------------------------------
+
+-- otter.git.custom_commands is read LIVE when the picker opens (no
+-- registration). At most nine rows render (the action-card slot count).
+local CUSTOM_LIMIT = 9
+
+-- Validate the declarative table into { {name, command, confirm} }, posting
+-- one warning that names every malformed entry and one that names the
+-- entries hidden past the cap. A missing/non-table value yields {}.
+local function custom_entries()
+  local raw = otter.git.custom_commands
+  if type(raw) ~= "table" then
+    return {}
+  end
+  -- Read every positive integer key in ascending order: a holey table must
+  -- not be silently truncated at the first gap (ipairs stops there).
+  local indices = {}
+  for key in pairs(raw) do
+    if type(key) == "number" and key >= 1 and key % 1 == 0 then
+      indices[#indices + 1] = key
+    end
+  end
+  table.sort(indices)
+  local entries, skipped = {}, {}
+  for _, index in ipairs(indices) do
+    local item = raw[index]
+    if type(item) ~= "table" then
+      skipped[#skipped + 1] = "#" .. index .. " (not a table)"
+    elseif type(item.name) ~= "string" or item.name == "" then
+      skipped[#skipped + 1] = "#" .. index .. " (no name)"
+    elseif type(item.command) ~= "string" or item.command == "" then
+      skipped[#skipped + 1] = "#" .. index .. " (no command)"
+    else
+      entries[#entries + 1] = {
+        name = item.name,
+        command = item.command,
+        confirm = item.confirm and true or false,
+      }
+    end
+  end
+  if #skipped > 0 then
+    post("warn", "Skipped custom commands: " .. table.concat(skipped, ", "))
+  end
+  if #entries > CUSTOM_LIMIT then
+    local hidden = {}
+    for index = CUSTOM_LIMIT + 1, #entries do
+      hidden[#hidden + 1] = entries[index].name
+    end
+    post("warn", "Only " .. CUSTOM_LIMIT .. " custom commands run; hidden: " ..
+         table.concat(hidden, ", "))
+    local kept = {}
+    for index = 1, CUSTOM_LIMIT do
+      kept[index] = entries[index]
+    end
+    entries = kept
+  end
+  return entries
+end
+
+-- The first non-empty output line, or nil for empty output.
+local function first_line(text)
+  if text == nil or text == "" then
+    return nil
+  end
+  for line in string.gmatch(text, "[^\r\n]+") do
+    if line ~= "" then
+      return line
+    end
+  end
+  return nil
+end
+
+-- One shell job through the token-substituting runner. A cancellation is
+-- silent (the workspace moved); a timeout and a failed exit post the error
+-- lane; success posts the first output line (or a done line when silent).
+local function run_custom(entry)
+  local id = otter.git.run_shell_async(entry.command, function(result)
+    if result.cancelled then
+      return
+    end
+    if result.timed_out then
+      post("error", entry.name .. ": timed out")
+      return
+    end
+    if result.code == 0 then
+      local line = first_line(result.out)
+      post("info", line or (entry.name .. ": done"))
+      return
+    end
+    post("error", failure_text(result, entry.name .. " failed"))
+  end)
+  if id == 0 then
+    post("warn", entry.name .. ": no git repository")
+  end
+end
+
+local function confirm_custom(entry)
+  otter.message.post("warn", "Run " .. entry.name .. "?", {
+    source = "git",
+    actions = {
+      { label = "Run", run = function() run_custom(entry) end },
+      { label = "Cancel", run = function() end },
+    },
+  })
+end
+
+-- The picker: one action row per valid entry, built from live data. An
+-- empty table (or a non-table value) is a warning, not a card. Picking a
+-- row closes the card; a confirm entry opens the nested Run/Cancel card.
+otter.command.register("git_custom_commands", {
+  description = "Git: run a configured custom command",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local entries = custom_entries()
+    if #entries == 0 then
+      post("warn", "No git custom commands")
+      return
+    end
+    local actions = {}
+    for index = 1, #entries do
+      local entry = entries[index]
+      actions[index] = {
+        label = entry.name,
+        run = function()
+          if entry.confirm then
+            confirm_custom(entry)
+          else
+            run_custom(entry)
+          end
+        end,
+      }
+    end
+    otter.message.post("info", "Custom git commands", {
+      source = "git",
+      actions = actions,
+    })
+  end,
+})
 
 -- A Stash command needs a STASH row (the ref is positional: an empty one
 -- would name nothing, and git would act on stash@{0} by accident).
@@ -637,6 +777,7 @@ otter.keymap.bind({
     a = "git_stage",
     r = "git_unstage",
     x = "git_discard",
+    X = "git_custom_commands",
     A = "git_stage_all",
     R = "git_unstage_all",
     c = "git_commit",

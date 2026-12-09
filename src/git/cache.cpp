@@ -166,8 +166,15 @@ bool State_cache::poll() {
     impl_->note_failure(error);
     return false; // transient: keep the last known snapshot
   }
-  impl_->snapshot = std::move(status);
-  ++impl_->installs;
+  // The install sequence gates derived material (the git panel's rows and
+  // ref lists): a TTL refetch that returns identical content must not look
+  // like a change and reset the view every five seconds.
+  if (impl_->snapshot && *impl_->snapshot == *status) {
+    // identical: keep the installed snapshot, no sequence bump
+  } else {
+    impl_->snapshot = std::move(status);
+    ++impl_->installs;
+  }
   return true;
 }
 

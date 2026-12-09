@@ -1835,6 +1835,8 @@ bool App::service_timers() {
   if (service_merge_stages())
     dirty = true;
   // The git panel derives its rows from the snapshot on installs only.
+  if (service_git_panel_loads())
+    dirty = true;
   if (git_panel_sync())
     dirty = true;
   // Script engine per-frame tick: the load queue drains, mergeable

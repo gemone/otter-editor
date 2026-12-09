@@ -25,24 +25,36 @@ Git_view::Git_view(std::string id) : id_(std::move(id)) {}
 
 void Git_view::set_tabs(std::vector<std::string> tabs) {
   tabs_ = std::move(tabs);
+  if (active_tab_ >= tabs_.size())
+    active_tab_ = 0;
 }
+
+void Git_view::set_active_tab(std::size_t index) { active_tab_ = index; }
 
 void Git_view::set_rows(std::vector<Row> rows) {
   // The selected path survives a rebuild (the snapshot refreshes in place)
   // and so does the viewport offset — a rebuild is not a scroll reset. A
   // vanished row falls back to the first file row; the next paint reveals a
   // changed selection.
-  std::string keep;
-  if (const Row *current = selected_row())
-    keep = current->path;
+  std::string keep_path;
+  std::string keep_text;
+  if (const Row *current = selected_row()) {
+    keep_path = current->path;
+    if (keep_path.empty())
+      keep_text = current->text; // ref rows: the stable identity is the text
+  }
   rows_ = std::move(rows);
   selected_ = 0;
-  if (!keep.empty()) {
-    for (std::size_t i = 0; i < rows_.size(); ++i)
-      if (!rows_[i].header && rows_[i].path == keep) {
+  if (!keep_path.empty() || !keep_text.empty()) {
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+      if (rows_[i].header)
+        continue;
+      if ((!keep_path.empty() && rows_[i].path == keep_path) ||
+          (!keep_text.empty() && rows_[i].text == keep_text)) {
         selected_ = i;
         return;
       }
+    }
   }
   clamp_selection();
 }
@@ -129,10 +141,13 @@ void Git_view::scroll_down() {
 
 void Git_view::bind_default_keys(const command::CommandRegistry &commands) {
   static constexpr Binding kDefaults[] = {
-      {"j", "list_next"},        {"<down>", "list_next"},
-      {"k", "list_prev"},        {"<up>", "list_prev"},
-      {"<ret>", "list_activate"}, {"<wheel-up>", "list_scroll_up"},
+      {"j", "list_next"},          {"<down>", "list_next"},
+      {"k", "list_prev"},          {"<up>", "list_prev"},
+      {"<ret>", "list_activate"},  {"<wheel-up>", "list_scroll_up"},
       {"<wheel-down>", "list_scroll_down"},
+      {"]", "git_panel_next_tab"}, {"[", "git_panel_prev_tab"},
+      {"<tab>", "git_panel_next_tab"},
+      {"shift-<tab>", "git_panel_prev_tab"},
   };
   bind_defaults(keymap_, commands, kDefaults);
 }
@@ -190,12 +205,12 @@ void Git_view::render(render::Backend &backend, const Rect &rect,
     return std::string(prefix) + "\xe2\x80\xa6";
   };
 
-  // The tab strip: one row high, the active (first) tab carrying the
-  // selection wash so the strip reads as chrome, not content.
+  // The tab strip: one row high, the active tab carrying the selection wash
+  // so the strip reads as chrome, not content.
   float tab_x = rect.x + pad;
   for (std::size_t i = 0; i < tabs_.size(); ++i) {
     const float width = backend.measure_text(tabs_[i]);
-    const bool active = i == 0;
+    const bool active = i == active_tab_;
     if (active)
       backend.draw_rect(tab_x - 4.0f, rect.y, width + 8.0f, line_h, sel);
     backend.draw_text(tab_x, rect.y, tabs_[i], active ? text : dim);
@@ -240,6 +255,11 @@ void Git_view::render(render::Backend &backend, const Rect &rect,
       backend.draw_rect(rect.x, y, rect.w, line_h, sel);
     if (row.header) {
       backend.draw_text(rect.x + pad, y, fit(row.text, rect.w - pad * 2), dim);
+      continue;
+    }
+    if (prefix_bytes_ == 0) {
+      // Ref rows: the whole line is text (no XY pair to colour or split).
+      backend.draw_text(rect.x + pad, y, fit(row.text, rect.w - pad * 2), text);
       continue;
     }
     // The two porcelain letters take the status colour; a conflict row

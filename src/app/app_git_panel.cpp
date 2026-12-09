@@ -1,8 +1,10 @@
-// The git panel (phase 18, V2a): the lazily created singleton, its layout
-// docking, and the Status tab's material. The view is dumb presentation; this
-// module derives rows from the State_cache's snapshot on installs, routes row
-// activation into the V3 diff split, and gives the shared list commands their
-// focused-list target.
+// The git panel (phase 18, V2a/V2b-1): the lazily created singleton, its
+// layout docking, the tab strip (Status/Branches/Remotes) and each tab's
+// material. The view is dumb presentation; this module derives the Status
+// rows from the State_cache snapshot on installs, drains the typed Branches
+// and Remotes reads on the service tick, and routes row activation by tab
+// (Status opens the diff split, Branches runs the plugin's checkout, Remotes
+// is read-only).
 //
 // The panel is not part of the default startup layout: the first toggle
 // splits the editor leaf once (left docking) and every later show reuses that
@@ -12,16 +14,66 @@
 #include "app/app.h"
 
 #include "git/cache.h"
+#include "git/client.h"
 #include "git/presentation.h"
+#include "git/refs.h"
 #include "ui/git_view.h"
 #include "ui/panel.h"
 
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace otter::app {
+
+namespace {
+
+constexpr std::size_t kStatusTab = 0;
+constexpr std::size_t kBranchesTab = 1;
+constexpr std::size_t kRemotesTab = 2;
+
+// The branch list keeps the parser's order (it already sorts by refname) and
+// skips remote-tracking refs: this tab is the local checkout surface.
+std::vector<ui::Git_view::Row>
+build_branch_rows(const std::vector<git::Branch_entry> &entries) {
+  std::vector<ui::Git_view::Row> rows;
+  rows.reserve(entries.size());
+  for (const git::Branch_entry &branch : entries) {
+    if (branch.is_remote)
+      continue;
+    // The full refname minus refs/heads/: %(refname:short) is ambiguous
+    // when a tag shares the branch name (it prints "heads/<x>", and
+    // checking that spelling out detaches HEAD).
+    std::string name = branch.name;
+    constexpr std::string_view kHeads = "refs/heads/";
+    if (name.rfind(kHeads, 0) == 0)
+      name.erase(0, kHeads.size());
+    ui::Git_view::Row row;
+    row.name = name;
+    row.text = std::string(branch.is_head ? "* " : "  ") + name;
+    if (!branch.upstream.empty())
+      row.text += " -> " + branch.upstream;
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+std::vector<ui::Git_view::Row>
+build_remote_rows(const std::vector<git::Remote_entry> &entries) {
+  std::vector<ui::Git_view::Row> rows;
+  rows.reserve(entries.size());
+  for (const git::Remote_entry &remote : entries) {
+    ui::Git_view::Row row;
+    row.text = remote.name + " " + remote.fetch_url;
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+} // namespace
 
 ui::Git_view *App::focused_git_view() const {
   ui::Panel *slot = focus_manager_.focus();
@@ -102,12 +154,263 @@ bool App::git_panel_toggle() {
 bool App::git_panel_sync() {
   if (git_panel_ == nullptr)
     return false;
+  bool changed = false;
+  // A generation bump is a rebind (set_workspace drops or swaps the root):
+  // the in-flight ref reads name the old repository and every tab row is
+  // stale. Drop them all and reload the visible tab from the new root.
+  const std::uint64_t generation =
+      git_cache_ != nullptr ? git_cache_->generation() : 0;
+  if (generation != git_panel_generation_) {
+    git_panel_generation_ = generation;
+    git_panel_loads_.clear();
+    git_panel_tabs_.branch_rows.clear();
+    git_panel_tabs_.remote_rows.clear();
+    git_panel_tabs_.branches_loaded = false;
+    git_panel_tabs_.remotes_loaded = false;
+    git_panel_tabs_.status_rows.clear();
+    git_panel_tabs_.status_empty.clear();
+    rebuild_git_panel_rows();
+    git_panel_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
+    git_panel_request_active_load();
+    git_panel_push_active_rows();
+    changed = true;
+  }
   const std::uint64_t seq =
       git_cache_ != nullptr ? git_cache_->install_seq() : 0;
   if (seq == git_panel_seq_)
-    return false;
+    return changed;
   git_panel_seq_ = seq;
+  // Every install invalidates both ref lists: the visible tab refetches now
+  // (bounded by the install cadence, never a poll of its own), the others on
+  // their next activation.
+  git_panel_tabs_.branches_loaded = false;
+  git_panel_tabs_.remotes_loaded = false;
   rebuild_git_panel_rows();
+  // The VISIBLE ref tab refetches now (a hidden panel pays nothing); the
+  // other waits for its next activation.
+  const ui::Panel *panel = focus_manager_.find("git");
+  if (panel != nullptr && panel->visible()) {
+    if (git_panel_tabs_.active == kBranchesTab)
+      git_panel_refetch_branches();
+    else if (git_panel_tabs_.active == kRemotesTab)
+      git_panel_refetch_remotes();
+    git_panel_push_active_rows();
+  }
+  return true;
+}
+
+void App::git_panel_refetch_branches() {
+  for (Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::branches) {
+      load.again = true; // settle first: the in-flight result is stale
+      return;
+    }
+  static_cast<void>(git_panel_request_branches());
+}
+
+void App::git_panel_refetch_remotes() {
+  for (Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::remotes) {
+      load.again = true;
+      return;
+    }
+  static_cast<void>(git_panel_request_remotes());
+}
+
+bool App::service_git_panel_loads() {
+  if (git_panel_loads_.empty())
+    return false;
+  const std::uint64_t generation =
+      git_cache_ != nullptr ? git_cache_->generation() : 0;
+  bool changed = false;
+  bool active_changed = false;
+  bool reload_branches = false;
+  bool reload_remotes = false;
+  for (auto it = git_panel_loads_.begin(); it != git_panel_loads_.end();) {
+    Git_panel_load &load = *it;
+    if (load.generation != generation) {
+      // The workspace moved while the read was in flight: its bytes name the
+      // old repository.
+      it = git_panel_loads_.erase(it);
+      continue;
+    }
+    if (load.kind == Git_panel_load::Kind::branches) {
+      std::optional<std::vector<git::Branch_entry>> entries;
+      bool done = false;
+      {
+        std::lock_guard lock(load.branch->mutex);
+        done = load.branch->done;
+        if (done)
+          entries = load.branch->entries; // copy under the worker's lock
+      }
+      if (!done) {
+        ++it;
+        continue;
+      }
+      git_panel_tabs_.branch_rows.clear();
+      if (entries)
+        git_panel_tabs_.branch_rows = build_branch_rows(*entries);
+      git_panel_tabs_.branches_loaded = true;
+      if (git_panel_tabs_.active == kBranchesTab)
+        active_changed = true;
+      if (load.again) {
+        git_panel_tabs_.branches_loaded = false;
+        reload_branches = true;
+      }
+    } else {
+      std::optional<std::vector<git::Remote_entry>> entries;
+      bool done = false;
+      {
+        std::lock_guard lock(load.remote->mutex);
+        done = load.remote->done;
+        if (done)
+          entries = load.remote->entries;
+      }
+      if (!done) {
+        ++it;
+        continue;
+      }
+      git_panel_tabs_.remote_rows.clear();
+      if (entries)
+        git_panel_tabs_.remote_rows = build_remote_rows(*entries);
+      git_panel_tabs_.remotes_loaded = true;
+      if (git_panel_tabs_.active == kRemotesTab)
+        active_changed = true;
+      if (load.again) {
+        git_panel_tabs_.remotes_loaded = false;
+        reload_remotes = true;
+      }
+    }
+    changed = true;
+    it = git_panel_loads_.erase(it);
+  }
+  // The re-requests go out only after the settled load left the vector: the
+  // one-in-flight-per-kind guard would otherwise see it and skip the submit.
+  // Push_back must also not invalidate the loop iterator, so it happens here,
+  // after the loop, not inside it.
+  if (reload_branches)
+    static_cast<void>(git_panel_request_branches());
+  if (reload_remotes)
+    static_cast<void>(git_panel_request_remotes());
+  if (active_changed)
+    git_panel_push_active_rows();
+  return changed;
+}
+
+void App::git_panel_next_tab() {
+  if (git_panel_ == nullptr || git_panel_tabs_.names.empty())
+    return;
+  git_panel_switch_tab((git_panel_tabs_.active + 1) %
+                       git_panel_tabs_.names.size());
+}
+
+void App::git_panel_prev_tab() {
+  if (git_panel_ == nullptr || git_panel_tabs_.names.empty())
+    return;
+  const std::size_t count = git_panel_tabs_.names.size();
+  git_panel_switch_tab((git_panel_tabs_.active + count - 1) % count);
+}
+
+void App::git_panel_switch_tab(std::size_t index) {
+  if (git_panel_ == nullptr || git_panel_tabs_.names.empty())
+    return;
+  index %= git_panel_tabs_.names.size();
+  git_panel_tabs_.active = index;
+  git_panel_->set_active_tab(index);
+  // set_rows resets the selection to the first row when this tab's rows
+  // carry no path (the ref lists do not): a switch always lands on the first
+  // actionable line.
+  git_panel_push_active_rows();
+  git_panel_request_active_load();
+}
+
+void App::git_panel_push_active_rows() {
+  if (git_panel_ == nullptr)
+    return;
+  const bool no_repo = git_cache_ == nullptr || !git_cache_->root();
+  git_panel_->set_prefix_bytes(git_panel_tabs_.active == kStatusTab ? 2 : 0);
+  switch (git_panel_tabs_.active) {
+  case kBranchesTab:
+    if (no_repo)
+      git_panel_->set_empty_text("No repository");
+    else
+      git_panel_->set_empty_text(git_panel_tabs_.branches_loaded
+                                     ? "No branches"
+                                     : "Loading branches…");
+    git_panel_->set_rows(git_panel_tabs_.branch_rows);
+    return;
+  case kRemotesTab:
+    if (no_repo)
+      git_panel_->set_empty_text("No repository");
+    else
+      git_panel_->set_empty_text(git_panel_tabs_.remotes_loaded
+                                     ? "No remotes"
+                                     : "Loading remotes…");
+    git_panel_->set_rows(git_panel_tabs_.remote_rows);
+    return;
+  default:
+    git_panel_->set_empty_text(git_panel_tabs_.status_empty);
+    git_panel_->set_rows(git_panel_tabs_.status_rows);
+    return;
+  }
+}
+
+void App::git_panel_request_active_load() {
+  if (git_panel_ == nullptr)
+    return;
+  switch (git_panel_tabs_.active) {
+  case kBranchesTab:
+    if (!git_panel_tabs_.branches_loaded)
+      static_cast<void>(git_panel_request_branches());
+    return;
+  case kRemotesTab:
+    if (!git_panel_tabs_.remotes_loaded)
+      static_cast<void>(git_panel_request_remotes());
+    return;
+  default:
+    return;
+  }
+}
+
+bool App::git_panel_request_branches() {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  // One read in flight per kind: an install during the read must not stack a
+  // second worker that could settle out of order.
+  for (const Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::branches)
+      return true;
+  git::Branch_request request =
+      git_client_->request_branches(*git_cache_->root());
+  if (request.slot == nullptr || request.id == 0)
+    return false;
+  Git_panel_load load;
+  load.kind = Git_panel_load::Kind::branches;
+  load.generation = git_cache_->generation();
+  load.branch = std::move(request.slot);
+  git_panel_loads_.push_back(std::move(load));
+  ++git_panel_branch_loads_;
+  return true;
+}
+
+bool App::git_panel_request_remotes() {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  for (const Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::remotes)
+      return true;
+  git::Remote_request request =
+      git_client_->request_remotes(*git_cache_->root());
+  if (request.slot == nullptr || request.id == 0)
+    return false;
+  Git_panel_load load;
+  load.kind = Git_panel_load::Kind::remotes;
+  load.generation = git_cache_->generation();
+  load.remote = std::move(request.slot);
+  git_panel_loads_.push_back(std::move(load));
+  ++git_panel_remote_loads_;
   return true;
 }
 
@@ -137,11 +440,33 @@ void App::rebuild_git_panel_rows() {
   } else {
     empty = "Loading status…";
   }
-  git_panel_->set_empty_text(std::move(empty));
-  git_panel_->set_rows(std::move(rows));
+  git_panel_tabs_.status_rows = std::move(rows);
+  git_panel_tabs_.status_empty = std::move(empty);
+  if (git_panel_tabs_.active == kStatusTab)
+    git_panel_push_active_rows();
 }
 
 void App::git_panel_activate(const std::string &path) {
+  if (git_panel_ == nullptr)
+    return;
+  // The row's meaning comes from the tab, not the callback payload: the ref
+  // lists carry no path.
+  if (git_panel_tabs_.active == kBranchesTab) {
+    command::Command *checkout =
+        commands_.find_by_name("git_checkout_branch");
+    if (checkout == nullptr) {
+      // OTTER_NO_PLUGIN: the kernel panel still works, the action does not.
+      status_notice_ = "No git action plugin";
+      return;
+    }
+    if (auto ran = commands_.execute(checkout->id); !ran)
+      status_notice_ = "Git checkout is unavailable";
+    return;
+  }
+  if (git_panel_tabs_.active == kRemotesTab) {
+    status_notice_ = "Remotes are read-only here";
+    return;
+  }
   if (git_cache_ == nullptr || !git_cache_->root())
     return;
   // -unormal reports an untracked directory as one "dir/" record: there is

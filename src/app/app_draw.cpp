@@ -1070,11 +1070,19 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     content = std::move(view);
   } else if (kind == "git") {
     // Singleton: the git panel is App-wired like the dashboard — rows come
-    // from the status snapshot and activation opens the diff split.
+    // from the App's tab model and activation dispatches by the active tab.
     if (focus_manager_.find_by_kind(ui::Widget_kind::git) != nullptr)
       return false;
     auto view = std::make_unique<ui::Git_view>(id);
-    view->set_tabs({"Status"});
+    // A fresh model: the strip starts on Status and the ref lists load when
+    // their tab first activates (or on the next install).
+    git_panel_tabs_ = Git_panel_tabs{};
+    git_panel_tabs_.names = {"Status", "Branches", "Remotes"};
+    git_panel_loads_.clear();
+    git_panel_generation_ =
+        git_cache_ != nullptr ? git_cache_->generation() : 0;
+    view->set_tabs(git_panel_tabs_.names);
+    view->set_active_tab(git_panel_tabs_.active);
     view->set_activate(
         [this](const std::string &path) { git_panel_activate(path); });
     view->bind_default_keys(commands_);

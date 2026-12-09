@@ -29,6 +29,9 @@ public:
     bool header = false;
     std::string text; // "XY path" (plus " <- orig" for a rename/copy)
     std::string path; // the file row's path; empty on headers
+    // The ref-list identity: a branch's short name (no marker or upstream
+    // suffix) on the Branches tab; empty on status and remotes rows.
+    std::string name;
     char index = ' '; // porcelain letters, for the row colour
     char worktree = ' ';
     // True for an unmerged row: it paints as a conflict ('U') whichever
@@ -46,8 +49,18 @@ public:
                       std::uint8_t mods) override;
 
   void set_tabs(std::vector<std::string> tabs);
+  // How many leading bytes of a row carry the porcelain XY pair (2 for the
+  // Status tab, 0 for the ref lists: their first bytes are text, possibly
+  // mid-codepoint).
+  void set_prefix_bytes(std::size_t bytes) { prefix_bytes_ = bytes; }
+  std::size_t prefix_bytes() const { return prefix_bytes_; }
+  // The index whose label paints with the active wash. The App owns the
+  // material (one tab's rows at a time) and moves this beside set_rows.
+  void set_active_tab(std::size_t index);
   // Replaces the material. The selected path survives the rebuild when it is
-  // still present; otherwise the first file row is selected.
+  // still present; otherwise the first file row is selected. The ref-list
+  // rows carry no path, so their refresh (and any switch onto their tab)
+  // lands on the first row.
   void set_rows(std::vector<Row> rows);
   void set_empty_text(std::string text) { empty_text_ = std::move(text); }
   void
@@ -66,6 +79,7 @@ public:
   // Test seams.
   const std::vector<Row> &rows() const { return rows_; }
   const std::vector<std::string> &tabs() const { return tabs_; }
+  std::size_t active_tab() const { return active_tab_; }
   std::size_t selected() const { return selected_; }
   const std::string &empty_text() const { return empty_text_; }
   std::size_t first_row() const { return first_; }
@@ -76,10 +90,12 @@ private:
 
   std::string id_;
   std::vector<std::string> tabs_;
+  std::size_t active_tab_ = 0;
   std::vector<Row> rows_;
   std::string empty_text_;
   std::size_t selected_ = 0;
   std::size_t first_ = 0;
+  std::size_t prefix_bytes_ = 2;
   // Render-time metrics reused by the press hit-test (there is no backend at
   // press time): the rows band's top RELATIVE to the panel rect and the row
   // pitch.

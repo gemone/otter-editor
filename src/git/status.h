@@ -48,6 +48,24 @@ struct Repo_status {
   std::vector<File_status> files;
 };
 
+// Content equality (the install sequence bumps only when this changes): the
+// exact porcelain bytes are part of the identity, so a changed raw pair is a
+// changed snapshot even before the enum decode is considered.
+inline bool operator==(const File_status &a, const File_status &b) {
+  return a.path == b.path && a.orig_path == b.orig_path &&
+         a.index == b.index && a.worktree == b.worktree &&
+         a.unmerged == b.unmerged && a.raw_x == b.raw_x && a.raw_y == b.raw_y;
+}
+inline bool operator==(const Branch_status &a, const Branch_status &b) {
+  return a.head == b.head && a.detached == b.detached && a.oid == b.oid &&
+         a.upstream == b.upstream && a.ahead == b.ahead &&
+         a.behind == b.behind && a.merging == b.merging &&
+         a.rebasing == b.rebasing && a.cherry_picking == b.cherry_picking;
+}
+inline bool operator==(const Repo_status &a, const Repo_status &b) {
+  return a.branch == b.branch && a.files == b.files;
+}
+
 // The parser never throws. On malformed input it returns no status and a
 // message; the caller logs once and keeps the last good snapshot.
 struct Status_result {

@@ -666,6 +666,13 @@ void App::setup_keymap() {
               });
   add_command("git_panel_toggle", "Show or hide the git panel", "panel",
               [this] { static_cast<void>(git_panel_toggle()); });
+  // The git panel's tab strip. The panel layer binds these (] [ <tab>
+  // shift-<tab>) through Git_view::bind_default_keys; the dynamic panel
+  // cannot carry Lua bindings.
+  add_command("git_panel_next_tab", "Git panel: activate the next tab",
+              "panel", [this] { git_panel_next_tab(); });
+  add_command("git_panel_prev_tab", "Git panel: activate the previous tab",
+              "panel", [this] { git_panel_prev_tab(); });
   // -- file operations --------------------------------------------------------
   // Category "panel": like a focus move, an operation must not drag the body
   // caret into view. Defaults come from the focused tree selection or the

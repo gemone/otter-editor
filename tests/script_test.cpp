@@ -5509,6 +5509,7 @@ TEST_CASE("git bindings: refresh_status refetches without retiring diff pairs") 
   pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
   const std::uint64_t generation = app.git_cache()->generation();
   const std::uint64_t seq = app.git_cache()->install_seq();
+  const std::uint64_t submissions = app.git_cache()->submissions();
 
   CHECK(script_value<bool>(*app.script(),
                            "return otter.git.refresh_status()"));
@@ -5516,8 +5517,13 @@ TEST_CASE("git bindings: refresh_status refetches without retiring diff pairs") 
   // generation and the live pair survive the refetch.
   CHECK(app.git_cache()->generation() == generation);
   CHECK(app.diff_pair_count() == 1);
-  pump_service_until(app,
-                     [&] { return app.git_cache()->install_seq() > seq; });
+  pump_service_until(app, [&] {
+    return app.git_cache()->submissions() > submissions &&
+           !app.git_cache()->in_flight();
+  });
+  // The refetch ran but the content was identical: the install sequence
+  // stays put, so derived panels are not rebuilt by a no-op refresh.
+  CHECK(app.git_cache()->install_seq() == seq);
   CHECK(app.git_cache()->generation() == generation);
   CHECK(app.diff_pair_count() == 1);
 }
@@ -5922,4 +5928,348 @@ TEST_CASE("git actions: a failed commit surfaces git's stderr") {
       otter::git::run(root, {"log", "-1", "--format=%s"},
                       otter::git::k_status_timeout);
   CHECK(subject.out == "base\n");
+}
+
+// ---------------------------------------------------------------------------
+// G-V2b-1: panel tabs, branches and remotes
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The tab strip commands are ordinary registry rows: driving them through
+// execute() is what a key press reaches after the panel layer resolves.
+void git_panel_step(otter::app::App &app, const char *name) {
+  auto *cmd = app.commands().find_by_name(name);
+  REQUIRE(cmd != nullptr);
+  REQUIRE(app.commands().execute(cmd->id).has_value());
+}
+
+std::string trim_lines(std::string text) {
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+    text.pop_back();
+  return text;
+}
+
+std::string checked_out_branch(const std::filesystem::path &root) {
+  const auto result = otter::git::run(
+      root, {"rev-parse", "--abbrev-ref", "HEAD"},
+      otter::git::k_status_timeout);
+  REQUIRE(result.ok());
+  return trim_lines(result.out);
+}
+
+bool branches_tab_rows(const otter::ui::Git_view *view, std::size_t count) {
+  return view->active_tab() == 1 && view->rows().size() == count;
+}
+
+} // namespace
+
+TEST_CASE("git bindings: panel_selection reports the active tab and name") {
+  const auto root = make_git_repo("otter_l2_tab_selection");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "feature change\n");
+  commit_all(root, "feature");
+  git_write(root / "a.txt", "dirty\n"); // one unstaged Status row
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  otter::ui::Git_view *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  pump_service_until(app, [&] {
+    return panel->rows().size() == 2 &&
+           panel->rows()[panel->selected()].path == "a.txt";
+  });
+
+  // The Status table keeps its fields and now names the tab.
+  view.safe_script("SEL_STATUS = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL_STATUS") == sol::type::table);
+  CHECK(view["SEL_STATUS"]["tab"].get<std::string>() == "status");
+  CHECK(view["SEL_STATUS"]["path"].get<std::string>() == "a.txt");
+  CHECK(view["SEL_STATUS"]["worktree"].get<std::string>() == "M");
+
+  // Branches carry the tab and the bare name (no marker, no upstream).
+  git_panel_step(app, "git_panel_next_tab");
+  pump_service_until(app, [&] { return branches_tab_rows(panel, 2); });
+  REQUIRE(panel->rows()[panel->selected()].text == "* feature");
+  view.safe_script("SEL_BRANCH = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL_BRANCH") == sol::type::table);
+  CHECK(view["SEL_BRANCH"]["tab"].get<std::string>() == "branches");
+  CHECK(view["SEL_BRANCH"]["name"].get<std::string>() == "feature");
+
+  // Remotes have no selection concept: nil even when the tab has rows.
+  git_panel_step(app, "git_panel_next_tab");
+  REQUIRE(panel->active_tab() == 2);
+  pump_service_until(app, [&] { return panel->rows().empty(); });
+  view.safe_script("SEL_REMOTE = otter.git.panel_selection()");
+  CHECK(lua_type(view, "SEL_REMOTE") == sol::type::nil);
+}
+
+TEST_CASE("git actions: git_checkout_branch checks out the selected branch") {
+  const auto root = make_git_repo("otter_l2_checkout");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  REQUIRE(otter::git::run(root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+  REQUIRE(app.commands().find_by_name("git_checkout_branch") != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  REQUIRE(app.git_panel_toggle());
+  otter::ui::Git_view *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  pump_service_until(app, [&] { return panel->rows().empty(); });
+
+  // The Status tab has no branch name: the action refuses and HEAD stays.
+  view.safe_script(
+      "assert(otter.command.execute('git_checkout_branch') == true)");
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() && history.front().text == "No branch selected";
+  });
+  CHECK(checked_out_branch(root) == "main");
+
+  // On the Branches tab the first row is the non-current branch: checkout
+  // moves HEAD and posts the success notice.
+  git_panel_step(app, "git_panel_next_tab");
+  pump_service_until(app, [&] {
+    return panel->rows().size() == 2 && panel->rows()[0].text == "  feature";
+  });
+  view.safe_script(
+      "assert(otter.command.execute('git_checkout_branch') == true)");
+  pump_service_until(app,
+                     [&] { return checked_out_branch(root) == "feature"; });
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() && history.front().text == "Checked out feature";
+  });
+}
+
+TEST_CASE("git actions: a read-only instance refuses the checkout") {
+  const auto root = make_git_repo("otter_l2_checkout_readonly");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  REQUIRE(otter::git::run(root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  // The workspace writer lock only runs with persistence on.
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+  REQUIRE(app.git_panel_toggle());
+  otter::ui::Git_view *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_step(app, "git_panel_next_tab");
+  pump_service_until(app, [&] {
+    return panel->rows().size() == 2 && panel->rows()[0].text == "  feature";
+  });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(
+      "assert(otter.command.execute('git_checkout_branch') == true)");
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() && history.front().text == "Read-only instance";
+  });
+  CHECK(checked_out_branch(root) == "main");
+}
+
+TEST_CASE("git actions: Enter on a branches row checks out through the loop") {
+  const auto root = make_git_repo("otter_l2_checkout_enter");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  REQUIRE(otter::git::run(root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app,
+                     [&] { return app.git_cache()->get().has_value(); });
+  REQUIRE(app.git_panel_toggle());
+  otter::ui::Git_view *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_step(app, "git_panel_next_tab");
+  pump_service_until(app, [&] {
+    return panel->rows().size() == 2 && panel->rows()[0].text == "  feature";
+  });
+
+  // Enter runs the panel's activate callback, which dispatches the
+  // branches tab to the plugin command; the checkout settles after quit.
+  otter::sdl::push_key(otter::sdl::Key::enter);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  pump_service_until(app,
+                     [&] { return checked_out_branch(root) == "feature"; });
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() && history.front().text == "Checked out feature";
+  });
+}
+
+TEST_CASE("git actions: a branches selection never touches the index") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+
+  const auto root = make_git_repo("otter_l2_branch_guard");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A TAG with the same name: %(refname:short) prints "heads/feature" for
+  // the branch, and checking that spelling out detaches HEAD.
+  REQUIRE(otter::git::run(root, {"tag", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one changed\n");
+  REQUIRE(otter::git::run(root, {"add", "a.txt"}, otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app, [&] {
+    return app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("assert(otter.command.execute('git_panel_next_tab') == true)");
+  pump_service_until(app, [&] {
+    for (const otter::ui::Git_view::Row &row : panel->rows())
+      if (row.text == "  feature")
+        return true;
+    return false;
+  });
+
+  // The refname sort puts the branch first; the first row is selected.
+  REQUIRE(panel->rows()[0].text == "  feature");
+  REQUIRE(panel->rows()[1].text == "* main");
+  REQUIRE(panel->selected() == 0);
+  view.safe_script("SEL_BRANCH = otter.git.panel_selection()");
+  CHECK(view["SEL_BRANCH"]["tab"].get<std::string>() == "branches");
+  CHECK(view["SEL_BRANCH"]["name"].get<std::string>() == "feature");
+
+  // A Status write with a Branches selection refuses instead of running a
+  // truncated argv against the whole index.
+  view.safe_script("assert(otter.command.execute('git_unstage') == true)");
+  const auto &history = app.notifications().history();
+  REQUIRE_FALSE(history.empty());
+  CHECK(history.front().text == "Select a Status row");
+  auto staged = otter::git::run(root, {"diff", "--cached", "--name-only"},
+                                otter::git::k_status_timeout);
+  CHECK(staged.out == "a.txt\n");
+
+  // Checkout via Enter keeps HEAD on the BRANCH (no detach).
+  view.safe_script("assert(otter.command.execute('list_activate') == true)");
+  pump_service_until(app, [&] {
+    auto head = otter::git::run(root, {"symbolic-ref", "-q", "HEAD"},
+                                otter::git::k_status_timeout);
+    return head.ok() && head.out == "refs/heads/feature\n";
+  });
+  pump_service_until(app, [&] {
+    const auto &history_now = app.notifications().history();
+    return !history_now.empty() &&
+           history_now.front().text == "Checked out feature";
+  });
 }

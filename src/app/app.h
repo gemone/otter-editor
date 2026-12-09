@@ -66,6 +66,7 @@
 #include "ui/layout.h"
 #include "ui/scrollbar.h"
 #include "ui/dashboard_view.h"
+#include "ui/git_view.h"
 #include "ui/tab_bar.h"
 
 namespace otter::log {
@@ -106,9 +107,11 @@ namespace otter::git {
 class Client;
 class State_cache;
 enum class Accept_side : std::uint8_t;
+struct Branch_slot;
 struct Branch_status;
 struct Diff_slot;
 struct Git_slot;
+struct Remote_slot;
 } // namespace otter::git
 
 namespace otter::platform {
@@ -534,6 +537,17 @@ public:
   // default startup layout never changes.
   bool git_panel_toggle();
   ui::Git_view *git_panel_view() const { return git_panel_; }
+  // The tab strip's active index (0 Status, 1 Branches, 2 Remotes). The view
+  // paints the same index; both move together on a switch.
+  std::size_t git_panel_active_tab() const { return git_panel_tabs_.active; }
+  // Diagnostics: how many typed Branches/Remotes reads were ever queued
+  // (the install-refresh tests assert the visible tab refetched).
+  std::uint64_t git_panel_branch_loads() const {
+    return git_panel_branch_loads_;
+  }
+  std::uint64_t git_panel_remote_loads() const {
+    return git_panel_remote_loads_;
+  }
   // Asks the cache for a refetch without clearing the visible snapshot: the
   // panel keeps its rows until the new install lands (mark_dirty, then
   // ensure_fresh). True when a refetch was submitted; false with no bound
@@ -1952,17 +1966,66 @@ private:
   // reused).
   std::string diff_right_pane_;
   std::uint64_t next_diff_id_ = 1;
-  // -- git panel (app_git_panel.cpp, V2a) ----------------------------------
-  // The lazily created panel's view (null until the first toggle) and the
-  // cache install sequence its rows were built from. `git_panel_placed_`
-  // latches the one-time layout split.
+  // -- git panel (app_git_panel.cpp, V2a/V2b-1) ----------------------------
+  // The panel is a three-tab strip over one view: Status derives from the
+  // cache snapshot, Branches/Remotes are typed client reads. Each tab keeps
+  // its material here; the view always shows the active tab's rows.
+  struct Git_panel_tabs {
+    std::vector<std::string> names; // {"Status", "Branches", "Remotes"}
+    std::size_t active = 0;
+    std::vector<ui::Git_view::Row> status_rows;
+    std::vector<ui::Git_view::Row> branch_rows;
+    std::vector<ui::Git_view::Row> remote_rows;
+    std::string status_empty;
+    bool branches_loaded = false;
+    bool remotes_loaded = false;
+  };
+  // One in-flight typed ref read (at most one per tab kind). The worker
+  // settles the slot; service_git_panel_loads() installs or drops it on the
+  // main thread under the cache generation guard.
+  struct Git_panel_load {
+    enum class Kind : std::uint8_t { branches, remotes };
+    Kind kind = Kind::branches;
+    std::uint64_t generation = 0;
+    std::shared_ptr<git::Branch_slot> branch;
+    std::shared_ptr<git::Remote_slot> remote;
+    // An install saw this read in flight: settle, then read again (the
+    // in-flight result may predate the change the install reported).
+    bool again = false;
+  };
+  // The lazily created panel's view (null until the first toggle), the cache
+  // install sequence its Status rows were built from, and the workspace
+  // generation the tab material belongs to. `git_panel_placed_` latches the
+  // one-time layout split.
   ui::Git_view *git_panel_ = nullptr;
+  Git_panel_tabs git_panel_tabs_;
+  std::vector<Git_panel_load> git_panel_loads_;
   std::uint64_t git_panel_seq_ = 0;
+  std::uint64_t git_panel_generation_ = 0;
+  std::uint64_t git_panel_branch_loads_ = 0;
+  std::uint64_t git_panel_remote_loads_ = 0;
   bool git_panel_placed_ = false;
-  // True when the rows were rebuilt (the service tick redraws).
+  // True when the material was rebuilt (the service tick redraws). Also
+  // watches the cache generation (a workspace switch drops the ref lists).
   bool git_panel_sync();
+  // Drain settled typed ref reads beside the diff jobs. True when a tab's
+  // material changed.
+  bool service_git_panel_loads();
   void rebuild_git_panel_rows();
   void git_panel_activate(const std::string &path);
+  // Tab switching: wrap around, paint the active index, push that tab's
+  // rows, and queue its ref read when it has not loaded yet.
+  void git_panel_next_tab();
+  void git_panel_prev_tab();
+  void git_panel_switch_tab(std::size_t index);
+  void git_panel_push_active_rows();
+  void git_panel_request_active_load();
+  bool git_panel_request_branches();
+  bool git_panel_request_remotes();
+  // Install-triggered refetches for the visible ref tab: queue, or latch a
+  // re-request on the in-flight read.
+  void git_panel_refetch_branches();
+  void git_panel_refetch_remotes();
   // Drain finished diff jobs (beside service_git_jobs on the service tick).
   // True when a stage advanced (the service tick redraws).
   bool service_diff_jobs();

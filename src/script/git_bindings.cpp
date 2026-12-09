@@ -8,6 +8,8 @@
 #include "script/script.h"
 #include "ui/git_view.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -54,6 +56,21 @@ std::uint64_t start_git_job(ScriptEngine &engine, app::App &app,
     return 0;
   }
   return id;
+}
+
+// The active tab label in the contract's spelling ("status", "branches",
+// "remotes"), or empty when the view has no such tab.
+std::string active_panel_tab(const ui::Git_view &panel) {
+  const std::vector<std::string> &tabs = panel.tabs();
+  const std::size_t active = panel.active_tab();
+  if (active >= tabs.size())
+    return {};
+  std::string name = tabs[active];
+  std::transform(name.begin(), name.end(), name.begin(),
+                 [](unsigned char c) {
+                   return static_cast<char>(std::tolower(c));
+                 });
+  return name;
 }
 
 } // namespace
@@ -203,11 +220,10 @@ void Git_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "git.status", "", "table|nil");
 
-  // otter.git.panel_selection(): the selected Status row, or nil. Only a
-  // file row reads: a header (and a missing panel) answers nil. The group
-  // derives from the porcelain letters: an unmerged row is "conflicts", a
-  // non-blank index column is "staged" (staged-and-worktree-changed rows
-  // included), everything else is "unstaged" (untracked rows too).
+  // otter.git.panel_selection(): the selected row of the panel's ACTIVE tab,
+  // or nil. The tab drives the shape: the Status table keeps its porcelain
+  // fields, Branches answer {tab, name}, Remotes have no selection concept.
+  // A header (and a missing panel) answers nil.
   git.set_function("panel_selection", [app](sol::this_state ts) -> sol::object {
     sol::state_view view(ts);
     return guarded(
@@ -218,12 +234,20 @@ void Git_bindings::bind_all(sol::state &lua) {
           const ui::Git_view *panel = app->git_panel_view();
           if (panel == nullptr)
             return sol::make_object(view, sol::lua_nil);
+          const std::string tab = active_panel_tab(*panel);
+          if (tab != "status" && tab != "branches")
+            return sol::make_object(view, sol::lua_nil);
           const std::vector<ui::Git_view::Row> &rows = panel->rows();
           const std::size_t selected = panel->selected();
           if (selected >= rows.size() || rows[selected].header)
             return sol::make_object(view, sol::lua_nil);
           const ui::Git_view::Row &row = rows[selected];
           sol::table out = view.create_table();
+          out["tab"] = tab;
+          if (tab == "branches") {
+            out["name"] = row.name;
+            return sol::make_object(view, out);
+          }
           out["path"] = row.path;
           out["index"] = std::string(1, row.index);
           out["worktree"] = std::string(1, row.worktree);

@@ -143,12 +143,17 @@ local function writable()
   return true
 end
 
-local function selection()
+-- Status actions need a STATUS row: a Branches selection has no path, and
+-- running the write anyway would truncate the argv (an empty path after
+-- `--` resets the WHOLE index).
+local function status_selection()
   local row = otter.git.panel_selection()
-  if row == nil then
-    post("warn", "No git row selected")
+  if row ~= nil and row.tab == "status" and row.path ~= nil
+     and row.path ~= "" then
+    return row
   end
-  return row
+  post("warn", "Select a Status row")
+  return nil
 end
 
 -- git writes some refusals to stdout (a commit with nothing staged prints
@@ -186,7 +191,7 @@ otter.command.register("git_stage", {
   category = "git",
   handler = function()
     if not writable() then return end
-    local row = selection()
+    local row = status_selection()
     if row == nil then return end
     run_write({ "add", "--", row.path }, "git add failed")
   end,
@@ -197,7 +202,7 @@ otter.command.register("git_unstage", {
   category = "git",
   handler = function()
     if not writable() then return end
-    local row = selection()
+    local row = status_selection()
     if row == nil then return end
     run_write({ "reset", "-q", "--", row.path }, "git reset failed")
   end,
@@ -226,7 +231,7 @@ otter.command.register("git_discard", {
   category = "git",
   handler = function()
     if not writable() then return end
-    local row = selection()
+    local row = status_selection()
     if row == nil then return end
     -- Removing an untracked file is the file tree's job; there is no
     -- destructive delete behind a Status row.
@@ -305,6 +310,35 @@ otter.command.register("git_commit", {
         end
       end)
     end, { initial = "" })
+  end,
+})
+
+-- Checks out the branch selected on the panel's Branches tab. The Status
+-- tab carries no branch name, so the command refuses there; the panel's
+-- activate callback runs this command by name on Enter.
+otter.command.register("git_checkout_branch", {
+  description = "Git: check out the selected branch",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = otter.git.panel_selection()
+    if row == nil or row.tab ~= "branches" or row.name == nil
+       or row.name == "" then
+      post("warn", "No branch selected")
+      return
+    end
+    local name = row.name
+    otter.git.run_async({ "checkout", name }, function(result)
+      if result.cancelled then
+        return
+      end
+      if result.code == 0 then
+        otter.git.refresh_status()
+        post("info", "Checked out " .. name)
+      else
+        post("error", failure_text(result, "git checkout failed"))
+      end
+    end)
   end,
 })
 

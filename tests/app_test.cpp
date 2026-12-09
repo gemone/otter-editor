@@ -1306,6 +1306,8 @@ focus_files	panel	Focus the file tree
 focus_next_panel	panel	Focus the next visible panel
 focus_prev_panel	panel	Focus the previous visible panel
 fuzzy_find	fuzzy	Find a file by fuzzy name (Ctrl-Shift-P)
+git_panel_next_tab	panel	Git panel: activate the next tab
+git_panel_prev_tab	panel	Git panel: activate the previous tab
 git_panel_toggle	panel	Show or hide the git panel
 insert_newline	edit	Insert a newline
 insert_tab	edit	Insert a tab (spaces)
@@ -11616,7 +11618,7 @@ TEST_CASE("git panel: the toggle docks left of the editor and shows rows") {
   REQUIRE(view != nullptr);
   pump_service_until(app, [&] { return view->rows().size() == 5; });
 
-  CHECK(view->tabs().size() == 1);
+  CHECK(view->tabs().size() == 3);
   CHECK(view->tabs().front() == "Status");
   REQUIRE(view->rows().size() == 5);
   CHECK(view->rows()[0].text == "Staged (1)");
@@ -11899,6 +11901,237 @@ TEST_CASE("git panel: a layout swap that omits it resets the dock") {
   REQUIRE(app.git_panel_toggle());
   CHECK(panel_of(app, "git")->visible());
   CHECK_FALSE(panel_of(app, "git")->rect().empty());
+}
+
+// -- git panel tabs (phase 18, V2b-1) --------------------------------------
+
+TEST_CASE("git panel: the tab strip switches and wraps through the C++ keys") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_tabs");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  REQUIRE(view->tabs().size() == 3);
+  CHECK(view->tabs()[0] == "Status");
+  CHECK(view->tabs()[1] == "Branches");
+  CHECK(view->tabs()[2] == "Remotes");
+  CHECK(view->active_tab() == 0);
+  CHECK(app.git_panel_active_tab() == 0);
+
+  // `]` alone advances to Branches.
+  otter::sdl::push_raw_key(']');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  CHECK(view->active_tab() == 1);
+  CHECK(app.git_panel_active_tab() == 1);
+
+  // shift-<tab> retreats back to Status.
+  otter::sdl::push_raw_key(otter::key::kTab, /*shift=*/true);
+  app.pump_frame_for_test();
+  CHECK(view->active_tab() == 0);
+
+  // A backward step from the first tab wraps to the last one.
+  otter::sdl::push_raw_key('[');
+  app.pump_frame_for_test();
+  CHECK(view->active_tab() == 2);
+  CHECK(app.git_panel_active_tab() == 2);
+
+  // <tab> wraps forward from the last tab back to the first.
+  otter::sdl::push_raw_key(otter::key::kTab);
+  app.pump_frame_for_test();
+  CHECK(view->active_tab() == 0);
+  CHECK(app.git_panel_active_tab() == 0);
+}
+
+TEST_CASE("git panel: the Branches tab lists local refs with the current "
+          "marker") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_branches");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  REQUIRE(otter::git::run(repo.root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(repo.root / "f.txt", "f\n");
+  commit_all(repo.root, "feature");
+  // A remote-tracking ref the list must skip, and an upstream the main row
+  // must suffix with its short name. `git branch` only accepts the upstream
+  // once a remote of that name is configured.
+  REQUIRE(otter::git::run(repo.root, {"remote", "add", "origin",
+                                      "otter-app-origin.git"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(repo.root,
+                          {"update-ref", "refs/remotes/origin/main", "HEAD"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(repo.root,
+                          {"branch", "--set-upstream-to=origin/main", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(view->active_tab() == 1);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  std::vector<std::string> texts;
+  for (const otter::ui::Git_view::Row &row : view->rows())
+    texts.push_back(row.text);
+  CHECK(std::find(texts.begin(), texts.end(), "* feature") != texts.end());
+  CHECK(std::find(texts.begin(), texts.end(), "  main -> origin/main") !=
+        texts.end());
+  // Exactly the two local branches: the remote-tracking ref never became a
+  // row (the only "origin/main" bytes are main's upstream suffix).
+  CHECK(texts.size() == 2);
+
+  // The suite runs without plugins: Enter on a branches row cannot resolve
+  // the checkout command and says so once.
+  otter::test::run_command(app, "list_activate");
+  CHECK(app.status_notice() == "No git action plugin");
+}
+
+TEST_CASE("git panel: the Remotes tab lists fetch URLs") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_remotes");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  const std::filesystem::path origin =
+      repo.root.parent_path() / "otter-app-origin.git";
+  REQUIRE(otter::git::run(repo.root,
+                          {"remote", "add", "origin", origin.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  otter::test::run_command(app, "git_panel_next_tab");
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(view->active_tab() == 2);
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  CHECK(view->rows()[0].text == "origin " + origin.string());
+
+  // Remotes have no action: Enter is a notice, never a diff or a write.
+  otter::test::run_command(app, "list_activate");
+  CHECK(app.status_notice() == "Remotes are read-only here");
+  CHECK(app.diff_pair_count() == 0);
+}
+
+TEST_CASE("git panel: an install refreshes the visible Branches tab") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_branch_refresh");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  otter::test::run_command(app, "git_panel_next_tab");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows()[0].text == "* main");
+  const std::uint64_t loads = app.git_panel_branch_loads();
+  REQUIRE(loads >= 1);
+
+  // A staged change moves the status install; the visible tab refetches on
+  // that install (no polling beyond the install cadence).
+  write_repo_file(repo.root / "b.txt", "b\n");
+  REQUIRE(otter::git::run(repo.root, {"add", "b.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_panel_branch_loads() > loads; });
+  // The refreshed list still names the checked-out branch.
+  pump_service_until(app, [&] {
+    return view->rows().size() == 1 && view->rows()[0].text == "* main";
+  });
+}
+
+TEST_CASE("git panel: a workspace switch drops and reloads the tab data") {
+  REQUIRE(g_dummy_env);
+  const auto repo_a = make_git_repo("otter_app_git_panel_tabs_a");
+  force_branch_main(repo_a);
+  write_repo_file(repo_a / "a.txt", "a\n");
+  commit_all(repo_a, "base a");
+  REQUIRE(otter::git::run(repo_a, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(repo_a / "f.txt", "f\n");
+  commit_all(repo_a, "feature");
+
+  const auto repo_b = make_git_repo("otter_app_git_panel_tabs_b");
+  REQUIRE(otter::git::run(repo_b, {"checkout", "-q", "-b", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(repo_b / "b.txt", "b\n");
+  commit_all(repo_b, "base b");
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", repo_a.string().c_str());
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo_a) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  otter::test::run_command(app, "git_panel_next_tab");
+  pump_service_until(app, [&] {
+    for (const otter::ui::Git_view::Row &row : view->rows())
+      if (row.text == "* feature")
+        return true;
+    return false;
+  });
+
+  REQUIRE(app.set_workspace(repo_b));
+  pump_service_until(app, [&] { return cache_bound_to(app, repo_b); });
+  pump_service_until(app, [&] {
+    if (view->active_tab() != 1)
+      return false;
+    for (const otter::ui::Git_view::Row &row : view->rows())
+      if (row.text == "* topic")
+        return true;
+    return false;
+  });
+  CHECK(view->active_tab() == 1);
+  // The old workspace's rows are gone, not just covered by the new ones.
+  for (const otter::ui::Git_view::Row &row : view->rows())
+    CHECK(row.text.find("feature") == std::string::npos);
 }
 
 // -- merge view (phase 18, G-V4) -------------------------------------------

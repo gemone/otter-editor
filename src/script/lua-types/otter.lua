@@ -871,10 +871,13 @@ function otter.git.cancel(id) end
 ---@return boolean
 function otter.git.diff(range, path, a, b) end
 
----The selected Status-panel row, or nil when the panel does not exist or
----its selection is a group header. {path, index, worktree, unmerged, group};
----group is "staged" | "unstaged" | "conflicts" (an index letter other than
----space is staged unless the row is unmerged).
+---The selected row of the panel's active tab, or nil when the panel does not
+---exist, the tab has no selection concept (Remotes), or the selection is a
+---group header. tab is "status" | "branches" | "remotes". The Status table
+---carries {tab, path, index, worktree, unmerged, group}; group is "staged" |
+---"unstaged" | "conflicts" (an index letter other than space is staged unless
+---the row is unmerged). The Branches table carries {tab, name}, name being
+---the branch without the current marker or upstream suffix.
 ---@return table|nil
 function otter.git.panel_selection() end
 

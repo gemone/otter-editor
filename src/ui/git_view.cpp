@@ -169,10 +169,14 @@ bool Git_view::on_mouse_press(float /*local_x*/, float local_y, unsigned clicks,
     return false; // headers select nothing
   selected_ = *hit;
   // The callback sees the origin: a mutating row action may accept the
-  // keyboard (0) and the double click, never a single click.
+  // keyboard (0) and the double click, never a single click. The reset is
+  // RAII so a throwing callback cannot leave a stale click count behind.
+  struct Clicks_reset {
+    unsigned &clicks;
+    ~Clicks_reset() { clicks = 0; }
+  } reset{activate_clicks_};
   activate_clicks_ = clicks;
   list_activate();
-  activate_clicks_ = 0;
   return true;
 }
 

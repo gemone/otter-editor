@@ -86,9 +86,12 @@ public:
   // Test seam: fires the activate callback as a click of `clicks` would
   // (0 = keyboard, 1 = single, 2 = double).
   void activate_for_test(unsigned clicks) {
+    struct Clicks_reset {
+      unsigned &value;
+      ~Clicks_reset() { value = 0; }
+    } reset{activate_clicks_};
     activate_clicks_ = clicks;
     list_activate();
-    activate_clicks_ = 0;
   }
   // The click count that last triggered the activate callback (0 for the
   // keyboard seam): a single click must not run a mutating action.

@@ -21,10 +21,12 @@
 #include "ui/git_view.h"
 #include "ui/panel.h"
 
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -278,7 +280,7 @@ bool App::service_git_panel_loads() {
         // Keep the last good list: a timed-out read must not clear the tab.
         // loaded stays false so the next activation retries; a latched
         // install still earns its refetch.
-        log_.warning("git branches read failed: {}", error);
+        note_git_panel_failure("git branches read failed", error);
         if (load.again)
           reload_branches = true;
         it = git_panel_loads_.erase(it);
@@ -318,7 +320,7 @@ bool App::service_git_panel_loads() {
         continue;
       }
       if (failed) {
-        log_.warning("git remotes read failed: {}", error);
+        note_git_panel_failure("git remotes read failed", error);
         if (load.again)
           reload_remotes = true;
         it = git_panel_loads_.erase(it);
@@ -338,17 +340,29 @@ bool App::service_git_panel_loads() {
     changed = true;
     it = git_panel_loads_.erase(it);
   }
-  // The re-requests go out only after the settled load left the vector: the
-  // one-in-flight-per-kind guard would otherwise see it and skip the submit.
-  // Push_back must also not invalidate the loop iterator, so it happens here,
-  // after the loop, not inside it.
-  if (reload_branches)
+  // A latched re-request only goes out when its tab is the active, visible
+  // one: a read that settles while the panel is hidden or on another tab
+  // just stays unloaded (the next activation reloads it), so a slow read
+  // cannot spawn a new one on every event.
+  const ui::Panel *panel = focus_manager_.find("git");
+  const bool visible = panel != nullptr && panel->visible();
+  if (reload_branches && visible && git_panel_tabs_.active == kBranchesTab)
     static_cast<void>(git_panel_request_branches());
-  if (reload_remotes)
+  if (reload_remotes && visible && git_panel_tabs_.active == kRemotesTab)
     static_cast<void>(git_panel_request_remotes());
   if (active_changed)
     git_panel_push_active_rows();
   return changed;
+}
+
+void App::note_git_panel_failure(std::string_view what,
+                                 const std::string &error) {
+  const auto now = std::chrono::steady_clock::now();
+  if (git_panel_failure_log_ &&
+      now - *git_panel_failure_log_ < std::chrono::seconds(5))
+    return;
+  git_panel_failure_log_ = now;
+  log_.warning("{}: {}", what, error);
 }
 
 void App::git_panel_next_tab() {

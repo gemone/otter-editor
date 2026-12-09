@@ -2005,6 +2005,9 @@ private:
   std::uint64_t git_panel_generation_ = 0;
   std::uint64_t git_panel_branch_loads_ = 0;
   std::uint64_t git_panel_remote_loads_ = 0;
+  // One log line per five seconds for the ref reads: a persistently broken
+  // repository must not warn on every retry.
+  std::optional<std::chrono::steady_clock::time_point> git_panel_failure_log_;
   bool git_panel_placed_ = false;
   // True when the material was rebuilt (the service tick redraws). Also
   // watches the cache generation (a workspace switch drops the ref lists).
@@ -2027,6 +2030,8 @@ private:
   // re-request on the in-flight read.
   void git_panel_refetch_branches();
   void git_panel_refetch_remotes();
+  // One warning per five seconds for the typed ref reads.
+  void note_git_panel_failure(std::string_view what, const std::string &error);
   // Drain finished diff jobs (beside service_git_jobs on the service tick).
   // True when a stage advanced (the service tick redraws).
   bool service_diff_jobs();

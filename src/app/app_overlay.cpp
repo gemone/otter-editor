@@ -170,12 +170,35 @@ bool App::enter_redirect(std::string_view target) {
   return true;
 }
 
-void App::open_prompt(detail::Prompt prompt) {
+bool App::open_prompt(detail::Prompt prompt) {
+  if (prompt_cancel_in_flight_) {
+    // Requested from a prompt's own cancel hook: the switch that is running
+    // this exit would overwrite the new state, so it waits for the tick.
+    pending_prompt_ = std::move(prompt);
+    return true;
+  }
   supersede_redirects();
   prompt_ = std::move(prompt);
-  if (!enter_redirect("prompt"))
+  if (!enter_redirect("prompt")) {
     prompt_.reset(); // never leave a dialog with no state to submit it
+    return false;
+  }
+  return true;
 }
+
+bool App::open_text_prompt(std::string title, std::string initial,
+                           std::function<void(const std::string &)> on_submit,
+                           std::function<void()> on_cancel) {
+  detail::Prompt prompt;
+  prompt.title = std::move(title);
+  prompt.line.buffer = std::move(initial);
+  prompt.line.caret = prompt.line.buffer.size();
+  prompt.submit = std::move(on_submit);
+  prompt.cancel = std::move(on_cancel);
+  return open_prompt(std::move(prompt));
+}
+
+void App::clear_pending_prompt() { pending_prompt_.reset(); }
 
 void App::open_popup(detail::Popup popup) {
   // Parse the static body once, here (the sole queue entry): the draw path

@@ -526,9 +526,28 @@ public:
   // default startup layout never changes.
   bool git_panel_toggle();
   ui::Git_view *git_panel_view() const { return git_panel_; }
+  // Asks the cache for a refetch without clearing the visible snapshot: the
+  // panel keeps its rows until the new install lands (mark_dirty, then
+  // ensure_fresh). True when a refetch was submitted; false with no bound
+  // repository or when a status job is already in flight (mark_dirty latches
+  // the request, so the poll after that job refetches).
+  bool git_refresh_status();
   // The focused panel's git view, or null. The shared list vocabulary
   // (list_next/list_prev/...) routes here before the file tree.
   ui::Git_view *focused_git_view() const;
+
+  // Opens the redirect text prompt with `title`; Enter calls on_submit with
+  // the typed line (possibly empty), Esc/cancel calls on_cancel when set.
+  // Returns whether the prompt opened or was queued: a cancel hook that
+  // opens another prompt runs inside the state switch, where opening one
+  // directly would leave it under a non-prompt state — such an open parks
+  // in pending_prompt_ and the service tick shows it once the switch ends.
+  bool open_text_prompt(std::string title, std::string initial,
+                        std::function<void(const std::string &)> on_submit,
+                        std::function<void()> on_cancel = {});
+  // Drops a queued prompt's callbacks while the owning Lua state can still
+  // free them (the reload sweep calls this before lua_.reset()).
+  void clear_pending_prompt();
 
   // Text state (status display and tests read through these).
   document::Document &document() { return tab().doc; }
@@ -2119,6 +2138,11 @@ private:
   Mx_filter mx_filter_;
 
   std::optional<detail::Prompt> prompt_;
+  // A prompt requested from inside a state's on_exit (a cancel hook opening
+  // another prompt): the outer switch would overwrite the new state, so it
+  // waits for the service tick.
+  std::optional<detail::Prompt> pending_prompt_;
+  bool prompt_cancel_in_flight_ = false;
   std::deque<detail::Popup> popups_;
   // otter.message.configure({popup_position=...}); message cards share it.
   Popup_anchor popup_anchor_ = Popup_anchor::top_right;
@@ -2187,7 +2211,7 @@ private:
   detail::List_panel *panel_of_active_state();
   void supersede_redirects();
   bool enter_redirect(std::string_view target);
-  void open_prompt(detail::Prompt prompt);
+  bool open_prompt(detail::Prompt prompt);
   // Queue a popup. A modal one switches to the "popup" state when it becomes
   // the live front; a non-modal one never touches the keyboard. The other
   // redirect surfaces are superseded the same way open_prompt supersedes

@@ -1122,8 +1122,14 @@ void App::setup_keymap() {
     // cancel callback once and drop the data.
     detail::Prompt open = std::move(*prompt_);
     prompt_.reset();
+    // A cancel hook may ask for another prompt. Opening it here would run
+    // inside the switch_to_impl that is doing this exit, and the outer call
+    // would then stamp the active state back to "base" over the new prompt.
+    // The latch parks such a request for the service tick.
+    prompt_cancel_in_flight_ = true;
     if (open.cancel)
       open.cancel();
+    prompt_cancel_in_flight_ = false;
   });
   prompt.on_text_input =
       keymap::state::as_text_hook([this](std::string_view text) {

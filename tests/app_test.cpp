@@ -1545,6 +1545,87 @@ TEST_CASE("redirect surfaces supersede each other predictably") {
 
 
 
+TEST_CASE("open_text_prompt seeds the line and routes submit/cancel") {
+  REQUIRE(g_dummy_env);
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    std::string submitted;
+    int submits = 0;
+    int cancels = 0;
+    app.open_text_prompt(
+        "Message", "draft",
+        [&](const std::string &text) {
+          submitted = text;
+          ++submits;
+        },
+        [&] { ++cancels; });
+    CHECK(app.prompt_title() == "Message");
+    CHECK(app.states().active_name() == "prompt");
+
+    // The seeded text is the starting line; typing appends at its caret and
+    // Enter delivers the whole line.
+    otter::sdl::push_text_input(" more");
+    otter::sdl::push_key(Key::enter);
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    CHECK(submits == 1);
+    CHECK(cancels == 0);
+    CHECK(submitted == "draft more");
+  }
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    int submits = 0;
+    int cancels = 0;
+    app.open_text_prompt(
+        "Message", "draft", [&](const std::string &) { ++submits; },
+        [&] { ++cancels; });
+    otter::sdl::push_key(Key::escape);
+    otter::sdl::push_quit();
+    REQUIRE(app.run() == 0);
+    CHECK(submits == 0);
+    CHECK(cancels == 1);
+  }
+}
+
+TEST_CASE("open_text_prompt from a cancel hook opens after the switch") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  std::string second_text;
+  int second_submits = 0;
+  app.open_text_prompt("First", "one", [](const std::string &) {},
+                       [&] {
+                         // Opening a prompt inside the cancel hook runs
+                         // inside the state switch that is exiting the
+                         // first one. A direct open would be stamped over
+                         // by the outer switch (prompt data under "base");
+                         // the request parks and the tick shows it.
+                         app.open_text_prompt(
+                             "Second", "b",
+                             [&](const std::string &text) {
+                               second_text = text;
+                               ++second_submits;
+                             });
+                       });
+  otter::sdl::push_key(Key::escape);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  app.pump_frame_for_test(); // the service tick drains the queued prompt
+
+  CHECK(app.states().active_name() == "prompt");
+  CHECK(app.prompt_title() == "Second");
+
+  // The queued prompt is fully usable: typing reaches it and Enter submits.
+  otter::sdl::push_text_input("!");
+  otter::sdl::push_key(otter::sdl::Key::enter);
+  app.pump_frame_for_test();
+  CHECK(app.states().active_name() != "prompt");
+  CHECK(second_submits == 1);
+  CHECK(second_text == "b!");
+}
+
 TEST_CASE("modal plugin: hjkl move and i enters insert") {
   REQUIRE(g_dummy_env);
   const std::string path = otter::test::temp_path("otter_normal_test.txt");

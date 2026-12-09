@@ -619,8 +619,12 @@ void ScriptEngine::reload() {
         if (app_->commands().get(binding.second) == nullptr)
           layer->remove_command(binding.second);
     }
-  if (app_ != nullptr)
+  if (app_ != nullptr) {
     app_->set_mx_filter({}); // the old filter is a dead-state closure too
+    // A prompt waiting for the service tick holds callbacks of the dying
+    // state; drop them while the state can still free them.
+    app_->clear_pending_prompt();
+  }
   lua_.reset();
   // A rebuild failure leaves Lua absent (the same contract as the first
   // initialize); the caller sees the outcome through tick behavior.

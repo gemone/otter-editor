@@ -6,6 +6,7 @@
 #include "script/binding_support.h"
 #include "script/git_jobs.h"
 #include "script/script.h"
+#include "ui/git_view.h"
 
 #include <cstddef>
 #include <stdexcept>
@@ -201,6 +202,62 @@ void Git_bindings::bind_all(sol::state &lua) {
         });
   });
   record_api_entry(manifest, "git.status", "", "table|nil");
+
+  // otter.git.panel_selection(): the selected Status row, or nil. Only a
+  // file row reads: a header (and a missing panel) answers nil. The group
+  // derives from the porcelain letters: an unmerged row is "conflicts", a
+  // non-blank index column is "staged" (staged-and-worktree-changed rows
+  // included), everything else is "unstaged" (untracked rows too).
+  git.set_function("panel_selection", [app](sol::this_state ts) -> sol::object {
+    sol::state_view view(ts);
+    return guarded(
+        "otter.git.panel_selection", sol::make_object(view, sol::lua_nil),
+        [&]() -> sol::object {
+          if (app == nullptr)
+            return sol::make_object(view, sol::lua_nil);
+          const ui::Git_view *panel = app->git_panel_view();
+          if (panel == nullptr)
+            return sol::make_object(view, sol::lua_nil);
+          const std::vector<ui::Git_view::Row> &rows = panel->rows();
+          const std::size_t selected = panel->selected();
+          if (selected >= rows.size() || rows[selected].header)
+            return sol::make_object(view, sol::lua_nil);
+          const ui::Git_view::Row &row = rows[selected];
+          sol::table out = view.create_table();
+          out["path"] = row.path;
+          out["index"] = std::string(1, row.index);
+          out["worktree"] = std::string(1, row.worktree);
+          out["unmerged"] = row.unmerged;
+          out["group"] = row.unmerged
+                             ? "conflicts"
+                             : (row.index != ' ' ? "staged" : "unstaged");
+          return sol::make_object(view, out);
+        });
+  });
+  record_api_entry(manifest, "git.panel_selection", "", "table|nil");
+
+  // otter.git.refresh_status(): a non-clearing refetch (true when a
+  // repository is bound and a job was submitted).
+  git.set_function("refresh_status", [app]() -> bool {
+    return session_guarded("otter.git.refresh_status", app, false,
+                           [&]() -> bool { return app->git_refresh_status(); });
+  });
+  record_api_entry(manifest, "git.refresh_status", "", "boolean");
+
+  // otter.git.read_only(): the workspace-lock mode (D13). A getter: no
+  // session is a silent false, not misuse.
+  git.set_function("read_only", [app]() -> bool {
+    return guarded("otter.git.read_only", false,
+                   [&]() -> bool { return app != nullptr && app->read_only(); });
+  });
+  record_api_entry(manifest, "git.read_only", "", "boolean");
+
+  // otter.git.panel_toggle(): the plugin's way to show the Status panel.
+  git.set_function("panel_toggle", [app]() -> bool {
+    return session_guarded("otter.git.panel_toggle", app, false,
+                           [&]() -> bool { return app->git_panel_toggle(); });
+  });
+  record_api_entry(manifest, "git.panel_toggle", "", "boolean");
 
   // otter.git.run_async(args, cb): `git <args>` on the local lane. argv
   // never splits; a bad table is a value contract, not a Lua error.

@@ -28,6 +28,16 @@ ui::Git_view *App::focused_git_view() const {
   return slot != nullptr ? slot->content_as<ui::Git_view>() : nullptr;
 }
 
+bool App::git_refresh_status() {
+  if (!git_cache_ || !git_cache_->root())
+    return false;
+  // mark_dirty + ensure_fresh only: invalidate_status would bump the
+  // generation and retire live diff pairs; the visible snapshot stays until
+  // the new install lands.
+  git_cache_->mark_dirty();
+  return git_cache_->ensure_fresh();
+}
+
 bool App::git_panel_toggle() {
   if (git_panel_ == nullptr) {
     if (!create_panel("git", "git"))

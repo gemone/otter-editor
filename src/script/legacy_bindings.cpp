@@ -930,6 +930,76 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "macro.is_recording", "", "boolean");
 
+  // otter.prompt.ask(title, on_submit[, opts]) -> boolean. Wrong types
+  // raise; a missing session warns and answers false. The callbacks stay
+  // protected functions owned by this closure (never a state_view, the L1
+  // reload lesson): opts = { initial = string, on_cancel = function }.
+  sol::table prompt_api = otter["prompt"].get_or_create<sol::table>();
+  prompt_api.set_function(
+      "ask",
+      [app](sol::object title_obj, sol::object submit_obj,
+            sol::object opts_obj) -> bool {
+        if (title_obj.get_type() != sol::type::string)
+          throw std::invalid_argument(
+              "otter.prompt.ask: title must be a string");
+        if (submit_obj.get_type() != sol::type::function)
+          throw std::invalid_argument(
+              "otter.prompt.ask: on_submit must be a function");
+        std::string initial;
+        std::function<void()> on_cancel;
+        if (opts_obj.valid() && opts_obj.get_type() != sol::type::nil) {
+          if (opts_obj.get_type() != sol::type::table)
+            throw std::invalid_argument(
+                "otter.prompt.ask: opts must be a table");
+          sol::table opts = opts_obj.as<sol::table>();
+          sol::object initial_obj = opts["initial"];
+          if (initial_obj.valid() &&
+              initial_obj.get_type() != sol::type::nil) {
+            if (initial_obj.get_type() != sol::type::string)
+              throw std::invalid_argument(
+                  "otter.prompt.ask: initial must be a string");
+            initial = initial_obj.as<std::string>();
+          }
+          sol::object cancel_obj = opts["on_cancel"];
+          if (cancel_obj.valid() && cancel_obj.get_type() != sol::type::nil) {
+            if (cancel_obj.get_type() != sol::type::function)
+              throw std::invalid_argument(
+                  "otter.prompt.ask: on_cancel must be a function");
+            sol::protected_function cancel =
+                cancel_obj.as<sol::protected_function>();
+            on_cancel = [cancel = std::move(cancel)]() mutable {
+              const sol::protected_function_result r = cancel();
+              if (!r.valid()) {
+                const sol::error e = r;
+                log_.warning("otter.prompt.ask: on_cancel failed: {}",
+                             e.what());
+              }
+            };
+          }
+        }
+        if (app == nullptr) {
+          log_.warning("otter.prompt.ask: no editor session");
+          return false;
+        }
+        std::string title = title_obj.as<std::string>();
+        sol::protected_function on_submit =
+            submit_obj.as<sol::protected_function>();
+        app->open_text_prompt(
+            std::move(title), std::move(initial),
+            [submit = std::move(on_submit)](const std::string &text) mutable {
+              const sol::protected_function_result r = submit(text);
+              if (!r.valid()) {
+                const sol::error e = r;
+                log_.warning("otter.prompt.ask: on_submit failed: {}",
+                             e.what());
+              }
+            },
+            std::move(on_cancel));
+        return true;
+      });
+  record_api_entry(manifest, "prompt.ask",
+                   "title:string, on_submit:function, opts?:table", "boolean");
+
   // otter.event — soft-forwarded to the hooks registry (ruling 4):
   // on(name, fn) = hooks.add({name, ""}, fn); off(name) = clear(name).
   // The events map of the old Binder died here.

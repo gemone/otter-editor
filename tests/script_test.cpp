@@ -9,6 +9,7 @@
 #include "git/cache.h"
 #include "git/client.h"
 #include "git/command.h"
+#include "history/paths.h"
 #include "key_helpers.h"
 #include "platform/config.h"
 #include "script/action_registry.h"
@@ -24,12 +25,15 @@
 #include "script/slot_registry.h"
 #include "sdl/sdl.h"
 #include "ui/editor_view.h"
+#include "ui/git_view.h"
 #include "ui/tab_bar.h"
 
 #include <sol/sol.hpp>
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <thread>
@@ -5377,6 +5381,350 @@ TEST_CASE("git plugin: on_git_repo loads it and on_git_status keeps it fresh") {
 }
 
 // ---------------------------------------------------------------------------
+// G-L2: Status panel actions
+// ---------------------------------------------------------------------------
+
+TEST_CASE("otter.prompt.ask without a session is a warned false") {
+  Engine_fixture fx;
+  CHECK_FALSE(script_value<bool>(
+      fx.engine, "return otter.prompt.ask('Message', function() end)"));
+  CHECK(script_error(fx.engine, "otter.prompt.ask(1, function() end)")
+            .find("title") != std::string::npos);
+  CHECK(script_error(fx.engine, "otter.prompt.ask('Message', 1)")
+            .find("on_submit") != std::string::npos);
+  CHECK(script_error(fx.engine, "otter.prompt.ask('Message', function() end, 1)")
+            .find("opts") != std::string::npos);
+  CHECK(script_error(fx.engine,
+                     "otter.prompt.ask('Message', function() end, "
+                     "{ initial = 1 })")
+            .find("initial") != std::string::npos);
+}
+
+TEST_CASE("git bindings: panel_selection reads the selected file row") {
+  const auto root = make_git_repo("otter_l2_selection");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  git_write(root / "a.txt", "one changed\n");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  // No panel yet: nil. No repository is bound at construction, so the
+  // refresh has nothing to ask for; the read-only flag is off in tests.
+  view.safe_script("SEL_NONE = otter.git.panel_selection()");
+  CHECK(lua_type(view, "SEL_NONE") == sol::type::nil);
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.git.refresh_status()"));
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.git.read_only()"));
+
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  otter::ui::Git_view *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  pump_service_until(app, [&] { return panel->rows().size() == 2; });
+  REQUIRE(panel->rows()[panel->selected()].path == "a.txt");
+
+  view.safe_script("SEL = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL") == sol::type::table);
+  const sol::table sel = view["SEL"];
+  CHECK(sel["path"].get<std::string>() == "a.txt");
+  CHECK(sel["index"].get<std::string>() == " ");
+  CHECK(sel["worktree"].get<std::string>() == "M");
+  CHECK_FALSE(sel["unmerged"].get<bool>());
+  CHECK(sel["group"].get<std::string>() == "unstaged");
+
+  // The group derives from the row letters: an index change is staged, an
+  // unmerged row is a conflict, whatever its two letters.
+  otter::ui::Git_view::Row row;
+  row.text = "M  b.txt";
+  row.path = "b.txt";
+  row.index = 'M';
+  row.worktree = ' ';
+  panel->set_rows({row});
+  view.safe_script("SEL_STAGED = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL_STAGED") == sol::type::table);
+  CHECK(view["SEL_STAGED"]["group"].get<std::string>() == "staged");
+  CHECK(view["SEL_STAGED"]["index"].get<std::string>() == "M");
+  CHECK(view["SEL_STAGED"]["worktree"].get<std::string>() == " ");
+
+  row.index = 'U';
+  row.worktree = 'U';
+  row.unmerged = true;
+  panel->set_rows({row});
+  view.safe_script("SEL_CONFLICT = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL_CONFLICT") == sol::type::table);
+  CHECK(view["SEL_CONFLICT"]["group"].get<std::string>() == "conflicts");
+  CHECK(view["SEL_CONFLICT"]["unmerged"].get<bool>());
+
+  // A header row is never a selection.
+  otter::ui::Git_view::Row header;
+  header.header = true;
+  header.text = "Staged (1)";
+  panel->set_rows({header});
+  view.safe_script("SEL_HEADER = otter.git.panel_selection()");
+  CHECK(lua_type(view, "SEL_HEADER") == sol::type::nil);
+
+  // The toggle is the terminal-toggle shape: focused+visible hides.
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.git.panel_toggle()"));
+  CHECK_FALSE(app.focus_manager().find("git")->visible());
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.git.panel_toggle()"));
+  CHECK(app.focus_manager().find("git")->visible());
+}
+
+TEST_CASE("git bindings: refresh_status refetches without retiring diff pairs") {
+  const auto root = make_git_repo("otter_l2_refresh");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  git_write(root / "a.txt", "one changed\n");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+
+  REQUIRE(app.open_diff("a.txt", otter::git::Diff_range::worktree_vs_index));
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  const std::uint64_t generation = app.git_cache()->generation();
+  const std::uint64_t seq = app.git_cache()->install_seq();
+
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.git.refresh_status()"));
+  // mark_dirty + ensure_fresh only: no invalidate, so the workspace
+  // generation and the live pair survive the refetch.
+  CHECK(app.git_cache()->generation() == generation);
+  CHECK(app.diff_pair_count() == 1);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > seq; });
+  CHECK(app.git_cache()->generation() == generation);
+  CHECK(app.diff_pair_count() == 1);
+}
+
+TEST_CASE("git actions: stage, unstage, commit and discard from the plugin") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+
+  const auto root = make_git_repo("otter_l2_actions");
+  force_branch_main(root);
+  // The prompt commit runs WITHOUT the -c identity overrides commit_all
+  // uses, so the repository carries its own identity.
+  REQUIRE(otter::git::run(root, {"config", "user.email", "otter@test"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"config", "user.name", "otter"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\n");
+  git_write(root / "b.txt", "two\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one changed\n"); // unstaged
+  git_write(root / "b.txt", "two changed\n"); // staged below
+  REQUIRE(otter::git::run(root, {"add", "b.txt"}, otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  REQUIRE(std::filesystem::exists(exe_dir / "plugins" / "git.lua"));
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  const auto pump_step = [&](const char *step, auto pred) {
+    INFO(std::string(step));
+    pump_service_until(app, pred);
+  };
+  pump_step("plugin load", [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_step("first snapshot",
+            [&] { return app.git_cache()->get().has_value(); });
+
+  // A backend for pump_frame_for_test (the prompt/Enter delivery path draws),
+  // exactly like the render-slot cases.
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  const auto git_out = [&](std::initializer_list<const char *> args) {
+    std::vector<std::string> argv;
+    argv.reserve(args.size());
+    for (const char *arg : args)
+      argv.emplace_back(arg);
+    return otter::git::run(root, argv, otter::git::k_status_timeout);
+  };
+  const auto trim = [](std::string text) {
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+      text.pop_back();
+    return text;
+  };
+
+  REQUIRE(app.git_panel_toggle());
+  otter::ui::Git_view *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  pump_step("panel rows",
+            [&] { return panel->rows().size() == 4; });
+  REQUIRE(panel->rows()[0].text == "Staged (1)");
+  REQUIRE(panel->rows()[3].path == "a.txt");
+
+  // Stage: the unstaged selection runs git add -- <path>, refreshes the
+  // cache, and the single Staged group then holds both files.
+  panel->list_next();
+  REQUIRE(panel->rows()[panel->selected()].path == "a.txt");
+  view.safe_script("assert(otter.command.execute('git_stage') == true)");
+  pump_step("stage status", [&] {
+    const auto cached = git_out({"diff", "--cached", "--name-only"});
+    const auto work = git_out({"diff", "--name-only"});
+    return cached.ok() && cached.out == "a.txt\nb.txt\n" && work.ok() &&
+           work.out.empty();
+  });
+  pump_step("stage panel", [&] {
+    return panel->rows().size() == 3 && panel->rows()[0].text == "Staged (2)";
+  });
+
+  // Unstage: the selected staged row leaves the index.
+  REQUIRE(panel->rows()[panel->selected()].path == "a.txt");
+  view.safe_script("assert(otter.command.execute('git_unstage') == true)");
+  pump_step("unstage status", [&] {
+    const auto cached = git_out({"diff", "--cached", "--name-only"});
+    const auto work = git_out({"diff", "--name-only"});
+    return cached.ok() && cached.out == "b.txt\n" && work.ok() &&
+           work.out == "a.txt\n";
+  });
+  pump_step("unstage panel", [&] {
+    return panel->rows().size() == 4 && panel->rows()[0].text == "Staged (1)" &&
+           panel->rows()[2].text == "Unstaged (1)";
+  });
+
+  // Stage All / Unstage All ignore the selection.
+  view.safe_script("assert(otter.command.execute('git_stage_all') == true)");
+  pump_step("stage all status", [&] {
+    const auto cached = git_out({"diff", "--cached", "--name-only"});
+    return cached.ok() && cached.out == "a.txt\nb.txt\n";
+  });
+  pump_step("stage all panel", [&] {
+    return panel->rows().size() == 3 && panel->rows()[0].text == "Staged (2)";
+  });
+  view.safe_script("assert(otter.command.execute('git_unstage_all') == true)");
+  pump_step("unstage all status", [&] {
+    const auto cached = git_out({"diff", "--cached", "--name-only"});
+    return cached.ok() && cached.out.empty();
+  });
+  pump_step("unstage all panel", [&] {
+    return panel->rows().size() == 3 &&
+           panel->rows()[0].text == "Unstaged (2)";
+  });
+
+  // Commit: the text prompt's message lands in the log, the refresh shows a
+  // clean tree, and an empty message commits nothing. git commit records
+  // the INDEX, so the changes must be staged first.
+  view.safe_script("assert(otter.command.execute('git_stage_all') == true)");
+  pump_step("commit prep status", [&] {
+    const auto cached = git_out({"diff", "--cached", "--name-only"});
+    return cached.ok() && cached.out == "a.txt\nb.txt\n";
+  });
+  view.safe_script("assert(otter.command.execute('git_commit') == true)");
+  CHECK(app.states().active_name() == "prompt");
+  CHECK(app.prompt_title() == "Commit message");
+  otter::sdl::push_text_input("l2 commit");
+  otter::sdl::push_key(otter::sdl::Key::enter);
+  app.pump_frame_for_test();
+  const std::string state_after = app.states().active_name();
+  const std::string notice_after = app.status_notice();
+  CHECK_MESSAGE(state_after != "prompt",
+                "state=" << state_after << " notice=" << notice_after);
+  pump_step("commit log", [&] {
+    const auto log = git_out({"log", "-1", "--format=%s"});
+    return log.ok() && trim(log.out) == "l2 commit";
+  });
+  pump_step("commit panel", [&] {
+    return panel->rows().empty() &&
+           panel->empty_text() == "Working tree clean";
+  });
+
+  git_write(root / "a.txt", "pending\n");
+  app.git_cache()->mark_dirty();
+  pump_step("dirty snapshot", [&] {
+    const auto snapshot = app.git_cache()->get();
+    return snapshot && snapshot->files.size() == 1;
+  });
+  pump_step("dirty panel", [&] { return panel->rows().size() == 2; });
+  REQUIRE(panel->rows()[panel->selected()].path == "a.txt");
+  const std::string head = trim(git_out({"rev-parse", "HEAD"}).out);
+  view.safe_script("assert(otter.command.execute('git_commit') == true)");
+  CHECK(app.states().active_name() == "prompt");
+  otter::sdl::push_key(otter::sdl::Key::enter); // the empty line: no commit
+  app.pump_frame_for_test();
+  CHECK(app.states().active_name() != "prompt");
+  for (int i = 0; i < 20; ++i) {
+    app.service_frame_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  CHECK(trim(git_out({"rev-parse", "HEAD"}).out) == head);
+  CHECK(trim(git_out({"log", "-1", "--format=%s"}).out) == "l2 commit");
+  CHECK_FALSE(trim(git_out({"status", "--porcelain"}).out).empty());
+
+  // Discard: the card names the path; its Discard row restores the worktree
+  // bytes (reset, then checkout in the first callback).
+  REQUIRE(panel->rows()[panel->selected()].path == "a.txt");
+  view.safe_script("assert(otter.command.execute('git_discard') == true)");
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_front_title() == "Discard changes to a.txt?");
+  app.popup_run_action(0);
+  pump_step("discard bytes", [&] {
+    std::ifstream in(root / "a.txt", std::ios::binary);
+    const std::string body((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    return body == "one changed\n";
+  });
+  pump_step("discard panel", [&] { return panel->rows().empty(); });
+
+  // An untracked row refuses the destructive action: a notice, no card.
+  git_write(root / "u.txt", "new\n");
+  app.git_cache()->mark_dirty();
+  pump_step("untracked snapshot", [&] {
+    const auto snapshot = app.git_cache()->get();
+    return snapshot && snapshot->files.size() == 1;
+  });
+  pump_step("untracked panel", [&] { return panel->rows().size() == 2; });
+  REQUIRE(panel->rows()[panel->selected()].path == "u.txt");
+  view.safe_script("assert(otter.command.execute('git_discard') == true)");
+  CHECK(app.popup_count() == 0);
+  REQUIRE_FALSE(app.notifications().history().empty());
+  CHECK(app.notifications().history().front().text ==
+        "Untracked file: remove it from the file tree");
+  CHECK(std::filesystem::exists(root / "u.txt"));
+}
+
+// ---------------------------------------------------------------------------
 // otter.git.diff (G-V3b)
 // ---------------------------------------------------------------------------
 
@@ -5456,4 +5804,122 @@ TEST_CASE("git seam: diff returns false without the kernel") {
   view.safe_script("NOK = otter.git.diff('worktree', 'a.txt')");
   CHECK_FALSE(view["NOK"].get<bool>());
   CHECK(app.tab_count() == 1);
+}
+
+TEST_CASE("git actions: a read-only instance refuses every write") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  // The workspace writer lock only runs with persistence on.
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+
+  const auto root = make_git_repo("otter_l2_read_only");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one changed\n");
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  // Another instance's writer lock, at the exact path the App derives.
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app, [&] {
+    return app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  pump_service_until(app, [&] { return panel->rows().size() == 2; });
+  REQUIRE(panel->rows()[1].path == "a.txt");
+  REQUIRE(panel->selected() == 1);
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("assert(otter.command.execute('git_stage') == true)");
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() && history.front().text == "Read-only instance";
+  });
+  // Nothing reached the index.
+  auto staged = otter::git::run(root, {"diff", "--cached", "--name-only"},
+                                otter::git::k_status_timeout);
+  CHECK(staged.out.empty());
+}
+
+TEST_CASE("git actions: a failed commit surfaces git's stderr") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+
+  const auto root = make_git_repo("otter_l2_commit_fail");
+  force_branch_main(root);
+  REQUIRE(otter::git::run(root, {"config", "user.email", "otter@test"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"config", "user.name", "otter"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one changed\n"); // unstaged only
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app, [&] {
+    return app.git_cache()->get().has_value();
+  });
+  // A backend for the prompt delivery path.
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  view.safe_script("assert(otter.command.execute('git_commit') == true)");
+  CHECK(app.states().active_name() == "prompt");
+  otter::sdl::push_text_input("nope");
+  otter::sdl::push_key(otter::sdl::Key::enter);
+  app.pump_frame_for_test();
+  CHECK(app.states().active_name() != "prompt");
+
+  // Nothing was staged: git refuses the commit and the plugin surfaces its
+  // stderr instead of claiming success.
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() &&
+           history.front().text.find("no changes added to commit") !=
+               std::string::npos;
+  });
+  auto subject =
+      otter::git::run(root, {"log", "-1", "--format=%s"},
+                      otter::git::k_status_timeout);
+  CHECK(subject.out == "base\n");
 }

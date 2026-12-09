@@ -1,7 +1,18 @@
--- The built-in git plugin (phase 18, G-L1): a lazy skeleton that keeps a
--- snapshot and exposes the read-only status surface. Every kernel call used
--- here is a committed K9 binding; the file writes nothing and shells out to
--- nothing.
+-- The built-in git plugin (phase 18, G-L1): a lazy status surface that
+-- keeps a snapshot and exposes the summary/file-list commands. Every kernel
+-- call used here is a committed K9 binding; this file touches no repository
+-- bytes itself — the G-L2 write actions go through the async runner.
+--
+-- G-L2 adds the Status panel actions (stage/unstage/discard/all/commit).
+-- They read the panel's selected row through otter.git.panel_selection and
+-- write through the K9 async runner; success refreshes the cache. The
+-- write commands first honour the workspace-lock read-only instance.
+--
+-- Keys: the panel is a lazily created singleton, so it has no startup layer
+-- to bind. The actions join the global <leader>g group instead. The L1 rows
+-- stay as they were (s = summary, f = file list); the actions take different
+-- letters: a add (stage), r reset (unstage), x discard, A stage all,
+-- R unstage all, c commit, t toggle the panel.
 --
 -- The declaration must stay the first statement: the loader's probe executes
 -- the file in a throwaway environment and aborts on this call, so the body
@@ -116,11 +127,198 @@ otter.command.register("git_files", {
   end,
 })
 
+-- -- G-L2 status actions --------------------------------------------------
+
+local function post(severity, text)
+  otter.message.post(severity, text, { source = "git" })
+end
+
+-- D13: another instance owns the workspace writer lock. Every write command
+-- refuses before it touches the selection.
+local function writable()
+  if otter.git.read_only() then
+    post("warn", "Read-only instance")
+    return false
+  end
+  return true
+end
+
+local function selection()
+  local row = otter.git.panel_selection()
+  if row == nil then
+    post("warn", "No git row selected")
+  end
+  return row
+end
+
+-- git writes some refusals to stdout (a commit with nothing staged prints
+-- "no changes added to commit" there) and the client's stderr fallback is
+-- generic: prefer real stderr, then stdout, then the caller's line.
+local function failure_text(result, fallback)
+  if result.err ~= nil and result.err ~= ""
+     and result.err ~= "git command failed" then
+    return result.err
+  end
+  if result.out ~= nil and result.out ~= "" then
+    return result.out
+  end
+  return fallback
+end
+
+-- One write job: exit 0 refreshes the cache (the panel rebuilds from the new
+-- install); a cancellation is silent (the workspace moved); the failure
+-- posts git's stderr, else the command's fallback line.
+local function run_write(args, fallback)
+  otter.git.run_async(args, function(result)
+    if result.cancelled then
+      return
+    end
+    if result.code == 0 then
+      otter.git.refresh_status()
+    else
+      post("error", failure_text(result, fallback))
+    end
+  end)
+end
+
+otter.command.register("git_stage", {
+  description = "Git: stage the selected file",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = selection()
+    if row == nil then return end
+    run_write({ "add", "--", row.path }, "git add failed")
+  end,
+})
+
+otter.command.register("git_unstage", {
+  description = "Git: unstage the selected file",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = selection()
+    if row == nil then return end
+    run_write({ "reset", "-q", "--", row.path }, "git reset failed")
+  end,
+})
+
+otter.command.register("git_stage_all", {
+  description = "Git: stage every change",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    run_write({ "add", "-A" }, "git add failed")
+  end,
+})
+
+otter.command.register("git_unstage_all", {
+  description = "Git: unstage every change",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    run_write({ "reset", "-q" }, "git reset failed")
+  end,
+})
+
+otter.command.register("git_discard", {
+  description = "Git: discard the selected file's changes",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = selection()
+    if row == nil then return end
+    -- Removing an untracked file is the file tree's job; there is no
+    -- destructive delete behind a Status row.
+    if row.worktree == "?" then
+      post("info", "Untracked file: remove it from the file tree")
+      return
+    end
+    -- A file git never had in HEAD (a staged addition) has no checkout
+    -- target: resetting it to untracked is the whole discard, and the bytes
+    -- stay on disk.
+    local added = row.index == "A"
+    otter.message.post("warn", "Discard changes to " .. row.path .. "?", {
+      source = "git",
+      actions = {
+        {
+          label = "Discard",
+          run = function()
+            -- The card may sit a while: another instance can take the
+            -- workspace between the command and the choice.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            otter.git.run_async({ "reset", "-q", "--", row.path },
+              function(first)
+                if first.cancelled then return end
+                -- The index changed either way: never leave the panel
+                -- showing the pre-reset grouping.
+                otter.git.refresh_status()
+                if first.code ~= 0 then
+                  post("error", failure_text(first, "git reset failed"))
+                  return
+                end
+                if added then
+                  post("info", "Unstaged; the file is left on disk")
+                  return
+                end
+                otter.git.run_async({ "checkout", "--", row.path },
+                  function(second)
+                    if second.cancelled then return end
+                    if second.code == 0 then
+                      otter.git.refresh_status()
+                    else
+                      post("error", failure_text(second,
+                                                 "git checkout failed"))
+                    end
+                  end)
+              end)
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
+otter.command.register("git_commit", {
+  description = "Git: commit with a typed message",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    otter.prompt.ask("Commit message", function(message)
+      if message == "" then
+        return
+      end
+      otter.git.run_async({ "commit", "-m", message }, function(result)
+        if result.cancelled then
+          return
+        end
+        if result.code == 0 then
+          otter.git.refresh_status()
+          post("info", "Committed")
+        else
+          post("error", failure_text(result, "git commit failed"))
+        end
+      end)
+    end, { initial = "" })
+  end,
+})
+
 -- After the commands: the binding walker resolves command names at bind time
 -- and throws on an unknown one.
 otter.keymap.bind({
   ["<leader>g"] = {
     s = "git",
     f = "git_files",
+    a = "git_stage",
+    r = "git_unstage",
+    x = "git_discard",
+    A = "git_stage_all",
+    R = "git_unstage_all",
+    c = "git_commit",
+    t = "git_panel_toggle",
   },
 })

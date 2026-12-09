@@ -1620,6 +1620,14 @@ bool App::service_timers() {
     popup_promote_pending_ = false;
     promote_queued_popup();
   }
+  // A prompt requested from a cancel hook waited out the state switch: show
+  // it now that no transition is running.
+  if (pending_prompt_ && !prompt_cancel_in_flight_) {
+    detail::Prompt next = std::move(*pending_prompt_);
+    pending_prompt_.reset();
+    open_prompt(std::move(next));
+    dirty = true;
+  }
   // Both persisted-state throttles share the same shape (Throttle, app.h):
   // a 1 s debounce so a service tick is idle time and input events never
   // pay for the fsync+rename.

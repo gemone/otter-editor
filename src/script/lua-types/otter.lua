@@ -871,6 +871,43 @@ function otter.git.cancel(id) end
 ---@return boolean
 function otter.git.diff(range, path, a, b) end
 
+---The selected Status-panel row, or nil when the panel does not exist or
+---its selection is a group header. {path, index, worktree, unmerged, group};
+---group is "staged" | "unstaged" | "conflicts" (an index letter other than
+---space is staged unless the row is unmerged).
+---@return table|nil
+function otter.git.panel_selection() end
+
+---Ask the cache for a refetch without clearing the visible snapshot: the
+---panel keeps its rows until the new install lands. True when a repository
+---is bound and a job was submitted. Live diff pairs survive (the workspace
+---generation is not bumped).
+---@return boolean
+function otter.git.refresh_status() end
+
+---True when another instance owns the workspace writer lock (D13): every
+---write action must refuse.
+---@return boolean
+function otter.git.read_only() end
+
+---Show or hide the Status panel (the plugin's panel entry; the same body as
+---the git_panel_toggle command).
+---@return boolean
+function otter.git.panel_toggle() end
+
+-- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay
+-- protected Lua functions held by the dialog; on_submit receives the final
+-- line (possibly empty).
+
+---Open a text prompt titled `title`. Enter calls on_submit with the typed
+---line; Esc/cancel calls opts.on_cancel when set. opts = {initial = string,
+---on_cancel = function}. False with one warning without an editor session.
+---@param title string
+---@param on_submit function
+---@param opts table? -- { initial = string?, on_cancel = function? }
+---@return boolean
+function otter.prompt.ask(title, on_submit, opts) end
+
 -- otter.command: the command registry (names resolve to opaque ids).
 
 ---@param name string

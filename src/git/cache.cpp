@@ -40,6 +40,7 @@ struct State_cache::Impl {
   bool dirty = false;
   std::uint64_t generation = 0;
   std::uint64_t installs = 0;
+  std::uint64_t events = 0;
   std::optional<Job> job;
   std::uint64_t submissions = 0;
 
@@ -166,6 +167,10 @@ bool State_cache::poll() {
     impl_->note_failure(error);
     return false; // transient: keep the last known snapshot
   }
+  // A settled status read is also the natural ref-refresh cadence: the ref
+  // lists do not follow the porcelain bytes (git branch can change with
+  // none), and a missed watcher event must not freeze them forever.
+  ++impl_->events;
   // The install sequence gates derived material (the git panel's rows and
   // ref lists): a TTL refetch that returns identical content must not look
   // like a change and reset the view every five seconds.
@@ -178,7 +183,10 @@ bool State_cache::poll() {
   return true;
 }
 
-void State_cache::mark_dirty() { impl_->dirty = true; }
+void State_cache::mark_dirty() {
+  impl_->dirty = true;
+  ++impl_->events;
+}
 
 void State_cache::invalidate_status() {
   ++impl_->generation;
@@ -195,6 +203,8 @@ bool State_cache::in_flight() const { return impl_->job.has_value(); }
 std::uint64_t State_cache::generation() const { return impl_->generation; }
 
 std::uint64_t State_cache::install_seq() const { return impl_->installs; }
+
+std::uint64_t State_cache::events() const { return impl_->events; }
 
 std::uint64_t State_cache::submissions() const { return impl_->submissions; }
 

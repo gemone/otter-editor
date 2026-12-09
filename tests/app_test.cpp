@@ -10601,6 +10601,16 @@ void pump_service_until(
   }
 }
 
+// A fixed service window for negative assertions (a mutation that must NOT
+// happen): the tick runs, the wall clock passes, nothing changes.
+void pump_service_for(App &app, std::chrono::milliseconds span) {
+  const auto deadline = std::chrono::steady_clock::now() + span;
+  while (std::chrono::steady_clock::now() < deadline) {
+    app.service_frame_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
 bool cache_bound_to(const App &app, const std::filesystem::path &root) {
   if (!app.git_cache()->root())
     return false;
@@ -12132,6 +12142,89 @@ TEST_CASE("git panel: a workspace switch drops and reloads the tab data") {
   // The old workspace's rows are gone, not just covered by the new ones.
   for (const otter::ui::Git_view::Row &row : view->rows())
     CHECK(row.text.find("feature") == std::string::npos);
+}
+
+TEST_CASE("git panel: a single click on a Branches row only selects") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_click_branch");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  REQUIRE(otter::git::run(repo.root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  otter::test::run_command(app, "git_panel_next_tab");
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  REQUIRE(view->rows()[0].text == "* feature");
+  REQUIRE(view->rows()[1].text == "  main");
+
+  // Select main (the row a click would mutate from) and single-click it: the
+  // working tree must not move and the action must not even dispatch.
+  otter::test::run_command(app, "list_next");
+  REQUIRE(view->rows()[view->selected()].text == "  main");
+  view->activate_for_test(/*clicks=*/1);
+  pump_service_for(app, std::chrono::milliseconds(200));
+  const auto head = otter::git::run(repo.root,
+                                    {"symbolic-ref", "--short", "HEAD"},
+                                    otter::git::k_local_timeout);
+  REQUIRE(head.ok());
+  CHECK(head.out.find("feature") == 0);
+  // The headless env has no plugin: a dispatched checkout answers with the
+  // missing-plugin notice, which a single click did not produce.
+  CHECK(app.status_notice().find("No git action plugin") == std::string::npos);
+
+  // The double click still dispatches the checkout.
+  view->activate_for_test(/*clicks=*/2);
+  CHECK(app.status_notice() == "No git action plugin");
+}
+
+TEST_CASE("git panel: showing a hidden panel reloads its stale ref tab") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_show_reload");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  otter::test::run_command(app, "git_panel_next_tab");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+
+  // Hide, then create a branch while hidden: the event invalidates the list
+  // but the hidden panel pays no refetch.
+  REQUIRE(app.git_panel_toggle()); // hides (the panel is focused)
+  REQUIRE(otter::git::run(repo.root, {"branch", "extra"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::uint64_t loads = app.git_panel_branch_loads();
+  app.git_cache()->mark_dirty();
+  pump_service_for(app, std::chrono::milliseconds(300));
+  CHECK(app.git_panel_branch_loads() == loads);
+
+  // Showing again repaints and reloads the invalidated tab.
+  REQUIRE(app.git_panel_toggle());
+  pump_service_until(app, [&] {
+    for (const otter::ui::Git_view::Row &row : view->rows())
+      if (row.text.find("extra") != std::string::npos)
+        return true;
+    return false;
+  });
+  CHECK(app.git_panel_branch_loads() > loads);
 }
 
 // -- merge view (phase 18, G-V4) -------------------------------------------

@@ -1081,6 +1081,8 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     git_panel_loads_.clear();
     git_panel_generation_ =
         git_cache_ != nullptr ? git_cache_->generation() : 0;
+    git_panel_events_ =
+        git_cache_ != nullptr ? git_cache_->events() : 0;
     view->set_tabs(git_panel_tabs_.names);
     view->set_active_tab(git_panel_tabs_.active);
     view->set_activate(

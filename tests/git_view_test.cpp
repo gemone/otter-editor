@@ -145,6 +145,26 @@ TEST_CASE("git view: press hit-testing is rect-local and clamps to rows") {
   CHECK(activated == 2);
 }
 
+TEST_CASE("git view: a press reports its clicks and reset clears the scroll") {
+  Recording_backend backend;
+  auto view = make_view(backend, 30);
+  unsigned seen = 99;
+  view.set_activate([&](const std::string &) { seen = view.activate_clicks(); });
+
+  view.on_mouse_press(5.0f, 25.0f, 1, 0); // row 1, single click
+  CHECK(seen == 1);
+  CHECK(view.activate_clicks() == 0); // the origin latch is per activation
+  view.on_mouse_press(5.0f, 25.0f, 2, 0); // double click
+  CHECK(seen == 2);
+
+  // A tab switch parks the new material at the top.
+  view.scroll_down();
+  view.scroll_down();
+  REQUIRE(view.first_row() == 2);
+  view.reset_scroll();
+  CHECK(view.first_row() == 0);
+}
+
 TEST_CASE("git view: rows survive a rebuild and long text is truncated") {
   Recording_backend backend;
   auto view = make_view(backend, 5);

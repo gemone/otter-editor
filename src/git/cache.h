@@ -80,6 +80,11 @@ public:
   // the snapshot (the git panel's rows) rebuild only when it moves.
   std::uint64_t install_seq() const;
 
+  // Monotonic event sequence: one per mark_dirty(). Derived material that
+  // does not follow the porcelain bytes (the ref lists: a branch can appear
+  // or vanish with no working-tree change at all) watches this instead.
+  std::uint64_t events() const;
+
   // Diagnostics/tests: one per accepted job.
   std::uint64_t submissions() const;
 

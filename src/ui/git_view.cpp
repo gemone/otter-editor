@@ -152,8 +152,8 @@ void Git_view::bind_default_keys(const command::CommandRegistry &commands) {
   bind_defaults(keymap_, commands, kDefaults);
 }
 
-bool Git_view::on_mouse_press(float /*local_x*/, float local_y,
-                              unsigned /*clicks*/, std::uint8_t /*mods*/) {
+bool Git_view::on_mouse_press(float /*local_x*/, float local_y, unsigned clicks,
+                              std::uint8_t /*mods*/) {
   if (line_h_ <= 0.0f || viewport_rows_ == 0)
     return false;
   // Clamp the hit to the rows actually painted: a press in the partial
@@ -168,7 +168,11 @@ bool Git_view::on_mouse_press(float /*local_x*/, float local_y,
   if (rows_[*hit].header)
     return false; // headers select nothing
   selected_ = *hit;
+  // The callback sees the origin: a mutating row action may accept the
+  // keyboard (0) and the double click, never a single click.
+  activate_clicks_ = clicks;
   list_activate();
+  activate_clicks_ = 0;
   return true;
 }
 

@@ -2001,6 +2001,7 @@ private:
   Git_panel_tabs git_panel_tabs_;
   std::vector<Git_panel_load> git_panel_loads_;
   std::uint64_t git_panel_seq_ = 0;
+  std::uint64_t git_panel_events_ = 0;
   std::uint64_t git_panel_generation_ = 0;
   std::uint64_t git_panel_branch_loads_ = 0;
   std::uint64_t git_panel_remote_loads_ = 0;

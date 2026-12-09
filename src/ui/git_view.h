@@ -83,6 +83,22 @@ public:
   std::size_t selected() const { return selected_; }
   const std::string &empty_text() const { return empty_text_; }
   std::size_t first_row() const { return first_; }
+  // Test seam: fires the activate callback as a click of `clicks` would
+  // (0 = keyboard, 1 = single, 2 = double).
+  void activate_for_test(unsigned clicks) {
+    activate_clicks_ = clicks;
+    list_activate();
+    activate_clicks_ = 0;
+  }
+  // The click count that last triggered the activate callback (0 for the
+  // keyboard seam): a single click must not run a mutating action.
+  unsigned activate_clicks() const { return activate_clicks_; }
+  // A tab switch replaces the material wholesale: the viewport belonged to
+  // the previous tab, so start at the top and let the next paint reveal.
+  void reset_scroll() {
+    first_ = 0;
+    painted_selected_ = static_cast<std::size_t>(-1);
+  }
 
 private:
   void clamp_selection();
@@ -106,6 +122,7 @@ private:
   // the window to itself, so wheel/viewport scrolling past it survives the
   // next frame.
   std::size_t painted_selected_ = static_cast<std::size_t>(-1);
+  unsigned activate_clicks_ = 0;
   keymap::Keymap keymap_;
   std::function<void(const std::string &)> activate_;
 };

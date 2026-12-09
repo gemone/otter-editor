@@ -17,6 +17,7 @@
 #include "git/client.h"
 #include "git/presentation.h"
 #include "git/refs.h"
+#include "log/log.h"
 #include "ui/git_view.h"
 #include "ui/panel.h"
 
@@ -100,6 +101,7 @@ bool App::git_panel_toggle() {
     set_panel_visible("git", false);
     rebuild_git_panel_rows();
     git_panel_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
+    git_panel_events_ = git_cache_ != nullptr ? git_cache_->events() : 0;
   }
   ui::Panel *panel = focus_manager_.find("git");
   if (panel == nullptr)
@@ -148,6 +150,10 @@ bool App::git_panel_toggle() {
   }
   set_panel_visible("git", true);
   focus_manager_.set_focus("git");
+  // A hidden panel skipped install-driven refetches: repaint the model and
+  // reload the active ref tab when its list is stale.
+  git_panel_push_active_rows();
+  git_panel_request_active_load();
   return true;
 }
 
@@ -171,23 +177,33 @@ bool App::git_panel_sync() {
     git_panel_tabs_.status_empty.clear();
     rebuild_git_panel_rows();
     git_panel_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
+    git_panel_events_ = git_cache_ != nullptr ? git_cache_->events() : 0;
     git_panel_request_active_load();
     git_panel_push_active_rows();
     changed = true;
   }
   const std::uint64_t seq =
       git_cache_ != nullptr ? git_cache_->install_seq() : 0;
-  if (seq == git_panel_seq_)
+  const std::uint64_t events =
+      git_cache_ != nullptr ? git_cache_->events() : 0;
+  const bool content_changed = seq != git_panel_seq_;
+  const bool events_changed = events != git_panel_events_;
+  if (!content_changed && !events_changed)
     return changed;
   git_panel_seq_ = seq;
-  // Every install invalidates both ref lists: the visible tab refetches now
-  // (bounded by the install cadence, never a poll of its own), the others on
-  // their next activation.
+  git_panel_events_ = events;
+  // Every install or external event invalidates both ref lists: a branch can
+  // appear or vanish with no porcelain change at all. An in-flight read of
+  // either kind settles with pre-change bytes, so latch a re-request on it —
+  // including reads of an inactive tab. The visible tab refetches now (bounded
+  // by the event cadence, never a poll of its own); a hidden panel pays
+  // nothing until the show path reloads it.
   git_panel_tabs_.branches_loaded = false;
   git_panel_tabs_.remotes_loaded = false;
-  rebuild_git_panel_rows();
-  // The VISIBLE ref tab refetches now (a hidden panel pays nothing); the
-  // other waits for its next activation.
+  for (Git_panel_load &load : git_panel_loads_)
+    load.again = true;
+  if (content_changed)
+    rebuild_git_panel_rows();
   const ui::Panel *panel = focus_manager_.find("git");
   if (panel != nullptr && panel->visible()) {
     if (git_panel_tabs_.active == kBranchesTab)
@@ -237,14 +253,35 @@ bool App::service_git_panel_loads() {
     if (load.kind == Git_panel_load::Kind::branches) {
       std::optional<std::vector<git::Branch_entry>> entries;
       bool done = false;
+      bool cancelled = false;
+      bool failed = false;
+      std::string error;
       {
         std::lock_guard lock(load.branch->mutex);
         done = load.branch->done;
+        cancelled = load.branch->cancelled;
+        failed = load.branch->failed;
+        error = load.branch->error;
         if (done)
           entries = load.branch->entries; // copy under the worker's lock
       }
       if (!done) {
         ++it;
+        continue;
+      }
+      if (cancelled) {
+        // Nothing was produced; the read is simply gone.
+        it = git_panel_loads_.erase(it);
+        continue;
+      }
+      if (failed) {
+        // Keep the last good list: a timed-out read must not clear the tab.
+        // loaded stays false so the next activation retries; a latched
+        // install still earns its refetch.
+        log_.warning("git branches read failed: {}", error);
+        if (load.again)
+          reload_branches = true;
+        it = git_panel_loads_.erase(it);
         continue;
       }
       git_panel_tabs_.branch_rows.clear();
@@ -260,14 +297,31 @@ bool App::service_git_panel_loads() {
     } else {
       std::optional<std::vector<git::Remote_entry>> entries;
       bool done = false;
+      bool cancelled = false;
+      bool failed = false;
+      std::string error;
       {
         std::lock_guard lock(load.remote->mutex);
         done = load.remote->done;
+        cancelled = load.remote->cancelled;
+        failed = load.remote->failed;
+        error = load.remote->error;
         if (done)
           entries = load.remote->entries;
       }
       if (!done) {
         ++it;
+        continue;
+      }
+      if (cancelled) {
+        it = git_panel_loads_.erase(it);
+        continue;
+      }
+      if (failed) {
+        log_.warning("git remotes read failed: {}", error);
+        if (load.again)
+          reload_remotes = true;
+        it = git_panel_loads_.erase(it);
         continue;
       }
       git_panel_tabs_.remote_rows.clear();
@@ -321,6 +375,8 @@ void App::git_panel_switch_tab(std::size_t index) {
   // carry no path (the ref lists do not): a switch always lands on the first
   // actionable line.
   git_panel_push_active_rows();
+  // The viewport and reveal latch belong to the tab that was showing.
+  git_panel_->reset_scroll();
   git_panel_request_active_load();
 }
 
@@ -452,6 +508,11 @@ void App::git_panel_activate(const std::string &path) {
   // The row's meaning comes from the tab, not the callback payload: the ref
   // lists carry no path.
   if (git_panel_tabs_.active == kBranchesTab) {
+    // A single click only selects the row; the keyboard (Enter) and the
+    // double click run the checkout (docs/phase18-git.md: click views,
+    // double click checks out). A stray click must not mutate the tree.
+    if (git_panel_->activate_clicks() == 1)
+      return;
     command::Command *checkout =
         commands_.find_by_name("git_checkout_branch");
     if (checkout == nullptr) {

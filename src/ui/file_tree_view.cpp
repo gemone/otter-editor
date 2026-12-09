@@ -12,6 +12,7 @@
 #include "render/style.h"
 #include "ui/bind_defaults.h"
 #include "ui/list_view.h"
+#include "ui/status_palette.h"
 #include "ui/metrics.h"
 #include "ui/text_fit.h"
 
@@ -73,45 +74,6 @@ bool icon_key_is_extension(std::string_view key) {
                           Icon_map::classify(key) != File_category::unknown);
 }
 
-// The status mark colours, resolved once per render pass (the keys are
-// frame-invariant). `status.fg` is the shared fallback: a theme that omits a
-// message/diagnostic key still marks the row legibly.
-struct Mark_palette {
-  render::Color error;
-  render::Color warn;
-  render::Color success;
-  render::Color info;
-  render::Color base;
-};
-
-Mark_palette mark_palette(const render::StyleTable *styles) {
-  const render::Color base = resolve_color(styles, "status.fg", kLineNoCurFg);
-  return Mark_palette{
-      resolve_color(styles, "diag.error", base),
-      resolve_color(styles, "message.warn", base),
-      resolve_color(styles, "message.success", base),
-      resolve_color(styles, "message.info", base),
-      base,
-  };
-}
-
-render::Color mark_color(const Mark_palette &palette, char mark) {
-  switch (mark) {
-  case 'U':
-  case 'D':
-    return palette.error;
-  case 'M':
-    return palette.warn;
-  case 'A':
-    return palette.success;
-  case 'R':
-  case 'C':
-  case 'T':
-    return palette.info;
-  default:
-    return palette.base; // '?' and anything the provider invents
-  }
-}
 
 // The style a glyph-only override inherits: the category's built-in style for
 // an extension key, the current resolution (exact name or category) for a

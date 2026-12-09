@@ -39,6 +39,7 @@ struct State_cache::Impl {
   std::chrono::milliseconds ttl{k_default_ttl};
   bool dirty = false;
   std::uint64_t generation = 0;
+  std::uint64_t installs = 0;
   std::optional<Job> job;
   std::uint64_t submissions = 0;
 
@@ -67,6 +68,7 @@ void State_cache::bind(std::optional<std::filesystem::path> repo_root) {
     return;
   impl_->root = std::move(repo_root);
   ++impl_->generation;
+  ++impl_->installs;
   impl_->snapshot.reset();
   if (impl_->job) {
     // Mark the dropped job cancelled so a queued-but-unstarted task skips its
@@ -156,6 +158,8 @@ bool State_cache::poll() {
   if (no_repo) {
     const bool had_snapshot = impl_->snapshot.has_value();
     impl_->snapshot.reset();
+    if (had_snapshot)
+      ++impl_->installs;
     return had_snapshot;
   }
   if (failed) {
@@ -163,6 +167,7 @@ bool State_cache::poll() {
     return false; // transient: keep the last known snapshot
   }
   impl_->snapshot = std::move(status);
+  ++impl_->installs;
   return true;
 }
 
@@ -179,6 +184,8 @@ void State_cache::invalidate_all() { invalidate_status(); }
 bool State_cache::in_flight() const { return impl_->job.has_value(); }
 
 std::uint64_t State_cache::generation() const { return impl_->generation; }
+
+std::uint64_t State_cache::install_seq() const { return impl_->installs; }
 
 std::uint64_t State_cache::submissions() const { return impl_->submissions; }
 

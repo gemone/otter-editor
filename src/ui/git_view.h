@@ -1,0 +1,89 @@
+// The git panel's content (phase 18, V2a): a tab strip and the Status tab's
+// grouped rows. Presentation only — rows and their meaning come from App
+// through set_rows/set_activate. The list plumbing mirrors File_tree_view:
+// a widget-local key layer, rect-local hit-testing and the shared row-window
+// arithmetic (ui/list_view.h).
+//
+// V2a ships one tab ("Status"); the strip is data so later slices append
+// Branches/Remotes/History/Stash/Worktrees without reshaping the view.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "command/command.h"
+#include "keymap/keymap.h"
+#include "render/render.h"
+#include "ui/widget.h"
+
+namespace otter::ui {
+
+class Git_view final : public Widget {
+public:
+  // One line: a group header (dim, never selected) or a file row.
+  struct Row {
+    bool header = false;
+    std::string text; // "XY path" (plus " <- orig" for a rename/copy)
+    std::string path; // the file row's path; empty on headers
+    char index = ' '; // porcelain letters, for the row colour
+    char worktree = ' ';
+  };
+
+  explicit Git_view(std::string id);
+
+  Widget_kind kind() const override { return Widget_kind::git; }
+  void render(render::Backend &backend, const Rect &rect,
+              const Chrome &chrome) override;
+  keymap::Keymap *key_layer() override { return &keymap_; }
+  bool on_mouse_press(float local_x, float local_y, unsigned clicks,
+                      std::uint8_t mods) override;
+
+  void set_tabs(std::vector<std::string> tabs);
+  // Replaces the material. The selected path survives the rebuild when it is
+  // still present; otherwise the first file row is selected.
+  void set_rows(std::vector<Row> rows);
+  void set_empty_text(std::string text) { empty_text_ = std::move(text); }
+  void
+  set_activate(std::function<void(const std::string &)> activate) {
+    activate_ = std::move(activate);
+  }
+  void bind_default_keys(const command::CommandRegistry &commands);
+
+  void list_next();
+  void list_prev();
+  void list_activate();
+  // Viewport scrolling without moving the selection (the wheel commands).
+  void scroll_up();
+  void scroll_down();
+
+  // Test seams.
+  const std::vector<Row> &rows() const { return rows_; }
+  const std::vector<std::string> &tabs() const { return tabs_; }
+  std::size_t selected() const { return selected_; }
+  const std::string &empty_text() const { return empty_text_; }
+  std::size_t first_row() const { return first_; }
+
+private:
+  void clamp_selection();
+  [[nodiscard]] const Row *selected_row() const;
+
+  std::string id_;
+  std::vector<std::string> tabs_;
+  std::vector<Row> rows_;
+  std::string empty_text_;
+  std::size_t selected_ = 0;
+  std::size_t first_ = 0;
+  // Render-time metrics reused by the press hit-test (there is no backend at
+  // press time): the rows band's top within the panel and the row pitch.
+  float rows_top_ = 0.0f;
+  float line_h_ = 0.0f;
+  std::size_t viewport_rows_ = 0;
+  keymap::Keymap keymap_;
+  std::function<void(const std::string &)> activate_;
+};
+
+} // namespace otter::ui

@@ -28,6 +28,7 @@
 #include "ui/editor_view.h"
 #include "ui/dashboard_view.h"
 #include "ui/file_tree_view.h"
+#include "ui/git_view.h"
 #include "ui/list_view.h"
 #include "ui/metrics.h"
 #include "ui/output_view.h"
@@ -606,22 +607,57 @@ void App::setup_keymap() {
               "dashboard", gd(&ui::Dashboard_view::list_prev));
   add_command("dashboard_activate", "Dashboard: run the selected row",
               "dashboard", gd(&ui::Dashboard_view::list_activate));
-  add_command("list_next", "Select the next file-tree row", "list",
-              gt(&ui::File_tree_view::list_next));
-  add_command("list_prev", "Select the previous file-tree row", "list",
-              gt(&ui::File_tree_view::list_prev));
-  add_command("list_activate", "Open the selected file or toggle a directory", "list",
-              gt(&ui::File_tree_view::list_activate));
+  // The list vocabulary serves every list panel: a focused git panel owns
+  // the keys; otherwise the file tree does (the historical target).
+  add_command("list_next", "Select the next row", "list", [this] {
+    if (ui::Git_view *git = focused_git_view()) {
+      git->list_next();
+      return;
+    }
+    if (auto *panel = focused_file_tree())
+      panel->list_next();
+  });
+  add_command("list_prev", "Select the previous row", "list", [this] {
+    if (ui::Git_view *git = focused_git_view()) {
+      git->list_prev();
+      return;
+    }
+    if (auto *panel = focused_file_tree())
+      panel->list_prev();
+  });
+  add_command("list_activate", "Activate the selected row", "list", [this] {
+    if (ui::Git_view *git = focused_git_view()) {
+      git->list_activate();
+      return;
+    }
+    if (auto *panel = focused_file_tree())
+      panel->list_activate();
+  });
   add_command("list_expand", "Expand the selected directory", "list",
               gt(&ui::File_tree_view::list_expand));
   add_command("list_collapse", "Collapse the selected directory, or jump to its parent", "list",
               gt(&ui::File_tree_view::list_collapse));
   add_command("list_parent", "Select the parent directory", "list",
               gt(&ui::File_tree_view::list_parent));
-  add_command("list_scroll_up", "Scroll the file tree up one row", "list",
-              gt(&ui::File_tree_view::list_scroll_up));
-  add_command("list_scroll_down", "Scroll the file tree down one row", "list",
-              gt(&ui::File_tree_view::list_scroll_down));
+  add_command("list_scroll_up", "Scroll the list up one row", "list", [this] {
+    if (ui::Git_view *git = focused_git_view()) {
+      git->scroll_up();
+      return;
+    }
+    if (auto *panel = focused_file_tree())
+      panel->list_scroll_up();
+  });
+  add_command("list_scroll_down", "Scroll the list down one row", "list",
+              [this] {
+                if (ui::Git_view *git = focused_git_view()) {
+                  git->scroll_down();
+                  return;
+                }
+                if (auto *panel = focused_file_tree())
+                  panel->list_scroll_down();
+              });
+  add_command("git_panel_toggle", "Show or hide the git panel", "panel",
+              [this] { static_cast<void>(git_panel_toggle()); });
   // -- file operations --------------------------------------------------------
   // Category "panel": like a focus move, an operation must not drag the body
   // caret into view. Defaults come from the focused tree selection or the

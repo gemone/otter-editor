@@ -6,10 +6,12 @@
 
 #include "git/status.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace otter::git {
 
@@ -34,5 +36,25 @@ Status_marks build_status_marks(const Repo_status &status,
                                 const std::filesystem::path &repo_root,
                                 const std::filesystem::path &workspace_root,
                                 const std::filesystem::path &tree_root);
+
+// One line of the git panel's Status tab: a group header or a file row.
+struct Git_panel_row {
+  enum class Kind : std::uint8_t { header, file };
+  Kind kind = Kind::file;
+  // The display line: "XY path" for a file (plus " <- orig" for a
+  // rename/copy), the group title for a header ("Staged (2)").
+  std::string text;
+  std::string path; // the file row's repository-relative path; empty on headers
+  char index = ' '; // porcelain column letters, for the row colour
+  char worktree = ' ';
+  bool unmerged = false;
+};
+
+// Builds the Status tab's rows from one snapshot: the Staged, Unstaged and
+// Conflicts groups (in that order), each sorted by path, headed only when it
+// has rows. Untracked files live in Unstaged with a '?'. A file with both
+// index and worktree changes belongs to Staged alone (its index column names
+// the staged state). A clean snapshot yields no rows.
+std::vector<Git_panel_row> build_git_panel_rows(const Repo_status &status);
 
 } // namespace otter::git

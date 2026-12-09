@@ -240,4 +240,99 @@ Status_marks build_status_marks(const Repo_status &status,
   return marks;
 }
 
+
+namespace {
+
+// The porcelain letter for one column value: none is the space the snapshot
+// contract uses, every other change keeps its plumbing letter.
+char change_letter(Change change) {
+  switch (change) {
+  case Change::none:
+    return ' ';
+  case Change::modified:
+    return 'M';
+  case Change::added:
+    return 'A';
+  case Change::deleted:
+    return 'D';
+  case Change::renamed:
+    return 'R';
+  case Change::copied:
+    return 'C';
+  case Change::type_changed:
+    return 'T';
+  case Change::untracked:
+    return '?';
+  case Change::ignored:
+    return '!';
+  case Change::unmerged:
+    return 'U';
+  }
+  return ' ';
+}
+
+std::string file_row_text(const File_status &file, char index, char worktree) {
+  std::string text;
+  text.push_back(index);
+  text.push_back(worktree);
+  text.push_back(' ');
+  text += file.path;
+  if (!file.orig_path.empty()) {
+    text += " <- ";
+    text += file.orig_path;
+  }
+  return text;
+}
+
+} // namespace
+
+std::vector<Git_panel_row> build_git_panel_rows(const Repo_status &status) {
+  std::vector<const File_status *> staged;
+  std::vector<const File_status *> unstaged;
+  std::vector<const File_status *> conflicts;
+  for (const File_status &file : status.files) {
+    if (file.unmerged) {
+      conflicts.push_back(&file);
+      continue;
+    }
+    if (file.index != Change::none) {
+      staged.push_back(&file); // an index change owns the row
+      continue;
+    }
+    if (file.worktree != Change::none)
+      unstaged.push_back(&file);
+  }
+  const auto by_path = [](const File_status *a, const File_status *b) {
+    return a->path < b->path;
+  };
+  std::sort(staged.begin(), staged.end(), by_path);
+  std::sort(unstaged.begin(), unstaged.end(), by_path);
+  std::sort(conflicts.begin(), conflicts.end(), by_path);
+
+  std::vector<Git_panel_row> rows;
+  const auto append_group = [&rows](const char *title,
+                                    const std::vector<const File_status *> &files) {
+    if (files.empty())
+      return;
+    Git_panel_row header;
+    header.kind = Git_panel_row::Kind::header;
+    header.text = std::string(title) + " (" + std::to_string(files.size()) + ")";
+    rows.push_back(std::move(header));
+    for (const File_status *file : files) {
+      Git_panel_row row;
+      row.kind = Git_panel_row::Kind::file;
+      row.index = change_letter(file->index);
+      row.worktree = change_letter(file->worktree);
+      row.path = file->path;
+      row.unmerged = file->unmerged;
+      row.text = file_row_text(*file, row.index, row.worktree);
+      rows.push_back(std::move(row));
+    }
+  };
+  append_group("Staged", staged);
+  append_group("Unstaged", unstaged);
+  append_group("Conflicts", conflicts);
+  return rows;
+}
+
 } // namespace otter::git

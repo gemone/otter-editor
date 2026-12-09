@@ -27,6 +27,7 @@
 #include "ui/editor_view.h"
 #include "ui/dashboard_view.h"
 #include "ui/file_tree_view.h"
+#include "ui/git_view.h"
 #include "ui/list_view.h"
 #include "ui/metrics.h"
 #include "ui/output_view.h"
@@ -1038,6 +1039,18 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     view->bind_default_keys(commands_);
     dashboard_ = view.get();
     content = std::move(view);
+  } else if (kind == "git") {
+    // Singleton: the git panel is App-wired like the dashboard — rows come
+    // from the status snapshot and activation opens the diff split.
+    if (focus_manager_.find_by_kind(ui::Widget_kind::git) != nullptr)
+      return false;
+    auto view = std::make_unique<ui::Git_view>(id);
+    view->set_tabs({"Status"});
+    view->set_activate(
+        [this](const std::string &path) { git_panel_activate(path); });
+    view->bind_default_keys(commands_);
+    git_panel_ = view.get();
+    content = std::move(view);
   } else if (kind == "placeholder") {
     content = std::make_unique<ui::Placeholder_view>(id);
   } else {
@@ -1061,6 +1074,14 @@ bool App::destroy_panel(const std::string &id) {
   if (ui::Panel *panel = focus_manager_.find(id))
     if (pending_keymap() != nullptr && pending_owner_ == panel->key_layer())
       cancel_pending();
+  // The App's view pointer to the git panel dies with the panel (the toggle
+  // recreates both on the next call; the dock leaf went with the panel, so
+  // the placement latch resets too).
+  if (ui::Panel *panel = focus_manager_.find(id);
+      panel != nullptr && panel->content_as<ui::Git_view>() == git_panel_) {
+    git_panel_ = nullptr;
+    git_panel_placed_ = false;
+  }
   // The drag's hit points into panel_layout_; remove_leaf can destroy the
   // hit's split node (a single-child collapse), so the drag ends BEFORE the
   // tree mutates — the same unconditional contract set_panel_layout holds,

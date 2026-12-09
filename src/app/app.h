@@ -93,6 +93,7 @@ namespace otter::ui {
 class Dashboard_view;
 class Editor_view;
 class File_tree_view;
+class Git_view;
 class Output_view;
 struct Filetree_row;
 } // namespace otter::ui
@@ -513,6 +514,17 @@ public:
   std::size_t diff_pair_count();
   // Test seam: run the sync pass a scroll command runs after moving a view.
   void after_view_scroll_for_test() { after_view_scroll(); }
+
+  // -- git panel (phase 18, V2a) -------------------------------------------
+  // Shows and focuses the git panel; a second call on the focused visible
+  // panel hides it (the terminal toggle's shape). The panel is a lazily
+  // created singleton, docked left of the editor column on first use; the
+  // default startup layout never changes.
+  bool git_panel_toggle();
+  ui::Git_view *git_panel_view() const { return git_panel_; }
+  // The focused panel's git view, or null. The shared list vocabulary
+  // (list_next/list_prev/...) routes here before the file tree.
+  ui::Git_view *focused_git_view() const;
 
   // Text state (status display and tests read through these).
   document::Document &document() { return tab().doc; }
@@ -1896,6 +1908,16 @@ private:
   // reused).
   std::string diff_right_pane_;
   std::uint64_t next_diff_id_ = 1;
+  // -- git panel (app_git_panel.cpp, V2a) ----------------------------------
+  // The lazily created panel's view (null until the first toggle) and the
+  // cache install sequence its rows were built from. `git_panel_placed_`
+  // latches the one-time layout split.
+  ui::Git_view *git_panel_ = nullptr;
+  std::uint64_t git_panel_seq_ = 0;
+  bool git_panel_placed_ = false;
+  void git_panel_sync();
+  void rebuild_git_panel_rows();
+  void git_panel_activate(const std::string &path);
   // Drain finished diff jobs (beside service_git_jobs on the service tick).
   void service_diff_jobs();
   // Queue both side fetches for a settled diff (the show argv or the

@@ -1,0 +1,243 @@
+#include "ui/git_view.h"
+
+#include "render/theme.h"
+#include "ui/bind_defaults.h"
+#include "ui/list_view.h"
+#include "ui/metrics.h"
+#include "ui/status_palette.h"
+#include "ui/text_fit.h"
+
+#include <algorithm>
+#include <string_view>
+#include <utility>
+
+namespace otter::ui {
+
+namespace {
+
+render::Color dim_color(const render::StyleTable *styles) {
+  return resolve_color(styles, "line.number", {120, 120, 120, 255});
+}
+
+} // namespace
+
+Git_view::Git_view(std::string id) : id_(std::move(id)) {}
+
+void Git_view::set_tabs(std::vector<std::string> tabs) {
+  tabs_ = std::move(tabs);
+}
+
+void Git_view::set_rows(std::vector<Row> rows) {
+  // The selected path survives a rebuild (the snapshot refreshes in place);
+  // a vanished row falls back to the first file row.
+  std::string keep;
+  if (const Row *current = selected_row())
+    keep = current->path;
+  rows_ = std::move(rows);
+  selected_ = 0;
+  first_ = 0;
+  if (!keep.empty()) {
+    for (std::size_t i = 0; i < rows_.size(); ++i)
+      if (!rows_[i].header && rows_[i].path == keep) {
+        selected_ = i;
+        return;
+      }
+  }
+  clamp_selection();
+}
+
+void Git_view::clamp_selection() {
+  if (rows_.empty()) {
+    selected_ = 0;
+    first_ = 0;
+    return;
+  }
+  if (selected_ >= rows_.size())
+    selected_ = rows_.size() - 1;
+  // A rebuild may park the selection on a group header: move to the nearest
+  // file row (forward first, then backward), or the first row when the list
+  // has none.
+  if (!rows_[selected_].header)
+    return;
+  for (std::size_t step = 1; step < rows_.size(); ++step) {
+    const std::size_t at = selected_ + step;
+    if (at < rows_.size() && !rows_[at].header) {
+      selected_ = at;
+      return;
+    }
+  }
+  for (std::size_t step = 1; step <= selected_; ++step) {
+    const std::size_t at = selected_ - step;
+    if (!rows_[at].header) {
+      selected_ = at;
+      return;
+    }
+  }
+  selected_ = 0;
+}
+
+const Git_view::Row *Git_view::selected_row() const {
+  if (selected_ >= rows_.size())
+    return nullptr;
+  const Row &row = rows_[selected_];
+  return row.header ? nullptr : &row;
+}
+
+void Git_view::list_next() {
+  if (rows_.empty())
+    return;
+  for (std::size_t step = 1; step <= rows_.size(); ++step) {
+    const std::size_t at = (selected_ + step) % rows_.size();
+    if (!rows_[at].header) {
+      selected_ = at;
+      return;
+    }
+  }
+}
+
+void Git_view::list_prev() {
+  if (rows_.empty())
+    return;
+  for (std::size_t step = 1; step <= rows_.size(); ++step) {
+    const std::size_t at = (selected_ + rows_.size() - step) % rows_.size();
+    if (!rows_[at].header) {
+      selected_ = at;
+      return;
+    }
+  }
+}
+
+void Git_view::list_activate() {
+  if (const Row *row = selected_row())
+    if (activate_)
+      activate_(row->path);
+}
+
+void Git_view::scroll_up() {
+  if (first_ > 0)
+    --first_;
+}
+
+void Git_view::scroll_down() {
+  if (rows_.empty())
+    return;
+  const std::size_t visible = std::max<std::size_t>(1, viewport_rows_);
+  if (first_ + visible < rows_.size())
+    ++first_;
+}
+
+void Git_view::bind_default_keys(const command::CommandRegistry &commands) {
+  static constexpr Binding kDefaults[] = {
+      {"j", "list_next"},        {"<down>", "list_next"},
+      {"k", "list_prev"},        {"<up>", "list_prev"},
+      {"<ret>", "list_activate"}, {"<wheel-up>", "list_scroll_up"},
+      {"<wheel-down>", "list_scroll_down"},
+  };
+  bind_defaults(keymap_, commands, kDefaults);
+}
+
+bool Git_view::on_mouse_press(float /*local_x*/, float local_y,
+                              unsigned /*clicks*/, std::uint8_t /*mods*/) {
+  if (line_h_ <= 0.0f || viewport_rows_ == 0)
+    return false;
+  const auto hit = list_view::row_at(local_y - rows_top_, line_h_, first_,
+                                     rows_.size());
+  if (!hit)
+    return false;
+  if (rows_[*hit].header)
+    return false; // headers select nothing
+  selected_ = *hit;
+  list_activate();
+  return true;
+}
+
+void Git_view::render(render::Backend &backend, const Rect &rect,
+                      const Chrome &chrome) {
+  const render::Color bg =
+      chrome_color(chrome.styles, "panel", "git", "background", kPanelBg);
+  backend.draw_rect(rect.x, rect.y, rect.w, rect.h, bg);
+  const float line_h = backend.line_height();
+  if (line_h <= 0.0f)
+    return;
+  const float pad = 8.0f;
+  const render::Color text =
+      chrome_color(chrome.styles, "panel", "git", "text", kLineNoCurFg);
+  const render::Color dim = dim_color(chrome.styles);
+  const render::Color sel =
+      chrome_color(chrome.styles, "panel", "git", "selection", kCurrentLineBg);
+
+  // The tab strip: one row high, the active (first) tab carrying the
+  // selection wash so the strip reads as chrome, not content.
+  float tab_x = rect.x + pad;
+  const float dots_w = backend.measure_text("\xe2\x80\xa6");
+  for (std::size_t i = 0; i < tabs_.size(); ++i) {
+    const float width = backend.measure_text(tabs_[i]);
+    const bool active = i == 0;
+    if (active)
+      backend.draw_rect(tab_x - 4.0f, rect.y, width + 8.0f, line_h, sel);
+    backend.draw_text(tab_x, rect.y, tabs_[i], active ? text : dim);
+    tab_x += width + 18.0f;
+  }
+  rows_top_ = rect.y + line_h + 4.0f;
+  line_h_ = line_h;
+
+  if (rows_.empty()) {
+    viewport_rows_ = 0;
+    if (!empty_text_.empty()) {
+      std::string fitted = empty_text_;
+      const auto prefix = text_fit::fit_prefix(
+          fitted, rect.w - pad * 2, dots_w,
+          [&backend](std::string_view piece) {
+            return backend.measure_text(piece);
+          });
+      if (prefix.size() < fitted.size())
+        fitted = std::string(prefix) + "\xe2\x80\xa6";
+      backend.draw_text(rect.x + pad, rows_top_, fitted, dim);
+    }
+    return;
+  }
+
+  const float rows_area = rect.y + rect.h - rows_top_;
+  viewport_rows_ = rows_area > 0.0f
+                       ? static_cast<std::size_t>(rows_area / line_h)
+                       : 0;
+  const std::size_t count = rows_.size();
+  first_ = list_view::clamp_first_row(first_, count, viewport_rows_);
+  if (viewport_rows_ > 0 && selected_ < first_)
+    first_ = selected_;
+  if (viewport_rows_ > 0 && selected_ >= first_ + viewport_rows_)
+    first_ = selected_ - viewport_rows_ + 1;
+
+  const Mark_palette palette = mark_palette(chrome.styles);
+  for (std::size_t i = 0; i < viewport_rows_ && first_ + i < count; ++i) {
+    const std::size_t index = first_ + i;
+    const Row &row = rows_[index];
+    const float y = rows_top_ + static_cast<float>(i) * line_h;
+    if (index == selected_ && !row.header)
+      backend.draw_rect(rect.x, y, rect.w, line_h, sel);
+    if (row.header) {
+      backend.draw_text(rect.x + pad, y, row.text, dim);
+      continue;
+    }
+    // The two porcelain letters take the status colour; the path follows in
+    // the panel's text colour and truncates on the right edge.
+    const std::string prefix = row.text.substr(0, std::min<std::size_t>(2, row.text.size()));
+    const char mark = row.index != ' ' ? row.index : row.worktree;
+    backend.draw_text(rect.x + pad, y, prefix, mark_color(palette, mark));
+    if (row.text.size() <= 2)
+      continue;
+    const float prefix_w = backend.measure_text(prefix);
+    std::string rest = row.text.substr(2);
+    const float room = rect.x + rect.w - pad - (rect.x + pad + prefix_w);
+    const auto fitted = text_fit::fit_prefix(
+        rest, room, dots_w,
+        [&backend](std::string_view piece) {
+          return backend.measure_text(piece);
+        });
+    if (fitted.size() < rest.size())
+      rest = std::string(fitted) + "\xe2\x80\xa6";
+    backend.draw_text(rect.x + pad + prefix_w, y, rest, text);
+  }
+}
+
+} // namespace otter::ui

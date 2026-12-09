@@ -35,6 +35,7 @@ enum class Widget_kind : std::uint8_t {
   placeholder,
   dashboard,
   terminal,
+  git,
 };
 
 // The Lua-visible name of a widget kind ("" is never returned for a
@@ -54,6 +55,8 @@ inline std::string_view kind_name(Widget_kind kind) {
     return "dashboard";
   case Widget_kind::terminal:
     return "terminal";
+  case Widget_kind::git:
+    return "git";
   }
   return "";
 }

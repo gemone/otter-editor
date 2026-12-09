@@ -36,6 +36,7 @@
 #include "string_shadow.h"
 #include "ui/editor_view.h"
 #include "ui/file_tree_view.h"
+#include "ui/git_view.h"
 #include "ui/output_view.h"
 
 #include <algorithm>
@@ -1304,17 +1305,18 @@ focus_files	panel	Focus the file tree
 focus_next_panel	panel	Focus the next visible panel
 focus_prev_panel	panel	Focus the previous visible panel
 fuzzy_find	fuzzy	Find a file by fuzzy name (Ctrl-Shift-P)
+git_panel_toggle	panel	Show or hide the git panel
 insert_newline	edit	Insert a newline
 insert_tab	edit	Insert a tab (spaces)
 join_lines	edit	Join the next line into this one
-list_activate	list	Open the selected file or toggle a directory
+list_activate	list	Activate the selected row
 list_collapse	list	Collapse the selected directory, or jump to its parent
 list_expand	list	Expand the selected directory
-list_next	list	Select the next file-tree row
+list_next	list	Select the next row
 list_parent	list	Select the parent directory
-list_prev	list	Select the previous file-tree row
-list_scroll_down	list	Scroll the file tree down one row
-list_scroll_up	list	Scroll the file tree up one row
+list_prev	list	Select the previous row
+list_scroll_down	list	Scroll the list down one row
+list_scroll_up	list	Scroll the list up one row
 lsp_code_action	lsp	Show the code actions at the cursor (LSP)
 lsp_completion	lsp	Language server completion (Ctrl-Space)
 lsp_find_references	lsp	Find references (grr)
@@ -11501,4 +11503,205 @@ TEST_CASE("diff view: a workspace switch retires the old pair") {
   CHECK(otter::test::text_of(app.document()) == "B-index\n");
   CHECK(app.document().modified() == false);
   CHECK(app.editor().read_only());
+}
+
+// -- git panel (phase 18, V2a) ---------------------------------------------
+
+TEST_CASE("git panel: the toggle docks left of the editor and shows rows") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_rows");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  write_repo_file(repo.root / "staged.txt", "s\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "staged.txt", "s staged\n");
+  REQUIRE(otter::git::run(repo.root, {"add", "staged.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(repo.root / "a.txt", "one changed\n"); // unstaged
+  write_repo_file(repo.root / "new.txt", "n\n");          // untracked
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 5; });
+
+  CHECK(view->tabs().size() == 1);
+  CHECK(view->tabs().front() == "Status");
+  REQUIRE(view->rows().size() == 5);
+  CHECK(view->rows()[0].text == "Staged (1)");
+  CHECK(view->rows()[1].text == "M  staged.txt");
+  CHECK(view->rows()[2].text == "Unstaged (2)");
+  CHECK(view->rows()[3].path == "a.txt");
+  CHECK(view->rows()[4].path == "new.txt");
+  CHECK(view->selected() == 1); // the first file row, not the header
+
+  // Docked between the (hidden) files leaf and the editor column.
+  const otter::ui::Rect git_rect = panel_of(app, "git")->rect();
+  const otter::ui::Rect editor_rect = panel_of(app, "editor")->rect();
+  CHECK_FALSE(git_rect.empty());
+  CHECK(git_rect.x < editor_rect.x);
+  CHECK(git_rect.x + git_rect.w <= editor_rect.x + 0.5f);
+
+  // The terminal-toggle shape: focused+visible hides, then shows again.
+  REQUIRE(app.git_panel_toggle());
+  CHECK_FALSE(panel_of(app, "git")->visible());
+  REQUIRE(app.git_panel_toggle());
+  CHECK(panel_of(app, "git")->visible());
+  CHECK(app.focus_manager().focus() == panel_of(app, "git"));
+}
+
+TEST_CASE("git panel: selection skips headers and activation opens the diff") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_activate");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  write_repo_file(repo.root / "staged.txt", "s\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "staged.txt", "s staged\n");
+  REQUIRE(otter::git::run(repo.root, {"add", "staged.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 4; });
+  REQUIRE(view->selected() == 1);
+
+  // Enter on the staged row compares the index against HEAD.
+  otter::test::run_command(app, "list_activate");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "a/staged.txt (HEAD)");
+  CHECK(otter::test::text_of(app.document()) == "s\n");
+
+  // Focus back to the panel and move to the unstaged row: Enter now
+  // compares the worktree against the index.
+  REQUIRE(app.focus_manager().set_focus("git"));
+  otter::test::run_command(app, "list_next"); // staged -> a.txt, skipping hdr
+  REQUIRE(view->rows()[view->selected()].path == "a.txt");
+  otter::test::run_command(app, "list_activate");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 2; });
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+}
+
+TEST_CASE("git panel: empty states cover a clean repo and no repository") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_empty");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+
+  {
+    App app;
+    otter::test::hide_files_panel(app);
+    pump_service_until(app, [&] {
+      return cache_bound_to(app, repo.root) &&
+             app.git_cache()->get().has_value();
+    });
+    REQUIRE(app.git_panel_toggle());
+    auto *view = app.git_panel_view();
+    REQUIRE(view != nullptr);
+    pump_service_until(app, [&] { return view->empty_text().size() > 0; });
+    CHECK(view->rows().empty());
+    CHECK(view->empty_text() == "Working tree clean");
+  }
+  {
+    // A workspace that is not a repository: the panel still toggles and
+    // says so without a client or a snapshot.
+    const std::string plain =
+        otter::test::fresh_temp_dir("otter_app_git_panel_nonrepo");
+    std::filesystem::create_directories(plain);
+    const otter::test::Scoped_env_var workspace("OTTER_ROOT", plain.c_str());
+    App app;
+    otter::test::hide_files_panel(app);
+    pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+    REQUIRE(app.git_panel_toggle());
+    auto *view = app.git_panel_view();
+    REQUIRE(view != nullptr);
+    pump_service_until(app, [&] { return view->empty_text().size() > 0; });
+    CHECK(view->rows().empty());
+    CHECK(view->empty_text() == "No repository");
+  }
+}
+
+TEST_CASE("git panel: a refreshed snapshot keeps the selected path") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_refresh");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  write_repo_file(repo.root / "b.txt", "b\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "a changed\n");
+  write_repo_file(repo.root / "b.txt", "b changed\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 3; });
+
+  otter::test::run_command(app, "list_next"); // a.txt -> b.txt
+  REQUIRE(view->rows()[view->selected()].path == "b.txt");
+
+  write_repo_file(repo.root / "c.txt", "c\n");
+  app.git_cache()->mark_dirty();
+  pump_service_until(app, [&] {
+    return app.git_cache()->get() &&
+           app.git_cache()->get()->files.size() == 3;
+  });
+  pump_service_until(app, [&] { return view->rows().size() == 4; });
+  CHECK(view->rows()[view->selected()].path == "b.txt");
+}
+
+TEST_CASE("git panel: the C++ default keys drive the focused list") {
+  REQUIRE(g_dummy_env); // the suite runs with OTTER_NO_PLUGIN=1
+  Diff_repo repo("otter_app_git_panel_keys");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  write_repo_file(repo.root / "b.txt", "b\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "a changed\n");
+  write_repo_file(repo.root / "b.txt", "b changed\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  pump_service_until(app, [&] { return app.git_panel_view()->rows().size() == 3; });
+  const std::size_t before = app.git_panel_view()->selected();
+
+  otter::sdl::push_raw_key('j');
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // The panel layer's C++ defaults (bind_default_keys) moved the selection
+  // without any Lua loaded.
+  CHECK(app.git_panel_view() != nullptr);
+  CHECK(app.git_panel_view()->rows()[app.git_panel_view()->selected()].path ==
+        "b.txt");
+  CHECK(app.git_panel_view()->selected() != before);
 }

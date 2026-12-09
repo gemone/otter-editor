@@ -75,6 +75,11 @@ public:
 
   std::uint64_t generation() const;
 
+  // Monotonic content sequence: bumped whenever get() changes (a bind, an
+  // install, or a no-repository clear). Consumers that derive material from
+  // the snapshot (the git panel's rows) rebuild only when it moves.
+  std::uint64_t install_seq() const;
+
   // Diagnostics/tests: one per accepted job.
   std::uint64_t submissions() const;
 

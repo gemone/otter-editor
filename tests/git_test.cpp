@@ -5658,3 +5658,68 @@ TEST_CASE("editor E11 complete refuses a removed session directory") {
   std::filesystem::remove_all(dir, ec);
   CHECK_FALSE(otter::git::complete(dir, true, "x"));
 }
+
+// ---------------------------------------------------------------------------
+// Git panel rows (G-V2a)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+otter::git::File_status panel_file(std::string path, otter::git::Change index,
+                                   otter::git::Change worktree,
+                                   bool unmerged = false,
+                                   std::string orig = {}) {
+  otter::git::File_status file;
+  file.path = std::move(path);
+  file.index = index;
+  file.worktree = worktree;
+  file.unmerged = unmerged;
+  file.orig_path = std::move(orig);
+  return file;
+}
+
+} // namespace
+
+TEST_CASE("git panel rows group by stage and sort by path") {
+  using otter::git::Change;
+  otter::git::Repo_status status;
+  status.files = {
+      panel_file("z-staged.txt", Change::modified, Change::none),
+      panel_file("a-staged.txt", Change::added, Change::modified), // AM
+      panel_file("m-work.txt", Change::none, Change::modified),
+      panel_file("b-new.txt", Change::none, Change::untracked),
+      panel_file("c-conflict.txt", Change::unmerged, Change::unmerged, true),
+      panel_file("old.txt", Change::renamed, Change::none, false, "orig.txt"),
+  };
+  const auto rows = otter::git::build_git_panel_rows(status);
+  REQUIRE(rows.size() == 9);
+  CHECK(rows[0].kind == otter::git::Git_panel_row::Kind::header);
+  CHECK(rows[0].text == "Staged (3)");
+  CHECK(rows[1].text == "AM a-staged.txt"); // the index owns an AM row
+  CHECK(rows[2].text == "R  old.txt <- orig.txt");
+  CHECK(rows[2].path == "old.txt");
+  CHECK(rows[3].text == "M  z-staged.txt");
+  CHECK(rows[4].text == "Unstaged (2)");
+  CHECK(rows[5].text == " ? b-new.txt");
+  CHECK(rows[6].text == " M m-work.txt");
+  CHECK(rows[7].text == "Conflicts (1)");
+  CHECK(rows[8].text == "UU c-conflict.txt");
+  CHECK(rows[8].index == 'U');
+  CHECK(rows[1].index == 'A');
+  CHECK(rows[1].worktree == 'M');
+}
+
+TEST_CASE("git panel rows carry no header for empty groups") {
+  using otter::git::Change;
+  otter::git::Repo_status status;
+  status.files = {panel_file("only.txt", Change::none, Change::untracked)};
+  const auto rows = otter::git::build_git_panel_rows(status);
+  REQUIRE(rows.size() == 2);
+  CHECK(rows[0].text == "Unstaged (1)");
+  CHECK(rows[1].text == " ? only.txt");
+}
+
+TEST_CASE("git panel rows are empty for a clean snapshot") {
+  otter::git::Repo_status status;
+  CHECK(otter::git::build_git_panel_rows(status).empty());
+}

@@ -1077,7 +1077,7 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     // A fresh model: the strip starts on Status and the ref lists load when
     // their tab first activates (or on the next install).
     git_panel_tabs_ = Git_panel_tabs{};
-    git_panel_tabs_.names = {"Status",  "Branches", "Remotes",
+    git_panel_tabs_.names = {"Status",  "Branches", "Tags",    "Remotes",
                              "History", "Stash",    "Worktrees"};
     git_panel_loads_.clear();
     git_pending_commit_oid_.reset();

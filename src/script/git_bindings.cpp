@@ -79,8 +79,8 @@ std::uint64_t start_git_job(ScriptEngine &engine, app::App &app,
   return id;
 }
 
-// The active tab label in the contract's spelling ("status", "branches",
-// "remotes"): the view's own lowercase mapping (Git_view::active_tab_name).
+// The active tab label in the contract's spelling: the view's own lowercase
+// mapping (Git_view::active_tab_name).
 
 // A typed write's index argument: a non-negative integral Lua number within
 // a sane bound. Wrong type, a negative value, a fractional value or an
@@ -111,6 +111,15 @@ std::optional<std::filesystem::path> worktree_path_arg(sol::object value) {
 // A stash message is any string (git accepts an empty -m value); only a
 // non-string is misuse.
 std::optional<std::string> stash_message_arg(sol::object value) {
+  if (value.get_type() != sol::type::string)
+    return std::nullopt;
+  return value.as<std::string>();
+}
+
+// A tag or remote name is any string: the kernel rejects an empty name, a
+// leading '-' (which would read as an option) or a control byte by settling
+// a failed slot without spawning git, so only a non-string is misuse here.
+std::optional<std::string> git_name_arg(sol::object value) {
   if (value.get_type() != sol::type::string)
     return std::nullopt;
   return value.as<std::string>();
@@ -266,7 +275,8 @@ void Git_bindings::bind_all(sol::state &lua) {
   sol::table git = otter["git"].get_or_create<sol::table>();
   // The panel's context menu is declarative data (G-V2c-1): a plain field, an
   // empty table on every state build. Providers assign per-tab arrays; the
-  // reader (ScriptEngine::build_git_menu) consults status/branches/history.
+  // reader (ScriptEngine::build_git_menu) takes the array assigned to the tab
+  // the panel asks for, so every assigned tab builds a card.
   git["menu"] = lua.create_table();
   // The custom command table (G-L4): another plain field, reset to empty on
   // every state build; the git plugin reads it live when its picker opens.
@@ -307,9 +317,10 @@ void Git_bindings::bind_all(sol::state &lua) {
 
   // otter.git.panel_selection(): the selected row of the panel's ACTIVE tab,
   // or nil. The tab drives the shape: the Status table keeps its porcelain
-  // fields, Branches answer {tab, name}, History {tab, oid, subject}, Stash
-  // {tab, ref, message}, Worktrees the branch/state tuple, and Remotes have
-  // no selection concept. A header (and a missing panel) answers nil.
+  // fields, Branches answer {tab, name}, Tags {tab, name, oid}, Remotes
+  // {tab, name}, History {tab, oid, subject}, Stash {tab, ref, message} and
+  // Worktrees the branch/state tuple. A header (and a missing panel)
+  // answers nil.
   git.set_function("panel_selection", [app](sol::this_state ts) -> sol::object {
     sol::state_view view(ts);
     return guarded(
@@ -321,8 +332,9 @@ void Git_bindings::bind_all(sol::state &lua) {
           if (panel == nullptr)
             return sol::make_object(view, sol::lua_nil);
           const std::string tab = panel->active_tab_name();
-          if (tab != "status" && tab != "branches" && tab != "history" &&
-              tab != "stash" && tab != "worktrees")
+          if (tab != "status" && tab != "branches" && tab != "tags" &&
+              tab != "remotes" && tab != "history" && tab != "stash" &&
+              tab != "worktrees")
             return sol::make_object(view, sol::lua_nil);
           const std::vector<ui::Git_view::Row> &rows = panel->rows();
           const std::size_t selected = panel->selected();
@@ -332,6 +344,15 @@ void Git_bindings::bind_all(sol::state &lua) {
           sol::table out = view.create_table();
           out["tab"] = tab;
           if (tab == "branches") {
+            out["name"] = row.name;
+            return sol::make_object(view, out);
+          }
+          if (tab == "tags") {
+            out["name"] = row.name;
+            out["oid"] = row.id;
+            return sol::make_object(view, out);
+          }
+          if (tab == "remotes") {
             out["name"] = row.name;
             return sol::make_object(view, out);
           }
@@ -567,6 +588,84 @@ void Git_bindings::bind_all(sol::state &lua) {
             });
       });
   record_api_entry(manifest, "git.worktree_unlock", "path:string, cb:function",
+                   "integer");
+
+  // otter.git.tag_create(name, cb) and otter.git.tag_delete(name, cb):
+  // `git tag -- <name>` and `git tag -d -- <name>` through the kernel's name
+  // validation, so a bad name settles failed without spawning git and can
+  // never become an option.
+  git.set_function(
+      "tag_create",
+      [app, &engine](sol::object name_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::string>(
+            engine, app, "otter.git.tag_create", name_obj, std::move(cb),
+            &git_name_arg, [](app::App &a, std::uint64_t id,
+                              const std::string &name) {
+              return a.git_tag_create(id, name);
+            });
+      });
+  record_api_entry(manifest, "git.tag_create", "name:string, cb:function",
+                   "integer");
+
+  git.set_function(
+      "tag_delete",
+      [app, &engine](sol::object name_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::string>(
+            engine, app, "otter.git.tag_delete", name_obj, std::move(cb),
+            &git_name_arg, [](app::App &a, std::uint64_t id,
+                              const std::string &name) {
+              return a.git_tag_delete(id, name);
+            });
+      });
+  record_api_entry(manifest, "git.tag_delete", "name:string, cb:function",
+                   "integer");
+
+  // otter.git.remote_add(name, url, cb) and otter.git.remote_remove(name,
+  // cb): the kernel validates both the name and the URL before any process
+  // starts (a newline in a URL would split every later `remote -v` record).
+  git.set_function(
+      "remote_add",
+      [app, &engine](sol::object name_obj, sol::object url_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return guarded("otter.git.remote_add", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning("otter.git.remote_add: no editor "
+                                        "session");
+                           return 0;
+                         }
+                         const auto name =
+                             read_string("otter.git.remote_add", name_obj);
+                         if (!name)
+                           return 0;
+                         const auto url =
+                             read_string("otter.git.remote_add", url_obj);
+                         if (!url)
+                           return 0;
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, name = *name, url = *url](std::uint64_t id) {
+                               return app->git_remote_add(id, name, url);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.remote_add",
+                   "name:string, url:string, cb:function", "integer");
+
+  git.set_function(
+      "remote_remove",
+      [app, &engine](sol::object name_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::string>(
+            engine, app, "otter.git.remote_remove", name_obj, std::move(cb),
+            &git_name_arg, [](app::App &a, std::uint64_t id,
+                              const std::string &name) {
+              return a.git_remote_remove(id, name);
+            });
+      });
+  record_api_entry(manifest, "git.remote_remove", "name:string, cb:function",
                    "integer");
 
   // otter.git.would_overwrite(target, op, cb): the non-mutating G-L3 probe.

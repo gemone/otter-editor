@@ -119,6 +119,7 @@ struct Git_request;
 struct Remote_slot;
 struct Stash_patch_slot;
 struct Stash_slot;
+struct Tag_slot;
 struct Worktree_slot;
 } // namespace otter::git
 
@@ -522,6 +523,14 @@ public:
   bool git_worktree_remove(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_lock(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_unlock(std::uint64_t job_id, std::filesystem::path path);
+  // The typed tag and remote writes behind the otter.git.tag_* and
+  // otter.git.remote_* bindings: each submits the matching kernel write
+  // against the bound root and stores its slot for the service drain. The
+  // kernel validates the name/URL before any process starts.
+  bool git_tag_create(std::uint64_t job_id, std::string name);
+  bool git_tag_delete(std::uint64_t job_id, std::string name);
+  bool git_remote_add(std::uint64_t job_id, std::string name, std::string url);
+  bool git_remote_remove(std::uint64_t job_id, std::string name);
   // Stores one typed request beside the raw jobs. A synchronously rejected
   // write (a failed slot with id 0) is still stored so its error reaches the
   // Lua callback; a null slot (shutting down) returns false.
@@ -576,15 +585,17 @@ public:
   // default startup layout never changes.
   bool git_panel_toggle();
   ui::Git_view *git_panel_view() const { return git_panel_; }
-  // The tab strip's active index (0 Status, 1 Branches, 2 Remotes,
-  // 3 History, 4 Stash, 5 Worktrees). The view paints the same index; both
+  // The tab strip's active index (0 Status, 1 Branches, 2 Tags, 3 Remotes,
+  // 4 History, 5 Stash, 6 Worktrees). The view paints the same index; both
   // move together on a switch.
   std::size_t git_panel_active_tab() const { return git_panel_tabs_.active; }
-  // Diagnostics: how many typed Branches/Remotes/Stash/Worktree reads were
-  // ever queued (the install-refresh tests assert the visible tab refetched).
+  // Diagnostics: how many typed Branches/Tags/Remotes/Stash/Worktree reads
+  // were ever queued (the install-refresh tests assert the visible tab
+  // refetched).
   std::uint64_t git_panel_branch_loads() const {
     return git_panel_branch_loads_;
   }
+  std::uint64_t git_panel_tag_loads() const { return git_panel_tag_loads_; }
   std::uint64_t git_panel_remote_loads() const {
     return git_panel_remote_loads_;
   }
@@ -2028,15 +2039,16 @@ private:
   std::string diff_right_pane_;
   std::uint64_t next_diff_id_ = 1;
   // -- git panel (app_git_panel.cpp, V2a/V2b-1/V2b-2) ----------------------
-  // The panel is a six-tab strip over one view: Status derives from the
-  // cache snapshot, Branches/Remotes/Stash/Worktrees are typed client reads,
-  // and History is driven through Log_cache. Each tab keeps its material
-  // here; the view always shows the active tab's rows.
+  // The panel is a seven-tab strip over one view: Status derives from the
+  // cache snapshot, Branches/Tags/Remotes/Stash/Worktrees are typed client
+  // reads, and History is driven through Log_cache. Each tab keeps its
+  // material here; the view always shows the active tab's rows.
   struct Git_panel_tabs {
     std::vector<std::string> names;
     std::size_t active = 0;
     std::vector<ui::Git_view::Row> status_rows;
     std::vector<ui::Git_view::Row> branch_rows;
+    std::vector<ui::Git_view::Row> tag_rows;
     std::vector<ui::Git_view::Row> remote_rows;
     std::vector<ui::Git_view::Row> history_rows;
     std::vector<ui::Git_view::Row> stash_rows;
@@ -2046,6 +2058,7 @@ private:
     // the other tabs use loaded flags like the V2b-1 ref lists.
     std::string history_empty;
     bool branches_loaded = false;
+    bool tags_loaded = false;
     bool remotes_loaded = false;
     bool stashes_loaded = false;
     bool worktrees_loaded = false;
@@ -2059,11 +2072,13 @@ private:
   struct Git_panel_load {
     enum class Kind : std::uint8_t {
       branches,
+      tags,
       remotes,
       stashes,
       worktrees
     };
     using Slot = std::variant<std::shared_ptr<git::Branch_slot>,
+                              std::shared_ptr<git::Tag_slot>,
                               std::shared_ptr<git::Remote_slot>,
                               std::shared_ptr<git::Stash_slot>,
                               std::shared_ptr<git::Worktree_slot>>;
@@ -2085,6 +2100,7 @@ private:
   std::uint64_t git_panel_events_ = 0;
   std::uint64_t git_panel_generation_ = 0;
   std::uint64_t git_panel_branch_loads_ = 0;
+  std::uint64_t git_panel_tag_loads_ = 0;
   std::uint64_t git_panel_remote_loads_ = 0;
   std::uint64_t git_panel_stash_loads_ = 0;
   std::uint64_t git_panel_worktree_loads_ = 0;
@@ -2151,12 +2167,14 @@ private:
   void git_panel_push_active_rows();
   void git_panel_request_active_load();
   bool git_panel_request_branches();
+  bool git_panel_request_tags();
   bool git_panel_request_remotes();
   bool git_panel_request_stashes();
   bool git_panel_request_worktrees();
   // Install-triggered refetches for the visible ref tab: queue, or latch a
   // re-request on the in-flight read.
   void git_panel_refetch_branches();
+  void git_panel_refetch_tags();
   void git_panel_refetch_remotes();
   void git_panel_refetch_stashes();
   void git_panel_refetch_worktrees();

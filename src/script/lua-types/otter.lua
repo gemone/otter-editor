@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (244 rows at this revision: 229 dotted declarations + 15 doc: rows) by
+-- (248 rows at this revision: 233 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -874,13 +874,14 @@ function otter.git.cancel(id) end
 function otter.git.diff(range, path, a, b) end
 
 ---The selected row of the panel's active tab, or nil when the panel does not
----exist, the tab has no selection concept (Remotes), or the selection is a
----group header. tab is "status" | "branches" | "history" | "stash" |
----"worktrees". The Status table carries {tab, path, index, worktree, unmerged,
----group}; group is "staged" | "unstaged" | "conflicts" (an index letter other
----than space is staged unless the row is unmerged). The Branches table carries
----{tab, name}, name being the branch without the current marker or upstream
----suffix. The History table carries {tab, oid, subject}; Stash {tab, ref,
+---exist or the selection is a group header. tab is "status" | "branches" |
+---"tags" | "remotes" | "history" | "stash" | "worktrees". The Status table
+---carries {tab, path, index, worktree, unmerged, group}; group is "staged" |
+---"unstaged" | "conflicts" (an index letter other than space is staged unless
+---the row is unmerged). The Branches table carries {tab, name}, name being the
+---branch without the current marker or upstream suffix; Tags carries {tab,
+---name, oid} (oid is the short object name the tag points at) and Remotes
+---{tab, name}. The History table carries {tab, oid, subject}; Stash {tab, ref,
 ---message}; Worktrees {tab, path, branch, current, dirty, locked} (path is the
 ---worktree root, branch is "(detached)" when HEAD is detached).
 ---@return table|nil
@@ -949,6 +950,42 @@ function otter.git.worktree_lock(path, cb) end
 ---@return integer
 function otter.git.worktree_unlock(path, cb) end
 
+---Create the tag `name` at HEAD (`git tag -- name`). cb receives the same
+---result table as run_async; returns the job id or 0 (a non-string name, no
+---session/repository). An empty name, a leading '-' or a control byte is
+---refused by the kernel: the callback still runs, with a failed result and no
+---process started.
+---@param name string
+---@param cb function
+---@return integer
+function otter.git.tag_create(name, cb) end
+
+---Delete the tag `name` (`git tag -d -- name`). cb receives the same result
+---table as run_async; returns the job id or 0. A tag that does not exist
+---settles non-zero with git's message; an invalid name is refused by the
+---kernel without spawning git.
+---@param name string
+---@param cb function
+---@return integer
+function otter.git.tag_delete(name, cb) end
+
+---Add the remote `name` with fetch URL `url` (`git remote add -- name url`).
+---cb receives the same result table as run_async; returns the job id or 0.
+---The kernel refuses an empty name or URL, a leading '-' and any control byte
+---(a newline in a URL would split every later `remote -v` record).
+---@param name string
+---@param url string
+---@param cb function
+---@return integer
+function otter.git.remote_add(name, url, cb) end
+
+---Remove the remote `name` (`git remote remove -- name`). cb receives the
+---same result table as run_async; returns the job id or 0.
+---@param name string
+---@param cb function
+---@return integer
+function otter.git.remote_remove(name, cb) end
+
 ---Non-mutating smart-checkout/merge probe (G-L3). `op` is "checkout" or
 ---"merge". The callback's result code is 0 (clean), 1 (would_overwrite;
 ---`out` is a NUL-separated list of overlapping paths) or 2
@@ -1003,9 +1040,9 @@ function otter.git.set_status_ttl(ms) end
 -- card from this table; the built-in plugin fills only tabs that are still
 -- absent, so a user table assigned first replaces a tab wholesale.
 --
--- Key = lowercase tab contract name ("status" | "branches" | "remotes" |
--- "history" | "stash" | "worktrees"). The reader consults status, branches,
--- history, stash and worktrees; Remotes builds no menu.
+-- Key = lowercase tab contract name ("status" | "branches" | "tags" |
+-- "remotes" | "history" | "stash" | "worktrees"). Every tab that has an
+-- assigned array builds a card; a tab with no array builds none.
 -- Value = a 1-based array (ipairs order) of tables with a non-empty string
 -- `label` and a non-empty string `command`. The command must name a
 -- registered otter.command at open time; unknown names are skipped (one log
@@ -1107,10 +1144,11 @@ otter.git.config = {}
 -- on_git_operation fires after an Otter-initiated write succeeds with
 -- {op = "stage"|"unstage"|"commit"|"checkout"|"merge"|"stash_pop"|
 -- "stash_apply"|"stash_drop"|"worktree_remove"|"worktree_lock"|
--- "worktree_unlock"|"undo"|"redo", target = string} ("" when the operation
--- has no single target). on_git_conflict fires when a smart merge or a stash
--- pop leaves conflicts with {op = "merge"|"stash_pop", target = string,
--- out = string} (the command output that named the conflict).
+-- "worktree_unlock"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
+-- "undo"|"redo", target = string} ("" when the operation has no single
+-- target). on_git_conflict fires when a smart merge or a stash pop leaves
+-- conflicts with {op = "merge"|"stash_pop", target = string, out = string}
+-- (the command output that named the conflict).
 
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay
 -- protected Lua functions held by the dialog; on_submit receives the final

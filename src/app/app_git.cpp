@@ -250,6 +250,7 @@ void App::git_sync_watches() {
   watch_dir_target(common / "refs");
   watch_dir_tree(common / "refs" / "heads");
   watch_dir_tree(common / "refs" / "remotes");
+  watch_dir_tree(common / "refs" / "tags");
 }
 
 void App::git_clear_watches() {
@@ -379,6 +380,44 @@ bool App::git_worktree_unlock(std::uint64_t job_id,
       job_id,
       git_client_->request_worktree_unlock(*git_cache_->root(),
                                            std::move(path)));
+}
+
+bool App::git_tag_create(std::uint64_t job_id, std::string name) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_tag_create(*git_cache_->root(),
+                                              std::move(name)));
+}
+
+bool App::git_tag_delete(std::uint64_t job_id, std::string name) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_tag_delete(*git_cache_->root(),
+                                              std::move(name)));
+}
+
+bool App::git_remote_add(std::uint64_t job_id, std::string name,
+                         std::string url) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_remote_add(*git_cache_->root(),
+                                              std::move(name),
+                                              std::move(url)));
+}
+
+bool App::git_remote_remove(std::uint64_t job_id, std::string name) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_remote_remove(*git_cache_->root(),
+                                                 std::move(name)));
 }
 
 bool App::git_cancel_job(std::uint64_t job_id) {

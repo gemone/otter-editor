@@ -1367,6 +1367,131 @@ otter.command.register("git_worktree_unlock", {
   end,
 })
 
+-- -- G18-EXT1: tag and remote actions --------------------------------------
+
+-- A Tags command needs a TAG row: the name is positional, and an empty one
+-- would name nothing while git still resolves some other ref.
+local function tag_selection()
+  local row = otter.git.panel_selection()
+  if row ~= nil and row.tab == "tags" and row.name ~= nil
+     and row.name ~= "" then
+    return row
+  end
+  post("warn", "Select a tag row")
+  return nil
+end
+
+local function remote_selection()
+  local row = otter.git.panel_selection()
+  if row ~= nil and row.tab == "remotes" and row.name ~= nil
+     and row.name ~= "" then
+    return row
+  end
+  post("warn", "Select a remote row")
+  return nil
+end
+
+otter.command.register("git_tag_create", {
+  description = "Git: create a tag at HEAD",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    otter.prompt.ask("Tag name", function(name)
+      if name == "" then
+        post("warn", "Tag name is required")
+        return
+      end
+      run_typed(function(cb) return otter.git.tag_create(name, cb) end,
+                "git tag failed", "Tag created", "tag_create", name)
+    end)
+  end,
+})
+
+otter.command.register("git_tag_delete", {
+  description = "Git: delete the selected tag",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = tag_selection()
+    if row == nil then return end
+    local name = row.name
+    otter.message.post("warn", "Delete tag " .. name .. "?", {
+      source = "git",
+      actions = {
+        {
+          label = "Delete",
+          run = function()
+            -- The read-only latch is taken once at startup, but the card may
+            -- sit while the mode never changes; keep the guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            run_typed(function(cb) return otter.git.tag_delete(name, cb) end,
+                      "git tag delete failed", "Tag deleted", "tag_delete",
+                      name)
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
+otter.command.register("git_remote_add", {
+  description = "Git: add a remote",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    otter.prompt.ask("Remote name", function(name)
+      if name == "" then
+        post("warn", "Remote name is required")
+        return
+      end
+      -- The URL prompt opens from the name prompt's submit callback, which
+      -- runs after the prompt state has been left.
+      otter.prompt.ask("Remote URL", function(url)
+        if url == "" then
+          post("warn", "Remote URL is required")
+          return
+        end
+        run_typed(function(cb) return otter.git.remote_add(name, url, cb) end,
+                  "git remote add failed", "Remote added", "remote_add", name)
+      end)
+    end)
+  end,
+})
+
+otter.command.register("git_remote_remove", {
+  description = "Git: remove the selected remote",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = remote_selection()
+    if row == nil then return end
+    local name = row.name
+    otter.message.post("warn", "Remove remote " .. name .. "?", {
+      source = "git",
+      actions = {
+        {
+          label = "Remove",
+          run = function()
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            run_typed(
+              function(cb) return otter.git.remote_remove(name, cb) end,
+              "git remote remove failed", "Remote removed", "remote_remove",
+              name)
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
 -- -- G-L5: undo / redo commands ------------------------------------------
 
 -- Read live on every undo/redo: config.undo.mode = "hard" (or, while the
@@ -1598,7 +1723,7 @@ otter.command.register("git_copy_hash", {
 -- otter.git.menu names an already-registered command per row; the App
 -- resolves the names at open time and skips unknown ones. Only absent tabs
 -- are filled, so a user table assigned before this plugin runs replaces a
--- tab wholesale. Remotes keeps no menu.
+-- tab wholesale.
 local menu = otter.git.menu
 if menu ~= nil then
   if menu.status == nil then
@@ -1613,6 +1738,18 @@ if menu ~= nil then
     menu.branches = {
       { label = "Checkout", command = "git_checkout_branch" },
       { label = "Merge",    command = "git_merge_branch" },
+    }
+  end
+  if menu.tags == nil then
+    menu.tags = {
+      { label = "Create tag…", command = "git_tag_create" },
+      { label = "Delete tag",  command = "git_tag_delete" },
+    }
+  end
+  if menu.remotes == nil then
+    menu.remotes = {
+      { label = "Add remote…",   command = "git_remote_add" },
+      { label = "Remove remote", command = "git_remote_remove" },
     }
   end
   if menu.history == nil then
@@ -1652,6 +1789,10 @@ otter.keymap.bind({
     R = "git_unstage_all",
     c = "git_commit",
     t = "git_panel_toggle",
+    -- The Tags/Remotes rows only build a card when a row is under the
+    -- pointer, so an empty page needs its own entry into the write actions.
+    T = "git_tag_create",
+    N = "git_remote_add",
     u = "git_undo",
     U = "git_redo",
   },

@@ -65,7 +65,7 @@ const std::string &git_row_identity(const ui::Git_view::Row &row,
                                     const std::string &tab) {
   if (tab == "status")
     return row.path;
-  if (tab == "branches")
+  if (tab == "branches" || tab == "tags" || tab == "remotes")
     return row.name;
   return row.id;
 }
@@ -699,7 +699,8 @@ void App::open_filetree_menu() {
 // the same order, then the active tab decides whether a card exists at all.
 // A right press is a selection gesture: the pointer row becomes the selected
 // row before the card opens, and only when a card actually opens, so the
-// menu-less right-click (Remotes/Stash/Worktrees, no plugin) is a no-op.
+// menu-less right-click (a tab with no registered rows, or no plugin) is a
+// no-op.
 void App::open_git_menu() {
   if (script_ == nullptr)
     return; // no engine, no menu
@@ -727,9 +728,10 @@ void App::open_git_menu() {
   if (pressed.header)
     return; // headers open nothing
   const std::string tab = view->active_tab_name();
-  if (tab != "status" && tab != "branches" && tab != "history" &&
-      tab != "stash" && tab != "worktrees")
-    return; // Remotes build nothing (no row actions in this slice)
+  if (tab != "status" && tab != "branches" && tab != "tags" &&
+      tab != "remotes" && tab != "history" && tab != "stash" &&
+      tab != "worktrees")
+    return; // no tab outside the strip builds a card
   const script::Git_menu_build build =
       script_->build_git_menu(tab, kPopupActionSlots);
   if (!build.skipped.empty()) {
@@ -776,7 +778,7 @@ void App::open_git_menu() {
   std::string title;
   if (tab == "status")
     title = pressed.path;
-  else if (tab == "branches")
+  else if (tab == "branches" || tab == "tags" || tab == "remotes")
     title = pressed.name;
   else if (tab == "history")
     title = pressed.id.substr(0, 7); // the short oid

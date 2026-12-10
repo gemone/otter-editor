@@ -467,6 +467,8 @@ public:
                                  std::size_t index);
   Git_request request_tag_create(std::filesystem::path repo_root,
                                  std::string name);
+  Git_request request_tag_delete(std::filesystem::path repo_root,
+                                 std::string name);
 
   // `git reset --soft|--hard <oid>` on the local lane. `oid` must be 4..64
   // hexadecimal characters (a caller value can never be an option or a ref

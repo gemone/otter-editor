@@ -2229,6 +2229,16 @@ Git_request Client::request_tag_create(std::filesystem::path repo_root,
                     k_local_timeout);
 }
 
+Git_request Client::request_tag_delete(std::filesystem::path repo_root,
+                                       std::string name) {
+  if (impl_->shutting_down)
+    return {};
+  if (!valid_name(name))
+    return rejected_git("invalid tag name");
+  return submit_git(std::move(repo_root), {"tag", "-d", "--", std::move(name)},
+                    k_local_timeout);
+}
+
 Git_request Client::request_reset(std::filesystem::path repo_root,
                                   std::string oid, bool hard) {
   if (impl_->shutting_down)

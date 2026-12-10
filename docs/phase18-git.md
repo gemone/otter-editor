@@ -224,12 +224,12 @@ struct Worktree_info {
 
 ### G-V2 Git Panel
 
-- 新 `Widget_kind::git`；Panel 内自带六标签：Status / Branches / Remotes / History /
-  Stash / Worktrees；默认左侧、默认 Status；标签切换不并列。
+- 新 `Widget_kind::git`；Panel 内自带七标签：Status / Branches / Tags / Remotes /
+  History / Stash / Worktrees；默认左侧、默认 Status；标签切换不并列。
 - Status 子面板：Staged / Unstaged / Conflicts 分组；行 = XY 字母 + 路径；
   点击开 diff；右键（菜单来自 Lua `otter.git.menu`）Stage/Unstage/Discard/Open；
   顶部批量按钮 Stage All / Unstage All / Commit…（Lua 动作）。
-- Branches/Remotes/History/Stash/Worktrees：列表 + 底部动作条（动作全部走 Lua 命令）。
+- Branches/Tags/Remotes/History/Stash/Worktrees：列表 + 底部动作条（动作全部走 Lua 命令）。
   - Branches：点击看最新提交；双击 smart checkout；右键 Checkout / Merge / Rebase /
     Rename / Delete。
   - History：点击提交详情（文件列表 + diff）；右键 Checkout / Cherry-pick / Revert /
@@ -570,7 +570,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | K8 | `WorktreeManager` 列表/remove/lock/unlock；remove 永不 force。 |
 | K9 | Lua 桥：`status`/`run_async`/`run_shell_async`/`cancel`/typed writes，及 `on_git_repo`/`on_git_status`。 |
 | K10 | 交互式 `GIT_EDITOR` 桥（内核）；当前 `git_commit` 走 prompt + `-m`，编辑器桥未接入该流程。 |
-| V2a | Git Panel Widget：六标签骨架、Status 分组/行、顶部批量动作。 |
+| V2a | Git Panel Widget：标签骨架、Status 分组/行、顶部批量动作。 |
 | V2b-1 | Branches/Remotes 两页；refs 列表按事件序列刷新、内容门控 install_seq。 |
 | V2b-2 | History/Stash/Worktrees 列表：History 分页与提交详情、Stash 详情只读缓冲、失败/销毁代际守卫。 |
 | V2c-1 | 声明式右键菜单 `otter.git.menu[tab]`（`<mouse-right>`；未知命令跳过、九行截断限频）。 |
@@ -584,6 +584,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | L4 | `otter.git.custom_commands`（live 读取、畸形跳过、九条上限、confirm 卡）+ `<leader>g X` picker + `{{token}}` 替换。 |
 | L5 | 会话 undo/redo：最近 100 次 Otter 状态移动、soft/hard、外移拒绝、workspace 变更清栈。 |
 | L6 | `otter.git.config` 配置表、`on_git_operation`/`on_git_conflict` 发射、`otter.git.set_status_ttl`、类型文档与本收尾节。 |
+| EXT1 | Tags 页（Branches 之后，共七标签：Status / Branches / Tags / Remotes / History / Stash / Worktrees）与 tag/remote 写动作：Tags 懒加载与既有失效矩阵刷新、`request_tag_delete` 内核写入、四个 typed 绑定、prompt（Create tag… / Add remote…）与确认卡（Delete tag / Remove remote）、`otter.git.menu.tags` / `menu.remotes`、`on_git_operation` 发射。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -592,13 +593,17 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 没有逐项绑定，而是由通用异步 runner + 内建插件组合出来。
 
 - 读：`status()`、`panel_selection()`、`refresh_status()`、`read_only()`、
-  `would_overwrite(target, op, cb)`。
+  `would_overwrite(target, op, cb)`。`panel_selection()` 在 Tags 页返回
+  `{tab, name, oid}`，在 Remotes 页返回 `{tab, name}`。
 - 执行：`run_async(args, cb)`、`run_shell_async(line, cb)`、`cancel(id)`。
 - 面板：`panel_toggle()`、`diff(range, path, a, b)`、`edit_lock(on)`。
 - typed 写：`stash_push(message, cb)`、`stash_pop(index, cb)`、
   `stash_apply(index, cb)`、`stash_drop(index, cb)`、`worktree_remove(path, cb)`、
   `worktree_lock(path, cb)`、`worktree_unlock(path, cb)`、`reset(oid, mode, cb)`、
-  `save_all_dirty(cb)`。
+  `save_all_dirty(cb)`，以及 EXT1 的 `tag_create(name, cb)`、
+  `tag_delete(name, cb)`、`remote_add(name, url, cb)`、
+  `remote_remove(name, cb)`（名字/URL 由内核校验：空、以 `-` 开头或含控制字符
+  的值不 spawn git，回调收到 failed 结果）。
 - 配置（L6）：`otter.git.config = { smart = { stash_prefix }, commit = { template },
   status = { ttl_ms }, undo = { mode } }`；`otter.git.set_status_ttl(ms)`（整数
   100..60000，否则 false + 一条警告）。
@@ -608,12 +613,13 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `{op, target}` 与 `on_git_conflict` `{op, target, out}`（内建插件经
   `otter.hook.emit` 发射，替换插件即失去这两个钩子）。`op` 取值：
   `stage`/`unstage`/`commit`/`checkout`/`merge`/`stash_pop`/`stash_apply`/
-  `stash_drop`/`worktree_remove`/`worktree_lock`/`worktree_unlock`/`undo`/`redo`；
+  `stash_drop`/`worktree_remove`/`worktree_lock`/`worktree_unlock`/`undo`/`redo`/
+  `tag_create`/`tag_delete`/`remote_add`/`remote_remove`；
   冲突钩子的 `op` 只有 `merge`/`stash_pop`，`out` 是点名冲突的命令输出。
 
 ### 16.3 明确延后（不实现）
 
-- rebase / cherry-pick / revert；tag 与 remote add/remove；worktree
+- rebase / cherry-pick / revert；worktree
   add/move/prune（当前只有 remove/lock/unlock 与切换）。
 - 面板配置：position / collapse / tab_order（`otter.git.panel` 未落地）。
 - `diff.colors` 调色板配置；`status.untracked` 模式（固定 `-unormal`）。

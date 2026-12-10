@@ -4591,6 +4591,69 @@ TEST_CASE("write W7 invalid names, URLs and messages never start a process") {
   CHECK((*remotes.entries)[0].name == "good");
 }
 
+TEST_CASE("write W9 tag delete removes the tag and never takes an option") {
+  const auto root = make_commit_repo("otter_git_write_w9");
+  otter::git::Client client;
+
+  const Git_snapshot created =
+      settle_git(client.request_tag_create(root, "v1.0").slot);
+  REQUIRE_FALSE(created.failed);
+
+  const Git_snapshot deleted =
+      settle_git(client.request_tag_delete(root, "v1.0").slot);
+  CHECK_FALSE(deleted.failed);
+  CHECK(deleted.exit_code == 0);
+  const Tag_snapshot tags = settle_tags(client.request_tags(root).slot);
+  REQUIRE(tags.entries.has_value());
+  CHECK(tags.entries->empty());
+
+  // A tag that is not there is git's failure, never a silent success.
+  const Git_snapshot missing =
+      settle_git(client.request_tag_delete(root, "v1.0").slot);
+  CHECK(missing.failed);
+  CHECK_FALSE(missing.no_repo);
+  CHECK_FALSE(missing.cancelled);
+  CHECK(missing.exit_code != 0);
+  CHECK(missing.error.find("not found") != std::string::npos);
+
+  // Invalid names settle synchronously with id 0: no process starts, so a
+  // caller value can never become an option.
+  const auto rejected = [](const Git_snapshot &snapshot) {
+    CHECK(snapshot.failed);
+    CHECK_FALSE(snapshot.no_repo);
+    CHECK_FALSE(snapshot.cancelled);
+    CHECK(snapshot.exit_code == -1);
+    CHECK(snapshot.error == "invalid tag name");
+  };
+
+  const Git_request empty = client.request_tag_delete(root, "");
+  REQUIRE(empty.slot != nullptr);
+  CHECK(empty.id == 0);
+  rejected(settle_git(empty.slot));
+
+  const Git_request option = client.request_tag_delete(root, "-x");
+  REQUIRE(option.slot != nullptr);
+  CHECK(option.id == 0);
+  rejected(settle_git(option.slot));
+
+  const Git_request control =
+      client.request_tag_delete(root, std::string("bad\nname"));
+  REQUIRE(control.slot != nullptr);
+  CHECK(control.id == 0);
+  rejected(settle_git(control.slot));
+
+  const Git_request del_name =
+      client.request_tag_delete(root, std::string("bad\x7fname"));
+  REQUIRE(del_name.slot != nullptr);
+  CHECK(del_name.id == 0);
+  rejected(settle_git(del_name.slot));
+
+  // Nothing was created and nothing was deleted by the rejected calls.
+  const Tag_snapshot after = settle_tags(client.request_tags(root).slot);
+  REQUIRE(after.entries.has_value());
+  CHECK(after.entries->empty());
+}
+
 TEST_CASE("write W8 checkout outside a repository reports no_repo") {
   const auto dir = otter::test::fresh_temp_dir("otter_git_write_w8");
   std::filesystem::create_directories(dir);

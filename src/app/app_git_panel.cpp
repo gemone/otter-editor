@@ -1,12 +1,12 @@
 // The git panel (phase 18, V2a/V2b): the lazily created singleton, its
-// layout docking, the six-tab strip (Status/Branches/Remotes/History/Stash/
-// Worktrees) and each tab's material. The view is dumb presentation; this
-// module derives the Status rows from the State_cache snapshot on installs,
-// drains the typed Branches/Remotes/Stash/Worktree reads on the service tick,
-// drives History through Log_cache (pages plus commit details), and routes
-// row activation by tab (Status opens the diff split, Branches runs the
-// plugin's checkout, Remotes/Stash/Worktrees are read-only notices, History
-// opens a generated commit buffer).
+// layout docking, the seven-tab strip (Status/Branches/Tags/Remotes/History/
+// Stash/Worktrees) and each tab's material. The view is dumb presentation;
+// this module derives the Status rows from the State_cache snapshot on
+// installs, drains the typed Branches/Tags/Remotes/Stash/Worktree reads on
+// the service tick, drives History through Log_cache (pages plus commit
+// details), and routes row activation by tab (Status opens the diff split,
+// Branches runs the plugin's checkout, Tags/Remotes/Stash/Worktrees are
+// read-only notices, History opens a generated commit buffer).
 //
 // The panel is not part of the default startup layout: the first toggle
 // splits the editor leaf once (left docking) and every later show reuses that
@@ -43,10 +43,11 @@ namespace {
 
 constexpr std::size_t kStatusTab = 0;
 constexpr std::size_t kBranchesTab = 1;
-constexpr std::size_t kRemotesTab = 2;
-constexpr std::size_t kHistoryTab = 3;
-constexpr std::size_t kStashTab = 4;
-constexpr std::size_t kWorktreesTab = 5;
+constexpr std::size_t kTagsTab = 2;
+constexpr std::size_t kRemotesTab = 3;
+constexpr std::size_t kHistoryTab = 4;
+constexpr std::size_t kStashTab = 5;
+constexpr std::size_t kWorktreesTab = 6;
 
 // The porcelain letter for one changed-file state (the Commit_detail lines
 // read "<letter> <path>"). Local to the panel: the kernel's presentation
@@ -103,12 +104,30 @@ build_branch_rows(const std::vector<git::Branch_entry> &entries) {
   return rows;
 }
 
+// "<name> <short oid>": the parser already sorts by refname. The name is
+// the row identity (panel_selection) and the short oid is the tag object
+// for an annotated tag.
+std::vector<ui::Git_view::Row>
+build_tag_rows(const std::vector<git::Tag_entry> &entries) {
+  std::vector<ui::Git_view::Row> rows;
+  rows.reserve(entries.size());
+  for (const git::Tag_entry &tag : entries) {
+    ui::Git_view::Row row;
+    row.name = tag.name;
+    row.id = tag.short_oid;
+    row.text = tag.name + " " + tag.short_oid;
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
 std::vector<ui::Git_view::Row>
 build_remote_rows(const std::vector<git::Remote_entry> &entries) {
   std::vector<ui::Git_view::Row> rows;
   rows.reserve(entries.size());
   for (const git::Remote_entry &remote : entries) {
     ui::Git_view::Row row;
+    row.name = remote.name;
     row.text = remote.name + " " + remote.fetch_url;
     rows.push_back(std::move(row));
   }
@@ -264,11 +283,13 @@ bool App::git_panel_sync() {
     git_panel_generation_ = generation;
     git_panel_loads_.clear();
     git_panel_tabs_.branch_rows.clear();
+    git_panel_tabs_.tag_rows.clear();
     git_panel_tabs_.remote_rows.clear();
     git_panel_tabs_.history_rows.clear();
     git_panel_tabs_.stash_rows.clear();
     git_panel_tabs_.worktree_rows.clear();
     git_panel_tabs_.branches_loaded = false;
+    git_panel_tabs_.tags_loaded = false;
     git_panel_tabs_.remotes_loaded = false;
     git_panel_tabs_.stashes_loaded = false;
     git_panel_tabs_.worktrees_loaded = false;
@@ -302,6 +323,7 @@ bool App::git_panel_sync() {
   // refetches now (bounded by the event cadence, never a poll of its own); a
   // hidden panel pays nothing until the show path reloads it.
   git_panel_tabs_.branches_loaded = false;
+  git_panel_tabs_.tags_loaded = false;
   git_panel_tabs_.remotes_loaded = false;
   git_panel_tabs_.stashes_loaded = false;
   git_panel_tabs_.worktrees_loaded = false;
@@ -321,6 +343,9 @@ bool App::git_panel_sync() {
     switch (git_panel_tabs_.active) {
     case kBranchesTab:
       git_panel_refetch_branches();
+      break;
+    case kTagsTab:
+      git_panel_refetch_tags();
       break;
     case kRemotesTab:
       git_panel_refetch_remotes();
@@ -349,6 +374,15 @@ void App::git_panel_refetch_branches() {
       return;
     }
   static_cast<void>(git_panel_request_branches());
+}
+
+void App::git_panel_refetch_tags() {
+  for (Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::tags) {
+      load.again = true; // settle first: the in-flight result is stale
+      return;
+    }
+  static_cast<void>(git_panel_request_tags());
 }
 
 void App::git_panel_refetch_remotes() {
@@ -386,6 +420,7 @@ bool App::service_git_panel_loads() {
   bool changed = false;
   bool active_changed = false;
   bool reload_branches = false;
+  bool reload_tags = false;
   bool reload_remotes = false;
   bool reload_stashes = false;
   bool reload_worktrees = false;
@@ -442,6 +477,49 @@ bool App::service_git_panel_loads() {
       if (load.again) {
         git_panel_tabs_.branches_loaded = false;
         reload_branches = true;
+      }
+      break;
+    }
+    case Git_panel_load::Kind::tags: {
+      std::optional<std::vector<git::Tag_entry>> entries;
+      {
+        const auto &slot = std::get<std::shared_ptr<git::Tag_slot>>(load.slot);
+        std::lock_guard lock(slot->mutex);
+        done = slot->done;
+        cancelled = slot->cancelled;
+        failed = slot->failed;
+        error = slot->error;
+        if (done)
+          entries = slot->entries; // copy under the worker's lock
+      }
+      if (!done) {
+        ++it;
+        continue;
+      }
+      if (cancelled) {
+        // Nothing was produced; the read is simply gone.
+        it = git_panel_loads_.erase(it);
+        continue;
+      }
+      if (failed) {
+        // Keep the last good list: a timed-out read must not clear the tab.
+        // loaded stays false so the next activation retries; a latched
+        // install still earns its refetch.
+        note_git_panel_failure("git tags read failed", error);
+        if (load.again)
+          reload_tags = true;
+        it = git_panel_loads_.erase(it);
+        continue;
+      }
+      git_panel_tabs_.tag_rows.clear();
+      if (entries)
+        git_panel_tabs_.tag_rows = build_tag_rows(*entries);
+      git_panel_tabs_.tags_loaded = true;
+      if (git_panel_tabs_.active == kTagsTab)
+        active_changed = true;
+      if (load.again) {
+        git_panel_tabs_.tags_loaded = false;
+        reload_tags = true;
       }
       break;
     }
@@ -576,6 +654,8 @@ bool App::service_git_panel_loads() {
   if (visible) {
     if (reload_branches && git_panel_tabs_.active == kBranchesTab)
       static_cast<void>(git_panel_request_branches());
+    if (reload_tags && git_panel_tabs_.active == kTagsTab)
+      static_cast<void>(git_panel_request_tags());
     if (reload_remotes && git_panel_tabs_.active == kRemotesTab)
       static_cast<void>(git_panel_request_remotes());
     if (reload_stashes && git_panel_tabs_.active == kStashTab)
@@ -840,6 +920,15 @@ void App::git_panel_push_active_rows() {
                                      : "Loading branches…");
     git_panel_->set_rows(git_panel_tabs_.branch_rows);
     return;
+  case kTagsTab:
+    if (no_repo)
+      git_panel_->set_empty_text("No repository");
+    else
+      git_panel_->set_empty_text(git_panel_tabs_.tags_loaded
+                                     ? "No tags"
+                                     : "Loading tags…");
+    git_panel_->set_rows(git_panel_tabs_.tag_rows);
+    return;
   case kRemotesTab:
     if (no_repo)
       git_panel_->set_empty_text("No repository");
@@ -889,6 +978,10 @@ void App::git_panel_request_active_load() {
     if (!git_panel_tabs_.branches_loaded)
       static_cast<void>(git_panel_request_branches());
     return;
+  case kTagsTab:
+    if (!git_panel_tabs_.tags_loaded)
+      static_cast<void>(git_panel_request_tags());
+    return;
   case kRemotesTab:
     if (!git_panel_tabs_.remotes_loaded)
       static_cast<void>(git_panel_request_remotes());
@@ -932,6 +1025,25 @@ bool App::git_panel_request_branches() {
   load.slot = std::move(request.slot);
   git_panel_loads_.push_back(std::move(load));
   ++git_panel_branch_loads_;
+  return true;
+}
+
+bool App::git_panel_request_tags() {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  for (const Git_panel_load &load : git_panel_loads_)
+    if (load.kind == Git_panel_load::Kind::tags)
+      return true;
+  git::Tag_request request = git_client_->request_tags(*git_cache_->root());
+  if (request.slot == nullptr || request.id == 0)
+    return false;
+  Git_panel_load load;
+  load.kind = Git_panel_load::Kind::tags;
+  load.generation = git_cache_->generation();
+  load.slot = std::move(request.slot);
+  git_panel_loads_.push_back(std::move(load));
+  ++git_panel_tag_loads_;
   return true;
 }
 
@@ -1063,8 +1175,12 @@ void App::git_panel_activate(const ui::Git_view::Row &row) {
       status_notice_ = "Git checkout is unavailable";
     return;
   }
+  if (git_panel_tabs_.active == kTagsTab) {
+    status_notice_ = "Use the row menu for tag actions";
+    return;
+  }
   if (git_panel_tabs_.active == kRemotesTab) {
-    status_notice_ = "Remotes are read-only here";
+    status_notice_ = "Use the row menu for remote actions";
     return;
   }
   if (git_panel_tabs_.active == kHistoryTab) {

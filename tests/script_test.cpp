@@ -5108,6 +5108,105 @@ TEST_CASE("git bindings: typed worktree writes lock, unlock and remove") {
             "cannot remove the main worktree") != std::string::npos);
 }
 
+TEST_CASE("git bindings: typed tag and remote writes go through the kernel") {
+  const auto root = make_git_repo("otter_script_git_typed_refs");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    CREATE_ID = otter.git.tag_create("v1.0", function(r) CREATE = r end)
+    ADD_ID = otter.git.remote_add("origin", "https://example.com/r.git",
+                                  function(r) ADD = r end)
+  )lua");
+  CHECK(lua_integer(view, "CREATE_ID") > 0);
+  CHECK(lua_integer(view, "ADD_ID") > 0);
+  pump_service_until(app,
+                     [&] { return lua_type(view, "CREATE") == sol::type::table; });
+  pump_service_until(app,
+                     [&] { return lua_type(view, "ADD") == sol::type::table; });
+  CHECK(view["CREATE"]["code"].get<int>() == 0);
+  CHECK(view["ADD"]["code"].get<int>() == 0);
+
+  // The repository really carries the tag and the remote now.
+  const auto tags =
+      otter::git::run(root, {"tag", "--list"}, otter::git::k_status_timeout);
+  REQUIRE(tags.ok());
+  CHECK(tags.out == "v1.0\n");
+  const auto remotes =
+      otter::git::run(root, {"remote", "-v"}, otter::git::k_status_timeout);
+  REQUIRE(remotes.ok());
+  CHECK(remotes.out.find("origin") != std::string::npos);
+
+  view.safe_script(R"lua(
+    DELETE_ID = otter.git.tag_delete("v1.0", function(r) DELETE = r end)
+    REMOVE_ID = otter.git.remote_remove("origin", function(r) REMOVE = r end)
+  )lua");
+  CHECK(lua_integer(view, "DELETE_ID") > 0);
+  CHECK(lua_integer(view, "REMOVE_ID") > 0);
+  pump_service_until(app,
+                     [&] { return lua_type(view, "DELETE") == sol::type::table; });
+  pump_service_until(app,
+                     [&] { return lua_type(view, "REMOVE") == sol::type::table; });
+  CHECK(view["DELETE"]["code"].get<int>() == 0);
+  CHECK(view["REMOVE"]["code"].get<int>() == 0);
+
+  const auto tags_after =
+      otter::git::run(root, {"tag", "--list"}, otter::git::k_status_timeout);
+  REQUIRE(tags_after.ok());
+  CHECK(tags_after.out.empty());
+  const auto remotes_after =
+      otter::git::run(root, {"remote", "-v"}, otter::git::k_status_timeout);
+  REQUIRE(remotes_after.ok());
+  CHECK(remotes_after.out.empty());
+
+  // An invalid name or URL is refused by the kernel: the callback still
+  // runs, with a failure and git's message, and nothing changes.
+  view.safe_script(R"lua(
+    BAD_ID = otter.git.tag_create("-x", function(r) BAD = r end)
+    BAD_REMOTE_ID = otter.git.remote_add("origin", "-x",
+                                         function(r) BAD_REMOTE = r end)
+    NON_STRING_ID = otter.git.tag_delete(7, function(r) NON_STRING_RAN = true end)
+  )lua");
+  CHECK(lua_integer(view, "BAD_ID") > 0);
+  CHECK(lua_integer(view, "BAD_REMOTE_ID") > 0);
+  CHECK(lua_integer(view, "NON_STRING_ID") == 0);
+  pump_service_until(app,
+                     [&] { return lua_type(view, "BAD") == sol::type::table; });
+  pump_service_until(app, [&] {
+    return lua_type(view, "BAD_REMOTE") == sol::type::table;
+  });
+  CHECK(view["BAD"]["code"].get<int>() != 0);
+  CHECK(view["BAD"]["err"].get<std::string>() == "invalid tag name");
+  CHECK(view["BAD_REMOTE"]["code"].get<int>() != 0);
+  CHECK(view["BAD_REMOTE"]["err"].get<std::string>() == "invalid url");
+
+  // The misuse call never registered a callback, and no write happened.
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK(lua_type(view, "NON_STRING_RAN") == sol::type::nil);
+  const auto tags_bad =
+      otter::git::run(root, {"tag", "--list"}, otter::git::k_status_timeout);
+  REQUIRE(tags_bad.ok());
+  CHECK(tags_bad.out.empty());
+  const auto remotes_bad =
+      otter::git::run(root, {"remote", "-v"}, otter::git::k_status_timeout);
+  REQUIRE(remotes_bad.ok());
+  CHECK(remotes_bad.out.empty());
+}
+
 TEST_CASE("git seam: malformed requests return zero and drop the callback") {
   const auto root = make_git_repo("otter_script_git_bad");
   force_branch_main(root);
@@ -5944,6 +6043,36 @@ TEST_CASE("git seam: diff returns false without the kernel") {
   CHECK(app.tab_count() == 1);
 }
 
+namespace {
+
+// The tab strip commands are ordinary registry rows: driving them through
+// execute() is what a key press reaches after the panel layer resolves.
+void git_panel_step(otter::app::App &app, const char *name) {
+  auto *cmd = app.commands().find_by_name(name);
+  REQUIRE(cmd != nullptr);
+  REQUIRE(app.commands().execute(cmd->id).has_value());
+}
+
+// The active tab's strip label.
+std::string git_panel_tab_label(const otter::ui::Git_view *view) {
+  return view->tabs()[view->active_tab()];
+}
+
+// Forward-step the git panel until the named tab is active. The strip is
+// walked at most once: a name that is not in it fails the case.
+void git_panel_goto(otter::app::App &app, const otter::ui::Git_view *view,
+                    std::string_view name) {
+  const std::size_t count = view->tabs().size();
+  for (std::size_t step = 0; step < count; ++step) {
+    if (git_panel_tab_label(view) == name)
+      return;
+    git_panel_step(app, "git_panel_next_tab");
+  }
+  REQUIRE(git_panel_tab_label(view) == name);
+}
+
+} // namespace
+
 TEST_CASE("git actions: a read-only instance refuses every write") {
   const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
   const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
@@ -6009,10 +6138,8 @@ TEST_CASE("git actions: a read-only instance refuses every write") {
   REQUIRE(otter::git::run(root, {"stash", "push", "-m", "read-only"},
                           otter::git::k_local_timeout)
               .ok());
-  while (app.git_panel_active_tab() != 4) {
-    view.safe_script(
-        "assert(otter.command.execute('git_panel_next_tab') == true)");
-  }
+  // Tags joined the strip after Branches, so the tab is reached by name.
+  git_panel_goto(app, panel, "Stash");
   pump_service_until(app, [&] { return panel->rows().size() == 1; });
   const auto &before_history = app.notifications().history();
   const std::uint64_t before_id =
@@ -6101,14 +6228,6 @@ TEST_CASE("git actions: a failed commit surfaces git's stderr") {
 
 namespace {
 
-// The tab strip commands are ordinary registry rows: driving them through
-// execute() is what a key press reaches after the panel layer resolves.
-void git_panel_step(otter::app::App &app, const char *name) {
-  auto *cmd = app.commands().find_by_name(name);
-  REQUIRE(cmd != nullptr);
-  REQUIRE(app.commands().execute(cmd->id).has_value());
-}
-
 std::string trim_lines(std::string text) {
   while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
     text.pop_back();
@@ -6123,8 +6242,9 @@ std::string checked_out_branch(const std::filesystem::path &root) {
   return trim_lines(result.out);
 }
 
-bool branches_tab_rows(const otter::ui::Git_view *view, std::size_t count) {
-  return view->active_tab() == 1 && view->rows().size() == count;
+bool tab_rows(const otter::ui::Git_view *view, std::string_view tab,
+              std::size_t count) {
+  return git_panel_tab_label(view) == tab && view->rows().size() == count;
 }
 
 } // namespace
@@ -6140,6 +6260,13 @@ TEST_CASE("git bindings: panel_selection reports the active tab and name") {
   git_write(root / "a.txt", "feature change\n");
   commit_all(root, "feature");
   git_write(root / "a.txt", "dirty\n"); // one unstaged Status row
+  REQUIRE(otter::git::run(root, {"tag", "v1.0"}, otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root,
+                          {"remote", "add", "origin",
+                           "https://example.com/r.git"},
+                          otter::git::k_local_timeout)
+              .ok());
 
   const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
   const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
@@ -6171,20 +6298,33 @@ TEST_CASE("git bindings: panel_selection reports the active tab and name") {
   CHECK(view["SEL_STATUS"]["worktree"].get<std::string>() == "M");
 
   // Branches carry the tab and the bare name (no marker, no upstream).
-  git_panel_step(app, "git_panel_next_tab");
-  pump_service_until(app, [&] { return branches_tab_rows(panel, 2); });
+  git_panel_goto(app, panel, "Branches");
+  pump_service_until(app, [&] { return tab_rows(panel, "Branches", 2); });
   REQUIRE(panel->rows()[panel->selected()].text == "* feature");
   view.safe_script("SEL_BRANCH = otter.git.panel_selection()");
   REQUIRE(lua_type(view, "SEL_BRANCH") == sol::type::table);
   CHECK(view["SEL_BRANCH"]["tab"].get<std::string>() == "branches");
   CHECK(view["SEL_BRANCH"]["name"].get<std::string>() == "feature");
 
-  // Remotes have no selection concept: nil even when the tab has rows.
-  git_panel_step(app, "git_panel_next_tab");
-  REQUIRE(panel->active_tab() == 2);
-  pump_service_until(app, [&] { return panel->rows().empty(); });
+  // Tags carry the tab, the name and the short oid the tag points at.
+  git_panel_goto(app, panel, "Tags");
+  pump_service_until(app, [&] { return tab_rows(panel, "Tags", 1); });
+  view.safe_script("SEL_TAG = otter.git.panel_selection()");
+  REQUIRE(lua_type(view, "SEL_TAG") == sol::type::table);
+  CHECK(view["SEL_TAG"]["tab"].get<std::string>() == "tags");
+  CHECK(view["SEL_TAG"]["name"].get<std::string>() == "v1.0");
+  const std::string tag_oid = view["SEL_TAG"]["oid"].get<std::string>();
+  CHECK_FALSE(tag_oid.empty());
+  // A lightweight tag names its commit, so the short oid prefixes HEAD.
+  CHECK(git_head_oid(root).rfind(tag_oid, 0) == 0);
+
+  // Remotes carry the tab and the bare name.
+  git_panel_goto(app, panel, "Remotes");
+  pump_service_until(app, [&] { return tab_rows(panel, "Remotes", 1); });
   view.safe_script("SEL_REMOTE = otter.git.panel_selection()");
-  CHECK(lua_type(view, "SEL_REMOTE") == sol::type::nil);
+  REQUIRE(lua_type(view, "SEL_REMOTE") == sol::type::table);
+  CHECK(view["SEL_REMOTE"]["tab"].get<std::string>() == "remotes");
+  CHECK(view["SEL_REMOTE"]["name"].get<std::string>() == "origin");
 }
 
 TEST_CASE("git bindings: panel_selection reports history, stash and worktree "
@@ -6218,10 +6358,8 @@ TEST_CASE("git bindings: panel_selection reports history, stash and worktree "
   REQUIRE(panel != nullptr);
 
   // History: {tab, oid, subject}.
-  git_panel_step(app, "git_panel_next_tab");
-  git_panel_step(app, "git_panel_next_tab");
-  git_panel_step(app, "git_panel_next_tab");
-  REQUIRE(panel->active_tab() == 3);
+  git_panel_goto(app, panel, "History");
+  REQUIRE(git_panel_tab_label(panel) == "History");
   pump_service_until(app, [&] { return panel->rows().size() == 1; });
   view.safe_script("SEL_HISTORY = otter.git.panel_selection()");
   REQUIRE(lua_type(view, "SEL_HISTORY") == sol::type::table);
@@ -6230,8 +6368,8 @@ TEST_CASE("git bindings: panel_selection reports history, stash and worktree "
   CHECK(view["SEL_HISTORY"]["subject"].get<std::string>() == "base");
 
   // Stash: {tab, ref, message}; %gs prefixes "On main: ".
-  git_panel_step(app, "git_panel_next_tab");
-  REQUIRE(panel->active_tab() == 4);
+  git_panel_goto(app, panel, "Stash");
+  REQUIRE(git_panel_tab_label(panel) == "Stash");
   pump_service_until(app, [&] { return panel->rows().size() == 1; });
   view.safe_script("SEL_STASH = otter.git.panel_selection()");
   REQUIRE(lua_type(view, "SEL_STASH") == sol::type::table);
@@ -6241,8 +6379,8 @@ TEST_CASE("git bindings: panel_selection reports history, stash and worktree "
         std::string::npos);
 
   // Worktrees: {tab, path, branch, current, dirty, locked}.
-  git_panel_step(app, "git_panel_next_tab");
-  REQUIRE(panel->active_tab() == 5);
+  git_panel_goto(app, panel, "Worktrees");
+  REQUIRE(git_panel_tab_label(panel) == "Worktrees");
   pump_service_until(app, [&] { return panel->rows().size() == 1; });
   view.safe_script("SEL_WT = otter.git.panel_selection()");
   REQUIRE(lua_type(view, "SEL_WT") == sol::type::table);
@@ -6577,7 +6715,7 @@ TEST_CASE("git menu: max_rows truncates and reports it") {
   CHECK(build.truncated);
 }
 
-TEST_CASE("git menu: the built-in plugin fills the five tab tables") {
+TEST_CASE("git menu: the built-in plugin fills every tab table") {
   const auto root = make_git_repo("otter_v2c1_menu_plugin");
   force_branch_main(root);
   git_write(root / "a.txt", "one\n");
@@ -6620,9 +6758,12 @@ TEST_CASE("git menu: the built-in plugin fills the five tab tables") {
                                  "git_panel_open"});
   CHECK(names("branches") ==
         std::vector<std::string>{"git_checkout_branch", "git_merge_branch"});
+  CHECK(names("tags") ==
+        std::vector<std::string>{"git_tag_create", "git_tag_delete"});
+  CHECK(names("remotes") ==
+        std::vector<std::string>{"git_remote_add", "git_remote_remove"});
   CHECK(names("history") ==
         std::vector<std::string>{"git_panel_open", "git_copy_hash"});
-  CHECK(names("remotes").empty());
   CHECK(names("stash") ==
         std::vector<std::string>{"git_panel_open", "git_stash_pop",
                                  "git_stash_apply", "git_stash_drop"});
@@ -7008,8 +7149,7 @@ TEST_CASE("git custom commands: tokens follow the History and Branches "
   sol::state_view view(app.script()->lua_state()->raw());
 
   // History: selecting the OLDER row makes {{commit}} that oid, not HEAD.
-  while (panel->active_tab() != 3)
-    next_tab();
+  git_panel_goto(app, panel, "History");
   pump_service_until(app, [&] { return panel->rows().size() == 2; });
   REQUIRE(panel->rows()[1].id == first_oid);
   REQUIRE(panel->select_row(1));
@@ -7225,6 +7365,243 @@ void execute_command(otter::app::App &app, const char *name) {
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// G18-EXT1: the tag and remote plugin commands
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git actions: tag and remote commands write and emit the hook") {
+  const auto root = make_git_repo("otter_ext1_commands");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  // Create tag… asks for the name, then writes through the typed binding.
+  view.safe_script("ANSWERS = { 'v1.0' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_tag_create");
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "tag_create"; });
+  CHECK(view["TARGET"].get<std::string>() == "v1.0");
+  CHECK(git_text(root, {"tag", "--list"}) == "v1.0");
+
+  // Delete tag confirms on the selected Tags row and names the tag.
+  REQUIRE(fx.app.git_panel_toggle());
+  otter::ui::Git_view *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Tags");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 1; });
+  execute_command(fx.app, "git_tag_delete");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title().find("v1.0") != std::string::npos);
+  fx.app.popup_run_action(0);
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "tag_delete"; });
+  CHECK(view["TARGET"].get<std::string>() == "v1.0");
+  CHECK(git_text(root, {"tag", "--list"}).empty());
+
+  // Add remote… asks for the name, then the URL.
+  view.safe_script("OP = ''; ANSWERS = { 'origin', "
+                   "'https://example.com/r.git' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_remote_add");
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "remote_add"; });
+  CHECK(view["TARGET"].get<std::string>() == "origin");
+  CHECK(git_text(root, {"remote"}) == "origin");
+
+  // Remove remote confirms on the selected Remotes row.
+  git_panel_goto(fx.app, panel, "Remotes");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 1; });
+  execute_command(fx.app, "git_remote_remove");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  fx.app.popup_run_action(0);
+  pump_service_until(
+      fx.app,
+      [&] { return view["OP"].get<std::string>() == "remote_remove"; });
+  CHECK(view["TARGET"].get<std::string>() == "origin");
+  CHECK(git_text(root, {"remote"}).empty());
+
+  // With no tag row selected the delete refuses instead of guessing a ref.
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_tag_delete");
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(view["OP"].get<std::string>().empty());
+}
+
+TEST_CASE("git actions: a read-only instance refuses the tag and remote writes") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  // The workspace writer lock only runs with persistence on.
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+
+  const auto root = make_git_repo("otter_ext1_read_only");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"tag", "v1.0"}, otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root,
+                          {"remote", "add", "origin",
+                           "https://example.com/r.git"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  // Another instance's writer lock, at the exact path the App derives.
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app, [&] {
+    return app.git_cache()->get().has_value();
+  });
+
+  const std::string tags_before = git_text(root, {"tag", "--list"});
+  const std::string remotes_before = git_text(root, {"remote"});
+  REQUIRE(tags_before == "v1.0");
+  REQUIRE(remotes_before == "origin");
+
+  // Every write refuses before its prompt or its card, and the repository
+  // keeps both lists. The handlers run synchronously, so no wait is needed;
+  // the identical-text dedup would otherwise keep a stale entry front-most.
+  const char *const names[] = {"git_tag_create", "git_tag_delete",
+                               "git_remote_add", "git_remote_remove"};
+  for (const char *name : names) {
+    const auto &before = app.notifications().history();
+    const std::uint64_t before_id = before.empty() ? 0 : before.front().id;
+    const std::size_t before_count = before.empty() ? 0 : before.front().count;
+    execute_command(app, name);
+    CHECK(app.popup_count() == 0);
+    CHECK(app.states().active_name() != "prompt");
+    const auto &history = app.notifications().history();
+    REQUIRE(!history.empty());
+    CHECK(history.front().text == "Read-only instance");
+    const bool refreshed = history.front().id != before_id ||
+                           history.front().count > before_count;
+    CHECK(refreshed);
+  }
+  CHECK(git_text(root, {"tag", "--list"}) == tags_before);
+  CHECK(git_text(root, {"remote"}) == remotes_before);
+}
+
+TEST_CASE("git actions: a rejected tag create reports the failure and emits "
+          "no hook") {
+  const auto root = make_git_repo("otter_ext1_tag_rejected");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+    otter.prompt.ask = function(_, cb) cb("-x") end
+  )lua");
+
+  // "-x" clears the plugin's empty-name check and dies in the kernel's name
+  // validation: the write never runs and the failure surfaces as a notice.
+  execute_command(fx.app, "git_tag_create");
+  pump_service_until(fx.app, [&] {
+    const bool fallback = notice_contains(fx.app, "git tag failed");
+    const bool kernel = notice_contains(fx.app, "invalid tag name");
+    return fallback || kernel;
+  });
+  CHECK(view["OP"].get<std::string>().empty());
+  const std::string tags = git_text(root, {"tag", "--list"});
+  CHECK(tags.find("-x") == std::string::npos);
+  CHECK(tags.empty());
+}
+
+TEST_CASE("git actions: the remote add prompt cancels cleanly and adds on "
+          "submit") {
+  const auto root = make_git_repo("otter_ext1_remote_prompt");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  // A backend for pump_frame_for_test (the prompt/Enter delivery path draws).
+  otter::sdl::push_quit();
+  REQUIRE(fx.app.run() == 0);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+  )lua");
+
+  // Escape on the name prompt: no remote, no hook, the prompt is left.
+  execute_command(fx.app, "git_remote_add");
+  CHECK(fx.app.states().active_name() == "prompt");
+  CHECK(fx.app.prompt_title() == "Remote name");
+  otter::sdl::push_key(otter::sdl::Key::escape);
+  fx.app.pump_frame_for_test();
+  CHECK(fx.app.states().active_name() != "prompt");
+  CHECK(git_text(root, {"remote"}).empty());
+  CHECK(view["OP"].get<std::string>().empty());
+
+  // Escape on the URL prompt: the second stage leaves no half-built remote.
+  execute_command(fx.app, "git_remote_add");
+  REQUIRE(fx.app.states().active_name() == "prompt");
+  REQUIRE(fx.app.prompt_title() == "Remote name");
+  otter::sdl::push_text_input("origin");
+  otter::sdl::push_key(otter::sdl::Key::enter);
+  fx.app.pump_frame_for_test();
+  CHECK(fx.app.prompt_title() == "Remote URL");
+  otter::sdl::push_key(otter::sdl::Key::escape);
+  fx.app.pump_frame_for_test();
+  CHECK(fx.app.states().active_name() != "prompt");
+  CHECK(git_text(root, {"remote"}).empty());
+  CHECK(view["OP"].get<std::string>().empty());
+
+  // The real two-stage submit adds the remote and emits the hook.
+  execute_command(fx.app, "git_remote_add");
+  REQUIRE(fx.app.states().active_name() == "prompt");
+  REQUIRE(fx.app.prompt_title() == "Remote name");
+  otter::sdl::push_text_input("origin");
+  otter::sdl::push_key(otter::sdl::Key::enter);
+  fx.app.pump_frame_for_test();
+  REQUIRE(fx.app.prompt_title() == "Remote URL");
+  otter::sdl::push_text_input("https://example.com/r.git");
+  otter::sdl::push_key(otter::sdl::Key::enter);
+  fx.app.pump_frame_for_test();
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "remote_add"; });
+  CHECK(git_text(root, {"remote"}) == "origin");
+}
 
 TEST_CASE("git smart: a clean merge merges the selected branch") {
   const auto root = make_git_repo("otter_l3_merge_clean");
@@ -8155,8 +8532,7 @@ TEST_CASE("git hooks: a conflicting stash pop emits on_git_conflict") {
   REQUIRE(fx.app.git_panel_toggle());
   auto *panel = fx.app.git_panel_view();
   REQUIRE(panel != nullptr);
-  while (fx.app.git_panel_active_tab() != 4)
-    git_panel_step(fx.app, "git_panel_next_tab");
+  git_panel_goto(fx.app, panel, "Stash");
   pump_service_until(fx.app, [&] { return !panel->rows().empty(); });
   std::size_t stash_row = panel->rows().size();
   for (std::size_t i = 0; i < panel->rows().size(); ++i)

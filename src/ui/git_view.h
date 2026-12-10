@@ -5,8 +5,8 @@
 // arithmetic (ui/list_view.h).
 //
 // V2a shipped the Status material; V2b appended the Branches/Remotes/History/
-// Stash/Worktrees tabs. The strip is data, so a later slice only changes the
-// names the App pushes.
+// Stash/Worktrees tabs and G18-EXT1 the Tags tab. The strip is data, so a
+// later slice only changes the names the App pushes.
 
 #pragma once
 
@@ -32,12 +32,14 @@ public:
     std::string text; // "XY path" (plus " <- orig" for a rename/copy)
     std::string path; // the file row's path; empty on headers
     // The ref-list identity: a branch's short name (no marker or upstream
-    // suffix) on the Branches tab; empty on status and remotes rows.
+    // suffix) on the Branches tab, a tag's or a remote's name on theirs;
+    // empty on status rows.
     std::string name;
     // The stable identity the history/stash/worktrees tabs carry when they
     // have no path or name: the commit oid (History), the stash ref (Stash)
-    // or the worktree path string (Worktrees). Selection preservation keys
-    // path, else name, else id, else text.
+    // or the worktree path string (Worktrees); a tag row carries its short
+    // oid beside its name. Selection preservation keys path, else name, else
+    // id, else text.
     std::string id;
     // Structured payload for panel_selection (the data tabs): the History
     // commit subject, the Stash %gs message, and the Worktrees branch plus

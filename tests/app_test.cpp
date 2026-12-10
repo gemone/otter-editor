@@ -10673,6 +10673,28 @@ TEST_CASE("git: a non-repository workspace installs nothing and never polls") {
   CHECK(app.git_cache()->submissions() == 0);
 }
 
+TEST_CASE("git: worktree add and prune refuse without a bound root") {
+  REQUIRE(g_dummy_env);
+  const std::filesystem::path dir =
+      otter::test::fresh_temp_dir("otter_app_git_wt_unbound");
+  std::filesystem::create_directories(dir);
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", dir.string().c_str());
+
+  App app;
+  REQUIRE(app.git_client() != nullptr);
+  pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+  REQUIRE_FALSE(app.git_cache()->root().has_value());
+
+  // Refused before any request: false, and no target directory appears.
+  const std::filesystem::path target = dir / "linked";
+  CHECK_FALSE(app.git_worktree_add(9101, target, "topic"));
+  CHECK_FALSE(app.git_worktree_prune(9102));
+  for (int i = 0; i < 10; ++i)
+    app.service_frame_for_test();
+  CHECK_FALSE(std::filesystem::exists(target));
+}
+
 TEST_CASE("git: a .git index event marks the snapshot dirty") {
   REQUIRE(g_dummy_env);
   const auto root = make_git_repo("otter_app_git_event");
@@ -13473,7 +13495,7 @@ TEST_CASE("git menu: every tab builds its own card") {
   app.pump_frame_for_test();
   REQUIRE(app.popup_count() == 0);
 
-  // Worktrees: Remove / Lock / Unlock, titled by the worktree path.
+  // Worktrees: Add / Remove / Lock / Unlock / Prune, titled by the path.
   const std::filesystem::path sibling =
       otter::test::fresh_temp_dir("otter_app_git_menu_tabs_wt");
   REQUIRE(otter::git::run(repo.root, {"worktree", "add", sibling.string()},
@@ -13490,7 +13512,7 @@ TEST_CASE("git menu: every tab builds its own card") {
   const std::string wait_title = view->rows()[sibling_index].id;
   right_press_git_row(app, *view, sibling_index);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 3);
+  CHECK(app.popup_action_count() == 5);
   CHECK(app.popup_front_title() == wait_title);
 }
 
@@ -13828,19 +13850,19 @@ TEST_CASE("git menu: worktree Lock, Unlock and Remove act on the row") {
 
   right_press_git_row(app, *view, sibling_index());
   REQUIRE(app.popup_count() == 1);
-  app.popup_run_action(1); // Lock
+  app.popup_run_action(2); // Lock
   pump_service_until(app, [&] { return sibling_locked(); });
 
   right_press_git_row(app, *view, sibling_index());
   REQUIRE(app.popup_count() == 1);
-  app.popup_run_action(2); // Unlock
+  app.popup_run_action(3); // Unlock
   pump_service_until(app, [&] {
     return sibling_index() < view->rows().size() && !sibling_locked();
   });
 
   right_press_git_row(app, *view, sibling_index());
   REQUIRE(app.popup_count() == 1);
-  app.popup_run_action(0); // Remove
+  app.popup_run_action(1); // Remove
   REQUIRE(app.popup_count() == 1);
   CHECK(app.popup_front_title() == "Remove worktree " + path_text + "?");
   CHECK(app.popup_action_count() == 2);
@@ -13882,7 +13904,7 @@ TEST_CASE("git menu: the current worktree is refused") {
 
   right_press_git_row(app, *view, current_index);
   REQUIRE(app.popup_count() == 1);
-  app.popup_run_action(0); // Remove
+  app.popup_run_action(1); // Remove
   pump_service_until(app, [&] {
     const auto &history = app.notifications().history();
     return !history.empty() &&

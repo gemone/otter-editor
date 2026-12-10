@@ -4718,6 +4718,17 @@ void force_branch_main(const std::filesystem::path &root) {
               .ok());
 }
 
+// Compare two spellings of the same filesystem path. The plugin builds its
+// prefilled default with `/`, while an expectation assembled through
+// `path::operator/` may carry `\` on Windows; generic_string folds the
+// separators, and the trailing separator is stripped so both sides agree.
+std::string generic_path_string(const std::filesystem::path &path) {
+  std::string out = path.generic_string();
+  while (out.size() > 1 && out.back() == '/')
+    out.pop_back();
+  return out;
+}
+
 void git_write(const std::filesystem::path &path, std::string_view body) {
   std::filesystem::create_directories(path.parent_path());
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -6768,8 +6779,9 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
         std::vector<std::string>{"git_panel_open", "git_stash_pop",
                                  "git_stash_apply", "git_stash_drop"});
   CHECK(names("worktrees") ==
-        std::vector<std::string>{"git_worktree_remove", "git_worktree_lock",
-                                 "git_worktree_unlock"});
+        std::vector<std::string>{"git_worktree_add", "git_worktree_remove",
+                                 "git_worktree_lock", "git_worktree_unlock",
+                                 "git_worktree_prune"});
 }
 
 TEST_CASE("git menu: without the plugin the tables stay empty") {
@@ -7497,8 +7509,12 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
   // Every write refuses before its prompt or its card, and the repository
   // keeps both lists. The handlers run synchronously, so no wait is needed;
   // the identical-text dedup would otherwise keep a stale entry front-most.
+  // The first five refusals share one notification burst window. The sixth
+  // (prune) needs a fresh one; roll the window with the public test seam
+  // rather than sleeping so its refusal is observed on its own.
   const char *const names[] = {"git_tag_create", "git_tag_delete",
-                               "git_remote_add", "git_remote_remove"};
+                               "git_remote_add", "git_remote_remove",
+                               "git_worktree_add"};
   for (const char *name : names) {
     const auto &before = app.notifications().history();
     const std::uint64_t before_id = before.empty() ? 0 : before.front().id;
@@ -7513,6 +7529,19 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
                            history.front().count > before_count;
     CHECK(refreshed);
   }
+
+  // Prune is the sixth refusal. After the window rolls its post is no longer
+  // collapsed, so the notice text stays deterministic.
+  app.notifications().tick(otter::app::Notifications::Clock::now() +
+                               std::chrono::seconds(2),
+                           false);
+  execute_command(app, "git_worktree_prune");
+  CHECK(app.popup_count() == 0);
+  CHECK(app.states().active_name() != "prompt");
+  const auto &prune_history = app.notifications().history();
+  REQUIRE(!prune_history.empty());
+  CHECK(prune_history.front().text == "Read-only instance");
+
   CHECK(git_text(root, {"tag", "--list"}) == tags_before);
   CHECK(git_text(root, {"remote"}) == remotes_before);
 }
@@ -7601,6 +7630,440 @@ TEST_CASE("git actions: the remote add prompt cancels cleanly and adds on "
   pump_service_until(
       fx.app, [&] { return view["OP"].get<std::string>() == "remote_add"; });
   CHECK(git_text(root, {"remote"}) == "origin");
+}
+
+TEST_CASE("git actions: worktree add resolves a relative path beside the repo") {
+  const auto root = make_git_repo("otter_ext3_wt_add_rel");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET, INITIAL = "", "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb, opts)
+      if opts ~= nil and opts.initial ~= nil then INITIAL = opts.initial end
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  const std::string leaf = "otter_ext3_add_rel_leaf";
+  const auto target = root.parent_path() / leaf;
+  std::error_code ec;
+  std::filesystem::remove_all(target, ec);
+  view["LEAF"] = leaf;
+  // Path relative, then an empty branch (detached at HEAD).
+  view.safe_script("ANSWERS = { LEAF, '' }; ANSWER_INDEX = 0");
+
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  CHECK(view["TARGET"].get<std::string>() == leaf);
+  const std::filesystem::path default_leaf =
+      root.parent_path() / (root.filename().string() + "-worktrees") /
+      root.filename().string();
+  CHECK(generic_path_string(
+            std::filesystem::path(view["INITIAL"].get<std::string>())) ==
+        generic_path_string(default_leaf));
+  CHECK(std::filesystem::exists(target / ".git"));
+  CHECK(std::filesystem::exists(target / "a.txt"));
+  CHECK(git_text(root, {"worktree", "list", "--porcelain"})
+            .find(leaf) != std::string::npos);
+
+  // The panel's Worktrees tab lists the main worktree and the new one.
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+}
+
+TEST_CASE("git actions: accepting the default worktree prefill creates the "
+          "leaf and a sibling leaf follows") {
+  const auto root = make_git_repo("otter_ext3_wt_add_default");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, INITIAL = "", ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+    ANSWER_INDEX, ACCEPT_DEFAULT, NEXT_PATH = 0, true, ""
+    otter.prompt.ask = function(_, cb, opts)
+      if opts ~= nil and opts.initial ~= nil then INITIAL = opts.initial end
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      if ANSWER_INDEX == 1 then
+        cb(ACCEPT_DEFAULT and INITIAL or NEXT_PATH)
+      else
+        cb("") -- empty branch: detached at HEAD
+      end
+    end
+  )lua");
+
+  const std::filesystem::path container =
+      root.parent_path() / (root.filename().string() + "-worktrees");
+  const std::filesystem::path default_leaf = container / root.filename();
+  std::error_code ec;
+  std::filesystem::remove_all(container, ec);
+
+  // Enter on the prefilled leaf: the worktree lands there, and the container
+  // itself stays a plain directory rather than becoming a checkout.
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  CHECK(std::filesystem::exists(default_leaf / ".git"));
+  CHECK_FALSE(std::filesystem::exists(container / ".git"));
+
+  // A second leaf under the same container is accepted: the pre-flight only
+  // refuses a path inside an existing worktree, never a sibling.
+  const std::filesystem::path second = container / "second-leaf";
+  view["SECOND"] = second.generic_string();
+  view.safe_script("OP = ''; ACCEPT_DEFAULT = false; NEXT_PATH = SECOND; "
+                   "ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  CHECK(std::filesystem::exists(second / ".git"));
+}
+
+TEST_CASE("git actions: worktree add creates a new branch and refuses a "
+          "duplicate") {
+  const auto root = make_git_repo("otter_ext3_wt_add_branch");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+
+  const auto first = root.parent_path() / "otter_ext3_branch_first";
+  const auto second = root.parent_path() / "otter_ext3_branch_second";
+  std::error_code ec;
+  std::filesystem::remove_all(first, ec);
+  std::filesystem::remove_all(second, ec);
+  view["FIRST"] = first.string();
+  view["SECOND"] = second.string();
+
+  view.safe_script(R"lua(
+    ADD_ID = otter.git.worktree_add(FIRST, "ext3-topic", function(r) ADD = r end)
+  )lua");
+  CHECK(lua_integer(view, "ADD_ID") > 0);
+  pump_service_until(
+      fx.app, [&] { return lua_type(view, "ADD") == sol::type::table; });
+  CHECK(view["ADD"]["code"].get<int>() == 0);
+  CHECK(std::filesystem::exists(first / ".git"));
+  CHECK(git_text(root, {"branch", "--list", "ext3-topic"})
+            .find("ext3-topic") != std::string::npos);
+
+  view.safe_script(R"lua(
+    DUP_ID = otter.git.worktree_add(SECOND, "ext3-topic", function(r) DUP = r end)
+  )lua");
+  CHECK(lua_integer(view, "DUP_ID") > 0); // accepted; the pre-flight refuses
+  pump_service_until(
+      fx.app, [&] { return lua_type(view, "DUP") == sol::type::table; });
+  CHECK(view["DUP"]["code"].get<int>() != 0);
+  CHECK(view["DUP"]["err"].get<std::string>().find("already checked out") !=
+        std::string::npos);
+  CHECK_FALSE(std::filesystem::exists(second));
+}
+
+TEST_CASE("git actions: worktree add rejects an empty path and a non-string "
+          "branch") {
+  const auto root = make_git_repo("otter_ext3_wt_add_bad");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    EMPTY_ID = otter.git.worktree_add("", "", function(r) EMPTY = r end)
+    NIL_ID = otter.git.worktree_add(nil, "", function(r) NILP = r end)
+    NUM_ID = otter.git.worktree_add(42, "", function(r) NUM = r end)
+  )lua");
+  CHECK(lua_integer(view, "EMPTY_ID") == 0);
+  CHECK(lua_integer(view, "NIL_ID") == 0);
+  CHECK(lua_integer(view, "NUM_ID") == 0);
+
+  const auto target = root.parent_path() / "otter_ext3_bad_branch";
+  std::error_code ec;
+  std::filesystem::remove_all(target, ec);
+  view["TARGET"] = target.string();
+  view.safe_script(R"lua(
+    BADBRANCH_ID = otter.git.worktree_add(TARGET, 42, function(r) BB = r end)
+  )lua");
+  CHECK(lua_integer(view, "BADBRANCH_ID") == 0);
+
+  // Every misuse answered 0 without registering a callback.
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(lua_type(view, "EMPTY") == sol::type::nil);
+  CHECK(lua_type(view, "NILP") == sol::type::nil);
+  CHECK(lua_type(view, "NUM") == sol::type::nil);
+  CHECK(lua_type(view, "BB") == sol::type::nil);
+  CHECK_FALSE(std::filesystem::exists(target));
+}
+
+TEST_CASE("git actions: worktree add with an empty branch is detached") {
+  const auto root = make_git_repo("otter_ext3_wt_detached");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+
+  const auto explicit_nil = root.parent_path() / "otter_ext3_detached_nil";
+  const auto omitted = root.parent_path() / "otter_ext3_detached_omit";
+  std::error_code ec;
+  std::filesystem::remove_all(explicit_nil, ec);
+  std::filesystem::remove_all(omitted, ec);
+  view["NIL_TARGET"] = explicit_nil.string();
+  view["OMIT_TARGET"] = omitted.string();
+
+  // nil branch and the two-argument (branch omitted) spelling both detach.
+  view.safe_script(R"lua(
+    NIL_ID = otter.git.worktree_add(NIL_TARGET, nil, function(r) NILB = r end)
+  )lua");
+  pump_service_until(
+      fx.app, [&] { return lua_type(view, "NILB") == sol::type::table; });
+  CHECK(view["NILB"]["code"].get<int>() == 0);
+  CHECK(std::filesystem::exists(explicit_nil / ".git"));
+  CHECK(git_text(explicit_nil, {"rev-parse", "--abbrev-ref", "HEAD"}) ==
+        "HEAD");
+
+  view.safe_script(R"lua(
+    OMIT_ID = otter.git.worktree_add(OMIT_TARGET, function(r) OMIT = r end)
+  )lua");
+  pump_service_until(
+      fx.app, [&] { return lua_type(view, "OMIT") == sol::type::table; });
+  CHECK(view["OMIT"]["code"].get<int>() == 0);
+  CHECK(std::filesystem::exists(omitted / ".git"));
+  CHECK(git_text(omitted, {"rev-parse", "--abbrev-ref", "HEAD"}) == "HEAD");
+}
+
+TEST_CASE("git actions: prune drops a stale record and emits the hook") {
+  const auto root = make_git_repo("otter_ext3_wt_prune");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  const auto linked = root.parent_path() / "otter_ext3_prune_linked";
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  // Deleting the checkout leaves an admin record with a missing directory.
+  std::filesystem::remove_all(linked, ec);
+  CHECK_FALSE(std::filesystem::exists(linked));
+
+  execute_command(fx.app, "git_worktree_prune");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title() == "Prune stale worktree records?");
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_prune";
+  });
+  CHECK(view["TARGET"].get<std::string>().empty());
+  CHECK(notice_contains(fx.app, "Prune complete"));
+
+  // The stale record is gone; only the main worktree remains.
+  const std::string listed =
+      git_text(root, {"worktree", "list", "--porcelain"});
+  CHECK(listed.find("otter_ext3_prune_linked") == std::string::npos);
+  std::size_t records = 0;
+  for (std::size_t at = listed.find("worktree "); at != std::string::npos;
+       at = listed.find("worktree ", at + 1))
+    ++records;
+  CHECK(records == 1);
+}
+
+TEST_CASE("git actions: a failed worktree add emits no operation hook") {
+  const auto root = make_git_repo("otter_ext3_wt_add_fail");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  // The branch already exists, so `worktree add -b <name>` fails in git
+  // rather than in the pre-flight.
+  REQUIRE(otter::git::run(root, {"branch", "ext3-taken"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, HOOKS = "", 0
+    otter.hook.add("on_git_operation", function(v)
+      HOOKS = HOOKS + 1
+      OP = v.op or ""
+    end)
+  )lua");
+
+  const auto target = root.parent_path() / "otter_ext3_fail_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(target, ec);
+  view["TARGET"] = target.generic_string();
+
+  view.safe_script(R"lua(
+    FAIL_ID = otter.git.worktree_add(TARGET, "ext3-taken",
+                                     function(r) FAILED = r end)
+  )lua");
+  CHECK(lua_integer(view, "FAIL_ID") > 0);
+  pump_service_until(fx.app, [&] {
+    return lua_type(view, "FAILED") == sol::type::table;
+  });
+  CHECK(view["FAILED"]["code"].get<int>() != 0);
+  CHECK(view["HOOKS"].get<int>() == 0);
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK_FALSE(std::filesystem::exists(target));
+}
+
+TEST_CASE("git actions: cancelling worktree prune leaves the records and "
+          "emits no hook") {
+  const auto root = make_git_repo("otter_ext3_wt_prune_cancel");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+  )lua");
+
+  const auto linked = root.parent_path() / "otter_ext3_prune_cancel_linked";
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  // Deleting the checkout leaves the admin record for prune to find.
+  std::filesystem::remove_all(linked, ec);
+  const std::string before = git_text(root, {"worktree", "list", "--porcelain"});
+
+  execute_command(fx.app, "git_worktree_prune");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  REQUIRE(fx.app.popup_front_title() == "Prune stale worktree records?");
+  fx.app.popup_run_action(1); // Cancel: no job runs.
+  fx.app.service_frame_for_test();
+
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK_FALSE(notice_contains(fx.app, "Prune complete"));
+  CHECK(git_text(root, {"worktree", "list", "--porcelain"}) == before);
+}
+
+TEST_CASE("git actions: a '~' worktree path is refused, not expanded") {
+  const auto root = make_git_repo("otter_ext3_wt_tilde");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  // A literal "~" directory under the repository's parent: the bent path
+  // would land there if it were resolved instead of refused.
+  const std::filesystem::path literal = root.parent_path() / "~";
+  std::error_code ec;
+  std::filesystem::remove_all(literal, ec);
+
+  view.safe_script("ANSWERS = { '~/otter_ext3_tilde_leaf' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK(notice_contains(fx.app, "not expanded"));
+  CHECK_FALSE(std::filesystem::exists(literal));
+
+  // The binding refuses a direct call too: id 0, no callback.
+  view.safe_script(R"lua(
+    TILDE_ID = otter.git.worktree_add("~/otter_ext3_tilde_direct", "",
+                                      function(r) TILDE = r end)
+  )lua");
+  CHECK(lua_integer(view, "TILDE_ID") == 0);
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(lua_type(view, "TILDE") == sol::type::nil);
+  CHECK_FALSE(std::filesystem::exists(literal));
+}
+
+TEST_CASE("git actions: cancelled worktree add prompts leave no directory") {
+  const auto root = make_git_repo("otter_ext3_wt_cancel");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+    ANSWERS, ANSWER_INDEX, CANCEL_AT = {}, 0, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      if ANSWER_INDEX == CANCEL_AT then return end -- Esc: no on_submit
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  const std::string leaf = "otter_ext3_cancel_leaf";
+  const auto target = root.parent_path() / leaf;
+  std::error_code ec;
+  std::filesystem::remove_all(target, ec);
+  view["LEAF"] = leaf;
+
+  // Esc on the path prompt: no job, no directory.
+  view.safe_script("ANSWERS = { LEAF }; ANSWER_INDEX = 0; CANCEL_AT = 1");
+  execute_command(fx.app, "git_worktree_add");
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK_FALSE(std::filesystem::exists(target));
+
+  // An empty path is refused with a notice, before the branch prompt.
+  view.safe_script("ANSWERS = { '' }; ANSWER_INDEX = 0; CANCEL_AT = 0");
+  execute_command(fx.app, "git_worktree_add");
+  CHECK(notice_contains(fx.app, "A worktree path is required"));
+  CHECK_FALSE(std::filesystem::exists(target));
+
+  // Esc on the branch prompt: the path was typed but nothing runs.
+  view.safe_script("ANSWERS = { LEAF }; ANSWER_INDEX = 0; CANCEL_AT = 2");
+  execute_command(fx.app, "git_worktree_add");
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK_FALSE(std::filesystem::exists(target));
 }
 
 TEST_CASE("git smart: a clean merge merges the selected branch") {

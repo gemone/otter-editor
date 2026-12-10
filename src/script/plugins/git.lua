@@ -565,6 +565,20 @@ local function worktree_selection()
   return nil
 end
 
+-- The default leaf inside the sibling container:
+-- <repo parent>/<repo name>-worktrees/<repo name>. git creates the missing
+-- parent directories, and the container stays a plain directory: prefilling
+-- the container itself would make it a worktree, and every later leaf under
+-- it would be refused as "inside an existing worktree".
+local function default_worktree_dir()
+  local root = otter.git.repo_root()
+  local parent, name = root:match("^(.*)[/\\]([^/\\]+)$")
+  if parent == nil or name == nil then
+    return ""
+  end
+  return parent .. "/" .. name .. "-worktrees/" .. name
+end
+
 -- One typed write job: exit 0 refreshes the cache (the panel rebuilds from
 -- the new install, including tabs the porcelain bytes never changed), emits
 -- the operation hook and posts the success line; a cancellation is silent;
@@ -1513,6 +1527,64 @@ otter.command.register("git_worktree_unlock", {
   end,
 })
 
+otter.command.register("git_worktree_add", {
+  description = "Git: add a linked worktree",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    otter.prompt.ask("Worktree path", function(path)
+      if path == "" then
+        post("warn", "A worktree path is required")
+        return
+      end
+      -- A leading '~' would resolve as a literal directory named "~" under
+      -- the repository's parent; nothing expands it, so refuse outright.
+      if path:sub(1, 1) == "~" then
+        post("warn", "Worktree path must be absolute ('~' is not expanded)")
+        return
+      end
+      -- Esc here cancels the whole command: no job runs, no directory is
+      -- created. An empty branch creates a detached worktree at HEAD.
+      otter.prompt.ask("Branch (empty for detached HEAD)", function(branch)
+        run_typed(
+          function(cb) return otter.git.worktree_add(path, branch, cb) end,
+          "git worktree add failed", "Worktree added", "worktree_add", path)
+      end)
+    end, { initial = default_worktree_dir() })
+  end,
+})
+
+otter.command.register("git_worktree_prune", {
+  description = "Git: prune stale worktree records",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    otter.message.post("warn", "Prune stale worktree records?", {
+      source = "git",
+      detail = "Removes admin records whose directories are gone; "
+        .. "checked-out directories are not deleted.",
+      actions = {
+        {
+          label = "Prune",
+          run = function()
+            -- The card can sit while the mode never changes; keep the
+            -- read-only guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            run_typed(
+              function(cb) return otter.git.worktree_prune(cb) end,
+              "git worktree prune failed", "Prune complete",
+              "worktree_prune", "")
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
 -- -- G18-EXT1: tag and remote actions --------------------------------------
 
 -- A Tags command needs a TAG row: the name is positional, and an empty one
@@ -1914,9 +1986,11 @@ if menu ~= nil then
   end
   if menu.worktrees == nil then
     menu.worktrees = {
-      { label = "Remove", command = "git_worktree_remove" },
-      { label = "Lock",   command = "git_worktree_lock" },
-      { label = "Unlock", command = "git_worktree_unlock" },
+      { label = "Add worktree…", command = "git_worktree_add" },
+      { label = "Remove",        command = "git_worktree_remove" },
+      { label = "Lock",          command = "git_worktree_lock" },
+      { label = "Unlock",        command = "git_worktree_unlock" },
+      { label = "Prune stale",   command = "git_worktree_prune" },
     }
   end
 end
@@ -1939,6 +2013,9 @@ otter.keymap.bind({
     -- pointer, so an empty page needs its own entry into the write actions.
     T = "git_tag_create",
     N = "git_remote_add",
+    -- The Worktrees page's write actions, reachable on an empty page.
+    W = "git_worktree_add",
+    P = "git_worktree_prune",
     u = "git_undo",
     U = "git_redo",
   },

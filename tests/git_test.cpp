@@ -5204,6 +5204,21 @@ TEST_CASE("worktree K8 nested paths and duplicate branches are refused") {
   remove_worktree_force(root, first);
 }
 
+TEST_CASE("worktree K10 a relative add path is refused before any process") {
+  const auto root = make_commit_repo("otter_git_wt_k10");
+  otter::git::Client client;
+
+  const std::filesystem::path relative{"relative-wt"};
+  const Git_request request =
+      client.request_worktree_add(root, relative, Worktree_add_mode::detached);
+  CHECK(request.id == 0);
+  const Git_snapshot snapshot = settle_git(request.slot);
+  CHECK(snapshot.failed);
+  CHECK(snapshot.error == "invalid worktree path");
+  CHECK_FALSE(std::filesystem::exists(relative));
+  CHECK_FALSE(std::filesystem::exists(root.parent_path() / relative));
+}
+
 TEST_CASE("worktree K9 move, repair and prune follow the repository") {
   const auto root = make_commit_repo("otter_git_wt_k9");
   const auto parent = fresh_parent("otter_git_wt_k9_parent");

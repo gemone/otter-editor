@@ -520,9 +520,15 @@ public:
   bool git_stash_push(std::uint64_t job_id, std::string message);
   bool git_save_all_dirty(std::uint64_t job_id);
   bool git_set_edit_lock(bool on);
+  // An empty `branch` creates a detached worktree at HEAD; a non-empty one
+  // creates that new branch at HEAD. Prune only drops admin records whose
+  // directories are gone.
+  bool git_worktree_add(std::uint64_t job_id, std::filesystem::path path,
+                        std::string branch);
   bool git_worktree_remove(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_lock(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_unlock(std::uint64_t job_id, std::filesystem::path path);
+  bool git_worktree_prune(std::uint64_t job_id);
   // The typed tag and remote writes behind the otter.git.tag_* and
   // otter.git.remote_* bindings: each submits the matching kernel write
   // against the bound root and stores its slot for the service drain. The
@@ -1286,6 +1292,10 @@ public:
       return message->text;
     return status_notice_;
   }
+  // Mutable accessor for tests that advance the message clock (burst window
+  // and countdown) directly instead of sleeping. Production code reads the
+  // const overload and posts through App's own helpers.
+  Notifications &notifications() { return notifications_; }
   const Notifications &notifications() const { return notifications_; }
   // Lua bridge (otter.message.*).
   std::uint64_t post_lua_message(Severity severity, std::string text,

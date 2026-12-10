@@ -606,6 +606,124 @@ void Git_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "git.worktree_unlock", "path:string, cb:function",
                    "integer");
 
+  // otter.git.worktree_add(path, branch?, cb): a relative path resolves
+  // against the parent directory of the bound repository root (the kernel
+  // refuses a path inside the repository as nested); a leading '~' is
+  // refused rather than expanded. An empty or nil branch creates a detached
+  // worktree at HEAD; a non-empty one creates that new branch at HEAD. A
+  // bound repository is required before the job exists.
+  git.set_function(
+      "worktree_add",
+      [app, &engine](sol::object path_obj,
+                     sol::variadic_args va) -> std::uint64_t {
+        return guarded("otter.git.worktree_add", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning(
+                               "otter.git.worktree_add: no editor session");
+                           return 0;
+                         }
+                         sol::protected_function cb;
+                         std::string branch;
+                         if (va.size() == 1) {
+                           if (va[0].get_type() != sol::type::function) {
+                             log_.warning("otter.git.worktree_add: callback "
+                                          "must be a function");
+                             return 0;
+                           }
+                           cb = va[0].as<sol::protected_function>();
+                         } else if (va.size() == 2) {
+                           const sol::object branch_obj = va[0];
+                           if (branch_obj.get_type() != sol::type::nil) {
+                             if (branch_obj.get_type() != sol::type::string) {
+                               log_.warning("otter.git.worktree_add: branch "
+                                            "must be a string");
+                               return 0;
+                             }
+                             branch = branch_obj.as<std::string>();
+                           }
+                           if (va[1].get_type() != sol::type::function) {
+                             log_.warning("otter.git.worktree_add: callback "
+                                          "must be a function");
+                             return 0;
+                           }
+                           cb = va[1].as<sol::protected_function>();
+                         } else {
+                           log_.warning(
+                               "otter.git.worktree_add: expected path, "
+                               "branch?, cb");
+                           return 0;
+                         }
+                         const auto text =
+                             read_string("otter.git.worktree_add", path_obj);
+                         if (!text)
+                           return 0;
+                         // '~' is never expanded: a relative path would
+                         // become a literal "~" directory beside the repo.
+                         if (!text->empty() && text->front() == '~') {
+                           log_.warning(
+                               "otter.git.worktree_add: '~' paths are not "
+                               "expanded; use an absolute path");
+                           return 0;
+                         }
+                         auto path = path_from_utf8(*text);
+                         if (!path || path->empty()) {
+                           log_.warning(
+                               "otter.git.worktree_add: invalid path");
+                           return 0;
+                         }
+                         git::State_cache *cache = app->git_cache();
+                         if (cache == nullptr || !cache->root()) {
+                           log_.warning("otter.git.worktree_add: no bound "
+                                        "repository");
+                           return 0;
+                         }
+                         if (path->is_relative())
+                           *path = (cache->root()->parent_path() / *path)
+                                       .lexically_normal();
+                         if (path->is_relative()) {
+                           log_.warning("otter.git.worktree_add: path must be "
+                                        "absolute");
+                           return 0;
+                         }
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, path = std::move(*path),
+                              branch = std::move(branch)](std::uint64_t id) {
+                               return app->git_worktree_add(id, path, branch);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.worktree_add",
+                   "path:string, branch:string?, cb:function", "integer");
+
+  // otter.git.worktree_prune(cb): drops admin records whose directories are
+  // gone; a checked-out directory is never touched.
+  git.set_function(
+      "worktree_prune",
+      [app, &engine](sol::protected_function cb) -> std::uint64_t {
+        return guarded("otter.git.worktree_prune", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning(
+                               "otter.git.worktree_prune: no editor session");
+                           return 0;
+                         }
+                         git::State_cache *cache = app->git_cache();
+                         if (cache == nullptr || !cache->root()) {
+                           log_.warning("otter.git.worktree_prune: no bound "
+                                        "repository");
+                           return 0;
+                         }
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app](std::uint64_t id) {
+                               return app->git_worktree_prune(id);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.worktree_prune", "cb:function", "integer");
+
   // otter.git.tag_create(name, cb) and otter.git.tag_delete(name, cb):
   // `git tag -- <name>` and `git tag -d -- <name>` through the kernel's name
   // validation, so a bad name settles failed without spawning git and can

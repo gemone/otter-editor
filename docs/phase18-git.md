@@ -180,7 +180,7 @@ struct Worktree_info {
   （rebase 中 HEAD 分离，裸 `@{u}..` 会失败）。
 - 操作：`worktree add|add -b|add --detach|remove|lock|unlock|move|repair|prune`。
 - 安全约束：
-  - 禁止嵌套在主项目目录内；默认 `../<project>-worktrees/<branch>`；
+  - 禁止嵌套在主项目目录内；默认预填 `<repo 父目录>/<repo 名>-worktrees/<repo 名>`（git 会自动创建缺失的父目录）；
   - 同一分支不能双检出（添加前检查 `git worktree list`）；
   - remove 前：locked 先要求解锁；dirty 或 has_unpushed 二次确认；
   - 只读实例拒绝一切写操作。
@@ -236,8 +236,8 @@ struct Worktree_info {
     Copy Hash（复制走 `otter.clipboard.set`）。
   - Stash：View Diff 进 Diff 视图；Pop 冲突后自动打开第一个可打开的冲突文件
     （冲突缓冲内标记着色，见 16.2）。
-  - Worktrees：双击/[switch] 切 Workspace；右键 Open in New Window / Remove / Lock /
-    Unlock / Move / Repair。
+  - Worktrees：双击/[switch] 切 Workspace；右键 Add worktree… / Remove / Lock /
+    Unlock / Prune stale（move/repair 明确延后，见 16.3）。
 - 冲突时面板折叠到最小宽度；冲突清零后恢复；可拖分割线。
 - Lua 配置 `otter.git.panel`：position/default_tab/tabs.enabled/tab_order/collapse_on_conflict。
 - 行数据来自 K3 缓存快照；面板不自己跑 git。
@@ -606,7 +606,14 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `save_all_dirty(cb)`，以及 EXT1 的 `tag_create(name, cb)`、
   `tag_delete(name, cb)`、`remote_add(name, url, cb)`、
   `remote_remove(name, cb)`（名字/URL 由内核校验：空、以 `-` 开头或含控制字符
-  的值不 spawn git，回调收到 failed 结果）。
+  的值不 spawn git，回调收到 failed 结果）。EXT3 的 `worktree_add(path,
+  branch?, cb)` 把相对 path 解析到仓库根的父目录（仓库内路径被内核 pre-flight
+  拒绝），空/nil branch 建 detached、非空建新分支；`(path, cb)` 是省略 branch 的
+  简写（同样 detached），以 `~` 开头的 path 直接拒绝（不展开、不建字面 `~`
+  目录，返回 0）。`on_git_operation` 的 `target` 是用户输入的原始串：相对路径
+  保持相对，不做归一化。`worktree_prune(cb)` 只清掉目录已消失的管理记录，成功
+  文案是 `Prune complete`（空跑也如实报告）。两者在没有绑定仓库时返回 0 并不
+  回调。
 - 配置（L6）：`otter.git.config = { smart = { stash_prefix }, commit = { template },
   status = { ttl_ms }, undo = { mode }, conflict = { auto_open } }`；
   `otter.git.set_status_ttl(ms)`（整数
@@ -617,7 +624,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `{op, target}` 与 `on_git_conflict` `{op, target, out}`（内建插件经
   `otter.hook.emit` 发射，替换插件即失去这两个钩子）。`op` 取值：
   `stage`/`unstage`/`commit`/`checkout`/`merge`/`stash_pop`/`stash_apply`/
-  `stash_drop`/`worktree_remove`/`worktree_lock`/`worktree_unlock`/`undo`/`redo`/
+  `stash_drop`/`worktree_add`/`worktree_prune`/`worktree_remove`/
+  `worktree_lock`/`worktree_unlock`/`undo`/`redo`/
   `tag_create`/`tag_delete`/`remote_add`/`remote_remove`；
   冲突钩子的 `op` 只有 `merge`/`stash_pop`，`out` 是点名冲突的命令输出。
 - 冲突后自动打开（G18-EXT2）：`on_git_conflict` 发射时只置一次性闩锁（钩子内的
@@ -642,8 +650,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 
 ### 16.3 明确延后（不实现）
 
-- rebase / cherry-pick / revert；worktree
-  add/move/prune（当前只有 remove/lock/unlock 与切换）。
+- rebase / cherry-pick / revert；worktree move/repair（add/prune/remove/
+  lock/unlock 与切换已落地）。
 - 面板配置：position / collapse / tab_order（`otter.git.panel` 未落地）。
 - `diff.colors` 调色板配置；`status.untracked` 模式（固定 `-unormal`）。
 - `timeouts{}` 配置（超时为内核常量）。

@@ -350,6 +350,21 @@ bool App::git_stash_push(std::uint64_t job_id, std::string message) {
       git_client_->request_stash_push(*git_cache_->root(), std::move(message)));
 }
 
+bool App::git_worktree_add(std::uint64_t job_id, std::filesystem::path path,
+                           std::string branch) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  const bool new_branch = !branch.empty();
+  return git_submit_typed(
+      job_id,
+      git_client_->request_worktree_add(
+          *git_cache_->root(), std::move(path),
+          new_branch ? git::Worktree_add_mode::new_branch
+                     : git::Worktree_add_mode::detached,
+          new_branch ? std::move(branch) : std::string{}));
+}
+
 bool App::git_worktree_remove(std::uint64_t job_id,
                               std::filesystem::path path) {
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
@@ -380,6 +395,14 @@ bool App::git_worktree_unlock(std::uint64_t job_id,
       job_id,
       git_client_->request_worktree_unlock(*git_cache_->root(),
                                            std::move(path)));
+}
+
+bool App::git_worktree_prune(std::uint64_t job_id) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_worktree_prune(*git_cache_->root()));
 }
 
 bool App::git_tag_create(std::uint64_t job_id, std::string name) {

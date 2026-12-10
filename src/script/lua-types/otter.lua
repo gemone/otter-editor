@@ -956,6 +956,28 @@ function otter.git.worktree_lock(path, cb) end
 ---@return integer
 function otter.git.worktree_unlock(path, cb) end
 
+---Create a linked worktree at `path`. A relative path resolves against the
+---parent directory of the repository root; a path inside the repository is
+---refused by the kernel's pre-flight, and a leading '~' is refused (never
+---expanded). `branch` nil or empty creates a detached worktree at HEAD, a
+---non-empty one creates that new branch at HEAD. cb receives the same result
+---table as run_async; returns the job id or 0 (an empty/non-string path, a
+---'~' path, no session/repository, or a non-string branch).
+---@overload fun(path:string, cb:function):integer
+---@param path string
+---@param branch string?
+---@param cb function
+---@return integer
+function otter.git.worktree_add(path, branch, cb) end
+
+---Prune stale worktree administrative records: directories that are gone
+---lose their records, checked-out directories are not touched. cb receives
+---the same result table as run_async; returns the job id or 0 (no
+---session/repository).
+---@param cb function
+---@return integer
+function otter.git.worktree_prune(cb) end
+
 ---Create the tag `name` at HEAD (`git tag -- name`). cb receives the same
 ---result table as run_async; returns the job id or 0 (a non-string name, no
 ---session/repository). An empty name, a leading '-' or a control byte is
@@ -1152,7 +1174,8 @@ otter.git.config = {}
 -- and on_git_status carry the repository-root/snapshot lifecycle.
 -- on_git_operation fires after an Otter-initiated write succeeds with
 -- {op = "stage"|"unstage"|"commit"|"checkout"|"merge"|"stash_pop"|
--- "stash_apply"|"stash_drop"|"worktree_remove"|"worktree_lock"|
+-- "stash_apply"|"stash_drop"|"worktree_add"|"worktree_prune"|
+-- "worktree_remove"|"worktree_lock"|
 -- "worktree_unlock"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
 -- "undo"|"redo", target = string} ("" when the operation has no single
 -- target). on_git_conflict fires when a smart merge or a stash pop leaves

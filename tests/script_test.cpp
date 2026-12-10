@@ -8004,3 +8004,190 @@ TEST_CASE("git undo: a read-only instance refuses before touching the stack") {
                      [&] { return notice_contains(app, "Read-only instance"); });
   CHECK(git_head_oid(root) == base_oid);
 }
+
+// ---------------------------------------------------------------------------
+// G-L6: configuration table, hook emissions and the status TTL binding
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git config: smart.stash_prefix names the smart flow's stash entry") {
+  const auto root = make_git_repo("otter_l6_stash_prefix");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // The same line the target changes: the pop cannot merge it, so the flow's
+  // stash entry survives for the assertion.
+  git_write(root / "a.txt", "one\nlocal\n");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(
+      "otter.git.config.smart = { stash_prefix = 'custom-prefix' }");
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_checkout_branch");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  fx.app.popup_run_action(0);
+
+  pump_service_until(
+      fx.app,
+      [&] { return notice_contains(fx.app, "local changes left conflicts"); });
+  const std::string list = git_text(root, {"stash", "list", "--format=%gs"});
+  CHECK(list.find("custom-prefix") != std::string::npos);
+  CHECK(list.find("otter-smart-checkout") == std::string::npos);
+}
+
+TEST_CASE("git config: status.ttl_ms is applied to the status cache") {
+  const auto root = make_git_repo("otter_l6_ttl");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.status = { ttl_ms = 1500 }");
+  // The install emission is the apply point: an install happens on the next
+  // service frame, and the plugin's on_git_status hook reads the config.
+  fx.app.git_cache()->mark_dirty();
+  pump_service_until(fx.app, [&] {
+    return fx.app.git_cache()->ttl() == std::chrono::milliseconds(1500);
+  });
+  CHECK(fx.app.git_cache()->ttl() == std::chrono::milliseconds(1500));
+}
+
+TEST_CASE("git config: undo.mode = hard drives the confirmation card") {
+  const auto root = make_git_repo("otter_l6_undo_mode");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string base_oid = git_head_oid(root);
+  git_write(root / "b.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  patch_commit_prompt(fx.app, "config hard");
+  commit_and_wait(fx.app, root, base_oid);
+  const std::string post_oid = git_head_oid(root);
+  REQUIRE(post_oid != base_oid);
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.undo = { mode = 'hard' }");
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  CHECK(fx.app.popup_front_title().rfind("Reset --hard to ", 0) == 0);
+  const std::vector<std::string> labels = fx.app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Reset");
+  CHECK(labels[1] == "Cancel");
+  // Cancel leaves HEAD where the commit put it.
+  fx.app.popup_run_action(1);
+  CHECK(git_head_oid(root) == post_oid);
+}
+
+TEST_CASE("git hooks: on_git_operation reports stage and commit") {
+  const auto root = make_git_repo("otter_l6_operation_hook");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "changed\n");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = ""
+    otter.hook.add("on_git_operation", function(v)
+      OPS = OPS .. v.op .. "|" .. (v.target or "") .. ";"
+    end)
+  )lua");
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  pump_service_until(fx.app, [&] {
+    return panel->rows().size() == 2 && panel->rows()[1].path == "a.txt";
+  });
+  REQUIRE(panel->select_row(1));
+
+  execute_command(fx.app, "git_stage");
+  pump_service_until(fx.app, [&] {
+    return view["OPS"].get<std::string>().find("stage|a.txt;") !=
+           std::string::npos;
+  });
+
+  patch_commit_prompt(fx.app, "hooked");
+  execute_command(fx.app, "git_commit");
+  pump_service_until(fx.app, [&] {
+    return view["OPS"].get<std::string>().find("commit|;") != std::string::npos;
+  });
+  CHECK(view["OPS"].get<std::string>() == "stage|a.txt;commit|;");
+}
+
+TEST_CASE("git hooks: a conflicting stash pop emits on_git_conflict") {
+  const auto root = make_git_repo("otter_l6_conflict_hook");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  // A user stash whose hunk overlaps the commit that follows it.
+  git_write(root / "a.txt", "one\nlocal\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-u", "-m", "conflict"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\ncommitted\n");
+  commit_all(root, "move the line");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    CONFLICT_OP, CONFLICT_TARGET, CONFLICT_OUT = "", "", ""
+    otter.hook.add("on_git_conflict", function(v)
+      CONFLICT_OP = v.op or ""
+      CONFLICT_TARGET = v.target or ""
+      CONFLICT_OUT = v.out or ""
+    end)
+  )lua");
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  while (fx.app.git_panel_active_tab() != 4)
+    git_panel_step(fx.app, "git_panel_next_tab");
+  pump_service_until(fx.app, [&] { return !panel->rows().empty(); });
+  std::size_t stash_row = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (panel->rows()[i].id == "stash@{0}")
+      stash_row = i;
+  REQUIRE(stash_row < panel->rows().size());
+  REQUIRE(panel->select_row(stash_row));
+
+  execute_command(fx.app, "git_stash_pop");
+  pump_service_until(fx.app,
+                     [&] { return view["CONFLICT_OP"].get<std::string>() ==
+                                   "stash_pop"; });
+  CHECK(view["CONFLICT_TARGET"].get<std::string>() == "stash@{0}");
+  CHECK_FALSE(view["CONFLICT_OUT"].get<std::string>().empty());
+  CHECK_FALSE(stash_empty(root)); // the conflicted entry is kept
+}
+
+TEST_CASE("git bindings: set_status_ttl validates its argument") {
+  const auto root = make_git_repo("otter_l6_ttl_binding");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  CHECK_FALSE(script_value<bool>(*fx.app.script(),
+                                 "return otter.git.set_status_ttl('1500')"));
+  CHECK_FALSE(script_value<bool>(*fx.app.script(),
+                                 "return otter.git.set_status_ttl(99)"));
+  CHECK_FALSE(script_value<bool>(*fx.app.script(),
+                                 "return otter.git.set_status_ttl(60001)"));
+  CHECK(script_value<bool>(*fx.app.script(),
+                           "return otter.git.set_status_ttl(1500)"));
+  CHECK(fx.app.git_cache()->ttl() == std::chrono::milliseconds(1500));
+}

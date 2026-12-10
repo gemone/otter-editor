@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (217 rows at this revision: 202 dotted declarations + 15 doc: rows) by
+-- (244 rows at this revision: 229 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -989,6 +989,14 @@ function otter.git.edit_lock(on) end
 ---@return integer
 function otter.git.reset(oid, mode, cb) end
 
+---Retarget the status cache TTL (G-L6). `ms` must be an integer number in
+---100..60000; ensure_fresh() then refetches only after that window. A wrong
+---type or an out-of-range value is false with one warning; false also when
+---no git kernel/cache exists (no session, OTTER_NO_GIT).
+---@param ms number
+---@return boolean
+function otter.git.set_status_ttl(ms) end
+
 -- otter.git.menu: the panel's context menu, declarative data (G-V2c-1). The
 -- bindings create an empty table on every state build; providers assign
 -- per-tab arrays. A right-press over a non-header row builds the active tab's
@@ -1070,6 +1078,39 @@ otter.git.custom_commands = {}
 -- The stacks die with the Lua state on a script reload: that is the session
 -- scope. otter.git.undo_mode = "soft"
 otter.git.undo_mode = "soft"
+
+-- otter.git.config: the live declarative configuration table (G-L6). The
+-- bindings create an empty table on every state build; the built-in plugin
+-- reads these fields at use time, so a plain assignment takes effect on the
+-- next action (no reload). A missing section or a wrong-typed field falls
+-- back to its default.
+--
+-- smart.stash_prefix (string, default "otter-smart-checkout"): the message
+-- of the entry the smart checkout/merge flow pushes.
+-- commit.template (string, default ""): the initial text of the `git_commit`
+-- prompt.
+-- status.ttl_ms (number 100..60000): applied through set_status_ttl when an
+-- on_git_repo/on_git_status emission runs and the value changed; it is the
+-- cadence of a status refetch.
+-- undo.mode ("soft"|"hard", default "soft"): "hard" opts into the reset
+-- confirmation card; nil falls back to otter.git.undo_mode.
+-- otter.git.config = {
+--   smart = { stash_prefix = "otter-smart-checkout" },
+--   commit = { template = "" },
+--   status = { ttl_ms = 5000 },
+--   undo = { mode = "soft" },
+-- }
+otter.git.config = {}
+
+-- Git hooks (emitted by the built-in plugin on the main thread): on_git_repo
+-- and on_git_status carry the repository-root/snapshot lifecycle.
+-- on_git_operation fires after an Otter-initiated write succeeds with
+-- {op = "stage"|"unstage"|"commit"|"checkout"|"merge"|"stash_pop"|
+-- "stash_apply"|"stash_drop"|"worktree_remove"|"worktree_lock"|
+-- "worktree_unlock"|"undo"|"redo", target = string} ("" when the operation
+-- has no single target). on_git_conflict fires when a smart merge or a stash
+-- pop leaves conflicts with {op = "merge"|"stash_pop", target = string,
+-- out = string} (the command output that named the conflict).
 
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay
 -- protected Lua functions held by the dialog; on_submit receives the final

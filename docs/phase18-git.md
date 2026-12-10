@@ -1,6 +1,7 @@
 # 阶段 18：Git 集成（完整规划）
 
-状态：**K 层基座已落地**（`4b83d6c` CLI runner、`d1e934c` 双 lane 执行器）。其余按本文执行。
+状态：**已按包落地至 L6 收尾**（K1–K10、V2a/V2b-1/V2b-2/V2c-1/V2c-2/V3/V4/V5、
+L1–L5 已提交；L6 补配置表、钩子与文档）。逐包内容与延后项见第十六节。
 平台 I/O 前置已落地（`06bd967`…`a13e65f`：File_stat/stat_batch、File+Share、长路径、
 atomic_write/rename、File_lock 共享模式、File_stat_cache、Io_executor、workspace 写锁）。
 
@@ -546,3 +547,79 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | 18-GIT-14 Lua API + 配置 | L6 |
 
 无未覆盖项。
+
+---
+
+## 十六、实施状态（2026-12-10 收尾）
+
+阶段 18 在 `feat/git-integration` 上按包闭环：每包红先测试 → 默认套件全绿 →
+相关包 ASan 绿 → 双路评审后确认。以下记录实际落地内容、真实可用的 API 面，以及
+明确延后的项。
+
+### 16.1 已落地包
+
+| 包 | 实际内容 |
+|---|---|
+| K1 | `git::Client`（发现、generation、poll、cancel）；双 lane 执行器 `submit_task`、固定 env 注入、status/本地/worktree/网络超时。 |
+| K2 | porcelain v2 模型与解析（重命名/复制、七态冲突、ahead-behind、detached、UTF-8、`-z` 内嵌换行）；解析失败保留上一条成功快照。 |
+| K3 | `State_cache`：TTL、dirty、in-flight 去重、install_seq/events；`.git` 关键路径变化即时置脏，空闲 5s TTL 重取；写操作后主动失效。 |
+| K4 | `Log_cache` 分页（默认 100/页）与 commit 详情只读缓冲。 |
+| K5 | diff 四范围内核 + `PatchParser`（diff 视图见 V3）。 |
+| K6 | merge 数据、冲突检测与三方内容读取（Merge 视图见 V4）。 |
+| K7 | Branch/Remote/Stash/Tag 列表解析与 stash 写操作（Lua 动作见 V2b/V2c-2）。 |
+| K8 | `WorktreeManager` 列表/remove/lock/unlock；remove 永不 force。 |
+| K9 | Lua 桥：`status`/`run_async`/`run_shell_async`/`cancel`/typed writes，及 `on_git_repo`/`on_git_status`。 |
+| K10 | 交互式 `GIT_EDITOR` 桥（内核）；当前 `git_commit` 走 prompt + `-m`，编辑器桥未接入该流程。 |
+| V2a | Git Panel Widget：六标签骨架、Status 分组/行、顶部批量动作。 |
+| V2b-1 | Branches/Remotes 两页；refs 列表按事件序列刷新、内容门控 install_seq。 |
+| V2b-2 | History/Stash/Worktrees 列表：History 分页与提交详情、Stash 详情只读缓冲、失败/销毁代际守卫。 |
+| V2c-1 | 声明式右键菜单 `otter.git.menu[tab]`（`<mouse-right>`；未知命令跳过、九行截断限频）。 |
+| V2c-2 | Stash/Worktrees 动作：Pop/Apply/Drop、Remove/Lock/Unlock，六个 typed 绑定 + 确认卡 + 只读复检。 |
+| V3 | Editor 只读闩锁与只读拆分 diff 视图（`otter.git.diff` 四范围）。 |
+| V4 | Merge 视图与 Accept Ours/Theirs/Both、冲突标记着色；冲突不自开视图（见 16.3）。 |
+| V5 | Worktrees 行 Enter/双击经 `set_workspace` 切换（无独立 workspace 注册表，session 即注册表）。 |
+| L1 | 单文件懒插件 `git.lua`（`on_git_repo` / `cmd git` / `keys <leader>g`），非仓库零加载。 |
+| L2 | 状态动作：Stage/Unstage/Discard/Stage All/Unstage All/Commit（只读实例先拒绝）。 |
+| L3 | smart checkout/merge 状态机：探针三态、确认卡、save→lock→stash→op→pop、冲突留 stash、worktree-elsewhere 建议切 workspace。 |
+| L4 | `otter.git.custom_commands`（live 读取、畸形跳过、九条上限、confirm 卡）+ `<leader>g X` picker + `{{token}}` 替换。 |
+| L5 | 会话 undo/redo：最近 100 次 Otter 状态移动、soft/hard、外移拒绝、workspace 变更清栈。 |
+| L6 | `otter.git.config` 配置表、`on_git_operation`/`on_git_conflict` 发射、`otter.git.set_status_ttl`、类型文档与本收尾节。 |
+
+### 16.2 真实可用的 Lua API
+
+下面的清单就是 `otter.git` 当前的实际面（与 `src/script/lua-types/otter.lua` 的
+manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`/`rebase` 等）
+没有逐项绑定，而是由通用异步 runner + 内建插件组合出来。
+
+- 读：`status()`、`panel_selection()`、`refresh_status()`、`read_only()`、
+  `would_overwrite(target, op, cb)`。
+- 执行：`run_async(args, cb)`、`run_shell_async(line, cb)`、`cancel(id)`。
+- 面板：`panel_toggle()`、`diff(range, path, a, b)`、`edit_lock(on)`。
+- typed 写：`stash_push(message, cb)`、`stash_pop(index, cb)`、
+  `stash_apply(index, cb)`、`stash_drop(index, cb)`、`worktree_remove(path, cb)`、
+  `worktree_lock(path, cb)`、`worktree_unlock(path, cb)`、`reset(oid, mode, cb)`、
+  `save_all_dirty(cb)`。
+- 配置（L6）：`otter.git.config = { smart = { stash_prefix }, commit = { template },
+  status = { ttl_ms }, undo = { mode } }`；`otter.git.set_status_ttl(ms)`（整数
+  100..60000，否则 false + 一条警告）。
+- 声明字段：`otter.git.menu`、`otter.git.custom_commands`、`otter.git.undo_mode`、
+  `otter.git.config`（每次状态重建归零）。
+- 钩子：`on_git_repo` / `on_git_status`（C++ 发射）；`on_git_operation`
+  `{op, target}` 与 `on_git_conflict` `{op, target, out}`（内建插件经
+  `otter.hook.emit` 发射，替换插件即失去这两个钩子）。`op` 取值：
+  `stage`/`unstage`/`commit`/`checkout`/`merge`/`stash_pop`/`stash_apply`/
+  `stash_drop`/`worktree_remove`/`worktree_lock`/`worktree_unlock`/`undo`/`redo`；
+  冲突钩子的 `op` 只有 `merge`/`stash_pop`，`out` 是点名冲突的命令输出。
+
+### 16.3 明确延后（不实现）
+
+- rebase / cherry-pick / revert；tag 与 remote add/remove；worktree
+  add/move/prune（当前只有 remove/lock/unlock 与切换）。
+- 面板配置：position / collapse / tab_order（`otter.git.panel` 未落地）。
+- `diff.colors` 调色板配置；`status.untracked` 模式（固定 `-unormal`）。
+- `timeouts{}` 配置（超时为内核常量）。
+- `on_git_conflict` 自动打开 Merge 视图（当前只发通知并要求从 Status 页处理）。
+- 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
+- `commit.template` 没有提示初始文本的 App 访问器（只有 `prompt_title()`），
+  该接线没有自动化用例（仅由实现检查保证）；配置本身已生效（`git_commit`
+  的 `{initial=...}`）。

@@ -9,6 +9,7 @@
 #include "script/script.h"
 #include "ui/git_view.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cmath>
 #include <optional>
@@ -274,6 +275,11 @@ void Git_bindings::bind_all(sol::state &lua) {
   // plugin reads it live on every undo/redo; anything but "hard" means
   // "soft". A config that assigns "hard" opts into the confirmation card.
   git["undo_mode"] = "soft";
+  // The configuration table (G-L6): another plain field, reset to empty on
+  // every state build. The git plugin reads smart.stash_prefix,
+  // commit.template, status.ttl_ms and undo.mode live when the matching flow
+  // runs; nothing here is validated at assignment time.
+  git["config"] = lua.create_table();
 
   // otter.git.status(): nil when no session, no kernel (OTTER_NO_GIT), no
   // bound repository, or no snapshot installed yet. ensure_fresh() only
@@ -366,6 +372,30 @@ void Git_bindings::bind_all(sol::state &lua) {
                            [&]() -> bool { return app->git_refresh_status(); });
   });
   record_api_entry(manifest, "git.refresh_status", "", "boolean");
+
+  // otter.git.set_status_ttl(ms): retarget the status cache TTL (G-L6). A
+  // number 100..60000 (an integral millisecond count); any other type, an
+  // out-of-range value or a fractional one is misuse (one warning, false).
+  // False when no cache exists (no session or OTTER_NO_GIT: no kernel).
+  git.set_function("set_status_ttl", [app](sol::object value) -> bool {
+    return guarded("otter.git.set_status_ttl", false, [&]() -> bool {
+      if (value.get_type() != sol::type::number)
+        return warn_false("otter.git.set_status_ttl",
+                          "argument must be a number");
+      const double raw = value.as<double>();
+      if (!(raw >= 100.0) || raw > 60000.0 || raw != std::floor(raw))
+        return warn_false("otter.git.set_status_ttl",
+                          "ms must be an integer in 100..60000");
+      if (app == nullptr)
+        return warn_false("otter.git.set_status_ttl", "no editor session");
+      git::State_cache *cache = app->git_cache();
+      if (cache == nullptr)
+        return warn_false("otter.git.set_status_ttl", "no git cache");
+      cache->set_ttl(std::chrono::milliseconds(static_cast<long long>(raw)));
+      return true;
+    });
+  });
+  record_api_entry(manifest, "git.set_status_ttl", "ms:number", "boolean");
 
   // otter.git.read_only(): the workspace-lock mode (D13). A getter: no
   // session is a silent false, not misuse.

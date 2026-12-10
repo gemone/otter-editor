@@ -30,6 +30,87 @@ local function remember(snapshot)
   last_root = snapshot ~= nil and otter.workspace.root() or nil
 end
 
+-- -- G-L6: configuration and hook emissions --------------------------------
+
+-- otter.git.config is a live declarative table (the bindings create an empty
+-- one on every state build): the readers below re-read it at use time, so a
+-- plain assignment takes effect on the next action. A missing section or a
+-- wrong-typed field falls back to its default.
+local function git_config()
+  local config = otter.git.config
+  if type(config) ~= "table" then
+    return {}
+  end
+  return config
+end
+
+local function config_section(name)
+  local section = git_config()[name]
+  if type(section) == "table" then
+    return section
+  end
+  return {}
+end
+
+local DEFAULT_STASH_PREFIX = "otter-smart-checkout"
+
+local function stash_prefix()
+  local prefix = config_section("smart").stash_prefix
+  if type(prefix) == "string" then
+    return prefix
+  end
+  return DEFAULT_STASH_PREFIX
+end
+
+local function commit_template()
+  local template = config_section("commit").template
+  if type(template) == "string" then
+    return template
+  end
+  return ""
+end
+
+-- The last TTL this plugin applied, so a user's own set_status_ttl call is
+-- not fought on every install; only a changed config value re-applies.
+local applied_ttl = nil
+
+local function apply_status_ttl()
+  local ttl = config_section("status").ttl_ms
+  if type(ttl) ~= "number" or ttl ~= math.floor(ttl) or ttl < 100
+     or ttl > 60000 or ttl == applied_ttl then
+    return
+  end
+  if otter.git.set_status_ttl(ttl) then
+    applied_ttl = ttl
+  end
+end
+
+-- Hook payloads stay tiny: a label and the target path/ref ("" when the op
+-- has no single target). Both hooks run on the main thread, inside the
+-- completed-job callback.
+local function emit_operation(op, target)
+  otter.hook.emit("on_git_operation", { op = op, target = target or "" })
+end
+
+local function emit_conflict(op, target, out)
+  otter.hook.emit("on_git_conflict", {
+    op = op,
+    target = target or "",
+    out = out or "",
+  })
+end
+
+otter.hook.add("on_git_repo", function()
+  apply_status_ttl()
+  -- A root switch invalidates the old snapshot even when status() is still nil
+  -- (the cache was rebound): remember(nil) clears.
+  remember(otter.git.status())
+end)
+otter.hook.add("on_git_status", function(s)
+  apply_status_ttl()
+  remember(s)
+end)
+
 -- Prefer the hook-maintained snapshot for the current workspace root; ask the
 -- kernel when cold or after a workspace/root change (nil clears the cache).
 local function snapshot()
@@ -41,15 +122,6 @@ local function snapshot()
   remember(s)
   return s
 end
-
-otter.hook.add("on_git_repo", function()
-  -- A root switch invalidates the old snapshot even when status() is still nil
-  -- (the cache was rebound): remember(nil) clears.
-  remember(otter.git.status())
-end)
-otter.hook.add("on_git_status", function(s)
-  remember(s)
-end)
 
 -- Unmerged rows count only as conflicts; untracked rows only as untracked.
 local function counts(files)
@@ -348,16 +420,17 @@ local function worktree_selection()
 end
 
 -- One typed write job: exit 0 refreshes the cache (the panel rebuilds from
--- the new install, including tabs the porcelain bytes never changed) and
--- posts the success line; a cancellation is silent; the failure posts git's
--- stderr, else the command's fallback line.
-local function run_typed(submit, fallback, success)
+-- the new install, including tabs the porcelain bytes never changed), emits
+-- the operation hook and posts the success line; a cancellation is silent;
+-- the failure posts git's stderr, else the command's fallback line.
+local function run_typed(submit, fallback, success, op, target)
   local id = submit(function(result)
     if result.cancelled then
       return
     end
     if result.code == 0 then
       otter.git.refresh_status()
+      emit_operation(op, target)
       post("info", success)
     else
       post("error", failure_text(result, fallback))
@@ -370,15 +443,17 @@ local function run_typed(submit, fallback, success)
 end
 
 -- One write job through the raw runner: exit 0 refreshes the cache (the
--- panel rebuilds from the new install); a cancellation is silent (the
--- workspace moved); the failure posts git's stderr, else the fallback line.
-local function run_write(args, fallback)
+-- panel rebuilds from the new install), emits the operation hook; a
+-- cancellation is silent (the workspace moved); the failure posts git's
+-- stderr, else the fallback line.
+local function run_write(args, fallback, op, target)
   otter.git.run_async(args, function(result)
     if result.cancelled then
       return
     end
     if result.code == 0 then
       otter.git.refresh_status()
+      emit_operation(op, target)
     else
       post("error", failure_text(result, fallback))
     end
@@ -505,7 +580,7 @@ otter.command.register("git_stage", {
     if not writable() then return end
     local row = status_selection()
     if row == nil then return end
-    run_write({ "add", "--", row.path }, "git add failed")
+    run_write({ "add", "--", row.path }, "git add failed", "stage", row.path)
   end,
 })
 
@@ -516,7 +591,8 @@ otter.command.register("git_unstage", {
     if not writable() then return end
     local row = status_selection()
     if row == nil then return end
-    run_write({ "reset", "-q", "--", row.path }, "git reset failed")
+    run_write({ "reset", "-q", "--", row.path }, "git reset failed", "unstage",
+               row.path)
   end,
 })
 
@@ -525,7 +601,7 @@ otter.command.register("git_stage_all", {
   category = "git",
   handler = function()
     if not writable() then return end
-    run_write({ "add", "-A" }, "git add failed")
+    run_write({ "add", "-A" }, "git add failed", "stage", "")
   end,
 })
 
@@ -534,7 +610,7 @@ otter.command.register("git_unstage_all", {
   category = "git",
   handler = function()
     if not writable() then return end
-    run_write({ "reset", "-q" }, "git reset failed")
+    run_write({ "reset", "-q" }, "git reset failed", "unstage", "")
   end,
 })
 
@@ -619,6 +695,7 @@ otter.command.register("git_commit", {
             end
             if result.code == 0 then
               otter.git.refresh_status()
+              emit_operation("commit", "")
               post("info", "Committed")
               done(true)
             else
@@ -631,7 +708,7 @@ otter.command.register("git_commit", {
           done(false)
         end
       end)
-    end, { initial = "" })
+    end, { initial = commit_template() })
   end,
 })
 
@@ -716,6 +793,24 @@ local function has_conflict(result)
   return false
 end
 
+-- The output that named the conflict: the marker usually lands on stdout,
+-- but a git build may print it on stderr, so fall back to that stream.
+-- The stream that named the conflict, else the non-empty one.
+local function conflict_output(result)
+  local out = result.out or ""
+  local err = result.err or ""
+  if has_conflict({ out = out }) then
+    return out
+  end
+  if has_conflict({ out = err }) then
+    return err
+  end
+  if out ~= "" then
+    return out
+  end
+  return err
+end
+
 local function success_text(job)
   if job.kind == "merge" then
     return "Merged " .. job.target
@@ -759,11 +854,13 @@ local function run_plain(job)
     if result.code == 0 then
       otter.git.refresh_status()
       record_op(job)
+      emit_operation(command_name(job), job.target)
       finish("info", success_text(job))
       return
     end
     if job.kind == "merge" and has_conflict(result) then
       otter.git.refresh_status()
+      emit_conflict("merge", job.target, conflict_output(result))
       finish("warn", "Merge conflicts — resolve them from the Status tab")
       return
     end
@@ -911,6 +1008,7 @@ run_stashed_op = function(job)
     end
     if result.code ~= 0 and job.kind == "merge" and has_conflict(result) then
       otter.git.refresh_status()
+      emit_conflict("merge", job.target, conflict_output(result))
       finish("warn", "Merge conflicts — resolve them from the Status tab; "
                        .. "your local changes stay stashed")
       return
@@ -921,6 +1019,7 @@ run_stashed_op = function(job)
                                  "git " .. command_name(job) .. " failed")
     if not op_failed then
       record_op(job) -- HEAD moved, whatever the restore says
+      emit_operation(command_name(job), job.target)
     end
     if not job.stashed then
       if op_failed then
@@ -950,6 +1049,7 @@ run_stashed_op = function(job)
       if popped.code == 0 then
         finish("info", success_text(job) .. " (local changes restored)")
       elseif has_conflict(popped) then
+        emit_conflict("stash_pop", "stash@{0}", conflict_output(popped))
         finish("warn", success_text(job) .. "; local changes left conflicts"
                          .. " — resolve them from the Status tab (the stash "
                          .. "entry is kept)")
@@ -1027,7 +1127,7 @@ run_stashed = function(job)
         finish(nil, nil)
         return
       end
-      local stash_id = otter.git.stash_push("otter-smart-checkout",
+      local stash_id = otter.git.stash_push(stash_prefix(),
         function(pushed)
           if pushed.cancelled then
             finish(nil, nil)
@@ -1114,6 +1214,7 @@ otter.command.register("git_stash_pop", {
       end
       if result.code == 0 then
         otter.git.refresh_status()
+        emit_operation("stash_pop", row.ref)
         post("info", "Stash popped")
         return
       end
@@ -1126,6 +1227,7 @@ otter.command.register("git_stash_pop", {
       if string.find(err, "CONFLICT", 1, true) ~= nil
          or string.find(out, "CONFLICT", 1, true) ~= nil then
         otter.git.refresh_status()
+        emit_conflict("stash_pop", row.ref, conflict_output(result))
         post("warn",
              "Stash pop left conflicts; resolve them from the Status tab")
         return
@@ -1156,6 +1258,7 @@ otter.command.register("git_stash_apply", {
       end
       if result.code == 0 then
         otter.git.refresh_status()
+        emit_operation("stash_apply", row.ref)
         post("info", "Stash applied")
       else
         post("error", failure_text(result, "git stash apply failed"))
@@ -1194,7 +1297,7 @@ otter.command.register("git_stash_drop", {
             end
             run_typed(
               function(cb) return otter.git.stash_drop(index, cb) end,
-              "git stash drop failed", "Stash dropped")
+              "git stash drop failed", "Stash dropped", "stash_drop", ref)
           end,
         },
         { label = "Cancel", run = function() end },
@@ -1228,7 +1331,8 @@ otter.command.register("git_worktree_remove", {
             -- force = false: the kernel refuses a dirty/unpushed/locked
             -- worktree with git's message (a forced removal is not in scope).
             run_typed(function(cb) return otter.git.worktree_remove(path, cb) end,
-                      "git worktree remove failed", "Worktree removed")
+                      "git worktree remove failed", "Worktree removed",
+                      "worktree_remove", path)
           end,
         },
         { label = "Cancel", run = function() end },
@@ -1245,7 +1349,8 @@ otter.command.register("git_worktree_lock", {
     local row = worktree_selection()
     if row == nil then return end
     run_typed(function(cb) return otter.git.worktree_lock(row.path, cb) end,
-              "git worktree lock failed", "Worktree locked")
+              "git worktree lock failed", "Worktree locked", "worktree_lock",
+              row.path)
   end,
 })
 
@@ -1257,16 +1362,22 @@ otter.command.register("git_worktree_unlock", {
     local row = worktree_selection()
     if row == nil then return end
     run_typed(function(cb) return otter.git.worktree_unlock(row.path, cb) end,
-              "git worktree unlock failed", "Worktree unlocked")
+              "git worktree unlock failed", "Worktree unlocked",
+              "worktree_unlock", row.path)
   end,
 })
 
 -- -- G-L5: undo / redo commands ------------------------------------------
 
--- Read live on every undo/redo: "hard" opts into the confirmation card,
--- everything else is "soft" (HEAD moves only).
+-- Read live on every undo/redo: config.undo.mode = "hard" (or, while the
+-- config field is nil, the legacy otter.git.undo_mode = "hard") opts into
+-- the confirmation card; everything else is "soft" (HEAD moves only).
 local function hard_mode()
-  return otter.git.undo_mode == "hard"
+  local mode = config_section("undo").mode
+  if mode == nil then
+    return otter.git.undo_mode == "hard"
+  end
+  return mode == "hard"
 end
 
 local function short_oid(oid)
@@ -1385,6 +1496,8 @@ local function run_history(stack, other, direction, verb)
     end
     table.remove(stack)
     other[#other + 1] = record -- the same operation, the other direction
+    emit_operation(direction,
+                   target.branch ~= "" and target.branch or target.head)
     post("info", (direction == "undo" and "Undid " or "Redid ")
                    .. record.label)
   end

@@ -11064,6 +11064,43 @@ TEST_CASE("git plugin: OTTER_NO_PLUGIN keeps the kernel UI, drops Lua") {
   CHECK_FALSE(view["NO_PLUGIN_GIT"].get<bool>());
 }
 
+TEST_CASE("git plugin: the undo commands register and bind under the leader") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_undo_commands");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "one\n");
+  commit_all(root, "seed");
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var no_session("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  const auto base = otter::sdl::base_path();
+  REQUIRE(base);
+  app.script()->loader()->load_all(*base);
+  pump_service_until(app, [&] {
+    return app.script()->loader()->is_loaded("git") &&
+           cache_bound_to(app, root);
+  });
+
+  const auto *undo = app.commands().find_by_name("git_undo");
+  REQUIRE(undo != nullptr);
+  const auto *redo = app.commands().find_by_name("git_redo");
+  REQUIRE(redo != nullptr);
+  CHECK(app.base_keymap().lookup(otter::test::seq_of("<space> g u")).value() ==
+        undo->id);
+  CHECK(app.base_keymap().lookup(otter::test::seq_of("<space> g U")).value() ==
+        redo->id);
+  sol::state_view view(app.script()->lua_state()->raw());
+  CHECK(view["otter"]["git"]["undo_mode"].get<std::string>() == "soft");
+}
+
 TEST_CASE("git plugin: dashboard cold status degrades cleanly") {
   REQUIRE(g_dummy_env);
   const auto root = make_git_repo("otter_app_git_dashboard_cold");

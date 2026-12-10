@@ -507,6 +507,8 @@ public:
   bool git_stash_pop(std::uint64_t job_id, std::size_t index);
   bool git_stash_apply(std::uint64_t job_id, std::size_t index);
   bool git_stash_drop(std::uint64_t job_id, std::size_t index);
+  // git reset --soft|--hard <oid> (G-L5's undo/redo transport).
+  bool git_reset(std::uint64_t job_id, std::string oid, bool hard);
   // G-L3 smart checkout/merge transports. A non-mutating verdict (0 clean,
   // 1 would_overwrite with a NUL path list in `out`, 2 worktree_elsewhere
   // with the worktree path), a stash push, the sequential save-all batch and

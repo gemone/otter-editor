@@ -385,6 +385,119 @@ local function run_write(args, fallback)
   end)
 end
 
+-- -- G-L5: session undo / redo ------------------------------------------
+
+-- The last 100 Otter-initiated state moves. External git usage is invisible
+-- by construction: commit records go through with_undo and the smart flows
+-- through record_op; nothing else pushes.
+local UNDO_DEPTH = 100
+local undo_stack, redo_stack = {}, {}
+
+local function clear_undo()
+  undo_stack, redo_stack = {}, {}
+end
+
+-- `git rev-parse HEAD`; the callback receives "" on failure or an unborn
+-- branch (never nil), so a caller can test the value directly.
+local function head_now(cb)
+  local id = otter.git.run_async({ "rev-parse", "HEAD" }, function(result)
+    if result.cancelled then
+      cb("")
+      return
+    end
+    local oid = ""
+    if result.code == 0 and result.out ~= nil then
+      oid = string.match(result.out, "%x+") or ""
+    end
+    cb(oid)
+  end)
+  if id == 0 then
+    cb("") -- no job, no callback: settle now so no flow waits forever
+  end
+end
+
+-- `git symbolic-ref --short HEAD`; "" when detached or on failure.
+local function branch_now(cb)
+  local id = otter.git.run_async({ "symbolic-ref", "--quiet", "--short",
+                                   "HEAD" }, function(result)
+    if result.cancelled then
+      cb("")
+      return
+    end
+    local name = ""
+    if result.code == 0 and result.out ~= nil then
+      name = string.match(result.out, "^%s*(.-)%s*$") or ""
+    end
+    cb(name)
+  end)
+  if id == 0 then
+    cb("")
+  end
+end
+
+-- One comparable checkout state: the head, its branch ("" when detached)
+-- and the workspace root the record belongs to. nil for an unborn head.
+local function capture_state(cb)
+  local root = otter.workspace.root()
+  branch_now(function(branch)
+    head_now(function(head)
+      if head == "" then
+        cb(nil)
+        return
+      end
+      cb({ root = root, head = head, branch = branch or "" })
+    end)
+  end)
+end
+
+local function same_state(a, b)
+  return a ~= nil and b ~= nil and a.head == b.head and a.branch == b.branch
+end
+
+-- `before` is the state undo restores; `after` the state redo restores. A
+-- write that did not move HEAD (stash pop/apply/drop) or an unborn head is
+-- never recorded; a checkout that lands on the same commit but another
+-- branch IS a record (the branch is part of the state).
+local function record_undo(kind, before, after, label)
+  if before == nil or after == nil or same_state(before, after) then
+    return
+  end
+  if before.root ~= after.root then
+    return -- the workspace moved mid-flow: the record names two repositories
+  end
+  undo_stack[#undo_stack + 1] = {
+    repo_root = before.root,
+    kind = kind,
+    before = before,
+    after = after,
+    label = label,
+  }
+  while #undo_stack > UNDO_DEPTH do
+    table.remove(undo_stack, 1)
+  end
+  redo_stack = {}
+end
+
+-- Run one write flow and record the state move it made. `run` receives a
+-- `done` callback and reports ONE terminal outcome: done(true) on success,
+-- done(false) on a failure, refusal or cancellation.
+local function with_undo(kind, label, run)
+  capture_state(function(before)
+    if before == nil then
+      run(function() end) -- an unborn head is never recorded
+      return
+    end
+    run(function(ok)
+      if not ok then
+        return
+      end
+      capture_state(function(after)
+        record_undo(kind, before, after, label)
+      end)
+    end)
+  end)
+end
+
 otter.command.register("git_stage", {
   description = "Git: stage the selected file",
   category = "git",
@@ -497,15 +610,25 @@ otter.command.register("git_commit", {
       if message == "" then
         return
       end
-      otter.git.run_async({ "commit", "-m", message }, function(result)
-        if result.cancelled then
-          return
-        end
-        if result.code == 0 then
-          otter.git.refresh_status()
-          post("info", "Committed")
-        else
-          post("error", failure_text(result, "git commit failed"))
+      with_undo("commit", "commit", function(done)
+        local id = otter.git.run_async({ "commit", "-m", message },
+          function(result)
+            if result.cancelled then
+              done(false)
+              return
+            end
+            if result.code == 0 then
+              otter.git.refresh_status()
+              post("info", "Committed")
+              done(true)
+            else
+              post("error", failure_text(result, "git commit failed"))
+              done(false)
+            end
+          end)
+        if id == 0 then
+          post("warn", "Git is unavailable")
+          done(false)
         end
       end)
     end, { initial = "" })
@@ -615,6 +738,17 @@ local function op_args(job)
 end
 
 -- The plain path (no local changes at risk): one operation, then a notice.
+-- The operation settled with HEAD moved (a merge conflict moves nothing and
+-- never reaches here): record the state move independently of the restore
+-- notice, so a warned or failed stash pop still leaves an undoable record.
+local function record_op(job)
+  capture_state(function(after)
+    record_undo(job.kind, job.before_state, after,
+                (job.kind == "merge" and "merge " or "check out ")
+                  .. job.target)
+  end)
+end
+
 local function run_plain(job)
   job.stage = "op"
   local id = otter.git.run_async(op_args(job), function(result)
@@ -624,6 +758,7 @@ local function run_plain(job)
     end
     if result.code == 0 then
       otter.git.refresh_status()
+      record_op(job)
       finish("info", success_text(job))
       return
     end
@@ -650,48 +785,56 @@ local function smart_checkout(target)
   end
   local job = begin_smart("checkout", target)
   if job == nil then return end
-  local id = otter.git.would_overwrite(target, "checkout", function(result)
-    if result.cancelled then
-      finish(nil, nil)
-      return
-    end
-    if result.code == 0 then
-      run_plain(job)
-    elseif result.code == 1 then
-      confirm_stashed(job, split_nul(result.out))
-    elseif result.code == 2 then
-      worktree_elsewhere(job, result.out)
-    else
-      finish("error", failure_text(result, "git checkout probe failed"))
+  capture_state(function(before)
+    -- an unborn head is never recorded, but the flow still runs
+    job.before_state = before
+    local id = otter.git.would_overwrite(target, "checkout", function(result)
+      if result.cancelled then
+        finish(nil, nil)
+        return
+      end
+      if result.code == 0 then
+        run_plain(job)
+      elseif result.code == 1 then
+        confirm_stashed(job, split_nul(result.out))
+      elseif result.code == 2 then
+        worktree_elsewhere(job, result.out)
+      else
+        finish("error", failure_text(result, "git checkout probe failed"))
+      end
+    end)
+    if id == 0 then
+      finish("warn", "Git is unavailable")
     end
   end)
-  if id == 0 then
-    finish("warn", "Git is unavailable")
-  end
 end
 
 local function smart_merge(source)
   if not writable() then return end
   local job = begin_smart("merge", source)
   if job == nil then return end
-  local id = otter.git.would_overwrite(source, "merge", function(result)
-    if result.cancelled then
-      finish(nil, nil)
-      return
-    end
-    if result.code == 0 then
-      run_plain(job)
-    elseif result.code == 1 then
-      confirm_stashed(job, split_nul(result.out))
-    elseif result.code == 2 then
-      worktree_elsewhere(job, result.out)
-    else
-      finish("error", failure_text(result, "git merge probe failed"))
+  capture_state(function(before)
+    -- an unborn head is never recorded, but the flow still runs
+    job.before_state = before
+    local id = otter.git.would_overwrite(source, "merge", function(result)
+      if result.cancelled then
+        finish(nil, nil)
+        return
+      end
+      if result.code == 0 then
+        run_plain(job)
+      elseif result.code == 1 then
+        confirm_stashed(job, split_nul(result.out))
+      elseif result.code == 2 then
+        worktree_elsewhere(job, result.out)
+      else
+        finish("error", failure_text(result, "git merge probe failed"))
+      end
+    end)
+    if id == 0 then
+      finish("warn", "Git is unavailable")
     end
   end)
-  if id == 0 then
-    finish("warn", "Git is unavailable")
-  end
 end
 
 -- The confirmation: only offered when the probe named overlapping paths.
@@ -776,6 +919,9 @@ run_stashed_op = function(job)
     local op_failed = result.code ~= 0
     local op_text = failure_text(result,
                                  "git " .. command_name(job) .. " failed")
+    if not op_failed then
+      record_op(job) -- HEAD moved, whatever the restore says
+    end
     if not job.stashed then
       if op_failed then
         finish("error", op_text)
@@ -972,15 +1118,16 @@ otter.command.register("git_stash_pop", {
         return
       end
       -- git may print the marker to stdout and the "entry is kept" summary
-      -- to stderr: scan both. The merge view is a marker-aware buffer, not an
-      -- auto-opening pane, so the contract is a notice plus a status refresh
-      -- (the unmerged rows become actionable on the Status tab).
+      -- to stderr: scan both. The merge view is a marker-aware buffer, not
+      -- an auto-opening pane, so the contract is a notice plus a status
+      -- refresh (the unmerged rows become actionable on the Status tab).
       local err = result.err or ""
       local out = result.out or ""
       if string.find(err, "CONFLICT", 1, true) ~= nil
          or string.find(out, "CONFLICT", 1, true) ~= nil then
         otter.git.refresh_status()
-        post("warn", "Stash pop left conflicts; resolve them from the Status tab")
+        post("warn",
+             "Stash pop left conflicts; resolve them from the Status tab")
         return
       end
       post("error", failure_text(result, "git stash pop failed"))
@@ -1045,8 +1192,9 @@ otter.command.register("git_stash_drop", {
               post("warn", "Read-only instance")
               return
             end
-            run_typed(function(cb) return otter.git.stash_drop(index, cb) end,
-                      "git stash drop failed", "Stash dropped")
+            run_typed(
+              function(cb) return otter.git.stash_drop(index, cb) end,
+              "git stash drop failed", "Stash dropped")
           end,
         },
         { label = "Cancel", run = function() end },
@@ -1110,6 +1258,207 @@ otter.command.register("git_worktree_unlock", {
     if row == nil then return end
     run_typed(function(cb) return otter.git.worktree_unlock(row.path, cb) end,
               "git worktree unlock failed", "Worktree unlocked")
+  end,
+})
+
+-- -- G-L5: undo / redo commands ------------------------------------------
+
+-- Read live on every undo/redo: "hard" opts into the confirmation card,
+-- everything else is "soft" (HEAD moves only).
+local function hard_mode()
+  return otter.git.undo_mode == "hard"
+end
+
+local function short_oid(oid)
+  return string.sub(oid, 1, 7)
+end
+
+-- One recorded reset through the typed binding. `hard` also discards
+-- worktree changes, so a caller confirms it first. Exactly one of
+-- on_success/on_failure runs.
+local function reset_head(target, hard, on_success, on_failure)
+  local id = otter.git.reset(target, hard and "hard" or "soft",
+    function(result)
+      if result.cancelled then
+        on_failure()
+        return
+      end
+      if result.code == 0 then
+        otter.git.refresh_status()
+        on_success()
+      else
+        post("error", failure_text(result, "git reset failed"))
+        on_failure()
+      end
+    end)
+  if id == 0 then
+    post("warn", "Git is unavailable")
+    on_failure()
+  end
+end
+
+-- A checkout record is undone by checking its branch out again: a reset
+-- would move the CURRENT branch's ref, which is the wrong branch.
+local function checkout_state(state, on_success, on_failure)
+  local args
+  if state.branch ~= "" then
+    args = { "checkout", state.branch }
+  else
+    args = { "checkout", "--detach", state.head }
+  end
+  local id = otter.git.run_async(args, function(result)
+    if result.cancelled then
+      on_failure()
+      return
+    end
+    if result.code == 0 then
+      otter.git.refresh_status()
+      on_success()
+    else
+      post("error", failure_text(result, "git checkout failed"))
+      on_failure()
+    end
+  end)
+  if id == 0 then
+    post("warn", "Git is unavailable")
+    on_failure()
+  end
+end
+
+-- A record's repo root pins it to one workspace: a workspace switch keeps
+-- the Lua state, so an old record must never reset the new repository's
+-- HEAD. nil = empty stack, false = cleared after a mismatch (already
+-- reported), otherwise the top record.
+local function history_top(stack)
+  local record = stack[#stack]
+  if record == nil then
+    return nil
+  end
+  if record.repo_root ~= otter.workspace.root() then
+    clear_undo()
+    post("warn", "History cleared: workspace changed")
+    return false
+  end
+  return record
+end
+
+-- Undo targets the recorded before-state; the state captured just before
+-- the move becomes the redo anchor. Only one move runs at a time, and the
+-- record is popped by identity after the success (a second Undo pressed
+-- while this one is in flight is refused, so the stacks cannot desync).
+local undo_busy = false
+
+local function apply_record(record, target, hard, on_success, on_failure)
+  if record.kind == "checkout" then
+    checkout_state(target, on_success, on_failure)
+    return
+  end
+  reset_head(target.head, hard, on_success, on_failure)
+end
+
+local function run_history(stack, other, direction, verb)
+  if undo_busy then
+    post("warn", "An undo is already running")
+    return
+  end
+  if smart ~= nil then
+    post("warn", "A git operation is already running")
+    return
+  end
+  local record = history_top(stack)
+  if record == nil then
+    post("warn", "Nothing to " .. verb)
+    return
+  end
+  if record == false then
+    return
+  end
+  local target = direction == "undo" and record.before or record.after
+  -- The record is an operation from `before` to `after`; undoing expects
+  -- to find the after state and redos the before state. An external HEAD
+  -- move invalidates the record: refuse instead of resetting over it.
+  local expected = direction == "undo" and record.after or record.before
+  local function done()
+    undo_busy = false
+    if stack[#stack] ~= record then
+      return -- a stale completion must not pop a newer record
+    end
+    table.remove(stack)
+    other[#other + 1] = record -- the same operation, the other direction
+    post("info", (direction == "undo" and "Undid " or "Redid ")
+                   .. record.label)
+  end
+  local function failed()
+    undo_busy = false
+    -- The record stays: the move did not happen.
+  end
+  -- The move is submitted only after the state check; a hard reset waits
+  -- for its card (the latch is taken when the card's Reset is chosen, so a
+  -- Cancel or a dismissed card cannot leave it latched).
+  local function begin(hard)
+    undo_busy = true
+    capture_state(function(anchor)
+      if anchor == nil then
+        undo_busy = false
+        post("error", "Cannot read HEAD")
+        return
+      end
+      if not same_state(anchor, expected) then
+        undo_busy = false
+        post("warn", "History is stale: HEAD moved outside Otter")
+        return
+      end
+      apply_record(record, target, hard, done, failed)
+    end)
+  end
+  if record.kind ~= "checkout" and hard_mode() then
+    otter.message.post("warn",
+      "Reset --hard to " .. short_oid(target.head)
+        .. "? Uncommitted changes will be lost.", {
+        source = "git",
+        actions = {
+          {
+            label = "Reset",
+            run = function()
+              -- The card can sit while nothing changes; keep the guard.
+              if otter.git.read_only() then
+                post("warn", "Read-only instance")
+                return
+              end
+              begin(true)
+            end,
+          },
+          { label = "Cancel", run = function() end },
+        },
+      })
+    return
+  end
+  begin(false)
+end
+
+local function run_undo()
+  run_history(undo_stack, redo_stack, "undo", "undo")
+end
+
+local function run_redo()
+  run_history(redo_stack, undo_stack, "redo", "redo")
+end
+
+otter.command.register("git_undo", {
+  description = "Git: undo the last Otter write",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    run_undo()
+  end,
+})
+
+otter.command.register("git_redo", {
+  description = "Git: redo the last undone Otter write",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    run_redo()
   end,
 })
 
@@ -1190,5 +1539,7 @@ otter.keymap.bind({
     R = "git_unstage_all",
     c = "git_commit",
     t = "git_panel_toggle",
+    u = "git_undo",
+    U = "git_redo",
   },
 })

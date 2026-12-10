@@ -321,6 +321,15 @@ bool App::git_stash_drop(std::uint64_t job_id, std::size_t index) {
       job_id, git_client_->request_stash_drop(*git_cache_->root(), index));
 }
 
+bool App::git_reset(std::uint64_t job_id, std::string oid, bool hard) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id,
+      git_client_->request_reset(*git_cache_->root(), std::move(oid), hard));
+}
+
 bool App::git_would_overwrite(std::uint64_t job_id, std::string target,
                               git::Overwrite_op op) {
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||

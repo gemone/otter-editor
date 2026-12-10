@@ -468,6 +468,13 @@ public:
   Git_request request_tag_create(std::filesystem::path repo_root,
                                  std::string name);
 
+  // `git reset --soft|--hard <oid>` on the local lane. `oid` must be 4..64
+  // hexadecimal characters (a caller value can never be an option or a ref
+  // expression); anything else settles failed with id 0 without spawning git.
+  // A non-zero exit settles failed with stderr. Main thread only.
+  Git_request request_reset(std::filesystem::path repo_root, std::string oid,
+                            bool hard);
+
   // Typed worktree writes, all on the local lane with k_worktree_timeout.
   // Path arguments must be absolute, free of control bytes and must not
   // begin with '-' (they still follow "--"), so a caller value can never

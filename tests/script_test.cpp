@@ -7628,3 +7628,379 @@ TEST_CASE("git smart: edit_lock refuses writes and restores the prior state") {
   CHECK(app.editor().read_only());
   CHECK(script_value<bool>(*app.script(), "return otter.git.edit_lock(false)"));
 }
+
+// ---------------------------------------------------------------------------
+// G-L5: reflog-based undo / redo
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The newest message, exactly / by prefix.
+bool notice_is(const otter::app::App &app, std::string_view text) {
+  const auto &history = app.notifications().history();
+  return !history.empty() && history.front().text == text;
+}
+
+bool notice_prefix(const otter::app::App &app, std::string_view prefix) {
+  const auto &history = app.notifications().history();
+  return !history.empty() && history.front().text.rfind(prefix, 0) == 0;
+}
+
+// A message anywhere in the centre. The dedup rule refreshes a live message
+// instead of pushing a new history row, so the newer post of an identical
+// warning is invisible in the history order; both spellings mean it landed.
+bool message_exists(const otter::app::App &app, std::string_view text) {
+  if (const otter::app::Message *current = app.notifications().current();
+      current != nullptr && current->text == text)
+    return true;
+  for (const otter::app::Message &message : app.notifications().history())
+    if (message.text == text)
+      return true;
+  return false;
+}
+
+void pump_for(otter::app::App &app, std::chrono::milliseconds span) {
+  const auto deadline = std::chrono::steady_clock::now() + span;
+  while (std::chrono::steady_clock::now() < deadline) {
+    app.service_frame_for_test();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+// rev-parse HEAD without REQUIRE: the first depth-test commit starts on an
+// unborn branch, where HEAD does not resolve yet.
+std::string try_head_oid(const std::filesystem::path &root) {
+  const auto result =
+      otter::git::run(root, {"rev-parse", "HEAD"}, otter::git::k_status_timeout);
+  if (!result.ok())
+    return "";
+  std::string oid = result.out;
+  while (!oid.empty() && (oid.back() == '\n' || oid.back() == '\r'))
+    oid.pop_back();
+  return oid;
+}
+
+// Replace the commit prompt so the command runs without the dialog.
+void patch_commit_prompt(otter::app::App &app, const std::string &message) {
+  sol::state_view view(app.script()->lua_state()->raw());
+  view["_otter_test_commit_message"] = message;
+  view.safe_script("otter.prompt.ask = function(_, cb)"
+                   " cb(_otter_test_commit_message) end");
+}
+
+// The worker moves HEAD when git exits; its Lua callback (pop/push/post)
+// runs when the main thread services the settled slot. `settle` gives that
+// completion time to dispatch.
+void settle(otter::app::App &app, std::chrono::milliseconds span) {
+  pump_for(app, span);
+}
+
+// Trigger one command and wait until HEAD reaches `expected`, then let the
+// completion callback run.
+void command_until_head(otter::app::App &app,
+                        const std::filesystem::path &root,
+                        const char *command, const std::string &expected) {
+  execute_command(app, command);
+  pump_service_until(app, [&] { return try_head_oid(root) == expected; });
+  settle(app, std::chrono::milliseconds(30));
+}
+
+// One commit through the patched prompt, then the after-head record read.
+// `before` is "" for the first (unborn) commit.
+void commit_and_wait(otter::app::App &app,
+                     const std::filesystem::path &root,
+                     const std::string &before) {
+  execute_command(app, "git_commit");
+  pump_service_until(app, [&] { return try_head_oid(root) != before; });
+  settle(app, std::chrono::milliseconds(150));
+}
+
+// An empty stack only warns, so re-running the command is harmless; retrying
+// also outlives the message centre's burst window.
+bool wait_nothing_to_undo(otter::app::App &app) {
+  for (int attempt = 0; attempt < 40; ++attempt) {
+    execute_command(app, "git_undo");
+    for (int frame = 0; frame < 10; ++frame) {
+      if (message_exists(app, "Nothing to undo"))
+        return true;
+      app.service_frame_for_test();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  return false;
+}
+
+bool wait_nothing_to_redo(otter::app::App &app) {
+  for (int attempt = 0; attempt < 40; ++attempt) {
+    execute_command(app, "git_redo");
+    for (int frame = 0; frame < 10; ++frame) {
+      if (message_exists(app, "Nothing to redo"))
+        return true;
+      app.service_frame_for_test();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  return false;
+}
+
+std::string git_text_at(const std::filesystem::path &root,
+                        std::vector<std::string> args) {
+  const auto result =
+      otter::git::run(root, std::move(args), otter::git::k_status_timeout);
+  REQUIRE(result.ok());
+  std::string text = result.out;
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+    text.pop_back();
+  return text;
+}
+
+} // namespace
+
+TEST_CASE("git undo: a commit records and soft undo restores the pre-commit "
+          "head") {
+  const auto root = make_git_repo("otter_l5_undo_commit");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string base_oid = git_head_oid(root);
+  git_write(root / "b.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  patch_commit_prompt(fx.app, "l5 commit");
+  commit_and_wait(fx.app, root, base_oid);
+  CHECK(git_head_oid(root) != base_oid);
+
+  command_until_head(fx.app, root, "git_undo", base_oid);
+  CHECK(notice_prefix(fx.app, "Undid commit"));
+  CHECK(git_head_oid(root) == base_oid);
+  // Soft: every worktree byte survives the reset.
+  CHECK(read_bytes(root / "b.txt") == "two\n");
+  CHECK(read_bytes(root / "a.txt") == "one\n");
+
+  REQUIRE(wait_nothing_to_undo(fx.app));
+  CHECK(git_head_oid(root) == base_oid);
+}
+
+TEST_CASE("git undo: redo restores the post-commit head and drains the "
+          "stack") {
+  const auto root = make_git_repo("otter_l5_redo_commit");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string base_oid = git_head_oid(root);
+  git_write(root / "b.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  patch_commit_prompt(fx.app, "redo me");
+  commit_and_wait(fx.app, root, base_oid);
+  const std::string post_oid = git_head_oid(root);
+  REQUIRE(post_oid != base_oid);
+
+  command_until_head(fx.app, root, "git_undo", base_oid);
+  command_until_head(fx.app, root, "git_redo", post_oid);
+  CHECK(notice_prefix(fx.app, "Redid commit"));
+  CHECK(git_head_oid(root) == post_oid);
+
+  REQUIRE(wait_nothing_to_redo(fx.app));
+  CHECK(git_head_oid(root) == post_oid);
+}
+
+TEST_CASE("git undo: a smart checkout records and undo returns to the "
+          "source branch") {
+  const auto root = make_git_repo("otter_l5_undo_checkout");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string main_oid = git_head_oid(root);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "b.txt", "feature\n");
+  commit_all(root, "feature work");
+  const std::string feature_oid =
+      git_text_at(root, {"rev-parse", "refs/heads/feature"});
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  command_until_head(fx.app, root, "git_checkout_branch", feature_oid);
+  settle(fx.app, std::chrono::milliseconds(150)); // the after-head record
+
+  command_until_head(fx.app, root, "git_undo", main_oid);
+  CHECK(notice_prefix(fx.app, "Undid check out feature"));
+  CHECK(git_head_oid(root) == main_oid);
+  // The undo checks the source branch out again: the feature-only file is
+  // gone (a reset --soft would have moved the WRONG branch's ref).
+  CHECK(git_text(root, {"symbolic-ref", "--short", "HEAD"}).find("main") == 0);
+  CHECK_FALSE(std::filesystem::exists(root / "b.txt"));
+
+  // Redo returns to the feature branch with its bytes.
+  command_until_head(fx.app, root, "git_redo", feature_oid);
+  CHECK(git_text(root, {"symbolic-ref", "--short", "HEAD"}).find("feature") ==
+        0);
+  CHECK(read_bytes(root / "b.txt") == "feature\n");
+}
+
+TEST_CASE("git undo: hard mode confirms the card and discards worktree "
+          "changes") {
+  const auto root = make_git_repo("otter_l5_undo_hard");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string base_oid = git_head_oid(root);
+  git_write(root / "b.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  patch_commit_prompt(fx.app, "hard target");
+  commit_and_wait(fx.app, root, base_oid);
+  command_until_head(fx.app, root, "git_undo", base_oid); // soft
+  execute_command(fx.app, "git_redo");
+  pump_service_until(fx.app,
+                     [&] { return try_head_oid(root) != base_oid; });
+  settle(fx.app, std::chrono::milliseconds(30));
+  const std::string post_oid = git_head_oid(root);
+  REQUIRE(post_oid != base_oid);
+
+  // A dirty tracked file the hard reset must discard.
+  git_write(root / "a.txt", "dirty\n");
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.undo_mode = 'hard'");
+  const std::string title =
+      "Reset --hard to " + base_oid.substr(0, 7) +
+      "? Uncommitted changes will be lost.";
+
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return fx.app.popup_action_count() == 2; });
+  CHECK(fx.app.popup_front_title() == title);
+  const std::vector<std::string> labels = fx.app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Reset");
+  CHECK(labels[1] == "Cancel");
+
+  // Cancel: HEAD and the dirty byte survive; the record stays on the stack.
+  fx.app.popup_run_action(1);
+  CHECK(git_head_oid(root) == post_oid);
+  CHECK(read_bytes(root / "a.txt") == "dirty\n");
+
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return fx.app.popup_action_count() == 2; });
+  fx.app.popup_run_action(0); // Reset
+  pump_service_until(fx.app,
+                     [&] { return try_head_oid(root) == base_oid; });
+  settle(fx.app, std::chrono::milliseconds(30));
+  // The "Undid commit" notice may dedup against the soft undo's identical
+  // post; the reset's effect is the contract.
+  CHECK(read_bytes(root / "a.txt") == "one\n");
+  CHECK_FALSE(std::filesystem::exists(root / "b.txt"));
+}
+
+TEST_CASE("git undo: the stack keeps the newest 100 records") {
+  const auto root = make_git_repo("otter_l5_undo_depth");
+  force_branch_main(root);
+
+  Smart_app fx(root);
+  patch_commit_prompt(fx.app, "depth");
+  std::vector<std::string> oids;
+  oids.reserve(105);
+  for (int i = 0; i < 105; ++i) {
+    git_write(root / "n.txt", std::to_string(i) + "\n");
+    REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+                .ok());
+    const std::string before = try_head_oid(root);
+    execute_command(fx.app, "git_commit");
+    // 105 real commits: the ASan lane needs a wider wall-clock budget.
+    pump_service_until(fx.app,
+                       [&] { return try_head_oid(root) != before; },
+                       std::chrono::seconds(60));
+    settle(fx.app, std::chrono::milliseconds(300)); // after-head record
+    oids.push_back(try_head_oid(root));
+  }
+
+  for (int undo = 0; undo < 100; ++undo) {
+    execute_command(fx.app, "git_undo");
+    pump_service_until(fx.app,
+                       [&] { return try_head_oid(root) == oids[103 - undo]; },
+                       std::chrono::seconds(60));
+    settle(fx.app, std::chrono::milliseconds(30));
+  }
+  CHECK(git_head_oid(root) == oids[4]); // commit 5: the oldest 5 fell off
+
+  // The stack is empty: one more undo moves nothing (a surviving record
+  // would). Head stability is the assertion, not a burst-limited notice.
+  const std::string capped = git_head_oid(root);
+  execute_command(fx.app, "git_undo");
+  settle(fx.app, std::chrono::milliseconds(300));
+  CHECK(git_head_oid(root) == capped);
+}
+
+TEST_CASE("git undo: external git writes are never recorded") {
+  const auto root = make_git_repo("otter_l5_undo_external");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  // A plain command-line commit, not an Otter flow.
+  git_write(root / "b.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "external");
+  const std::string post_oid = git_head_oid(root);
+
+  REQUIRE(wait_nothing_to_undo(fx.app));
+  CHECK(git_head_oid(root) == post_oid);
+}
+
+TEST_CASE("git undo: a read-only instance refuses before touching the stack") {
+  const auto root = make_git_repo("otter_l5_undo_readonly");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string base_oid = git_head_oid(root);
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+
+  execute_command(app, "git_undo");
+  pump_service_until(app,
+                     [&] { return notice_contains(app, "Read-only instance"); });
+  execute_command(app, "git_redo");
+  pump_service_until(app,
+                     [&] { return notice_contains(app, "Read-only instance"); });
+  CHECK(git_head_oid(root) == base_oid);
+}

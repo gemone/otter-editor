@@ -4329,6 +4329,59 @@ TEST_CASE("write W5 stash push, apply keeps, drop removes and pop restores") {
   REQUIRE(find_stash(*stashes.entries, "stash@{1}") != nullptr);
 }
 
+TEST_CASE("write W6 reset moves HEAD softly, hard discards and bad oids "
+          "refuse") {
+  const auto root = make_commit_repo("otter_git_write_w6");
+  git_ok(root, {"config", "core.autocrlf", "false"});
+  const std::string base = chomp(git_ok(root, {"rev-parse", "HEAD"}).out);
+  write_file(root / "b.txt", "second\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "second", 1);
+  REQUIRE(chomp(git_ok(root, {"rev-parse", "HEAD"}).out) != base);
+  write_file(root / "a.txt", "dirty\n");
+  otter::git::Client client;
+
+  // Soft: HEAD moves, the worktree and the index keep every byte.
+  const Git_snapshot soft =
+      settle_git(client.request_reset(root, base, false).slot);
+  CHECK_FALSE(soft.failed);
+  CHECK_FALSE(soft.no_repo);
+  CHECK(soft.exit_code == 0);
+  CHECK(chomp(git_ok(root, {"rev-parse", "HEAD"}).out) == base);
+  CHECK(read_text(root / "a.txt") == "dirty\n");
+  CHECK(read_text(root / "b.txt") == "second\n");
+
+  // Hard: HEAD, the index and the worktree all go back to `base`.
+  const Git_snapshot hard =
+      settle_git(client.request_reset(root, base, true).slot);
+  CHECK_FALSE(hard.failed);
+  CHECK(hard.exit_code == 0);
+  CHECK(chomp(git_ok(root, {"rev-parse", "HEAD"}).out) == base);
+  CHECK(read_text(root / "a.txt") == "base\n");
+  CHECK_FALSE(std::filesystem::exists(root / "b.txt"));
+
+  // Everything that is not 4..64 hex is refused before a process starts.
+  const std::vector<std::string> bad = {"HEAD", "main", "-p", "abc",
+                                        std::string(65, 'a')};
+  for (const std::string &oid : bad) {
+    const otter::git::Git_request request =
+        client.request_reset(root, oid, false);
+    CHECK(request.id == 0);
+    REQUIRE(request.slot != nullptr);
+    const Git_snapshot snapshot = settle_git(request.slot);
+    CHECK(snapshot.failed);
+    CHECK(snapshot.error == "invalid reset target");
+    CHECK_FALSE(snapshot.no_repo);
+  }
+
+  const auto dir = otter::test::fresh_temp_dir("otter_git_write_w6_nonrepo");
+  std::filesystem::create_directories(dir);
+  const Git_snapshot outside =
+      settle_git(client.request_reset(dir, base, false).slot);
+  CHECK(outside.no_repo);
+  CHECK_FALSE(outside.failed);
+}
+
 TEST_CASE("stash patch S1 a stashed change reads back as raw patch text") {
   const auto root = make_commit_repo("otter_git_stash_patch_s1");
   write_file(root / "a.txt", "stashed line\n");

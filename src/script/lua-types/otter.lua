@@ -980,6 +980,15 @@ function otter.git.save_all_dirty(cb) end
 ---@return boolean
 function otter.git.edit_lock(on) end
 
+---Reset HEAD to `oid` (`git reset --soft|--hard <oid>`, the undo/redo
+---transport): soft moves HEAD only; hard also discards worktree changes.
+---The oid must be 4..64 hex characters; anything else submits no job.
+---@param oid string
+---@param mode string
+---@param cb function
+---@return integer
+function otter.git.reset(oid, mode, cb) end
+
 -- otter.git.menu: the panel's context menu, declarative data (G-V2c-1). The
 -- bindings create an empty table on every state build; providers assign
 -- per-tab arrays. A right-press over a non-header row builds the active tab's
@@ -1038,6 +1047,29 @@ otter.git.menu = {}
 --   { name = "Open in GitHub", command = "gh browse {{file}}" },
 -- }
 otter.git.custom_commands = {}
+
+-- otter.git.undo_mode: how the built-in `git_undo` / `git_redo` commands
+-- move HEAD (G-L5). Read LIVE on every undo/redo, so a config reload changes
+-- the behaviour. "soft" (the default and every other value) runs
+-- `git reset --soft` and keeps the index and worktree bytes; "hard" runs
+-- `git reset --hard` only after a two-action `Reset --hard to <short>?
+-- Uncommitted changes will be lost.` card (Reset / Cancel) plus a second
+-- read-only check. The card also gates redo.
+--
+-- The stacks are session state in the git plugin (depth 100, oldest
+-- dropped): they record ONLY HEAD moves made by Otter's own write flows —
+-- commit, the smart checkout/merge success paths, and stash pop/apply/drop
+-- (a stash write usually leaves HEAD unchanged, so it records nothing).
+-- Command-line git usage is invisible. `<leader>g u` / `<leader>g U` run
+-- `git_undo` / `git_redo`; an empty stack warns `Nothing to undo` /
+-- `Nothing to redo`. A workspace switch keeps the Lua state, so a record
+-- whose stored repository root no longer matches clears both stacks with
+-- `History cleared: workspace changed`. Undo also refuses on a read-only
+-- instance (`Read-only instance`) like every other write command.
+--
+-- The stacks die with the Lua state on a script reload: that is the session
+-- scope. otter.git.undo_mode = "soft"
+otter.git.undo_mode = "soft"
 
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay
 -- protected Lua functions held by the dialog; on_submit receives the final

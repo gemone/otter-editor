@@ -2229,6 +2229,17 @@ Git_request Client::request_tag_create(std::filesystem::path repo_root,
                     k_local_timeout);
 }
 
+Git_request Client::request_reset(std::filesystem::path repo_root,
+                                  std::string oid, bool hard) {
+  if (impl_->shutting_down)
+    return {};
+  if (oid.size() < 4 || oid.size() > 64 || !is_hex_oid(oid))
+    return rejected_git("invalid reset target");
+  return submit_git(std::move(repo_root),
+                    {"reset", hard ? "--hard" : "--soft", std::move(oid)},
+                    k_local_timeout);
+}
+
 Git_request Client::request_worktree_add(std::filesystem::path repo_root,
                                          std::filesystem::path path,
                                          Worktree_add_mode mode,

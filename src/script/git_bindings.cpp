@@ -270,6 +270,10 @@ void Git_bindings::bind_all(sol::state &lua) {
   // The custom command table (G-L4): another plain field, reset to empty on
   // every state build; the git plugin reads it live when its picker opens.
   git["custom_commands"] = lua.create_table();
+  // The undo mode (G-L5): a plain field, "soft" on every state build. The git
+  // plugin reads it live on every undo/redo; anything but "hard" means
+  // "soft". A config that assigns "hard" opts into the confirmation card.
+  git["undo_mode"] = "soft";
 
   // otter.git.status(): nil when no session, no kernel (OTTER_NO_GIT), no
   // bound repository, or no snapshot installed yet. ensure_fresh() only
@@ -629,6 +633,45 @@ void Git_bindings::bind_all(sol::state &lua) {
     });
   });
   record_api_entry(manifest, "git.edit_lock", "on:boolean", "boolean");
+
+  // otter.git.reset(oid, mode, cb): `git reset --soft|--hard <oid>` through
+  // the kernel's typed validation (4..64 hex; any other shape is refused
+  // with id 0 so a caller value can never become an option).
+  git.set_function(
+      "reset",
+      [app, &engine](sol::object oid_obj, sol::object mode_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return guarded("otter.git.reset", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning("otter.git.reset: no editor session");
+                           return 0;
+                         }
+                         const auto oid =
+                             read_string("otter.git.reset", oid_obj);
+                         if (!oid)
+                           return 0;
+                         const auto mode =
+                             read_string("otter.git.reset", mode_obj);
+                         if (!mode)
+                           return 0;
+                         bool hard = false;
+                         if (*mode == "hard") {
+                           hard = true;
+                         } else if (*mode != "soft") {
+                           log_.warning(
+                               "otter.git.reset: mode must be 'soft' or 'hard'");
+                           return 0;
+                         }
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, oid = *oid, hard](std::uint64_t id) {
+                               return app->git_reset(id, oid, hard);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.reset", "oid:string, mode:string, cb:function",
+                   "integer");
 
   // otter.git.cancel(id): drop the callback and mark the App entry. The
   // process is not killed (Client has no per-job cancel); a running command

@@ -315,6 +315,22 @@ void Git_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "git.status", "", "table|nil");
 
+  // otter.git.repo_root(): the bound repository's root as UTF-8 — the base
+  // every status row's path is relative to (G18-EXT2). A getter: no session,
+  // no kernel (OTTER_NO_GIT) and no bound repository all answer the silent
+  // "", never a misuse.
+  git.set_function("repo_root", [app]() -> std::string {
+    return guarded("otter.git.repo_root", std::string{}, [&]() -> std::string {
+      if (app == nullptr)
+        return {};
+      git::State_cache *cache = app->git_cache();
+      if (cache == nullptr || !cache->root())
+        return {};
+      return path_to_utf8(*cache->root()).value_or("");
+    });
+  });
+  record_api_entry(manifest, "git.repo_root", "", "string");
+
   // otter.git.panel_selection(): the selected row of the panel's ACTIVE tab,
   // or nil. The tab drives the shape: the Status table keeps its porcelain
   // fields, Branches answer {tab, name}, Tags {tab, name, oid}, Remotes

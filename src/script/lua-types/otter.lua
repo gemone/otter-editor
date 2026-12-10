@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (248 rows at this revision: 233 dotted declarations + 15 doc: rows) by
+-- (249 rows at this revision: 234 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -894,6 +894,12 @@ function otter.git.panel_selection() end
 ---@return boolean
 function otter.git.refresh_status() end
 
+---The bound repository's root as UTF-8 — the base every status row's path is
+---relative to. "" without a session, the git kernel (OTTER_NO_GIT) or a bound
+---repository; a getter, so no session is never a misuse.
+---@return string
+function otter.git.repo_root() end
+
 ---True when another instance owns the workspace writer lock (D13): every
 ---write action must refuse.
 ---@return boolean
@@ -1131,11 +1137,14 @@ otter.git.undo_mode = "soft"
 -- cadence of a status refetch.
 -- undo.mode ("soft"|"hard", default "soft"): "hard" opts into the reset
 -- confirmation card; nil falls back to otter.git.undo_mode.
+-- conflict.auto_open (boolean, default true): a merge or stash-pop conflict
+-- opens its first openable conflicted file; false leaves the focus alone.
 -- otter.git.config = {
 --   smart = { stash_prefix = "otter-smart-checkout" },
 --   commit = { template = "" },
 --   status = { ttl_ms = 5000 },
 --   undo = { mode = "soft" },
+--   conflict = { auto_open = true },
 -- }
 otter.git.config = {}
 

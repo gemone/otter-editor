@@ -92,6 +92,141 @@ local function emit_operation(op, target)
   otter.hook.emit("on_git_operation", { op = op, target = target or "" })
 end
 
+-- -- G18-EXT2: opening the first conflicted file ----------------------------
+--
+-- A conflict event only ARMS the policy: the hook runs inside the
+-- completed-job callback, before the refresh_status() it queued has
+-- installed the unmerged rows, so nothing here reads the snapshot. The next
+-- on_git_status install that carries unmerged rows opens the FIRST openable
+-- conflicted file; every event opens at most one file and a refused open is
+-- never retried (the latch is consumed BEFORE the open).
+local conflict_pending, conflict_attempts, conflict_root = false, 0, nil
+
+-- How many unmerged-free installs a latched event waits for before it is
+-- dropped: an unrelated refetch can land between the conflict and the rows
+-- that report it.
+local CONFLICT_ATTEMPTS = 3
+
+local function disarm_conflict()
+  conflict_pending, conflict_attempts, conflict_root = false, 0, nil
+end
+
+local function arm_conflict()
+  conflict_pending, conflict_attempts = true, 0
+  conflict_root = otter.workspace.root()
+end
+
+-- otter.git.config.conflict.auto_open, read live like every other field:
+-- a missing section or a wrong-typed value keeps the default (true).
+local function conflict_auto_open()
+  local value = config_section("conflict").auto_open
+  if type(value) ~= "boolean" then
+    return true
+  end
+  return value
+end
+
+-- The surfaces that own the keyboard: a redirect or a modal card must not
+-- lose it to a background open.
+local function keyboard_busy()
+  local state = otter.state.current()
+  if state == "mx" or state == "prompt" or state == "popup"
+     or state == "fuzzy" or state == "browser" or state == "references"
+     or state == "panel" then
+    return true
+  end
+  -- A focused terminal consumes raw input without a redirect state of its
+  -- own: it is an ordinary panel whose kind is "terminal".
+  local focused = otter.panel.focused()
+  return focused ~= "" and otter.panel.kind(focused) == "terminal"
+end
+
+-- Two product paths spelled the same. Windows may mix separators and differs
+-- in case; symlinks and 8.3 aliases are not resolved (docs 16.2), so a miss
+-- only falls back to the switch the policy normally avoids.
+local function same_path(a, b)
+  local function normalized(path)
+    path = string.gsub(path, "\\", "/")
+    if package.config:sub(1, 1) == "\\" then
+      path = string.lower(path)
+    end
+    return path
+  end
+  return normalized(a) == normalized(b)
+end
+
+-- The first openable unmerged row's repo-relative path, plus whether the
+-- snapshot carries any unmerged row at all. Only a both-deleted row (index
+-- "D", worktree "D") has no file in the worktree: opening it would only add
+-- App's "Open failed" notice, which the policy promises not to add, so those
+-- rows are skipped. UD and DU keep one side's content in the worktree (ours
+-- for UD, theirs for DU), so they open like any other unmerged row.
+local function first_conflicted_path(snapshot)
+  if snapshot == nil then
+    return nil, false
+  end
+  local seen = false
+  for _, file in ipairs(snapshot.files or {}) do
+    if file.unmerged then
+      seen = true
+      local both_deleted = file.index == "D" and file.worktree == "D"
+      if not both_deleted and type(file.path) == "string"
+         and file.path ~= "" then
+        return file.path, true
+      end
+    end
+  end
+  return nil, seen
+end
+
+local function auto_open_conflict(snapshot)
+  if not conflict_pending then
+    return
+  end
+  -- The workspace moved under the latch: the rows would name another
+  -- repository's paths, so the event is dropped.
+  if conflict_root ~= otter.workspace.root() then
+    disarm_conflict()
+    return
+  end
+  if not conflict_auto_open() then
+    disarm_conflict()
+    return
+  end
+  local relative, unmerged_seen = first_conflicted_path(snapshot)
+  if relative == nil then
+    if unmerged_seen then
+      -- Every unmerged row is both-deleted (DD): the worktree holds none of
+      -- them, nothing is openable, and the event is spent.
+      disarm_conflict()
+      return
+    end
+    conflict_attempts = conflict_attempts + 1
+    if conflict_attempts >= CONFLICT_ATTEMPTS then
+      disarm_conflict()
+    end
+    return
+  end
+  -- Consume BEFORE the open: one event, one file, no retry.
+  disarm_conflict()
+  local root = otter.git.repo_root()
+  if root == "" then
+    return
+  end
+  local path = root .. "/" .. relative
+  -- Unsaved bytes stay where the user left them: an already-open modified
+  -- target is never switched to.
+  for _, tab in ipairs(otter.tab.list()) do
+    if same_path(tab.path, path) and tab.modified then
+      return
+    end
+  end
+  if keyboard_busy() then
+    return
+  end
+  otter.filetree.open(path)
+end
+
 local function emit_conflict(op, target, out)
   otter.hook.emit("on_git_conflict", {
     op = op,
@@ -100,8 +235,18 @@ local function emit_conflict(op, target, out)
   })
 end
 
+-- The latch is armed on the EVENT, not in emit_conflict: every emitter (this
+-- plugin's write actions, tests, external plugins) reaches the policy through
+-- the same hook, so a direct otter.hook.emit arms it too. The callback runs
+-- synchronously inside emit, and repeated emissions re-arm idempotently.
+otter.hook.add("on_git_conflict", function()
+  arm_conflict()
+end)
 otter.hook.add("on_git_repo", function()
   apply_status_ttl()
+  -- A repository switch drops a latched event: its rows belong to the old
+  -- root.
+  disarm_conflict()
   -- A root switch invalidates the old snapshot even when status() is still nil
   -- (the cache was rebound): remember(nil) clears.
   remember(otter.git.status())
@@ -109,6 +254,7 @@ end)
 otter.hook.add("on_git_status", function(s)
   apply_status_ttl()
   remember(s)
+  auto_open_conflict(s)
 end)
 
 -- Prefer the hook-maintained snapshot for the current workspace root; ask the

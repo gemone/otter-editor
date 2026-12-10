@@ -8567,3 +8567,527 @@ TEST_CASE("git bindings: set_status_ttl validates its argument") {
                            "return otter.git.set_status_ttl(1500)"));
   CHECK(fx.app.git_cache()->ttl() == std::chrono::milliseconds(1500));
 }
+
+// ---------------------------------------------------------------------------
+// G18-EXT2: a conflict event opens the first conflicted file
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The UTF-8 spelling of a path, the way the bindings hand it to Lua.
+std::string utf8_path(const std::filesystem::path &path) {
+  const std::u8string text = path.u8string();
+  return std::string(reinterpret_cast<const char *>(text.data()), text.size());
+}
+
+// The absolute path the policy builds for one repo-relative status row: the
+// product concatenates the UTF-8 root and "/" .. relative, so the fixture
+// must too (fs::path / relative would use the host separator).
+std::string repo_path(const otter::app::App &app, const char *relative) {
+  REQUIRE(app.git_cache() != nullptr);
+  REQUIRE(app.git_cache()->root().has_value());
+  return utf8_path(*app.git_cache()->root()) + "/" + relative;
+}
+
+std::string active_tab_path(otter::app::App &app) {
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("ACTIVE_PATH = otter.tab.active().path");
+  return view["ACTIVE_PATH"].get<std::string>();
+}
+
+long long tab_count(otter::app::App &app) {
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("TAB_COUNT = otter.tab.count()");
+  return lua_integer(view, "TAB_COUNT");
+}
+
+// A `feature` branch that conflicts with `main` on every named file: both
+// sides rewrite the same line, so a merge leaves each one unmerged.
+void make_merge_conflict(const std::filesystem::path &root,
+                         const std::vector<std::string> &files) {
+  for (const std::string &file : files)
+    git_write(root / file, "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  for (const std::string &file : files)
+    git_write(root / file, "one\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  for (const std::string &file : files)
+    git_write(root / file, "one\nmain\n");
+  commit_all(root, "main edit");
+}
+
+// The PLAIN merge conflict text (the stashed branch appends a clause), so
+// an exact match pins which branch of the state machine ran.
+bool merge_conflict_notice(const otter::app::App &app) {
+  const auto &history = app.notifications().history();
+  return !history.empty() &&
+         history.front().text ==
+             "Merge conflicts — resolve them from the Status tab";
+}
+
+// Merge `feature` through the panel and wait for the conflict notice: the
+// latch is armed inside that callback.
+void merge_feature(otter::app::App &app) {
+  auto *panel = open_branches(app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(app, "git_merge_branch");
+  pump_service_until(app, [&] { return merge_conflict_notice(app); });
+}
+
+// Pump until one status read that carries the conflict rows settled after
+// the call: the negative cases need a snapshot the policy could have acted
+// on. The event sequence (not install_seq) is the wait: an identical
+// refetch installs no new content and leaves the install sequence alone.
+void pump_until_conflict_install(otter::app::App &app) {
+  for (int round = 0; round < 20; ++round) {
+    app.git_refresh_status();
+    const std::uint64_t events = app.git_cache()->events();
+    pump_service_until(app,
+                       [&] { return app.git_cache()->events() > events; });
+    if (unmerged_present(app))
+      return;
+  }
+  FAIL("no conflict snapshot installed");
+}
+
+// Arm the policy and hand it one crafted snapshot. The real merge/pop flows
+// are covered above; these cases pin the guards around the open.
+void emit_git_conflict(otter::app::App &app) {
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("otter.hook.emit('on_git_conflict', { op = 'merge', "
+                   "target = 'feature', out = 'CONFLICT' })");
+}
+
+void emit_git_status_rows(otter::app::App &app, const std::string &rows) {
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script("otter.hook.emit('on_git_status', { files = " + rows +
+                   " })");
+}
+
+void fire_conflict_with_rows(otter::app::App &app, const std::string &rows) {
+  emit_git_conflict(app);
+  emit_git_status_rows(app, rows);
+}
+
+// One openable unmerged row: both sides modified a.txt.
+constexpr const char *kModifiedUnmergedRow =
+    "{ { path = 'a.txt', index = 'U', worktree = 'U', unmerged = true } }";
+
+// The whole history, not just the front: a later notice may have buried an
+// "Open failed".
+bool any_notice_contains(const otter::app::App &app, std::string_view part) {
+  for (const auto &notice : app.notifications().history())
+    if (notice.text.find(part) != std::string::npos)
+      return true;
+  return false;
+}
+
+} // namespace
+
+TEST_CASE("git conflict: a merge conflict opens the first conflicted file") {
+  const auto root = make_git_repo("otter_ext2_merge_first");
+  force_branch_main(root);
+  make_merge_conflict(root, {"a.txt"});
+
+  Smart_app fx(root);
+  const long long before = tab_count(fx.app);
+  merge_feature(fx.app);
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: only the first of two conflicted files opens") {
+  const auto root = make_git_repo("otter_ext2_merge_two");
+  force_branch_main(root);
+  make_merge_conflict(root, {"a_first.txt", "b_second.txt"});
+
+  Smart_app fx(root);
+  const long long before = tab_count(fx.app);
+  merge_feature(fx.app);
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a_first.txt");
+  });
+  CHECK(tab_count(fx.app) == before);
+
+  // Both rows are unmerged, and a further refetch carries them again: one
+  // conflict event opens one file.
+  REQUIRE(fx.app.git_cache()->get().has_value());
+  std::size_t unmerged = 0;
+  for (const otter::git::File_status &file :
+       fx.app.git_cache()->get()->files)
+    if (file.unmerged)
+      ++unmerged;
+  CHECK(unmerged == 2);
+
+  pump_until_conflict_install(fx.app);
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a_first.txt"));
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: an open clean conflicted file is switched to") {
+  const auto root = make_git_repo("otter_ext2_open_clean");
+  force_branch_main(root);
+  git_write(root / "other.txt", "other\n");
+  make_merge_conflict(root, {"a.txt"});
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.load_file(repo_path(fx.app, "a.txt")));
+  REQUIRE(fx.app.load_file(repo_path(fx.app, "other.txt")));
+  const long long before = tab_count(fx.app);
+  REQUIRE(active_tab_path(fx.app) == repo_path(fx.app, "other.txt"));
+
+  merge_feature(fx.app);
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: an open modified conflicted file is left alone") {
+  const auto root = make_git_repo("otter_ext2_open_modified");
+  force_branch_main(root);
+  git_write(root / "other.txt", "other\n");
+  make_merge_conflict(root, {"a.txt"});
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.load_file(repo_path(fx.app, "a.txt")));
+  REQUIRE(fx.app.editor().on_text_input("X"));
+  REQUIRE(fx.app.load_file(repo_path(fx.app, "other.txt")));
+  const long long before = tab_count(fx.app);
+  REQUIRE(active_tab_path(fx.app) == repo_path(fx.app, "other.txt"));
+
+  merge_feature(fx.app);
+  pump_until_conflict_install(fx.app);
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "other.txt"));
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: a stash pop conflict opens the conflicted file") {
+  const auto root = make_git_repo("otter_ext2_stash_pop");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  // A user stash whose hunk overlaps the commit that follows it.
+  git_write(root / "a.txt", "one\nlocal\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-u", "-m", "conflict"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\ncommitted\n");
+  commit_all(root, "move the line");
+
+  Smart_app fx(root);
+  const long long before = tab_count(fx.app);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Stash");
+  pump_service_until(fx.app, [&] { return !panel->rows().empty(); });
+  std::size_t stash_row = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (panel->rows()[i].id == "stash@{0}")
+      stash_row = i;
+  REQUIRE(stash_row < panel->rows().size());
+  REQUIRE(panel->select_row(stash_row));
+
+  execute_command(fx.app, "git_stash_pop");
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: conflict.auto_open = false opens nothing") {
+  const auto root = make_git_repo("otter_ext2_disabled");
+  force_branch_main(root);
+  make_merge_conflict(root, {"a.txt"});
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.conflict = { auto_open = false }");
+  const long long before = tab_count(fx.app);
+  merge_feature(fx.app);
+  pump_until_conflict_install(fx.app);
+  CHECK(active_tab_path(fx.app).empty());
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: two unmerged-free snapshots still open the file") {
+  const auto root = make_git_repo("otter_ext2_late_rows");
+  force_branch_main(root);
+  make_merge_conflict(root, {"a.txt"});
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.hook.add("on_git_conflict", function()
+      -- Two installs without unmerged rows land before the real one.
+      otter.hook.emit("on_git_status", { files = {} })
+      otter.hook.emit("on_git_status", { files = {} })
+    end)
+  )lua");
+  merge_feature(fx.app);
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+}
+
+TEST_CASE("git conflict: three unmerged-free snapshots drop the latch") {
+  const auto root = make_git_repo("otter_ext2_dropped");
+  force_branch_main(root);
+  make_merge_conflict(root, {"a.txt"});
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    otter.hook.add("on_git_conflict", function()
+      for _ = 1, 3 do
+        otter.hook.emit("on_git_status", { files = {} })
+      end
+    end)
+  )lua");
+  const long long before = tab_count(fx.app);
+  merge_feature(fx.app);
+  pump_until_conflict_install(fx.app);
+  CHECK(active_tab_path(fx.app).empty());
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: a missing auto_open falls back to true") {
+  const auto root = make_git_repo("otter_ext2_default_nil");
+  force_branch_main(root);
+  make_merge_conflict(root, {"a.txt"});
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.conflict = { auto_open = nil }");
+  const long long before = tab_count(fx.app);
+  merge_feature(fx.app);
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: a non-boolean auto_open falls back to true") {
+  const auto root = make_git_repo("otter_ext2_default_type");
+  force_branch_main(root);
+  make_merge_conflict(root, {"a.txt"});
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.conflict = { auto_open = 'no' }");
+  const long long before = tab_count(fx.app);
+  merge_feature(fx.app);
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: an open prompt keeps the keyboard") {
+  const auto root = make_git_repo("otter_ext2_prompt_busy");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.prompt.ask('Q', function() end)");
+  view.safe_script("STATE_NOW = otter.state.current()");
+  REQUIRE(view["STATE_NOW"].get<std::string>() == "prompt");
+  const long long before = tab_count(fx.app);
+  fire_conflict_with_rows(fx.app, kModifiedUnmergedRow);
+  CHECK(active_tab_path(fx.app).empty());
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: a focused terminal keeps the keyboard") {
+  const auto root = make_git_repo("otter_ext2_terminal_busy");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    assert(otter.panel.show("terminal"))
+    assert(otter.panel.focus("terminal"))
+    TERM_KIND = otter.panel.kind(otter.panel.focused())
+    TERM_STATE = otter.state.current()
+  )lua");
+  REQUIRE(view["TERM_KIND"].get<std::string>() == "terminal");
+  // The focused terminal holds the keyboard through its panel kind, not a
+  // redirect state: the active state is normal mode, which the state list
+  // does not enumerate.
+  CHECK(view["TERM_STATE"].get<std::string>() == "normal");
+  const long long before = tab_count(fx.app);
+  fire_conflict_with_rows(fx.app, kModifiedUnmergedRow);
+  CHECK(active_tab_path(fx.app).empty());
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: an open redirect list panel keeps the keyboard") {
+  const auto root = make_git_repo("otter_ext2_panel_busy");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    assert(otter.font.open_picker())
+    PANEL_STATE = otter.state.current()
+  )lua");
+  REQUIRE(view["PANEL_STATE"].get<std::string>() == "panel");
+  const long long before = tab_count(fx.app);
+  fire_conflict_with_rows(fx.app, kModifiedUnmergedRow);
+  CHECK(active_tab_path(fx.app).empty());
+  CHECK(tab_count(fx.app) == before);
+}
+
+TEST_CASE("git conflict: a workspace switch drops the latched event") {
+  const auto root = make_git_repo("otter_ext2_switch_a");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const auto other = make_git_repo("otter_ext2_switch_b");
+  force_branch_main(other);
+  git_write(other / "b.txt", "two\n");
+  commit_all(other, "base");
+
+  Smart_app fx(root);
+  const std::string target = repo_path(fx.app, "a.txt");
+  const long long before = tab_count(fx.app);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  // Arm on repository A, then move the workspace away BEFORE the snapshot
+  // naming A's conflicted row arrives. The plugin clears the latch lazily,
+  // when the next install compares its root with the current workspace.
+  emit_git_conflict(fx.app);
+  view.safe_script("assert(otter.workspace.set_root('" + utf8_path(other) +
+                   "'))");
+  emit_git_status_rows(fx.app, kModifiedUnmergedRow);
+  CHECK(active_tab_path(fx.app) != target);
+  CHECK(tab_count(fx.app) == before);
+  CHECK_FALSE(any_notice_contains(fx.app, "Open failed"));
+}
+
+TEST_CASE("git conflict: a UD row opens because the file still exists") {
+  const auto root = make_git_repo("otter_ext2_ud_open");
+  force_branch_main(root);
+  git_write(root / "a_deleted.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"rm", "-q", "a_deleted.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "feature deletes");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a_deleted.txt", "one\nmain\n");
+  commit_all(root, "main edits");
+
+  // feature deleted the file while main modified it, so the merge leaves a
+  // UD row: index "U", worktree "D". Only the worktree letter says the
+  // incoming side deleted; main's version is still on disk, so the row is
+  // openable and must not be skipped.
+  Smart_app fx(root);
+  const long long before = tab_count(fx.app);
+  merge_feature(fx.app);
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a_deleted.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a_deleted.txt"));
+  CHECK(tab_count(fx.app) == before);
+  CHECK_FALSE(any_notice_contains(fx.app, "Open failed"));
+}
+
+TEST_CASE("git conflict: a DD-only conflict drops the latch") {
+  const auto root = make_git_repo("otter_ext2_dd_latch");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  // A real DD row names a path that is gone from the worktree, so drop the
+  // file to keep the crafted snapshot faithful: an unfiltered open would hit
+  // "Open failed".
+  std::filesystem::remove(root / "a.txt");
+
+  // Only a both-deleted row (index "D", worktree "D") has no worktree file.
+  // Git's plain both-delete merge is clean, and the rename/rename merge that
+  // does carry a DD row adds openable AU/UA rows beside it, so the snapshot
+  // here is crafted to isolate the DD filter (like the sibling crafted-row
+  // cases).
+  Smart_app fx(root);
+  const long long before = tab_count(fx.app);
+  fire_conflict_with_rows(
+      fx.app,
+      "{ { path = 'a.txt', index = 'D', worktree = 'D', unmerged = true } }");
+  CHECK(active_tab_path(fx.app).empty());
+  CHECK(tab_count(fx.app) == before);
+  CHECK_FALSE(any_notice_contains(fx.app, "Open failed"));
+
+  // The latch is already gone: a later snapshot carrying a normal openable
+  // unmerged row must not open it either.
+  emit_git_status_rows(
+      fx.app,
+      "{ { path = 'a.txt', index = 'U', worktree = 'U', unmerged = true } }");
+  CHECK(active_tab_path(fx.app).empty());
+  CHECK(tab_count(fx.app) == before);
+  CHECK_FALSE(any_notice_contains(fx.app, "Open failed"));
+}
+
+TEST_CASE("git bindings: repo_root answers the bound root or an empty "
+          "string") {
+  const auto root = make_git_repo("otter_ext2_repo_root");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+
+  {
+    const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                                root.string().c_str());
+    otter::app::App app;
+    REQUIRE(app.script() != nullptr);
+    pump_service_until(app,
+                       [&] { return app.git_cache()->root().has_value(); });
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script("ROOT_NOW = otter.git.repo_root()");
+    CHECK(view["ROOT_NOW"].get<std::string>() ==
+          utf8_path(*app.git_cache()->root()));
+  }
+
+  // Outside a repository the kernel binds nothing: the getter is a silent "".
+  {
+    const std::string dir =
+        otter::test::fresh_temp_dir("otter_ext2_repo_root_none");
+    std::filesystem::create_directories(dir);
+    const otter::test::Scoped_env_var workspace("OTTER_ROOT", dir.c_str());
+    otter::app::App app;
+    REQUIRE(app.script() != nullptr);
+    pump_service_until(app, [&] { return app.git_install_count() >= 1; });
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script("ROOT_NONE = otter.git.repo_root()");
+    CHECK(view["ROOT_NONE"].get<std::string>().empty());
+  }
+}

@@ -156,7 +156,7 @@ struct Repo_status { Branch_status branch; std::vector<File_status> files; };
 |---|---|
 | 分支列表 | `git branch -a --sort=refname --format="%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)"`（跳过非 `refs/heads\|refs/remotes` 的 detached 伪行与 `refs/remotes/*/HEAD` 符号引用） |
 | 切换 / 创建 / 删除 / 重命名 | `checkout <b>` / `checkout -b <b>` / `branch -d|-D <b>` / `branch -m <old> <new>` |
-| Rebase / Cherry-pick / Revert | 对应命令（本地 lane；冲突进 Merge 视图） |
+| Rebase / Cherry-pick / Revert | 对应命令（本地 lane；冲突后自动打开第一个可打开的冲突文件，见 16.2） |
 | Remote 列表 / 增删 | `remote -v` / `remote add|remove` |
 | Fetch / Pull / Push | 对应命令（网络 lane） |
 | Stash 列表 / push / pop / apply / drop | `stash list|push -u -m|pop|apply|drop` |
@@ -234,7 +234,8 @@ struct Worktree_info {
     Rename / Delete。
   - History：点击提交详情（文件列表 + diff）；右键 Checkout / Cherry-pick / Revert /
     Copy Hash（复制走 `otter.clipboard.set`）。
-  - Stash：View Diff 进 Diff 视图；Pop 冲突进 Merge 视图。
+  - Stash：View Diff 进 Diff 视图；Pop 冲突后自动打开第一个可打开的冲突文件
+    （冲突缓冲内标记着色，见 16.2）。
   - Worktrees：双击/[switch] 切 Workspace；右键 Open in New Window / Remove / Lock /
     Unlock / Move / Repair。
 - 冲突时面板折叠到最小宽度；冲突清零后恢复；可拖分割线。
@@ -302,10 +303,11 @@ builtin/plugins/git.lua          唯一入口（lazy）
 3. will_be_overwritten → 确认 → `save_all_dirty_buffers` → 编辑锁 →
    `stash push -u -m "otter-smart-checkout"` → `checkout` → 成功 `stash pop`，
    失败 `stash pop` 恢复并报错；
-4. `stash pop` 冲突 → 打开 merge 视图；
+4. `stash pop` 冲突 → 自动打开第一个可打开的冲突文件（见 16.2）；
 5. 目标分支已在其他 worktree 检出 → 建议切到该 worktree（不硬切）。
 
-`smart_merge(source)` 同构；merge 自身冲突时不 pop stash，直接进 merge 视图。
+`smart_merge(source)` 同构；merge 自身冲突时不 pop stash，直接自动打开第一个
+可打开的冲突文件（见 16.2）。
 
 `check_local_change_state` 实现：`git merge-tree`/`git diff --quiet <branch>` 组合判断
 （kernel 暴露 `would_overwrite(branch, op)`），避免 Lua 拼复杂命令。
@@ -576,7 +578,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | V2c-1 | 声明式右键菜单 `otter.git.menu[tab]`（`<mouse-right>`；未知命令跳过、九行截断限频）。 |
 | V2c-2 | Stash/Worktrees 动作：Pop/Apply/Drop、Remove/Lock/Unlock，六个 typed 绑定 + 确认卡 + 只读复检。 |
 | V3 | Editor 只读闩锁与只读拆分 diff 视图（`otter.git.diff` 四范围）。 |
-| V4 | Merge 视图与 Accept Ours/Theirs/Both、冲突标记着色；冲突不自开视图（见 16.3）。 |
+| V4 | Merge 视图与 Accept Ours/Theirs/Both、冲突标记着色；冲突后由内建插件自动打开第一个可打开的冲突文件（见 16.2）。 |
 | V5 | Worktrees 行 Enter/双击经 `set_workspace` 切换（无独立 workspace 注册表，session 即注册表）。 |
 | L1 | 单文件懒插件 `git.lua`（`on_git_repo` / `cmd git` / `keys <leader>g`），非仓库零加载。 |
 | L2 | 状态动作：Stage/Unstage/Discard/Stage All/Unstage All/Commit（只读实例先拒绝）。 |
@@ -593,8 +595,9 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 没有逐项绑定，而是由通用异步 runner + 内建插件组合出来。
 
 - 读：`status()`、`panel_selection()`、`refresh_status()`、`read_only()`、
-  `would_overwrite(target, op, cb)`。`panel_selection()` 在 Tags 页返回
-  `{tab, name, oid}`，在 Remotes 页返回 `{tab, name}`。
+  `would_overwrite(target, op, cb)`、`repo_root()`（绑定的仓库根，UTF-8；无会话 /
+  无内核 / 未绑定仓库时为 `""`；status 行的 path 都相对它）。`panel_selection()`
+  在 Tags 页返回 `{tab, name, oid}`，在 Remotes 页返回 `{tab, name}`。
 - 执行：`run_async(args, cb)`、`run_shell_async(line, cb)`、`cancel(id)`。
 - 面板：`panel_toggle()`、`diff(range, path, a, b)`、`edit_lock(on)`。
 - typed 写：`stash_push(message, cb)`、`stash_pop(index, cb)`、
@@ -605,7 +608,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `remote_remove(name, cb)`（名字/URL 由内核校验：空、以 `-` 开头或含控制字符
   的值不 spawn git，回调收到 failed 结果）。
 - 配置（L6）：`otter.git.config = { smart = { stash_prefix }, commit = { template },
-  status = { ttl_ms }, undo = { mode } }`；`otter.git.set_status_ttl(ms)`（整数
+  status = { ttl_ms }, undo = { mode }, conflict = { auto_open } }`；
+  `otter.git.set_status_ttl(ms)`（整数
   100..60000，否则 false + 一条警告）。
 - 声明字段：`otter.git.menu`、`otter.git.custom_commands`、`otter.git.undo_mode`、
   `otter.git.config`（每次状态重建归零）。
@@ -616,6 +620,25 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `stash_drop`/`worktree_remove`/`worktree_lock`/`worktree_unlock`/`undo`/`redo`/
   `tag_create`/`tag_delete`/`remote_add`/`remote_remove`；
   冲突钩子的 `op` 只有 `merge`/`stash_pop`，`out` 是点名冲突的命令输出。
+- 冲突后自动打开（G18-EXT2）：`on_git_conflict` 发射时只置一次性闩锁（钩子内的
+  `refresh_status()` 是异步的，此刻还读不到冲突行）；随后 `on_git_status` 装上快照
+  时，若闩锁仍在，就扫快照的 unmerged 行并打开**第一个可打开的**冲突文件
+  （`repo_root() .. "/" .. 相对 path`，经 `otter.filetree.open` 把焦点交给编辑器）。
+  只有两侧都删除的 unmerged 行（`index` 与 `worktree` 均为 `D`，即 DD）跳过：
+  工作区里没有该文件，打开只会追加一条 `Open failed`，违背“不发新通知”；UD
+  （我们改、对方删）与 DU（我们删、对方改）的工作区保留了一侧内容，文件存在，
+  照常参与“打开第一个”。若 unmerged 行全部是 DD，按无可用行处理——清闩锁、不
+  打开。每个冲突事件最多开一次：打开前先清闩锁，打开失败不重试；
+  连续 3 次快照都没有 unmerged 行就丢弃闩锁；repo / workspace 切换同样清闩锁。
+  让路：目标文件已在聚焦 pane 打开且 `modified` 时不切（`otter.tab.list()` 只覆盖
+  聚焦 pane；比较前两侧把 `\` 归一为 `/`，Windows 上再折叠大小写。符号链接 / 8.3
+  长名等身份拼写差异可能漏配，此时守卫不生效，但 `open_path` 仍按规范身份切到已
+  有缓冲，不会丢数据）；`otter.state.current()` 处于 mx / prompt / popup / fuzzy /
+  browser / references / panel（字体选择器等 redirect 列表）时不抢键盘；聚焦面板的
+  `otter.panel.kind()` 为 `terminal` 时同样让路；只读实例不拦。开关是
+  `otter.git.config.conflict.auto_open`（缺省 true）。自动打开不发新通知，既有通知
+  文案不变。**策略全在内建 `git.lua` 里，替换该插件即失去这个行为**（V4 的实际
+  形态是冲突缓冲上的标记着色 + Accept 动作，不是独立窗格）。
 
 ### 16.3 明确延后（不实现）
 
@@ -624,7 +647,6 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - 面板配置：position / collapse / tab_order（`otter.git.panel` 未落地）。
 - `diff.colors` 调色板配置；`status.untracked` 模式（固定 `-unormal`）。
 - `timeouts{}` 配置（超时为内核常量）。
-- `on_git_conflict` 自动打开 Merge 视图（当前只发通知并要求从 Status 页处理）。
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
 - `commit.template` 没有提示初始文本的 App 访问器（只有 `prompt_title()`），
   该接线没有自动化用例（仅由实现检查保证）；配置本身已生效（`git_commit`

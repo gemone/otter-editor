@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (249 rows at this revision: 234 dotted declarations + 15 doc: rows) by
+-- (252 rows at this revision: 237 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -1062,6 +1062,15 @@ function otter.git.reset(oid, mode, cb) end
 ---@return boolean
 function otter.git.set_status_ttl(ms) end
 
+---Choose how status enumerates untracked paths (G18-EXT5). "normal" reports
+---an untracked directory as one "dir/" row; "all" lists every file under it.
+---A valid mode also marks the status cache dirty, so the next refresh reads
+---the new shape. Any other value or a non-string is false with one warning;
+---false also when no git kernel/cache exists (no session, OTTER_NO_GIT).
+---@param mode string
+---@return boolean
+function otter.git.set_untracked_mode(mode) end
+
 -- otter.git.menu: the panel's context menu, declarative data (G-V2c-1). The
 -- bindings create an empty table on every state build; providers assign
 -- per-tab arrays. A right-press over a non-header row builds the active tab's
@@ -1157,6 +1166,10 @@ otter.git.undo_mode = "soft"
 -- status.ttl_ms (number 100..60000): applied through set_status_ttl when an
 -- on_git_repo/on_git_status emission runs and the value changed; it is the
 -- cadence of a status refetch.
+-- status.untracked ("normal"|"all", default "normal"): applied through
+-- set_untracked_mode when an on_git_repo/on_git_status emission runs and the
+-- value changed. "normal" aggregates an untracked directory into one
+-- "dir/" row; "all" lists every file under it.
 -- undo.mode ("soft"|"hard", default "soft"): "hard" opts into the reset
 -- confirmation card; nil falls back to otter.git.undo_mode.
 -- conflict.auto_open (boolean, default true): a merge or stash-pop conflict
@@ -1164,7 +1177,7 @@ otter.git.undo_mode = "soft"
 -- otter.git.config = {
 --   smart = { stash_prefix = "otter-smart-checkout" },
 --   commit = { template = "" },
---   status = { ttl_ms = 5000 },
+--   status = { ttl_ms = 5000, untracked = "normal" },
 --   undo = { mode = "soft" },
 --   conflict = { auto_open = true },
 -- }

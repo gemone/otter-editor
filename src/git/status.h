@@ -1,7 +1,9 @@
 // The status model: one snapshot of `git status --porcelain=v2 -z --branch
-// -unormal`, parsed as a pure function. std only; no process, no I/O, no
-// logging. The caller parses only after Command_result::ok() and keeps its
-// previous snapshot when this returns an error.
+// -u<mode>`, parsed as a pure function (the mode defaults to normal, so the
+// command is `-unormal` unless the untracked policy says otherwise). std
+// only; no process, no I/O, no logging. The caller parses only after
+// Command_result::ok() and keeps its previous snapshot when this returns an
+// error.
 #pragma once
 
 #include <cstdint>
@@ -75,7 +77,8 @@ struct Status_result {
 };
 
 // Input is the raw stdout of
-//   git status --porcelain=v2 -z --branch -unormal
+//   git status --porcelain=v2 -z --branch -u<mode>
+// (the untracked policy selects <mode>; the merge probe pins normal)
 // -z notes: every record (headers included) is NUL-terminated, not
 // LF/CRLF-terminated; paths are never quoted; a type-2 record's original
 // path is the next NUL-terminated chunk after the record, not a field of it.

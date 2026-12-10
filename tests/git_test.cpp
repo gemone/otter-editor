@@ -6559,3 +6559,74 @@ TEST_CASE("overwrite W5 the client probe rejects an invalid target without a "
   CHECK(snapshot.failed);
 }
 
+// ---------------------------------------------------------------------------
+// G18-EXT5: the untracked enumeration (-unormal / -uall)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("status untracked mode: normal aggregates a nested dir, all lists "
+          "its files") {
+  const auto root = make_commit_repo("otter_git_untracked_mode");
+  std::filesystem::create_directories(root / "nest" / "b");
+  write_file(root / "nest" / "a.txt", "a\n");
+  write_file(root / "nest" / "b" / "c.txt", "c\n");
+
+  const auto untracked_paths = [](otter::git::Client &client,
+                                  const std::filesystem::path &repo) {
+    auto request = client.request_status(repo);
+    REQUIRE(wait_slot(request.slot));
+    std::lock_guard lock(request.slot->mutex);
+    REQUIRE_FALSE(request.slot->failed);
+    REQUIRE(request.slot->status.has_value());
+    std::vector<std::string> paths;
+    for (const auto &file : request.slot->status->files)
+      if (file.index == otter::git::Change::untracked ||
+          file.worktree == otter::git::Change::untracked)
+        paths.push_back(file.path);
+    return paths;
+  };
+
+  otter::git::Client client;
+  CHECK(client.untracked_mode() == otter::git::Untracked_mode::normal);
+  // The default (-unormal) reports the whole directory as one row.
+  auto paths = untracked_paths(client, root);
+  REQUIRE(paths.size() == 1);
+  CHECK(paths[0] == "nest/");
+
+  client.set_untracked_mode(otter::git::Untracked_mode::all);
+  CHECK(client.untracked_mode() == otter::git::Untracked_mode::all);
+  paths = untracked_paths(client, root);
+  REQUIRE(paths.size() == 2);
+  CHECK(std::find(paths.begin(), paths.end(), "nest/a.txt") != paths.end());
+  CHECK(std::find(paths.begin(), paths.end(), "nest/b/c.txt") != paths.end());
+}
+
+TEST_CASE("overwrite W6 the untracked mode reaches the overwrite probe") {
+  const auto root = make_commit_repo("otter_git_overwrite_untracked_mode");
+  const std::string base = current_branch(root);
+  git_ok(root, {"checkout", "-q", "-b", "feature"});
+  std::filesystem::create_directories(root / "nest");
+  write_file(root / "nest" / "a.txt", "feature\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "feature nest", 1);
+  git_ok(root, {"checkout", "-q", base});
+
+  // The same path is untracked locally, nested in a directory. Under
+  // -unormal status reports one "nest/" row, which matches no tracked path,
+  // so the probe stays clean; -uall reports the file and the collision is
+  // seen.
+  std::filesystem::create_directories(root / "nest");
+  write_file(root / "nest" / "a.txt", "local\n");
+
+  otter::git::Client client;
+  auto snapshot = settle_git(client.request_would_overwrite(
+      root, "feature", otter::git::Overwrite_op::checkout).slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 0);
+
+  client.set_untracked_mode(otter::git::Untracked_mode::all);
+  snapshot = settle_git(client.request_would_overwrite(
+      root, "feature", otter::git::Overwrite_op::checkout).slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK(snapshot.exit_code == 1);
+  CHECK(snapshot.out.find("nest/a.txt") != std::string::npos);
+}

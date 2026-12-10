@@ -8968,6 +8968,147 @@ TEST_CASE("git config: status.ttl_ms is applied to the status cache") {
   CHECK(fx.app.git_cache()->ttl() == std::chrono::milliseconds(1500));
 }
 
+TEST_CASE("git config: status.untracked = all lists nested files") {
+  const auto root = make_git_repo("otter_l6_untracked");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "nest" / "a.txt", "a\n");
+  git_write(root / "nest" / "b" / "c.txt", "c\n");
+
+  Smart_app fx(root);
+  const auto untracked_paths = [&fx] {
+    std::vector<std::string> paths;
+    const auto &snapshot = fx.app.git_cache()->get();
+    if (!snapshot)
+      return paths;
+    for (const auto &file : snapshot->files)
+      if (file.index == otter::git::Change::untracked ||
+          file.worktree == otter::git::Change::untracked)
+        paths.push_back(file.path);
+    return paths;
+  };
+  // The fixture installed the default -unormal shape: one aggregated row.
+  REQUIRE(untracked_paths().size() == 1);
+  CHECK(untracked_paths()[0] == "nest/");
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.status = { untracked = 'all' }");
+  // The install emission applies the changed value; the setter marks the
+  // cache dirty, so a following frame installs the -uall shape.
+  fx.app.git_cache()->mark_dirty();
+  pump_service_until(fx.app, [&] { return untracked_paths().size() == 2; });
+  const auto paths = untracked_paths();
+  CHECK(std::find(paths.begin(), paths.end(), "nest/a.txt") != paths.end());
+  CHECK(std::find(paths.begin(), paths.end(), "nest/b/c.txt") != paths.end());
+
+  // Removing the value (nil) keeps the applied mode: the same latch rule the
+  // TTL setting follows. invalidate_status drops the snapshot and forces a
+  // fresh install, so the on_git_status emission really runs with the missing
+  // section.
+  view.safe_script("otter.git.config.status = {}");
+  fx.app.git_cache()->invalidate_status();
+  pump_service_until(fx.app, [&] {
+    return fx.app.git_cache()->get().has_value() &&
+           untracked_paths().size() == 2;
+  });
+  CHECK(fx.app.git_client()->untracked_mode() ==
+        otter::git::Untracked_mode::all);
+  CHECK(untracked_paths().size() == 2);
+
+  // A live switch back to normal aggregates the directory again.
+  view.safe_script("assert(otter.git.set_untracked_mode('normal'))");
+  pump_service_until(fx.app, [&] { return untracked_paths().size() == 1; });
+  REQUIRE(untracked_paths().size() == 1);
+  CHECK(untracked_paths()[0] == "nest/");
+}
+
+TEST_CASE("git config: an invalid status.untracked keeps the normal shape") {
+  const auto root = make_git_repo("otter_l6_untracked_invalid");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "nest" / "a.txt", "a\n");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  // The bindings exist before any plugin loads, so the invalid value is
+  // already there when the first on_git_status emission runs.
+  {
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script("otter.git.config.status = { untracked = 'bogus' }");
+  }
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  pump_service_until(app, [&] {
+    return app.script()->loader()->is_loaded("git") &&
+           cache_bound_to(app, root);
+  });
+  pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
+
+  std::vector<std::string> paths;
+  for (const auto &file : app.git_cache()->get()->files)
+    if (file.index == otter::git::Change::untracked ||
+        file.worktree == otter::git::Change::untracked)
+      paths.push_back(file.path);
+  REQUIRE(paths.size() == 1);
+  CHECK(paths[0] == "nest/");
+}
+
+TEST_CASE("git bindings: bad or missing config never overrides an explicit "
+          "untracked mode") {
+  const auto root = make_git_repo("otter_l6_untracked_explicit");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "nest" / "a.txt", "a\n");
+  git_write(root / "nest" / "b" / "c.txt", "c\n");
+
+  Smart_app fx(root);
+  const auto shape = [&fx] {
+    std::size_t count = 0;
+    const auto &snapshot = fx.app.git_cache()->get();
+    if (!snapshot)
+      return count;
+    for (const auto &file : snapshot->files)
+      if (file.index == otter::git::Change::untracked ||
+          file.worktree == otter::git::Change::untracked)
+        ++count;
+    return count;
+  };
+  // The explicit choice runs first, while the config section is still empty:
+  // the plugin's latch must not fight it afterwards.
+  REQUIRE(script_value<bool>(
+      *fx.app.script(), "return otter.git.set_untracked_mode('all')"));
+  pump_service_until(fx.app, [&] { return shape() == 2; });
+  CHECK(fx.app.git_client()->untracked_mode() ==
+        otter::git::Untracked_mode::all);
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.status = { untracked = 'bogus' }");
+  fx.app.git_cache()->invalidate_status();
+  pump_service_until(
+      fx.app, [&] { return fx.app.git_cache()->get().has_value(); });
+  CHECK(fx.app.git_client()->untracked_mode() ==
+        otter::git::Untracked_mode::all);
+  CHECK(shape() == 2);
+
+  // A missing section (nil) likewise leaves the explicit mode alone.
+  view.safe_script("otter.git.config.status = {}");
+  fx.app.git_cache()->invalidate_status();
+  pump_service_until(
+      fx.app, [&] { return fx.app.git_cache()->get().has_value(); });
+  CHECK(fx.app.git_client()->untracked_mode() ==
+        otter::git::Untracked_mode::all);
+  CHECK(shape() == 2);
+}
+
 TEST_CASE("git config: undo.mode = hard drives the confirmation card") {
   const auto root = make_git_repo("otter_l6_undo_mode");
   force_branch_main(root);
@@ -9095,6 +9236,37 @@ TEST_CASE("git bindings: set_status_ttl validates its argument") {
   CHECK(script_value<bool>(*fx.app.script(),
                            "return otter.git.set_status_ttl(1500)"));
   CHECK(fx.app.git_cache()->ttl() == std::chrono::milliseconds(1500));
+}
+
+TEST_CASE("git bindings: set_untracked_mode validates its argument") {
+  const auto root = make_git_repo("otter_l6_untracked_binding");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  CHECK_FALSE(
+      script_value<bool>(*fx.app.script(),
+                         "return otter.git.set_untracked_mode('bogus')"));
+  CHECK_FALSE(script_value<bool>(*fx.app.script(),
+                                 "return otter.git.set_untracked_mode(1)"));
+  CHECK(script_value<bool>(*fx.app.script(),
+                           "return otter.git.set_untracked_mode('all')"));
+  CHECK(fx.app.git_client()->untracked_mode() ==
+        otter::git::Untracked_mode::all);
+
+  // Repeating the current mode is a no-op: no dirty bump and no refetch.
+  const std::uint64_t same_events = fx.app.git_cache()->events();
+  CHECK(script_value<bool>(*fx.app.script(),
+                           "return otter.git.set_untracked_mode('all')"));
+  CHECK(fx.app.git_cache()->events() == same_events);
+
+  const std::uint64_t events = fx.app.git_cache()->events();
+  CHECK(script_value<bool>(*fx.app.script(),
+                           "return otter.git.set_untracked_mode('normal')"));
+  CHECK(fx.app.git_client()->untracked_mode() ==
+        otter::git::Untracked_mode::normal);
+  CHECK(fx.app.git_cache()->events() > events);
 }
 
 // ---------------------------------------------------------------------------

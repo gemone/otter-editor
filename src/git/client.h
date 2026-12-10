@@ -276,6 +276,12 @@ struct Worktree_request {
 // optional for new_branch and detached; existing_branch ignores it.
 enum class Worktree_add_mode { existing_branch, new_branch, detached };
 
+// How `git status` enumerates untracked paths. `normal` (-unormal) reports an
+// untracked directory as one "dir/" record; `all` (-uall) lists every file
+// under it. The overwrite probe MUST run the same mode as the status read:
+// a "dir/" row does not match a "dir/file" path. Main thread only.
+enum class Untracked_mode { normal, all };
+
 // Written by a write worker, read by the caller on the main thread. For a
 // successful write the exit code is 0 and the captured stdout/stderr are
 // kept verbatim; `error` carries stderr (or a short reason) on failure.
@@ -314,17 +320,28 @@ public:
 
   // Queues a status read on the local lane with `repo_root` as the working
   // directory:
-  //   git status --porcelain=v2 -z --branch -unormal
-  // The worker parses the output and settles the slot as one of ok, no
-  // repository, failed or cancelled. Nothing installs on the client side;
-  // State_cache owns that policy. Main thread only.
+  //   git status --porcelain=v2 -z --branch -u<mode>
+  // `mode` is the current untracked mode (default -unormal) and is captured
+  // when the request is submitted, so an in-flight job keeps the shape it
+  // started with. The worker parses the output and settles the slot as one
+  // of ok, no repository, failed or cancelled. Nothing installs on the
+  // client side; State_cache owns that policy. Main thread only.
   Status_request request_status(std::filesystem::path repo_root);
+
+  // Chooses the untracked enumeration shared by the typed status refresh and
+  // the overwrite probe. Takes effect on the next submission; an already-
+  // running job is not invalidated. The merge conflict read stays on normal
+  // (it only consumes unmerged rows). Main thread only.
+  void set_untracked_mode(Untracked_mode mode);
+  Untracked_mode untracked_mode() const;
 
   // Queues an operation probe on the local lane: `rev-parse
   // --absolute-git-dir`, then the git-dir markers (MERGE_HEAD,
   // rebase-merge/ or rebase-apply/, CHERRY_PICK_HEAD). When no operation is
   // in progress the slot settles an empty Merge_state without a status run;
-  // otherwise the worker reads the status snapshot, keeps its unmerged rows
+  // otherwise the worker reads the status snapshot (always -unormal: only
+  // unmerged rows matter, and -uall could turn a large repository's read into
+  // a truncation failure), keeps its unmerged rows
   // and fills their stage presence from one `git ls-files -u -z`. The worker
   // settles the slot as ok, no repository, failed or cancelled. Main thread
   // only.

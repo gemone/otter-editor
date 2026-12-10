@@ -19,7 +19,7 @@ atomic_write/rename、File_lock 共享模式、File_stat_cache、Io_executor、w
 | D4 | 解析线程 | worker 上 "跑 git + 解析"；执行器提供 `submit_task`；强类型槽回传 |
 | D5 | 状态模型 | 完整 porcelain v2：branch head/upstream/ahead-behind/detached、X/Y 枚举、orig_path、unmerged 集合；不请求 ignored |
 | D6 | 刷新 | `.git/index`、`HEAD`、`refs/heads`、`worktrees` 事件去抖 500ms 置脏；按需 `ensure_fresh()`；脏或 TTL 5s 才跑；隐藏时零轮询 |
-| D7 | Untracked | `-unormal`（目录一行）；`-uall` 留给配置 |
+| D7 | Untracked | `-u<mode>`（默认 `normal`：目录一行；`all` 逐文件），由 `status.untracked` 配置选择 |
 | D8 | 状态栏 | 右侧贴 tab 段：`main ↑2 ↓1`；detached `HEAD@sha`；merge/rebase 追加状态词；**linked worktree 追加 `wt:<name>`**；无仓库整段隐藏 |
 | D9 | 树标记 | App 持有标记表（规范化路径→字母 + 目录聚合），File_tree_view 标记回调；Tree 模型保持纯 |
 | D10 | Lua/C++ 分界 | 薄内核六件（进程/lane、发现、解析、缓存、异步桥、渲染原语）+ Lua 编排 |
@@ -96,7 +96,8 @@ struct Branch_status {
 struct Repo_status { Branch_status branch; std::vector<File_status> files; };
 ```
 
-- 命令：`git status --porcelain=v2 -z --branch -unormal`。
+- 命令：`git status --porcelain=v2 -z --branch -u<mode>`（`<mode>` 来自
+  `status.untracked`，默认 `normal`；merge 冲突读取固定 `-unormal`）。
 - `parse_status(string_view) -> Result<Repo_status>`：`-z` NUL 记录；`#` 头解析；`1`/`2`/`u`/`?`
   行；路径不做编码转换（UTF-8 原样）；解析失败保留上一条成功状态并记日志。
 - 夹具测试覆盖：重命名/复制、冲突七态、ahead-behind、detached、无上游、空仓库、非法输入。
@@ -482,7 +483,8 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 - 命令失败：`{code,err,out}` 经回调/消息中心呈现；解析失败保留上次成功状态。
 - 只读实例：写操作返回拒绝 + 状态通知。
 - watcher 不可用：缓存退化为纯 TTL（5s），仍按需刷新。
-- 大仓库防爆：status `-unormal`；log 分页；diff 按文件；输出捕获上限 8 MiB（已达）。
+- 大仓库防爆：status `-u<mode>`（默认 `normal`；merge 冲突读取固定 `normal`），
+  `all` 主动放弃这一防爆；log 分页；diff 按文件；输出捕获上限 8 MiB（已达）。
 - 进程泄漏：Executor 析构 request_stop + 杀进程树（已达）；GIT_EDITOR 临时目录由
   Client 析构时清扫，启动时清扫遗留 `git-edit-*`。
 
@@ -617,9 +619,25 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   文案是 `Prune complete`（空跑也如实报告）。两者在没有绑定仓库时返回 0 并不
   回调。
 - 配置（L6）：`otter.git.config = { smart = { stash_prefix }, commit = { template },
-  status = { ttl_ms }, undo = { mode }, conflict = { auto_open } }`；
+  status = { ttl_ms, untracked }, undo = { mode }, conflict = { auto_open } }`；
   `otter.git.set_status_ttl(ms)`（整数
-  100..60000，否则 false + 一条警告）。
+  100..60000，否则 false + 一条警告）、
+  `otter.git.set_untracked_mode("normal"|"all")`（见 EXT5）。
+- 未跟踪枚举（EXT5）：`otter.git.set_untracked_mode("normal"|"all")`（非法值
+  false + 一条警告）与配置 `otter.git.config.status.untracked`；默认 `normal`
+  （`-unormal`，未跟踪目录聚合为一行 `dir/`），`all`（`-uall`）逐文件列出，
+  行数会显著放大。setter 仅在值变化时 `mark_dirty()`（同值重复调用是空操作），
+  模式在**下一次** status 刷新生效；在途的旧模式结果允许先安装一次，不主动
+  作废。`all` 主动放弃大仓库的截断防爆：8 MiB / 10s 上限下，status 或 overwrite
+  探针遇截断即报 failed 并保留旧快照（不会装上截断的半截状态），smart checkout /
+  merge 因此中止，用户需切回 `normal`。overwrite 探针同模式运行：`-unormal`
+  的 `dir/` 匹配不到 `dir/file`，所以 `all` 下嵌套未跟踪文件与目标新增路径的
+  碰撞才会被看见；反向边界是已知限制——目标新增的是文件 `dir` 而本地未跟踪的是
+  目录 `dir/` 时，精确匹配在 `normal` 与 `all` 下都不报。merge 冲突读取固定
+  `-unormal`（冲突只读 unmerged 行，`-uall` 零收益且可能把冲突检测拖成 failed）。
+  配置值只在变化时应用，缺失/非法不覆盖显式的 setter；配置从 `all` 移除（nil）
+  后已应用的 `all` 保持生效（与 `status.ttl_ms` 的 latch 先例一致），切回
+  `normal` 需显式调用 setter 或配置。
 - 面板配置（EXT4）：`otter.git.panel = { position, tab_order,
   collapse_on_conflict }`。默认 `position = "left"`、七标签原顺序、
   `collapse_on_conflict = true`；非法 `position` 回 `left`、非布尔
@@ -675,7 +693,7 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   lock/unlock 与切换已落地）。
 - 面板配置的其余设计愿望项：`default_tab` / `tabs.enabled`（`otter.git.panel`
   只落地 EXT4 的 position / tab_order / collapse_on_conflict）。
-- `diff.colors` 调色板配置；`status.untracked` 模式（固定 `-unormal`）。
+- `diff.colors` 调色板配置。
 - `timeouts{}` 配置（超时为内核常量）。
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
 - `commit.template` 没有提示初始文本的 App 访问器（只有 `prompt_title()`），

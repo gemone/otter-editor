@@ -2,6 +2,7 @@
 
 #include "app/app.h"
 #include "git/cache.h"
+#include "git/client.h"
 #include "git/overwrite.h"
 #include "git/patch.h"
 #include "script/binding_support.h"
@@ -438,6 +439,43 @@ void Git_bindings::bind_all(sol::state &lua) {
     });
   });
   record_api_entry(manifest, "git.set_status_ttl", "ms:number", "boolean");
+
+  // otter.git.set_untracked_mode(mode): how status enumerates untracked paths
+  // (G18-EXT5). "normal" (-unormal) aggregates an untracked directory into
+  // one "dir/" row; "all" (-uall) lists every file. A valid value also marks
+  // the status cache dirty, so the next refresh reads the new shape. Any
+  // other type/value is misuse (one warning, false); false also when no
+  // kernel/cache exists.
+  git.set_function("set_untracked_mode", [app](sol::object value) -> bool {
+    return guarded("otter.git.set_untracked_mode", false, [&]() -> bool {
+      if (value.get_type() != sol::type::string)
+        return warn_false("otter.git.set_untracked_mode",
+                          "argument must be a string");
+      const std::string mode = value.as<std::string>();
+      if (mode != "normal" && mode != "all")
+        return warn_false("otter.git.set_untracked_mode",
+                          "mode must be 'normal' or 'all'");
+      if (app == nullptr)
+        return warn_false("otter.git.set_untracked_mode",
+                          "no editor session");
+      git::Client *client = app->git_client();
+      git::State_cache *cache = app->git_cache();
+      if (client == nullptr || cache == nullptr)
+        return warn_false("otter.git.set_untracked_mode", "no git kernel");
+      const git::Untracked_mode target = mode == "all"
+                                             ? git::Untracked_mode::all
+                                             : git::Untracked_mode::normal;
+      // Repeating the current mode is a no-op: no dirty bump, no needless
+      // status run.
+      if (client->untracked_mode() == target)
+        return true;
+      client->set_untracked_mode(target);
+      cache->mark_dirty();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "git.set_untracked_mode", "mode:string",
+                   "boolean");
 
   // otter.git.read_only(): the workspace-lock mode (D13). A getter: no
   // session is a silent false, not misuse.

@@ -10942,6 +10942,51 @@ TEST_CASE("git: tree marks cover a file, an aggregated dir and untracked") {
   CHECK(app.git_mark_at(root / "missing.txt") == 0);
 }
 
+TEST_CASE("git: untracked mode all moves the marks onto the files") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_marks_all");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "one");
+  commit_all(root, "seed");
+  write_repo_file(root / "build" / "out.txt", "artifact");
+  write_repo_file(root / "build" / "deep" / "x.txt", "x");
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+  App app;
+  otter::test::hide_files_panel(app);
+  // The default -unormal snapshot aggregates the directory into one row.
+  pump_service_until(app, [&] {
+    return app.git_cache()->get().has_value() &&
+           app.git_mark_at(root / "build") == '?';
+  });
+  CHECK(app.git_mark_at(root / "build" / "out.txt") == 0);
+
+  // Switch to -uall through the binding and let the forced refetch install:
+  // the marks move from the directory row to the individual files.
+  {
+    sol::state_view view(app.script()->lua_state()->raw());
+    view.safe_script("otter.git.set_untracked_mode('all')");
+  }
+  pump_service_until(app, [&] {
+    return app.git_mark_at(root / "build" / "out.txt") == '?' &&
+           app.git_mark_at(root / "build" / "deep" / "x.txt") == '?';
+  });
+  CHECK(app.git_mark_at(root / "build" / "out.txt") == '?');
+  CHECK(app.git_mark_at(root / "build" / "deep" / "x.txt") == '?');
+
+  // The Status tab follows the same snapshot: -uall gives each file its own
+  // row instead of the aggregated build/ directory notice.
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 3; });
+  REQUIRE(view->rows().size() == 3);
+  CHECK(view->rows()[0].header);
+  CHECK(view->rows()[1].path == "build/deep/x.txt");
+  CHECK(view->rows()[2].path == "build/out.txt");
+}
+
 TEST_CASE("git: a changed snapshot redraws, an identical one does not") {
   REQUIRE(g_dummy_env);
   const auto root = make_git_repo("otter_app_git_redraw");

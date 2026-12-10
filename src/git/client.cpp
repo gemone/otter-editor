@@ -44,12 +44,18 @@ bool is_unborn_head(const Command_result &result) {
          result.err.find("does not have any commits") != std::string::npos;
 }
 
-// The one status argv shared by request_status and the merge worker: the
-// conflict rows must come from exactly the same shape the cache parses.
-const std::vector<std::string> &status_argv() {
-  static const std::vector<std::string> argv{"status", "--porcelain=v2", "-z",
-                                             "--branch", "-unormal"};
-  return argv;
+// The status argv shared by request_status, the merge worker and the
+// overwrite probe: the conflict rows and the collision set must come from
+// exactly the same shape the cache parses. The two spellings differ only in
+// the untracked column: -unormal aggregates a directory, -uall lists files.
+// request_status and request_would_overwrite follow the configured mode; the
+// merge worker always passes normal.
+const std::vector<std::string> &status_argv(Untracked_mode mode) {
+  static const std::vector<std::string> normal{
+      "status", "--porcelain=v2", "-z", "--branch", "-unormal"};
+  static const std::vector<std::string> all{
+      "status", "--porcelain=v2", "-z", "--branch", "-uall"};
+  return mode == Untracked_mode::all ? all : normal;
 }
 
 // The status worker and the merge worker must read a status result the same
@@ -684,6 +690,9 @@ struct Client::Impl {
   std::uint64_t generation = 0;
   std::uint64_t last_id = 0;
   bool shutting_down = false;
+  // Main-thread policy read at submission time and captured by the worker, so
+  // no lock is needed: the worker never touches this member.
+  Untracked_mode untracked_mode = Untracked_mode::normal;
 
   // Log gate for failed discoveries: a workspace that stays outside any
   // repository must not write a line per poll tick. Lives before the
@@ -752,15 +761,24 @@ void Client::discover(std::filesystem::path workspace_root) {
       Impl::Pending{impl_->last_id, generation, std::move(slot)});
 }
 
+void Client::set_untracked_mode(Untracked_mode mode) {
+  impl_->untracked_mode = mode;
+}
+
+Untracked_mode Client::untracked_mode() const { return impl_->untracked_mode; }
+
 Status_request Client::request_status(std::filesystem::path repo_root) {
   if (impl_->shutting_down)
     return {};
 
   auto slot = std::make_shared<Status_slot>();
+  const Untracked_mode mode = impl_->untracked_mode;
   const std::uint64_t id = impl_->executor.submit_task(
-      Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
-        // Only the slot and the root are captured: the worker never reaches
-        // back into the client or the cache that owns the policy.
+      Lane::local, [slot, root = std::move(repo_root),
+                    mode](std::stop_token stop) {
+        // Only the slot, the root and the captured mode are read: the worker
+        // never reaches back into the client or the cache that owns the
+        // policy.
         {
           // A rebind may cancel this job before the lane starts it; skip the
           // git process entirely and settle the slot so the owner can reap.
@@ -771,7 +789,7 @@ Status_request Client::request_status(std::filesystem::path repo_root) {
           }
         }
         const Command_result result =
-            run(root, status_argv(), k_status_timeout, stop);
+            run(root, status_argv(mode), k_status_timeout, stop);
         Status_outcome outcome = interpret_status(result, stop);
 
         std::lock_guard lock(slot->mutex);
@@ -792,8 +810,8 @@ Merge_request Client::request_merge_state(std::filesystem::path repo_root) {
   auto slot = std::make_shared<Merge_slot>();
   const std::uint64_t id = impl_->executor.submit_task(
       Lane::local, [slot, root = std::move(repo_root)](std::stop_token stop) {
-        // Only the slot and the root are captured: the worker never reaches
-        // back into the client or the cache that owns the policy.
+        // Only the slot and the root are read: the worker never reaches back
+        // into the client or the cache that owns the policy.
         {
           std::lock_guard lock(slot->mutex);
           if (slot->cancelled) {
@@ -864,8 +882,14 @@ Merge_request Client::request_merge_state(std::filesystem::path repo_root) {
           merge.reverting =
               std::filesystem::exists(git_dir / "REVERT_HEAD", exists_ec);
 
+          // The merge view reads only the unmerged rows, so -uall buys
+          // nothing here while a large repository could hit the 8 MiB cap or
+          // the timeout and turn conflict detection into `failed`. Pin normal;
+          // only request_status and request_would_overwrite follow the
+          // configured mode.
           const Command_result status_result =
-              run(root, status_argv(), k_status_timeout, stop);
+              run(root, status_argv(Untracked_mode::normal), k_status_timeout,
+                  stop);
           Status_outcome outcome = interpret_status(status_result, stop);
           cancelled = outcome.cancelled;
           if (!cancelled) {
@@ -1656,9 +1680,11 @@ Git_request Client::request_would_overwrite(std::filesystem::path repo_root,
     return rejected_git("invalid target");
 
   auto slot = std::make_shared<Git_slot>();
+  const Untracked_mode mode = impl_->untracked_mode;
   const std::uint64_t id = impl_->executor.submit_task(
       Lane::local, [slot, root = std::move(repo_root),
-                    target = std::move(target), op](std::stop_token stop) {
+                    target = std::move(target), op,
+                    mode](std::stop_token stop) {
         {
           std::lock_guard lock(slot->mutex);
           if (slot->cancelled) {
@@ -1741,7 +1767,7 @@ Git_request Client::request_would_overwrite(std::filesystem::path repo_root,
         }
 
         const Command_result status_result =
-            run(root, status_argv(), k_local_timeout, stop);
+            run(root, status_argv(mode), k_local_timeout, stop);
         const Status_outcome status = interpret_status(status_result, stop);
         if (status.cancelled) {
           settle(true, false, false, {}, nullptr);

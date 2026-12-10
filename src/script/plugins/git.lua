@@ -85,6 +85,21 @@ local function apply_status_ttl()
   end
 end
 
+-- Same latch rule for the untracked enumeration: only a changed, valid value
+-- re-applies, so a user's own set_untracked_mode call is not fought on every
+-- install. A missing section or an invalid value never overrides it.
+local applied_untracked = nil
+
+local function apply_untracked_mode()
+  local mode = config_section("status").untracked
+  if (mode ~= "normal" and mode ~= "all") or mode == applied_untracked then
+    return
+  end
+  if otter.git.set_untracked_mode(mode) then
+    applied_untracked = mode
+  end
+end
+
 -- Hook payloads stay tiny: a label and the target path/ref ("" when the op
 -- has no single target). Both hooks run on the main thread, inside the
 -- completed-job callback.
@@ -244,6 +259,7 @@ otter.hook.add("on_git_conflict", function()
 end)
 otter.hook.add("on_git_repo", function()
   apply_status_ttl()
+  apply_untracked_mode()
   -- A repository switch drops a latched event: its rows belong to the old
   -- root.
   disarm_conflict()
@@ -253,6 +269,7 @@ otter.hook.add("on_git_repo", function()
 end)
 otter.hook.add("on_git_status", function(s)
   apply_status_ttl()
+  apply_untracked_mode()
   remember(s)
   auto_open_conflict(s)
 end)

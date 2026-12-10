@@ -19,6 +19,7 @@
 
 #include "keymap/keymap.h"
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
@@ -627,6 +628,75 @@ Git_menu_build ScriptEngine::build_git_menu(const std::string_view tab,
       git_menu_truncate_warn_ = now;
       log_.warning("git menu '{}': truncated to {} rows", tab, max_rows);
     }
+  }
+  return out;
+}
+
+std::vector<std::string> default_git_panel_tab_order() {
+  return {"status",   "branches", "tags",    "remotes",
+          "history",  "stash",    "worktrees"};
+}
+
+Git_panel_config ScriptEngine::git_panel_config() {
+  Git_panel_config out;
+  if (lua_ == nullptr)
+    return out; // no state: every field keeps its default
+  sol::state_view view(lua_->sol());
+  try {
+    const sol::object panel_obj = view["otter"]["git"]["panel"];
+    if (panel_obj.get_type() != sol::type::table)
+      return out;
+    const sol::table panel = panel_obj.as<sol::table>();
+    // position: only the three named spellings are meaningful; anything
+    // else (a wrong type, a typo, nil) keeps the left default.
+    const sol::object position_obj = panel["position"];
+    if (position_obj.get_type() == sol::type::string) {
+      const std::string position = position_obj.as<std::string>();
+      if (position == "right")
+        out.position = Git_panel_config::Position::right;
+      else if (position == "bottom")
+        out.position = Git_panel_config::Position::bottom;
+      else if (position == "left")
+        out.position = Git_panel_config::Position::left;
+    }
+    // collapse_on_conflict: a non-boolean (nil included) means true.
+    const sol::object collapse_obj = panel["collapse_on_conflict"];
+    if (collapse_obj.get_type() == sol::type::boolean)
+      out.collapse_on_conflict = collapse_obj.as<bool>();
+    // tab_order: a 1-based array of contract names. Unknown and duplicate
+    // names are dropped; any valid name keeps its configured slot and the
+    // missing ones follow in the shipped order. An absent, empty or fully
+    // invalid array keeps the shipped order.
+    const sol::object order_obj = panel["tab_order"];
+    if (order_obj.get_type() == sol::type::table) {
+      const sol::table list = order_obj.as<sol::table>();
+      const std::vector<std::string> defaults = default_git_panel_tab_order();
+      std::vector<std::string> order;
+      const std::size_t count = list.size();
+      for (std::size_t i = 1; i <= count; ++i) {
+        const sol::object entry = list[i];
+        if (entry.get_type() != sol::type::string)
+          continue;
+        const std::string name = entry.as<std::string>();
+        if (std::find(defaults.begin(), defaults.end(), name) == defaults.end())
+          continue; // unknown contract name
+        if (std::find(order.begin(), order.end(), name) != order.end())
+          continue; // duplicate: first occurrence wins
+        order.push_back(name);
+      }
+      if (!order.empty()) {
+        for (const std::string &name : defaults)
+          if (std::find(order.begin(), order.end(), name) == order.end())
+            order.push_back(name);
+        out.tab_order = std::move(order);
+      }
+    }
+  } catch (const sol::error &e) {
+    log_.warning("git panel config: {}", e.what());
+    return Git_panel_config{};
+  } catch (const std::exception &e) {
+    log_.warning("git panel config: {}", e.what());
+    return Git_panel_config{};
   }
   return out;
 }

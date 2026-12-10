@@ -22,9 +22,12 @@
 #include "git/refs.h"
 #include "git/worktrees.h"
 #include "log/log.h"
+#include "script/script.h"
 #include "ui/git_view.h"
 #include "ui/panel.h"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -41,13 +44,86 @@ namespace otter::app {
 
 namespace {
 
-constexpr std::size_t kStatusTab = 0;
-constexpr std::size_t kBranchesTab = 1;
-constexpr std::size_t kTagsTab = 2;
-constexpr std::size_t kRemotesTab = 3;
-constexpr std::size_t kHistoryTab = 4;
-constexpr std::size_t kStashTab = 5;
-constexpr std::size_t kWorktreesTab = 6;
+// The seven tab identities, keyed by KIND: every meaning-bearing branch of
+// the panel keys these, never a slot. The strip order comes from
+// Git_panel_tabs::order, which the tab_order config permutes.
+constexpr Git_tab_kind kStatusTab = Git_tab_kind::status;
+constexpr Git_tab_kind kBranchesTab = Git_tab_kind::branches;
+constexpr Git_tab_kind kTagsTab = Git_tab_kind::tags;
+constexpr Git_tab_kind kRemotesTab = Git_tab_kind::remotes;
+constexpr Git_tab_kind kHistoryTab = Git_tab_kind::history;
+constexpr Git_tab_kind kStashTab = Git_tab_kind::stash;
+constexpr Git_tab_kind kWorktreesTab = Git_tab_kind::worktrees;
+
+std::string_view git_tab_contract_name(Git_tab_kind kind) {
+  switch (kind) {
+  case Git_tab_kind::status:
+    return "status";
+  case Git_tab_kind::branches:
+    return "branches";
+  case Git_tab_kind::tags:
+    return "tags";
+  case Git_tab_kind::remotes:
+    return "remotes";
+  case Git_tab_kind::history:
+    return "history";
+  case Git_tab_kind::stash:
+    return "stash";
+  case Git_tab_kind::worktrees:
+    return "worktrees";
+  }
+  return "status";
+}
+
+// "status" -> "Status": the display label is the contract name with its
+// first byte uppercased (the strip and active_tab_name() round-trip through
+// that one rule).
+std::string git_tab_label(std::string_view contract) {
+  std::string label(contract);
+  if (!label.empty())
+    label[0] = static_cast<char>(
+        std::toupper(static_cast<unsigned char>(label[0])));
+  return label;
+}
+
+std::optional<Git_tab_kind> git_tab_kind_from_contract(std::string_view name) {
+  if (name == "status")
+    return Git_tab_kind::status;
+  if (name == "branches")
+    return Git_tab_kind::branches;
+  if (name == "tags")
+    return Git_tab_kind::tags;
+  if (name == "remotes")
+    return Git_tab_kind::remotes;
+  if (name == "history")
+    return Git_tab_kind::history;
+  if (name == "stash")
+    return Git_tab_kind::stash;
+  if (name == "worktrees")
+    return Git_tab_kind::worktrees;
+  return std::nullopt;
+}
+
+// The share `id` holds of its direct parent's axis (weights included for
+// hidden siblings, matching Layout_node::set_panel_ratio's derivation).
+bool find_panel_share(const ui::Layout_node &node, std::string_view id,
+                      float &share) {
+  const std::span<const ui::Layout_node> children = node.children();
+  for (const ui::Layout_node &child : children) {
+    if (child.is_leaf() && child.panel_id() == id) {
+      float total = 0.0f;
+      for (const ui::Layout_node &sibling : children)
+        total += sibling.weight();
+      if (total <= 0.0f)
+        return false;
+      share = child.weight() / total;
+      return true;
+    }
+    if (find_panel_share(child, id, share))
+      return true;
+  }
+  return false;
+}
 
 // The porcelain letter for one changed-file state (the Commit_detail lines
 // read "<letter> <path>"). Local to the panel: the kernel's presentation
@@ -204,6 +280,192 @@ bool App::git_refresh_status() {
   return git_cache_->ensure_fresh();
 }
 
+std::size_t App::git_panel_active_slot() const {
+  const std::vector<Git_tab_kind> &order = git_panel_tabs_.order;
+  for (std::size_t i = 0; i < order.size(); ++i)
+    if (order[i] == git_panel_tabs_.active)
+      return i;
+  return 0;
+}
+
+void App::apply_git_panel_config() {
+  script::Git_panel_config config; // defaults: left, shipped order, true
+  if (script_ != nullptr)
+    config = script_->git_panel_config();
+  git_panel_collapse_on_conflict_ = config.collapse_on_conflict;
+  // The sanitizer already names all seven contracts; map them to kinds and
+  // append any absent kind in the shipped order (defensive) so the strip
+  // always carries all seven tabs.
+  std::vector<Git_tab_kind> order;
+  order.reserve(7);
+  for (const std::string &name : config.tab_order)
+    if (const auto kind = git_tab_kind_from_contract(name))
+      order.push_back(*kind);
+  for (const std::string &name : script::default_git_panel_tab_order())
+    if (const auto kind = git_tab_kind_from_contract(name))
+      if (std::find(order.begin(), order.end(), *kind) == order.end())
+        order.push_back(*kind);
+  git_panel_tabs_.order = std::move(order);
+  git_panel_tabs_.names.clear();
+  for (const Git_tab_kind kind : git_panel_tabs_.order)
+    git_panel_tabs_.names.push_back(
+        git_tab_label(git_tab_contract_name(kind)));
+
+  Git_panel_position position = Git_panel_position::left;
+  switch (config.position) {
+  case script::Git_panel_config::Position::right:
+    position = Git_panel_position::right;
+    break;
+  case script::Git_panel_config::Position::bottom:
+    position = Git_panel_position::bottom;
+    break;
+  case script::Git_panel_config::Position::left:
+    position = Git_panel_position::left;
+    break;
+  }
+  // A changed side re-docks on this show: drop the leaf the old side built
+  // (set_panel_layout also clears the placement latch) so dock_git_panel
+  // starts from the bare editor tree.
+  if (git_panel_placed_ && git_panel_docked_position_ != position) {
+    ui::Layout_node layout = panel_layout_;
+    if (layout.remove_leaf("git"))
+      set_panel_layout(std::move(layout));
+    git_panel_placed_ = false;
+    git_panel_conflict_collapsed_ = false;
+    git_panel_restore_ratio_ = 0.0f;
+  }
+  git_panel_docked_position_ = position;
+  if (git_panel_ != nullptr) {
+    git_panel_->set_tabs(git_panel_tabs_.names);
+    git_panel_->set_active_tab(git_panel_active_slot());
+  }
+}
+
+void App::dock_git_panel(Git_panel_position position) {
+  // Every side docks as a FULL-HEIGHT (or full-width) member of a TOP-LEVEL
+  // split, never inside the editor column: a leaf split there would only be
+  // as tall as the editor, leaving the terminal and output beside nothing.
+  std::vector<ui::Layout_node> children;
+  const std::span<const ui::Layout_node> existing = panel_layout_.children();
+  const bool root_row = !panel_layout_.is_leaf() &&
+                        panel_layout_.direction() == ui::Split_direction::row;
+  switch (position) {
+  case Git_panel_position::left: {
+    // Right after a leading "files" leaf (the default [files | editor column]
+    // shape), otherwise at the left edge.
+    const bool leading_files =
+        root_row && !existing.empty() && existing.front().is_leaf() &&
+        existing.front().panel_id() == "files";
+    if (leading_files) {
+      children.push_back(ui::Layout_node(existing.front()));
+      children.push_back(ui::Layout_node::leaf("git", 1.0f));
+      for (std::size_t i = 1; i < existing.size(); ++i)
+        children.push_back(ui::Layout_node(existing[i]));
+    } else if (!root_row) {
+      children.push_back(ui::Layout_node::leaf("git", 1.0f));
+      children.push_back(std::move(panel_layout_));
+    } else {
+      children.push_back(ui::Layout_node::leaf("git", 1.0f));
+      for (const ui::Layout_node &child : existing)
+        children.push_back(ui::Layout_node(child));
+    }
+    set_panel_layout(ui::Layout_node::split(ui::Split_direction::row,
+                                            std::move(children)));
+    break;
+  }
+  case Git_panel_position::right: {
+    // The end of the top-level row (the window's right edge); a non-row root
+    // is wrapped so the panel still spans the full height.
+    if (root_row) {
+      for (const ui::Layout_node &child : existing)
+        children.push_back(ui::Layout_node(child));
+    } else {
+      children.push_back(std::move(panel_layout_));
+    }
+    children.push_back(ui::Layout_node::leaf("git", 1.0f));
+    set_panel_layout(ui::Layout_node::split(ui::Split_direction::row,
+                                            std::move(children)));
+    break;
+  }
+  case Git_panel_position::bottom: {
+    // The whole editor tree above, the panel across the full width below.
+    // The 4:1 share mirrors the default column's editor-to-output ratio, so
+    // the panel opens as a strip rather than half the window.
+    ui::Layout_node tree = std::move(panel_layout_);
+    tree.set_weight(4.0f);
+    children.push_back(std::move(tree));
+    children.push_back(ui::Layout_node::leaf("git", 1.0f));
+    set_panel_layout(ui::Layout_node::split(ui::Split_direction::column,
+                                            std::move(children)));
+    break;
+  }
+  }
+  git_panel_placed_ = true;
+  git_panel_docked_position_ = position;
+  git_panel_conflict_collapsed_ = false;
+  git_panel_restore_ratio_ = 0.0f;
+}
+
+bool App::sync_git_panel_conflict_collapse() {
+  if (!git_panel_placed_)
+    return false; // no leaf to resize
+  // A live seam drag owns the split: never move it under the pointer. The
+  // edge is re-evaluated on the next tick, so a release mid-conflict still
+  // collapses afterwards.
+  if (seam_dragging_)
+    return false;
+  const ui::Panel *panel = focus_manager_.find("git");
+  const bool visible = panel != nullptr && panel->visible();
+  // A hidden, uncollapsed panel has nothing to shrink or restore: skip the
+  // per-tick scan of snapshot->files entirely. A collapsed panel still scans
+  // so it restores when conflicts clear, even while hidden (the next show is
+  // then already at the remembered share).
+  if (!visible && !git_panel_conflict_collapsed_)
+    return false;
+  bool unmerged = false;
+  if (git_cache_ != nullptr) {
+    if (const auto &snapshot = git_cache_->get()) {
+      for (const git::File_status &file : snapshot->files) {
+        if (file.unmerged) {
+          unmerged = true;
+          break;
+        }
+      }
+    }
+  }
+  if (unmerged && visible && git_panel_collapse_on_conflict_) {
+    if (git_panel_conflict_collapsed_)
+      return false; // edge already fired: a user resize wins while conflicts stay
+    float share = 0.0f;
+    if (!find_panel_share(panel_layout_, "git", share))
+      return false;
+    if (!resize_panel("git", ui::Layout_node::kMinRatio))
+      return false;
+    git_panel_restore_ratio_ = share;
+    git_panel_conflict_collapsed_ = true;
+    return true;
+  }
+  // Restore on the first snapshot without unmerged rows, and also when the
+  // config switched the behavior off while the panel sat collapsed.
+  if (git_panel_conflict_collapsed_ &&
+      (!unmerged || !git_panel_collapse_on_conflict_)) {
+    const float share = git_panel_restore_ratio_;
+    git_panel_restore_ratio_ = 0.0f;
+    git_panel_conflict_collapsed_ = false;
+    if (share > 0.0f) {
+      // A remembered share above the allowed band (a near-full-width panel
+      // from session weights or otter.layout.set) cannot be restored
+      // verbatim: set_panel_ratio would reject it, the latch is already
+      // cleared, and the panel would stay at the minimum width forever.
+      // Clamp into the band the resize accepts.
+      const float target = std::clamp(share, ui::Layout_node::kMinRatio,
+                                      1.0f - ui::Layout_node::kMinRatio);
+      return resize_panel("git", target);
+    }
+  }
+  return false;
+}
+
 bool App::git_panel_toggle() {
   if (git_panel_ == nullptr) {
     if (!create_panel("git", "git"))
@@ -228,39 +490,13 @@ bool App::git_panel_toggle() {
       focus_manager_.set_focus("git");
     return true;
   }
-  if (!git_panel_placed_) {
-    // Dock as a FULL-HEIGHT left column: splitting the editor leaf would
-    // make the panel only as tall as the editor, leaving the terminal and
-    // output beside nothing. The tree is rebuilt with the git leaf beside
-    // the top-level sidebar slot: right after a leading "files" leaf (the
-    // default [files | editor column] shape), otherwise at the left edge.
-    std::vector<ui::Layout_node> children;
-    const std::span<const ui::Layout_node> existing = panel_layout_.children();
-    const bool leading_files =
-        !panel_layout_.is_leaf() && !existing.empty() &&
-        existing.front().is_leaf() && existing.front().panel_id() == "files";
-    if (leading_files) {
-      children.push_back(ui::Layout_node(existing.front()));
-      children.push_back(ui::Layout_node::leaf("git", 1.0f));
-      for (std::size_t i = 1; i < existing.size(); ++i)
-        children.push_back(ui::Layout_node(existing[i]));
-      set_panel_layout(ui::Layout_node::split(ui::Split_direction::row,
-                                              std::move(children)));
-    } else if (panel_layout_.is_leaf() ||
-               panel_layout_.direction() != ui::Split_direction::row) {
-      children.push_back(ui::Layout_node::leaf("git", 1.0f));
-      children.push_back(std::move(panel_layout_));
-      set_panel_layout(ui::Layout_node::split(ui::Split_direction::row,
-                                              std::move(children)));
-    } else {
-      children.push_back(ui::Layout_node::leaf("git", 1.0f));
-      for (const ui::Layout_node &child : existing)
-        children.push_back(ui::Layout_node(child));
-      set_panel_layout(ui::Layout_node::split(ui::Split_direction::row,
-                                              std::move(children)));
-    }
-    git_panel_placed_ = true;
-  }
+  // The show path reads otter.git.panel: the tab order and the collapse
+  // switch take effect now, and a changed position re-docks (the dock leaf
+  // the previous side built is removed first). The panel is hidden at this
+  // point, so the re-dock never moves a visible split.
+  apply_git_panel_config();
+  if (!git_panel_placed_)
+    dock_git_panel(git_panel_docked_position_);
   set_panel_visible("git", true);
   focus_manager_.set_focus("git");
   // A hidden panel skipped install-driven refetches: repaint the model and
@@ -274,6 +510,11 @@ bool App::git_panel_sync() {
   if (git_panel_ == nullptr)
     return false;
   bool changed = false;
+  // The conflict-collapse edge is snapshot-driven, not install-driven: a
+  // settled conflict resolution may keep the same install sequence bytes'
+  // shape, so evaluate it every tick (it only moves the layout on an edge).
+  if (sync_git_panel_conflict_collapse())
+    changed = true;
   // A generation bump is a rebind (set_workspace drops or swaps the root):
   // the in-flight ref reads name the old repository and every tab row is
   // stale. Drop them all and reload the visible tab from the new root.
@@ -877,24 +1118,26 @@ void App::note_git_panel_failure(std::string_view what,
 }
 
 void App::git_panel_next_tab() {
-  if (git_panel_ == nullptr || git_panel_tabs_.names.empty())
+  if (git_panel_ == nullptr || git_panel_tabs_.order.empty())
     return;
-  git_panel_switch_tab((git_panel_tabs_.active + 1) %
-                       git_panel_tabs_.names.size());
+  git_panel_switch_tab((git_panel_active_slot() + 1) %
+                       git_panel_tabs_.order.size());
 }
 
 void App::git_panel_prev_tab() {
-  if (git_panel_ == nullptr || git_panel_tabs_.names.empty())
+  if (git_panel_ == nullptr || git_panel_tabs_.order.empty())
     return;
-  const std::size_t count = git_panel_tabs_.names.size();
-  git_panel_switch_tab((git_panel_tabs_.active + count - 1) % count);
+  const std::size_t count = git_panel_tabs_.order.size();
+  git_panel_switch_tab((git_panel_active_slot() + count - 1) % count);
 }
 
 void App::git_panel_switch_tab(std::size_t index) {
-  if (git_panel_ == nullptr || git_panel_tabs_.names.empty())
+  if (git_panel_ == nullptr || git_panel_tabs_.order.empty())
     return;
-  index %= git_panel_tabs_.names.size();
-  git_panel_tabs_.active = index;
+  index %= git_panel_tabs_.order.size();
+  // The slot only addresses the strip: the KIND is the tab's identity, so
+  // every material/activation branch keeps keying it.
+  git_panel_tabs_.active = git_panel_tabs_.order[index];
   git_panel_->set_active_tab(index);
   // set_rows resets the selection to the first row when this tab's rows
   // carry no path (the ref lists do not): a switch always lands on the first

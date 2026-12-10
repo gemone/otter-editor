@@ -239,7 +239,8 @@ struct Worktree_info {
   - Worktrees：双击/[switch] 切 Workspace；右键 Add worktree… / Remove / Lock /
     Unlock / Prune stale（move/repair 明确延后，见 16.3）。
 - 冲突时面板折叠到最小宽度；冲突清零后恢复；可拖分割线。
-- Lua 配置 `otter.git.panel`：position/default_tab/tabs.enabled/tab_order/collapse_on_conflict。
+- Lua 配置 `otter.git.panel`：position（left/right/bottom）与 tab_order/
+  collapse_on_conflict（见 16.2；`default_tab`/`tabs.enabled` 未落地）。
 - 行数据来自 K3 缓存快照；面板不自己跑 git。
 
 ### G-V3 Diff 视图
@@ -449,7 +450,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 5. Merge 三方数据正确；Accept 三动作文本正确且一次 undo 组。
 6. Worktree 列表解析正确（rebase 分支名恢复、bare 跳过、dirty/locked）；
    创建/切换与 Workspace 联动正确；分支双检出与嵌套路径被拒。
-7. Git Panel 六子面板可用；冲突自动折叠/恢复；动作全部走 Lua。
+7. Git Panel 七标签可用；冲突自动折叠/恢复；动作全部走 Lua。
 8. smart checkout/merge：clean/will_be_overwritten/unrelated 三态正确；
    worktree 场景建议切换而非强切。
 9. Custom Commands 上下文注入正确、确认生效、超时可见。
@@ -587,6 +588,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | L5 | 会话 undo/redo：最近 100 次 Otter 状态移动、soft/hard、外移拒绝、workspace 变更清栈。 |
 | L6 | `otter.git.config` 配置表、`on_git_operation`/`on_git_conflict` 发射、`otter.git.set_status_ttl`、类型文档与本收尾节。 |
 | EXT1 | Tags 页（Branches 之后，共七标签：Status / Branches / Tags / Remotes / History / Stash / Worktrees）与 tag/remote 写动作：Tags 懒加载与既有失效矩阵刷新、`request_tag_delete` 内核写入、四个 typed 绑定、prompt（Create tag… / Add remote…）与确认卡（Delete tag / Remove remote）、`otter.git.menu.tags` / `menu.remotes`、`on_git_operation` 发射。 |
+| EXT4 | 面板配置 `otter.git.panel`：`position`（left/right/bottom 的停靠重建）、`tab_order`（契约名排序，活动标签按 kind 保持）、`collapse_on_conflict`（unmerged 边沿压缩到 `kMinRatio` / 恢复原比例，拖拽让路）。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -618,8 +620,27 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   status = { ttl_ms }, undo = { mode }, conflict = { auto_open } }`；
   `otter.git.set_status_ttl(ms)`（整数
   100..60000，否则 false + 一条警告）。
+- 面板配置（EXT4）：`otter.git.panel = { position, tab_order,
+  collapse_on_conflict }`。默认 `position = "left"`、七标签原顺序、
+  `collapse_on_conflict = true`；非法 `position` 回 `left`、非布尔
+  `collapse_on_conflict` 回 `true`、`tab_order` 非数组/空/全非法时回默认，
+  有效项去重并保留配置槽位，缺省项按默认顺序补齐（默认配置下标签条与活动
+  标签字节级不变）。面板**首次显示**时按 `position` 停靠：left 在 files 之后
+  （无 files 时最左）满高，right 置顶层 row 末尾满高，bottom 把整棵编辑器树
+  包在 column 上方、git 占满下方全宽。面板已显示时的配置改动在**下一次
+  show/toggle** 生效（hide + show；停靠侧变化会先拆掉旧 leaf 再重建）。
+  `tab_order` 只置换标签条，活动标签按 kind 身份保持，因此重排不会改变当前
+  页。`collapse_on_conflict` 在面板可见且状态快照出现 unmerged 行时，把 git
+  面板比例压到 `Layout_node::kMinRatio` 并记住原比例；首个没有 unmerged 行
+  的快照恢复原比例。只在边沿触发：冲突未解时用户手动拖动/调整不会被抢回，
+  正在进行的 seam 拖拽期间也不抢（下一 tick 再判）；恢复请求会先钳到
+  `[kMinRatio, 1 - kMinRatio]`，记忆比例超出该带时也不会困在最小宽度。
+  position 的停靠只作用于 App 内建的 `git` 面板（`dock_git_panel` 管理的叶）；
+  `otter.panel.create(id, "git")` 用其它 id 创建的 git 视图不经 `dock_git_panel`，
+  因此不受 position 影响；但它仍按 kind 分派，会应用 tab_order，并接管内建 git
+  面板（既有隐患，记入积压）。
 - 声明字段：`otter.git.menu`、`otter.git.custom_commands`、`otter.git.undo_mode`、
-  `otter.git.config`（每次状态重建归零）。
+  `otter.git.config`、`otter.git.panel`（每次状态重建归零）。
 - 钩子：`on_git_repo` / `on_git_status`（C++ 发射）；`on_git_operation`
   `{op, target}` 与 `on_git_conflict` `{op, target, out}`（内建插件经
   `otter.hook.emit` 发射，替换插件即失去这两个钩子）。`op` 取值：
@@ -652,7 +673,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 
 - rebase / cherry-pick / revert；worktree move/repair（add/prune/remove/
   lock/unlock 与切换已落地）。
-- 面板配置：position / collapse / tab_order（`otter.git.panel` 未落地）。
+- 面板配置的其余设计愿望项：`default_tab` / `tabs.enabled`（`otter.git.panel`
+  只落地 EXT4 的 position / tab_order / collapse_on_conflict）。
 - `diff.colors` 调色板配置；`status.untracked` 模式（固定 `-unormal`）。
 - `timeouts{}` 配置（超时为内核常量）。
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。

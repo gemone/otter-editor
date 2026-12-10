@@ -170,6 +170,24 @@ struct Git_menu_build {
   bool truncated = false;
 };
 
+// The seven git panel tab contract names in the shipped order. The default
+// tab_order of Git_panel_config, and the membership test a configured list
+// is sanitized against.
+std::vector<std::string> default_git_panel_tab_order();
+
+// The git panel's declaration table (G18-EXT4): the strip's docking
+// position, tab display order and conflict-collapse switch. The App reads it
+// when the panel shows; every wrong-typed or unknown value falls back to its
+// default (left / shipped order / true). tab_order always names all seven
+// contracts, duplicates and unknown names dropped and missing names appended
+// in the shipped order.
+struct Git_panel_config {
+  enum class Position : std::uint8_t { left, right, bottom };
+  Position position = Position::left;
+  std::vector<std::string> tab_order = default_git_panel_tab_order();
+  bool collapse_on_conflict = true;
+};
+
 // One finished otter.git job, in the App's sol-free vocabulary (G-K9, D3):
 // the App reads the slot and the engine turns this into the callback's
 // {code, out, err, timed_out, cancelled} table. code is -1 when the job
@@ -386,6 +404,13 @@ public:
   // sol handle is stored. An uninitialized state (or a null App) builds
   // nothing.
   Git_menu_build build_git_menu(std::string_view tab, std::size_t max_rows);
+
+  // The git panel's declaration table: read otter.git.panel live and
+  // sanitize it (unknown position -> left, a non-boolean collapse flag ->
+  // true, an unknown/duplicate/empty tab_order -> the shipped order with
+  // missing names appended). No sol handle is stored; a null state or an
+  // absent table answers the defaults.
+  Git_panel_config git_panel_config();
 
   // The binding-time key alias registry (expand_key_name resolves
   // through it; rollback snapshots/restores it). Engine-owned since A4:

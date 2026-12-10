@@ -129,6 +129,24 @@ class Mapped_file;
 
 namespace otter::app {
 
+// The git panel tab's stable identity. The Lua tab_order permutes the strip
+// without changing what a tab means; the active tab is tracked by kind, so a
+// reorder never retargets it (G18-EXT4).
+enum class Git_tab_kind : std::uint8_t {
+  status,
+  branches,
+  tags,
+  remotes,
+  history,
+  stash,
+  worktrees
+};
+
+// The docking side `otter.git.panel.position` selected. `docked_position`
+// records the value the current tree was built with, so a config change while
+// the panel is shown re-docks it on the next show.
+enum class Git_panel_position : std::uint8_t { left, right, bottom };
+
 // The client size the shell opens (and the headless tests drive). One source
 // of truth: a test targeting the overlay scrollbar strips derives its pointer
 // position from these, so changing the window size does not silently aim at
@@ -584,17 +602,22 @@ public:
   // Test seam: run the sync pass a scroll command runs after moving a view.
   void after_view_scroll_for_test() { after_view_scroll(); }
 
-  // -- git panel (phase 18, V2a) -------------------------------------------
+  // -- git panel (phase 18, V2a; config G18-EXT4) --------------------------
   // Shows and focuses the git panel; a second call on the focused visible
   // panel hides it (the terminal toggle's shape). The panel is a lazily
-  // created singleton, docked left of the editor column on first use; the
-  // default startup layout never changes.
+  // created singleton, docked per otter.git.panel.position on first show;
+  // the default startup layout never changes.
   bool git_panel_toggle();
   ui::Git_view *git_panel_view() const { return git_panel_; }
-  // The tab strip's active index (0 Status, 1 Branches, 2 Tags, 3 Remotes,
-  // 4 History, 5 Stash, 6 Worktrees). The view paints the same index; both
-  // move together on a switch.
-  std::size_t git_panel_active_tab() const { return git_panel_tabs_.active; }
+  // The active tab's strip index under the current tab_order. The view
+  // paints the same index; both move together on a switch and a reorder
+  // keeps the active KIND while this index follows it.
+  std::size_t git_panel_active_tab() const { return git_panel_active_slot(); }
+  // Test seam: whether the conflict-collapse edge currently holds the panel
+  // at the minimum ratio.
+  bool git_panel_conflict_collapsed() const {
+    return git_panel_conflict_collapsed_;
+  }
   // Diagnostics: how many typed Branches/Tags/Remotes/Stash/Worktree reads
   // were ever queued (the install-refresh tests assert the visible tab
   // refetched).
@@ -2054,8 +2077,22 @@ private:
   // reads, and History is driven through Log_cache. Each tab keeps its
   // material here; the view always shows the active tab's rows.
   struct Git_panel_tabs {
+    // Display labels in strip order (parallel to `order`; index slot i paints
+    // names[i] and loads the material of order[i]).
     std::vector<std::string> names;
-    std::size_t active = 0;
+    // The configured display order of the seven kinds. Replaces the former
+    // fixed 0..6 constants: every meaning-bearing branch keys the KIND, only
+    // the view slot follows this vector.
+    std::vector<Git_tab_kind> order = {Git_tab_kind::status,
+                                       Git_tab_kind::branches,
+                                       Git_tab_kind::tags,
+                                       Git_tab_kind::remotes,
+                                       Git_tab_kind::history,
+                                       Git_tab_kind::stash,
+                                       Git_tab_kind::worktrees};
+    // The active tab's identity (never a slot): a tab_order change recomputes
+    // the slot beside it and the active tab stays the same tab.
+    Git_tab_kind active = Git_tab_kind::status;
     std::vector<ui::Git_view::Row> status_rows;
     std::vector<ui::Git_view::Row> branch_rows;
     std::vector<ui::Git_view::Row> tag_rows;
@@ -2101,8 +2138,10 @@ private:
   };
   // The lazily created panel's view (null until the first toggle), the cache
   // install sequence its Status rows were built from, and the workspace
-  // generation the tab material belongs to. `git_panel_placed_` latches the
-  // one-time layout split.
+  // generation the tab material belongs to. `git_panel_placed_` records that
+  // a dock leaf exists: a position change tears the old leaf down and the
+  // next show docks again, so this is a restorable state, not a one-time
+  // split latch.
   ui::Git_view *git_panel_ = nullptr;
   Git_panel_tabs git_panel_tabs_;
   std::vector<Git_panel_load> git_panel_loads_;
@@ -2118,6 +2157,16 @@ private:
   // repository must not warn on every retry.
   std::optional<std::chrono::steady_clock::time_point> git_panel_failure_log_;
   bool git_panel_placed_ = false;
+  // The docking side the current tree was built with. A position config
+  // change while the panel is shown re-docks on the next show.
+  Git_panel_position git_panel_docked_position_ = Git_panel_position::left;
+  // The last config snapshot the show path applied (collapse is read from
+  // here; position and tab_order took effect when it was read).
+  bool git_panel_collapse_on_conflict_ = true;
+  // Conflict-collapse state (only the unmerged edge toggles it): the ratio
+  // the panel held before collapsing, restored when no unmerged row remains.
+  bool git_panel_conflict_collapsed_ = false;
+  float git_panel_restore_ratio_ = 0.0f;
   // The commit whose detail an Enter asked for before the read settled: the
   // poll opens its generated buffer once the detail installs.
   std::optional<std::string> git_pending_commit_oid_;
@@ -2135,6 +2184,20 @@ private:
   // service tick so a commit made while the panel is destroyed still retires
   // the pages.
   std::uint64_t git_log_cache_seq_ = 0;
+  // Re-read otter.git.panel and rebuild the strip order/names beside it,
+  // preserving the active KIND (its slot follows the new order). The show
+  // path calls it; a null engine leaves the defaults.
+  void apply_git_panel_config();
+  // Dock the (unplaced) panel on `position`, keeping the editor tree intact.
+  void dock_git_panel(Git_panel_position position);
+  // The active kind's index in the configured order (0 when absent).
+  std::size_t git_panel_active_slot() const;
+  // Edge-triggered conflict collapse: an unmerged Status snapshot while the
+  // panel is visible shrinks the panel to kMinRatio (remembering the prior
+  // share); the first snapshot without unmerged restores it. A live seam
+  // drag defers both, and the collapsed edge never re-fires on its own.
+  // True when the layout changed.
+  bool sync_git_panel_conflict_collapse();
   // True when the material was rebuilt (the service tick redraws). Also
   // watches the cache generation (a workspace switch drops the ref lists).
   bool git_panel_sync();

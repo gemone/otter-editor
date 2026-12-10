@@ -12244,6 +12244,11 @@ TEST_CASE("git panel: a deleted tag refreshes the visible Tags tab") {
     return listed.ok() && listed.out.find("v1.0") == std::string::npos;
   });
   // What the plugin does after a successful write: a non-clearing refetch.
+  // The delete's watcher event can already have a status read in flight
+  // (ensure_fresh refuses a second one); let it settle first so the
+  // assertion below tests the refetch, not the job-dedup window.
+  pump_service_until(app, [&] { return !app.git_cache()->in_flight(); });
+  app.git_cache()->mark_dirty();
   REQUIRE(app.git_refresh_status());
   pump_service_until(app, [&] {
     return view->rows().size() == 1 && view->rows()[0].name == "v2.0";
@@ -12288,6 +12293,10 @@ TEST_CASE("git panel: a removed remote refreshes the visible Remotes tab") {
                                         otter::git::k_status_timeout);
     return listed.ok() && listed.out.find("origin") == std::string::npos;
   });
+  // Same as the tag test: a watcher-driven status read may be in flight when
+  // the write settles, so wait it out before requesting the refetch.
+  pump_service_until(app, [&] { return !app.git_cache()->in_flight(); });
+  app.git_cache()->mark_dirty();
   REQUIRE(app.git_refresh_status());
   pump_service_until(app, [&] {
     return view->rows().size() == 1 && view->rows()[0].name == "backup";
@@ -14086,4 +14095,237 @@ TEST_CASE("git custom commands: without the plugin the command is absent") {
   const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
   App app;
   CHECK(app.commands().find_by_name("git_custom_commands") == nullptr);
+}
+
+TEST_CASE("git panel: the position config docks right or bottom on show") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_position");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+
+  App app; // the files sidebar stays visible: the anchors compare against it
+  REQUIRE(app.script() != nullptr);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script("otter.git.panel = { position = 'right' }");
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  REQUIRE(app.git_panel_view() != nullptr);
+
+  const otter::ui::Rect files = panel_of(app, "files")->rect();
+  const otter::ui::Rect git = panel_of(app, "git")->rect();
+  const otter::ui::Rect editor = panel_of(app, "editor")->rect();
+  // Right: the end of the top-level row and the full window height.
+  CHECK(git.x >= editor.x + editor.w - 0.5f);
+  CHECK(git.x + git.w == doctest::Approx(otter::app::kWindowWidth));
+  CHECK(git.y == doctest::Approx(files.y));
+  CHECK(git.h == doctest::Approx(files.h));
+
+  // A position change while the panel is shown waits for the next show.
+  lua.safe_script("otter.git.panel = { position = 'bottom' }");
+  CHECK(panel_of(app, "git")->rect().x == doctest::Approx(git.x));
+  REQUIRE(app.git_panel_toggle()); // hide
+  REQUIRE(app.git_panel_toggle()); // show: re-dock on the new side
+  const otter::ui::Rect bottom = panel_of(app, "git")->rect();
+  const otter::ui::Rect editor_below = panel_of(app, "editor")->rect();
+  const otter::ui::Rect files_below = panel_of(app, "files")->rect();
+  // Bottom: across the whole width, below the editor tree.
+  CHECK(bottom.y >= editor_below.y + editor_below.h - 0.5f);
+  CHECK(bottom.x == doctest::Approx(files_below.x));
+  CHECK(bottom.w == doctest::Approx(otter::app::kWindowWidth));
+  CHECK(bottom.h > 0.0f);
+  CHECK(bottom.h < files_below.h);
+}
+
+TEST_CASE("git panel: tab_order permutes the strip and keeps the active kind") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_order");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script("otter.git.panel = { tab_order = { 'history', 'status' } }");
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  REQUIRE(view->tabs().size() == 7);
+  CHECK(view->tabs()[0] == "History");
+  CHECK(view->tabs()[1] == "Status");
+  CHECK(view->tabs()[2] == "Branches");
+  CHECK(view->tabs()[3] == "Tags");
+  CHECK(view->tabs()[4] == "Remotes");
+  CHECK(view->tabs()[5] == "Stash");
+  CHECK(view->tabs()[6] == "Worktrees");
+
+  // The active tab is still Status by IDENTITY: only its slot moved.
+  CHECK(view->active_tab() == 1);
+  CHECK(app.git_panel_active_tab() == 1);
+  CHECK(git_panel_tab_name(*view) == "Status");
+
+  // History really loads from its new slot (prev from Status wraps to 0).
+  otter::test::run_command(app, "git_panel_prev_tab");
+  CHECK(git_panel_tab_name(*view) == "History");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows().size() == 1);
+  CHECK_FALSE(view->rows()[0].id.empty());
+
+  // A reorder while shown applies on the next show and still keeps History
+  // active (identity, never an index).
+  lua.safe_script("otter.git.panel = { tab_order = { 'status', 'history' } }");
+  REQUIRE(app.git_panel_toggle()); // hide
+  REQUIRE(app.git_panel_toggle()); // show
+  CHECK(view->tabs()[0] == "Status");
+  CHECK(view->tabs()[1] == "History");
+  CHECK(git_panel_tab_name(*view) == "History");
+  CHECK(view->active_tab() == 1);
+  CHECK(app.git_panel_active_tab() == 1);
+  CHECK(view->rows().size() == 1);
+}
+
+TEST_CASE("git panel: an unmerged snapshot collapses and restores the share") {
+  REQUIRE(g_dummy_env);
+  Merge_repo repo("otter_app_git_panel_collapse");
+  make_conflicts(repo.root, {"c.txt"}, {"base\n"}, {"ours\n"}, {"theirs\n"});
+
+  App app; // the files sidebar stays visible: the shipped 1:4:1 row
+  pump_conflict_snapshot(app, repo.root);
+  REQUIRE(app.git_panel_toggle());
+  REQUIRE(app.git_panel_view() != nullptr);
+  const otter::ui::Rect git_before = panel_of(app, "git")->rect();
+  REQUIRE_FALSE(git_before.empty());
+
+  // The first tick with the visible panel and the unmerged snapshot shrinks
+  // the panel to the minimum share.
+  pump_service_until(app, [&] {
+    return app.git_panel_conflict_collapsed();
+  });
+  const otter::ui::Rect collapsed = panel_of(app, "git")->rect();
+  const float row_width = static_cast<float>(otter::app::kWindowWidth);
+  CHECK(collapsed.w < git_before.w * 0.5f);
+  CHECK(collapsed.w <= row_width * 0.06f);
+  CHECK(collapsed.w >= row_width * 0.04f);
+
+  // Resolving the conflict (staging the file clears the unmerged rows)
+  // restores the share the panel held before the collapse. A queued refetch
+  // makes the check independent of the .git index watcher's latency.
+  run_git(repo.root, {"add", "c.txt"});
+  static_cast<void>(app.git_refresh_status());
+  pump_service_until(app, [&] {
+    return !app.git_panel_conflict_collapsed();
+  });
+  const otter::ui::Rect restored = panel_of(app, "git")->rect();
+  CHECK(restored.w == doctest::Approx(git_before.w).epsilon(0.02));
+}
+
+TEST_CASE("git panel: collapse_on_conflict=false leaves the share alone") {
+  REQUIRE(g_dummy_env);
+  Merge_repo repo("otter_app_git_panel_no_collapse");
+  make_conflicts(repo.root, {"c.txt"}, {"base\n"}, {"ours\n"}, {"theirs\n"});
+
+  App app;
+  REQUIRE(app.script() != nullptr);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script("otter.git.panel = { collapse_on_conflict = false }");
+  pump_conflict_snapshot(app, repo.root);
+  REQUIRE(app.git_panel_toggle());
+  REQUIRE(app.git_panel_view() != nullptr);
+  const otter::ui::Rect before = panel_of(app, "git")->rect();
+  REQUIRE_FALSE(before.empty());
+
+  // A full service window with the unmerged snapshot visible: the disabled
+  // switch never shrinks the panel and the share stays byte-for-byte.
+  pump_service_for(app, std::chrono::milliseconds(150));
+  CHECK_FALSE(app.git_panel_conflict_collapsed());
+  const otter::ui::Rect after = panel_of(app, "git")->rect();
+  CHECK(after.x == doctest::Approx(before.x));
+  CHECK(after.w == doctest::Approx(before.w));
+}
+
+TEST_CASE("git panel: the restore clamps a remembered share above the band") {
+  REQUIRE(g_dummy_env);
+  Merge_repo repo("otter_app_git_panel_collapse_clamp");
+  make_conflicts(repo.root, {"c.txt"}, {"base\n"}, {"ours\n"}, {"theirs\n"});
+
+  App app;
+  pump_conflict_snapshot(app, repo.root);
+  REQUIRE(app.git_panel_toggle());
+  REQUIRE(app.git_panel_view() != nullptr);
+
+  // A share the tree can hold but set_panel_ratio only accepts inside its
+  // band: weights 30:1 put git at ~96.8% before the edge fires. Without the
+  // restore clamp the ratio is rejected, the latch is already cleared, and
+  // the panel stays at the minimum width.
+  std::vector<otter::ui::Layout_node> children;
+  children.push_back(otter::ui::Layout_node::leaf("editor", 1.0f));
+  children.push_back(otter::ui::Layout_node::leaf("git", 30.0f));
+  app.set_panel_layout(otter::ui::Layout_node::split(
+      otter::ui::Split_direction::row, std::move(children)));
+  const otter::ui::Rect wide = panel_of(app, "git")->rect();
+  REQUIRE(wide.w > otter::app::kWindowWidth * 0.90f);
+
+  pump_service_until(app, [&] { return app.git_panel_conflict_collapsed(); });
+  const otter::ui::Rect collapsed = panel_of(app, "git")->rect();
+  CHECK(collapsed.w <= otter::app::kWindowWidth * 0.06f);
+
+  run_git(repo.root, {"add", "c.txt"});
+  static_cast<void>(app.git_refresh_status());
+  pump_service_until(app, [&] {
+    return !app.git_panel_conflict_collapsed();
+  });
+  const otter::ui::Rect restored = panel_of(app, "git")->rect();
+  // Clamped to the accepted maximum (95%), never stuck at the minimum.
+  CHECK(restored.w ==
+        doctest::Approx(otter::app::kWindowWidth * 0.95f).epsilon(0.01));
+}
+
+TEST_CASE("git panel: right and bottom docking also collapse and restore") {
+  REQUIRE(g_dummy_env);
+  for (const std::string position : {"right", "bottom"}) {
+    Merge_repo repo("otter_app_git_panel_collapse_" + position);
+    make_conflicts(repo.root, {"c.txt"}, {"base\n"}, {"ours\n"}, {"theirs\n"});
+
+    App app;
+    REQUIRE(app.script() != nullptr);
+    sol::state_view lua(app.script()->lua_state()->raw());
+    lua.safe_script("otter.git.panel = { position = '" + position + "' }");
+    pump_conflict_snapshot(app, repo.root);
+    REQUIRE(app.git_panel_toggle());
+    REQUIRE(app.git_panel_view() != nullptr);
+    const otter::ui::Rect before = panel_of(app, "git")->rect();
+    REQUIRE_FALSE(before.empty());
+
+    pump_service_until(app, [&] {
+      return app.git_panel_conflict_collapsed();
+    });
+    const otter::ui::Rect collapsed = panel_of(app, "git")->rect();
+    if (position == "right") {
+      CHECK(collapsed.w <= otter::app::kWindowWidth * 0.06f);
+      CHECK(collapsed.w >= otter::app::kWindowWidth * 0.04f);
+    } else {
+      CHECK(collapsed.h <= otter::app::kWindowHeight * 0.06f);
+      CHECK(collapsed.h >= otter::app::kWindowHeight * 0.04f);
+    }
+
+    run_git(repo.root, {"add", "c.txt"});
+    static_cast<void>(app.git_refresh_status());
+    pump_service_until(app, [&] {
+      return !app.git_panel_conflict_collapsed();
+    });
+    const otter::ui::Rect restored = panel_of(app, "git")->rect();
+    if (position == "right")
+      CHECK(restored.w == doctest::Approx(before.w).epsilon(0.02));
+    else
+      CHECK(restored.h == doctest::Approx(before.h).epsilon(0.02));
+  }
 }

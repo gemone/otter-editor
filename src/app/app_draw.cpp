@@ -1074,11 +1074,11 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     if (focus_manager_.find_by_kind(ui::Widget_kind::git) != nullptr)
       return false;
     auto view = std::make_unique<ui::Git_view>(id);
-    // A fresh model: the strip starts on Status and the ref lists load when
-    // their tab first activates (or on the next install).
+    // A fresh model: the strip order comes from otter.git.panel (the shipped
+    // order without Lua) and the ref lists load when their tab first
+    // activates (or on the next install).
     git_panel_tabs_ = Git_panel_tabs{};
-    git_panel_tabs_.names = {"Status",  "Branches", "Tags",    "Remotes",
-                             "History", "Stash",    "Worktrees"};
+    apply_git_panel_config();
     git_panel_loads_.clear();
     git_pending_commit_oid_.reset();
     git_stash_patch_.reset();
@@ -1090,7 +1090,7 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     git_panel_events_ =
         git_cache_ != nullptr ? git_cache_->events() : 0;
     view->set_tabs(git_panel_tabs_.names);
-    view->set_active_tab(git_panel_tabs_.active);
+    view->set_active_tab(git_panel_active_slot());
     view->set_activate(
         [this](const ui::Git_view::Row &row) { git_panel_activate(row); });
     view->bind_default_keys(commands_);
@@ -1130,6 +1130,10 @@ bool App::destroy_panel(const std::string &id) {
       panel != nullptr && panel->content_as<ui::Git_view>() == git_panel_) {
     git_panel_ = nullptr;
     git_panel_placed_ = false;
+    // A recreated panel docks (and resizes) afresh: a stale collapse latch
+    // would suppress the next conflict edge or restore into the old split.
+    git_panel_conflict_collapsed_ = false;
+    git_panel_restore_ratio_ = 0.0f;
     // A detail resolving after the panel closed must not open a buffer, and
     // its "Loading commit…" notice would outlive its tab.
     git_pending_commit_oid_.reset();

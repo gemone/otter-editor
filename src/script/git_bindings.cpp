@@ -290,6 +290,11 @@ void Git_bindings::bind_all(sol::state &lua) {
   // commit.template, status.ttl_ms and undo.mode live when the matching flow
   // runs; nothing here is validated at assignment time.
   git["config"] = lua.create_table();
+  // The panel configuration table (G18-EXT4): another plain field, reset to
+  // empty on every state build. The App reads position, tab_order and
+  // collapse_on_conflict through ScriptEngine::git_panel_config when the
+  // panel shows; nothing here is validated at assignment time.
+  git["panel"] = lua.create_table();
 
   // otter.git.status(): nil when no session, no kernel (OTTER_NO_GIT), no
   // bound repository, or no snapshot installed yet. ensure_fresh() only

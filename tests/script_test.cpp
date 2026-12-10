@@ -5727,6 +5727,72 @@ TEST_CASE("git bindings: panel_selection reads the selected file row") {
   CHECK(app.focus_manager().find("git")->visible());
 }
 
+TEST_CASE("git bindings: otter.git.panel declares the defaults and sanitizes") {
+  Engine_fixture fx;
+  const auto view = [&] { return sol::state_view(fx.engine.lua_state()->raw()); };
+  const std::vector<std::string> defaults =
+      otter::script::default_git_panel_tab_order();
+  using Config = otter::script::Git_panel_config;
+
+  // The bindings create an empty table on every state build: every field
+  // answers its default.
+  CHECK(view().safe_script("return type(otter.git.panel)")
+            .get<std::string>() == "table");
+  Config config = fx.engine.git_panel_config();
+  CHECK(config.position == Config::Position::left);
+  CHECK(config.collapse_on_conflict);
+  CHECK(config.tab_order == defaults);
+
+  // A valid declaration: the configured names lead in their configured
+  // order, the omitted ones follow in the shipped order, and the flag is
+  // taken as written.
+  view().safe_script(
+      "otter.git.panel = { position = 'right', collapse_on_conflict = false,"
+      " tab_order = { 'history', 'status' } }");
+  config = fx.engine.git_panel_config();
+  CHECK(config.position == Config::Position::right);
+  CHECK_FALSE(config.collapse_on_conflict);
+  CHECK(config.tab_order ==
+        std::vector<std::string>{"history", "status", "branches", "tags",
+                                 "remotes", "stash", "worktrees"});
+
+  // Unknown position, a non-boolean collapse flag, duplicate names, an
+  // unknown contract and a non-string entry all fall back or drop.
+  view().safe_script(
+      "otter.git.panel = { position = 'sidebar', collapse_on_conflict = 1,"
+      " tab_order = { 'history', 'history', 'nope', 7, 'status' } }");
+  config = fx.engine.git_panel_config();
+  CHECK(config.position == Config::Position::left);
+  CHECK(config.collapse_on_conflict);
+  CHECK(config.tab_order ==
+        std::vector<std::string>{"history", "status", "branches", "tags",
+                                 "remotes", "stash", "worktrees"});
+
+  // A one-name list keeps its slot and appends the rest in shipped order.
+  view().safe_script("otter.git.panel = { tab_order = { 'worktrees' } }");
+  config = fx.engine.git_panel_config();
+  CHECK(config.tab_order ==
+        std::vector<std::string>{"worktrees", "status", "branches", "tags",
+                                 "remotes", "history", "stash"});
+
+  // An empty array, a non-array table and an absent table keep the shipped
+  // order.
+  view().safe_script("otter.git.panel = { tab_order = {} }");
+  CHECK(fx.engine.git_panel_config().tab_order == defaults);
+  view().safe_script("otter.git.panel = { tab_order = { status = 'x' } }");
+  CHECK(fx.engine.git_panel_config().tab_order == defaults);
+  // Fully invalid: an unknown name twice plus a non-string entry leaves no
+  // usable entry, so the shipped order wins (same as empty).
+  view().safe_script(
+      "otter.git.panel = { tab_order = { 'bogus', 'bogus', 7 } }");
+  CHECK(fx.engine.git_panel_config().tab_order == defaults);
+  view().safe_script("otter.git.panel = nil");
+  CHECK(fx.engine.git_panel_config().tab_order == defaults);
+
+  view().safe_script("otter.git.panel = { position = 'bottom' }");
+  CHECK(fx.engine.git_panel_config().position == Config::Position::bottom);
+}
+
 TEST_CASE("git bindings: refresh_status refetches without retiring diff pairs") {
   const auto root = make_git_repo("otter_l2_refresh");
   force_branch_main(root);

@@ -1170,6 +1170,35 @@ otter.git.undo_mode = "soft"
 -- }
 otter.git.config = {}
 
+-- otter.git.panel: how the git panel (Status / Branches / Tags / Remotes /
+-- History / Stash / Worktrees) docks and orders its strip (G18-EXT4). The
+-- bindings create an empty table on every state build and the App reads it
+-- when the panel shows: a change made while the panel is visible takes
+-- effect on the next show/toggle (hide and show again). A wrong-typed or
+-- unknown field falls back to its default.
+--
+-- position ("left"|"right"|"bottom", default "left"): the docking side.
+-- "left" sits after the file sidebar (or at the left edge) at full height;
+-- "right" ends the top-level row at full height; "bottom" spans the full
+-- width below the editor tree.
+-- tab_order (array of contract names, default the shipped order): permutes
+-- the strip. Valid names are "status", "branches", "tags", "remotes",
+-- "history", "stash", "worktrees"; duplicates and unknown names are
+-- dropped, and names the list omits follow in the shipped order. The active
+-- tab is tracked by identity, so a reorder never retargets it.
+-- collapse_on_conflict (boolean, default true): while the panel is visible
+-- and the status snapshot carries an unmerged row, the panel shrinks to the
+-- minimum share once (a live seam drag defers it, and a manual resize while
+-- conflicts remain is left alone); the first snapshot without unmerged rows
+-- restores the share the panel held before the collapse.
+-- otter.git.panel = {
+--   position = "left",
+--   tab_order = { "status", "branches", "tags", "remotes",
+--                 "history", "stash", "worktrees" },
+--   collapse_on_conflict = true,
+-- }
+otter.git.panel = {}
+
 -- Git hooks (emitted by the built-in plugin on the main thread): on_git_repo
 -- and on_git_status carry the repository-root/snapshot lifecycle.
 -- on_git_operation fires after an Otter-initiated write succeeds with

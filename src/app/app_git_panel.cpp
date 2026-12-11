@@ -951,6 +951,33 @@ bool App::service_git_panel_history() {
   return changed;
 }
 
+void App::git_history_mode_changed() {
+  if (git_log_cache_ == nullptr)
+    return;
+  git_log_cache_->invalidate_all();
+  // The scope change supersedes any status install already published this
+  // frame: an on_git_status hook just ran apply_history_all after poll()
+  // bumped install_seq, so service_git_panel_history() would otherwise fire a
+  // second invalidate_all() that cancels the page job submitted below. Record
+  // the sequence as consumed; a later install still retires the pages.
+  git_log_cache_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
+  git_panel_tabs_.history_has_more = false;
+  // Never leave rows from the previous scope (e.g. cross-branch commits
+  // after switching back to HEAD) visible or selectable while the new page
+  // loads.
+  git_panel_tabs_.history_rows.clear();
+  git_panel_tabs_.history_empty = "Loading history…";
+  const ui::Panel *panel = focus_manager_.find("git");
+  if (panel == nullptr || !panel->visible() ||
+      git_panel_tabs_.active != kHistoryTab)
+    return;
+  // The invalidated first page is cold: request it now and repaint the tab so
+  // the visible list reloads without waiting for a tab switch.
+  static_cast<void>(
+      git_log_cache_->ensure_page(0, git::Log_cache::k_default_page));
+  git_panel_push_active_rows();
+}
+
 void App::rebuild_git_panel_history_rows() {
   auto &tabs = git_panel_tabs_;
   const std::size_t limit = git::Log_cache::k_default_page;
@@ -961,6 +988,8 @@ void App::rebuild_git_panel_history_rows() {
   if (first == nullptr) {
     // Cold, invalidated or no repository: keep the last good list (a failed
     // or pending refresh must not blank the tab) and report why it is empty.
+    // A scope change is the exception: git_history_mode_changed() drops the
+    // rows itself so the old scope cannot stay selectable.
     tabs.history_empty = no_repo ? "No repository" : "Loading history…";
     return;
   }

@@ -9,6 +9,7 @@
 #include "git/cache.h"
 #include "git/client.h"
 #include "git/command.h"
+#include "git/log_cache.h"
 #include "history/paths.h"
 #include "key_helpers.h"
 #include "platform/config.h"
@@ -9279,6 +9280,139 @@ TEST_CASE("git bindings: set_untracked_mode validates its argument") {
   CHECK(fx.app.git_client()->untracked_mode() ==
         otter::git::Untracked_mode::normal);
   CHECK(fx.app.git_cache()->events() > events);
+}
+
+TEST_CASE("git config: history.all applies through a status emission") {
+  const auto root = make_git_repo("otter_ext8_history_all_config");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "side"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "side.txt", "side\n");
+  commit_all(root, "side only");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  REQUIRE_FALSE(fx.app.git_client()->history_all());
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.history = { all = true }");
+  // mark_dirty() only bumps events(); the status job, its settle and the
+  // resulting on_git_status emission are what apply the changed value. A
+  // settle bumps events even when the porcelain bytes are identical, while
+  // install_seq only moves on a content change.
+  fx.app.git_cache()->mark_dirty();
+  const std::uint64_t first_settle = fx.app.git_cache()->events();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_cache()->events() > first_settle; });
+  CHECK(fx.app.git_client()->history_all());
+
+  // The same hook applies a changed false back through the setter.
+  view.safe_script("otter.git.config.history = { all = false }");
+  fx.app.git_cache()->mark_dirty();
+  const std::uint64_t second_settle = fx.app.git_cache()->events();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_cache()->events() > second_settle; });
+  CHECK_FALSE(fx.app.git_client()->history_all());
+}
+
+TEST_CASE("git config: an invalid history.all keeps an explicit setter") {
+  const auto root = make_git_repo("otter_ext8_history_all_explicit");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  // The explicit choice runs first, while the config section is still empty:
+  // the plugin's latch must not fight it afterwards.
+  REQUIRE(script_value<bool>(*fx.app.script(),
+                             "return otter.git.set_history_all(true)"));
+  CHECK(fx.app.git_client()->history_all());
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script("otter.git.config.history = { all = 'yes' }");
+  // Wait for a real status settle (not just the synchronous mark_dirty event
+  // bump): the on_git_status emission must actually run the plugin hook.
+  fx.app.git_cache()->mark_dirty();
+  std::uint64_t settled = fx.app.git_cache()->events();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_cache()->events() > settled; });
+  CHECK(fx.app.git_client()->history_all());
+
+  // A missing section likewise leaves the explicit mode alone.
+  view.safe_script("otter.git.config.history = {}");
+  fx.app.git_cache()->mark_dirty();
+  settled = fx.app.git_cache()->events();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_cache()->events() > settled; });
+  CHECK(fx.app.git_client()->history_all());
+}
+
+TEST_CASE("git config: history.all latches an applied value against emissions") {
+  const auto root = make_git_repo("otter_ext8_history_all_latch");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  // The plugin applies the config once; the latch remembers that value.
+  view.safe_script("otter.git.config.history = { all = true }");
+  fx.app.git_cache()->mark_dirty();
+  std::uint64_t settled = fx.app.git_cache()->events();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_cache()->events() > settled; });
+  REQUIRE(fx.app.git_client()->history_all());
+
+  // The user overrides the config explicitly. A later install sees the same
+  // config value and the latch must skip the setter: the kernel stays false
+  // (an unlatched hook would re-apply true during the next emission).
+  REQUIRE(script_value<bool>(*fx.app.script(),
+                             "return otter.git.set_history_all(false)"));
+  CHECK_FALSE(fx.app.git_client()->history_all());
+
+  // The status bytes are unchanged, so the install does not move install_seq;
+  // an unlatched re-apply would still bump the log-cache generation.
+  const std::uint64_t generation = fx.app.git_log_cache()->generation();
+  fx.app.git_cache()->mark_dirty();
+  settled = fx.app.git_cache()->events();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_cache()->events() > settled; });
+  CHECK_FALSE(fx.app.git_client()->history_all());
+  CHECK(fx.app.git_log_cache()->generation() == generation);
+}
+
+TEST_CASE("git bindings: set_history_all validates and same-value is a no-op") {
+  const auto root = make_git_repo("otter_ext8_history_all_binding");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_log_cache() != nullptr);
+  CHECK_FALSE(script_value<bool>(
+      *fx.app.script(), "return otter.git.set_history_all('yes')"));
+  CHECK_FALSE(fx.app.git_client()->history_all());
+  CHECK(script_value<bool>(*fx.app.script(),
+                           "return otter.git.set_history_all(true)"));
+  CHECK(fx.app.git_client()->history_all());
+
+  // Repeating the current scope is a no-op: no invalidation, no refetch.
+  const std::uint64_t generation = fx.app.git_log_cache()->generation();
+  const std::uint64_t submissions = fx.app.git_log_cache()->submissions();
+  CHECK(script_value<bool>(*fx.app.script(),
+                           "return otter.git.set_history_all(true)"));
+  CHECK(fx.app.git_log_cache()->generation() == generation);
+  CHECK(fx.app.git_log_cache()->submissions() == submissions);
+
+  CHECK(script_value<bool>(*fx.app.script(),
+                           "return otter.git.set_history_all(false)"));
+  CHECK_FALSE(fx.app.git_client()->history_all());
+  CHECK(fx.app.git_log_cache()->generation() > generation);
 }
 
 // ---------------------------------------------------------------------------

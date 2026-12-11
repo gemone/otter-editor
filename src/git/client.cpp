@@ -693,6 +693,7 @@ struct Client::Impl {
   // Main-thread policy read at submission time and captured by the worker, so
   // no lock is needed: the worker never touches this member.
   Untracked_mode untracked_mode = Untracked_mode::normal;
+  bool history_all = false;
 
   // Log gate for failed discoveries: a workspace that stays outside any
   // repository must not write a line per poll tick. Lives before the
@@ -766,6 +767,10 @@ void Client::set_untracked_mode(Untracked_mode mode) {
 }
 
 Untracked_mode Client::untracked_mode() const { return impl_->untracked_mode; }
+
+void Client::set_history_all(bool all) { impl_->history_all = all; }
+
+bool Client::history_all() const { return impl_->history_all; }
 
 Status_request Client::request_status(std::filesystem::path repo_root) {
   if (impl_->shutting_down)
@@ -1057,8 +1062,8 @@ Log_request Client::request_log(std::filesystem::path repo_root,
   }
 
   const std::uint64_t id = impl_->executor.submit_task(
-      Lane::local, [slot, root = std::move(repo_root), offset,
-                    limit](std::stop_token stop) {
+      Lane::local, [slot, root = std::move(repo_root), offset, limit,
+                    all_refs = impl_->history_all](std::stop_token stop) {
         // A cache rebind may cancel this before the lane starts it: skip
         // the git process and still settle the slot so the owner can reap.
         {
@@ -1070,11 +1075,19 @@ Log_request Client::request_log(std::filesystem::path repo_root,
         }
 
         // One row past the page tells us whether another page exists.
-        const Command_result result = run(
-            root,
-            {"log", k_log_format, "-z", "-n", std::to_string(limit + 1),
-             "--skip", std::to_string(offset)},
-            k_local_timeout, stop);
+        std::vector<std::string> argv{"log"};
+        if (all_refs) {
+          // The explicit three flags stop at refs/heads, refs/remotes and
+          // refs/tags: unlike `--all`, refs/stash, refs/notes, refs/replace
+          // and refs/bisect WIP never enter History. HEAD is named so a
+          // detached checkout keeps its own commits (the flags omit it).
+          argv.insert(argv.end(),
+                      {"HEAD", "--branches", "--remotes", "--tags"});
+        }
+        argv.insert(argv.end(),
+                    {k_log_format, "-z", "-n", std::to_string(limit + 1),
+                     "--skip", std::to_string(offset)});
+        const Command_result result = run(root, argv, k_local_timeout, stop);
 
         const bool cancelled = stop.stop_requested() || result.cancelled;
         bool no_repo = false;

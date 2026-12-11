@@ -361,8 +361,9 @@ otter.git.undo() / redo() / execute_with_undo(fn)
 
 配置（`otter.git.config`）：
 `panel{}`、`diff.colors{}`、`status.ttl_ms`、`status.untracked = "normal"|"all"`、
-`timeouts{status,local,worktree,network}`、`custom_commands{}`、`smart.stash_prefix`、
-`undo.mode = "soft"|"hard"`、`commit.template`。
+`history.all`（见 EXT8）、`timeouts{status,local,worktree,network}`、
+`custom_commands{}`、`smart.stash_prefix`、`undo.mode = "soft"|"hard"`、
+`commit.template`。
 
 钩子：`on_git_repo`、`on_git_status`、`on_git_operation`、`on_git_conflict`。
 
@@ -594,7 +595,8 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT1 | Tags 页（Branches 之后，共七标签：Status / Branches / Tags / Remotes / History / Stash / Worktrees）与 tag/remote 写动作：Tags 懒加载与既有失效矩阵刷新、`request_tag_delete` 内核写入、四个 typed 绑定、prompt（Create tag… / Add remote…）与确认卡（Delete tag / Remove remote）、`otter.git.menu.tags` / `menu.remotes`、`on_git_operation` 发射。 |
 | EXT4 | 面板配置 `otter.git.panel`：`position`（left/right/bottom 的停靠重建）、`tab_order`（契约名排序，活动标签按 kind 保持）、`collapse_on_conflict`（unmerged 边沿压缩到 `kMinRatio` / 恢复原比例，拖拽让路）。 |
 | EXT6 | 单提交 revert：History 右键 `Revert commit` 或 `<leader>g v` 跑 `git_revert_commit`（`git revert --no-edit <oid>`，ADD 历史不重写，无确认卡）；成功发 `on_git_operation {op="revert", target=7 位短 oid}` 并记 undo；冲突留 `REVERT_HEAD`、不记 undo，发 `on_git_conflict {op="revert", target=短 oid, out=原文}` 并按 16.2 自动打开首个冲突文件；`git_revert_abort`（History → Abort revert）跑 `git revert --abort`，不记 undo、不发 operation 钩子。`Branch_status.reverting` 由 `REVERT_HEAD` 填充。 |
-| EXT7 | 单提交 cherry-pick：History 右键 `Cherry-pick commit` 或 `<leader>g p` 跑 `git_cherry_pick_commit`（`git cherry-pick <oid>`，复用原提交信息，ADD 历史不重写，无确认卡）；成功发 `on_git_operation {op="cherry_pick", target=7 位短 oid}` 并记 undo；冲突留 `CHERRY_PICK_HEAD`、不记 undo，发 `on_git_conflict {op="cherry_pick", target=短 oid, out=原文}` 并按 16.2 自动打开首个冲突文件；`git_cherry_pick_abort`（History → Abort cherry-pick）跑 `git cherry-pick --abort`，不记 undo、不发 operation 钩子。`Branch_status.cherry_picking` 由 `CHERRY_PICK_HEAD` 填充。 |
+| EXT7 | 单提交 cherry-pick：History 右键 `Cherry-pick commit` 或 `<leader>g p` 跑 `git_cherry_pick_commit`（`git cherry-pick <oid>`，复用原提交信息，ADD 历史不重写，无确认卡）；成功发 `on_git_operation {op="cherry_pick", target=7 位短 oid}` 并记 undo；冲突留 `CHERRY_PICK_HEAD`、不记 undo，发 `on_git_conflict {op="cherry_pick", target=短 oid, out=原文}` 并按 16.2 自动打开首个冲突文件；`git_cherry_pick_abort`（History → Abort cherry-pick）跑 `git cherry-pick --abort`，不记 undo、不发 operation 钩子。`Branch_status.cherry_picking` 由 `CHERRY_PICK_HEAD` 填充。配合 EXT8 的 `history.all`，History 可直接选取其它 ref 的提交做跨分支 pick。 |
+| EXT8 | History 范围配置 `otter.git.config.history.all`（布尔，默认 false）与 `otter.git.set_history_all(all)`：true 时首页与翻页的 `git log` 都在 `"log"` 后插入 `HEAD --branches --remotes --tags`（当前 HEAD + 本地/远程分支与 tag；不含 reflog、stash、notes、replace、bisect WIP），不加 `--graph`/`--decorate`/`--topo-order`；false 维持 HEAD 祖先。行 id/subject 原样，所以跨分支行直接可做 EXT7 的 cherry-pick。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -623,10 +625,12 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   文案是 `Prune complete`（空跑也如实报告）。两者在没有绑定仓库时返回 0 并不
   回调。
 - 配置（L6）：`otter.git.config = { smart = { stash_prefix }, commit = { template },
-  status = { ttl_ms, untracked }, undo = { mode }, conflict = { auto_open } }`；
+  status = { ttl_ms, untracked }, history = { all }, undo = { mode },
+  conflict = { auto_open } }`；
   `otter.git.set_status_ttl(ms)`（整数
   100..60000，否则 false + 一条警告）、
-  `otter.git.set_untracked_mode("normal"|"all")`（见 EXT5）。
+  `otter.git.set_untracked_mode("normal"|"all")`（见 EXT5）、
+  `otter.git.set_history_all(all)`（布尔，见 EXT8）。
 - 未跟踪枚举（EXT5）：`otter.git.set_untracked_mode("normal"|"all")`（非法值
   false + 一条警告）与配置 `otter.git.config.status.untracked`；默认 `normal`
   （`-unormal`，未跟踪目录聚合为一行 `dir/`），`all`（`-uall`）逐文件列出，
@@ -642,6 +646,28 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   配置值只在变化时应用，缺失/非法不覆盖显式的 setter；配置从 `all` 移除（nil）
   后已应用的 `all` 保持生效（与 `status.ttl_ms` 的 latch 先例一致），切回
   `normal` 需显式调用 setter 或配置。
+- History 范围（EXT8）：`otter.git.set_history_all(all)`（非布尔 false + 一条
+  警告）与配置 `otter.git.config.history.all`（默认 false）。false 只列 HEAD 的
+  祖先；true 时首页与每一页翻页都由 `request_log` 在 `"log"` 后插入
+  `HEAD --branches --remotes --tags`，列出当前 HEAD、本地/远程分支与 tag 可达
+  的提交。显式三旗标只遍历 refs/heads、refs/remotes、refs/tags 三个命名空间，
+  因此 reflog 与 `refs/stash`、`refs/notes`、`refs/replace`、`refs/bisect` 的
+  WIP 都不进入列表；不加 `--graph` / `--decorate` / `--topo-order`。行 id 与
+  subject 原样保留，所以跨分支行可直接用于 EXT7 的 cherry-pick。一次 `git log`
+  对多 ref 可达的同一提交只输出一次，因此**在 ref 集合不变的前提下**两页并集
+  既不重复也不缺行；`--skip` 偏移在翻页之间若 ref 集合变动（新提交、fetch、
+  tag 移动）会带来固有漂移：可能漏一行或重一行，重取首页即可收敛。默认按提交
+  时间倒序（不是拓扑序），merge 两侧的交错顺序不代表图结构；subject 相同的
+  不同提交仍各有独立行。分页与空态语义不变（仍是一页 100 行、`--skip` 偏移、
+  空仓库 “No commits”）。大仓库成本：三个旗标的遍历面是全部本地/远程分支与
+  tag，深页的 `--skip` 线性扫过前缀，单次读取受 30s local 超时
+  （`k_local_timeout`）约束——ref 越多、翻得越深越慢。setter 仅在值变化时写
+  内核并 `invalidate_all()` 失效 `Log_cache`、复位 History 的 `has_more`、
+  对可见 History 页立即清空旧行（显示 “Loading history…”）并重取首页（同值
+  重复调用空操作）；在途的旧范围页随失效被作废（代际不匹配的结果直接丢弃）。
+  配置值只在变化时应用，缺失/非法不覆盖显式 setter；配置移除（nil）后已应用
+  的 `true` 保持生效（与 `status.ttl_ms` / `status.untracked` 的 latch 先例
+  一致）。
 - 面板配置（EXT4）：`otter.git.panel = { position, tab_order,
   collapse_on_conflict }`。默认 `position = "left"`、七标签原顺序、
   `collapse_on_conflict = true`；非法 `position` 回 `left`、非布尔
@@ -701,9 +727,11 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   输出里写 `now empty`；插件按空补丁处理：刷新状态、提示 `Nothing to apply —
   this commit is already in HEAD (use History → Abort cherry-pick to clear it)`、
   不发 operation 钩子、不记 undo，`Branch_status.cherry_picking` 期间为 true，
-  用 History → Abort cherry-pick 清掉。History 只列 HEAD 的祖先（`git log` 不带
-  `--all`），所以从 History 只能 pick 祖先或已改写过的补丁；跨分支 pick 需要
-  backlog 里的 `history.all`（列出多个 ref）落地后才可用。
+  用 History → Abort cherry-pick 清掉。History 默认只列 HEAD 的祖先；把
+  `otter.git.config.history.all` 设为 true（或调用 `set_history_all(true)`，
+  EXT8）后改为 `git log HEAD --branches --remotes --tags`，其它本地/远程分支与
+  tag 的提交也进入列表，跨分支 cherry-pick 直接从 History 选取即可（reflog、
+  stash、notes 不在范围内）。
 - 冲突后自动打开（G18-EXT2）：`on_git_conflict` 发射时只置一次性闩锁（钩子内的
   `refresh_status()` 是异步的，此刻还读不到冲突行）；随后 `on_git_status` 装上快照
   时，若闩锁仍在，就扫快照的 unmerged 行并打开**第一个可打开的**冲突文件

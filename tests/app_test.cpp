@@ -21,6 +21,7 @@
 #include "git/cache.h"
 #include "git/client.h"
 #include "git/command.h"
+#include "git/log_cache.h"
 #include "git/merge_markers.h"
 #include "history/paths.h"
 #include "history/transaction.h"
@@ -12583,6 +12584,230 @@ TEST_CASE("git panel: the History tab lists commits and a commit refreshes it") 
   CHECK(view->rows()[0].subject == "second");
   CHECK(view->rows()[1].subject == "base");
   CHECK(view->rows()[0].id != view->rows()[1].id);
+}
+
+TEST_CASE("git panel: history.all lists other refs after a runtime config assignment") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_history_all");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "side"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(root / "side.txt", "side\n");
+  commit_all(root, "side only");
+  const std::string side_oid = trimmed_git_out(root, {"rev-parse", "HEAD"});
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var no_session("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  const auto base = otter::sdl::base_path();
+  REQUIRE(base);
+  app.script()->loader()->load_all(*base);
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return app.script()->loader()->is_loaded("git") &&
+           cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, "History");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+
+  const auto history_oids = [&] {
+    std::vector<std::string> oids;
+    for (const auto &row : view->rows())
+      oids.push_back(row.id);
+    return oids;
+  };
+  // The default scope is HEAD's ancestry only.
+  std::vector<std::string> before = history_oids();
+  CHECK(std::find(before.begin(), before.end(), side_oid) == before.end());
+
+  // The install emission applies history.all=true; the visible tab reloads.
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script("otter.git.config.history = { all = true }");
+  app.git_cache()->invalidate_status();
+  pump_service_until(app, [&] {
+    const std::vector<std::string> oids = history_oids();
+    return oids.size() == 2 &&
+           std::find(oids.begin(), oids.end(), side_oid) != oids.end();
+  });
+
+  // The cross-branch row is a valid panel_selection target for cherry-pick.
+  std::size_t side_index = 0;
+  for (std::size_t i = 0; i < view->rows().size(); ++i) {
+    if (view->rows()[i].id == side_oid) {
+      side_index = i;
+      break;
+    }
+  }
+  REQUIRE(view->select_row(side_index));
+  lua.safe_script("HISTORY_SELECTION = otter.git.panel_selection()");
+  CHECK(lua["HISTORY_SELECTION"]["tab"].get<std::string>() == "history");
+  CHECK(lua["HISTORY_SELECTION"]["oid"].get<std::string>() == side_oid);
+  CHECK(app.commands().find_by_name("git_cherry_pick_commit") != nullptr);
+
+  // The selected oid drives the real cherry-pick: the cross-branch commit
+  // lands on HEAD as a new commit.
+  const std::string head_before = trimmed_git_out(root, {"rev-parse", "HEAD"});
+  otter::test::run_command(app, "git_cherry_pick_commit");
+  pump_service_until(app, [&] {
+    return trimmed_git_out(root, {"rev-parse", "HEAD"}) != head_before;
+  });
+  CHECK(trimmed_git_out(root, {"log", "-1", "--format=%s"}) == "side only");
+}
+
+TEST_CASE("git panel: a hidden History tab reloads its scope on the next visit") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_history_all_hidden");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "side"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(root / "side.txt", "side\n");
+  commit_all(root, "side only");
+  const std::string side_oid = trimmed_git_out(root, {"rev-parse", "HEAD"});
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var no_session("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  const auto base = otter::sdl::base_path();
+  REQUIRE(base);
+  app.script()->loader()->load_all(*base);
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return app.script()->loader()->is_loaded("git") &&
+           cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, "History");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+
+  const auto history_oids = [&] {
+    std::vector<std::string> oids;
+    for (const auto &row : view->rows())
+      oids.push_back(row.id);
+    return oids;
+  };
+  std::vector<std::string> before = history_oids();
+  CHECK(std::find(before.begin(), before.end(), side_oid) == before.end());
+
+  // Move to another tab: History is hidden while the scope changes.
+  git_panel_go_to(app, "Branches");
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script("otter.git.config.history = { all = true }");
+  app.git_cache()->mark_dirty();
+  pump_service_until(app, [&] { return app.git_client()->history_all(); });
+  // Hidden History pays nothing: the invalidated first page is not fetched.
+  CHECK_FALSE(app.git_log_cache()->has_page(
+      0, otter::git::Log_cache::k_default_page));
+  CHECK_FALSE(app.git_log_cache()->in_flight());
+
+  // The next activation requests the new scope.
+  git_panel_go_to(app, "History");
+  pump_service_until(app, [&] {
+    const std::vector<std::string> oids = history_oids();
+    return oids.size() == 2 &&
+           std::find(oids.begin(), oids.end(), side_oid) != oids.end();
+  });
+}
+
+TEST_CASE("git panel: switching history.all back to HEAD drops the old rows at once") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_git_history_all_transient");
+  force_branch_main(root);
+  write_repo_file(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "side"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(root / "side.txt", "side\n");
+  commit_all(root, "side only");
+  const std::string side_oid = trimmed_git_out(root, {"rev-parse", "HEAD"});
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var no_session("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  const auto base = otter::sdl::base_path();
+  REQUIRE(base);
+  app.script()->loader()->load_all(*base);
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return app.script()->loader()->is_loaded("git") &&
+           cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, "History");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+
+  const auto history_oids = [&] {
+    std::vector<std::string> oids;
+    for (const auto &row : view->rows())
+      oids.push_back(row.id);
+    return oids;
+  };
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script("otter.git.config.history = { all = true }");
+  app.git_cache()->invalidate_status();
+  pump_service_until(app, [&] {
+    const std::vector<std::string> oids = history_oids();
+    return oids.size() == 2 &&
+           std::find(oids.begin(), oids.end(), side_oid) != oids.end();
+  });
+
+  // Back to HEAD ancestry: the visible tab must not keep the cross-branch row
+  // selectable while the fresh first page loads.
+  lua.safe_script("HISTORY_ALL_RESULT = otter.git.set_history_all(false)");
+  CHECK(lua["HISTORY_ALL_RESULT"].get<bool>());
+  const std::vector<std::string> immediate = history_oids();
+  CHECK(immediate.empty());
+  CHECK(std::find(immediate.begin(), immediate.end(), side_oid) ==
+        immediate.end());
+
+  pump_service_until(app, [&] {
+    const std::vector<std::string> oids = history_oids();
+    return oids.size() == 1 &&
+           std::find(oids.begin(), oids.end(), side_oid) == oids.end();
+  });
 }
 
 TEST_CASE("git panel: Enter on a History row opens a read-only commit buffer") {

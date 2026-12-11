@@ -100,6 +100,21 @@ local function apply_untracked_mode()
   end
 end
 
+-- Same latch rule for the History scope: only a changed, valid boolean
+-- re-applies, so a user's own set_history_all call is not fought on every
+-- install. A missing section or a non-boolean never overrides it.
+local applied_history_all = nil
+
+local function apply_history_all()
+  local all = config_section("history").all
+  if type(all) ~= "boolean" or all == applied_history_all then
+    return
+  end
+  if otter.git.set_history_all(all) then
+    applied_history_all = all
+  end
+end
+
 -- Hook payloads stay tiny: a label and the target path/ref ("" when the op
 -- has no single target). Both hooks run on the main thread, inside the
 -- completed-job callback.
@@ -260,6 +275,7 @@ end)
 otter.hook.add("on_git_repo", function()
   apply_status_ttl()
   apply_untracked_mode()
+  apply_history_all()
   -- A repository switch drops a latched event: its rows belong to the old
   -- root.
   disarm_conflict()
@@ -270,6 +286,7 @@ end)
 otter.hook.add("on_git_status", function(s)
   apply_status_ttl()
   apply_untracked_mode()
+  apply_history_all()
   remember(s)
   auto_open_conflict(s)
 end)

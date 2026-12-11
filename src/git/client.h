@@ -335,6 +335,16 @@ public:
   void set_untracked_mode(Untracked_mode mode);
   Untracked_mode untracked_mode() const;
 
+  // Chooses whether History lists the current HEAD plus every local/remote
+  // branch and tag (true: `git log HEAD --branches --remotes --tags`, which
+  // excludes the reflog and refs/stash, refs/notes, refs/replace and
+  // refs/bisect WIP) or HEAD's ancestors only (false, the default). Captured
+  // when a page is submitted, so an in-flight page keeps the shape it started
+  // with; invalidate the Log_cache to refetch the visible pages. Main thread
+  // only.
+  void set_history_all(bool all);
+  bool history_all() const;
+
   // Queues an operation probe on the local lane: `rev-parse
   // --absolute-git-dir`, then the git-dir markers (MERGE_HEAD,
   // rebase-merge/ or rebase-apply/, CHERRY_PICK_HEAD). When no operation is
@@ -359,11 +369,13 @@ public:
                                    std::string path, int stage);
 
   // Queues a log page read on the local lane:
-  //   git log --format=<six NUL fields> -z -n <limit+1> --skip <offset>
-  // The worker fetches one row past `limit` to report has_more, then parses
-  // and settles the slot as ok, no repository, failed or cancelled. `limit`
-  // is clamped to 1000; a zero limit settles an empty page without starting
-  // a git process. Main thread only.
+  //   git log [HEAD --branches --remotes --tags] --format=<six NUL fields>
+  //           -z -n <limit+1> --skip <offset>
+  // The flags are inserted after "log" when history_all() is true (captured
+  // at submission). The worker fetches one row past `limit` to report
+  // has_more, then parses and settles the slot as ok, no repository, failed
+  // or cancelled. `limit` is clamped to 1000; a zero limit settles an empty
+  // page without starting a git process. Main thread only.
   Log_request request_log(std::filesystem::path repo_root, std::size_t offset,
                           std::size_t limit);
 

@@ -506,6 +506,11 @@ public:
   // OTTER_NO_GIT, like the client/status cache pair).
   git::Log_cache *git_log_cache() { return git_log_cache_.get(); }
   const git::Log_cache *git_log_cache() const { return git_log_cache_.get(); }
+  // The History page scope changed (otter.git.set_history_all or the
+  // history.all config): drop the cached pages, forget the "more" marker,
+  // clear the visible rows so the old scope cannot stay selectable, and
+  // refetch/repaint when the History tab is visible. Main thread only.
+  void git_history_mode_changed();
   // Completed discoveries observed by the service seam (test seam: settles
   // the "did the constructor path reach install" question without sleeps).
   std::uint64_t git_install_count() const { return git_install_count_; }

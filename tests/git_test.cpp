@@ -32,6 +32,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2236,6 +2237,230 @@ TEST_CASE("log L11 a zero limit settles an empty page") {
   REQUIRE(snapshot.page.has_value());
   CHECK(snapshot.page->entries.empty());
   CHECK_FALSE(snapshot.page->has_more);
+}
+
+TEST_CASE("log L15 history_all lists commits outside HEAD's ancestry") {
+  const auto root = make_repo("otter_git_log_l15");
+  commit_all(root, "base", 0);
+  const auto branch = otter::git::run(
+      root, {"rev-parse", "--abbrev-ref", "HEAD"},
+      otter::git::k_status_timeout);
+  REQUIRE(branch.ok());
+  const std::string main_branch = chomp(branch.out);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "side"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "side only", 1);
+  const std::string side_oid = head_oid(root);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  // A tag-only commit: detached, tagged, then no branch reaches it.
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "--detach"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "tag only", 2);
+  const std::string tag_oid = head_oid(root);
+  REQUIRE(otter::git::run(root, {"tag", "v-only", tag_oid},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  // A bisect WIP ref points at another commit no branch or tag reaches. The
+  // explicit three flags must ignore refs/bisect the way they ignore stash.
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "--detach"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "bisect only", 3);
+  const std::string bisect_oid = head_oid(root);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_file(root / ".git" / "refs" / "bisect" / "bad", bisect_oid + "\n");
+
+  // A stash commit lives under refs/stash only.
+  write_file(root / "commit-0.txt", "dirty\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-m", "stash only"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // Notes add their own commit under refs/notes/commits.
+  REQUIRE(otter::git::run(root, {"notes", "add", "-m", "note", "HEAD"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  otter::git::Client client;
+  CHECK_FALSE(client.history_all());
+  const Log_snapshot head_only =
+      settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(head_only.page.has_value());
+  CHECK(std::none_of(head_only.page->entries.begin(),
+                     head_only.page->entries.end(),
+                     [&](const otter::git::Log_entry &entry) {
+                       return entry.oid == side_oid || entry.oid == tag_oid ||
+                              entry.oid == bisect_oid;
+                     }));
+
+  client.set_history_all(true);
+  CHECK(client.history_all());
+  const Log_snapshot every_ref =
+      settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(every_ref.page.has_value());
+  const auto has_oid = [&](const std::string &oid) {
+    return std::any_of(every_ref.page->entries.begin(),
+                       every_ref.page->entries.end(),
+                       [&](const otter::git::Log_entry &entry) {
+                         return entry.oid == oid;
+                       });
+  };
+  CHECK(has_oid(side_oid));  // a branch outside HEAD's ancestry
+  CHECK(has_oid(tag_oid));   // a tag-only commit
+  CHECK_FALSE(has_oid(bisect_oid)); // refs/bisect WIP is not a History ref
+  CHECK(every_ref.page->entries.size() == 3); // base + side only + tag only
+  for (const otter::git::Log_entry &entry : every_ref.page->entries) {
+    CHECK(entry.subject.rfind("On ", 0) != 0);       // stash entry
+    CHECK(entry.subject.rfind("index on ", 0) != 0); // stash index entry
+    CHECK(entry.subject.find("Notes added") == std::string::npos);
+  }
+}
+
+TEST_CASE("log L16 history_all pages the whole ref set without duplicates") {
+  const auto root = make_repo("otter_git_log_l16");
+  commit_all(root, "base", 0);
+  const auto branch = otter::git::run(
+      root, {"rev-parse", "--abbrev-ref", "HEAD"},
+      otter::git::k_status_timeout);
+  REQUIRE(branch.ok());
+  const std::string main_branch = chomp(branch.out);
+  commit_all(root, "head", 1);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "side"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "side a", 2);
+  commit_all(root, "side b", 3);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  otter::git::Client client;
+  client.set_history_all(true);
+  const Log_snapshot first = settle_log(client.request_log(root, 0, 2).slot);
+  REQUIRE(first.page.has_value());
+  CHECK(first.page->has_more);
+  REQUIRE(first.page->entries.size() == 2);
+  const Log_snapshot second = settle_log(client.request_log(root, 2, 2).slot);
+  REQUIRE(second.page.has_value());
+  CHECK_FALSE(second.page->has_more);
+  REQUIRE(second.page->entries.size() == 2);
+
+  std::set<std::string> oids;
+  for (const otter::git::Log_entry &entry : first.page->entries)
+    oids.insert(entry.oid);
+  for (const otter::git::Log_entry &entry : second.page->entries)
+    oids.insert(entry.oid);
+  CHECK(oids.size() == 4); // both pages together cover the whole graph
+}
+
+TEST_CASE("log L17 history_all ignores a reflog-only commit") {
+  const auto root = make_repo("otter_git_log_l17");
+  commit_all(root, "base", 0);
+  commit_all(root, "doomed", 1);
+  const std::string doomed_oid = head_oid(root);
+  REQUIRE(otter::git::run(root, {"reset", "-q", "--hard", "HEAD~1"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  otter::git::Client client;
+  client.set_history_all(true);
+  const Log_snapshot every_ref =
+      settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(every_ref.page.has_value());
+  CHECK(every_ref.page->entries.size() == 1); // base only
+  CHECK(std::none_of(every_ref.page->entries.begin(),
+                     every_ref.page->entries.end(),
+                     [&](const otter::git::Log_entry &entry) {
+                       return entry.oid == doomed_oid;
+                     }));
+
+  // The commit is still reachable through the reflog: the exclusion is about
+  // refs (branches/remotes/tags), not about reachability in general.
+  const auto reflog =
+      otter::git::run(root, {"reflog", "--format=%H"},
+                      otter::git::k_status_timeout);
+  REQUIRE(reflog.ok());
+  CHECK(reflog.out.find(doomed_oid) != std::string::npos);
+}
+
+TEST_CASE("log L18 history_all keeps two commits with the same subject") {
+  const auto root = make_repo("otter_git_log_l18");
+  commit_all(root, "base", 0);
+  const auto branch = otter::git::run(
+      root, {"rev-parse", "--abbrev-ref", "HEAD"},
+      otter::git::k_status_timeout);
+  REQUIRE(branch.ok());
+  const std::string main_branch = chomp(branch.out);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "side"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "same subject", 1);
+  const std::string side_oid = head_oid(root);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A different step writes different bytes: a distinct oid, same subject.
+  commit_all(root, "same subject", 2);
+  const std::string main_oid = head_oid(root);
+  CHECK(side_oid != main_oid);
+
+  otter::git::Client client;
+  client.set_history_all(true);
+  const Log_snapshot page = settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(page.page.has_value());
+  std::size_t matches = 0;
+  bool saw_side = false;
+  bool saw_main = false;
+  for (const otter::git::Log_entry &entry : page.page->entries) {
+    if (entry.subject != "same subject")
+      continue;
+    ++matches;
+    saw_side = saw_side || entry.oid == side_oid;
+    saw_main = saw_main || entry.oid == main_oid;
+  }
+  CHECK(matches == 2); // one row per commit, never collapsed by subject
+  CHECK(saw_side);
+  CHECK(saw_main);
+}
+
+TEST_CASE("log L19 history_all orders by commit time, not topology") {
+  const auto root = make_repo("otter_git_log_l19");
+  // The parent's timestamps are newer than both children's, so only the
+  // default commit-time order prints it before them: a topological walk would
+  // put the children first (--topo-order yields side, child, base).
+  commit_all(root, "base", 3000);
+  const auto branch = otter::git::run(
+      root, {"rev-parse", "--abbrev-ref", "HEAD"},
+      otter::git::k_status_timeout);
+  REQUIRE(branch.ok());
+  const std::string main_branch = chomp(branch.out);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "side"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "side", 2000);
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "child", 1000);
+
+  otter::git::Client client;
+  client.set_history_all(true);
+  const Log_snapshot page = settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(page.page.has_value());
+  REQUIRE(page.page->entries.size() == 3);
+  CHECK(page.page->entries[0].subject == "side");
+  CHECK(page.page->entries[1].subject == "base");
+  CHECK(page.page->entries[2].subject == "child");
 }
 
 TEST_CASE("log L12 log and show classify a non-repository root") {

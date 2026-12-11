@@ -476,6 +476,35 @@ void Git_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "git.set_untracked_mode", "mode:string",
                    "boolean");
 
+  // otter.git.set_history_all(all): whether History lists the current HEAD
+  // plus every local/remote branch and tag (`git log HEAD --branches
+  // --remotes --tags`; no reflog, stash, notes, replace or bisect WIP)
+  // instead of HEAD's ancestors only (G18-EXT8). A change writes the kernel
+  // policy, invalidates the cached pages and refreshes a visible History tab;
+  // an unchanged value is a no-op. A non-boolean is misuse (one warning,
+  // false); false also when no git kernel exists.
+  git.set_function("set_history_all", [app](sol::object value) -> bool {
+    return guarded("otter.git.set_history_all", false, [&]() -> bool {
+      if (value.get_type() != sol::type::boolean)
+        return warn_false("otter.git.set_history_all",
+                          "argument must be a boolean");
+      const bool target = value.as<bool>();
+      if (app == nullptr)
+        return warn_false("otter.git.set_history_all", "no editor session");
+      git::Client *client = app->git_client();
+      if (client == nullptr)
+        return warn_false("otter.git.set_history_all", "no git kernel");
+      // Repeating the current scope is a no-op: no cache invalidation and no
+      // needless refetch.
+      if (client->history_all() == target)
+        return true;
+      client->set_history_all(target);
+      app->git_history_mode_changed();
+      return true;
+    });
+  });
+  record_api_entry(manifest, "git.set_history_all", "all:boolean", "boolean");
+
   // otter.git.read_only(): the workspace-lock mode (D13). A getter: no
   // session is a silent false, not misuse.
   git.set_function("read_only", [app]() -> bool {

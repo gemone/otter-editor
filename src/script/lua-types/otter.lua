@@ -1071,6 +1071,17 @@ function otter.git.set_status_ttl(ms) end
 ---@return boolean
 function otter.git.set_untracked_mode(mode) end
 
+---Choose whether History lists HEAD's ancestors only (false, the default) or
+---the current HEAD plus every local/remote branch and tag (true: `git log
+---HEAD --branches --remotes --tags`; never the reflog, stash, notes, replace
+---or bisect WIP). A change invalidates the cached pages and refreshes a
+---visible History tab; repeating the current value is a no-op. A non-boolean
+---is false with one warning; false also when no git kernel exists (no session,
+---OTTER_NO_GIT).
+---@param all boolean
+---@return boolean
+function otter.git.set_history_all(all) end
+
 -- otter.git.menu: the panel's context menu, declarative data (G-V2c-1). The
 -- bindings create an empty table on every state build; providers assign
 -- per-tab arrays. A right-press over a non-header row builds the active tab's
@@ -1174,6 +1185,11 @@ otter.git.undo_mode = "soft"
 -- set_untracked_mode when an on_git_repo/on_git_status emission runs and the
 -- value changed. "normal" aggregates an untracked directory into one
 -- "dir/" row; "all" lists every file under it.
+-- history.all (boolean, default false): applied through set_history_all when
+-- an on_git_repo/on_git_status emission runs and the value changed; true
+-- lists the current HEAD plus every local/remote branch and tag
+-- (`git log HEAD --branches --remotes --tags`; no reflog, stash or notes),
+-- false only HEAD's ancestors.
 -- undo.mode ("soft"|"hard", default "soft"): "hard" opts into the reset
 -- confirmation card; nil falls back to otter.git.undo_mode.
 -- conflict.auto_open (boolean, default true): a merge or stash-pop conflict
@@ -1182,6 +1198,7 @@ otter.git.undo_mode = "soft"
 --   smart = { stash_prefix = "otter-smart-checkout" },
 --   commit = { template = "" },
 --   status = { ttl_ms = 5000, untracked = "normal" },
+--   history = { all = false },
 --   undo = { mode = "soft" },
 --   conflict = { auto_open = true },
 -- }

@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -442,6 +443,22 @@ void Workspace_bindings::bind_all(sol::state &lua) {
         });
   });
   record_api_entry(manifest, "file.current_path", "", "string");
+
+  // Read-only existence probe (files and directories both count): no side
+  // effect, and a relative path resolves against the file tree root like the
+  // write siblings. Misuse (empty or non-string) answers false after one
+  // warning.
+  file.set_function("exists", [app](sol::object path_obj) {
+    return guarded("otter.file.exists", false, [&]() -> bool {
+      const auto path = resolve_path(app, "otter.file.exists", path_obj);
+      if (!path)
+        return false;
+      std::error_code ec;
+      const bool present = std::filesystem::exists(*path, ec);
+      return present && !ec;
+    });
+  });
+  record_api_entry(manifest, "file.exists", "path:string", "boolean");
 
   // -- otter.clipboard -----------------------------------------------------
   // String exchange with the system clipboard: writing only. The file-tree

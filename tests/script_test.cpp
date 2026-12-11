@@ -7452,6 +7452,337 @@ void execute_command(otter::app::App &app, const char *name) {
 } // namespace
 
 // ---------------------------------------------------------------------------
+// Package A: a staged rename is unstaged/discarded as one unit
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Open the Status tab and select the row whose path matches. Returns its
+// index.
+std::size_t select_status_row(otter::app::App &app, const std::string &path) {
+  REQUIRE(app.git_panel_toggle());
+  auto *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(app, panel, "Status");
+  pump_service_until(app, [&] { return !panel->rows().empty(); });
+  std::size_t row = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (!panel->rows()[i].header && panel->rows()[i].path == path)
+      row = i;
+  REQUIRE(row < panel->rows().size());
+  REQUIRE(panel->select_row(row));
+  return row;
+}
+
+// A real staged rename ("R" with the destination edited afterwards, so the
+// status row is "RM"). Returns the row index selected on the Status tab.
+std::size_t select_staged_rename(otter::app::App &app,
+                                 const std::filesystem::path &root) {
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"mv", "a.txt", "b.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "b.txt", "one\nchanged\n");
+  return select_status_row(app, "b.txt");
+}
+
+bool error_notice_mentions(const otter::app::App &app, std::string_view text) {
+  for (const otter::app::Message &message : app.notifications().history())
+    if (message.severity == otter::app::Severity::error &&
+        message.text.find(text) != std::string::npos)
+      return true;
+  return false;
+}
+
+bool any_error_notice(const otter::app::App &app) {
+  for (const otter::app::Message &message : app.notifications().history())
+    if (message.severity == otter::app::Severity::error)
+      return true;
+  return false;
+}
+
+} // namespace
+
+TEST_CASE("otter.file.exists answers for absolute and tree-relative paths") {
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  const std::string dir = otter::test::fresh_temp_dir("otter_file_exists");
+  write_file(dir + "/here.txt", "x\n");
+  REQUIRE(std::filesystem::create_directories(dir + "/sub"));
+  app.set_file_tree_root(dir);
+  // Raw Windows backslashes would act as Lua escapes in the embedded literals.
+  const auto lua_quote = [](const std::string &s) {
+    std::string out = "'";
+    for (const char ch : s)
+      out += ch == '\\' ? "\\\\" : std::string(1, ch);
+    return out + "'";
+  };
+  const std::string here = lua_quote(dir + "/here.txt");
+  const std::string missing = lua_quote(dir + "/missing.txt");
+  const std::string sub = lua_quote(dir + "/sub");
+
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.file.exists(" + here + ")"));
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.file.exists(" + missing + ")"));
+  // A directory counts as present.
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.file.exists(" + sub + ")"));
+  // Relative paths resolve against the file tree root.
+  CHECK(script_value<bool>(*app.script(),
+                           "return otter.file.exists('here.txt')"));
+  CHECK_FALSE(script_value<bool>(*app.script(),
+                                 "return otter.file.exists('gone.txt')"));
+  // Misuse answers false (empty path / non-string).
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.file.exists('')"));
+  CHECK_FALSE(
+      script_value<bool>(*app.script(), "return otter.file.exists(42)"));
+}
+
+TEST_CASE("git actions: unstaging a staged rename resets both paths") {
+  const auto root = make_git_repo("otter_pkg_a_rename_unstage");
+  force_branch_main(root);
+
+  Smart_app fx(root);
+  const std::size_t rename_row = select_staged_rename(fx.app, root);
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  CHECK(panel->rows()[rename_row].index == 'R');
+
+  execute_command(fx.app, "git_unstage");
+  pump_service_until(fx.app, [&] {
+    const auto porcelain =
+        otter::git::run(root, {"status", "--porcelain", "-unormal"},
+                        otter::git::k_status_timeout);
+    return porcelain.ok() && porcelain.out == " D a.txt\n?? b.txt\n";
+  });
+
+  // The index matches HEAD again (no staged rename, no staged deletion) and
+  // the moved bytes stay on disk as untracked.
+  const auto cached =
+      otter::git::run(root, {"diff", "--cached", "--name-status"},
+                      otter::git::k_status_timeout);
+  REQUIRE(cached.ok());
+  CHECK(cached.out.empty());
+  CHECK(std::filesystem::exists(root / "b.txt"));
+  CHECK_FALSE(any_error_notice(fx.app));
+}
+
+TEST_CASE("git actions: discarding a staged rename restores the source") {
+  const auto root = make_git_repo("otter_pkg_a_rename_discard");
+  force_branch_main(root);
+
+  Smart_app fx(root);
+  const std::size_t rename_row = select_staged_rename(fx.app, root);
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  CHECK(panel->rows()[rename_row].index == 'R');
+
+  execute_command(fx.app, "git_discard");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Discard changes to b.txt?");
+  const std::string dest_before = read_bytes(root / "b.txt");
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    std::ifstream in(root / "a.txt", std::ios::binary);
+    const std::string body((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    return body == "one\ntwo\n" && std::filesystem::exists(root / "b.txt");
+  });
+  // The panel refresh landed: the moved bytes are re-grouped as untracked.
+  pump_service_until(fx.app, [&] {
+    for (const auto &row : panel->rows())
+      if (!row.header && row.path == "b.txt" && row.index == ' ' &&
+          row.worktree == '?')
+        return true;
+    return false;
+  });
+
+  // The source is back at HEAD bytes, the destination is untracked but still
+  // on disk with its edited bytes, and nothing was left half-discarded.
+  const auto porcelain =
+      otter::git::run(root, {"status", "--porcelain", "-unormal"},
+                      otter::git::k_status_timeout);
+  REQUIRE(porcelain.ok());
+  CHECK(porcelain.out == "?? b.txt\n");
+  CHECK(read_bytes(root / "b.txt") == dest_before);
+  const auto cached =
+      otter::git::run(root, {"diff", "--cached", "--name-status"},
+                      otter::git::k_status_timeout);
+  REQUIRE(cached.ok());
+  CHECK(cached.out.empty());
+  CHECK_FALSE(error_notice_mentions(fx.app, "git checkout failed"));
+  CHECK_FALSE(any_error_notice(fx.app));
+}
+
+TEST_CASE("git actions: discarding a rename refuses a rebuilt old path") {
+  const auto root = make_git_repo("otter_pkg_a_rename_old_changes");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"mv", "a.txt", "b.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "b.txt", "one\nchanged\n");
+  git_write(root / "a.txt", "rebuilt\n"); // the old path is back, untracked
+
+  Smart_app fx(root);
+  select_status_row(fx.app, "b.txt");
+  const std::string old_before = read_bytes(root / "a.txt");
+  const std::string dest_before = read_bytes(root / "b.txt");
+
+  execute_command(fx.app, "git_discard");
+  CHECK(fx.app.popup_count() == 0);
+  CHECK(notice_contains(fx.app, "The old path has its own changes"));
+  // Neither path was touched.
+  CHECK(read_bytes(root / "a.txt") == old_before);
+  CHECK(read_bytes(root / "b.txt") == dest_before);
+  const auto cached =
+      otter::git::run(root, {"diff", "--cached", "--name-status"},
+                      otter::git::k_status_timeout);
+  REQUIRE(cached.ok());
+  CHECK(cached.out.find("b.txt") != std::string::npos); // the rename survives
+  const auto porcelain =
+      otter::git::run(root, {"status", "--porcelain", "-unormal"},
+                      otter::git::k_status_timeout);
+  REQUIRE(porcelain.ok());
+  CHECK(porcelain.out.find("?? a.txt") != std::string::npos);
+  CHECK_FALSE(any_error_notice(fx.app));
+}
+
+TEST_CASE("git actions: discarding a rename rechecks the old path past a stale "
+          "snapshot") {
+  const auto root = make_git_repo("otter_pkg_a_rename_stale_old_path");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"mv", "a.txt", "b.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "b.txt", "one\nchanged\n");
+
+  Smart_app fx(root);
+  select_status_row(fx.app, "b.txt");
+  // Rebuild the old path AFTER the snapshot installed. Writing a worktree file
+  // never touches .git, so the watcher leaves the maintained snapshot (and the
+  // panel) stale: the pre-card fast path cannot see a.txt.
+  git_write(root / "a.txt", "rebuilt\n");
+  REQUIRE(fx.app.git_cache()->get().has_value());
+  bool snapshot_has_old = false;
+  for (const otter::git::File_status &file : fx.app.git_cache()->get()->files)
+    if (file.path == "a.txt")
+      snapshot_has_old = true;
+  REQUIRE_FALSE(snapshot_has_old);
+  const std::string old_before = read_bytes(root / "a.txt");
+  const std::string dest_before = read_bytes(root / "b.txt");
+
+  execute_command(fx.app, "git_discard");
+  // The stale snapshot let the card through; its action rechecks the worktree
+  // directly and refuses before the reset.
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(0);
+  CHECK(notice_contains(fx.app, "The old path has its own changes"));
+  CHECK(read_bytes(root / "a.txt") == old_before);
+  CHECK(read_bytes(root / "b.txt") == dest_before);
+  const auto cached =
+      otter::git::run(root, {"diff", "--cached", "--name-status"},
+                      otter::git::k_status_timeout);
+  REQUIRE(cached.ok());
+  CHECK(cached.out.find("b.txt") != std::string::npos); // the rename survives
+  CHECK_FALSE(any_error_notice(fx.app));
+}
+
+TEST_CASE("git actions: discarding a staged copy leaves its source alone") {
+  const auto root = make_git_repo("otter_pkg_a_copy_discard");
+  force_branch_main(root);
+  const std::string original = "alpha beta gamma delta\n";
+  git_write(root / "copy_src.txt", original);
+  git_write(root / "rename_src.txt", "rename me\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"config", "status.renames", "copies"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // The source's own staged edit must survive the destination's discard.
+  git_write(root / "copy_src.txt", original + "CHANGED\n");
+  REQUIRE(otter::git::run(root, {"add", "copy_src.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "dst.txt", original);
+  REQUIRE(otter::git::run(root, {"add", "dst.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // status only reports copies beside a rename record.
+  REQUIRE(otter::git::run(root, {"mv", "rename_src.txt", "moved.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  const std::size_t copy_row = select_status_row(fx.app, "dst.txt");
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  // The row carries only the destination: a "C" row never gains the source
+  // as a second reset path.
+  REQUIRE(panel->rows()[copy_row].index == 'C');
+  const std::string dest_before = read_bytes(root / "dst.txt");
+
+  execute_command(fx.app, "git_discard");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Discard changes to dst.txt?");
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    for (const auto &row : panel->rows())
+      if (!row.header && row.path == "dst.txt" && row.index == ' ' &&
+          row.worktree == '?')
+        return true;
+    return false;
+  });
+
+  const auto porcelain =
+      otter::git::run(root, {"status", "--porcelain", "-unormal"},
+                      otter::git::k_status_timeout);
+  REQUIRE(porcelain.ok());
+  CHECK(porcelain.out.find("?? dst.txt") != std::string::npos);
+  CHECK(porcelain.out.find("M  copy_src.txt") != std::string::npos);
+  CHECK(porcelain.out.find("R  rename_src.txt -> moved.txt") !=
+        std::string::npos);
+  CHECK(porcelain.out.find("C  ") == std::string::npos);
+  CHECK(read_bytes(root / "dst.txt") == dest_before);
+  CHECK_FALSE(error_notice_mentions(fx.app, "git checkout failed"));
+  CHECK_FALSE(any_error_notice(fx.app));
+}
+
+TEST_CASE("git actions: discarding a deleted rename omits the on-disk claim") {
+  const auto root = make_git_repo("otter_pkg_a_rename_rd");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"mv", "a.txt", "b.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  std::filesystem::remove(root / "b.txt"); // "RD": the destination is gone
+
+  Smart_app fx(root);
+  const std::size_t rename_row = select_status_row(fx.app, "b.txt");
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  REQUIRE(panel->rows()[rename_row].index == 'R');
+  CHECK(panel->rows()[rename_row].worktree == 'D');
+
+  execute_command(fx.app, "git_discard");
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Restored a.txt"); });
+  CHECK(read_bytes(root / "a.txt") == "one\ntwo\n");
+  CHECK_FALSE(notice_contains(fx.app, "left on disk"));
+  CHECK_FALSE(std::filesystem::exists(root / "b.txt"));
+  CHECK_FALSE(any_error_notice(fx.app));
+}
+
+// ---------------------------------------------------------------------------
 // G18-EXT1: the tag and remote plugin commands
 // ---------------------------------------------------------------------------
 
@@ -9938,6 +10269,204 @@ TEST_CASE("git conflict: a stash pop conflict opens the conflicted file") {
   });
   CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
   CHECK(tab_count(fx.app) == before);
+}
+
+namespace {
+
+// A stash whose hunk overlaps the commit that follows it: applying or popping
+// it leaves a.txt unmerged.
+void make_stash_conflict(const std::filesystem::path &root) {
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one\nlocal\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-u", "-m", "conflict"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\ncommitted\n");
+  commit_all(root, "move the line");
+}
+
+// A stash whose tracked hunk lands but whose untracked file collides with a
+// file created after the stash: pop/apply exit 128 with no CONFLICT marker, so
+// this exercises the ordinary-failure refresh path, not the conflict one.
+void make_stash_untracked_collision(const std::filesystem::path &root) {
+  force_branch_main(root);
+  git_write(root / "c.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "c.txt", "one\nlocal\n");
+  git_write(root / "u.txt", "stashed\n");
+  REQUIRE(otter::git::run(root, {"stash", "push", "-u", "-m", "untracked"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A different untracked file now occupies the path the stash restores.
+  git_write(root / "u.txt", "occupied\n");
+}
+
+// Open the Stash tab and select stash@{0}.
+void select_stash_entry(otter::app::App &app) {
+  REQUIRE(app.git_panel_toggle());
+  auto *panel = app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(app, panel, "Stash");
+  pump_service_until(app, [&] { return !panel->rows().empty(); });
+  std::size_t stash_row = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (panel->rows()[i].id == "stash@{0}")
+      stash_row = i;
+  REQUIRE(stash_row < panel->rows().size());
+  REQUIRE(panel->select_row(stash_row));
+}
+
+} // namespace
+
+TEST_CASE("git conflict: a stash pop conflict reports unmerged rows") {
+  const auto root = make_git_repo("otter_pkg_a_stash_pop_conflict");
+  make_stash_conflict(root);
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    CONFLICT_OP, CONFLICT_TARGET, CONFLICT_OUT = "", "", ""
+    otter.hook.add("on_git_conflict", function(v)
+      CONFLICT_OP = v.op or ""
+      CONFLICT_TARGET = v.target or ""
+      CONFLICT_OUT = v.out or ""
+    end)
+  )lua");
+  const long long before = tab_count(fx.app);
+  select_stash_entry(fx.app);
+
+  execute_command(fx.app, "git_stash_pop");
+  pump_service_until(fx.app, [&] {
+    return view["CONFLICT_OP"].get<std::string>() == "stash_pop";
+  });
+  CHECK(view["CONFLICT_TARGET"].get<std::string>() == "stash@{0}");
+  CHECK_FALSE(view["CONFLICT_OUT"].get<std::string>().empty());
+  // The refresh landed: the snapshot carries the unmerged row and the policy
+  // opened the first conflicted file.
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+  CHECK(tab_count(fx.app) == before);
+  CHECK_FALSE(stash_empty(root)); // the conflicted entry is kept
+}
+
+TEST_CASE("git conflict: a stash apply conflict reports unmerged rows") {
+  const auto root = make_git_repo("otter_pkg_a_stash_apply_conflict");
+  make_stash_conflict(root);
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    CONFLICT_OP, CONFLICT_TARGET, CONFLICT_OUT = "", "", ""
+    otter.hook.add("on_git_conflict", function(v)
+      CONFLICT_OP = v.op or ""
+      CONFLICT_TARGET = v.target or ""
+      CONFLICT_OUT = v.out or ""
+    end)
+  )lua");
+  const long long before = tab_count(fx.app);
+  select_stash_entry(fx.app);
+
+  execute_command(fx.app, "git_stash_apply");
+  pump_service_until(fx.app, [&] {
+    return view["CONFLICT_OP"].get<std::string>() == "stash_apply";
+  });
+  CHECK(view["CONFLICT_TARGET"].get<std::string>() == "stash@{0}");
+  CHECK_FALSE(view["CONFLICT_OUT"].get<std::string>().empty());
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+  CHECK(tab_count(fx.app) == before);
+  CHECK_FALSE(stash_empty(root)); // apply never drops the entry
+}
+
+TEST_CASE("git stash pop: an untracked collision refreshes the status") {
+  const auto root = make_git_repo("otter_pkg_a_stash_pop_untracked");
+  make_stash_untracked_collision(root);
+
+  Smart_app fx(root);
+  // Prove the plugin's explicit refresh is what advances the snapshot. A high
+  // TTL removes the periodic tick, and clearing the .git watches removes the
+  // watcher route (the pop rewrites the index, which would otherwise mark the
+  // snapshot dirty on its own); only refresh_status() can submit now.
+  REQUIRE(script_value<bool>(*fx.app.script(),
+                             "return otter.git.set_status_ttl(60000)"));
+  select_stash_entry(fx.app);
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  pump_service_until(fx.app, [&] { return !fx.app.git_cache()->in_flight(); });
+  fx.app.git_clear_watches_for_test();
+  const std::uint64_t installs = fx.app.git_cache()->install_seq();
+
+  execute_command(fx.app, "git_stash_pop");
+  // The tracked hunk landed even though the pop failed on the untracked
+  // collision (exit 128, no CONFLICT marker): the snapshot and the panel must
+  // follow.
+  pump_service_until(fx.app, [&] {
+    const auto snapshot = fx.app.git_cache()->get();
+    if (!snapshot)
+      return false;
+    for (const otter::git::File_status &file : snapshot->files)
+      if (file.path == "c.txt" &&
+          file.worktree == otter::git::Change::modified)
+        return true;
+    return false;
+  });
+  CHECK(fx.app.git_cache()->install_seq() > installs);
+  git_panel_goto(fx.app, panel, "Status");
+  pump_service_until(fx.app, [&] {
+    for (const auto &row : panel->rows())
+      if (!row.header && row.path == "c.txt" && row.worktree == 'M')
+        return true;
+    return false;
+  });
+  CHECK(error_notice_mentions(fx.app, "could not restore untracked files"));
+  CHECK_FALSE(stash_empty(root)); // the failed pop keeps the entry
+}
+
+TEST_CASE("git stash apply: an untracked collision refreshes the status") {
+  const auto root = make_git_repo("otter_pkg_a_stash_apply_untracked");
+  make_stash_untracked_collision(root);
+
+  Smart_app fx(root);
+  // Same causality as the pop case: no TTL tick and no .git watcher may
+  // advance the snapshot, so only the plugin's refresh_status() can.
+  REQUIRE(script_value<bool>(*fx.app.script(),
+                             "return otter.git.set_status_ttl(60000)"));
+  select_stash_entry(fx.app);
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  pump_service_until(fx.app, [&] { return !fx.app.git_cache()->in_flight(); });
+  fx.app.git_clear_watches_for_test();
+  const std::uint64_t installs = fx.app.git_cache()->install_seq();
+
+  execute_command(fx.app, "git_stash_apply");
+  pump_service_until(fx.app, [&] {
+    const auto snapshot = fx.app.git_cache()->get();
+    if (!snapshot)
+      return false;
+    for (const otter::git::File_status &file : snapshot->files)
+      if (file.path == "c.txt" &&
+          file.worktree == otter::git::Change::modified)
+        return true;
+    return false;
+  });
+  CHECK(fx.app.git_cache()->install_seq() > installs);
+  git_panel_goto(fx.app, panel, "Status");
+  pump_service_until(fx.app, [&] {
+    for (const auto &row : panel->rows())
+      if (!row.header && row.path == "c.txt" && row.worktree == 'M')
+        return true;
+    return false;
+  });
+  CHECK(error_notice_mentions(fx.app, "could not restore untracked files"));
+  CHECK_FALSE(stash_empty(root)); // apply never drops the entry
 }
 
 TEST_CASE("git conflict: conflict.auto_open = false opens nothing") {

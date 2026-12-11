@@ -406,6 +406,22 @@ local function status_selection()
   local row = otter.git.panel_selection()
   if row ~= nil and row.tab == "status" and row.path ~= nil
      and row.path ~= "" then
+    -- A staged rename's panel row carries only the destination path; the
+    -- unstage/discard argv must name the source too or the index keeps half
+    -- the rename. Copies ("C") keep a live source and are not reverted, so
+    -- only "R" rows take the extra path. A cold or stale snapshot leaves
+    -- orig_path unset; the write handlers warn and stop rather than fall back
+    -- to a half-rename.
+    if row.index == "R" then
+      local s = snapshot()
+      for _, f in ipairs((s and s.files) or {}) do
+        if f.path == row.path and f.index == "R"
+           and f.orig_path ~= nil and f.orig_path ~= "" then
+          row.orig_path = f.orig_path
+          break
+        end
+      end
+    end
     return row
   end
   post("warn", "Select a Status row")
@@ -789,8 +805,19 @@ otter.command.register("git_unstage", {
     if not writable() then return end
     local row = status_selection()
     if row == nil then return end
-    run_write({ "reset", "-q", "--", row.path }, "git reset failed", "unstage",
-               row.path)
+    -- A staged rename needs both paths in one reset: resetting only the
+    -- destination leaves the source's deletion in the index (half a rename).
+    -- Without a snapshot the source is unknown, so warn instead of guessing.
+    if row.index == "R"
+       and (row.orig_path == nil or row.orig_path == "") then
+      post("warn", "Refresh the status first")
+      return
+    end
+    local args = { "reset", "-q", "--", row.path }
+    if row.orig_path ~= nil and row.orig_path ~= "" then
+      args[#args + 1] = row.orig_path
+    end
+    run_write(args, "git reset failed", "unstage", row.path)
   end,
 })
 
@@ -825,10 +852,38 @@ otter.command.register("git_discard", {
       post("info", "Untracked file: remove it from the file tree")
       return
     end
-    -- A file git never had in HEAD (a staged addition) has no checkout
-    -- target: resetting it to untracked is the whole discard, and the bytes
-    -- stay on disk.
-    local added = row.index == "A"
+    -- A file git never had in HEAD (a staged addition or copy) has no
+    -- checkout target: resetting it to untracked is the whole discard, and the
+    -- bytes stay on disk. A copy ("C") keeps its source tracked and unstaged
+    -- by the reset; only the destination is touched.
+    local added = row.index == "A" or row.index == "C"
+    -- A staged rename resets both paths, then restores only the source: the
+    -- destination is untracked once the reset lands, so checking it out would
+    -- fail. It stays on disk (deleting it is the file tree's job).
+    local renamed = row.orig_path ~= nil and row.orig_path ~= ""
+    if row.index == "R" and not renamed then
+      post("warn", "Refresh the status first")
+      return
+    end
+    -- Restoring the source from HEAD would overwrite a file the user rebuilt
+    -- after the mv: that reborn old path has its own changes, so stop before
+    -- the card.
+    if renamed then
+      local s = snapshot()
+      if s == nil then
+        post("warn", "Refresh the status first")
+        return
+      end
+      for _, f in ipairs(s.files or {}) do
+        if f.path == row.orig_path then
+          post("warn", "The old path has its own changes; discard them first")
+          return
+        end
+      end
+    end
+    -- "left on disk" holds only when the row's worktree side was not deleted
+    -- (RD/AD/CD): after the reset such a path is gone, not untracked.
+    local on_disk = row.worktree ~= "D"
     otter.message.post("warn", "Discard changes to " .. row.path .. "?", {
       source = "git",
       actions = {
@@ -842,7 +897,25 @@ otter.command.register("git_discard", {
               post("warn", "Read-only instance")
               return
             end
-            otter.git.run_async({ "reset", "-q", "--", row.path },
+            -- The pre-card snapshot is the fast path, but it can be stale: a
+            -- rebuilt old path does not touch .git, so the watcher never
+            -- invalidates it and the maintained snapshot may not carry the
+            -- path yet. Recheck the worktree directly, before the reset, so a
+            -- stale snapshot can never let checkout overwrite the rebuilt file.
+            if renamed then
+              local root = otter.git.repo_root()
+              if root ~= ""
+                 and otter.file.exists(root .. "/" .. row.orig_path) then
+                post("warn",
+                     "The old path has its own changes; discard them first")
+                return
+              end
+            end
+            local args = { "reset", "-q", "--", row.path }
+            if renamed then
+              args[#args + 1] = row.orig_path
+            end
+            otter.git.run_async(args,
               function(first)
                 if first.cancelled then return end
                 -- The index changed either way: never leave the panel
@@ -853,7 +926,30 @@ otter.command.register("git_discard", {
                   return
                 end
                 if added then
-                  post("info", "Unstaged; the file is left on disk")
+                  if on_disk then
+                    post("info", "Unstaged; the file is left on disk")
+                  else
+                    post("info", "Unstaged")
+                  end
+                  return
+                end
+                if renamed then
+                  otter.git.run_async({ "checkout", "--", row.orig_path },
+                    function(second)
+                      if second.cancelled then return end
+                      if second.code == 0 then
+                        otter.git.refresh_status()
+                        if on_disk then
+                          post("info", "Restored " .. row.orig_path .. "; " ..
+                                         row.path .. " is left on disk")
+                        else
+                          post("info", "Restored " .. row.orig_path)
+                        end
+                      else
+                        post("error", failure_text(second,
+                                                   "git checkout failed"))
+                      end
+                    end)
                   return
                 end
                 otter.git.run_async({ "checkout", "--", row.path },
@@ -988,7 +1084,8 @@ local function split_nul(text)
   return out
 end
 
--- A merge or stash-pop conflict names itself in either stream.
+-- A conflicting smart merge, rebase, revert, cherry-pick, stash pop or stash
+-- apply names itself in either stream.
 local function has_conflict(result)
   local err = result.err or ""
   local out = result.out or ""
@@ -1665,19 +1762,21 @@ otter.command.register("git_stash_pop", {
         return
       end
       -- git may print the marker to stdout and the "entry is kept" summary
-      -- to stderr: scan both. The merge view is a marker-aware buffer, not
-      -- an auto-opening pane, so the contract is a notice plus a status
-      -- refresh (the unmerged rows become actionable on the Status tab).
-      local err = result.err or ""
-      local out = result.out or ""
-      if string.find(err, "CONFLICT", 1, true) ~= nil
-         or string.find(out, "CONFLICT", 1, true) ~= nil then
+      -- to stderr: has_conflict() scans both. The merge view is a
+      -- marker-aware buffer, not an auto-opening pane, so the contract is a
+      -- notice plus a status refresh (the unmerged rows become actionable on
+      -- the Status tab).
+      if has_conflict(result) then
         otter.git.refresh_status()
         emit_conflict("stash_pop", row.ref, conflict_output(result))
         post("warn",
              "Stash pop left conflicts; resolve them from the Status tab")
         return
       end
+      -- Not every failure is a marker conflict: the tracked hunks can apply
+      -- cleanly and the pop then abort on an untracked collision, so the tree
+      -- may differ even here. Refresh before reporting.
+      otter.git.refresh_status()
       post("error", failure_text(result, "git stash pop failed"))
     end)
     if id == 0 then
@@ -1706,9 +1805,20 @@ otter.command.register("git_stash_apply", {
         otter.git.refresh_status()
         emit_operation("stash_apply", row.ref)
         post("info", "Stash applied")
-      else
-        post("error", failure_text(result, "git stash apply failed"))
+        return
       end
+      -- Like a pop, an apply can leave unmerged rows (and the entry stays).
+      if has_conflict(result) then
+        otter.git.refresh_status()
+        emit_conflict("stash_apply", row.ref, conflict_output(result))
+        post("warn",
+             "Stash apply left conflicts; resolve them from the Status tab")
+        return
+      end
+      -- A failed apply can still have touched the tree; the panel must not
+      -- keep showing the pre-apply grouping.
+      otter.git.refresh_status()
+      post("error", failure_text(result, "git stash apply failed"))
     end)
     if id == 0 then
       post("warn", "Git is unavailable")

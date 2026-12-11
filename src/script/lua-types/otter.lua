@@ -635,6 +635,12 @@ function otter.file.move(src, dst) end
 ---@return string
 function otter.file.current_path() end
 
+---Whether an entry (file or directory) exists at path; a relative path
+---resolves against the tree root. Read-only; misuse answers false.
+---@param path string
+---@return boolean
+function otter.file.exists(path) end
+
 -- otter.clipboard: write access to the system clipboard (reading stays C++
 -- side; the paste path reads the unnamed register, not the clipboard).
 
@@ -1273,9 +1279,10 @@ otter.git.panel = {}
 -- "worktree_repair"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
 -- "undo"|"redo", target = string} ("" when the operation has no single
 -- target). on_git_conflict fires when a smart merge, a rebase, a
--- single-commit revert, a cherry-pick or a stash pop leaves conflicts with
--- {op = "merge"|"rebase"|"revert"|"cherry_pick"|"stash_pop", target = string,
--- out = string} (the command output that named the conflict).
+-- single-commit revert, a cherry-pick, a stash pop or a stash apply leaves
+-- conflicts with
+-- {op = "merge"|"rebase"|"revert"|"cherry_pick"|"stash_pop"|"stash_apply",
+-- target = string, out = string} (the command output that named the conflict).
 
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay
 -- protected Lua functions held by the dialog; on_submit receives the final

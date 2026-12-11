@@ -237,8 +237,11 @@ struct Worktree_info {
   - History：点击提交详情（文件列表 + diff）；右键 Open commit / Copy hash /
     Revert commit / Abort revert / Cherry-pick commit / Abort cherry-pick
     （复制走 `otter.clipboard.set`）。
-  - Stash：View Diff 进 Diff 视图；Pop 冲突后自动打开第一个可打开的冲突文件
-    （冲突缓冲内标记着色，见 16.2）。
+  - Stash：View Diff 进 Diff 视图；Pop/Apply 冲突都会经 `on_git_conflict`
+    自动打开第一个可打开的冲突文件（冲突缓冲内标记着色，见 16.2）。
+    Apply 恒保留条目（冲突与否都不 drop）；Pop 冲突时条目也保留（只有干净
+    pop 才丢弃）。Pop/Apply 的普通失败（如 untracked 碰撞，已应用的 tracked
+    部分不标记冲突）同样先刷新状态快照再报错。
   - Worktrees：双击/[switch] 切 Workspace；右键 Add worktree… / Remove / Lock /
     Unlock / Move… / Repair… / Prune stale。
 - 冲突时面板折叠到最小宽度；冲突清零后恢复；可拖分割线。
@@ -718,8 +721,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `worktree_remove`/`worktree_lock`/`worktree_unlock`/`worktree_move`/
   `worktree_repair`/`undo`/`redo`/
   `tag_create`/`tag_delete`/`remote_add`/`remote_remove`；
-  冲突钩子的 `op` 为 `merge`/`rebase`/`revert`/`cherry_pick`/`stash_pop`，`out`
-  是点名冲突的命令输出。
+  冲突钩子的 `op` 为 `merge`/`rebase`/`revert`/`cherry_pick`/`stash_pop`/
+  `stash_apply`，`out` 是点名冲突的命令输出。
   revert 的成功 `on_git_operation` 与冲突 `on_git_conflict` 的 `target` 统一为
   7 位短 oid（与成功侧一致），`out` 仍是冲突输出原文。
 - 单提交 revert（EXT6）：History 右键 `Revert commit` 或 `<leader>g v` 跑
@@ -759,6 +762,20 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   EXT8）后改为 `git log HEAD --branches --remotes --tags`，其它本地/远程分支与
   tag 的提交也进入列表，跨分支 cherry-pick 直接从 History 选取即可（reflog、
   stash、notes 不在范围内）。
+- 状态动作的 rename 双路径（包 A 确认评审修复）：Status 页一条 staged rename
+  （index `R`，可再带 worktree `M`/`D`）同时欠两个路径的状态——索引里旧路径
+  `orig_path` 的删除与新路径 `path` 的新增。`git_unstage` 用一次
+  `reset -q -- <path> <orig_path>` 把两者一起退回（只 reset 目标会留下半截
+  rename）；`git_discard` 同样先 reset 两路径，再从 HEAD 单独
+  `checkout -- <orig_path>` 恢复源文件；目标在 reset 后成了未跟踪文件、留在磁盘
+  （删除归文件树，worktree 侧为 `D` 的 `RD`/`AD`/`CD` 不再声称“留在磁盘”）。
+  卡片前的快照守卫是快路径：维护的快照里若已出现旧路径就直接拒绝。但重建旧路径
+  只动工作区、不碰 `.git`，watcher 不会失效快照，TTL 窗口内快照仍可能是旧的；
+  因此卡片动作在 reset 之前再用
+  `otter.file.exists(repo_root() .. "/" .. orig_path)` 直接复检工作区——存在即
+  提示 `The old path has its own changes; discard them first` 并中止，绝不让
+  checkout 覆盖用户重建的文件。`otter.file.exists(path)` 是只读探针：绝对路径
+  直通，相对路径按文件树根解析，参数错误答 false。
 - merge abort（G18-EXT10）：L3 smart merge 冲突后，Branches 右键 `Abort merge`
   或命令面板跑 `git_merge_abort`。命令先弹确认卡（标题 `Abort merge?`，正文
   `Uncommitted conflict resolutions will be lost.`，动作 Abort / Cancel；卡内

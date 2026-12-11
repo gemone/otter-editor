@@ -652,6 +652,11 @@ public:
   // repository or when a status job is already in flight (mark_dirty latches
   // the request, so the poll after that job refetches).
   bool git_refresh_status();
+  // Test seam only (production code never calls this): drop every git watch
+  // so a test proves a snapshot/panel advance came from an explicit
+  // refresh_status(), not the .git watcher. Watches are re-registered only
+  // on a repository root change (git_sync_watches).
+  void git_clear_watches_for_test() { git_clear_watches(); }
   // The focused panel's git view, or null. The shared list vocabulary
   // (list_next/list_prev/...) routes here before the file tree.
   ui::Git_view *focused_git_view() const;

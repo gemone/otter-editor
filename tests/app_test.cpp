@@ -11168,6 +11168,14 @@ TEST_CASE("git plugin: the undo commands register and bind under the leader") {
         undo->id);
   CHECK(app.base_keymap().lookup(otter::test::seq_of("<space> g U")).value() ==
         redo->id);
+  const auto *rebase = app.commands().find_by_name("git_rebase_branch");
+  REQUIRE(rebase != nullptr);
+  const auto *abort = app.commands().find_by_name("git_rebase_abort");
+  REQUIRE(abort != nullptr);
+  CHECK(app.base_keymap().lookup(otter::test::seq_of("<space> g o")).value() ==
+        rebase->id);
+  CHECK(app.base_keymap().lookup(otter::test::seq_of("<space> g O")).value() ==
+        abort->id);
   sol::state_view view(app.script()->lua_state()->raw());
   CHECK(view["otter"]["git"]["undo_mode"].get<std::string>() == "soft");
 }
@@ -13706,7 +13714,8 @@ TEST_CASE("git menu: every tab builds its own card") {
   app.pump_frame_for_test();
   REQUIRE(app.popup_count() == 0);
 
-  // Branches: Checkout, Merge and Abort merge rows titled by the branch name.
+  // Branches: Checkout, Merge, Rebase onto…, Abort merge and Abort rebase
+  // rows titled by the branch name.
   git_panel_go_to(app, "Branches");
   pump_service_until(app, [&] { return view->rows().size() == 2; });
   REQUIRE(view->active_tab_name() == "branches");
@@ -13714,10 +13723,13 @@ TEST_CASE("git menu: every tab builds its own card") {
   REQUIRE_FALSE(branch.empty());
   right_press_git_row(app, *view, 0);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 3);
+  CHECK(app.popup_action_count() == 5);
   CHECK(app.popup_front_title() == branch);
-  otter::sdl::push_key(otter::sdl::Key::escape);
-  app.pump_frame_for_test();
+  // The menu's Rebase onto… row reaches the plugin command and its card.
+  app.popup_run_action(2);
+  pump_service_until(app, [&] { return app.popup_action_count() == 2; });
+  CHECK(app.popup_front_title() == "Rebase onto " + branch + "?");
+  app.popup_run_action(1); // Cancel
   REQUIRE(app.popup_count() == 0);
 
   // Tags: Create tag… / Delete tag, titled by the tag name.

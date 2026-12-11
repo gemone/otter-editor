@@ -1129,9 +1129,11 @@ function otter.git.set_history_all(all) end
 --     { label = "Open diff", command = "git_panel_open" },
 --   },
 --   branches = {
---     { label = "Checkout",    command = "git_checkout_branch" },
---     { label = "Merge",       command = "git_merge_branch" },
---     { label = "Abort merge", command = "git_merge_abort" },
+--     { label = "Checkout",     command = "git_checkout_branch" },
+--     { label = "Merge",        command = "git_merge_branch" },
+--     { label = "Rebase onto…", command = "git_rebase_branch" },
+--     { label = "Abort merge",  command = "git_merge_abort" },
+--     { label = "Abort rebase", command = "git_rebase_abort" },
 --   },
 --   history = {
 --     { label = "Open commit",        command = "git_panel_open" },
@@ -1265,14 +1267,14 @@ otter.git.panel = {}
 -- Git hooks (emitted by the built-in plugin on the main thread): on_git_repo
 -- and on_git_status carry the repository-root/snapshot lifecycle.
 -- on_git_operation fires after an Otter-initiated write succeeds with
--- {op = "stage"|"unstage"|"commit"|"checkout"|"merge"|"revert"|"cherry_pick"|
+-- {op = "stage"|"unstage"|"commit"|"checkout"|"merge"|"rebase"|"revert"|"cherry_pick"|
 -- "stash_pop"|"stash_apply"|"stash_drop"|"worktree_add"|"worktree_prune"|
 -- "worktree_remove"|"worktree_lock"|"worktree_unlock"|"worktree_move"|
 -- "worktree_repair"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
 -- "undo"|"redo", target = string} ("" when the operation has no single
--- target). on_git_conflict fires when a smart merge, a single-commit revert,
--- a cherry-pick or a stash pop leaves conflicts with
--- {op = "merge"|"revert"|"cherry_pick"|"stash_pop", target = string,
+-- target). on_git_conflict fires when a smart merge, a rebase, a
+-- single-commit revert, a cherry-pick or a stash pop leaves conflicts with
+-- {op = "merge"|"rebase"|"revert"|"cherry_pick"|"stash_pop", target = string,
 -- out = string} (the command output that named the conflict).
 
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay

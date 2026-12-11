@@ -6836,7 +6836,8 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
                                  "git_panel_open"});
   CHECK(names("branches") ==
         std::vector<std::string>{"git_checkout_branch", "git_merge_branch",
-                                 "git_merge_abort"});
+                                 "git_rebase_branch", "git_merge_abort",
+                                 "git_rebase_abort"});
   CHECK(names("tags") ==
         std::vector<std::string>{"git_tag_create", "git_tag_delete"});
   CHECK(names("remotes") ==
@@ -7629,9 +7630,11 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
     refused(name);
 
   // The branch abort is one more write; a fresh window keeps it inside the
-  // five-post burst budget.
+  // five-post burst budget. The rebase pair shares that window.
   roll_window();
   refused("git_merge_abort");
+  refused("git_rebase_branch");
+  refused("git_rebase_abort");
 
   CHECK(git_text(root, {"tag", "--list"}) == tags_before);
   CHECK(git_text(root, {"remote"}) == remotes_before);
@@ -10180,6 +10183,429 @@ TEST_CASE("git conflict: a DD-only conflict drops the latch") {
   CHECK(active_tab_path(fx.app).empty());
   CHECK(tab_count(fx.app) == before);
   CHECK_FALSE(any_notice_contains(fx.app, "Open failed"));
+}
+
+// ---------------------------------------------------------------------------
+// G18-EXT11: rebase onto the selected Branches row
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string branch_ref(const std::filesystem::path &root,
+                       const std::string &name) {
+  return git_text(root, {"rev-parse", "refs/heads/" + name});
+}
+
+// `feature` one commit ahead of base and `main` one commit ahead on another
+// file, with `feature` checked out: rebasing feature onto main replays its
+// commit and moves the feature ref.
+void make_rebase_divergence(const std::filesystem::path &root) {
+  git_write(root / "base.txt", "base\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "feature.txt", "feature\n");
+  commit_all(root, "feature work");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "main.txt", "main\n");
+  commit_all(root, "main work");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+}
+
+// `feature` sits directly on `main` (main is its parent), with `feature`
+// checked out: rebasing it onto main is the "already up to date" no-op.
+void make_rebase_up_to_date(const std::filesystem::path &root) {
+  git_write(root / "base.txt", "base\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "feature.txt", "feature\n");
+  commit_all(root, "feature work");
+}
+
+// Both sides rewrite the same line, with `feature` checked out: rebasing it
+// onto main leaves a.txt unmerged.
+void make_rebase_conflict(const std::filesystem::path &root) {
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nmain\n");
+  commit_all(root, "main edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+}
+
+// The cache's raw snapshot never carries the in-progress flags (a porcelain
+// header has no operation field); only otter.git.status() fills them with a
+// live probe of the git dir. Ask Lua for the same answer the plugin sees:
+// rebase-merge and rebase-apply spellings both count.
+bool git_rebasing(otter::app::App &app) {
+  sol::state_view view(app.script()->lua_state()->raw());
+  return view.safe_script(
+                 "local s = otter.git.status()\n"
+                 "return s ~= nil and s.branch ~= nil and "
+                 "s.branch.rebasing == true")
+      .get<bool>();
+}
+
+// The current branch's row carries the "* " prefix, so the shared helper
+// cannot reach it; select by the row's NAME instead.
+void select_branch_row_by_name(otter::ui::Git_view *panel,
+                               const std::string &name) {
+  for (std::size_t i = 0; i < panel->rows().size(); ++i) {
+    if (panel->rows()[i].name != name)
+      continue;
+    REQUIRE(panel->select_row(i));
+    return;
+  }
+  FAIL("branch row not found");
+}
+
+// The confirmation card: exact title and labels, then Rebase.
+void confirm_rebase(otter::app::App &app, const std::string &target) {
+  pump_service_until(app, [&] { return app.popup_action_count() == 2; });
+  CHECK(app.popup_front_title() == "Rebase onto " + target + "?");
+  const std::vector<std::string> labels = app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Rebase");
+  CHECK(labels[1] == "Cancel");
+  app.popup_run_action(0);
+}
+
+} // namespace
+
+TEST_CASE("git rebase: a clean rebase replays the current branch and records "
+          "one undo") {
+  const auto root = make_git_repo("otter_ext11_rebase_clean");
+  force_branch_main(root);
+  make_rebase_divergence(root);
+  const std::string old_feature = branch_ref(root, "feature");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, OTARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      OTARGET = v.target or ""
+    end)
+  )lua");
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  confirm_rebase(fx.app, "main");
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Rebased feature"); });
+
+  const std::string new_feature = branch_ref(root, "feature");
+  CHECK(new_feature != old_feature);
+  CHECK(git_head_oid(root) == new_feature);
+  CHECK(read_bytes(root / "feature.txt") == "feature\n");
+  CHECK(read_bytes(root / "main.txt") == "main\n");
+  CHECK(view["OP"].get<std::string>() == "rebase");
+  CHECK(view["OTARGET"].get<std::string>() == "main");
+  pump_service_until(fx.app, [&] {
+    const auto &status = fx.app.git_cache()->get();
+    return status.has_value() && status->branch.head == "feature";
+  });
+  CHECK_FALSE(git_rebasing(fx.app));
+
+  // The history move is recorded after two async capture_state probes
+  // (branch and HEAD), so poll with the undo itself instead of a fixed
+  // clock: an empty stack only warns, and once the record lands the soft
+  // reset returns the feature ref to its pre-rebase commit.
+  pump_service_until(fx.app, [&] {
+    execute_command(fx.app, "git_undo");
+    return branch_ref(root, "feature") == old_feature;
+  });
+  CHECK(git_head_oid(root) == old_feature);
+}
+
+TEST_CASE("git rebase: a target the branch already contains is a no-op") {
+  const auto root = make_git_repo("otter_ext11_rebase_up_to_date");
+  force_branch_main(root);
+  make_rebase_up_to_date(root);
+  const std::string feature_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  confirm_rebase(fx.app, "main");
+  pump_service_until(fx.app, [&] {
+    return notice_contains(fx.app, "Already up to date");
+  });
+
+  // No history move: the ref and HEAD stay, no undo record, no hook.
+  CHECK(git_head_oid(root) == feature_oid);
+  CHECK(branch_ref(root, "feature") == feature_oid);
+  CHECK(view["OPS"].get<int>() == 0);
+  CHECK(wait_nothing_to_undo(fx.app));
+  CHECK_FALSE(git_rebasing(fx.app));
+}
+
+TEST_CASE("git rebase: a conflict leaves the rebase in progress and abort "
+          "restores the branch") {
+  const auto root = make_git_repo("otter_ext11_rebase_conflict");
+  force_branch_main(root);
+  make_rebase_conflict(root);
+  const std::string feature_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    COP, CTARGET, OPS = "", "", 0
+    otter.hook.add("on_git_conflict", function(v)
+      COP = v.op or ""
+      CTARGET = v.target or ""
+    end)
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  confirm_rebase(fx.app, "main");
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Rebase conflicts"); });
+
+  pump_service_until(fx.app, [&] { return git_rebasing(fx.app); });
+  CHECK(git_rebasing(fx.app)); // rebase-merge or rebase-apply, both report
+  CHECK(view["COP"].get<std::string>() == "rebase");
+  CHECK(view["CTARGET"].get<std::string>() == "main");
+  CHECK(view["OPS"].get<int>() == 0); // no operation hook on a conflict
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+  CHECK(wait_nothing_to_undo(fx.app)); // a conflict records no undo
+
+  // Abort through the card: HEAD and the index return to pre-rebase, the
+  // rebase operation flag clears and no operation hook fires.
+  execute_command(fx.app, "git_rebase_abort");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  CHECK(fx.app.popup_front_title() == "Abort rebase?");
+  const std::vector<std::string> labels = fx.app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Abort");
+  CHECK(labels[1] == "Cancel");
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Rebase aborted"); });
+  CHECK(git_head_oid(root) == feature_oid);
+  pump_service_until(fx.app, [&] { return !unmerged_present(fx.app); });
+  pump_service_until(fx.app, [&] { return !git_rebasing(fx.app); });
+  CHECK_FALSE(git_rebasing(fx.app));
+  CHECK(view["OPS"].get<int>() == 0);
+}
+
+TEST_CASE("git rebase: a dirty tree passes git's refusal through untouched "
+          "even with rebase.autoStash on") {
+  const auto root = make_git_repo("otter_ext11_rebase_dirty");
+  force_branch_main(root);
+  make_rebase_divergence(root);
+  // A user's global default must not turn the refusal into an autostash:
+  // the command passes --no-autostash, so git still refuses a dirty tree.
+  REQUIRE(otter::git::run(root, {"config", "rebase.autoStash", "true"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::string old_feature = branch_ref(root, "feature");
+  git_write(root / "base.txt", "dirty\n");
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  confirm_rebase(fx.app, "main");
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "cannot rebase"); });
+
+  CHECK(branch_ref(root, "feature") == old_feature);
+  CHECK(git_head_oid(root) == old_feature);
+  CHECK(read_bytes(root / "base.txt") == "dirty\n");
+  CHECK(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git rebase: cancelling the card writes nothing") {
+  const auto root = make_git_repo("otter_ext11_rebase_cancel");
+  force_branch_main(root);
+  make_rebase_divergence(root);
+  const std::string old_feature = branch_ref(root, "feature");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  CHECK(fx.app.popup_front_title() == "Rebase onto main?");
+  fx.app.popup_run_action(1); // Cancel
+
+  CHECK(fx.app.popup_count() == 0);
+  CHECK(branch_ref(root, "feature") == old_feature);
+  CHECK(git_head_oid(root) == old_feature);
+  CHECK(view["OPS"].get<int>() == 0);
+  CHECK(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git rebase: selecting the current branch warns without a card") {
+  const auto root = make_git_repo("otter_ext11_rebase_self");
+  force_branch_main(root);
+  make_rebase_divergence(root);
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row_by_name(panel, "feature");
+  execute_command(fx.app, "git_rebase_branch");
+  pump_service_until(fx.app, [&] {
+    return notice_contains(fx.app, "Cannot rebase feature onto itself");
+  });
+  CHECK(fx.app.popup_count() == 0);
+}
+
+TEST_CASE("git rebase: abort without a rebase passes git's text through") {
+  const auto root = make_git_repo("otter_ext11_rebase_abort_none");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string head_before = git_head_oid(root);
+
+  Smart_app fx(root);
+  execute_command(fx.app, "git_rebase_abort");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  CHECK(fx.app.popup_front_title() == "Abort rebase?");
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    return notice_contains(fx.app, "no rebase in progress");
+  });
+  CHECK(git_head_oid(root) == head_before);
+}
+
+TEST_CASE("git rebase: rebasing while a rebase is in progress stops with the "
+          "recovery guidance") {
+  const auto root = make_git_repo("otter_ext11_rebase_again");
+  force_branch_main(root);
+  make_rebase_conflict(root);
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  confirm_rebase(fx.app, "main");
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Rebase conflicts"); });
+  REQUIRE(git_rebasing(fx.app));
+  const std::string stopped_head = git_head_oid(root);
+
+  // A second rebase starts no work: git refuses (128, "already a rebase"
+  // names either backend's directory) and the plugin adds the resolve /
+  // Abort rebase exits on top of the original text.
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  confirm_rebase(fx.app, "main");
+  pump_service_until(fx.app, [&] {
+    return notice_contains(fx.app, "already a rebase");
+  });
+  CHECK(notice_contains(fx.app, "Abort rebase"));
+  CHECK(git_head_oid(root) == stopped_head);
+  CHECK(git_rebasing(fx.app));
+}
+
+TEST_CASE("git rebase: a rebase in flight refuses rebase, smart and undo") {
+  const auto root = make_git_repo("otter_ext11_rebase_in_flight");
+  force_branch_main(root);
+  make_rebase_divergence(root);
+  const std::string old_feature = branch_ref(root, "feature");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  // Hold the rebase submission so it stays in flight: the completion is
+  // delivered by the test, not by git. The capture_state probes still
+  // delegate to the real runner.
+  view.safe_script(R"lua(
+    local real_run = otter.git.run_async
+    HELD = nil
+    REBASE_ARGV = ""
+    otter.git.run_async = function(args, cb)
+      if args[1] == "rebase" and args[2] ~= "--abort" then
+        HELD = cb
+        REBASE_ARGV = table.concat(args, " ")
+        return 1
+      end
+      return real_run(args, cb)
+    end
+  )lua");
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  confirm_rebase(fx.app, "main");
+  pump_service_until(
+      fx.app, [&] { return lua_type(view, "HELD") == sol::type::function; });
+  // --no-autostash rides the argv, so a global autoStash cannot change it.
+  CHECK(view["REBASE_ARGV"].get<std::string>() == "rebase --no-autostash main");
+
+  // A second rebase refuses at the entry gate without opening a card.
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  CHECK(fx.app.popup_count() == 0);
+  CHECK(notice_contains(fx.app, "Another git operation is in progress"));
+
+  // The smart checkout refuses at begin_smart, before its probe or a stash.
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_checkout_branch");
+  CHECK(fx.app.popup_count() == 0);
+  CHECK(notice_contains(fx.app, "Another git operation is in progress"));
+  CHECK(stash_empty(root));
+
+  // Undo refuses at run_history; the stack was never touched.
+  execute_command(fx.app, "git_undo");
+  CHECK(notice_contains(fx.app, "Another git operation is in progress"));
+
+  // No write escaped while the latch was held.
+  CHECK(branch_ref(root, "feature") == old_feature);
+  CHECK(git_head_oid(root) == old_feature);
+  CHECK(git_text(root, {"status", "--porcelain"}).empty());
+
+  // A timed-out completion clears the latch (the warning names the recovery),
+  // and a fresh rebase is accepted again.
+  sol::table result = view.create_table();
+  result["code"] = -1;
+  result["out"] = "";
+  result["err"] = "";
+  result["cancelled"] = false;
+  result["timed_out"] = true;
+  view["HELD"].get<sol::function>()(result);
+  pump_service_until(
+      fx.app, [&] { return notice_contains(fx.app, "Rebase timed out"); });
+  CHECK(notice_contains(fx.app, "Abort rebase"));
+  select_branch_row(panel, "main");
+  execute_command(fx.app, "git_rebase_branch");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  CHECK(fx.app.popup_front_title() == "Rebase onto main?");
+  fx.app.popup_run_action(1); // Cancel: the real rebase never runs
 }
 
 TEST_CASE("git bindings: repo_root answers the bound root or an empty "

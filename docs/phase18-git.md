@@ -346,7 +346,7 @@ otter.git.status() -> table            otter.git.refresh_status()
 otter.git.diff(range, path)            otter.git.log(limit, offset)
 otter.git.show(commit, path)           otter.git.stage(paths) / unstage(paths) / add(paths)   -- add = stage 别名
 otter.git.commit(message)              otter.git.merge(branch)
-otter.git.rebase(branch)               -- 未绑定；revert / cherry-pick 走插件命令
+otter.git.rebase(branch)               -- 未绑定内核；rebase / revert / cherry-pick 走插件命令
 otter.git.stash_push(message) / stash_pop() / stash_apply() / stash_drop()
 otter.git.branch_list() / branch_create() / branch_delete()
 otter.git.remote_list() / remote_add() / remote_remove()
@@ -598,11 +598,12 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT6 | 单提交 revert：History 右键 `Revert commit` 或 `<leader>g v` 跑 `git_revert_commit`（`git revert --no-edit <oid>`，ADD 历史不重写，无确认卡）；成功发 `on_git_operation {op="revert", target=7 位短 oid}` 并记 undo；冲突留 `REVERT_HEAD`、不记 undo，发 `on_git_conflict {op="revert", target=短 oid, out=原文}` 并按 16.2 自动打开首个冲突文件；`git_revert_abort`（History → Abort revert）跑 `git revert --abort`，不记 undo、不发 operation 钩子。`Branch_status.reverting` 由 `REVERT_HEAD` 填充。 |
 | EXT7 | 单提交 cherry-pick：History 右键 `Cherry-pick commit` 或 `<leader>g p` 跑 `git_cherry_pick_commit`（`git cherry-pick <oid>`，复用原提交信息，ADD 历史不重写，无确认卡）；成功发 `on_git_operation {op="cherry_pick", target=7 位短 oid}` 并记 undo；冲突留 `CHERRY_PICK_HEAD`、不记 undo，发 `on_git_conflict {op="cherry_pick", target=短 oid, out=原文}` 并按 16.2 自动打开首个冲突文件；`git_cherry_pick_abort`（History → Abort cherry-pick）跑 `git cherry-pick --abort`，不记 undo、不发 operation 钩子。`Branch_status.cherry_picking` 由 `CHERRY_PICK_HEAD` 填充。配合 EXT8 的 `history.all`，History 可直接选取其它 ref 的提交做跨分支 pick。 |
 | EXT8 | History 范围配置 `otter.git.config.history.all`（布尔，默认 false）与 `otter.git.set_history_all(all)`：true 时首页与翻页的 `git log` 都在 `"log"` 后插入 `HEAD --branches --remotes --tags`（当前 HEAD + 本地/远程分支与 tag；不含 reflog、stash、notes、replace、bisect WIP），不加 `--graph`/`--decorate`/`--topo-order`；false 维持 HEAD 祖先。行 id/subject 原样，所以跨分支行直接可做 EXT7 的 cherry-pick。 |
+| EXT11 | rebase onto 选中分支：Branches 右键 `Rebase onto…` 或 `<leader>g o` 把当前分支重放到选中行上（确认卡；脏树透传 git 原文；冲突留 rebase 进行中，收口走终端 `--continue` 或 `Abort rebase`）；`git_rebase_abort` / `<leader>g O` 取消进行中的 rebase。 |
 
 ### 16.2 真实可用的 Lua API
 
 下面的清单就是 `otter.git` 当前的实际面（与 `src/script/lua-types/otter.lua` 的
-manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`/`rebase` 等）
+manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge` 等）
 没有逐项绑定，而是由通用异步 runner + 内建插件组合出来。
 
 - 读：`status()`、`panel_selection()`、`refresh_status()`、`read_only()`、
@@ -711,13 +712,13 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - 钩子：`on_git_repo` / `on_git_status`（C++ 发射）；`on_git_operation`
   `{op, target}` 与 `on_git_conflict` `{op, target, out}`（内建插件经
   `otter.hook.emit` 发射，替换插件即失去这两个钩子）。`op` 取值：
-  `stage`/`unstage`/`commit`/`checkout`/`merge`/`revert`/`cherry_pick`/
+  `stage`/`unstage`/`commit`/`checkout`/`merge`/`rebase`/`revert`/`cherry_pick`/
   `stash_pop`/`stash_apply`/`stash_drop`/`worktree_add`/`worktree_prune`/
   `worktree_remove`/`worktree_lock`/`worktree_unlock`/`worktree_move`/
   `worktree_repair`/`undo`/`redo`/
   `tag_create`/`tag_delete`/`remote_add`/`remote_remove`；
-  冲突钩子的 `op` 为 `merge`/`revert`/`cherry_pick`/`stash_pop`，`out` 是点名
-  冲突的命令输出。
+  冲突钩子的 `op` 为 `merge`/`rebase`/`revert`/`cherry_pick`/`stash_pop`，`out`
+  是点名冲突的命令输出。
   revert 的成功 `on_git_operation` 与冲突 `on_git_conflict` 的 `target` 统一为
   7 位短 oid（与成功侧一致），`out` 仍是冲突输出原文。
 - 单提交 revert（EXT6）：History 右键 `Revert commit` 或 `<leader>g v` 跑
@@ -772,6 +773,43 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   （stashed 分支追加 `your local changes stay stashed (pop them from the Stash
   tab after abort)`）。stashed merge 冲突时 stash 尚未 pop，abort 不回滚该
   条目：用户到 Stash 页 Pop 取回本地改动。
+- rebase（G18-EXT11）：Branches 右键 `Rebase onto…` 或 `<leader>g o` 把**当前
+  分支**重放到选中行上。先弹确认卡（标题 `Rebase onto <target>?`，正文 `Local
+  history will be rewritten.`，动作 Rebase / Cancel；卡内动作复检
+  `otter.git.read_only()`）；选中行就是当前分支时直接提示 `Cannot rebase <name>
+  onto itself`、不弹卡（状态快照还没装上时不做这个预判，交给 git 用 up to date
+  回答；detached HEAD 没有分支名可比，照常交给 git）。确认后跑
+  `git rebase --no-autostash <target>`，不预检脏树；`--no-autostash` 让用户
+  全局 `rebase.autoStash` 不改变行为，有未提交改动时 git 的 `cannot rebase…`
+  原文直接作为错误通知，仓库不动。成功分两种：输出含 `up to date`（同态）只
+  提示 `Already up to date`，不记 undo、
+  不发 operation 钩子；真正重放时刷新状态、按 before/after 的 head+branch 记
+  一条 `kind = "rebase"` 的 undo（label `rebase onto <target>`），发
+  `on_git_operation {op="rebase", target=<target>}` 并提示 `Rebased <当前分支>
+  onto <target>`。undo 是 soft reset：当前分支 ref 回到重放前的 head，工作区
+  保持重放后的内容。冲突（code 非 0 且输出点名 CONFLICT）时 HEAD 停下、不记
+  undo，刷新状态并发 `on_git_conflict {op="rebase", target=<target>, out=原文}`，
+  随后按本节自动打开首个冲突文件；提示让用户解决后在终端跑 `git rebase
+  --continue`，或走 Branches → Abort rebase。本版**不接 `--continue`/`--skip`**：
+  收口提交需要交互式编辑器桥（K10），先在终端完成，或 abort。rebase 把当前
+  分支的提交逐个重放到目标之上，因此 merge commit 默认被丢弃（历史线性化；
+  本版不传 `--rebase-merges`）。Branches 同栏的 `Abort rebase` /
+  `<leader>g O` 跑 `git rebase --abort`：确认卡（标题 `Abort rebase?`，正文
+  `Uncommitted conflict resolutions will be lost.`，动作 Abort / Cancel、卡内
+  只读复检）→ 成功刷新状态并提示 `Rebase aborted`、不记 undo、不发 operation
+  钩子；没有进行中的 rebase 时 git 报 128（`no rebase in progress`）原文透传。
+  rebase 在飞期间由插件本地 `rebase_running` 闸门串行化：再发 rebase、smart
+  checkout/merge、undo/redo 都提示 `Another git operation is in progress` 并
+  拒绝，不产生副作用；完成回调（成功 / 失败 / 超时 / 取消 / id=0）在所有路径
+  清零。切换 workspace 不做额外协调：repo 换代让在飞任务以 cancelled 收口，
+  闸门随之清零，新仓库不继承旧仓库的进行中状态。
+  rebase 与其它本地命令共用 30s `k_local_timeout`：超时回调刷新状态并提示
+  `Rebase timed out — the repository may be mid-rebase; use Branches → Abort
+  rebase if needed`。非冲突失败（rebase-apply 补丁失败、钩子失败等）同样刷新
+  状态：若 `otter.git.status().branch.rebasing` 仍为真，提示 `Rebase stopped —
+  <git 原文>; resolve it, then run git rebase --continue in a terminal, or use
+  Branches → Abort rebase`（保留原文并给出收口出口）；没有进入 rebase 的失败
+  （脏树、参数错误）维持原文错误通知。
 - 冲突后自动打开（G18-EXT2）：`on_git_conflict` 发射时只置一次性闩锁（钩子内的
   `refresh_status()` 是异步的，此刻还读不到冲突行）；随后 `on_git_status` 装上快照
   时，若闩锁仍在，就扫快照的 unmerged 行并打开**第一个可打开的**冲突文件
@@ -794,7 +832,6 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 
 ### 16.3 明确延后（不实现）
 
-- rebase（cherry-pick 已由 EXT7 落地；worktree move/repair 已由 EXT9 落地）。
 - 面板配置的其余设计愿望项：`default_tab` / `tabs.enabled`（`otter.git.panel`
   只落地 EXT4 的 position / tab_order / collapse_on_conflict）。
 - `diff.colors` 调色板配置。

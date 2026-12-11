@@ -918,6 +918,13 @@ otter.command.register("git_commit", {
 -- card (Esc runs no action) is healed on the next attempt: a modal card
 -- owns the keyboard, so a "card"-stage record can only be stale.
 local smart = nil
+-- One rebase async job is in flight. Rebase has no stash round trip, so it
+-- carries its own latch instead of a smart job; the smart flows and the
+-- undo/redo history moves refuse while it is set, and the rebase command
+-- refuses while a smart flow or history move runs. The completion callback
+-- clears it on every outcome (success, failure, timeout, cancel, and an id-0
+-- submission).
+local rebase_running = false
 local run_stashed, run_stashed_op, confirm_stashed, worktree_elsewhere
 
 local function post_op(severity, text)
@@ -939,6 +946,10 @@ local function finish(severity, text)
 end
 
 local function begin_smart(kind, target)
+  if rebase_running then
+    post_op("warn", "Another git operation is in progress")
+    return nil
+  end
   if smart ~= nil then
     if smart.stage == "card" then
       smart = nil
@@ -1443,6 +1454,180 @@ otter.command.register("git_merge_abort", {
                 end
                 post("error",
                      failure_text(result, "git merge --abort failed"))
+              end)
+            if id == 0 then
+              post("warn", "Git is unavailable")
+            end
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
+-- Rebases the CURRENT branch onto the branch selected on the panel's
+-- Branches tab (v1). No autostash and no dirty-tree pre-flight: git's own
+-- refusal ("cannot rebase…") reaches the user unchanged. A success rewrites
+-- history as one state move (undo restores the pre-rebase head); a conflict
+-- leaves the rebase in progress for the terminal (--continue / --skip) or
+-- Branches → Abort rebase. There is deliberately no --continue here: the
+-- interactive editor bridge that would finish a commit is K10, still open.
+otter.command.register("git_rebase_branch", {
+  description = "Git: rebase the current branch onto the selected branch",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    if smart ~= nil or rebase_running then
+      post("warn", "Another git operation is in progress")
+      return
+    end
+    local row = branch_selection()
+    if row == nil then return end
+    local target = row.name
+    -- git refs cannot begin with '-', but a synthetic row must never turn
+    -- into an option on the rebase argv.
+    if string.sub(target, 1, 1) == "-" then
+      post("warn", "No branch selected")
+      return
+    end
+    -- A cold snapshot has nothing to compare: let git answer "up to date"
+    -- for the same-branch case instead of guessing.
+    local current = otter.git.status()
+    if current ~= nil and current.branch ~= nil
+       and current.branch.head == target then
+      post("warn", "Cannot rebase " .. target .. " onto itself")
+      return
+    end
+    otter.message.post("warn", "Rebase onto " .. target .. "?", {
+      source = "git",
+      detail = "Local history will be rewritten.",
+      actions = {
+        {
+          label = "Rebase",
+          run = function()
+            -- The card can sit while the mode never changes; keep the
+            -- read-only guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            -- The entry gate ran before the card; another flow may have
+            -- started while it sat.
+            if smart ~= nil or rebase_running then
+              post("warn", "Another git operation is in progress")
+              return
+            end
+            rebase_running = true
+            capture_state(function(before)
+              local current_name = "HEAD"
+              if before ~= nil and before.branch ~= "" then
+                current_name = before.branch
+              end
+              -- --no-autostash keeps the dirty-tree contract independent of
+              -- the user's global rebase.autoStash: git refuses and the
+              -- refusal text passes through.
+              local id = otter.git.run_async(
+                { "rebase", "--no-autostash", target },
+                function(result)
+                  rebase_running = false
+                  if result.cancelled then
+                    return
+                  end
+                  if result.timed_out then
+                    otter.git.refresh_status()
+                    post("warn",
+                         "Rebase timed out — the repository may be mid-rebase; "
+                         .. "use Branches → Abort rebase if needed")
+                    return
+                  end
+                  if result.code ~= 0 then
+                    if has_conflict(result) then
+                      otter.git.refresh_status()
+                      emit_conflict("rebase", target, conflict_output(result))
+                      post("warn",
+                           "Rebase conflicts — resolve them, then run git "
+                           .. "rebase --continue in a terminal; or use "
+                           .. "Branches → Abort rebase")
+                      return
+                    end
+                    -- A rebase that stopped mid-way without a content
+                    -- conflict (a rebase-apply patch failure, a failing
+                    -- hook) still needs the recovery exits, not just git's
+                    -- raw text. The status flags probe the git dir live.
+                    otter.git.refresh_status()
+                    local status = otter.git.status()
+                    if status ~= nil and status.branch ~= nil
+                       and status.branch.rebasing then
+                      post("warn", "Rebase stopped — "
+                           .. failure_text(result, "git rebase failed")
+                           .. "; resolve it, then run git rebase --continue "
+                           .. "in a terminal, or use Branches → Abort rebase")
+                      return
+                    end
+                    post("error", failure_text(result, "git rebase failed"))
+                    return
+                  end
+                  otter.git.refresh_status()
+                  local out = result.out or ""
+                  if string.find(out, "up to date", 1, true) ~= nil then
+                    post("info", "Already up to date")
+                    return
+                  end
+                  capture_state(function(after)
+                    record_undo("rebase", before, after,
+                                "rebase onto " .. target)
+                  end)
+                  emit_operation("rebase", target)
+                  post("info", "Rebased " .. current_name .. " onto " .. target)
+                end)
+              if id == 0 then
+                rebase_running = false -- no job, no callback: release now
+                post("warn", "Git is unavailable")
+              end
+            end)
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
+-- Cancels an in-progress rebase: `git rebase --abort` restores HEAD, the
+-- index and the worktree to the pre-rebase state, so it records no undo and
+-- emits no operation hook. A successful abort exits 0; with no rebase in
+-- progress git exits 128 and the notice carries the original message.
+otter.command.register("git_rebase_abort", {
+  description = "Git: abort an in-progress rebase",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    otter.message.post("warn", "Abort rebase?", {
+      source = "git",
+      detail = "Uncommitted conflict resolutions will be lost.",
+      actions = {
+        {
+          label = "Abort",
+          run = function()
+            -- The card can sit while the mode never changes; keep the
+            -- read-only guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            local id = otter.git.run_async({ "rebase", "--abort" },
+              function(result)
+                if result.cancelled then
+                  return
+                end
+                if result.code == 0 then
+                  otter.git.refresh_status()
+                  post("info", "Rebase aborted")
+                  return
+                end
+                post("error",
+                     failure_text(result, "git rebase --abort failed"))
               end)
             if id == 0 then
               post("warn", "Git is unavailable")
@@ -1972,6 +2157,10 @@ local function apply_record(record, target, hard, on_success, on_failure)
 end
 
 local function run_history(stack, other, direction, verb)
+  if rebase_running then
+    post("warn", "Another git operation is in progress")
+    return
+  end
   if undo_busy then
     post("warn", "An undo is already running")
     return
@@ -2332,9 +2521,11 @@ if menu ~= nil then
   end
   if menu.branches == nil then
     menu.branches = {
-      { label = "Checkout",    command = "git_checkout_branch" },
-      { label = "Merge",       command = "git_merge_branch" },
-      { label = "Abort merge", command = "git_merge_abort" },
+      { label = "Checkout",     command = "git_checkout_branch" },
+      { label = "Merge",        command = "git_merge_branch" },
+      { label = "Rebase onto…", command = "git_rebase_branch" },
+      { label = "Abort merge",  command = "git_merge_abort" },
+      { label = "Abort rebase", command = "git_rebase_abort" },
     }
   end
   if menu.tags == nil then
@@ -2407,5 +2598,7 @@ otter.keymap.bind({
     U = "git_redo",
     v = "git_revert_commit",
     p = "git_cherry_pick_commit",
+    o = "git_rebase_branch",
+    O = "git_rebase_abort",
   },
 })

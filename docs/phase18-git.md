@@ -603,6 +603,8 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT8 | History 范围配置 `otter.git.config.history.all`（布尔，默认 false）与 `otter.git.set_history_all(all)`：true 时首页与翻页的 `git log` 都在 `"log"` 后插入 `HEAD --branches --remotes --tags`（当前 HEAD + 本地/远程分支与 tag；不含 reflog、stash、notes、replace、bisect WIP），不加 `--graph`/`--decorate`/`--topo-order`；false 维持 HEAD 祖先。行 id/subject 原样，所以跨分支行直接可做 EXT7 的 cherry-pick。 |
 | EXT11 | rebase onto 选中分支：Branches 右键 `Rebase onto…` 或 `<leader>g o` 把当前分支重放到选中行上（确认卡；脏树透传 git 原文；冲突留 rebase 进行中，收口走终端 `--continue` 或 `Abort rebase`）；`git_rebase_abort` / `<leader>g O` 取消进行中的 rebase。 |
 | EXT12 | `commit.template` 的提示初始文本访问器 `App::prompt_text()`，用例 `git commit: the configured template seeds the message prompt` 钉住种子与取消后暂存不变。 |
+| EXT13 | 评审修复：staged rename 的 Unstage/Discard 同时处理 `orig_path`（卡片动作内用 `otter.file.exists` 复检重建的旧路径，拒绝覆盖；C 行只 reset 目标；RD 不声称留盘）；stash pop/apply 统一 `has_conflict`，apply 补冲突分支与新 op `stash_apply`，普通失败也 refresh。 |
+| EXT14 | 评审修复：`worktree_add` 支持 existing/new/detached 三模式（`rev-parse` 探测 + "a branch named" 竞态单次回退）；`worktree_remove` 支持 force，dirty/unpushed 首拒后弹二次确认卡，locked/prunable 不弹。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -865,3 +867,19 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - `diff.colors` 调色板配置。
 - `timeouts{}` 配置（超时为内核常量）。
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
+- K7：Fetch / Pull / Push（网络 lane 只服务自定义 shell 命令），以及分支的
+  切换 / 创建 / 删除 / 重命名动作。
+- L5：worktree 操作入 undo 栈（`add` 的逆是 `remove`）；栈目前只记
+  commit / checkout / merge / rebase / revert / cherry-pick。
+- K5：未保存 buffer 的 no-index diff（内核 `request_diff_no_index` 已备，缺
+  buffer 快照接线）；逐行 stage 的 diff 选行 UI（内核 patch builder 与
+  `request_apply_patch` 已备，V3 明确不做 diff 内 stage）。
+- L2/K10：`GIT_EDITOR` 编辑器提交流（`request_editor` 已备；`git_commit` 仍是
+  prompt + `-m`，`--continue` 类操作需终端收尾）。
+- K3：Branch / Remote / Stash / Tag / Worktree 列表的 TTL 缓存（30/10/5s）；
+  现按事件/安装序列重取，只有 in-flight 去重。
+- V2：Branches 单击查看最新提交；右键 "Open in New Window"；History 右键
+  "Checkout"。
+- L1：`:git <subcommand>` 命令族（现只有一个汇总命令）。
+- K8：dirty 检测之外的 unpushed 判定只在分支有 upstream 且非 detached 时生效；
+  无 upstream 分支的独有提交不会触发二次确认（文档声明，移除仍按 git 语义）。

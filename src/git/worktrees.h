@@ -1,6 +1,7 @@
 // Linked worktrees: the porcelain list parsed as a pure function plus the
 // path identity helpers the client uses to mark the current worktree.
-// std/filesystem only; no child process, no logging.
+// std::filesystem plus the Windows path helper (GetLongPathNameW in
+// worktrees.cpp); no child process, no logging.
 //
 // VERIFIED BYTE LAYOUT (git 2.56.1):
 //   git worktree list --porcelain -z

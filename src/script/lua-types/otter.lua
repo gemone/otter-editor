@@ -1094,8 +1094,10 @@ function otter.git.set_untracked_mode(mode) end
 --   },
 --   branches = { { label = "Checkout", command = "git_checkout_branch" } },
 --   history = {
---     { label = "Open commit", command = "git_panel_open" },
---     { label = "Copy hash",   command = "git_copy_hash" },
+--     { label = "Open commit",   command = "git_panel_open" },
+--     { label = "Copy hash",     command = "git_copy_hash" },
+--     { label = "Revert commit", command = "git_revert_commit" },
+--     { label = "Abort revert",  command = "git_revert_abort" },
 --   },
 -- }
 otter.git.menu = {}
@@ -1215,13 +1217,14 @@ otter.git.panel = {}
 -- Git hooks (emitted by the built-in plugin on the main thread): on_git_repo
 -- and on_git_status carry the repository-root/snapshot lifecycle.
 -- on_git_operation fires after an Otter-initiated write succeeds with
--- {op = "stage"|"unstage"|"commit"|"checkout"|"merge"|"stash_pop"|
+-- {op = "stage"|"unstage"|"commit"|"checkout"|"merge"|"revert"|"stash_pop"|
 -- "stash_apply"|"stash_drop"|"worktree_add"|"worktree_prune"|
 -- "worktree_remove"|"worktree_lock"|
 -- "worktree_unlock"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
 -- "undo"|"redo", target = string} ("" when the operation has no single
--- target). on_git_conflict fires when a smart merge or a stash pop leaves
--- conflicts with {op = "merge"|"stash_pop", target = string, out = string}
+-- target). on_git_conflict fires when a smart merge, a single-commit revert
+-- or a stash pop leaves conflicts with
+-- {op = "merge"|"revert"|"stash_pop", target = string, out = string}
 -- (the command output that named the conflict).
 
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay

@@ -39,10 +39,12 @@ struct Branch_status {
   int ahead = 0;
   int behind = 0;
   // Not derivable from porcelain v2 headers: the state probe (G-K6) fills
-  // these from the git dir (MERGE_HEAD, rebase-merge/, CHERRY_PICK_HEAD).
+  // these from the git dir (MERGE_HEAD, rebase-merge/, CHERRY_PICK_HEAD,
+  // REVERT_HEAD).
   bool merging = false;
   bool rebasing = false;
   bool cherry_picking = false;
+  bool reverting = false;
 };
 
 struct Repo_status {
@@ -62,7 +64,8 @@ inline bool operator==(const Branch_status &a, const Branch_status &b) {
   return a.head == b.head && a.detached == b.detached && a.oid == b.oid &&
          a.upstream == b.upstream && a.ahead == b.ahead &&
          a.behind == b.behind && a.merging == b.merging &&
-         a.rebasing == b.rebasing && a.cherry_picking == b.cherry_picking;
+         a.rebasing == b.rebasing && a.cherry_picking == b.cherry_picking &&
+         a.reverting == b.reverting;
 }
 inline bool operator==(const Repo_status &a, const Repo_status &b) {
   return a.branch == b.branch && a.files == b.files;

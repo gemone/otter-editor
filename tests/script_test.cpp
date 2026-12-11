@@ -4907,7 +4907,7 @@ TEST_CASE("git seam: status returns the documented snapshot") {
     CHECK_FALSE(branch["merging"].get<bool>());
     CHECK_FALSE(branch["rebasing"].get<bool>());
     CHECK_FALSE(branch["cherry_picking"].get<bool>());
-    // No model field / REVERT_HEAD wiring yet: the key stays truthful (D8).
+    // A clean checkout has no revert in progress (EXT6 wires REVERT_HEAD).
     CHECK_FALSE(branch["reverting"].get<bool>());
 
     const sol::table files = snapshot["files"];
@@ -6840,7 +6840,8 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
   CHECK(names("remotes") ==
         std::vector<std::string>{"git_remote_add", "git_remote_remove"});
   CHECK(names("history") ==
-        std::vector<std::string>{"git_panel_open", "git_copy_hash"});
+        std::vector<std::string>{"git_panel_open", "git_copy_hash",
+                                 "git_revert_commit", "git_revert_abort"});
   CHECK(names("stash") ==
         std::vector<std::string>{"git_panel_open", "git_stash_pop",
                                  "git_stash_apply", "git_stash_drop"});
@@ -9791,4 +9792,330 @@ TEST_CASE("git bindings: repo_root answers the bound root or an empty "
     view.safe_script("ROOT_NONE = otter.git.repo_root()");
     CHECK(view["ROOT_NONE"].get<std::string>().empty());
   }
+}
+
+// ---------------------------------------------------------------------------
+// G18-EXT6: single-commit revert from the History tab
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git revert: a History row adds a revert commit") {
+  const auto root = make_git_repo("otter_ext6_revert_clean");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  commit_all(root, "first");
+  const std::string first_oid = git_head_oid(root);
+  // A later commit on another file: reverting `first` stays a clean patch.
+  git_write(root / "other.txt", "other\n");
+  commit_all(root, "second");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == first_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  execute_command(fx.app, "git_revert_commit");
+  pump_service_until(fx.app,
+                     [&] { return try_head_oid(root) != before_oid; });
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "revert"; });
+  settle(fx.app, std::chrono::milliseconds(150));
+
+  // A new commit on top of the old head, not a rewrite.
+  CHECK(git_head_oid(root) != before_oid);
+  CHECK(git_text(root, {"log", "-1", "--format=%s"}).rfind("Revert", 0) == 0);
+  CHECK(read_bytes(root / "a.txt") == "one\n");
+  CHECK(view["TARGET"].get<std::string>() == first_oid.substr(0, 7));
+  CHECK(any_notice_contains(fx.app, "Reverted "));
+}
+
+TEST_CASE("git revert: undo returns the pre-revert head with staged changes") {
+  const auto root = make_git_repo("otter_ext6_revert_undo");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  commit_all(root, "first");
+  const std::string first_oid = git_head_oid(root);
+  git_write(root / "other.txt", "other\n");
+  commit_all(root, "second");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == first_oid);
+  REQUIRE(panel->select_row(1));
+
+  execute_command(fx.app, "git_revert_commit");
+  pump_service_until(fx.app,
+                     [&] { return try_head_oid(root) != before_oid; });
+  REQUIRE(git_head_oid(root) != before_oid);
+
+  // with_undo records the move only after the revert callback captures the
+  // "after" state (two more async git jobs), so a fixed settle can race it.
+  // Retry the undo until the record lands: an empty stack and an in-flight
+  // undo both only warn, so the early attempts are harmless.
+  for (int attempt = 0;
+       attempt < 60 && try_head_oid(root) != before_oid; ++attempt) {
+    execute_command(fx.app, "git_undo");
+    pump_for(fx.app, std::chrono::milliseconds(30));
+  }
+  REQUIRE(git_head_oid(root) == before_oid);
+  // Soft reset: the revert commit's bytes stay staged, worktree untouched.
+  CHECK(git_text(root, {"diff", "--cached", "--name-only"}) == "a.txt");
+  CHECK(read_bytes(root / "a.txt") == "one\n");
+}
+
+TEST_CASE("git revert: a conflict keeps HEAD and emits on_git_conflict") {
+  const auto root = make_git_repo("otter_ext6_revert_conflict");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one\nA\n");
+  commit_all(root, "edit A");
+  const std::string a_oid = git_head_oid(root);
+  // A later commit rewrites the same line: the inverse of `edit A` conflicts.
+  git_write(root / "a.txt", "one\nB\n");
+  commit_all(root, "edit B");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == a_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    COP, CTARGET, COUT = "", "", ""
+    OPS = 0
+    otter.hook.add("on_git_conflict", function(v)
+      COP = v.op or ""
+      CTARGET = v.target or ""
+      COUT = v.out or ""
+    end)
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_revert_commit");
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "Revert conflicts"); });
+
+  // The revert did not move HEAD and reported the conflict through the hook.
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK(view["COP"].get<std::string>() == "revert");
+  // Both revert hooks name the same 7-char target.
+  CHECK(view["CTARGET"].get<std::string>() == a_oid.substr(0, 7));
+  CHECK(view["COUT"].get<std::string>().find("CONFLICT") != std::string::npos);
+  CHECK(view["OPS"].get<long long>() == 0);
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+
+  // The conflict event opened the first (only) conflicted file: a.txt.
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+
+  // A conflict leaves no undo record: HEAD never moved.
+  REQUIRE(wait_nothing_to_undo(fx.app));
+  CHECK(try_head_oid(root) == before_oid);
+}
+
+TEST_CASE("git revert: abort clears REVERT_HEAD and the unmerged rows") {
+  const auto root = make_git_repo("otter_ext6_revert_abort");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one\nA\n");
+  commit_all(root, "edit A");
+  const std::string a_oid = git_head_oid(root);
+  // A later commit rewrites the same line: the inverse of `edit A` conflicts.
+  git_write(root / "a.txt", "one\nB\n");
+  commit_all(root, "edit B");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == a_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_revert_commit");
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "Revert conflicts"); });
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+
+  // The conflict left a revert in progress; otter.git.status() reads
+  // REVERT_HEAD live, so the flag is true before the abort.
+  view.safe_script("REVERTING = otter.git.status().branch.reverting");
+  CHECK(view["REVERTING"].get<bool>());
+  const std::filesystem::path revert_head = root / ".git" / "REVERT_HEAD";
+  CHECK(std::filesystem::exists(revert_head));
+  REQUIRE(wait_nothing_to_undo(fx.app));
+
+  execute_command(fx.app, "git_revert_abort");
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "Revert aborted"); });
+  // Wait for the refresh to install a snapshot (status() would be nil while
+  // the cache is empty) that no longer carries unmerged rows.
+  pump_service_until(fx.app, [&] {
+    view.safe_script("ABORT_STATUS = otter.git.status()");
+    return lua_type(view, "ABORT_STATUS") == sol::type::table &&
+           !unmerged_present(fx.app);
+  });
+
+  // Abort restored the pre-revert state without recording an undo or
+  // emitting an operation hook.
+  CHECK_FALSE(std::filesystem::exists(revert_head));
+  view.safe_script("REVERTING = ABORT_STATUS.branch.reverting");
+  CHECK_FALSE(view["REVERTING"].get<bool>());
+  CHECK(view["OPS"].get<long long>() == 0);
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK_FALSE(unmerged_present(fx.app));
+}
+
+TEST_CASE("git revert: staged changes make git refuse without writing") {
+  const auto root = make_git_repo("otter_ext6_revert_staged");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  commit_all(root, "first");
+  const std::string first_oid = git_head_oid(root);
+  git_write(root / "other.txt", "other\n");
+  commit_all(root, "second");
+  const std::string before_oid = git_head_oid(root);
+  // A staged change blocks the revert: git exits 128 and leaves HEAD alone.
+  git_write(root / "staged.txt", "staged\n");
+  REQUIRE(otter::git::run(root, {"add", "--", "staged.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == first_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_revert_commit");
+  pump_service_until(fx.app, [&] {
+    return any_notice_contains(fx.app, "local changes would be overwritten");
+  });
+  // Not the conflict path: HEAD stays, no hook, the notice is git's text.
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK(view["OPS"].get<long long>() == 0);
+}
+
+TEST_CASE("git revert: a merge commit is refused without -m") {
+  const auto root = make_git_repo("otter_ext6_revert_merge");
+  force_branch_main(root);
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "f.txt", "feature\n");
+  commit_all(root, "feature");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A non-fast-forward merge creates the merge commit we try to revert.
+  REQUIRE(otter::git::run(root,
+                          {"merge", "-q", "--no-ff", "feature", "-m",
+                           "merge feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::string merge_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[0].id == merge_oid);
+  REQUIRE(panel->select_row(0)); // the merge commit sits at HEAD
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_revert_commit");
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "no -m"); });
+  // git picks no side on its own: HEAD unchanged, no hook.
+  CHECK(try_head_oid(root) == merge_oid);
+  CHECK(view["OPS"].get<long long>() == 0);
+}
+
+TEST_CASE("git revert: a non-History selection refuses without writing") {
+  const auto root = make_git_repo("otter_ext6_revert_selection");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one changed\n");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  // A Status group header and the one modified file.
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  REQUIRE(panel->rows()[1].path == "a.txt");
+  REQUIRE(panel->select_row(1)); // a Status row, not a commit
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_revert_commit");
+  pump_for(fx.app, std::chrono::milliseconds(150));
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK(view["OPS"].get<long long>() == 0);
+  CHECK(any_notice_contains(fx.app, "Select a History row"));
 }

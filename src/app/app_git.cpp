@@ -522,6 +522,7 @@ void App::git_fill_operation_flags(git::Branch_status &branch) const {
   branch.merging = false;
   branch.rebasing = false;
   branch.cherry_picking = false;
+  branch.reverting = false;
   if (!git_client_ || !git_client_->repo())
     return;
   const std::filesystem::path &git_dir = git_client_->repo()->git_dir;
@@ -533,6 +534,8 @@ void App::git_fill_operation_flags(git::Branch_status &branch) const {
   ec.clear();
   branch.cherry_picking =
       std::filesystem::exists(git_dir / "CHERRY_PICK_HEAD", ec);
+  ec.clear();
+  branch.reverting = std::filesystem::exists(git_dir / "REVERT_HEAD", ec);
 }
 
 } // namespace otter::app

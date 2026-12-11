@@ -91,7 +91,8 @@ struct Branch_status {
   std::string oid;       // 完整 oid
   std::string upstream;
   int ahead = 0, behind = 0;
-  bool merging = false, rebasing = false, cherry_picking = false;
+  bool merging = false, rebasing = false, cherry_picking = false,
+       reverting = false;
 };
 struct Repo_status { Branch_status branch; std::vector<File_status> files; };
 ```
@@ -344,7 +345,7 @@ otter.git.status() -> table            otter.git.refresh_status()
 otter.git.diff(range, path)            otter.git.log(limit, offset)
 otter.git.show(commit, path)           otter.git.stage(paths) / unstage(paths) / add(paths)   -- add = stage 别名
 otter.git.commit(message)              otter.git.merge(branch)
-otter.git.rebase(branch) / cherry_pick(commit) / revert(commit)
+otter.git.rebase(branch) / cherry_pick(commit)  -- revert 走插件命令 git_revert_commit
 otter.git.stash_push(message) / stash_pop() / stash_apply() / stash_drop()
 otter.git.branch_list() / branch_create() / branch_delete()
 otter.git.remote_list() / remote_add() / remote_remove()
@@ -394,7 +395,8 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 ```lua
 {
   branch = { head="main", detached=false, oid="…", upstream="origin/main",
-             ahead=2, behind=1, merging=false, rebasing=false, cherry_picking=false },
+             ahead=2, behind=1, merging=false, rebasing=false,
+             cherry_picking=false, reverting=false },
   files = {
     { path="src/a.cpp", index=" ", worktree="M", unmerged=false },
     { path="src/b.cpp", index="M", worktree=" ", unmerged=false },
@@ -591,6 +593,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | L6 | `otter.git.config` 配置表、`on_git_operation`/`on_git_conflict` 发射、`otter.git.set_status_ttl`、类型文档与本收尾节。 |
 | EXT1 | Tags 页（Branches 之后，共七标签：Status / Branches / Tags / Remotes / History / Stash / Worktrees）与 tag/remote 写动作：Tags 懒加载与既有失效矩阵刷新、`request_tag_delete` 内核写入、四个 typed 绑定、prompt（Create tag… / Add remote…）与确认卡（Delete tag / Remove remote）、`otter.git.menu.tags` / `menu.remotes`、`on_git_operation` 发射。 |
 | EXT4 | 面板配置 `otter.git.panel`：`position`（left/right/bottom 的停靠重建）、`tab_order`（契约名排序，活动标签按 kind 保持）、`collapse_on_conflict`（unmerged 边沿压缩到 `kMinRatio` / 恢复原比例，拖拽让路）。 |
+| EXT6 | 单提交 revert：History 右键 `Revert commit` 或 `<leader>g v` 跑 `git_revert_commit`（`git revert --no-edit <oid>`，ADD 历史不重写，无确认卡）；成功发 `on_git_operation {op="revert", target=7 位短 oid}` 并记 undo；冲突留 `REVERT_HEAD`、不记 undo，发 `on_git_conflict {op="revert", target=短 oid, out=原文}` 并按 16.2 自动打开首个冲突文件；`git_revert_abort`（History → Abort revert）跑 `git revert --abort`，不记 undo、不发 operation 钩子。`Branch_status.reverting` 由 `REVERT_HEAD` 填充。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -662,11 +665,24 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - 钩子：`on_git_repo` / `on_git_status`（C++ 发射）；`on_git_operation`
   `{op, target}` 与 `on_git_conflict` `{op, target, out}`（内建插件经
   `otter.hook.emit` 发射，替换插件即失去这两个钩子）。`op` 取值：
-  `stage`/`unstage`/`commit`/`checkout`/`merge`/`stash_pop`/`stash_apply`/
-  `stash_drop`/`worktree_add`/`worktree_prune`/`worktree_remove`/
-  `worktree_lock`/`worktree_unlock`/`undo`/`redo`/
+  `stage`/`unstage`/`commit`/`checkout`/`merge`/`revert`/`stash_pop`/
+  `stash_apply`/`stash_drop`/`worktree_add`/`worktree_prune`/
+  `worktree_remove`/`worktree_lock`/`worktree_unlock`/`undo`/`redo`/
   `tag_create`/`tag_delete`/`remote_add`/`remote_remove`；
-  冲突钩子的 `op` 只有 `merge`/`stash_pop`，`out` 是点名冲突的命令输出。
+  冲突钩子的 `op` 为 `merge`/`revert`/`stash_pop`，`out` 是点名冲突的命令输出。
+  revert 的成功 `on_git_operation` 与冲突 `on_git_conflict` 的 `target` 统一为
+  7 位短 oid（与成功侧一致），`out` 仍是冲突输出原文。
+- 单提交 revert（EXT6）：History 右键 `Revert commit` 或 `<leader>g v` 跑
+  `git_revert_commit`（`git revert --no-edit <oid>`；revert ADD 历史不重写，
+  所以没有确认卡）。成功发 `on_git_operation {op="revert", target=短 oid}`
+  并记一条 undo；冲突（code 1 且输出点名 CONFLICT）时 HEAD 不动、不记 undo，
+  发 `on_git_conflict {op="revert", target=短 oid, out=原文}`，随后按本节自动
+  打开首个冲突文件。冲突提示引导用户从 Status 页解决后用 History → Abort
+  revert，或直接 Commit 收尾。`git_revert_abort` 跑 `git revert --abort`：
+  只读实例拒绝、成功刷新状态并提示 `Revert aborted`、不记 undo、不发
+  operation 钩子；没有进行中的 revert 时 git 报 128，通知为原文。staged 改动
+  与 merge commit 都由 git 原文拒绝（后者含 `no -m`）。不提供 `--continue`：
+  它会打开编辑器并可能丢掉原提交信息，用 Status 页的 Commit 收尾即可。
 - 冲突后自动打开（G18-EXT2）：`on_git_conflict` 发射时只置一次性闩锁（钩子内的
   `refresh_status()` 是异步的，此刻还读不到冲突行）；随后 `on_git_status` 装上快照
   时，若闩锁仍在，就扫快照的 unmerged 行并打开**第一个可打开的**冲突文件
@@ -689,7 +705,7 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 
 ### 16.3 明确延后（不实现）
 
-- rebase / cherry-pick / revert；worktree move/repair（add/prune/remove/
+- rebase / cherry-pick；worktree move/repair（add/prune/remove/
   lock/unlock 与切换已落地）。
 - 面板配置的其余设计愿望项：`default_tab` / `tabs.enabled`（`otter.git.panel`
   只落地 EXT4 的 position / tab_order / collapse_on_conflict）。

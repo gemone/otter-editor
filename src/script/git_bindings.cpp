@@ -168,8 +168,7 @@ sol::table git_status_table(sol::state_view lua,
   branch["merging"] = status.branch.merging;
   branch["rebasing"] = status.branch.rebasing;
   branch["cherry_picking"] = status.branch.cherry_picking;
-  // No model field / REVERT_HEAD wiring yet (D8): the key stays truthful.
-  branch["reverting"] = false;
+  branch["reverting"] = status.branch.reverting;
   out["branch"] = branch;
 
   sol::table files = lua.create_table();

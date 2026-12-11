@@ -1955,6 +1955,89 @@ otter.command.register("git_copy_hash", {
   end,
 })
 
+-- One commit reverted into a new commit on top of HEAD. The History row names
+-- the commit; a revert ADDS history instead of rewriting it, so there is no
+-- confirmation card. A conflicted revert leaves HEAD where it was (no undo
+-- record) and resolution happens from the Status tab; `git revert --abort` is
+-- the documented escape. A merge commit has no default parent, so v1 lets git
+-- report its own refusal rather than picking a side.
+otter.command.register("git_revert_commit", {
+  description = "Git: revert the selected commit",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = otter.git.panel_selection()
+    -- Lua patterns have no {4,64} quantifier: spell the length bound out.
+    if row == nil or row.tab ~= "history" or type(row.oid) ~= "string"
+       or #row.oid < 4 or #row.oid > 64
+       or string.match(row.oid, "^%x+$") == nil then
+      post("warn", "Select a History row")
+      return
+    end
+    local oid = row.oid
+    local short = short_oid(oid)
+    with_undo("revert", "revert " .. short, function(done)
+      local id = otter.git.run_async({ "revert", "--no-edit", oid },
+        function(result)
+          if result.cancelled then
+            done(false)
+            return
+          end
+          if result.code == 0 then
+            otter.git.refresh_status()
+            emit_operation("revert", short)
+            post("info", "Reverted " .. short)
+            done(true)
+          elseif result.code == 1 and has_conflict(result) then
+            -- HEAD did not move: the record would name an unchanged state.
+            -- Both revert hooks name the same 7-char target; `out` keeps the
+            -- raw conflict output.
+            otter.git.refresh_status()
+            emit_conflict("revert", short, conflict_output(result))
+            post("warn", "Revert conflicts — resolve from the Status tab, "
+                         .. "then use History → Abort revert (or commit to finish)")
+            done(false)
+          else
+            post("error", failure_text(result, "git revert failed"))
+            done(false)
+          end
+        end)
+      if id == 0 then
+        post("warn", "Git is unavailable")
+        done(false)
+      end
+    end)
+  end,
+})
+
+-- Cancels an in-progress revert: `git revert --abort` restores HEAD, the
+-- index and the worktree to the pre-revert state, so it records no undo and
+-- emits no operation hook. A successful abort exits 0; with no revert in
+-- progress git exits 128 and the notice carries the original message.
+-- Resolving from the Status tab and committing is the other exit (a
+-- `--continue` would open an editor and could drop the message).
+otter.command.register("git_revert_abort", {
+  description = "Git: abort an in-progress revert",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local id = otter.git.run_async({ "revert", "--abort" }, function(result)
+      if result.cancelled then
+        return
+      end
+      if result.code == 0 then
+        otter.git.refresh_status()
+        post("info", "Revert aborted")
+        return
+      end
+      post("error", failure_text(result, "git revert --abort failed"))
+    end)
+    if id == 0 then
+      post("warn", "Git is unavailable")
+    end
+  end,
+})
+
 -- otter.git.menu names an already-registered command per row; the App
 -- resolves the names at open time and skips unknown ones. Only absent tabs
 -- are filled, so a user table assigned before this plugin runs replaces a
@@ -1989,8 +2072,10 @@ if menu ~= nil then
   end
   if menu.history == nil then
     menu.history = {
-      { label = "Open commit", command = "git_panel_open" },
-      { label = "Copy hash",   command = "git_copy_hash" },
+      { label = "Open commit",   command = "git_panel_open" },
+      { label = "Copy hash",     command = "git_copy_hash" },
+      { label = "Revert commit", command = "git_revert_commit" },
+      { label = "Abort revert",  command = "git_revert_abort" },
     }
   end
   if menu.stash == nil then
@@ -2035,5 +2120,6 @@ otter.keymap.bind({
     P = "git_worktree_prune",
     u = "git_undo",
     U = "git_redo",
+    v = "git_revert_commit",
   },
 })

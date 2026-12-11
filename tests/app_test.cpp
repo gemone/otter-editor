@@ -13518,7 +13518,8 @@ TEST_CASE("git menu: every tab builds its own card") {
   app.pump_frame_for_test();
   REQUIRE(app.popup_count() == 0);
 
-  // History: Open commit / Copy hash, titled by the short oid.
+  // History: Open commit / Copy hash / Revert commit / Abort revert, titled
+  // by the short oid.
   git_panel_go_to(app, "History");
   pump_service_until(app, [&] { return !view->rows().empty(); });
   REQUIRE(view->active_tab_name() == "history");
@@ -13526,7 +13527,7 @@ TEST_CASE("git menu: every tab builds its own card") {
   REQUIRE_FALSE(short_oid.empty());
   right_press_git_row(app, *view, 0);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 2);
+  CHECK(app.popup_action_count() == 4);
   CHECK(app.popup_front_title() == short_oid);
   otter::sdl::push_key(otter::sdl::Key::escape);
   app.pump_frame_for_test();

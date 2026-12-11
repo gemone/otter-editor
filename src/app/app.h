@@ -1350,6 +1350,13 @@ public:
   std::string prompt_title() const {
     return prompt_ ? prompt_->title : std::string();
   }
+  // The open prompt's current line, empty when no prompt is up. The commit
+  // flow seeds it from otter.git.config.commit.template, and this reader is
+  // the only inspector for that wiring (title alone cannot tell a template
+  // from an empty draft).
+  std::string prompt_text() const {
+    return prompt_ ? prompt_->line.buffer : std::string();
+  }
   // Debug (OTTER_DEBUG_MEM): RSS + allocator + rope/journal/register shapes.
   void debug_memory_dump(const char *when) const;
   // Hand freed pages back after a bulk phase (pasting / undo replay / save):

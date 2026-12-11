@@ -11619,3 +11619,33 @@ TEST_CASE("git merge: abort after editing an auto-merged file passes the "
   CHECK(try_head_oid(root) == before_oid);
   REQUIRE(wait_nothing_to_undo(fx.app));
 }
+
+TEST_CASE("git commit: the configured template seeds the message prompt") {
+  const auto root = make_git_repo("otter_commit_template");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(
+      "otter.git.config.commit = { template = 'Subject: ' }");
+
+  execute_command(fx.app, "git_commit");
+  CHECK(fx.app.states().active_name() == "prompt");
+  CHECK(fx.app.prompt_title() == "Commit message");
+  CHECK(fx.app.prompt_text() == "Subject: ");
+
+  // Cancelling leaves the staged change alone. The command layer drives the
+  // prompt here: Smart_app has no window, so the SDL key path (and
+  // pump_frame_for_test) would dereference a null window.
+  view.safe_script("assert(otter.command.execute('prompt_cancel') == true)");
+  CHECK(fx.app.states().active_name() != "prompt");
+  const auto cached = otter::git::run(root, {"diff", "--cached", "--name-only"},
+                                      otter::git::k_status_timeout);
+  REQUIRE(cached.ok());
+  CHECK(cached.out == "a.txt\n");
+}

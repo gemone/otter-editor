@@ -599,6 +599,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT7 | 单提交 cherry-pick：History 右键 `Cherry-pick commit` 或 `<leader>g p` 跑 `git_cherry_pick_commit`（`git cherry-pick <oid>`，复用原提交信息，ADD 历史不重写，无确认卡）；成功发 `on_git_operation {op="cherry_pick", target=7 位短 oid}` 并记 undo；冲突留 `CHERRY_PICK_HEAD`、不记 undo，发 `on_git_conflict {op="cherry_pick", target=短 oid, out=原文}` 并按 16.2 自动打开首个冲突文件；`git_cherry_pick_abort`（History → Abort cherry-pick）跑 `git cherry-pick --abort`，不记 undo、不发 operation 钩子。`Branch_status.cherry_picking` 由 `CHERRY_PICK_HEAD` 填充。配合 EXT8 的 `history.all`，History 可直接选取其它 ref 的提交做跨分支 pick。 |
 | EXT8 | History 范围配置 `otter.git.config.history.all`（布尔，默认 false）与 `otter.git.set_history_all(all)`：true 时首页与翻页的 `git log` 都在 `"log"` 后插入 `HEAD --branches --remotes --tags`（当前 HEAD + 本地/远程分支与 tag；不含 reflog、stash、notes、replace、bisect WIP），不加 `--graph`/`--decorate`/`--topo-order`；false 维持 HEAD 祖先。行 id/subject 原样，所以跨分支行直接可做 EXT7 的 cherry-pick。 |
 | EXT11 | rebase onto 选中分支：Branches 右键 `Rebase onto…` 或 `<leader>g o` 把当前分支重放到选中行上（确认卡；脏树透传 git 原文；冲突留 rebase 进行中，收口走终端 `--continue` 或 `Abort rebase`）；`git_rebase_abort` / `<leader>g O` 取消进行中的 rebase。 |
+| EXT12 | `commit.template` 的提示初始文本访问器 `App::prompt_text()`，用例 `git commit: the configured template seeds the message prompt` 钉住种子与取消后暂存不变。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -837,6 +838,3 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - `diff.colors` 调色板配置。
 - `timeouts{}` 配置（超时为内核常量）。
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
-- `commit.template` 没有提示初始文本的 App 访问器（只有 `prompt_title()`），
-  该接线没有自动化用例（仅由实现检查保证）；配置本身已生效（`git_commit`
-  的 `{initial=...}`）。

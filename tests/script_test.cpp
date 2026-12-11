@@ -6841,7 +6841,9 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
         std::vector<std::string>{"git_remote_add", "git_remote_remove"});
   CHECK(names("history") ==
         std::vector<std::string>{"git_panel_open", "git_copy_hash",
-                                 "git_revert_commit", "git_revert_abort"});
+                                 "git_revert_commit", "git_revert_abort",
+                                 "git_cherry_pick_commit",
+                                 "git_cherry_pick_abort"});
   CHECK(names("stash") ==
         std::vector<std::string>{"git_panel_open", "git_stash_pop",
                                  "git_stash_apply", "git_stash_drop"});
@@ -7570,6 +7572,7 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
 
   const std::string tags_before = git_text(root, {"tag", "--list"});
   const std::string remotes_before = git_text(root, {"remote"});
+  const std::string head_before = git_head_oid(root);
   REQUIRE(tags_before == "v1.0");
   REQUIRE(remotes_before == "origin");
 
@@ -7579,10 +7582,7 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
   // The first five refusals share one notification burst window. The sixth
   // (prune) needs a fresh one; roll the window with the public test seam
   // rather than sleeping so its refusal is observed on its own.
-  const char *const names[] = {"git_tag_create", "git_tag_delete",
-                               "git_remote_add", "git_remote_remove",
-                               "git_worktree_add"};
-  for (const char *name : names) {
+  const auto refused = [&](const char *name) {
     const auto &before = app.notifications().history();
     const std::uint64_t before_id = before.empty() ? 0 : before.front().id;
     const std::size_t before_count = before.empty() ? 0 : before.front().count;
@@ -7595,22 +7595,33 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
     const bool refreshed = history.front().id != before_id ||
                            history.front().count > before_count;
     CHECK(refreshed);
-  }
+  };
+  const char *const names[] = {"git_tag_create", "git_tag_delete",
+                               "git_remote_add", "git_remote_remove",
+                               "git_worktree_add"};
+  for (const char *name : names)
+    refused(name);
 
   // Prune is the sixth refusal. After the window rolls its post is no longer
   // collapsed, so the notice text stays deterministic.
   app.notifications().tick(otter::app::Notifications::Clock::now() +
                                std::chrono::seconds(2),
                            false);
-  execute_command(app, "git_worktree_prune");
-  CHECK(app.popup_count() == 0);
-  CHECK(app.states().active_name() != "prompt");
-  const auto &prune_history = app.notifications().history();
-  REQUIRE(!prune_history.empty());
-  CHECK(prune_history.front().text == "Read-only instance");
+  refused("git_worktree_prune");
+
+  // The History write commands (EXT6/EXT7 and their aborts) refuse the same
+  // way. The rolled window above still has budget for four posts.
+  const char *const history_writes[] = {"git_revert_commit", "git_revert_abort",
+                                        "git_cherry_pick_commit",
+                                        "git_cherry_pick_abort"};
+  for (const char *name : history_writes)
+    refused(name);
 
   CHECK(git_text(root, {"tag", "--list"}) == tags_before);
   CHECK(git_text(root, {"remote"}) == remotes_before);
+  // No write reached git: HEAD and the worktree stay where they were.
+  CHECK(git_head_oid(root) == head_before);
+  CHECK(git_text(root, {"status", "--porcelain"}).empty());
 }
 
 TEST_CASE("git actions: a rejected tag create reports the failure and emits "
@@ -10114,6 +10125,415 @@ TEST_CASE("git revert: a non-History selection refuses without writing") {
   )lua");
 
   execute_command(fx.app, "git_revert_commit");
+  pump_for(fx.app, std::chrono::milliseconds(150));
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK(view["OPS"].get<long long>() == 0);
+  CHECK(any_notice_contains(fx.app, "Select a History row"));
+}
+
+// ---------------------------------------------------------------------------
+// G18-EXT7: single-commit cherry-pick from the History tab
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git cherry-pick: a History row adds the picked commit") {
+  const auto root = make_git_repo("otter_ext7_pick_clean");
+  force_branch_main(root);
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "picked\n");
+  commit_all(root, "pick me");
+  const std::string first_oid = git_head_oid(root);
+  // A later commit resets the same line: re-applying `first` stays a clean
+  // patch (picking an ancestor verbatim would be an empty commit).
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "reset");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == first_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  execute_command(fx.app, "git_cherry_pick_commit");
+  pump_service_until(fx.app,
+                     [&] { return try_head_oid(root) != before_oid; });
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "cherry_pick"; });
+  settle(fx.app, std::chrono::milliseconds(150));
+
+  // A new commit on top of the old head, carrying the picked message.
+  CHECK(git_head_oid(root) != before_oid);
+  CHECK(git_text(root, {"rev-parse", "HEAD^"}) == before_oid);
+  CHECK(git_text(root, {"log", "-1", "--format=%s"}) == "pick me");
+  CHECK(read_bytes(root / "a.txt") == "picked\n");
+  CHECK(view["TARGET"].get<std::string>() == first_oid.substr(0, 7));
+  CHECK(any_notice_contains(fx.app, "Cherry-picked "));
+}
+
+TEST_CASE("git cherry-pick: undo returns the pre-pick head with staged changes") {
+  const auto root = make_git_repo("otter_ext7_pick_undo");
+  force_branch_main(root);
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "picked\n");
+  commit_all(root, "pick me");
+  const std::string first_oid = git_head_oid(root);
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "reset");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == first_oid);
+  REQUIRE(panel->select_row(1));
+
+  execute_command(fx.app, "git_cherry_pick_commit");
+  pump_service_until(fx.app,
+                     [&] { return try_head_oid(root) != before_oid; });
+  REQUIRE(git_head_oid(root) != before_oid);
+
+  // The undo record lands only after the pick callback captures the "after"
+  // state (two more async git jobs), so retry until the move reverses.
+  for (int attempt = 0;
+       attempt < 60 && try_head_oid(root) != before_oid; ++attempt) {
+    execute_command(fx.app, "git_undo");
+    pump_for(fx.app, std::chrono::milliseconds(30));
+  }
+  REQUIRE(git_head_oid(root) == before_oid);
+  // Soft reset: the picked bytes stay staged, worktree untouched.
+  CHECK(git_text(root, {"diff", "--cached", "--name-only"}) == "a.txt");
+  CHECK(read_bytes(root / "a.txt") == "picked\n");
+}
+
+TEST_CASE("git cherry-pick: a conflict keeps HEAD and emits on_git_conflict") {
+  const auto root = make_git_repo("otter_ext7_pick_conflict");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one\nA\n");
+  commit_all(root, "edit A");
+  const std::string a_oid = git_head_oid(root);
+  // A later commit rewrites the same line: re-applying `edit A` conflicts.
+  git_write(root / "a.txt", "one\nB\n");
+  commit_all(root, "edit B");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == a_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    COP, CTARGET, COUT = "", "", ""
+    OPS = 0
+    otter.hook.add("on_git_conflict", function(v)
+      COP = v.op or ""
+      CTARGET = v.target or ""
+      COUT = v.out or ""
+    end)
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_cherry_pick_commit");
+  pump_service_until(
+      fx.app, [&] { return any_notice_contains(fx.app, "Cherry-pick conflicts"); });
+
+  // The pick did not move HEAD and reported the conflict through the hook.
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK(view["COP"].get<std::string>() == "cherry_pick");
+  // Both cherry-pick hooks name the same 7-char target.
+  CHECK(view["CTARGET"].get<std::string>() == a_oid.substr(0, 7));
+  CHECK(view["COUT"].get<std::string>().find("CONFLICT") != std::string::npos);
+  CHECK(view["OPS"].get<long long>() == 0);
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+
+  // The conflict event opened the first (only) conflicted file: a.txt.
+  pump_service_until(fx.app, [&] {
+    return active_tab_path(fx.app) == repo_path(fx.app, "a.txt");
+  });
+  CHECK(active_tab_path(fx.app) == repo_path(fx.app, "a.txt"));
+
+  // A conflict leaves no undo record: HEAD never moved.
+  REQUIRE(wait_nothing_to_undo(fx.app));
+  CHECK(try_head_oid(root) == before_oid);
+}
+
+TEST_CASE("git cherry-pick: abort clears CHERRY_PICK_HEAD and the unmerged rows") {
+  const auto root = make_git_repo("otter_ext7_pick_abort");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one\nA\n");
+  commit_all(root, "edit A");
+  const std::string a_oid = git_head_oid(root);
+  // A later commit rewrites the same line: re-applying `edit A` conflicts.
+  git_write(root / "a.txt", "one\nB\n");
+  commit_all(root, "edit B");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == a_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_cherry_pick_commit");
+  pump_service_until(
+      fx.app, [&] { return any_notice_contains(fx.app, "Cherry-pick conflicts"); });
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+
+  // The conflict left a cherry-pick in progress; otter.git.status() reads
+  // CHERRY_PICK_HEAD live, so the flag is true before the abort.
+  view.safe_script("CHERRYING = otter.git.status().branch.cherry_picking");
+  CHECK(view["CHERRYING"].get<bool>());
+  const std::filesystem::path cherry_pick_head = root / ".git" / "CHERRY_PICK_HEAD";
+  CHECK(std::filesystem::exists(cherry_pick_head));
+  REQUIRE(wait_nothing_to_undo(fx.app));
+
+  execute_command(fx.app, "git_cherry_pick_abort");
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "Cherry-pick aborted"); });
+  // Wait for the refresh to install a snapshot (status() would be nil while
+  // the cache is empty) that no longer carries unmerged rows.
+  pump_service_until(fx.app, [&] {
+    view.safe_script("ABORT_STATUS = otter.git.status()");
+    return lua_type(view, "ABORT_STATUS") == sol::type::table &&
+           !unmerged_present(fx.app);
+  });
+
+  // Abort restored the pre-pick state without recording an undo or emitting
+  // an operation hook.
+  CHECK_FALSE(std::filesystem::exists(cherry_pick_head));
+  view.safe_script("CHERRYING = ABORT_STATUS.branch.cherry_picking");
+  CHECK_FALSE(view["CHERRYING"].get<bool>());
+  CHECK(view["OPS"].get<long long>() == 0);
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK_FALSE(unmerged_present(fx.app));
+  // Abort restored the worktree and index too: nothing left over, bytes back.
+  CHECK(git_text(root, {"status", "--porcelain"}).empty());
+  CHECK(read_bytes(root / "a.txt") == "one\nB\n");
+}
+
+TEST_CASE("git cherry-pick: an empty patch warns and leaves a pick to abort") {
+  const auto root = make_git_repo("otter_ext7_pick_empty");
+  force_branch_main(root);
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "picked\n");
+  commit_all(root, "pick me");
+  const std::string first_oid = git_head_oid(root);
+  // A later commit resets the same line so the first pick applies cleanly.
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "reset");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == first_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_cherry_pick_commit");
+  pump_service_until(fx.app, [&] {
+    return try_head_oid(root) != before_oid &&
+           view["OPS"].get<long long>() == 1;
+  });
+  const std::string picked_oid = git_head_oid(root);
+  REQUIRE(picked_oid != before_oid);
+
+  // The refreshed History lists the new pick on top; picking it again applies
+  // a patch already in HEAD, so git leaves the pick empty.
+  pump_service_until(fx.app, [&] {
+    return panel->rows().size() == 4 && panel->rows()[0].id == picked_oid;
+  });
+  REQUIRE(panel->select_row(0));
+
+  execute_command(fx.app, "git_cherry_pick_commit");
+  pump_service_until(fx.app, [&] {
+    return any_notice_contains(fx.app, "Nothing to apply");
+  });
+
+  // Neither a success nor a conflict: no operation hook, HEAD unchanged, and
+  // git left CHERRY_PICK_HEAD behind for the abort to clear.
+  CHECK(view["OPS"].get<long long>() == 1);
+  CHECK(try_head_oid(root) == picked_oid);
+  CHECK(git_text(root, {"status", "--porcelain"}).empty());
+  pump_service_until(fx.app, [&] {
+    view.safe_script("PICKING = otter.git.status() ~= nil and "
+                     "otter.git.status().branch.cherry_picking");
+    return view["PICKING"].get<bool>();
+  });
+
+  execute_command(fx.app, "git_cherry_pick_abort");
+  pump_service_until(fx.app, [&] {
+    return any_notice_contains(fx.app, "Cherry-pick aborted");
+  });
+  pump_service_until(fx.app, [&] {
+    view.safe_script("PICKING = otter.git.status() ~= nil and "
+                     "otter.git.status().branch.cherry_picking");
+    return !view["PICKING"].get<bool>();
+  });
+
+  // Abort clears the pending pick and keeps the first pick's commit.
+  CHECK_FALSE(std::filesystem::exists(root / ".git" / "CHERRY_PICK_HEAD"));
+  CHECK(try_head_oid(root) == picked_oid);
+  CHECK(git_text(root, {"status", "--porcelain"}).empty());
+  CHECK(read_bytes(root / "a.txt") == "picked\n");
+}
+
+TEST_CASE("git cherry-pick: staged changes make git refuse without writing") {
+  const auto root = make_git_repo("otter_ext7_pick_staged");
+  force_branch_main(root);
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "picked\n");
+  commit_all(root, "pick me");
+  const std::string first_oid = git_head_oid(root);
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "reset");
+  const std::string before_oid = git_head_oid(root);
+  // A staged change blocks the pick: git exits 128 and leaves HEAD alone.
+  git_write(root / "staged.txt", "staged\n");
+  REQUIRE(otter::git::run(root, {"add", "--", "staged.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[1].id == first_oid);
+  REQUIRE(panel->select_row(1));
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_cherry_pick_commit");
+  pump_service_until(fx.app, [&] {
+    return any_notice_contains(fx.app, "local changes would be overwritten");
+  });
+  // Not the conflict path: HEAD stays, no hook, the notice is git's text.
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK(view["OPS"].get<long long>() == 0);
+  // A refusal records no undo: the stack stays empty.
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git cherry-pick: a merge commit is refused without -m") {
+  const auto root = make_git_repo("otter_ext7_pick_merge");
+  force_branch_main(root);
+  git_write(root / "a.txt", "base\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "f.txt", "feature\n");
+  commit_all(root, "feature");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A non-fast-forward merge creates the merge commit we try to pick.
+  REQUIRE(otter::git::run(root,
+                          {"merge", "-q", "--no-ff", "feature", "-m",
+                           "merge feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::string merge_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  REQUIRE(panel->rows()[0].id == merge_oid);
+  REQUIRE(panel->select_row(0)); // the merge commit sits at HEAD
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_cherry_pick_commit");
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "no -m"); });
+  // git picks no side on its own: HEAD unchanged, no hook.
+  CHECK(try_head_oid(root) == merge_oid);
+  CHECK(view["OPS"].get<long long>() == 0);
+  // A refusal records no undo: the stack stays empty.
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git cherry-pick: a non-History selection refuses without writing") {
+  const auto root = make_git_repo("otter_ext7_pick_selection");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one changed\n");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  // A Status group header and the one modified file.
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  REQUIRE(panel->rows()[1].path == "a.txt");
+  REQUIRE(panel->select_row(1)); // a Status row, not a commit
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_cherry_pick_commit");
   pump_for(fx.app, std::chrono::milliseconds(150));
   CHECK(try_head_oid(root) == before_oid);
   CHECK(view["OPS"].get<long long>() == 0);

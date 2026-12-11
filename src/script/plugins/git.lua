@@ -970,6 +970,18 @@ local function has_conflict(result)
   return false
 end
 
+-- A cherry-pick whose patch is already in HEAD stops after writing
+-- CHERRY_PICK_HEAD with nothing staged. git exits non-zero and names the empty
+-- patch on stderr ("The previous cherry-pick is now empty"); the wording is
+-- the same for a duplicate pick and for a patch already applied, so one
+-- needle covers both. The stream is not fixed across git builds, so scan both.
+local function is_empty_pick(result)
+  local out = result.out or ""
+  local err = result.err or ""
+  return string.find(out, "now empty", 1, true) ~= nil
+      or string.find(err, "now empty", 1, true) ~= nil
+end
+
 -- The output that named the conflict: the marker usually lands on stdout,
 -- but a git build may print it on stderr, so fall back to that stream.
 -- The stream that named the conflict, else the non-empty one.
@@ -2038,6 +2050,101 @@ otter.command.register("git_revert_abort", {
   end,
 })
 
+-- One commit cherry-picked into a new commit on top of HEAD. The History row
+-- names the commit; like revert, a cherry-pick ADDS history instead of
+-- rewriting it, so there is no confirmation card. A conflicted cherry-pick
+-- leaves HEAD where it was (no undo record) and resolution happens from the
+-- Status tab; `git cherry-pick --abort` is the documented escape. A merge
+-- commit has no default parent, so v1 lets git report its own refusal rather
+-- than picking a side.
+otter.command.register("git_cherry_pick_commit", {
+  description = "Git: cherry-pick the selected commit",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = otter.git.panel_selection()
+    -- Lua patterns have no {4,64} quantifier: spell the length bound out.
+    if row == nil or row.tab ~= "history" or type(row.oid) ~= "string"
+       or #row.oid < 4 or #row.oid > 64
+       or string.match(row.oid, "^%x+$") == nil then
+      post("warn", "Select a History row")
+      return
+    end
+    local oid = row.oid
+    local short = short_oid(oid)
+    with_undo("cherry_pick", "cherry-pick " .. short, function(done)
+      -- A cherry-pick reuses the original commit message: no editor bridge.
+      local id = otter.git.run_async({ "cherry-pick", oid },
+        function(result)
+          if result.cancelled then
+            done(false)
+            return
+          end
+          if result.code == 0 then
+            otter.git.refresh_status()
+            emit_operation("cherry_pick", short)
+            post("info", "Cherry-picked " .. short)
+            done(true)
+          elseif is_empty_pick(result) then
+            -- The patch is already in HEAD: git wrote CHERRY_PICK_HEAD but
+            -- committed nothing, so this is neither a success nor a conflict.
+            -- Surface the pending state (the Abort command clears it) without
+            -- an operation hook or an undo record.
+            otter.git.refresh_status()
+            post("warn", "Nothing to apply — this commit is already in HEAD "
+                         .. "(use History → Abort cherry-pick to clear it)")
+            done(false)
+          elseif result.code == 1 and has_conflict(result) then
+            -- HEAD did not move: the record would name an unchanged state.
+            -- Both cherry-pick hooks name the same 7-char target; `out` keeps
+            -- the raw conflict output.
+            otter.git.refresh_status()
+            emit_conflict("cherry_pick", short, conflict_output(result))
+            post("warn", "Cherry-pick conflicts — resolve from the Status tab, "
+                         .. "then use History → Abort cherry-pick (or commit to finish)")
+            done(false)
+          else
+            post("error", failure_text(result, "git cherry-pick failed"))
+            done(false)
+          end
+        end)
+      if id == 0 then
+        post("warn", "Git is unavailable")
+        done(false)
+      end
+    end)
+  end,
+})
+
+-- Cancels an in-progress cherry-pick: `git cherry-pick --abort` restores
+-- HEAD, the index and the worktree to the pre-cherry-pick state, so it
+-- records no undo and emits no operation hook. A successful abort exits 0;
+-- with no cherry-pick in progress git exits 128 and the notice carries the
+-- original message. Resolving from the Status tab and committing is the other
+-- exit (a `--continue` would open an editor and could drop the message).
+otter.command.register("git_cherry_pick_abort", {
+  description = "Git: abort an in-progress cherry-pick",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local id = otter.git.run_async({ "cherry-pick", "--abort" },
+      function(result)
+        if result.cancelled then
+          return
+        end
+        if result.code == 0 then
+          otter.git.refresh_status()
+          post("info", "Cherry-pick aborted")
+          return
+        end
+        post("error", failure_text(result, "git cherry-pick --abort failed"))
+      end)
+    if id == 0 then
+      post("warn", "Git is unavailable")
+    end
+  end,
+})
+
 -- otter.git.menu names an already-registered command per row; the App
 -- resolves the names at open time and skips unknown ones. Only absent tabs
 -- are filled, so a user table assigned before this plugin runs replaces a
@@ -2072,10 +2179,12 @@ if menu ~= nil then
   end
   if menu.history == nil then
     menu.history = {
-      { label = "Open commit",   command = "git_panel_open" },
-      { label = "Copy hash",     command = "git_copy_hash" },
-      { label = "Revert commit", command = "git_revert_commit" },
-      { label = "Abort revert",  command = "git_revert_abort" },
+      { label = "Open commit",        command = "git_panel_open" },
+      { label = "Copy hash",          command = "git_copy_hash" },
+      { label = "Revert commit",      command = "git_revert_commit" },
+      { label = "Abort revert",       command = "git_revert_abort" },
+      { label = "Cherry-pick commit", command = "git_cherry_pick_commit" },
+      { label = "Abort cherry-pick",  command = "git_cherry_pick_abort" },
     }
   end
   if menu.stash == nil then
@@ -2121,5 +2230,6 @@ otter.keymap.bind({
     u = "git_undo",
     U = "git_redo",
     v = "git_revert_commit",
+    p = "git_cherry_pick_commit",
   },
 })

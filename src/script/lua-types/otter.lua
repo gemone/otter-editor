@@ -939,14 +939,18 @@ function otter.git.stash_apply(index, cb) end
 ---@return integer
 function otter.git.stash_drop(index, cb) end
 
----Remove the linked worktree at `path` (never the main or current one; a
----dirty/unpushed/locked worktree is refused with git's message). cb receives
----the same result table as run_async; returns the job id or 0 (a relative or
----empty path, no session/repository).
+---Remove the linked worktree at `path` (never the main or current one). A
+---dirty or unpushed worktree is refused with "force required" unless `force`
+---is true (`nil` means false); locked and prunable ones are always refused. cb
+---receives the same result table as run_async; returns the job id or 0 (a
+---relative or empty path, a non-boolean/non-nil force, no
+---session/repository).
+---@overload fun(path:string, cb:function):integer
 ---@param path string
+---@param force boolean?
 ---@param cb function
 ---@return integer
-function otter.git.worktree_remove(path, cb) end
+function otter.git.worktree_remove(path, force, cb) end
 
 ---Lock the worktree at `path` (reversible). cb receives the same result
 ---table as run_async; returns the job id or 0.
@@ -990,16 +994,19 @@ function otter.git.worktree_repair(path, cb) end
 ---Create a linked worktree at `path`. A relative path resolves against the
 ---parent directory of the repository root; a path inside the repository is
 ---refused by the kernel's pre-flight, and a leading '~' is refused (never
----expanded). `branch` nil or empty creates a detached worktree at HEAD, a
----non-empty one creates that new branch at HEAD. cb receives the same result
+---expanded). `mode` is "new" (create `branch` at HEAD), "existing" (check
+---`branch` out) or "detached" (ignore `branch`); when omitted, an empty/nil
+---`branch` detaches and a non-empty one creates. cb receives the same result
 ---table as run_async; returns the job id or 0 (an empty/non-string path, a
----'~' path, no session/repository, or a non-string branch).
+---'~' path, a non-string branch, an unknown mode, no session/repository).
 ---@overload fun(path:string, cb:function):integer
+---@overload fun(path:string, branch:string?, cb:function):integer
 ---@param path string
 ---@param branch string?
+---@param mode string?
 ---@param cb function
 ---@return integer
-function otter.git.worktree_add(path, branch, cb) end
+function otter.git.worktree_add(path, branch, mode, cb) end
 
 ---Prune stale worktree administrative records: directories that are gone
 ---lose their records, checked-out directories are not touched. cb receives

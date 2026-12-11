@@ -579,7 +579,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | K5 | diff 四范围内核 + `PatchParser`（diff 视图见 V3）。 |
 | K6 | merge 数据、冲突检测与三方内容读取（Merge 视图见 V4）。 |
 | K7 | Branch/Remote/Stash/Tag 列表解析与 stash 写操作（Lua 动作见 V2b/V2c-2）。 |
-| K8 | `WorktreeManager` 列表/remove/lock/unlock；remove 永不 force。 |
+| K8 | `WorktreeManager` 列表/remove/lock/unlock；remove 默认不 force，dirty/unpushed 由插件二次确认后 force。 |
 | K9 | Lua 桥：`status`/`run_async`/`run_shell_async`/`cancel`/typed writes，及 `on_git_repo`/`on_git_status`。 |
 | K10 | 交互式 `GIT_EDITOR` 桥（内核）；当前 `git_commit` 走 prompt + `-m`，编辑器桥未接入该流程。 |
 | V2a | Git Panel Widget：标签骨架、Status 分组/行、顶部批量动作。 |
@@ -617,19 +617,29 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - 执行：`run_async(args, cb)`、`run_shell_async(line, cb)`、`cancel(id)`。
 - 面板：`panel_toggle()`、`diff(range, path, a, b)`、`edit_lock(on)`。
 - typed 写：`stash_push(message, cb)`、`stash_pop(index, cb)`、
-  `stash_apply(index, cb)`、`stash_drop(index, cb)`、`worktree_remove(path, cb)`、
-  `worktree_lock(path, cb)`、`worktree_unlock(path, cb)`、`reset(oid, mode, cb)`、
-  `save_all_dirty(cb)`，以及 EXT1 的 `tag_create(name, cb)`、
-  `tag_delete(name, cb)`、`remote_add(name, url, cb)`、
+  `stash_apply(index, cb)`、`stash_drop(index, cb)`、`worktree_remove(path,
+  force?, cb)`、`worktree_lock(path, cb)`、`worktree_unlock(path, cb)`、
+  `reset(oid, mode, cb)`、`save_all_dirty(cb)`，以及 EXT1 的 `tag_create(name,
+  cb)`、`tag_delete(name, cb)`、`remote_add(name, url, cb)`、
   `remote_remove(name, cb)`（名字/URL 由内核校验：空、以 `-` 开头或含控制字符
   的值不 spawn git，回调收到 failed 结果）。EXT3 的 `worktree_add(path,
-  branch?, cb)` 把相对 path 解析到仓库根的父目录（仓库内路径被内核 pre-flight
-  拒绝），空/nil branch 建 detached、非空建新分支；`(path, cb)` 是省略 branch 的
-  简写（同样 detached），以 `~` 开头的 path 直接拒绝（不展开、不建字面 `~`
-  目录，返回 0）。`on_git_operation` 的 `target` 是用户输入的原始串：相对路径
-  保持相对，不做归一化。`worktree_prune(cb)` 只清掉目录已消失的管理记录，成功
-  文案是 `Prune complete`（空跑也如实报告）。两者在没有绑定仓库时返回 0 并不
-  回调。
+  branch?, mode?, cb)` 把相对 path 解析到仓库根的父目录（仓库内路径被内核
+  pre-flight 拒绝）：`mode` 为 `"new"`（在 HEAD 新建 branch）、`"existing"`
+  （检出已有 branch）或 `"detached"`（忽略 branch）；省略时空/nil branch 建
+  detached、非空建新分支。内建插件的 add 流程在 branch 非空时先用 `git rev-parse
+  --verify --quiet refs/heads/<name>` 探测：命中发 existing，未命中发 new；若
+  `new` 仍报 "already exists"（探测与添加之间的竞态），只回退 existing 一次、
+  不循环。`(path, cb)` 是省略 branch 的简写（detached），`(path, branch, cb)`
+  省略 mode；以 `~` 开头的 path 直接拒绝（不展开、不建字面 `~` 目录，返回 0）。
+  `on_git_operation` 的 `target` 是用户输入的原始串：相对路径保持相对，不做
+  归一化。`worktree_remove(path, force?, cb)` 的 `force` 是显式布尔，`nil`
+  等同 false；其它非布尔类型直接警告并返回 0（不回调）。首次以 force=false
+  调用；内核因 dirty/unpushed 拒绝时错误文本含 "force required"，内建插件弹
+  第二张卡「Remove worktree <path> anyway?」并在 Force 动作复检只读后以
+  force=true 重试一次；locked/prunable/路径不存在等其他失败只保留单卡的原错误。
+  `(path, cb)` 仍是省略 force 的简写。`worktree_prune(cb)` 只清掉目录已消失的
+  管理记录，成功文案是 `Prune complete`（空跑也如实报告）。typed worktree 写
+  在没有绑定仓库时返回 0 并不回调。
 - worktree move/repair（EXT9）：`worktree_move(from, to, cb)` 跑
   `git worktree move -- <from> <to>`，`worktree_repair(path, cb)` 跑
   `git worktree repair -- <path>`（裸 `repair` 只报告坏掉的 gitdir、不重连

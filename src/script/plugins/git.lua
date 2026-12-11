@@ -442,6 +442,16 @@ local function failure_text(result, fallback)
   return fallback
 end
 
+-- True when either stream carries `needle` verbatim. Failure results may put
+-- the decisive text in stdout (the client's stderr fallback is generic) or in
+-- stderr, so both are scanned.
+local function text_contains(result, needle)
+  local err = result.err or ""
+  local out = result.out or ""
+  return string.find(err, needle, 1, true) ~= nil
+      or string.find(out, needle, 1, true) ~= nil
+end
+
 -- -- G-L4: custom commands ------------------------------------------------
 
 -- otter.git.custom_commands is read LIVE when the picker opens (no
@@ -1874,6 +1884,53 @@ otter.command.register("git_worktree_remove", {
       return
     end
     local path = row.path
+    local remove, confirm_force
+    remove = function(force)
+      local id = otter.git.worktree_remove(path, force, function(result)
+        if result.cancelled then
+          return
+        end
+        if result.code == 0 then
+          otter.git.refresh_status()
+          emit_operation("worktree_remove", path)
+          post("info", "Worktree removed")
+          return
+        end
+        -- A dirty worktree or one with unpushed commits is the ONLY refusal
+        -- that asks for a second card (the kernel appends "force required");
+        -- locked/prunable/missing failures keep the single-card failure.
+        if not force and text_contains(result, "force required") then
+          confirm_force()
+          return
+        end
+        post("error", failure_text(result, "git worktree remove failed"))
+      end)
+      if id == 0 then
+        post("warn", "Git is unavailable")
+      end
+    end
+    confirm_force = function()
+      otter.message.post("warn", "Remove worktree " .. path .. " anyway?", {
+        source = "git",
+        detail = "Any local changes and unpushed commits in the worktree "
+                 .. "will be lost.",
+        actions = {
+          {
+            label = "Force",
+            run = function()
+              -- The read-only latch is fixed at startup, but the card may sit
+              -- while the mode never changes; keep the guard's contract.
+              if otter.git.read_only() then
+                post("warn", "Read-only instance")
+                return
+              end
+              remove(true)
+            end,
+          },
+          { label = "Cancel", run = function() end },
+        },
+      })
+    end
     otter.message.post("warn", "Remove worktree " .. path .. "?", {
       source = "git",
       actions = {
@@ -1884,11 +1941,7 @@ otter.command.register("git_worktree_remove", {
               post("warn", "Read-only instance")
               return
             end
-            -- force = false: the kernel refuses a dirty/unpushed/locked
-            -- worktree with git's message (a forced removal is not in scope).
-            run_typed(function(cb) return otter.git.worktree_remove(path, cb) end,
-                      "git worktree remove failed", "Worktree removed",
-                      "worktree_remove", path)
+            remove(false)
           end,
         },
         { label = "Cancel", run = function() end },
@@ -2000,12 +2053,57 @@ otter.command.register("git_worktree_add", {
         return
       end
       -- Esc here cancels the whole command: no job runs, no directory is
-      -- created. An empty branch creates a detached worktree at HEAD.
-      otter.prompt.ask("Branch (empty for detached HEAD)", function(branch)
-        run_typed(
-          function(cb) return otter.git.worktree_add(path, branch, cb) end,
-          "git worktree add failed", "Worktree added", "worktree_add", path)
-      end)
+      -- created. An empty branch creates a detached worktree at HEAD; a name
+      -- that already exists as a branch is checked out, a new one is created.
+      otter.prompt.ask(
+        "Branch (empty = detached; existing = check out; new = create)",
+        function(branch)
+          -- One add attempt. `new` may still collide when the branch appears
+          -- between the probe below and `git worktree add -b`; that exact
+          -- failure is retried once as an existing-branch checkout (no loop).
+          local add
+          add = function(mode)
+            local id = otter.git.worktree_add(path, branch, mode,
+              function(result)
+                if result.cancelled then
+                  return
+                end
+                if result.code == 0 then
+                  otter.git.refresh_status()
+                  emit_operation("worktree_add", path)
+                  post("info", "Worktree added")
+                  return
+                end
+                if mode == "new" and
+                   text_contains(result, "a branch named") then
+                  add("existing")
+                  return
+                end
+                post("error", failure_text(result, "git worktree add failed"))
+              end)
+            if id == 0 then
+              post("warn", "Git is unavailable")
+            end
+          end
+          if branch == "" then
+            add("detached")
+            return
+          end
+          -- The probe only decides which mode to ask the kernel for; its own
+          -- failure is not fatal (an unreadable ref reads as "new", and the
+          -- fallback above still rescues a false negative).
+          local probe = otter.git.run_async(
+            { "rev-parse", "--verify", "--quiet", "refs/heads/" .. branch },
+            function(result)
+              if result.cancelled then
+                return
+              end
+              add(result.code == 0 and "existing" or "new")
+            end)
+          if probe == 0 then
+            post("warn", "Git is unavailable")
+          end
+        end)
     end, { initial = default_worktree_dir() })
   end,
 })

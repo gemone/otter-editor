@@ -5120,6 +5120,63 @@ TEST_CASE("git bindings: typed worktree writes lock, unlock and remove") {
             "cannot remove the main worktree") != std::string::npos);
 }
 
+TEST_CASE("git bindings: worktree remove treats a nil force as false") {
+  const auto root = make_git_repo("otter_script_git_wt_nil_force");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+  const std::filesystem::path clean =
+      otter::test::fresh_temp_dir("otter_script_git_wt_nil_force_clean");
+  const std::filesystem::path dirty =
+      otter::test::fresh_temp_dir("otter_script_git_wt_nil_force_dirty");
+  REQUIRE(otter::git::run(root, {"worktree", "add", clean.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"worktree", "add", dirty.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(dirty / "dirty.txt", "local\n");
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view["CLEAN"] = clean.string();
+  view["DIRTY"] = dirty.string();
+  // nil (like an omitted force) removes a clean worktree without forcing.
+  view.safe_script(R"lua(
+    CLEAN_ID = otter.git.worktree_remove(CLEAN, nil, function(r) CLEAN_R = r end)
+  )lua");
+  CHECK(lua_integer(view, "CLEAN_ID") > 0);
+  pump_service_until(
+      app, [&] { return lua_type(view, "CLEAN_R") == sol::type::table; });
+  CHECK(view["CLEAN_R"]["code"].get<int>() == 0);
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(clean, ec));
+
+  // nil is false, never truthy: a dirty worktree is still refused with "force
+  // required" (a truthy nil would force-remove and succeed).
+  view.safe_script(R"lua(
+    DIRTY_ID = otter.git.worktree_remove(DIRTY, nil, function(r) DIRTY_R = r end)
+  )lua");
+  CHECK(lua_integer(view, "DIRTY_ID") > 0);
+  pump_service_until(
+      app, [&] { return lua_type(view, "DIRTY_R") == sol::type::table; });
+  const sol::table dirty_result = view["DIRTY_R"];
+  CHECK(dirty_result["code"].get<int>() != 0);
+  CHECK(dirty_result["err"].get<std::string>().find("force required") !=
+        std::string::npos);
+  CHECK(std::filesystem::exists(dirty / ".git"));
+}
+
 TEST_CASE("git bindings: typed tag and remote writes go through the kernel") {
   const auto root = make_git_repo("otter_script_git_typed_refs");
   force_branch_main(root);
@@ -7946,13 +8003,14 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
   // The window is full after five refusals; roll it so the worktree writes
   // are observed on their own.
   roll_window();
-  const char *const worktree_writes[] = {"git_worktree_prune",
+  const char *const worktree_writes[] = {"git_worktree_remove",
+                                         "git_worktree_prune",
                                          "git_worktree_move",
                                          "git_worktree_repair"};
   for (const char *name : worktree_writes)
     refused(name);
 
-  // Three posts used; the History writes need a fresh window.
+  // Four posts used; the History writes need a fresh window.
   roll_window();
   const char *const history_writes[] = {"git_revert_commit", "git_revert_abort",
                                         "git_cherry_pick_commit",
@@ -8207,6 +8265,400 @@ TEST_CASE("git actions: worktree add creates a new branch and refuses a "
   CHECK_FALSE(std::filesystem::exists(second));
 }
 
+TEST_CASE("git actions: worktree add checks out an existing branch and "
+          "creates a new one") {
+  const auto root = make_git_repo("otter_ext3_wt_add_modes");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  const auto existing_target = root.parent_path() / "otter_ext3_existing_leaf";
+  const auto new_target = root.parent_path() / "otter_ext3_new_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(existing_target, ec);
+  std::filesystem::remove_all(new_target, ec);
+  view["EXISTING_TARGET"] = existing_target.generic_string();
+  view["NEW_TARGET"] = new_target.generic_string();
+
+  // An existing branch is checked out, not re-created.
+  view.safe_script(
+      "ANSWERS = { EXISTING_TARGET, 'topic' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  CHECK(std::filesystem::exists(existing_target / ".git"));
+  CHECK(git_text(existing_target, {"rev-parse", "--abbrev-ref", "HEAD"}) ==
+        "topic");
+
+  // A branch name that does not exist yet is created at HEAD.
+  view.safe_script("OP = ''; ANSWERS = { NEW_TARGET, 'wt-fresh' }; "
+                   "ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  CHECK(std::filesystem::exists(new_target / ".git"));
+  CHECK(git_text(new_target, {"rev-parse", "--abbrev-ref", "HEAD"}) ==
+        "wt-fresh");
+  CHECK(git_text(root, {"branch", "--list", "wt-fresh"})
+            .find("wt-fresh") != std::string::npos);
+
+  // The panel's Worktrees tab carries the checked-out branch on each row.
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 3; });
+  std::size_t topic_row = panel->rows().size();
+  std::size_t fresh_row = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i) {
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(existing_target))
+      topic_row = i;
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(new_target))
+      fresh_row = i;
+  }
+  REQUIRE(topic_row < panel->rows().size());
+  REQUIRE(fresh_row < panel->rows().size());
+  CHECK(panel->rows()[topic_row].branch == "topic");
+  CHECK(panel->rows()[fresh_row].branch == "wt-fresh");
+}
+
+TEST_CASE("git actions: worktree add of a branch checked out elsewhere fails") {
+  const auto root = make_git_repo("otter_ext3_wt_add_taken");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::filesystem::path linked =
+      otter::test::fresh_temp_dir("otter_ext3_add_taken_linked");
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string(), "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  const auto target = root.parent_path() / "otter_ext3_taken_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(target, ec);
+  view["TARGET"] = target.generic_string();
+  // The probe finds the branch, so the kernel's existing-branch pre-flight
+  // refuses the duplicate checkout.
+  view.safe_script("ANSWERS = { TARGET, 'topic' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(
+      fx.app, [&] { return error_notice_mentions(fx.app, "already checked out"); });
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK_FALSE(std::filesystem::exists(target));
+  CHECK(git_text(root, {"worktree", "list", "--porcelain"}).find(
+            "otter_ext3_taken_leaf") == std::string::npos);
+}
+
+TEST_CASE("git actions: worktree add and remove reject a bad mode and a "
+          "non-boolean force") {
+  const auto root = make_git_repo("otter_ext3_wt_add_bad_mode");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+
+  const auto target = root.parent_path() / "otter_ext3_bad_mode_leaf";
+  const auto legacy = root.parent_path() / "otter_ext3_legacy_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(target, ec);
+  std::filesystem::remove_all(legacy, ec);
+  view["TARGET"] = target.generic_string();
+  view["LEGACY"] = legacy.generic_string();
+
+  view.safe_script(R"lua(
+    BAD_ID = otter.git.worktree_add(TARGET, "topic", "bogus",
+                                    function(r) BAD = r end)
+    BAD_FORCE = otter.git.worktree_remove(TARGET, "yes",
+                                          function(r) BF = r end)
+    -- The two-argument spelling stays a detached worktree.
+    LEGACY_ID = otter.git.worktree_add(LEGACY, function(r) LEGACY_R = r end)
+  )lua");
+  CHECK(lua_integer(view, "BAD_ID") == 0);
+  CHECK(lua_integer(view, "BAD_FORCE") == 0);
+  CHECK(lua_integer(view, "LEGACY_ID") > 0);
+  pump_service_until(fx.app, [&] {
+    return lua_type(view, "LEGACY_R") == sol::type::table;
+  });
+  CHECK(view["LEGACY_R"]["code"].get<int>() == 0);
+  CHECK(std::filesystem::exists(legacy / ".git"));
+  CHECK(git_text(legacy, {"rev-parse", "--abbrev-ref", "HEAD"}) == "HEAD");
+
+  // The rejected calls never registered a callback and never created the
+  // target.
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(lua_type(view, "BAD") == sol::type::nil);
+  CHECK(lua_type(view, "BF") == sol::type::nil);
+  CHECK_FALSE(std::filesystem::exists(target));
+}
+
+TEST_CASE("git actions: a dirty worktree remove asks for a second force card") {
+  const auto root = make_git_repo("otter_ext3_wt_remove_dirty");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::filesystem::path linked =
+      otter::test::fresh_temp_dir("otter_ext3_remove_dirty_linked");
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(linked / "dirty.txt", "local\n");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET, HOOKS = "", "", 0
+    otter.hook.add("on_git_operation", function(v)
+      HOOKS = HOOKS + 1
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  std::size_t index = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(linked))
+      index = i;
+  REQUIRE(index < panel->rows().size());
+  REQUIRE(panel->select_row(index));
+  const std::string path_text = panel->rows()[index].id;
+
+  execute_command(fx.app, "git_worktree_remove");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Remove worktree " + path_text + "?");
+  fx.app.popup_run_action(0); // Remove with force = false
+
+  // Only the dirty refusal grows a second card.
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title() ==
+        "Remove worktree " + path_text + " anyway?");
+  CHECK(fx.app.popup_action_count() == 2);
+  // The force=false refusal produced the card, not an additional error post.
+  CHECK_FALSE(any_error_notice(fx.app));
+  CHECK(view["HOOKS"].get<int>() == 0);
+  fx.app.popup_run_action(0); // Force
+
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_remove";
+  });
+  CHECK(generic_path_string(
+            std::filesystem::path(view["TARGET"].get<std::string>())) ==
+        generic_path_string(linked));
+  // One operation hook and one success notice, no extra error.
+  CHECK(view["HOOKS"].get<int>() == 1);
+  std::size_t removed_notices = 0;
+  for (const auto &message : fx.app.notifications().history())
+    if (message.text == "Worktree removed")
+      removed_notices += message.count;
+  CHECK(removed_notices == 1);
+  CHECK_FALSE(any_error_notice(fx.app));
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(linked, ec));
+}
+
+TEST_CASE("git actions: an unpushed-commit worktree remove forces from the "
+          "second card") {
+  const auto root = make_git_repo("otter_ext3_wt_remove_unpushed");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string base_oid = git_head_oid(root);
+
+  const std::filesystem::path linked =
+      otter::test::fresh_temp_dir("otter_ext3_remove_unpushed_linked");
+  REQUIRE(otter::git::run(root, {"worktree", "add", "-b", "wt-unpushed",
+                                 linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(linked / "local.txt", "work\n");
+  commit_all(linked, "local work");
+  // A remote-tracking ref one commit behind makes the branch's upstream range
+  // non-empty; the clean status keeps the dirty check out of the way. The
+  // remote must be configured for git to accept the tracking ref.
+  REQUIRE(otter::git::run(root,
+                          {"remote", "add", "origin", root.generic_string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"update-ref", "refs/remotes/origin/wt-unpushed",
+                                 base_oid},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(linked,
+                          {"branch", "--set-upstream-to=origin/wt-unpushed",
+                           "wt-unpushed"},
+                          otter::git::k_local_timeout)
+              .ok());
+  CHECK(git_text(linked, {"status", "--porcelain"}).empty());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+  )lua");
+
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  std::size_t index = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(linked))
+      index = i;
+  REQUIRE(index < panel->rows().size());
+  REQUIRE(panel->select_row(index));
+  const std::string path_text = panel->rows()[index].id;
+
+  execute_command(fx.app, "git_worktree_remove");
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(0); // Remove with force = false
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title() ==
+        "Remove worktree " + path_text + " anyway?");
+  fx.app.popup_run_action(0); // Force
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "worktree_remove"; });
+  std::error_code ec;
+  CHECK_FALSE(std::filesystem::exists(linked, ec));
+}
+
+TEST_CASE("git actions: a locked worktree remove fails without a force card") {
+  const auto root = make_git_repo("otter_ext3_wt_remove_locked");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::filesystem::path linked =
+      otter::test::fresh_temp_dir("otter_ext3_remove_locked_linked");
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"worktree", "lock", linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+  )lua");
+
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  std::size_t index = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(linked))
+      index = i;
+  REQUIRE(index < panel->rows().size());
+  REQUIRE(panel->select_row(index));
+
+  execute_command(fx.app, "git_worktree_remove");
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(0); // Remove with force = false
+  pump_service_until(
+      fx.app, [&] { return error_notice_mentions(fx.app, "locked"); });
+  // No second card: locked is not a force-required refusal.
+  CHECK(fx.app.popup_count() == 0);
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK(std::filesystem::exists(linked / ".git"));
+}
+
+TEST_CASE("git actions: a prunable worktree remove fails without a force card") {
+  const auto root = make_git_repo("otter_ext3_wt_remove_prunable");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::filesystem::path linked =
+      otter::test::fresh_temp_dir("otter_ext3_remove_prunable_linked");
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  // Deleting the checkout leaves the admin record (prunable) behind.
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  REQUIRE_FALSE(std::filesystem::exists(linked));
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+  )lua");
+
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  std::size_t index = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(linked))
+      index = i;
+  REQUIRE(index < panel->rows().size());
+  REQUIRE(panel->select_row(index));
+  const std::string path_text = panel->rows()[index].id;
+
+  execute_command(fx.app, "git_worktree_remove");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Remove worktree " + path_text + "?");
+  fx.app.popup_run_action(0); // Remove with force = false
+
+  pump_service_until(fx.app,
+                     [&] { return error_notice_mentions(fx.app, "prunable"); });
+  // No second card: a prunable record is not a force-required refusal.
+  CHECK(fx.app.popup_count() == 0);
+  CHECK(view["OP"].get<std::string>().empty());
+}
+
 TEST_CASE("git actions: worktree add rejects an empty path and a non-string "
           "branch") {
   const auto root = make_git_repo("otter_ext3_wt_add_bad");
@@ -8280,6 +8732,123 @@ TEST_CASE("git actions: worktree add with an empty branch is detached") {
   CHECK(view["OMIT"]["code"].get<int>() == 0);
   CHECK(std::filesystem::exists(omitted / ".git"));
   CHECK(git_text(omitted, {"rev-parse", "--abbrev-ref", "HEAD"}) == "HEAD");
+}
+
+TEST_CASE("git actions: worktree add probes the branch and passes the mode") {
+  const auto root = make_git_repo("otter_ext3_wt_add_probe_mode");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+    -- Capture the mode the plugin passes, without spawning a real add.
+    REAL_ADD = otter.git.worktree_add
+    SEEN_MODE, SEEN_BRANCH = nil, nil
+    otter.git.worktree_add = function(path, branch, mode, cb)
+      SEEN_MODE, SEEN_BRANCH = mode, branch
+      return 1
+    end
+  )lua");
+
+  const auto target = root.parent_path() / "otter_ext3_probe_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(target, ec);
+  view["TARGET"] = target.generic_string();
+
+  // An existing branch: the probe succeeds and "existing" is requested.
+  view.safe_script(
+      "ANSWERS = { TARGET, 'topic' }; ANSWER_INDEX = 0; SEEN_MODE = nil");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return lua_type(view, "SEEN_MODE") == sol::type::string;
+  });
+  CHECK(view["SEEN_MODE"].get<std::string>() == "existing");
+
+  // An unknown branch: the probe fails and "new" is requested.
+  view.safe_script("ANSWERS = { TARGET, 'wt-probe-fresh' }; ANSWER_INDEX = 0; "
+                   "SEEN_MODE = nil");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return lua_type(view, "SEEN_MODE") == sol::type::string;
+  });
+  CHECK(view["SEEN_MODE"].get<std::string>() == "new");
+
+  // An empty branch: no probe, "detached" is requested directly.
+  view.safe_script(
+      "ANSWERS = { TARGET, '' }; ANSWER_INDEX = 0; SEEN_MODE = nil");
+  execute_command(fx.app, "git_worktree_add");
+  CHECK(lua_type(view, "SEEN_MODE") == sol::type::string);
+  CHECK(view["SEEN_MODE"].get<std::string>() == "detached");
+  CHECK(view["SEEN_BRANCH"].get<std::string>().empty());
+
+  // Restore the real binding for the rest of the test.
+  view.safe_script("otter.git.worktree_add = REAL_ADD");
+}
+
+TEST_CASE("git actions: worktree add retries existing once when -b races") {
+  const auto root = make_git_repo("otter_ext3_wt_add_race");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  // The branch exists but is not checked out anywhere, so the kernel's
+  // pre-flight passes and git itself refuses `-b` with "already exists".
+  REQUIRE(otter::git::run(root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+    -- The probe reports the branch absent, so the plugin asks for -b; the
+    -- real git then refuses with "already exists" and the plugin must fall
+    -- back to an existing-branch checkout exactly once.
+    local real_run = otter.git.run_async
+    otter.git.run_async = function(args, cb)
+      if args[1] == "rev-parse" then
+        cb({ code = 1, out = "", err = "", timed_out = false,
+             cancelled = false })
+        return 1
+      end
+      return real_run(args, cb)
+    end
+    local real_add = otter.git.worktree_add
+    ADD_CALLS = 0
+    otter.git.worktree_add = function(path, branch, mode, cb)
+      ADD_CALLS = ADD_CALLS + 1
+      return real_add(path, branch, mode, cb)
+    end
+  )lua");
+
+  const auto target = root.parent_path() / "otter_ext3_race_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(target, ec);
+  view["TARGET"] = target.generic_string();
+  view.safe_script("ANSWERS = { TARGET, 'topic' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  // Exactly two jobs: the failed -b attempt and the one existing retry.
+  CHECK(view["ADD_CALLS"].get<int>() == 2);
+  CHECK(std::filesystem::exists(target / ".git"));
+  CHECK(git_text(target, {"rev-parse", "--abbrev-ref", "HEAD"}) == "topic");
 }
 
 TEST_CASE("git actions: prune drops a stale record and emits the hook") {

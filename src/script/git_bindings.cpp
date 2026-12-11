@@ -681,16 +681,52 @@ void Git_bindings::bind_all(sol::state &lua) {
   git.set_function(
       "worktree_remove",
       [app, &engine](sol::object path_obj,
-                     sol::protected_function cb) -> std::uint64_t {
-        return typed_git_job<std::filesystem::path>(
-            engine, app, "otter.git.worktree_remove", path_obj, std::move(cb),
-            &worktree_path_arg, [](app::App &a, std::uint64_t id,
-                                   const std::filesystem::path &path) {
-              return a.git_worktree_remove(id, path);
-            });
+                     sol::variadic_args va) -> std::uint64_t {
+        return guarded("otter.git.worktree_remove", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning(
+                               "otter.git.worktree_remove: no editor session");
+                           return 0;
+                         }
+                         sol::protected_function cb;
+                         bool force = false;
+                         // (path, cb) stays the compatibility spelling; the
+                         // force flag is an explicit boolean or nil (false),
+                         // never a truthy stand-in.
+                         if (va.size() < 1 || va.size() > 2 ||
+                             va[va.size() - 1].get_type() !=
+                                 sol::type::function) {
+                           log_.warning("otter.git.worktree_remove: expected "
+                                        "path, force?, cb");
+                           return 0;
+                         }
+                         if (va.size() == 2) {
+                           if (va[0].get_type() == sol::type::boolean) {
+                             force = va[0].as<bool>();
+                           } else if (va[0].get_type() != sol::type::nil) {
+                             log_.warning("otter.git.worktree_remove: force "
+                                          "must be a boolean or nil");
+                             return 0;
+                           }
+                         }
+                         const auto path = worktree_path_arg(path_obj);
+                         if (!path) {
+                           log_.warning(
+                               "otter.git.worktree_remove: invalid argument");
+                           return 0;
+                         }
+                         cb = va[va.size() - 1].as<sol::protected_function>();
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, path = std::move(*path),
+                              force](std::uint64_t id) {
+                               return app->git_worktree_remove(id, path, force);
+                             });
+                       });
       });
-  record_api_entry(manifest, "git.worktree_remove", "path:string, cb:function",
-                   "integer");
+  record_api_entry(manifest, "git.worktree_remove",
+                   "path:string, force:boolean?, cb:function", "integer");
 
   git.set_function(
       "worktree_lock",
@@ -787,11 +823,12 @@ void Git_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "git.worktree_repair", "path:string, cb:function",
                    "integer");
 
-  // otter.git.worktree_add(path, branch?, cb): a relative path resolves
-  // against the parent directory of the bound repository root (the kernel
-  // refuses a path inside the repository as nested); a leading '~' is
-  // refused rather than expanded. An empty or nil branch creates a detached
-  // worktree at HEAD; a non-empty one creates that new branch at HEAD. A
+  // otter.git.worktree_add(path, branch?, mode?, cb): a relative path
+  // resolves against the parent directory of the bound repository root (the
+  // kernel refuses a path inside the repository as nested); a leading '~' is
+  // refused rather than expanded. `mode` is "new" (create `branch` at HEAD),
+  // "existing" (check `branch` out) or "detached" (ignore `branch`); when it
+  // is omitted an empty/nil branch detaches and a non-empty one creates. A
   // bound repository is required before the job exists.
   git.set_function(
       "worktree_add",
@@ -801,49 +838,71 @@ void Git_bindings::bind_all(sol::state &lua) {
                        [&]() -> std::uint64_t {
                          sol::protected_function cb;
                          std::string branch;
-                         if (va.size() == 1) {
-                           if (va[0].get_type() != sol::type::function) {
-                             log_.warning("otter.git.worktree_add: callback "
-                                          "must be a function");
-                             return 0;
-                           }
-                           cb = va[0].as<sol::protected_function>();
-                         } else if (va.size() == 2) {
-                           const sol::object branch_obj = va[0];
-                           if (branch_obj.get_type() != sol::type::nil) {
-                             if (branch_obj.get_type() != sol::type::string) {
-                               log_.warning("otter.git.worktree_add: branch "
-                                            "must be a string");
-                               return 0;
-                             }
-                             branch = branch_obj.as<std::string>();
-                           }
-                           if (va[1].get_type() != sol::type::function) {
-                             log_.warning("otter.git.worktree_add: callback "
-                                          "must be a function");
-                             return 0;
-                           }
-                           cb = va[1].as<sol::protected_function>();
-                         } else {
+                         std::optional<std::string> mode_text;
+                         // (path, cb) | (path, branch, cb) |
+                         // (path, branch, mode, cb).
+                         if (va.size() < 1 || va.size() > 3 ||
+                             va[va.size() - 1].get_type() !=
+                                 sol::type::function) {
                            log_.warning(
                                "otter.git.worktree_add: expected path, "
-                               "branch?, cb");
+                               "branch?, mode?, cb");
+                           return 0;
+                         }
+                         if (va.size() >= 2) {
+                           const sol::object branch_obj = va[0];
+                           if (branch_obj.get_type() == sol::type::string)
+                             branch = branch_obj.as<std::string>();
+                           else if (branch_obj.get_type() != sol::type::nil) {
+                             log_.warning("otter.git.worktree_add: branch "
+                                          "must be a string");
+                             return 0;
+                           }
+                         }
+                         if (va.size() == 3) {
+                           const sol::object mode_obj = va[1];
+                           if (mode_obj.get_type() == sol::type::string)
+                             mode_text = mode_obj.as<std::string>();
+                           else if (mode_obj.get_type() != sol::type::nil) {
+                             log_.warning("otter.git.worktree_add: mode must "
+                                          "be a string");
+                             return 0;
+                           }
+                         }
+                         git::Worktree_add_mode mode;
+                         if (!mode_text) {
+                           mode = branch.empty()
+                                      ? git::Worktree_add_mode::detached
+                                      : git::Worktree_add_mode::new_branch;
+                         } else if (*mode_text == "new") {
+                           mode = git::Worktree_add_mode::new_branch;
+                         } else if (*mode_text == "existing") {
+                           mode = git::Worktree_add_mode::existing_branch;
+                         } else if (*mode_text == "detached") {
+                           mode = git::Worktree_add_mode::detached;
+                         } else {
+                           log_.warning("otter.git.worktree_add: mode must be "
+                                        "'new', 'existing' or 'detached'");
                            return 0;
                          }
                          auto path = resolve_worktree_write_path(
                              app, "otter.git.worktree_add", path_obj);
                          if (!path)
                            return 0;
+                         cb = va[va.size() - 1].as<sol::protected_function>();
                          return start_git_job(
                              engine, *app, std::move(cb),
                              [app, path = std::move(*path),
-                              branch = std::move(branch)](std::uint64_t id) {
-                               return app->git_worktree_add(id, path, branch);
+                              branch = std::move(branch),
+                              mode](std::uint64_t id) {
+                               return app->git_worktree_add(id, path, branch,
+                                                            mode);
                              });
                        });
       });
   record_api_entry(manifest, "git.worktree_add",
-                   "path:string, branch:string?, cb:function", "integer");
+                   "path:string, branch:string?, mode:string?, cb:function",
+                   "integer");
 
   // otter.git.worktree_prune(cb): drops admin records whose directories are
   // gone; a checked-out directory is never touched.

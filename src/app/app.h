@@ -110,6 +110,7 @@ class Log_cache;
 class State_cache;
 enum class Accept_side : std::uint8_t;
 enum class Overwrite_op : std::uint8_t;
+enum class Worktree_add_mode;
 struct Branch_slot;
 struct Branch_status;
 struct Commit_detail;
@@ -543,12 +544,16 @@ public:
   bool git_stash_push(std::uint64_t job_id, std::string message);
   bool git_save_all_dirty(std::uint64_t job_id);
   bool git_set_edit_lock(bool on);
-  // An empty `branch` creates a detached worktree at HEAD; a non-empty one
-  // creates that new branch at HEAD. Prune only drops admin records whose
-  // directories are gone.
+  // `mode` picks the branch outcome: existing_branch checks out `branch`,
+  // new_branch creates it at HEAD, detached ignores it. Each submits against
+  // the bound root; the kernel validates the branch name. Prune only drops
+  // admin records whose directories are gone.
   bool git_worktree_add(std::uint64_t job_id, std::filesystem::path path,
-                        std::string branch);
-  bool git_worktree_remove(std::uint64_t job_id, std::filesystem::path path);
+                        std::string branch, git::Worktree_add_mode mode);
+  // `force` overrides the kernel's dirty/unpushed refusal; the confirmation
+  // is an owner/Lua policy, the client only carries the flag.
+  bool git_worktree_remove(std::uint64_t job_id, std::filesystem::path path,
+                           bool force);
   bool git_worktree_lock(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_unlock(std::uint64_t job_id, std::filesystem::path path);
   // Move the linked worktree at `from` to `to`; a reversible write with no

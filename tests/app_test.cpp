@@ -10688,14 +10688,21 @@ TEST_CASE("git: worktree add, move, repair and prune refuse without a bound "
   pump_service_until(app, [&] { return app.git_install_count() >= 1; });
   REQUIRE_FALSE(app.git_cache()->root().has_value());
 
-  // Refused before any request: false, and no target directory appears.
+  // Refused before any request: false, and no target directory appears. The
+  // existing-branch mode and the force flag take the same guard.
   const std::filesystem::path target = dir / "linked";
-  CHECK_FALSE(app.git_worktree_add(9101, target, "topic"));
+  const std::uint64_t submissions = app.git_cache()->submissions();
+  CHECK_FALSE(app.git_worktree_add(9101, target, "topic",
+                                   otter::git::Worktree_add_mode::new_branch));
+  CHECK_FALSE(app.git_worktree_add(9105, target, "topic",
+                                   otter::git::Worktree_add_mode::existing_branch));
+  CHECK_FALSE(app.git_worktree_remove(9106, target, true));
   CHECK_FALSE(app.git_worktree_prune(9102));
   CHECK_FALSE(app.git_worktree_move(9103, target, target.string() + "-moved"));
   CHECK_FALSE(app.git_worktree_repair(9104, target));
   for (int i = 0; i < 10; ++i)
     app.service_frame_for_test();
+  CHECK(app.git_cache()->submissions() == submissions);
   CHECK_FALSE(std::filesystem::exists(target));
 }
 

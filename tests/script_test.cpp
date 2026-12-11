@@ -6835,7 +6835,8 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
         std::vector<std::string>{"git_stage", "git_unstage", "git_discard",
                                  "git_panel_open"});
   CHECK(names("branches") ==
-        std::vector<std::string>{"git_checkout_branch", "git_merge_branch"});
+        std::vector<std::string>{"git_checkout_branch", "git_merge_branch",
+                                 "git_merge_abort"});
   CHECK(names("tags") ==
         std::vector<std::string>{"git_tag_create", "git_tag_delete"});
   CHECK(names("remotes") ==
@@ -7626,6 +7627,11 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
                                         "git_cherry_pick_abort"};
   for (const char *name : history_writes)
     refused(name);
+
+  // The branch abort is one more write; a fresh window keeps it inside the
+  // five-post burst budget.
+  roll_window();
+  refused("git_merge_abort");
 
   CHECK(git_text(root, {"tag", "--list"}) == tags_before);
   CHECK(git_text(root, {"remote"}) == remotes_before);
@@ -8473,8 +8479,9 @@ TEST_CASE("git smart: a plain merge conflict is noticed without a stash") {
   pump_service_until(fx.app, [&] {
     const auto &history = fx.app.notifications().history();
     return !history.empty() &&
-           history.front().text == "Merge conflicts — resolve them from the "
-                                   "Status tab";
+           history.front().text == "Merge conflicts — resolve them, then "
+                                   "Commit to finish; or use Branches → "
+                                   "Abort merge to discard the merge.";
   });
   pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
   CHECK(stash_empty(root));
@@ -9750,7 +9757,8 @@ bool merge_conflict_notice(const otter::app::App &app) {
   const auto &history = app.notifications().history();
   return !history.empty() &&
          history.front().text ==
-             "Merge conflicts — resolve them from the Status tab";
+             "Merge conflicts — resolve them, then Commit to finish; or use "
+             "Branches → Abort merge to discard the merge.";
 }
 
 // Merge `feature` through the panel and wait for the conflict notice: the
@@ -10405,6 +10413,9 @@ TEST_CASE("git revert: abort clears REVERT_HEAD and the unmerged rows") {
   REQUIRE(wait_nothing_to_undo(fx.app));
 
   execute_command(fx.app, "git_revert_abort");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Abort revert?");
+  fx.app.popup_run_action(0); // Abort
   pump_service_until(fx.app,
                      [&] { return any_notice_contains(fx.app, "Revert aborted"); });
   // Wait for the refresh to install a snapshot (status() would be nil while
@@ -10423,6 +10434,8 @@ TEST_CASE("git revert: abort clears REVERT_HEAD and the unmerged rows") {
   CHECK(view["OPS"].get<long long>() == 0);
   CHECK(try_head_oid(root) == before_oid);
   CHECK_FALSE(unmerged_present(fx.app));
+  // The abort is still not an undo record after the card's Abort action.
+  REQUIRE(wait_nothing_to_undo(fx.app));
 }
 
 TEST_CASE("git revert: staged changes make git refuse without writing") {
@@ -10731,6 +10744,9 @@ TEST_CASE("git cherry-pick: abort clears CHERRY_PICK_HEAD and the unmerged rows"
   REQUIRE(wait_nothing_to_undo(fx.app));
 
   execute_command(fx.app, "git_cherry_pick_abort");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Abort cherry-pick?");
+  fx.app.popup_run_action(0); // Abort
   pump_service_until(fx.app,
                      [&] { return any_notice_contains(fx.app, "Cherry-pick aborted"); });
   // Wait for the refresh to install a snapshot (status() would be nil while
@@ -10752,6 +10768,8 @@ TEST_CASE("git cherry-pick: abort clears CHERRY_PICK_HEAD and the unmerged rows"
   // Abort restored the worktree and index too: nothing left over, bytes back.
   CHECK(git_text(root, {"status", "--porcelain"}).empty());
   CHECK(read_bytes(root / "a.txt") == "one\nB\n");
+  // The abort is still not an undo record after the card's Abort action.
+  REQUIRE(wait_nothing_to_undo(fx.app));
 }
 
 TEST_CASE("git cherry-pick: an empty patch warns and leaves a pick to abort") {
@@ -10814,6 +10832,9 @@ TEST_CASE("git cherry-pick: an empty patch warns and leaves a pick to abort") {
   });
 
   execute_command(fx.app, "git_cherry_pick_abort");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Abort cherry-pick?");
+  fx.app.popup_run_action(0); // Abort
   pump_service_until(fx.app, [&] {
     return any_notice_contains(fx.app, "Cherry-pick aborted");
   });
@@ -10828,6 +10849,8 @@ TEST_CASE("git cherry-pick: an empty patch warns and leaves a pick to abort") {
   CHECK(try_head_oid(root) == picked_oid);
   CHECK(git_text(root, {"status", "--porcelain"}).empty());
   CHECK(read_bytes(root / "a.txt") == "picked\n");
+  // The abort is still not an undo record after the card's Abort action.
+  REQUIRE(wait_nothing_to_undo(fx.app));
 }
 
 TEST_CASE("git cherry-pick: staged changes make git refuse without writing") {
@@ -10947,4 +10970,226 @@ TEST_CASE("git cherry-pick: a non-History selection refuses without writing") {
   CHECK(try_head_oid(root) == before_oid);
   CHECK(view["OPS"].get<long long>() == 0);
   CHECK(any_notice_contains(fx.app, "Select a History row"));
+}
+
+// ---------------------------------------------------------------------------
+// G18-EXT10: in-app merge --abort
+// ---------------------------------------------------------------------------
+
+TEST_CASE("git merge: abort clears MERGE_HEAD and the unmerged rows") {
+  const auto root = make_git_repo("otter_ext10_merge_abort");
+  force_branch_main(root);
+  make_merge_conflict(root, {"a.txt"});
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_merge_branch");
+  pump_service_until(
+      fx.app, [&] { return any_notice_contains(fx.app, "Merge conflicts"); });
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+
+  // The conflict left a merge in progress; otter.git.status() reads
+  // MERGE_HEAD live, so the flag is true before the abort.
+  view.safe_script("MERGING = otter.git.status().branch.merging");
+  CHECK(view["MERGING"].get<bool>());
+  const std::filesystem::path merge_head = root / ".git" / "MERGE_HEAD";
+  CHECK(std::filesystem::exists(merge_head));
+  REQUIRE(wait_nothing_to_undo(fx.app));
+
+  execute_command(fx.app, "git_merge_abort");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Abort merge?");
+  fx.app.popup_run_action(0); // Abort
+  pump_service_until(
+      fx.app, [&] { return any_notice_contains(fx.app, "Merge aborted"); });
+  // Wait for the refresh to install a snapshot (status() would be nil while
+  // the cache is empty) that no longer carries unmerged rows.
+  pump_service_until(fx.app, [&] {
+    view.safe_script("ABORT_STATUS = otter.git.status()");
+    return lua_type(view, "ABORT_STATUS") == sol::type::table &&
+           !unmerged_present(fx.app);
+  });
+
+  // Abort restored the pre-merge state without recording an undo or emitting
+  // an operation hook.
+  CHECK_FALSE(std::filesystem::exists(merge_head));
+  view.safe_script("MERGING = ABORT_STATUS.branch.merging");
+  CHECK_FALSE(view["MERGING"].get<bool>());
+  CHECK(view["OPS"].get<long long>() == 0);
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK_FALSE(unmerged_present(fx.app));
+  // The index and worktree are clean again, with main's bytes back.
+  CHECK(git_text(root, {"status", "--porcelain"}).empty());
+  CHECK(read_bytes(root / "a.txt") == "one\nmain\n");
+  CHECK(stash_empty(root));
+  // The abort is still not an undo record after the card's Abort action.
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git merge: abort without a merge passes git's refusal through") {
+  const auto root = make_git_repo("otter_ext10_merge_abort_none");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+
+  // Same client environment as the command: take the exact 128 text.
+  const auto probe = otter::git::run(root, {"merge", "--abort"},
+                                     otter::git::k_local_timeout);
+  REQUIRE_FALSE(probe.ok());
+  REQUIRE(probe.exit_code == 128);
+  std::string refusal = probe.err;
+  while (!refusal.empty() &&
+         (refusal.back() == '\n' || refusal.back() == '\r'))
+    refusal.pop_back();
+  REQUIRE_FALSE(refusal.empty());
+
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OPS = 0
+    otter.hook.add("on_git_operation", function() OPS = OPS + 1 end)
+  )lua");
+
+  execute_command(fx.app, "git_merge_abort");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Abort merge?");
+  fx.app.popup_run_action(0); // Abort
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, refusal); });
+
+  // Nothing was in progress: git's own message is reported and no state moves.
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK(git_text(root, {"status", "--porcelain"}).empty());
+  CHECK(view["OPS"].get<long long>() == 0);
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git merge: a stashed conflict keeps the stash and abort restores "
+          "the tree") {
+  const auto root = make_git_repo("otter_ext10_merge_abort_stashed");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\ntwo\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nfeature\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "one\nmain\n");
+  commit_all(root, "main edit");
+  // A local edit on the same line the merge touches: the probe offers the
+  // stash confirmation, and the merge conflicts once the tree is clean.
+  git_write(root / "a.txt", "one\nlocal\n");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_merge_branch");
+  pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
+  fx.app.popup_run_action(0); // Stash & merge
+
+  // The stashed conflict text names the stash exit; the entry stays for the
+  // pop the user runs after the abort.
+  pump_service_until(fx.app, [&] {
+    return any_notice_contains(
+        fx.app, "your local changes stay stashed (pop them from the Stash "
+                "tab after abort)");
+  });
+  CHECK_FALSE(stash_empty(root));
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+  const std::filesystem::path merge_head = root / ".git" / "MERGE_HEAD";
+  CHECK(std::filesystem::exists(merge_head));
+
+  execute_command(fx.app, "git_merge_abort");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Abort merge?");
+  fx.app.popup_run_action(0); // Abort
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "Merge aborted"); });
+  pump_service_until(fx.app, [&] { return !unmerged_present(fx.app); });
+
+  CHECK_FALSE(std::filesystem::exists(merge_head));
+  CHECK(try_head_oid(root) == before_oid);
+  CHECK(git_text(root, {"status", "--porcelain"}).empty());
+  // The abort does not touch the stash: it stays for the user's pop.
+  CHECK_FALSE(stash_empty(root));
+
+  // Pop the stash the smart flow left behind to recover the local change.
+  git_panel_goto(fx.app, panel, "Stash");
+  pump_service_until(fx.app, [&] { return !panel->rows().empty(); });
+  std::size_t stash_row = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (panel->rows()[i].id == "stash@{0}")
+      stash_row = i;
+  REQUIRE(stash_row < panel->rows().size());
+  REQUIRE(panel->select_row(stash_row));
+  execute_command(fx.app, "git_stash_pop");
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "Stash popped"); });
+  CHECK(read_bytes(root / "a.txt") == "one\nlocal\n");
+  CHECK(stash_empty(root));
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git merge: abort after editing an auto-merged file passes the "
+          "refusal through") {
+  const auto root = make_git_repo("otter_ext10_merge_abort_notuptodate");
+  force_branch_main(root);
+  git_write(root / "a.txt", "a1\na2\na3\na4\na5\n");
+  git_write(root / "b.txt", "b1\nb2\nb3\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // a.txt's edits sit on different lines, so it auto-merges; b.txt conflicts.
+  git_write(root / "a.txt", "a1\na2\na3\na4\na5-feature\n");
+  git_write(root / "b.txt", "b1\nb2-feature\nb3\n");
+  commit_all(root, "feature edit");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "a.txt", "a1-main\na2\na3\na4\na5\n");
+  git_write(root / "b.txt", "b1\nb2-main\nb3\n");
+  commit_all(root, "main edit");
+  const std::string before_oid = git_head_oid(root);
+
+  Smart_app fx(root);
+  auto *panel = open_branches(fx.app, 2);
+  select_branch_row(panel, "feature");
+  execute_command(fx.app, "git_merge_branch");
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "Merge conflicts"); });
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+
+  // a.txt auto-merged (staged, worktree clean); editing it gives reset
+  // --merge an unstaged change it refuses to discard.
+  git_write(root / "a.txt", "a1-main\na2\na3\na4\na5-feature-EDIT\n");
+  CHECK(std::filesystem::exists(root / ".git" / "MERGE_HEAD"));
+
+  execute_command(fx.app, "git_merge_abort");
+  REQUIRE(fx.app.popup_count() == 1);
+  CHECK(fx.app.popup_front_title() == "Abort merge?");
+  fx.app.popup_run_action(0); // Abort
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "not uptodate"); });
+
+  // git's own refusal is reported and nothing moved: the merge stays.
+  CHECK(std::filesystem::exists(root / ".git" / "MERGE_HEAD"));
+  CHECK(try_head_oid(root) == before_oid);
+  REQUIRE(wait_nothing_to_undo(fx.app));
 }

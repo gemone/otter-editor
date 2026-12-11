@@ -1128,7 +1128,11 @@ function otter.git.set_history_all(all) end
 --     { label = "Discard",   command = "git_discard" },
 --     { label = "Open diff", command = "git_panel_open" },
 --   },
---   branches = { { label = "Checkout", command = "git_checkout_branch" } },
+--   branches = {
+--     { label = "Checkout",    command = "git_checkout_branch" },
+--     { label = "Merge",       command = "git_merge_branch" },
+--     { label = "Abort merge", command = "git_merge_abort" },
+--   },
 --   history = {
 --     { label = "Open commit",        command = "git_panel_open" },
 --     { label = "Copy hash",          command = "git_copy_hash" },

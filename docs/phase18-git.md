@@ -232,10 +232,11 @@ struct Worktree_info {
   点击开 diff；右键（菜单来自 Lua `otter.git.menu`）Stage/Unstage/Discard/Open；
   顶部批量按钮 Stage All / Unstage All / Commit…（Lua 动作）。
 - Branches/Tags/Remotes/History/Stash/Worktrees：列表 + 底部动作条（动作全部走 Lua 命令）。
-  - Branches：点击看最新提交；双击 smart checkout；右键 Checkout / Merge / Rebase /
-    Rename / Delete。
-  - History：点击提交详情（文件列表 + diff）；右键 Checkout / Cherry-pick / Revert /
-    Copy Hash（复制走 `otter.clipboard.set`）。
+  - Branches：点击看最新提交；双击 smart checkout；右键 Checkout / Merge /
+    Abort merge。
+  - History：点击提交详情（文件列表 + diff）；右键 Open commit / Copy hash /
+    Revert commit / Abort revert / Cherry-pick commit / Abort cherry-pick
+    （复制走 `otter.clipboard.set`）。
   - Stash：View Diff 进 Diff 视图；Pop 冲突后自动打开第一个可打开的冲突文件
     （冲突缓冲内标记着色，见 16.2）。
   - Worktrees：双击/[switch] 切 Workspace；右键 Add worktree… / Remove / Lock /
@@ -725,9 +726,12 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   并记一条 undo；冲突（code 1 且输出点名 CONFLICT）时 HEAD 不动、不记 undo，
   发 `on_git_conflict {op="revert", target=短 oid, out=原文}`，随后按本节自动
   打开首个冲突文件。冲突提示引导用户从 Status 页解决后用 History → Abort
-  revert，或直接 Commit 收尾。`git_revert_abort` 跑 `git revert --abort`：
-  只读实例拒绝、成功刷新状态并提示 `Revert aborted`、不记 undo、不发
-  operation 钩子；没有进行中的 revert 时 git 报 128，通知为原文。staged 改动
+  revert，或直接 Commit 收尾。`git_revert_abort` 先弹确认卡（标题
+  `Abort revert?`，正文 `Uncommitted conflict resolutions will be lost.`，动作
+  Abort / Cancel；卡内动作复检 `otter.git.read_only()`），确认后跑
+  `git revert --abort`：只读实例在卡之前即拒绝、成功刷新状态并提示
+  `Revert aborted`、不记 undo、不发 operation 钩子；没有进行中的 revert 时
+  git 报 128，通知为原文。staged 改动
   与 merge commit 都由 git 原文拒绝（后者含 `no -m`）。不提供 `--continue`：
   它会打开编辑器并可能丢掉原提交信息，用 Status 页的 Commit 收尾即可。
 - 单提交 cherry-pick（EXT7）：History 右键 `Cherry-pick commit` 或
@@ -737,8 +741,10 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   （code 1 且输出点名 CONFLICT）时 HEAD 不动、不记 undo，发
   `on_git_conflict {op="cherry_pick", target=短 oid, out=原文}`，随后按本节
   自动打开首个冲突文件。冲突提示引导用户从 Status 页解决后用 History →
-  Abort cherry-pick，或直接 Commit 收尾。`git_cherry_pick_abort` 跑
-  `git cherry-pick --abort`：只读实例拒绝、成功刷新状态并提示
+  Abort cherry-pick，或直接 Commit 收尾。`git_cherry_pick_abort` 先弹确认卡
+  （标题 `Abort cherry-pick?`，正文 `Uncommitted conflict resolutions will be
+  lost.`，动作 Abort / Cancel；卡内动作复检 `otter.git.read_only()`），确认后跑
+  `git cherry-pick --abort`：只读实例在卡之前即拒绝、成功刷新状态并提示
   `Cherry-pick aborted`、不记 undo、不发 operation 钩子；没有进行中的
   cherry-pick 时 git 报 128，通知为原文。merge commit 不传 `-m`，由 git 原文
   拒绝（含 `no -m`）。补丁已在 HEAD（重复 pick 同一提交，或该补丁已随别的
@@ -751,6 +757,21 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   EXT8）后改为 `git log HEAD --branches --remotes --tags`，其它本地/远程分支与
   tag 的提交也进入列表，跨分支 cherry-pick 直接从 History 选取即可（reflog、
   stash、notes 不在范围内）。
+- merge abort（G18-EXT10）：L3 smart merge 冲突后，Branches 右键 `Abort merge`
+  或命令面板跑 `git_merge_abort`。命令先弹确认卡（标题 `Abort merge?`，正文
+  `Uncommitted conflict resolutions will be lost.`，动作 Abort / Cancel；卡内
+  动作复检 `otter.git.read_only()`），确认后跑 `git merge --abort`（本质是
+  `reset --merge`）：只读实例在卡之前即拒绝、成功刷新状态并提示 `Merge
+  aborted`、不记 undo、不发 operation 钩子。没有进行中的 merge 时 git 报 128，
+  通知为原文；另有 128 情形：冲突已解决但某个 auto-merged 文件（已暂存、工作区
+  干净）又被未暂存编辑改过时，`reset --merge` 拒绝丢弃该改动并报 `Entry
+  '<path>' not uptodate. Cannot merge.`（原文透传，merge 保持进行中）。解决冲突
+  后用 Status 页 Commit 收尾是另一出口（与 revert/cherry-pick 一致，不提供
+  `--continue`）。plain 与 stashed 两处冲突提示都改为互斥出口：`resolve them,
+  then Commit to finish; or use Branches → Abort merge to discard the merge`
+  （stashed 分支追加 `your local changes stay stashed (pop them from the Stash
+  tab after abort)`）。stashed merge 冲突时 stash 尚未 pop，abort 不回滚该
+  条目：用户到 Stash 页 Pop 取回本地改动。
 - 冲突后自动打开（G18-EXT2）：`on_git_conflict` 发射时只置一次性闩锁（钩子内的
   `refresh_status()` 是异步的，此刻还读不到冲突行）；随后 `on_git_status` 装上快照
   时，若闩锁仍在，就扫快照的 unmerged 行并打开**第一个可打开的**冲突文件

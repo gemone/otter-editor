@@ -1071,7 +1071,8 @@ local function run_plain(job)
     if job.kind == "merge" and has_conflict(result) then
       otter.git.refresh_status()
       emit_conflict("merge", job.target, conflict_output(result))
-      finish("warn", "Merge conflicts — resolve them from the Status tab")
+      finish("warn", "Merge conflicts — resolve them, then Commit to finish; "
+                       .. "or use Branches → Abort merge to discard the merge.")
       return
     end
     finish("error", failure_text(result,
@@ -1219,8 +1220,10 @@ run_stashed_op = function(job)
     if result.code ~= 0 and job.kind == "merge" and has_conflict(result) then
       otter.git.refresh_status()
       emit_conflict("merge", job.target, conflict_output(result))
-      finish("warn", "Merge conflicts — resolve them from the Status tab; "
-                       .. "your local changes stay stashed")
+      finish("warn", "Merge conflicts — resolve them, then Commit to finish; "
+                       .. "or use Branches → Abort merge to discard the merge; "
+                       .. "your local changes stay stashed (pop them from the "
+                       .. "Stash tab after abort).")
       return
     end
 
@@ -1401,6 +1404,54 @@ otter.command.register("git_merge_branch", {
     local row = branch_selection()
     if row == nil then return end
     smart_merge(row.name)
+  end,
+})
+
+-- Cancels an in-progress merge: `git merge --abort` (a reset --merge)
+-- restores HEAD, the index and the worktree to the pre-merge state, so it
+-- records no undo and emits no operation hook. A successful abort exits 0;
+-- with no merge in progress git exits 128 and the notice carries the original
+-- message. The smart stashed flow leaves its stash entry in place (the abort
+-- does not pop it): those changes are restored from Stash → Pop.
+otter.command.register("git_merge_abort", {
+  description = "Git: abort an in-progress merge",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    otter.message.post("warn", "Abort merge?", {
+      source = "git",
+      detail = "Uncommitted conflict resolutions will be lost.",
+      actions = {
+        {
+          label = "Abort",
+          run = function()
+            -- The card can sit while the mode never changes; keep the
+            -- read-only guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            local id = otter.git.run_async({ "merge", "--abort" },
+              function(result)
+                if result.cancelled then
+                  return
+                end
+                if result.code == 0 then
+                  otter.git.refresh_status()
+                  post("info", "Merge aborted")
+                  return
+                end
+                post("error",
+                     failure_text(result, "git merge --abort failed"))
+              end)
+            if id == 0 then
+              post("warn", "Git is unavailable")
+            end
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
   end,
 })
 
@@ -2114,20 +2165,40 @@ otter.command.register("git_revert_abort", {
   category = "git",
   handler = function()
     if not writable() then return end
-    local id = otter.git.run_async({ "revert", "--abort" }, function(result)
-      if result.cancelled then
-        return
-      end
-      if result.code == 0 then
-        otter.git.refresh_status()
-        post("info", "Revert aborted")
-        return
-      end
-      post("error", failure_text(result, "git revert --abort failed"))
-    end)
-    if id == 0 then
-      post("warn", "Git is unavailable")
-    end
+    otter.message.post("warn", "Abort revert?", {
+      source = "git",
+      detail = "Uncommitted conflict resolutions will be lost.",
+      actions = {
+        {
+          label = "Abort",
+          run = function()
+            -- The card can sit while the mode never changes; keep the
+            -- read-only guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            local id = otter.git.run_async({ "revert", "--abort" },
+              function(result)
+                if result.cancelled then
+                  return
+                end
+                if result.code == 0 then
+                  otter.git.refresh_status()
+                  post("info", "Revert aborted")
+                  return
+                end
+                post("error",
+                     failure_text(result, "git revert --abort failed"))
+              end)
+            if id == 0 then
+              post("warn", "Git is unavailable")
+            end
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
   end,
 })
 
@@ -2208,21 +2279,40 @@ otter.command.register("git_cherry_pick_abort", {
   category = "git",
   handler = function()
     if not writable() then return end
-    local id = otter.git.run_async({ "cherry-pick", "--abort" },
-      function(result)
-        if result.cancelled then
-          return
-        end
-        if result.code == 0 then
-          otter.git.refresh_status()
-          post("info", "Cherry-pick aborted")
-          return
-        end
-        post("error", failure_text(result, "git cherry-pick --abort failed"))
-      end)
-    if id == 0 then
-      post("warn", "Git is unavailable")
-    end
+    otter.message.post("warn", "Abort cherry-pick?", {
+      source = "git",
+      detail = "Uncommitted conflict resolutions will be lost.",
+      actions = {
+        {
+          label = "Abort",
+          run = function()
+            -- The card can sit while the mode never changes; keep the
+            -- read-only guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            local id = otter.git.run_async({ "cherry-pick", "--abort" },
+              function(result)
+                if result.cancelled then
+                  return
+                end
+                if result.code == 0 then
+                  otter.git.refresh_status()
+                  post("info", "Cherry-pick aborted")
+                  return
+                end
+                post("error",
+                     failure_text(result, "git cherry-pick --abort failed"))
+              end)
+            if id == 0 then
+              post("warn", "Git is unavailable")
+            end
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
   end,
 })
 
@@ -2242,8 +2332,9 @@ if menu ~= nil then
   end
   if menu.branches == nil then
     menu.branches = {
-      { label = "Checkout", command = "git_checkout_branch" },
-      { label = "Merge",    command = "git_merge_branch" },
+      { label = "Checkout",    command = "git_checkout_branch" },
+      { label = "Merge",       command = "git_merge_branch" },
+      { label = "Abort merge", command = "git_merge_abort" },
     }
   end
   if menu.tags == nil then

@@ -551,6 +551,13 @@ public:
   bool git_worktree_remove(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_lock(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_unlock(std::uint64_t job_id, std::filesystem::path path);
+  // Move the linked worktree at `from` to `to`; a reversible write with no
+  // confirmation card. Repair reconnects admin data after a manual move, so
+  // its path is required (an empty one is refused here). Both submit against
+  // the bound root and store the slot for the service drain.
+  bool git_worktree_move(std::uint64_t job_id, std::filesystem::path from,
+                         std::filesystem::path to);
+  bool git_worktree_repair(std::uint64_t job_id, std::filesystem::path path);
   bool git_worktree_prune(std::uint64_t job_id);
   // The typed tag and remote writes behind the otter.git.tag_* and
   // otter.git.remote_* bindings: each submits the matching kernel write

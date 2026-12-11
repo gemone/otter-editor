@@ -10674,7 +10674,8 @@ TEST_CASE("git: a non-repository workspace installs nothing and never polls") {
   CHECK(app.git_cache()->submissions() == 0);
 }
 
-TEST_CASE("git: worktree add and prune refuse without a bound root") {
+TEST_CASE("git: worktree add, move, repair and prune refuse without a bound "
+          "root") {
   REQUIRE(g_dummy_env);
   const std::filesystem::path dir =
       otter::test::fresh_temp_dir("otter_app_git_wt_unbound");
@@ -10691,6 +10692,8 @@ TEST_CASE("git: worktree add and prune refuse without a bound root") {
   const std::filesystem::path target = dir / "linked";
   CHECK_FALSE(app.git_worktree_add(9101, target, "topic"));
   CHECK_FALSE(app.git_worktree_prune(9102));
+  CHECK_FALSE(app.git_worktree_move(9103, target, target.string() + "-moved"));
+  CHECK_FALSE(app.git_worktree_repair(9104, target));
   for (int i = 0; i < 10; ++i)
     app.service_frame_for_test();
   CHECK_FALSE(std::filesystem::exists(target));
@@ -13775,7 +13778,8 @@ TEST_CASE("git menu: every tab builds its own card") {
   app.pump_frame_for_test();
   REQUIRE(app.popup_count() == 0);
 
-  // Worktrees: Add / Remove / Lock / Unlock / Prune, titled by the path.
+  // Worktrees: Add / Remove / Lock / Unlock / Move / Repair / Prune, titled
+  // by the path.
   const std::filesystem::path sibling =
       otter::test::fresh_temp_dir("otter_app_git_menu_tabs_wt");
   REQUIRE(otter::git::run(repo.root, {"worktree", "add", sibling.string()},
@@ -13792,7 +13796,10 @@ TEST_CASE("git menu: every tab builds its own card") {
   const std::string wait_title = view->rows()[sibling_index].id;
   right_press_git_row(app, *view, sibling_index);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 5);
+  CHECK(app.popup_action_count() == 7);
+  CHECK(app.popup_action_labels() ==
+        std::vector<std::string>{"Add worktree…", "Remove", "Lock", "Unlock",
+                                 "Move…", "Repair…", "Prune stale"});
   CHECK(app.popup_front_title() == wait_title);
 }
 

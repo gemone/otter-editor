@@ -239,7 +239,7 @@ struct Worktree_info {
   - Stash：View Diff 进 Diff 视图；Pop 冲突后自动打开第一个可打开的冲突文件
     （冲突缓冲内标记着色，见 16.2）。
   - Worktrees：双击/[switch] 切 Workspace；右键 Add worktree… / Remove / Lock /
-    Unlock / Prune stale（move/repair 明确延后，见 16.3）。
+    Unlock / Move… / Repair… / Prune stale。
 - 冲突时面板折叠到最小宽度；冲突清零后恢复；可拖分割线。
 - Lua 配置 `otter.git.panel`：position（left/right/bottom）与 tab_order/
   collapse_on_conflict（见 16.2；`default_tab`/`tabs.enabled` 未落地）。
@@ -352,7 +352,7 @@ otter.git.remote_list() / remote_add() / remote_remove()
 otter.git.tag_list()
 otter.git.check_local_change_state(branch, op)
 otter.git.worktree_list() / worktree_add(path, branch, opts) / worktree_remove(path)
-otter.git.worktree_lock(path) / worktree_unlock(path) / worktree_move(old, new) / worktree_prune()
+otter.git.worktree_lock(path) / worktree_unlock(path) / worktree_move(from, to, cb) / worktree_repair(path, cb) / worktree_prune()
 otter.git.run_async(args, cb) / run_shell_async(line, cb) / cancel(id)
 otter.git.run(line, context)           -- = run_shell_async + {{var}} 替换（原 API 名）
 otter.git.smart_checkout(branch) / smart_merge(branch)
@@ -624,6 +624,24 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   保持相对，不做归一化。`worktree_prune(cb)` 只清掉目录已消失的管理记录，成功
   文案是 `Prune complete`（空跑也如实报告）。两者在没有绑定仓库时返回 0 并不
   回调。
+- worktree move/repair（EXT9）：`worktree_move(from, to, cb)` 跑
+  `git worktree move -- <from> <to>`，`worktree_repair(path, cb)` 跑
+  `git worktree repair -- <path>`（裸 `repair` 只报告坏掉的 gitdir、不重连
+  手工移动的 worktree，所以 path 必填）。两条路径复用 `worktree_add` 的校验：
+  空/非串/以 `~` 开头直接返回 0 不回调，相对路径解析到仓库根的父目录后须绝对；
+  目标已是 worktree 或位于某个 worktree 内由内核 pre-flight 拒绝。成功发
+  `on_git_operation {op="worktree_move", target=<to 原串>}` /
+  `{op="worktree_repair", target=<path 原串>}`；无绑定仓库时返回 0 并不回调。
+  面板 Worktrees 右键为七行（Add worktree… / Remove / Lock / Unlock / Move… /
+  Repair… / Prune stale）；`<leader>g M` 与 `<leader>g E` 是同一命令的直达键。
+  Move 先拒当前 worktree（插件看 `row.current`；typed 直调再由 binding 按
+  `from` 与 workspace root 归一相等拒一次），prompt 预填 `<from>-moved`，无
+  确认卡。移动的拒绝面：main 由 git 拒；当前 workspace 由 Otter 拒；locked 由
+  git 拒；dirty 允许移动（可逆）。Repair 预填选中行路径，输入与它归一后相同即
+  拒绝（“Enter the new path after the manual move”），空值拒绝
+  （“A worktree path is required”）。移动/修复没有跨进程协调：其它 Otter 实例
+  或终端若仍持有被移动的 worktree，POSIX 上路径立即失效、Windows 上可能共享
+  冲突，那边的保存可能失败。
 - 配置（L6）：`otter.git.config = { smart = { stash_prefix }, commit = { template },
   status = { ttl_ms, untracked }, history = { all }, undo = { mode },
   conflict = { auto_open } }`；
@@ -694,7 +712,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `otter.hook.emit` 发射，替换插件即失去这两个钩子）。`op` 取值：
   `stage`/`unstage`/`commit`/`checkout`/`merge`/`revert`/`cherry_pick`/
   `stash_pop`/`stash_apply`/`stash_drop`/`worktree_add`/`worktree_prune`/
-  `worktree_remove`/`worktree_lock`/`worktree_unlock`/`undo`/`redo`/
+  `worktree_remove`/`worktree_lock`/`worktree_unlock`/`worktree_move`/
+  `worktree_repair`/`undo`/`redo`/
   `tag_create`/`tag_delete`/`remote_add`/`remote_remove`；
   冲突钩子的 `op` 为 `merge`/`revert`/`cherry_pick`/`stash_pop`，`out` 是点名
   冲突的命令输出。
@@ -754,8 +773,7 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 
 ### 16.3 明确延后（不实现）
 
-- rebase（cherry-pick 已由 EXT7 落地）；worktree move/repair（add/prune/remove/
-  lock/unlock 与切换已落地）。
+- rebase（cherry-pick 已由 EXT7 落地；worktree move/repair 已由 EXT9 落地）。
 - 面板配置的其余设计愿望项：`default_tab` / `tabs.enabled`（`otter.git.panel`
   只落地 EXT4 的 position / tab_order / collapse_on_conflict）。
 - `diff.colors` 调色板配置。

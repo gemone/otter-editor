@@ -5465,10 +5465,32 @@ TEST_CASE("worktree K9 move, repair and prune follow the repository") {
   CHECK(find_worktree(*snapshot.entries, moved) != nullptr);
   CHECK(find_worktree(*snapshot.entries, first) == nullptr);
 
+  // A destination that is already a worktree is refused by the pre-flight:
+  // the main worktree is listed too, so moving onto it fails before any
+  // process starts.
+  const Git_snapshot collision =
+      settle_git(client.request_worktree_move(root, moved, root).slot);
+  CHECK(collision.failed);
+  CHECK(collision.error == "destination is already a worktree");
+  CHECK(std::filesystem::exists(moved));
+
   // Rename the checkout by hand (the admin gitdir still points at the old
-  // path), then repair with the new path.
+  // path). A bare repair reports the broken gitdir but does NOT reconnect a
+  // moved worktree; the new path must be passed explicitly.
   const auto renamed = parent / "renamed";
   std::filesystem::rename(moved, renamed);
+  const Git_snapshot bare =
+      settle_git(client.request_worktree_repair(root).slot);
+  CHECK_FALSE(bare.failed);
+  CHECK(bare.exit_code == 0);
+  snapshot = settle_worktrees(client.request_worktrees(root).slot);
+  REQUIRE(snapshot.entries.has_value());
+  CHECK(find_worktree(*snapshot.entries, renamed) == nullptr);
+  const Worktree_info *stale_after_bare =
+      find_worktree(*snapshot.entries, moved);
+  REQUIRE(stale_after_bare != nullptr);
+  CHECK(stale_after_bare->is_prunable);
+
   const Git_snapshot repair = settle_git(
       client.request_worktree_repair(root, {renamed}).slot);
   CHECK_FALSE(repair.failed);

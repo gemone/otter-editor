@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (252 rows at this revision: 237 dotted declarations + 15 doc: rows) by
+-- (255 rows at this revision: 240 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -956,6 +956,31 @@ function otter.git.worktree_lock(path, cb) end
 ---@return integer
 function otter.git.worktree_unlock(path, cb) end
 
+---Move the linked worktree at `from` to `to` (`git worktree move`). Both
+---paths follow worktree_add's contract: a relative path resolves against the
+---parent directory of the repository root, a leading '~' is refused (never
+---expanded), and a destination that is already a worktree is refused by the
+---kernel's pre-flight. git refuses the main and locked worktrees and allows a
+---dirty move (reversible); when `from` is the current workspace, Otter
+---refuses it here (returns 0 without a callback). No confirmation card is
+---shown. cb receives the same result table as run_async; returns the job id
+---or 0 (an empty/non-string or '~' path, no session/repository).
+---@param from string
+---@param to string
+---@param cb function
+---@return integer
+function otter.git.worktree_move(from, to, cb) end
+
+---Repair worktree administrative data after a manual move (`git worktree
+---repair -- path`). A bare repair does not reconnect a moved worktree, so the
+---new path is required. cb receives the same result table as run_async;
+---returns the job id or 0 (an empty/non-string or '~' path, no
+---session/repository).
+---@param path string
+---@param cb function
+---@return integer
+function otter.git.worktree_repair(path, cb) end
+
 ---Create a linked worktree at `path`. A relative path resolves against the
 ---parent directory of the repository root; a path inside the repository is
 ---refused by the kernel's pre-flight, and a leading '~' is refused (never
@@ -1238,8 +1263,8 @@ otter.git.panel = {}
 -- on_git_operation fires after an Otter-initiated write succeeds with
 -- {op = "stage"|"unstage"|"commit"|"checkout"|"merge"|"revert"|"cherry_pick"|
 -- "stash_pop"|"stash_apply"|"stash_drop"|"worktree_add"|"worktree_prune"|
--- "worktree_remove"|"worktree_lock"|
--- "worktree_unlock"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
+-- "worktree_remove"|"worktree_lock"|"worktree_unlock"|"worktree_move"|
+-- "worktree_repair"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
 -- "undo"|"redo", target = string} ("" when the operation has no single
 -- target). on_git_conflict fires when a smart merge, a single-commit revert,
 -- a cherry-pick or a stash pop leaves conflicts with

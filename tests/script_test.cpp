@@ -6851,6 +6851,7 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
   CHECK(names("worktrees") ==
         std::vector<std::string>{"git_worktree_add", "git_worktree_remove",
                                  "git_worktree_lock", "git_worktree_unlock",
+                                 "git_worktree_move", "git_worktree_repair",
                                  "git_worktree_prune"});
 }
 
@@ -7580,9 +7581,8 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
   // Every write refuses before its prompt or its card, and the repository
   // keeps both lists. The handlers run synchronously, so no wait is needed;
   // the identical-text dedup would otherwise keep a stale entry front-most.
-  // The first five refusals share one notification burst window. The sixth
-  // (prune) needs a fresh one; roll the window with the public test seam
-  // rather than sleeping so its refusal is observed on its own.
+  // The burst budget is five posts per window, so roll the window with the
+  // public test seam rather than sleeping when a group would overflow it.
   const auto refused = [&](const char *name) {
     const auto &before = app.notifications().history();
     const std::uint64_t before_id = before.empty() ? 0 : before.front().id;
@@ -7597,21 +7597,30 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
                            history.front().count > before_count;
     CHECK(refreshed);
   };
+  // Roll the synthetic clock forward past the one-second burst window; two
+  // rolls in a row must not share the same start time.
+  auto clock_now = otter::app::Notifications::Clock::now();
+  const auto roll_window = [&] {
+    clock_now += std::chrono::seconds(2);
+    app.notifications().tick(clock_now, false);
+  };
   const char *const names[] = {"git_tag_create", "git_tag_delete",
                                "git_remote_add", "git_remote_remove",
                                "git_worktree_add"};
   for (const char *name : names)
     refused(name);
 
-  // Prune is the sixth refusal. After the window rolls its post is no longer
-  // collapsed, so the notice text stays deterministic.
-  app.notifications().tick(otter::app::Notifications::Clock::now() +
-                               std::chrono::seconds(2),
-                           false);
-  refused("git_worktree_prune");
+  // The window is full after five refusals; roll it so the worktree writes
+  // are observed on their own.
+  roll_window();
+  const char *const worktree_writes[] = {"git_worktree_prune",
+                                         "git_worktree_move",
+                                         "git_worktree_repair"};
+  for (const char *name : worktree_writes)
+    refused(name);
 
-  // The History write commands (EXT6/EXT7 and their aborts) refuse the same
-  // way. The rolled window above still has budget for four posts.
+  // Three posts used; the History writes need a fresh window.
+  roll_window();
   const char *const history_writes[] = {"git_revert_commit", "git_revert_abort",
                                         "git_cherry_pick_commit",
                                         "git_cherry_pick_abort"};
@@ -8143,6 +8152,272 @@ TEST_CASE("git actions: cancelled worktree add prompts leave no directory") {
     fx.app.service_frame_for_test();
   CHECK(view["OP"].get<std::string>().empty());
   CHECK_FALSE(std::filesystem::exists(target));
+}
+
+TEST_CASE("git actions: worktree move and repair rewrite the record") {
+  const auto root = make_git_repo("otter_ext9_wt_move_repair");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const std::filesystem::path linked =
+      otter::test::fresh_temp_dir("otter_ext9_wt_linked");
+  std::error_code ec;
+  const std::filesystem::path moved_path{linked.string() + "-moved"};
+  const std::filesystem::path renamed_path{linked.string() + "-renamed"};
+  std::filesystem::remove_all(moved_path, ec);
+  std::filesystem::remove_all(renamed_path, ec);
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string(), "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(std::filesystem::exists(linked / ".git"));
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET, INITIAL = "", "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+    ANSWERS, ANSWER_INDEX, CANCEL_AT = {}, 0, 0
+    otter.prompt.ask = function(_, cb, opts)
+      if opts ~= nil and opts.initial ~= nil then INITIAL = opts.initial end
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      if ANSWER_INDEX == CANCEL_AT then return end -- Esc: no on_submit
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+
+  const auto select_row = [&](const std::filesystem::path &path) {
+    for (std::size_t i = 0; i < panel->rows().size(); ++i)
+      if (generic_path_string(panel->rows()[i].id) ==
+          generic_path_string(path)) {
+        REQUIRE(panel->select_row(i));
+        return true;
+      }
+    return false;
+  };
+  const auto row_present = [&](const std::filesystem::path &path) {
+    for (const auto &row : panel->rows())
+      if (generic_path_string(row.id) == generic_path_string(path))
+        return true;
+    return false;
+  };
+
+  REQUIRE(select_row(linked));
+
+  // Move: the prompt prefills "<from>-moved", the answer accepts it, and the
+  // panel's list follows the directory.
+  view.safe_script(R"lua(
+    SEL = otter.git.panel_selection()
+    MOVE_TO = SEL.path .. "-moved"
+    ANSWERS = { MOVE_TO }; ANSWER_INDEX = 0; CANCEL_AT = 0
+  )lua");
+  execute_command(fx.app, "git_worktree_move");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_move";
+  });
+  CHECK(generic_path_string(
+            std::filesystem::path(view["INITIAL"].get<std::string>())) ==
+        generic_path_string(moved_path));
+  CHECK(generic_path_string(
+            std::filesystem::path(view["TARGET"].get<std::string>())) ==
+        generic_path_string(moved_path));
+  CHECK(notice_contains(fx.app, "Worktree moved"));
+  CHECK(std::filesystem::exists(moved_path / ".git"));
+  CHECK_FALSE(std::filesystem::exists(linked));
+  pump_service_until(fx.app, [&] { return row_present(moved_path); });
+  CHECK_FALSE(row_present(linked));
+
+  // The current worktree is refused before the prompt.
+  std::size_t current_index = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (panel->rows()[i].current)
+      current_index = i;
+  REQUIRE(current_index < panel->rows().size());
+  REQUIRE(panel->select_row(current_index));
+  view.safe_script("OP, TARGET = '', ''");
+  execute_command(fx.app, "git_worktree_move");
+  CHECK(fx.app.states().active_name() != "prompt");
+  CHECK(notice_contains(fx.app, "Cannot move the current worktree"));
+  CHECK(view["OP"].get<std::string>().empty());
+
+  // A manual rename leaves the admin record pointing at the old path. The
+  // unchanged default, an empty path and Esc change nothing; the new path
+  // repairs the record.
+  std::filesystem::rename(moved_path, renamed_path);
+  REQUIRE(select_row(moved_path)); // the record still names the old path
+
+  view.safe_script(R"lua(
+    SEL = otter.git.panel_selection()
+    ANSWERS = { SEL.path }; ANSWER_INDEX = 0; CANCEL_AT = 0
+  )lua");
+  view.safe_script("OP, TARGET = '', ''");
+
+  // A trailing separator is the same path after normalization. Checked
+  // before the plain default so the refusal is the only new notice.
+  view.safe_script(R"lua(
+    SLASH_ANSWER = SEL.path .. "/"
+    ANSWERS = { SLASH_ANSWER }; ANSWER_INDEX = 0; CANCEL_AT = 0
+  )lua");
+  REQUIRE(lua_type(view, "SLASH_ANSWER") == sol::type::string);
+  execute_command(fx.app, "git_worktree_repair");
+  CHECK(notice_contains(fx.app, "Enter the new path after the manual move"));
+  CHECK(view["OP"].get<std::string>().empty());
+
+  view.safe_script("ANSWERS = { SEL.path }; ANSWER_INDEX = 0; CANCEL_AT = 0");
+  execute_command(fx.app, "git_worktree_repair");
+  CHECK(notice_contains(fx.app, "Enter the new path after the manual move"));
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK(fx.app.states().active_name() != "prompt");
+
+  view.safe_script("ANSWERS = { '' }; ANSWER_INDEX = 0; CANCEL_AT = 0");
+  execute_command(fx.app, "git_worktree_repair");
+  CHECK(notice_contains(fx.app, "A worktree path is required"));
+  CHECK(view["OP"].get<std::string>().empty());
+
+  view.safe_script("ANSWER_INDEX = 0; CANCEL_AT = 1");
+  execute_command(fx.app, "git_worktree_repair");
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(view["OP"].get<std::string>().empty());
+
+  // The centre's burst limiter keeps five posts per second; the extra
+  // refusal above reaches that budget, so advance the window or the success
+  // line would be collapsed out of history.
+  fx.app.notifications().tick(std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(2),
+                              false);
+
+  // None of the refused runs reconnected the record: it still names the old
+  // path (prunable) rather than the renamed directory.
+  CHECK(git_text(root, {"worktree", "list", "--porcelain"})
+            .find(generic_path_string(moved_path)) != std::string::npos);
+  CHECK_FALSE(row_present(renamed_path));
+
+  view["RENAMED"] = renamed_path.string();
+  view.safe_script("ANSWERS = { RENAMED }; ANSWER_INDEX = 0; CANCEL_AT = 0");
+  execute_command(fx.app, "git_worktree_repair");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_repair";
+  });
+  CHECK(generic_path_string(
+            std::filesystem::path(view["TARGET"].get<std::string>())) ==
+        generic_path_string(renamed_path));
+  CHECK(notice_contains(fx.app, "Worktree repaired"));
+  pump_service_until(fx.app, [&] { return row_present(renamed_path); });
+  CHECK_FALSE(row_present(moved_path));
+}
+
+TEST_CASE("git actions: worktree move and repair reject misuse at the typed "
+          "seam") {
+  const auto root = make_git_repo("otter_ext9_wt_move_bad");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const std::filesystem::path linked =
+      otter::test::fresh_temp_dir("otter_ext9_wt_bad_linked");
+  const std::filesystem::path moved{linked.string() + "-moved"};
+  std::error_code ec;
+  std::filesystem::remove_all(moved, ec);
+  REQUIRE(otter::git::run(root, {"worktree", "add", linked.string(), "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view["LINKED"] = linked.string();
+  view["MOVED"] = moved.string();
+  view["WS"] = fx.app.workspace_root_string();
+  view.safe_script(R"lua(
+    NIL_FROM = otter.git.worktree_move(nil, MOVED, function(r) M1 = r end)
+    EMPTY_FROM = otter.git.worktree_move("", MOVED, function(r) M2 = r end)
+    NUM_FROM = otter.git.worktree_move(42, MOVED, function(r) M3 = r end)
+    TILDE_FROM = otter.git.worktree_move("~/x", MOVED, function(r) M4 = r end)
+    EMPTY_REP = otter.git.worktree_repair("", function(r) R1 = r end)
+    NUM_REP = otter.git.worktree_repair(42, function(r) R2 = r end)
+    ROOT_MOVE = otter.git.worktree_move(WS, MOVED, function(r) M5 = r end)
+  )lua");
+  CHECK(lua_integer(view, "NIL_FROM") == 0);
+  CHECK(lua_integer(view, "EMPTY_FROM") == 0);
+  CHECK(lua_integer(view, "NUM_FROM") == 0);
+  CHECK(lua_integer(view, "TILDE_FROM") == 0);
+  CHECK(lua_integer(view, "EMPTY_REP") == 0);
+  CHECK(lua_integer(view, "NUM_REP") == 0);
+  // The current workspace is refused by the binding (git allows a clean
+  // linked worktree move but not the current one).
+  CHECK(lua_integer(view, "ROOT_MOVE") == 0);
+
+  // Every misuse answered 0 without registering a callback and without
+  // touching the worktrees.
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(lua_type(view, "M1") == sol::type::nil);
+  CHECK(lua_type(view, "M2") == sol::type::nil);
+  CHECK(lua_type(view, "M3") == sol::type::nil);
+  CHECK(lua_type(view, "M4") == sol::type::nil);
+  CHECK(lua_type(view, "M5") == sol::type::nil);
+  CHECK(lua_type(view, "R1") == sol::type::nil);
+  CHECK(lua_type(view, "R2") == sol::type::nil);
+  CHECK_FALSE(std::filesystem::exists(moved));
+  CHECK(std::filesystem::exists(root / ".git"));
+  CHECK(std::filesystem::exists(linked / ".git"));
+
+  // A relative destination resolves against the repository root's parent.
+  const auto relative_target = root.parent_path() / "otter_ext9_wt_rel_to";
+  std::filesystem::remove_all(relative_target, ec);
+  view.safe_script(R"lua(
+    REL_ID = otter.git.worktree_move(LINKED, "otter_ext9_wt_rel_to",
+                                     function(r) REL = r end)
+  )lua");
+  CHECK(lua_integer(view, "REL_ID") > 0);
+  pump_service_until(fx.app,
+                     [&] { return lua_type(view, "REL") == sol::type::table; });
+  CHECK(view["REL"]["code"].get<int>() == 0);
+  CHECK(std::filesystem::exists(relative_target / ".git"));
+  CHECK_FALSE(std::filesystem::exists(linked));
+}
+
+TEST_CASE("git actions: worktree move and repair reject a relative path "
+          "without a bound root") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", "1");
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const std::string dir = otter::test::fresh_temp_dir("otter_ext9_wt_unbound");
+  std::filesystem::create_directories(dir);
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT", dir.c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  REQUIRE(app.git_cache() == nullptr);
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    REL_ID = otter.git.worktree_move("relative-leaf", "relative-moved",
+                                     function(r) REL = r end)
+    REP_ID = otter.git.worktree_repair("relative-renamed",
+                                       function(r) REP = r end)
+  )lua");
+  CHECK(lua_integer(view, "REL_ID") == 0);
+  CHECK(lua_integer(view, "REP_ID") == 0);
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK(lua_type(view, "REL") == sol::type::nil);
+  CHECK(lua_type(view, "REP") == sol::type::nil);
 }
 
 TEST_CASE("git smart: a clean merge merges the selected branch") {

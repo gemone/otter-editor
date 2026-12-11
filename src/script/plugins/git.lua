@@ -171,12 +171,16 @@ local function keyboard_busy()
   return focused ~= "" and otter.panel.kind(focused) == "terminal"
 end
 
--- Two product paths spelled the same. Windows may mix separators and differs
--- in case; symlinks and 8.3 aliases are not resolved (docs 16.2), so a miss
--- only falls back to the switch the policy normally avoids.
+-- Two product paths spelled the same. Fold separators, drop trailing
+-- separators, and on Windows fold case; symlinks and 8.3 aliases are not
+-- resolved (docs 16.2), so a miss only falls back to the switch the policy
+-- normally avoids.
 local function same_path(a, b)
   local function normalized(path)
     path = string.gsub(path, "\\", "/")
+    while #path > 1 and path:sub(-1) == "/" do
+      path = path:sub(1, -2)
+    end
     if package.config:sub(1, 1) == "\\" then
       path = string.lower(path)
     end
@@ -1573,6 +1577,66 @@ otter.command.register("git_worktree_unlock", {
   end,
 })
 
+otter.command.register("git_worktree_move", {
+  description = "Git: move the selected worktree",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = worktree_selection()
+    if row == nil then return end
+    if row.current then
+      post("warn", "Cannot move the current worktree")
+      return
+    end
+    local from = row.path
+    -- No confirmation card: a move is reversible. The binding/git refuse the
+    -- current, main and locked cases; a dirty worktree moves.
+    otter.prompt.ask("Worktree new path", function(path)
+      if path == "" then
+        post("warn", "A worktree path is required")
+        return
+      end
+      if path:sub(1, 1) == "~" then
+        post("warn", "Worktree path must be absolute ('~' is not expanded)")
+        return
+      end
+      run_typed(function(cb) return otter.git.worktree_move(from, path, cb) end,
+                "git worktree move failed", "Worktree moved", "worktree_move",
+                path)
+    end, { initial = from .. "-moved" })
+  end,
+})
+
+otter.command.register("git_worktree_repair", {
+  description = "Git: repair the selected worktree after a manual move",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = worktree_selection()
+    if row == nil then return end
+    local old_path = row.path
+    otter.prompt.ask("New path of the moved worktree (repair)", function(path)
+      if path == "" then
+        post("warn", "A worktree path is required")
+        return
+      end
+      -- Bare repair reports the broken gitdir but does not reconnect it: the
+      -- new path must be entered, not the unchanged default.
+      if same_path(path, old_path) then
+        post("warn", "Enter the new path after the manual move")
+        return
+      end
+      if path:sub(1, 1) == "~" then
+        post("warn", "Worktree path must be absolute ('~' is not expanded)")
+        return
+      end
+      run_typed(function(cb) return otter.git.worktree_repair(path, cb) end,
+                "git worktree repair failed", "Worktree repaired",
+                "worktree_repair", path)
+    end, { initial = old_path })
+  end,
+})
+
 otter.command.register("git_worktree_add", {
   description = "Git: add a linked worktree",
   category = "git",
@@ -2218,6 +2282,8 @@ if menu ~= nil then
       { label = "Remove",        command = "git_worktree_remove" },
       { label = "Lock",          command = "git_worktree_lock" },
       { label = "Unlock",        command = "git_worktree_unlock" },
+      { label = "Move…",         command = "git_worktree_move" },
+      { label = "Repair…",       command = "git_worktree_repair" },
       { label = "Prune stale",   command = "git_worktree_prune" },
     }
   end
@@ -2243,6 +2309,8 @@ otter.keymap.bind({
     N = "git_remote_add",
     -- The Worktrees page's write actions, reachable on an empty page.
     W = "git_worktree_add",
+    M = "git_worktree_move",
+    E = "git_worktree_repair",
     P = "git_worktree_prune",
     u = "git_undo",
     U = "git_redo",

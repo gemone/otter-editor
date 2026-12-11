@@ -397,6 +397,29 @@ bool App::git_worktree_unlock(std::uint64_t job_id,
                                            std::move(path)));
 }
 
+bool App::git_worktree_move(std::uint64_t job_id, std::filesystem::path from,
+                            std::filesystem::path to) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_worktree_move(
+                  *git_cache_->root(), std::move(from), std::move(to)));
+}
+
+bool App::git_worktree_repair(std::uint64_t job_id,
+                              std::filesystem::path path) {
+  // A bare repair does not fix a moved worktree: the path is the command.
+  if (path.empty())
+    return false;
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_worktree_repair(*git_cache_->root(),
+                                                   {std::move(path)}));
+}
+
 bool App::git_worktree_prune(std::uint64_t job_id) {
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())

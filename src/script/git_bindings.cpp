@@ -5,6 +5,7 @@
 #include "git/client.h"
 #include "git/overwrite.h"
 #include "git/patch.h"
+#include "platform/path.h"
 #include "script/binding_support.h"
 #include "script/git_jobs.h"
 #include "script/script.h"
@@ -106,6 +107,48 @@ std::optional<std::filesystem::path> worktree_path_arg(sol::object value) {
   auto path = path_from_utf8(text);
   if (!path || path->empty() || path->is_relative())
     return std::nullopt;
+  return path;
+}
+
+// A worktree move/repair path with otter.git.worktree_add's contract: a
+// non-string is misuse; a leading '~' is refused rather than expanded; a
+// relative path joins the parent directory of the bound repository root (the
+// base a worktree lives beside, never inside); the result must be absolute.
+// No session or repository is a refusal too. Returns nullopt after one
+// warning, so the caller answers id 0 without a callback.
+std::optional<std::filesystem::path>
+resolve_worktree_write_path(app::App *app, std::string_view where,
+                            sol::object value) {
+  if (app == nullptr) {
+    log_.warning("{}: no editor session", where);
+    return std::nullopt;
+  }
+  const auto text = read_string(where, value);
+  if (!text)
+    return std::nullopt;
+  // '~' is never expanded: a relative path would become a literal "~"
+  // directory beside the repo.
+  if (!text->empty() && text->front() == '~') {
+    log_.warning("{}: '~' paths are not expanded; use an absolute path",
+                 where);
+    return std::nullopt;
+  }
+  auto path = path_from_utf8(*text);
+  if (!path || path->empty()) {
+    log_.warning("{}: invalid path", where);
+    return std::nullopt;
+  }
+  git::State_cache *cache = app->git_cache();
+  if (cache == nullptr || !cache->root()) {
+    log_.warning("{}: no bound repository", where);
+    return std::nullopt;
+  }
+  if (path->is_relative())
+    *path = (cache->root()->parent_path() / *path).lexically_normal();
+  if (path->is_relative()) {
+    log_.warning("{}: path must be absolute", where);
+    return std::nullopt;
+  }
   return path;
 }
 
@@ -677,6 +720,73 @@ void Git_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "git.worktree_unlock", "path:string, cb:function",
                    "integer");
 
+  // otter.git.worktree_move(from, to, cb): move a linked worktree. Both
+  // paths follow worktree_add's contract (a '~' prefix is refused, a
+  // relative path resolves beside the repository root); a destination that
+  // is already a worktree is refused by the kernel's pre-flight. git itself
+  // refuses the main and locked worktrees but not the current one, so the
+  // current workspace is refused here; a dirty worktree moves (reversible).
+  git.set_function(
+      "worktree_move",
+      [app, &engine](sol::object from_obj, sol::object to_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return guarded("otter.git.worktree_move", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         auto from = resolve_worktree_write_path(
+                             app, "otter.git.worktree_move", from_obj);
+                         if (!from)
+                           return 0;
+                         const std::string workspace =
+                             app->workspace_root_string();
+                         if (!workspace.empty()) {
+                           const auto workspace_path = path_from_utf8(workspace);
+                           if (workspace_path &&
+                               platform::normalize_for_comparison(*from) ==
+                                   platform::normalize_for_comparison(
+                                       *workspace_path)) {
+                             log_.warning("otter.git.worktree_move: cannot "
+                                          "move the current worktree");
+                             return 0;
+                           }
+                         }
+                         auto to = resolve_worktree_write_path(
+                             app, "otter.git.worktree_move", to_obj);
+                         if (!to)
+                           return 0;
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, from = std::move(*from),
+                              to = std::move(*to)](std::uint64_t id) {
+                               return app->git_worktree_move(id, from, to);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.worktree_move",
+                   "from:string, to:string, cb:function", "integer");
+
+  // otter.git.worktree_repair(path, cb): reconnect admin data after a manual
+  // move. A bare repair does not fix a moved worktree, so the new path is
+  // required (the command layer also refuses the unchanged default).
+  git.set_function(
+      "worktree_repair",
+      [app, &engine](sol::object path_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return guarded("otter.git.worktree_repair", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         auto path = resolve_worktree_write_path(
+                             app, "otter.git.worktree_repair", path_obj);
+                         if (!path)
+                           return 0;
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, path = std::move(*path)](std::uint64_t id) {
+                               return app->git_worktree_repair(id, path);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.worktree_repair", "path:string, cb:function",
+                   "integer");
+
   // otter.git.worktree_add(path, branch?, cb): a relative path resolves
   // against the parent directory of the bound repository root (the kernel
   // refuses a path inside the repository as nested); a leading '~' is
@@ -689,11 +799,6 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::variadic_args va) -> std::uint64_t {
         return guarded("otter.git.worktree_add", std::uint64_t{0},
                        [&]() -> std::uint64_t {
-                         if (app == nullptr) {
-                           log_.warning(
-                               "otter.git.worktree_add: no editor session");
-                           return 0;
-                         }
                          sol::protected_function cb;
                          std::string branch;
                          if (va.size() == 1) {
@@ -725,38 +830,10 @@ void Git_bindings::bind_all(sol::state &lua) {
                                "branch?, cb");
                            return 0;
                          }
-                         const auto text =
-                             read_string("otter.git.worktree_add", path_obj);
-                         if (!text)
+                         auto path = resolve_worktree_write_path(
+                             app, "otter.git.worktree_add", path_obj);
+                         if (!path)
                            return 0;
-                         // '~' is never expanded: a relative path would
-                         // become a literal "~" directory beside the repo.
-                         if (!text->empty() && text->front() == '~') {
-                           log_.warning(
-                               "otter.git.worktree_add: '~' paths are not "
-                               "expanded; use an absolute path");
-                           return 0;
-                         }
-                         auto path = path_from_utf8(*text);
-                         if (!path || path->empty()) {
-                           log_.warning(
-                               "otter.git.worktree_add: invalid path");
-                           return 0;
-                         }
-                         git::State_cache *cache = app->git_cache();
-                         if (cache == nullptr || !cache->root()) {
-                           log_.warning("otter.git.worktree_add: no bound "
-                                        "repository");
-                           return 0;
-                         }
-                         if (path->is_relative())
-                           *path = (cache->root()->parent_path() / *path)
-                                       .lexically_normal();
-                         if (path->is_relative()) {
-                           log_.warning("otter.git.worktree_add: path must be "
-                                        "absolute");
-                           return 0;
-                         }
                          return start_git_job(
                              engine, *app, std::move(cb),
                              [app, path = std::move(*path),

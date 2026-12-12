@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (258 rows at this revision: 243 dotted declarations + 15 doc: rows) by
+-- (261 rows at this revision: 246 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -1056,6 +1056,36 @@ function otter.git.remote_add(name, url, cb) end
 ---@return integer
 function otter.git.remote_remove(name, cb) end
 
+---Fetch from `remote` (`git fetch`), or from git's default remote when
+---`remote` is empty or nil. cb receives the same result table as run_async;
+---returns the job id or 0. The job runs on the network lane with the 120 s
+---network deadline. A non-nil, non-string remote is misuse (one warning, no
+---job); the kernel refuses a leading '-' or a control byte without spawning
+---git.
+---@param remote string?
+---@param cb function
+---@return integer
+function otter.git.fetch(remote, cb) end
+
+---Pull the upstream branch (`git pull --no-edit`; the no-edit guard keeps a
+---merge from opening an editor). cb receives the same result table as
+---run_async; returns the job id or 0. The job runs on the network lane with
+---the 120 s network deadline. A conflicting pull leaves the conflicts in the
+---index and worktree for the caller to resolve (merge or rebase, following
+---the user's pull.* configuration).
+---@param cb function
+---@return integer
+function otter.git.pull(cb) end
+
+---Push the current branch to `remote` (`git push`), or to git's default
+---remote when `remote` is empty or nil. cb receives the same result table as
+---run_async; returns the job id or 0. The job runs on the network lane with
+---the 120 s network deadline. The same remote validation as fetch applies.
+---@param remote string?
+---@param cb function
+---@return integer
+function otter.git.push(remote, cb) end
+
 ---Create the branch `name` and check it out (`git checkout -b name`). cb
 ---receives the same result table as run_async; returns the job id or 0 (a
 ---non-string name, no session/repository). An empty name, a leading '-' or a
@@ -1188,6 +1218,13 @@ function otter.git.set_history_all(all) end
 --     { label = "Create branch…",  command = "git_branch_create" },
 --     { label = "Rename branch…",  command = "git_branch_rename" },
 --     { label = "Delete branch",   command = "git_branch_delete" },
+--   },
+--   remotes = {
+--     { label = "Add remote…",   command = "git_remote_add" },
+--     { label = "Remove remote", command = "git_remote_remove" },
+--     { label = "Fetch",         command = "git_fetch" },
+--     { label = "Pull",          command = "git_pull" },
+--     { label = "Push",          command = "git_push" },
 --   },
 --   history = {
 --     { label = "Open commit",        command = "git_panel_open" },
@@ -1348,15 +1385,17 @@ otter.git.panel = {}
 -- "stash_pop"|"stash_apply"|"stash_drop"|"worktree_add"|"worktree_prune"|
 -- "worktree_remove"|"worktree_lock"|"worktree_unlock"|"worktree_move"|
 -- "worktree_repair"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
--- "branch_create"|"branch_delete"|"branch_rename"|
+-- "branch_create"|"branch_delete"|"branch_rename"|"fetch"|"pull"|"push"|
 -- "undo"|"redo", target = string} ("" when the operation has no single
 -- target; op="checkout" targets the branch name for a smart checkout and the
--- 7-char oid for a History checkout). on_git_conflict fires when a smart
+-- 7-char oid for a History checkout; fetch/push target the remote ("" for the
+-- default) and pull targets ""). on_git_conflict fires when a smart
 -- merge, a rebase, a
 -- single-commit revert, a cherry-pick, a stash pop or a stash apply leaves
 -- conflicts with
--- {op = "merge"|"rebase"|"revert"|"cherry_pick"|"stash_pop"|"stash_apply",
--- target = string, out = string} (the command output that named the conflict).
+-- {op = "merge"|"rebase"|"revert"|"cherry_pick"|"stash_pop"|"stash_apply"|
+-- "pull", target = string, out = string} (the command output that named the
+-- conflict).
 
 -- otter.prompt: the generic redirect text prompt (G-L2). The callbacks stay
 -- protected Lua functions held by the dialog; on_submit receives the final

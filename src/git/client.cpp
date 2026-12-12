@@ -2149,6 +2149,22 @@ Git_request Client::submit_git(std::filesystem::path root,
       std::move(preflight));
 }
 
+Git_request Client::submit_network_git(std::filesystem::path root,
+                                       std::vector<std::string> args,
+                                       std::chrono::milliseconds timeout,
+                                       Preflight preflight) {
+  // Same copy-then-capture rule as submit_git; the only difference is the
+  // lane, so a fetch/pull/push never blocks the local status/write FIFO.
+  const std::filesystem::path work_root = root;
+  return submit_runner(
+      Lane::network,
+      [work_root, args = std::move(args),
+       timeout](std::stop_token stop) -> Command_result {
+        return run(work_root, args, timeout, stop);
+      },
+      std::move(preflight));
+}
+
 Git_request Client::request_raw(std::filesystem::path repo_root,
                                 std::vector<std::string> args,
                                 std::chrono::milliseconds timeout) {
@@ -2303,6 +2319,42 @@ Git_request Client::request_remote_remove(std::filesystem::path repo_root,
   return submit_git(std::move(repo_root),
                     {"remote", "remove", "--", std::move(name)},
                     k_local_timeout);
+}
+
+Git_request Client::request_fetch(std::filesystem::path repo_root,
+                                  std::string remote) {
+  if (impl_->shutting_down)
+    return {};
+  // An empty remote means git's default; a supplied one is positional, so
+  // the name validation keeps it from ever reading as an option.
+  if (!remote.empty() && !valid_name(remote))
+    return rejected_git("invalid remote name");
+  std::vector<std::string> args{"fetch"};
+  if (!remote.empty())
+    args.push_back(std::move(remote));
+  return submit_network_git(std::move(repo_root), std::move(args),
+                            k_network_timeout);
+}
+
+Git_request Client::request_pull(std::filesystem::path repo_root) {
+  if (impl_->shutting_down)
+    return {};
+  // --no-edit keeps a merge from opening an editor; there is no prompt UI.
+  return submit_network_git(std::move(repo_root), {"pull", "--no-edit"},
+                            k_network_timeout);
+}
+
+Git_request Client::request_push(std::filesystem::path repo_root,
+                                 std::string remote) {
+  if (impl_->shutting_down)
+    return {};
+  if (!remote.empty() && !valid_name(remote))
+    return rejected_git("invalid remote name");
+  std::vector<std::string> args{"push"};
+  if (!remote.empty())
+    args.push_back(std::move(remote));
+  return submit_network_git(std::move(repo_root), std::move(args),
+                            k_network_timeout);
 }
 
 Git_request Client::request_stash_push(std::filesystem::path repo_root,

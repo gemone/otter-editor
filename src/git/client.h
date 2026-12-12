@@ -518,6 +518,19 @@ public:
                                  std::string name, std::string url);
   Git_request request_remote_remove(std::filesystem::path repo_root,
                                     std::string name);
+
+  // Network writes (fetch/pull/push), all on the network lane with
+  // k_network_timeout. `remote` empty means git's default remote; a
+  // non-empty one must pass the same name validation as the other writes
+  // (no leading '-', no control byte), so a caller value can never become an
+  // option. Pull runs `git pull --no-edit` (the guard keeps a merge from
+  // opening an editor); no confirmation lives in the kernel. Main thread
+  // only.
+  Git_request request_fetch(std::filesystem::path repo_root,
+                            std::string remote);
+  Git_request request_pull(std::filesystem::path repo_root);
+  Git_request request_push(std::filesystem::path repo_root,
+                           std::string remote);
   Git_request request_stash_push(std::filesystem::path repo_root,
                                  std::string message);
   Git_request request_stash_pop(std::filesystem::path repo_root,
@@ -663,6 +676,14 @@ private:
                          std::vector<std::string> args,
                          std::chrono::milliseconds timeout,
                          Preflight preflight = {});
+
+  // The shared entry for the typed network writes (fetch/pull/push): the
+  // same settle rules and slot shape as submit_git, but on the network lane
+  // with its own deadline.
+  Git_request submit_network_git(std::filesystem::path root,
+                                 std::vector<std::string> args,
+                                 std::chrono::milliseconds timeout,
+                                 Preflight preflight = {});
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

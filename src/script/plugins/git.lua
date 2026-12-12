@@ -2304,6 +2304,109 @@ otter.command.register("git_remote_remove", {
   end,
 })
 
+-- -- G18-EXT20: network actions --------------------------------------------
+
+-- A Remotes card acts on the row it was opened from; a key or an empty page
+-- uses git's default remote (""). The ROW only counts while the git panel
+-- holds focus: a hidden panel keeps its old selection, and a key pressed from
+-- the editor must not inherit it. Fetch and Push honor the row; Pull
+-- integrates the upstream and takes no remote.
+local function selected_remote()
+  local focused = otter.panel.focused()
+  if focused == "" or otter.panel.kind(focused) ~= "git" then
+    return ""
+  end
+  local row = otter.git.panel_selection()
+  if row ~= nil and row.tab == "remotes" and type(row.name) == "string"
+     and row.name ~= "" then
+    return row.name
+  end
+  return ""
+end
+
+-- Fetch and Push run on the network lane; the typed binding still takes an
+-- optional remote. Pull integrates the upstream and is the only one that can
+-- leave a merge (or rebase) conflict behind. None of the three records undo:
+-- a network transport is not an Otter state move.
+otter.command.register("git_fetch", {
+  description = "Git: fetch a remote",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local remote = selected_remote()
+    run_typed(function(cb) return otter.git.fetch(remote, cb) end,
+              "git fetch failed", "Fetched", "fetch", remote)
+  end,
+})
+
+otter.command.register("git_pull", {
+  description = "Git: pull the upstream branch",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local id = otter.git.pull(function(result)
+      if result.cancelled then
+        return
+      end
+      if result.code == 0 then
+        otter.git.refresh_status()
+        emit_operation("pull", "")
+        post("info", "Pulled")
+        return
+      end
+      if has_conflict(result) then
+        otter.git.refresh_status()
+        -- The integration may be a merge or a rebase (pull.rebase), so the op
+        -- names the pull rather than guessing; the conflict latch and
+        -- auto-open ignore the op.
+        emit_conflict("pull", "", conflict_output(result))
+        post("warn", "Pull left conflicts — resolve them, then commit (merge) "
+                       .. "or continue the rebase in a terminal; or abort the "
+                       .. "operation from the Branches menu.")
+        return
+      end
+      post("error", failure_text(result, "git pull failed"))
+    end)
+    if id == 0 then
+      post("warn", "Git is unavailable")
+    end
+  end,
+})
+
+otter.command.register("git_push", {
+  description = "Git: push the current branch",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local remote = selected_remote()
+    local title = remote ~= ""
+        and ("Push to " .. remote .. "?") or "Push the current branch?"
+    local detail = remote ~= ""
+        and ("Commits will be pushed to " .. remote .. ".")
+        or "Commits will be pushed to the upstream remote."
+    otter.message.post("warn", title, {
+      source = "git",
+      detail = detail,
+      actions = {
+        {
+          label = "Push",
+          run = function()
+            -- The card can sit while the mode never changes; keep the
+            -- read-only guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            run_typed(function(cb) return otter.git.push(remote, cb) end,
+                      "git push failed", "Pushed", "push", remote)
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
 -- -- G18-EXT15: local branch actions --------------------------------------
 
 otter.command.register("git_branch_create", {
@@ -3109,6 +3212,9 @@ if menu ~= nil then
     menu.remotes = {
       { label = "Add remote…",   command = "git_remote_add" },
       { label = "Remove remote", command = "git_remote_remove" },
+      { label = "Fetch",         command = "git_fetch" },
+      { label = "Pull",          command = "git_pull" },
+      { label = "Push",          command = "git_push" },
     }
   end
   if menu.history == nil then
@@ -3161,6 +3267,10 @@ otter.keymap.bind({
     -- pointer, so an empty page needs its own entry into the write actions.
     T = "git_tag_create",
     N = "git_remote_add",
+    -- The network actions reach the default remote on an empty page too.
+    F = "git_fetch",
+    L = "git_pull",
+    S = "git_push",
     b = "git_branch_create",
     -- The Worktrees page's write actions, reachable on an empty page.
     W = "git_worktree_add",

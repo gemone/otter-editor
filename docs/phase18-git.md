@@ -610,6 +610,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT17 | 面板配置补齐 `default_tab` 与 `tabs_enabled`。`default_tab` 只接受七个契约名之一，非法/缺失回 `"status"`；仅**首次显示**选中它（被禁用时先回 `status`（若启用）再回第一个启用项），后续 show 不重置用户已切换的标签。`tabs_enabled` 为契约名的 1-based 数组，未知项与重复项丢弃、保留首次出现；缺失/空/全非法视为全开（标签条永不为空），启用项保持 `tab_order` 顺序。配置禁用当前活动标签时，面板落到 `default_tab`（若启用）或第一个启用项；禁用项不会出现在标签条，next/prev 只在启用项间循环。PRD 草图的 `tabs.enabled` 在扁平表上即 `tabs_enabled`。 |
 | EXT18 | 工作树 add/remove 入会话 undo 栈（不碰 HEAD）。成功的内建 `git_worktree_add` 记 `{kind="worktree_add", path=<命令原串>, branch=<分支；detached 为 "">, label="add worktree <path>"}`；内建 `git_worktree_remove` 记 `{kind="worktree_remove", path=<行路径>, branch=<行分支；"(detached)" 归一为 "">, label="remove worktree <path>"}`。Undo：add 的逆是 remove（先 force=false；内核报 "force required" 时弹「Remove worktree <path> anyway?」卡，Cancel 保留记录、Force 复检只读后以 force=true 重试）；remove 的逆是按同一路径重新 add（branch 非空走 existing，空走 detached）。Redo 重放原方向，remove 方向同样先 force=false 并复用强制卡。成功发 `on_git_operation {op="undo"|"redo", target=<worktree path>}` 并刷新状态；失败/取消保留记录。lock/unlock/move/repair/prune 不入栈；typed `otter.git.worktree_add/remove` 直调不入栈；undo/redo 自身不产生新记录。 |
 | EXT19 | Status 面板对 worktree_vs_index 行自动改看「index vs 未保存 buffer」。命中条件：同路径的 tab 存在且 `modified()`，文档非流式且不超过 8 MiB（diff 侧上限），行不是 worktree 删除态；未命中时仍走原有磁盘 diff。命中时快照 `text_in_range(0, byte_length())`，内核 `request_index_blob`（`git show :<path>`，新 typed 读）取 index 字节，两处唯一临时文件写快照与 index 后跑 `git diff --no-index`，旧侧=index、新侧=buffer（行标签仍为 `a/<path> (index)` / `b/<path> (worktree)`）。index 读取/临时文件失败自动回退磁盘 diff；staged 行（index_vs_head）、untracked、commit range、missing/gone 行行为不变。buffer 快照带 64 位内容键：同键的活 pair 只重聚焦，不同键先关闭该路径旧 pair/在途 build 再建新 pair（不叠加窗格）。 |
+| EXT20 | Fetch / Pull / Push：Remotes 右键追加 Fetch / Pull / Push（共五行，在九行上限内），`<leader>g F` / `L` / `S` 直达。三者都在内核 network lane（`k_network_timeout`，120 s）执行；runner 已集中注入 `GIT_TERMINAL_PROMPT=0`，缺凭据直接失败而不会卡在终端提示，Otter 不提供提示 UI。Fetch/Push 接受可选 remote（空 = git 默认；非空复用 `valid_name`，`-` 开头或控制字符以 id 0 的 failed 结果收口、不 spawn git）；git 面板聚焦时从 Remotes 选中行取 remote（右键卡与面板内的键位），面板隐藏/失焦或在编辑器里按键时用默认远程。Pull 固定 `git pull --no-edit`（no-edit 保证合并不打开编辑器）。成功分别发 `on_git_operation {op="fetch"|"pull"|"push", target=<remote；pull 为 "">}`、刷新状态并 post `Fetched` / `Pulled` / `Pushed`；失败 post git 的错误文本。Push 先弹确认卡：选中 remote 时标题「Push to <remote>?」、detail 指向该 remote；否则「Push the current branch?」并指向 upstream。Push 动作复检只读后提交。Pull 冲突（`has_conflict`）：发 `on_git_conflict {op="pull", target="", out=原文}`、刷新状态、由既有 hook 在下次 status 安装时打开首个冲突文件，并提示「Pull left conflicts — resolve them, then commit (merge) or continue the rebase in a terminal; or abort the operation from the Branches menu.」（`op="pull"` 不猜合并/变基：`pull.rebase` 由用户配置决定）。三者都不入 undo 栈。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -668,6 +669,25 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `(path, cb)` 仍是省略 force 的简写。`worktree_prune(cb)` 只清掉目录已消失的
   管理记录，成功文案是 `Prune complete`（空跑也如实报告）。typed worktree 写
   在没有绑定仓库时返回 0 并不回调。
+- 网络（EXT20）：`fetch(remote?, cb)`、`pull(cb)`、`push(remote?, cb)` 三个
+  typed 写，全部提交到 network lane（`k_network_timeout`，120 s），不占本地
+  status/写队列。`remote` 省略、`nil` 或 `""` 都表示 git 默认远程，命令分别是
+  `git fetch`、`git pull --no-edit`、`git push`；非空 remote 作为位置参数追加，
+  并由内核复用 `valid_name`（`-` 开头或含控制字符的值以 id 0 的 failed
+  结果收口，**不 spawn git**；空串表示默认远程，不会走到校验），所以调用值
+  永远不会变成选项。`pull` 不接受
+  remote，固定带 `--no-edit`，因此合并不打开编辑器。回调的参数规则：尾随
+  function 必需；remote 必须是 string 或 nil（nil = 默认），否则一条警告并返回
+  0、不注册回调。认证限制：runner 统一注入 `GIT_TERMINAL_PROMPT=0`，git 自身的
+  终端凭据提示不出现；HTTPS 凭据必须由已配置的 credential helper（或 SSH
+  key/agent）提供，缺失时 fetch/push 直接以 git 的错误文本失败，Otter 不提供
+  凭据输入 UI。注意 ssh/GPG 自己仍可能通过 `/dev/tty` 询问 passphrase 或 host
+  key（从终端启动 Otter 时），直到 120 s 网络超时才被杀掉；需要全非交互时请用
+  ssh-agent 或 BatchMode 配置。
+  成功/失败都通过回调结果表返回；内建插件成功时刷新状态并发
+  `on_git_operation`（见 16.1 EXT20），三者都不入 undo 栈。typed 直调在
+  没有绑定仓库时返回 0 且不回调；只读拒绝由内建命令（D13 的 writable）负责，
+  typed 直调本身不检查只读——与其它 typed 写一致。
 - worktree move/repair（EXT9）：`worktree_move(from, to, cb)` 跑
   `git worktree move -- <from> <to>`，`worktree_repair(path, cb)` 跑
   `git worktree repair -- <path>`（裸 `repair` 只报告坏掉的 gitdir、不重连
@@ -785,9 +805,10 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `worktree_remove`/`worktree_lock`/`worktree_unlock`/`worktree_move`/
   `worktree_repair`/`undo`/`redo`/
   `tag_create`/`tag_delete`/`remote_add`/`remote_remove`/
-  `branch_create`/`branch_delete`/`branch_rename`；
+  `branch_create`/`branch_delete`/`branch_rename`/`fetch`/`pull`/`push`；
   冲突钩子的 `op` 为 `merge`/`rebase`/`revert`/`cherry_pick`/`stash_pop`/
-  `stash_apply`，`out` 是点名冲突的命令输出。
+  `stash_apply`/`pull`，`out` 是点名冲突的命令输出。
+  `fetch`/`push` 的 `target` 是 remote（默认远程为 `""`），`pull` 为 `""`。
   revert 的成功 `on_git_operation` 与冲突 `on_git_conflict` 的 `target` 统一为
   7 位短 oid（与成功侧一致），`out` 仍是冲突输出原文。
 - 单提交 revert（EXT6）：History 右键 `Revert commit` 或 `<leader>g v` 跑
@@ -933,8 +954,6 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - `diff.colors` 调色板配置。
 - `timeouts{}` 配置（超时为内核常量）。
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
-- K7：Fetch / Pull / Push（网络 lane 只服务自定义 shell 命令）。本地分支的
-  切换走既有的 smart checkout；创建 / 删除 / 重命名已在 EXT15 落地。
 - K5：逐行 stage 的 diff 选行 UI（内核 patch builder 与
   `request_apply_patch` 已备，V3 明确不做 diff 内 stage）。
 - L2/K10：`GIT_EDITOR` 编辑器提交流（`request_editor` 已备；`git_commit` 仍是

@@ -14268,14 +14268,15 @@ TEST_CASE("git menu: every tab builds its own card") {
   app.pump_frame_for_test();
   REQUIRE(app.popup_count() == 0);
 
-  // Remotes: Add remote… / Remove remote, titled by the remote name.
+  // Remotes: Add remote… / Remove remote / Fetch / Pull / Push, titled by the
+  // remote name.
   git_panel_go_to(app, "Remotes");
   REQUIRE(view->active_tab_name() == "remotes");
   pump_service_until(app, [&] { return view->rows().size() == 1; });
   REQUIRE(view->rows()[0].name == "origin");
   right_press_git_row(app, *view, 0);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 2);
+  CHECK(app.popup_action_count() == 5);
   CHECK(app.popup_front_title() == "origin");
   otter::sdl::push_key(otter::sdl::Key::escape);
   app.pump_frame_for_test();

@@ -492,6 +492,32 @@ bool App::git_branch_rename(std::uint64_t job_id, std::string from,
                                                  std::move(to)));
 }
 
+bool App::git_fetch(std::uint64_t job_id, std::string remote) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_fetch(*git_cache_->root(),
+                                         std::move(remote)));
+}
+
+bool App::git_pull(std::uint64_t job_id) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(job_id,
+                          git_client_->request_pull(*git_cache_->root()));
+}
+
+bool App::git_push(std::uint64_t job_id, std::string remote) {
+  if (!git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  return git_submit_typed(
+      job_id, git_client_->request_push(*git_cache_->root(),
+                                        std::move(remote)));
+}
+
 bool App::git_cancel_job(std::uint64_t job_id) {
   const auto it = git_pending_.find(job_id);
   if (it == git_pending_.end())

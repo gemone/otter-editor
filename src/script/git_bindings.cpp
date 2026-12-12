@@ -1010,6 +1010,117 @@ void Git_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "git.remote_remove", "name:string, cb:function",
                    "integer");
 
+  // otter.git.fetch(remote?, cb) and otter.git.push(remote?, cb): the network
+  // transports, submitted on the kernel's network lane. `(cb)` uses git's
+  // default remote; `(remote, cb)` names one. A remote must be a string or
+  // nil (which means the default); the kernel rejects a leading '-' or a
+  // control byte without spawning git, so a caller value can never become an
+  // option.
+  git.set_function(
+      "fetch",
+      [app, &engine](sol::variadic_args va) -> std::uint64_t {
+        return guarded("otter.git.fetch", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning("otter.git.fetch: no editor session");
+                           return 0;
+                         }
+                         if (va.size() < 1 || va.size() > 2 ||
+                             va[va.size() - 1].get_type() !=
+                                 sol::type::function) {
+                           log_.warning(
+                               "otter.git.fetch: expected remote?, cb");
+                           return 0;
+                         }
+                         std::string remote;
+                         if (va.size() == 2) {
+                           if (va[0].get_type() == sol::type::string)
+                             remote = va[0].as<std::string>();
+                           else if (va[0].get_type() != sol::type::nil) {
+                             log_.warning("otter.git.fetch: remote must be a "
+                                          "string or nil");
+                             return 0;
+                           }
+                         }
+                         sol::protected_function cb =
+                             va[va.size() - 1].as<sol::protected_function>();
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, remote = std::move(remote)](
+                                 std::uint64_t id) {
+                               return app->git_fetch(id, remote);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.fetch", "remote:string?, cb:function",
+                   "integer");
+
+  // otter.git.pull(cb): `git pull --no-edit` on the network lane; the
+  // no-edit guard keeps a merge from opening an editor. It takes no remote,
+  // and the single trailing callback is required exactly as for fetch/push.
+  git.set_function(
+      "pull",
+      [app, &engine](sol::variadic_args va) -> std::uint64_t {
+        return guarded("otter.git.pull", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning("otter.git.pull: no editor session");
+                           return 0;
+                         }
+                         if (va.size() != 1 ||
+                             va[0].get_type() != sol::type::function) {
+                           log_.warning("otter.git.pull: expected cb");
+                           return 0;
+                         }
+                         sol::protected_function cb =
+                             va[0].as<sol::protected_function>();
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app](std::uint64_t id) {
+                               return app->git_pull(id);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.pull", "cb:function", "integer");
+
+  git.set_function(
+      "push",
+      [app, &engine](sol::variadic_args va) -> std::uint64_t {
+        return guarded("otter.git.push", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning("otter.git.push: no editor session");
+                           return 0;
+                         }
+                         if (va.size() < 1 || va.size() > 2 ||
+                             va[va.size() - 1].get_type() !=
+                                 sol::type::function) {
+                           log_.warning("otter.git.push: expected remote?, cb");
+                           return 0;
+                         }
+                         std::string remote;
+                         if (va.size() == 2) {
+                           if (va[0].get_type() == sol::type::string)
+                             remote = va[0].as<std::string>();
+                           else if (va[0].get_type() != sol::type::nil) {
+                             log_.warning("otter.git.push: remote must be a "
+                                          "string or nil");
+                             return 0;
+                           }
+                         }
+                         sol::protected_function cb =
+                             va[va.size() - 1].as<sol::protected_function>();
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, remote = std::move(remote)](
+                                 std::uint64_t id) {
+                               return app->git_push(id, remote);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.push", "remote:string?, cb:function",
+                   "integer");
+
   // otter.git.branch_create(name, cb): `git checkout -b <name>`, i.e. create
   // and check out. The kernel validates the name before any process starts.
   git.set_function(

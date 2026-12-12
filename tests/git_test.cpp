@@ -4037,6 +4037,57 @@ std::filesystem::path make_commit_repo(const std::string &name,
   return root;
 }
 
+// A bare origin plus two working clones. `first` seeds the branch and pushes
+// it; `second` starts from the same tip. Both track origin/main, so a
+// fetch/pull/push with an empty remote uses the default.
+struct Network_repo {
+  std::filesystem::path base;
+  std::filesystem::path bare;
+  std::filesystem::path first;
+  std::filesystem::path second;
+};
+
+Network_repo make_network_repo(const std::string &name) {
+  Network_repo repo;
+  repo.base = otter::test::fresh_temp_dir(name);
+  std::filesystem::create_directories(repo.base);
+  repo.bare = repo.base / "remote.git";
+  repo.first = repo.base / "first";
+  repo.second = repo.base / "second";
+  REQUIRE(otter::git::run(repo.base,
+                          {"init", "--bare", "-q", "-b", "main",
+                           repo.bare.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(repo.base,
+                          {"clone", "-q", repo.bare.string(),
+                           repo.first.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_file(repo.first / "a.txt", "base\n");
+  git_ok(repo.first, {"add", "-A"});
+  commit_with_date(repo.first, "base", 0);
+  git_ok(repo.first, {"push", "-q", "-u", "origin", "main"});
+  REQUIRE(otter::git::run(repo.base,
+                          {"clone", "-q", repo.bare.string(),
+                           repo.second.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A kernel pull that merges needs a repo-local identity (CI has no global
+  // gitconfig); pin autocrlf so merge checkouts are byte-stable.
+  for (const auto &work : {repo.first, repo.second}) {
+    git_ok(work, {"config", "user.name", "otter"});
+    git_ok(work, {"config", "user.email", "otter@test"});
+    git_ok(work, {"config", "core.autocrlf", "false"});
+  }
+  return repo;
+}
+
+std::string rev_parse(const std::filesystem::path &root,
+                      const std::string &ref) {
+  return chomp(git_ok(root, {"rev-parse", ref}).out);
+}
+
 const Branch_entry *find_branch(const std::vector<Branch_entry> &branches,
                                 std::string_view short_name) {
   for (const Branch_entry &branch : branches) {
@@ -5012,6 +5063,129 @@ TEST_CASE("write W8 checkout outside a repository reports no_repo") {
   CHECK_FALSE(snapshot.failed);
   CHECK_FALSE(snapshot.cancelled);
   CHECK(snapshot.exit_code == 128);
+}
+
+TEST_CASE("network N1 fetch advances the remote-tracking ref") {
+  const Network_repo repo = make_network_repo("otter_git_network_n1");
+  const std::string before = rev_parse(repo.first, "refs/remotes/origin/main");
+
+  write_file(repo.second / "b.txt", "second\n");
+  git_ok(repo.second, {"add", "-A"});
+  commit_with_date(repo.second, "second", 1);
+  git_ok(repo.second, {"push", "-q", "origin", "main"});
+  const std::string tip = rev_parse(repo.second, "HEAD");
+  REQUIRE(tip != before);
+
+  otter::git::Client client;
+  const Git_snapshot fetched =
+      settle_git(client.request_fetch(repo.first, "").slot);
+  CHECK_FALSE(fetched.failed);
+  CHECK_FALSE(fetched.no_repo);
+  CHECK(fetched.exit_code == 0);
+  CHECK(rev_parse(repo.first, "refs/remotes/origin/main") == tip);
+}
+
+TEST_CASE("network N2 pull fast-forwards HEAD and the worktree") {
+  const Network_repo repo = make_network_repo("otter_git_network_n2");
+  write_file(repo.second / "a.txt", "pulled\n");
+  git_ok(repo.second, {"add", "-A"});
+  commit_with_date(repo.second, "from second", 1);
+  git_ok(repo.second, {"push", "-q", "origin", "main"});
+  const std::string tip = rev_parse(repo.second, "HEAD");
+
+  otter::git::Client client;
+  const Git_snapshot pulled =
+      settle_git(client.request_pull(repo.first).slot);
+  CHECK_FALSE(pulled.failed);
+  CHECK(pulled.exit_code == 0);
+  CHECK(rev_parse(repo.first, "HEAD") == tip);
+  // Compare after folding CRLF: Git for Windows may default to autocrlf=true.
+  std::string text = read_text(repo.first / "a.txt");
+  text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+  CHECK(text == "pulled\n");
+}
+
+TEST_CASE("network N3 push advances the bare branch") {
+  const Network_repo repo = make_network_repo("otter_git_network_n3");
+  write_file(repo.first / "c.txt", "pushed\n");
+  git_ok(repo.first, {"add", "-A"});
+  commit_with_date(repo.first, "local", 1);
+  const std::string tip = rev_parse(repo.first, "HEAD");
+
+  otter::git::Client client;
+  const Git_snapshot pushed =
+      settle_git(client.request_push(repo.first, "").slot);
+  CHECK_FALSE(pushed.failed);
+  CHECK(pushed.exit_code == 0);
+  CHECK(rev_parse(repo.bare, "refs/heads/main") == tip);
+}
+
+TEST_CASE("network N4 an invalid remote never spawns git") {
+  const auto root = make_commit_repo("otter_git_network_n4");
+  otter::git::Client client;
+
+  const Git_request fetch = client.request_fetch(root, "-x");
+  REQUIRE(fetch.slot != nullptr);
+  CHECK(fetch.id == 0);
+  const Git_snapshot rejected_fetch = settle_git(fetch.slot);
+  CHECK(rejected_fetch.failed);
+  CHECK_FALSE(rejected_fetch.no_repo);
+  CHECK(rejected_fetch.exit_code == -1);
+  CHECK(rejected_fetch.error == "invalid remote name");
+
+  const Git_request push = client.request_push(root, "-x");
+  REQUIRE(push.slot != nullptr);
+  CHECK(push.id == 0);
+  const Git_snapshot rejected_push = settle_git(push.slot);
+  CHECK(rejected_push.failed);
+  CHECK(rejected_push.exit_code == -1);
+  CHECK(rejected_push.error == "invalid remote name");
+
+  // A control byte is refused the same way.
+  const Git_request control =
+      client.request_fetch(root, std::string("bad\nname"));
+  REQUIRE(control.slot != nullptr);
+  CHECK(control.id == 0);
+  const Git_snapshot rejected_control = settle_git(control.slot);
+  CHECK(rejected_control.failed);
+  CHECK(rejected_control.error == "invalid remote name");
+}
+
+TEST_CASE("network N5 a diverged pull merges without opening an editor") {
+  const Network_repo repo = make_network_repo("otter_git_network_n5");
+  // Force the merge integration so the no-edit guard is what keeps the merge
+  // commit from waiting on an editor; a user's pull.rebase would not.
+  REQUIRE(otter::git::run(repo.first,
+                          {"config", "pull.rebase", "false"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_file(repo.second / "remote.txt", "theirs\n");
+  git_ok(repo.second, {"add", "-A"});
+  commit_with_date(repo.second, "remote", 1);
+  git_ok(repo.second, {"push", "-q", "origin", "main"});
+  write_file(repo.first / "local.txt", "ours\n");
+  git_ok(repo.first, {"add", "-A"});
+  commit_with_date(repo.first, "local", 2);
+
+  otter::git::Client client;
+  const Git_snapshot pulled =
+      settle_git(client.request_pull(repo.first).slot);
+  CHECK_FALSE(pulled.failed);
+  CHECK(pulled.exit_code == 0);
+  // A merge commit has a second parent; a rebase or a failed editor would
+  // not.
+  const auto second_parent =
+      otter::git::run(repo.first, {"rev-parse", "HEAD^2"},
+                      otter::git::k_status_timeout);
+  CHECK(second_parent.ok());
+  std::string remote_text = read_text(repo.first / "remote.txt");
+  remote_text.erase(std::remove(remote_text.begin(), remote_text.end(), '\r'),
+                    remote_text.end());
+  CHECK(remote_text == "theirs\n");
+  std::string local_text = read_text(repo.first / "local.txt");
+  local_text.erase(std::remove(local_text.begin(), local_text.end(), '\r'),
+                   local_text.end());
+  CHECK(local_text == "ours\n");
 }
 
 namespace {

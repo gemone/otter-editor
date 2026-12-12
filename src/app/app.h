@@ -588,6 +588,13 @@ public:
   bool git_branch_delete(std::uint64_t job_id, std::string name, bool force);
   bool git_branch_rename(std::uint64_t job_id, std::string from,
                          std::string to);
+  // Network transports behind the otter.git.fetch/pull/push bindings. Each
+  // submits the matching kernel request (network lane) against the bound
+  // root; an empty remote means git's default. Pull takes no remote and runs
+  // `git pull --no-edit`.
+  bool git_fetch(std::uint64_t job_id, std::string remote);
+  bool git_pull(std::uint64_t job_id);
+  bool git_push(std::uint64_t job_id, std::string remote);
   // Stores one typed request beside the raw jobs. A synchronously rejected
   // write (a failed slot with id 0) is still stored so its error reaches the
   // Lua callback; a null slot (shutting down) returns false.

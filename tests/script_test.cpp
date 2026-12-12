@@ -7090,7 +7090,8 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
   CHECK(names("tags") ==
         std::vector<std::string>{"git_tag_create", "git_tag_delete"});
   CHECK(names("remotes") ==
-        std::vector<std::string>{"git_remote_add", "git_remote_remove"});
+        std::vector<std::string>{"git_remote_add", "git_remote_remove",
+                                 "git_fetch", "git_pull", "git_push"});
   CHECK(names("history") ==
         std::vector<std::string>{"git_panel_open", "git_history_checkout",
                                  "git_copy_hash", "git_revert_commit",
@@ -8280,6 +8281,399 @@ TEST_CASE("git actions: branch create, rename and delete commands write and emit
   CHECK(git_text(root, {"branch", "--list"}) == branches);
 }
 
+// ---------------------------------------------------------------------------
+// G18-EXT20: the network actions (fetch / pull / push)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Network_script_repo {
+  std::filesystem::path base;
+  std::filesystem::path bare;
+  std::filesystem::path first;
+  std::filesystem::path second;
+};
+
+// A bare origin plus two working clones that both track origin/main. `first`
+// seeds the branch and pushes it; `second` starts from the same tip.
+Network_script_repo make_network_script_repo(const std::string &name) {
+  Network_script_repo repo;
+  repo.base = otter::test::fresh_temp_dir(name);
+  std::filesystem::create_directories(repo.base);
+  repo.bare = repo.base / "remote.git";
+  repo.first = repo.base / "first";
+  repo.second = repo.base / "second";
+  REQUIRE(otter::git::run(repo.base,
+                          {"init", "--bare", "-q", "-b", "main",
+                           repo.bare.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(repo.base,
+                          {"clone", "-q", repo.bare.string(),
+                           repo.first.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(repo.first / "a.txt", "base\n");
+  commit_all(repo.first, "base");
+  REQUIRE(otter::git::run(repo.first, {"push", "-q", "-u", "origin", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(repo.base,
+                          {"clone", "-q", repo.bare.string(),
+                           repo.second.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  // A kernel pull that merges needs a repo-local identity (CI has no global
+  // gitconfig); pin autocrlf so merge checkouts are byte-stable.
+  for (const auto &work : {repo.first, repo.second}) {
+    for (const auto &args :
+         std::vector<std::vector<std::string>>{{"config", "user.name", "otter"},
+                                               {"config", "user.email", "otter@test"},
+                                               {"config", "core.autocrlf", "false"}}) {
+      REQUIRE(otter::git::run(work, args, otter::git::k_local_timeout).ok());
+    }
+  }
+  return repo;
+}
+
+std::string repo_rev(const std::filesystem::path &root,
+                     const std::string &ref) {
+  return git_text(root, {"rev-parse", ref});
+}
+
+} // namespace
+
+TEST_CASE("git actions: fetch runs on the network lane and emits the hook") {
+  const auto repo = make_network_script_repo("otter_ext20_fetch");
+  Smart_app fx(repo.first);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  const std::string before = repo_rev(repo.first, "refs/remotes/origin/main");
+  git_write(repo.second / "b.txt", "second\n");
+  commit_all(repo.second, "second");
+  REQUIRE(otter::git::run(repo.second, {"push", "-q", "origin", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::string tip = git_head_oid(repo.second);
+  REQUIRE(tip != before);
+
+  execute_command(fx.app, "git_fetch");
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "fetch"; });
+  CHECK(view["TARGET"].get<std::string>().empty());
+  CHECK(repo_rev(repo.first, "refs/remotes/origin/main") == tip);
+  CHECK(notice_contains(fx.app, "Fetched"));
+
+  // From the Remotes card the selected row names the remote, so the hook
+  // target is that remote and the fetch still uses it.
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Remotes");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 1; });
+  REQUIRE(panel->rows()[0].name == "origin");
+  REQUIRE(panel->select_row(0));
+  git_write(repo.second / "c.txt", "second again\n");
+  commit_all(repo.second, "second again");
+  REQUIRE(otter::git::run(repo.second, {"push", "-q", "origin", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::string tip2 = git_head_oid(repo.second);
+  view.safe_script("OP, TARGET = '', ''");
+  execute_command(fx.app, "git_fetch");
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "fetch"; });
+  CHECK(view["TARGET"].get<std::string>() == "origin");
+  CHECK(repo_rev(repo.first, "refs/remotes/origin/main") == tip2);
+
+  // Hiding the panel keeps the row selection but not the rule: a key press
+  // from the editor must use the default remote.
+  REQUIRE(fx.app.git_panel_toggle()); // hide (the git panel was focused)
+  git_write(repo.second / "d.txt", "third\n");
+  commit_all(repo.second, "third");
+  REQUIRE(otter::git::run(repo.second, {"push", "-q", "origin", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::string tip3 = git_head_oid(repo.second);
+  view.safe_script("OP, TARGET = '', ''");
+  execute_command(fx.app, "git_fetch");
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "fetch"; });
+  CHECK(view["TARGET"].get<std::string>().empty());
+  CHECK(repo_rev(repo.first, "refs/remotes/origin/main") == tip3);
+}
+
+TEST_CASE("git actions: pull fast-forwards and emits the pull op") {
+  const auto repo = make_network_script_repo("otter_ext20_pull");
+  Smart_app fx(repo.first);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  git_write(repo.second / "a.txt", "pulled\n");
+  commit_all(repo.second, "from second");
+  REQUIRE(otter::git::run(repo.second, {"push", "-q", "origin", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::string tip = git_head_oid(repo.second);
+
+  execute_command(fx.app, "git_pull");
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "pull"; });
+  CHECK(view["TARGET"].get<std::string>().empty());
+  CHECK(git_head_oid(repo.first) == tip);
+  // Compare after folding CRLF: Git for Windows may default to autocrlf=true.
+  std::string text = read_bytes(repo.first / "a.txt");
+  text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+  CHECK(text == "pulled\n");
+  CHECK(notice_contains(fx.app, "Pulled"));
+}
+
+TEST_CASE("git actions: push confirms then updates the bare branch") {
+  const auto repo = make_network_script_repo("otter_ext20_push");
+  Smart_app fx(repo.first);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  git_write(repo.first / "c.txt", "pushed\n");
+  commit_all(repo.first, "local");
+  const std::string tip = git_head_oid(repo.first);
+
+  execute_command(fx.app, "git_push");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title() == "Push the current branch?");
+  CHECK(fx.app.popup_action_count() == 2);
+  const std::string bare_before =
+      repo_rev(repo.bare, "refs/heads/main");
+
+  // The card can sit while the mode changes: the action re-checks read-only
+  // and must refuse without spawning.
+  view.safe_script(
+      "REAL_READ_ONLY = otter.git.read_only; "
+      "otter.git.read_only = function() return true end");
+  fx.app.popup_run_action(0);
+  pump_service_until(
+      fx.app, [&] { return notice_contains(fx.app, "Read-only instance"); });
+  CHECK(repo_rev(repo.bare, "refs/heads/main") == bare_before);
+  CHECK(view["OP"].get<std::string>().empty());
+  view.safe_script("otter.git.read_only = REAL_READ_ONLY");
+
+  // Reopen and push for real.
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_push");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  fx.app.popup_run_action(0);
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "push"; });
+  CHECK(view["TARGET"].get<std::string>().empty());
+  CHECK(repo_rev(repo.bare, "refs/heads/main") == tip);
+  CHECK(notice_contains(fx.app, "Pushed"));
+
+  // A Remotes card pushes to the selected remote: the title and hook target
+  // name it, and the bare branch advances again.
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Remotes");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 1; });
+  REQUIRE(panel->rows()[0].name == "origin");
+  REQUIRE(panel->select_row(0));
+  git_write(repo.first / "d.txt", "pushed again\n");
+  commit_all(repo.first, "local again");
+  const std::string tip2 = git_head_oid(repo.first);
+  view.safe_script("OP, TARGET = '', ''");
+  execute_command(fx.app, "git_push");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title() == "Push to origin?");
+  fx.app.popup_run_action(0);
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "push"; });
+  CHECK(view["TARGET"].get<std::string>() == "origin");
+  CHECK(repo_rev(repo.bare, "refs/heads/main") == tip2);
+}
+
+TEST_CASE("git actions: a conflicting pull emits the merge conflict hook") {
+  const auto repo = make_network_script_repo("otter_ext20_pull_conflict");
+  // Diverge: first pushes one edit, second commits a conflicting one.
+  git_write(repo.first / "a.txt", "ours\n");
+  commit_all(repo.first, "ours");
+  REQUIRE(otter::git::run(repo.first, {"push", "-q", "origin", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(repo.second / "a.txt", "theirs\n");
+  commit_all(repo.second, "theirs");
+
+  Smart_app fx(repo.second);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    COP, CTARGET, COUT = "", "", ""
+    otter.hook.add("on_git_conflict", function(v)
+      COP = v.op or ""
+      CTARGET = v.target or ""
+      COUT = v.out or ""
+    end)
+  )lua");
+
+  execute_command(fx.app, "git_pull");
+  pump_service_until(
+      fx.app, [&] { return view["COP"].get<std::string>() == "pull"; });
+  CHECK(view["CTARGET"].get<std::string>().empty());
+  CHECK(view["COUT"].get<std::string>().find("CONFLICT") != std::string::npos);
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Pull left conflicts"); });
+  CHECK(notice_contains(fx.app, "Pull left conflicts"));
+}
+
+TEST_CASE("git actions: a rebase pull conflict also emits the pull op") {
+  const auto repo = make_network_script_repo("otter_ext20_pull_rebase");
+  git_write(repo.first / "a.txt", "ours\n");
+  commit_all(repo.first, "ours");
+  REQUIRE(otter::git::run(repo.first, {"push", "-q", "origin", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(repo.second / "a.txt", "theirs\n");
+  commit_all(repo.second, "theirs");
+  // Make the integration a rebase: the pull must still report op="pull"
+  // (not guess merge) and leave the conflicts visible.
+  REQUIRE(otter::git::run(repo.second, {"config", "pull.rebase", "true"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(repo.second);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    COP, CTARGET, COUT = "", "", ""
+    otter.hook.add("on_git_conflict", function(v)
+      COP = v.op or ""
+      CTARGET = v.target or ""
+      COUT = v.out or ""
+    end)
+  )lua");
+
+  execute_command(fx.app, "git_pull");
+  pump_service_until(
+      fx.app, [&] { return view["COP"].get<std::string>() == "pull"; });
+  CHECK(view["CTARGET"].get<std::string>().empty());
+  CHECK(view["COUT"].get<std::string>().find("CONFLICT") != std::string::npos);
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Pull left conflicts"); });
+}
+
+TEST_CASE("git bindings: network writes forward an explicit remote and drop "
+          "misuse") {
+  const auto repo = make_network_script_repo("otter_ext20_bindings");
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              repo.first.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  // Advance the remote, then fetch through the binding's default spelling.
+  git_write(repo.second / "b.txt", "second\n");
+  commit_all(repo.second, "second");
+  REQUIRE(otter::git::run(repo.second, {"push", "-q", "origin", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::string remote_tip = git_head_oid(repo.second);
+  view.safe_script(
+      "F_ID = otter.git.fetch('', function(r) FETCH = r end)");
+  CHECK(lua_integer(view, "F_ID") > 0);
+  pump_service_until(app,
+                     [&] { return lua_type(view, "FETCH") == sol::type::table; });
+  CHECK(view["FETCH"]["code"].get<int>() == 0);
+  CHECK(repo_rev(repo.first, "refs/remotes/origin/main") == remote_tip);
+
+  // An explicit remote reaches git: only 'origin' can push to the bare. Move
+  // the local branch onto the fetched tip first, or the push is a legitimate
+  // non-fast-forward rejection.
+  REQUIRE(otter::git::run(repo.first,
+                          {"merge", "-q", "--ff-only", "origin/main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(repo.first / "c.txt", "pushed\n");
+  commit_all(repo.first, "local");
+  const std::string local_tip = git_head_oid(repo.first);
+  view.safe_script(
+      "P_ID = otter.git.push('origin', function(r) PUSH = r end)");
+  CHECK(lua_integer(view, "P_ID") > 0);
+  pump_service_until(app,
+                     [&] { return lua_type(view, "PUSH") == sol::type::table; });
+  CHECK(view["PUSH"]["code"].get<int>() == 0);
+  CHECK(repo_rev(repo.bare, "refs/heads/main") == local_tip);
+
+  // Misuse is a warning and 0, with no callback; the repository is untouched.
+  view.safe_script(R"lua(
+    BAD_REMOTE = otter.git.fetch(7, function() BAD_RAN = true end)
+    MISSING_CB = otter.git.fetch("origin")
+    NO_ARGS = otter.git.fetch()
+    BAD_PUSH = otter.git.push(7, function() BAD_RAN = true end)
+    PULL_NO_CB = otter.git.pull()
+    PULL_BAD_ARG = otter.git.pull(7)
+    PULL_REMOTE = otter.git.pull("origin", function() BAD_RAN = true end)
+  )lua");
+  CHECK(lua_integer(view, "BAD_REMOTE") == 0);
+  CHECK(lua_integer(view, "MISSING_CB") == 0);
+  CHECK(lua_integer(view, "NO_ARGS") == 0);
+  CHECK(lua_integer(view, "BAD_PUSH") == 0);
+  CHECK(lua_integer(view, "PULL_NO_CB") == 0);
+  CHECK(lua_integer(view, "PULL_BAD_ARG") == 0);
+  CHECK(lua_integer(view, "PULL_REMOTE") == 0);
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK(lua_type(view, "BAD_RAN") == sol::type::nil);
+  CHECK(repo_rev(repo.bare, "refs/heads/main") == local_tip);
+
+  // With no repository bound the three return 0 and drop the callback.
+  {
+    const std::string bare_root =
+        otter::test::fresh_temp_dir("otter_ext20_no_repo");
+    std::error_code ec;
+    std::filesystem::create_directories(bare_root, ec);
+    REQUIRE_FALSE(ec);
+    const otter::test::Scoped_env_var root("OTTER_ROOT", bare_root.c_str());
+    otter::app::App none;
+    REQUIRE(none.script() != nullptr);
+    sol::state_view none_view(none.script()->lua_state()->raw());
+    none_view.safe_script(R"lua(
+      U_FETCH = otter.git.fetch(function() U_RAN = true end)
+      U_PULL = otter.git.pull(function() U_RAN = true end)
+      U_PUSH = otter.git.push(function() U_RAN = true end)
+    )lua");
+    CHECK(lua_integer(none_view, "U_FETCH") == 0);
+    CHECK(lua_integer(none_view, "U_PULL") == 0);
+    CHECK(lua_integer(none_view, "U_PUSH") == 0);
+    for (int i = 0; i < 20; ++i)
+      none.service_frame_for_test();
+    CHECK(lua_type(none_view, "U_RAN") == sol::type::nil);
+  }
+}
+
 TEST_CASE("git actions: a read-only instance refuses the tag and remote writes") {
   const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
   const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
@@ -8398,6 +8792,13 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
   refused("git_merge_abort");
   refused("git_rebase_branch");
   refused("git_rebase_abort");
+
+  // The network actions refuse before any spawn too (push never reaches its
+  // confirmation card because writable() runs first).
+  roll_window();
+  refused("git_fetch");
+  refused("git_pull");
+  refused("git_push");
 
   CHECK(git_text(root, {"tag", "--list"}) == tags_before);
   CHECK(git_text(root, {"remote"}) == remotes_before);

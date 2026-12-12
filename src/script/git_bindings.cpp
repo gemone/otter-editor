@@ -632,6 +632,29 @@ void Git_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "git.run_shell_async", "line:string, cb:function",
                    "integer");
 
+  // otter.git.commit_editor(cb): `git commit` through the interactive
+  // GIT_EDITOR bridge (G-K10). The App opens the message tab and completes
+  // the job through the same registry as run_async once git settles; the
+  // callback's result table carries cancelled for a rejected/cancelled
+  // message. Returns the job id or 0 (no session/kernel/repository).
+  git.set_function(
+      "commit_editor",
+      [app, &engine](sol::protected_function cb) -> std::uint64_t {
+        return guarded(
+            "otter.git.commit_editor", std::uint64_t{0},
+            [&]() -> std::uint64_t {
+              if (app == nullptr) {
+                log_.warning("otter.git.commit_editor: no editor session");
+                return 0;
+              }
+              return start_git_job(
+                  engine, *app, std::move(cb), [app](std::uint64_t id) {
+                    return app->git_commit_editor(id);
+                  });
+            });
+      });
+  record_api_entry(manifest, "git.commit_editor", "cb:function", "integer");
+
   // Typed writes (G-V2c-2): the kernel's stash/worktree writes carry the
   // G-K8 safeguards (path validation, the worktree remove pre-flight), so
   // the seam exposes them as typed functions instead of raw argv. Each

@@ -205,8 +205,22 @@ struct Worktree_info {
   2. 写 `request` 标记（含调用序号）；
   3. 阻塞等待 `done`（轮询 100ms，上限 10min，超时 exit 1）；
   4. 复制 `message.txt` → `$1`，exit 0。
-- Otter 侧：帧泵看到 request → 以只读外的普通 tab 打开 `message.txt`（标 Git 提交消息）；
-  用户 `:wq`/保存并关页 → 写 `done`。取消 → 写 `exit 1`。
+- Otter 侧（App 帧泵 `service_git_editor()`）：看到 request 就把
+  `<dir>/message.txt` 开成可编辑的普通 tab（标题「Git commit message」）。
+  在这个 tab 上保存并关页 → 写 `done`（带 `message.txt` 文本），git 继续提交；
+  未保存直接关闭 → 写 `exit 1`，回调 `cancelled`；git 自身超时 → 回调
+  `timed_out`；workspace 切换 → 未应答的 session（还没写 done/exit）在 helper
+  写出 `request` 后补 `exit 1` 并回调 `cancelled`（提交结果已在途的 accepting
+  阶段不再写拒绝标记）。App 退出
+  （shutdown）不回调：内核把 editor 任务按 cancelled 收口，进程退出后自然停止；
+  残留 session 目录由下次启动的清扫处理。`message.txt` tab 走普通保存路径（不挂
+  watcher、不进最近文件/会话文件/最近关闭列表，也不被 smart checkout 的编辑锁
+  冻结）：`mark_saved` 记录保存点，所以保存后再编辑、再 undo 回保存点即视为
+  已保存，关页会接受；只有越过保存点的编辑（或未在快照 revision 保存就关页）
+  才取消。
+  强制关闭走 `teardown_tab`（不弹脏卡），tab 上还有 cut/save 在跑时顺延到下一帧。
+- 入口：Lua 绑定 `otter.git.commit_editor(cb)` 与命令 `git_commit_editor`
+  （`<leader>g C`）；`git_commit` 的 prompt + `-m` 路径保持不变。
 - git 进程本身由执行器管理（10min 超时兜底，kill 进程树）。
 
 ---
@@ -299,7 +313,10 @@ builtin/plugins/git.lua          唯一入口（lazy）
 
 - Stage / Unstage / Discard / Stage All / Unstage All / Commit：
   Lua → `run_async`；成功后等待 `on_git_status` 新快照刷新面板与树。
-- Commit 消息：临时文件 + `GIT_EDITOR` 流程（带 `-m` 时直接提交）。
+- Commit 消息：`git_commit` 仍是 prompt + `-m`；`git_commit_editor`
+  （`<leader>g C`）走交互式 `GIT_EDITOR`，在「Git commit message」tab 里编辑、
+  保存并关页即提交，未保存关闭/超时即取消（回调 `cancelled`）。两条路径共享
+  `with_undo("commit", ...)`。
 - 所有写动作先检查只读实例（D13）。
 
 ### G-L3 智能迁出 / 智能合并
@@ -466,7 +483,9 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 11. 文件树标记与状态栏段正确；无仓库隐藏；无 Lua（OTTER_NO_PLUGIN）下原生部分仍工作。
 12. Lua 懒加载：非仓库零加载；`on_git_repo`/`:git`/`<leader>g` 三触发各自生效。
 13. 只读实例（第二实例）拒绝 Git 写操作并提示；读/快照可用。
-14. GIT_EDITOR：编辑→保存→git 继续；取消/超时正确退出。
+14. GIT_EDITOR：`git_commit_editor` 打开「Git commit message」tab；保存并关页后
+    git 继续并提交，未保存关闭/超时/workspace 切换正确退出（回调
+    `cancelled` / `timed_out`），该 tab 不进入最近关闭列表。
 15. ASan 车道：K1/K3/K9/K10 涉及线程与进程，套件全绿。
 
 ---
@@ -581,7 +600,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | K7 | Branch/Remote/Stash/Tag 列表解析与 stash 写操作（Lua 动作见 V2b/V2c-2）。 |
 | K8 | `WorktreeManager` 列表/remove/lock/unlock；remove 默认不 force，dirty/unpushed 由插件二次确认后 force。 |
 | K9 | Lua 桥：`status`/`run_async`/`run_shell_async`/`cancel`/typed writes，及 `on_git_repo`/`on_git_status`。 |
-| K10 | 交互式 `GIT_EDITOR` 桥（内核）；当前 `git_commit` 走 prompt + `-m`，编辑器桥未接入该流程。 |
+| K10 | 交互式 `GIT_EDITOR` 桥（内核 + App tab 接入）：`service_git_editor()` 把 `message.txt` 开成可编辑 tab，保存并关页 → `complete(true, 文本)`；未保存关闭/超时/workspace 切换 → 拒绝或取消。Lua `otter.git.commit_editor(cb)` 与命令 `git_commit_editor`（`<leader>g C`）为入口；`git_commit` 的 prompt + `-m` 保留。 |
 | V2a | Git Panel Widget：标签骨架、Status 分组/行、顶部批量动作。 |
 | V2b-1 | Branches/Remotes 两页；refs 列表按事件序列刷新、内容门控 install_seq。 |
 | V2b-2 | History/Stash/Worktrees 列表：History 分页与提交详情、Stash 详情只读缓冲、失败/销毁代际守卫。 |
@@ -591,7 +610,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | V4 | Merge 视图与 Accept Ours/Theirs/Both、冲突标记着色；冲突后由内建插件自动打开第一个可打开的冲突文件（见 16.2）。 |
 | V5 | Worktrees 行 Enter/双击经 `set_workspace` 切换（无独立 workspace 注册表，session 即注册表）。 |
 | L1 | 单文件懒插件 `git.lua`（`on_git_repo` / `cmd git` / `keys <leader>g`），非仓库零加载。 |
-| L2 | 状态动作：Stage/Unstage/Discard/Stage All/Unstage All/Commit（只读实例先拒绝）。 |
+| L2 | 状态动作：Stage/Unstage/Discard/Stage All/Unstage All/Commit（只读实例先拒绝）；`git_commit_editor` 走 GIT_EDITOR tab。 |
 | L3 | smart checkout/merge 状态机：探针三态、确认卡、save→lock→stash→op→pop、冲突留 stash、worktree-elsewhere 建议切 workspace。 |
 | L4 | `otter.git.custom_commands`（live 读取、畸形跳过、九条上限、confirm 卡）+ `<leader>g X` picker + `{{token}}` 替换。 |
 | L5 | 会话 undo/redo：最近 100 次 Otter 状态移动、soft/hard、外移拒绝、workspace 变更清栈。 |
@@ -612,6 +631,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT19 | Status 面板对 worktree_vs_index 行自动改看「index vs 未保存 buffer」。命中条件：同路径的 tab 存在且 `modified()`，文档非流式且不超过 8 MiB（diff 侧上限），行不是 worktree 删除态；未命中时仍走原有磁盘 diff。命中时快照 `text_in_range(0, byte_length())`，内核 `request_index_blob`（`git show :<path>`，新 typed 读）取 index 字节，两处唯一临时文件写快照与 index 后跑 `git diff --no-index`，旧侧=index、新侧=buffer（行标签仍为 `a/<path> (index)` / `b/<path> (worktree)`）。index 读取/临时文件失败自动回退磁盘 diff；staged 行（index_vs_head）、untracked、commit range、missing/gone 行行为不变。buffer 快照带 64 位内容键：同键的活 pair 只重聚焦，不同键先关闭该路径旧 pair/在途 build 再建新 pair（不叠加窗格）。 |
 | EXT20 | Fetch / Pull / Push：Remotes 右键追加 Fetch / Pull / Push（共五行，在九行上限内），`<leader>g F` / `L` / `S` 直达。三者都在内核 network lane（`k_network_timeout`，120 s）执行；runner 已集中注入 `GIT_TERMINAL_PROMPT=0`，缺凭据直接失败而不会卡在终端提示，Otter 不提供提示 UI。Fetch/Push 接受可选 remote（空 = git 默认；非空复用 `valid_name`，`-` 开头或控制字符以 id 0 的 failed 结果收口、不 spawn git）；git 面板聚焦时从 Remotes 选中行取 remote（右键卡与面板内的键位），面板隐藏/失焦或在编辑器里按键时用默认远程。Pull 固定 `git pull --no-edit`（no-edit 保证合并不打开编辑器）。成功分别发 `on_git_operation {op="fetch"|"pull"|"push", target=<remote；pull 为 "">}`、刷新状态并 post `Fetched` / `Pulled` / `Pushed`；失败 post git 的错误文本。Push 先弹确认卡：选中 remote 时标题「Push to <remote>?」、detail 指向该 remote；否则「Push the current branch?」并指向 upstream。Push 动作复检只读后提交。Pull 冲突（`has_conflict`）：发 `on_git_conflict {op="pull", target="", out=原文}`、刷新状态、由既有 hook 在下次 status 安装时打开首个冲突文件，并提示「Pull left conflicts — resolve them, then commit (merge) or continue the rebase in a terminal; or abort the operation from the Branches menu.」（`op="pull"` 不猜合并/变基：`pull.rebase` 由用户配置决定）。三者都不入 undo 栈。 |
 | EXT21 | 面板 ref 列表 TTL：Branches / Tags / Remotes 30 s、Stash 10 s、Worktrees 5 s。成功安装时为各列表记一个 `*_loaded_at` 时间戳；可见列表由面板 tick 在 TTL 到期后重读，隐藏列表在下一次显示/激活时检查（列表未加载或已过期才发起重读；Status 与 History 保持各自的缓存/TTL，不在此表）。状态轮询 settle 不再 bump `events`（只有 watcher/写后 refresh 的真实 dirty 才算失效），所以 5 s 的状态刷新不会重置 ref 列表；安装或 `.git` 事件仍清 `*_loaded`，失效优先于未到期 TTL。TTL 触发的刷新在途时旧行继续绘制，不显示 "Loading…"。TTL 为内部常量，无 API / 配置面；测试缝可覆盖 TTL 并平移 ref 列表时钟（确定性过期/按类老化）。 |
+| EXT22 | 交互式提交编辑器接入 App：新增 `otter.git.commit_editor(cb)` typed 绑定与命令 `git_commit_editor`（`<leader>g C`，无右键菜单行），`git_commit` 的 prompt + `-m` 路径保持不变。App 在 `service_git_jobs()` 之后跑 `service_git_editor()`：helper 写 `request` 后把 `<cache>/git-editor/git-edit-*/message.txt` 开成标题「Git commit message」的可编辑 tab（临时 tab，不挂 watcher、不进最近文件/会话/最近关闭列表，也不被 smart checkout 的编辑锁冻结）；保存到快照 revision 后再关页 → `complete(true, 文本)`；未保存关闭（脏卡选 Don't save）→ `complete(false)`，回调 `cancelled`；git 超时 → 强制关 tab，回调 `timed_out`。workspace 切换（cache generation 变化）先给 slot 置 `cancelled`（排队中的 network-lane 任务在 pre-run 检查处直接收口，不会 spawn git）：未应答的 session 每个 tick 检查 helper 是否已写 `request`，一旦出现就补 `complete(false)`（只写一次），回调 `cancelled`；结果已在途的 accepting 阶段不写拒绝标记，只等内核收口。session 不立即删除：先投递一次 `cancelled`，之后即使 worker 晚到地发布 request 也能被回答，等 `done` 再擦除且不二次投递。App 退出（shutdown）不投递回调，也不强关 tab——内核按 cancelled 收口，残留 session 目录由下次启动清扫。强制关闭走 `teardown_tab`，该 tab 的 cut/save 在跑时顺延到下一帧。tab→job 映射在写标记前擦除，session 在回调前擦除（workspace 切换的延迟 session 除外）；`cancel(id)` 不适用于这类任务。message.txt 走普通保存路径（`mark_saved` 记录保存点）：保存后再编辑、再 undo 回保存点算已保存，关页接受；只有越过保存点或未保存就关页才取消。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -625,6 +645,15 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   在 Branches 页返回 `{tab, name, oid}`（oid 为分支尖端的全 oid），Tags 页返回
   `{tab, name, oid}`，Remotes 页返回 `{tab, name}`。
 - 执行：`run_async(args, cb)`、`run_shell_async(line, cb)`、`cancel(id)`。
+- 交互式提交（EXT22）：`commit_editor(cb)` 走内核的 `GIT_EDITOR` 桥。App 把
+  `message.txt` 开成「Git commit message」tab；保存并关页后 git 继续，成功/失败
+  与普通任务一样经回调结果表返回。未保存关闭或 workspace 切换带
+  `cancelled: true`；这类取消投递只填 `cancelled` 与 `code`，`out` / `err`
+  为空（workspace 切换时结果可能还没产生）。git 自身超时带
+  `timed_out: true`，git 的错误原文在 `err`。App 退出（shutdown）不投递回调。
+  返回 job id，或 0（无会话 / 未绑定仓库 / 内核正在关闭）。`cancel(id)` 不能
+  取消这类任务（editor 任务不在发现请求表里）：调用方关页即取消，只有
+  `shutdown()` 或超时会终止等待。
 - 面板：`panel_toggle()`、`diff(range, path, a, b)`、`edit_lock(on)`。
 - 面板 ref 列表缓存（EXT21，**无新 API**）：Branches/Tags/Remotes 30 s、
   Stash 10 s、Worktrees 5 s。可见列表在面板 tick 上按自己的 TTL 重取，隐藏
@@ -962,8 +991,6 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
 - K5：逐行 stage 的 diff 选行 UI（内核 patch builder 与
   `request_apply_patch` 已备，V3 明确不做 diff 内 stage）。
-- L2/K10：`GIT_EDITOR` 编辑器提交流（`request_editor` 已备；`git_commit` 仍是
-  prompt + `-m`，`--continue` 类操作需终端收尾）。
 - V2：右键 "Open in New Window"。
 - L1：`:git <subcommand>` 命令族（现只有一个汇总命令）。
 - K8：dirty 检测之外的 unpushed 判定只在分支有 upstream 且非 detached 时生效；

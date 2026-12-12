@@ -1044,6 +1044,36 @@ otter.command.register("git_commit", {
   end,
 })
 
+otter.command.register("git_commit_editor", {
+  description = "Git: commit using the interactive message editor",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    with_undo("commit", "commit", function(done)
+      local id = otter.git.commit_editor(function(result)
+        if result.cancelled then
+          post("info", "Commit canceled")
+          done(false)
+          return
+        end
+        if result.code == 0 then
+          otter.git.refresh_status()
+          emit_operation("commit", "")
+          post("info", "Committed")
+          done(true)
+        else
+          post("error", failure_text(result, "git commit failed"))
+          done(false)
+        end
+      end)
+      if id == 0 then
+        post("warn", "Git is unavailable")
+        done(false)
+      end
+    end)
+  end,
+})
+
 -- -- G-L3: smart checkout / smart merge ----------------------------------
 
 -- One operation at a time. `stage` is "probe" (an async probe is in
@@ -3262,6 +3292,7 @@ otter.keymap.bind({
     A = "git_stage_all",
     R = "git_unstage_all",
     c = "git_commit",
+    C = "git_commit_editor",
     t = "git_panel_toggle",
     -- The Tags/Remotes rows only build a card when a row is under the
     -- pointer, so an empty page needs its own entry into the write actions.

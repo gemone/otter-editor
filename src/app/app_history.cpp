@@ -170,6 +170,13 @@ bool App::write_session_file(std::uint64_t now_ms) {
     for (std::size_t index = 0; index < pane->tabs.size(); ++index) {
       Tab *t = pane->tabs[index];
       const bool active = index == pane->tabs.active;
+      // An interactive GIT_EDITOR message tab is a temporary session buffer:
+      // never persist it (reopening message.txt would resurrect a dead job).
+      if (is_git_editor_tab(t->id)) {
+        if (active && !saved.tabs.empty())
+          saved.active_tab = saved.tabs.size() - 1;
+        continue;
+      }
       // A generated buffer is not restorable by path: it carries no path to
       // reopen and a synthetic title is not a location. Never persist it
       // (not even as a placeholder row).

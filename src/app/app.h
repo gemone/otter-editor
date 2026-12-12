@@ -116,6 +116,7 @@ struct Branch_status;
 struct Blob_slot;
 struct Commit_detail;
 struct Diff_slot;
+struct Editor_slot;
 struct Git_slot;
 struct Git_request;
 struct Remote_slot;
@@ -604,6 +605,28 @@ public:
   bool git_cancel_job(std::uint64_t job_id);
   // Main-thread frame seam: settles finished jobs into engine callbacks.
   void service_git_jobs();
+  // Interactive GIT_EDITOR (G-K10) behind otter.git.commit_editor(cb): starts
+  // `git commit` with the kernel's editor helper and opens its message.txt as
+  // an editable path-backed tab. The completion delivers the kernel's result
+  // through the same Git_jobs callback registry as service_git_jobs. Returns
+  // false when the request was refused (no kernel/root/cache, shutting down,
+  // or a null slot); no callback is then coming. Main thread only.
+  bool git_commit_editor(std::uint64_t job_id);
+  // Main-thread frame seam: watches pending editor sessions, opens the message
+  // tab once the helper publishes its request, writes accept/reject markers
+  // when the tab dies, and drains finished slots into the Lua callbacks.
+  void service_git_editor();
+  // Test seams: how many editor sessions are live, and the hard deadline the
+  // next git_commit_editor hands to the kernel (nullopt restores the default).
+  std::size_t git_editor_sessions_for_test() const {
+    return git_editor_sessions_.size();
+  }
+  void set_git_editor_timeout_for_test(std::chrono::milliseconds timeout) {
+    git_editor_timeout_override_ = timeout;
+  }
+  void clear_git_editor_timeout_for_test() {
+    git_editor_timeout_override_.reset();
+  }
   // The active caret's 1-based line (the {{line}} custom-command token).
   std::size_t current_cursor_line() const;
   // Fills the §七 operation flags from the per-worktree git dir (a display
@@ -1871,6 +1894,23 @@ private:
   // through here so a future per-tab resource cannot be missed in one copy.
   void destroy_tab_entry(Tab &tab, bool record_recently_closed,
                          bool close_live_parse, bool remove_registry);
+  // -- interactive GIT_EDITOR (G-K10, app side) ---------------------------
+  struct Git_editor_session;
+  // Open the session's message.txt as a new editable tab in the focused
+  // editor pane and record the tab->job mapping. False when the read fails;
+  // the caller then rejects the kernel request.
+  bool open_git_editor_message(Git_editor_session &session,
+                               std::uint64_t job_id);
+  // Called from destroy_tab_entry for a dying editor tab: accept when the
+  // buffer was saved and still matches its revision, reject otherwise.
+  void finish_git_editor_tab(Tab &tab);
+  // service_save tells the pending session that its tab reached the saved
+  // revision; only a later destruction then counts as an accept.
+  void note_git_editor_saved(std::uint64_t tab_id);
+  // True while a tab belongs to an editor session (editing or awaiting a
+  // deferred forced close). Keeps these tabs out of the reopen list, the
+  // session file and the smart-checkout edit lock.
+  bool is_git_editor_tab(std::uint64_t tab_id) const;
   // Make tab `index` active: the active-tab surfaces drop and rebind to
   // tab(), then a latched external change resolves, then a latched LSP
   // response promotes (judged post-resolve, so a watcher reload wins over
@@ -2077,6 +2117,37 @@ private:
     bool cancel_requested = false;
   };
   std::map<std::uint64_t, Git_pending_job> git_pending_;
+  // Interactive GIT_EDITOR sessions (G-K10): one entry per
+  // otter.git.commit_editor job. `slot` is the kernel's session record,
+  // `dir` its session directory (published once the request is seen),
+  // `generation` invalidates the job on a workspace move, and `tab_id` ties
+  // the message tab to this session. `saved` latches a successful save at
+  // the snapshotted revision; only destruction after it accepts. The tab
+  // map is tab id -> job id (erased before markers are written), and
+  // `close_pending_` holds tabs the session wants force-closed but which
+  // may still have a cut job or save running.
+  struct Git_editor_session {
+    enum class Phase { waiting_request, editing, accepting, cancelling };
+    Phase phase = Phase::waiting_request;
+    std::shared_ptr<git::Editor_slot> slot;
+    std::filesystem::path dir;
+    std::uint64_t generation = 0;
+    std::uint64_t tab_id = 0;
+    bool saved = false;
+    // True once this job's result was handed to the Lua registry. A
+    // workspace-move delivery happens while the worker may still be queued:
+    // the session stays until the slot settles so a late request can still
+    // be answered, but it must not deliver a second result.
+    bool delivered = false;
+    // True once session.git got an accept/reject marker. The workspace-move
+    // window can publish `request` after the first cancel tick, so the
+    // generation branch retries until a marker is written.
+    bool answered = false;
+  };
+  std::map<std::uint64_t, Git_editor_session> git_editor_sessions_;
+  std::map<std::uint64_t, std::uint64_t> git_editor_tab_job_;
+  std::set<std::uint64_t> git_editor_close_pending_;
+  std::optional<std::chrono::milliseconds> git_editor_timeout_override_;
   // G-L3 edit lock: every tab's Editor::read_only is latched on for the
   // stash/operation window and restored by id. A tab opened while locked
   // (not in the prior list) becomes editable again on release unless it is

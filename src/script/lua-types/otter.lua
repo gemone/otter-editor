@@ -861,6 +861,17 @@ function otter.git.run_async(args, cb) end
 ---@return integer
 function otter.git.run_shell_async(line, cb) end
 
+---Run `git commit` through the interactive GIT_EDITOR bridge: Otter opens
+---the message as an editable `Git commit message` tab. Saving and closing
+---that tab accepts git's message; closing without saving (or a timeout,
+---workspace move or shutdown) rejects it. cb receives the usual result table
+---on the next main-thread pump; a rejected or cancelled message carries
+---`cancelled: true`. Returns the job id, or 0 when no job was submitted (no
+---session, no bound repository, or the kernel is shutting down).
+---@param cb function
+---@return integer
+function otter.git.commit_editor(cb) end
+
 ---Cancel a pending job: its callback is dropped and never runs. The shell
 ---process itself is not killed; true iff a pending job was found.
 ---@param id integer

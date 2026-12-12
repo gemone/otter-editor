@@ -1527,6 +1527,10 @@ bool App::git_set_edit_lock(bool on) {
     git_edit_lock_prior_.clear();
     git_edit_lock_prior_.reserve(tabs_.size());
     for (const auto &tab : tabs_) {
+      // The interactive commit message waits on the user, never on the
+      // smart-checkout lock: freezing it would deadlock the flow.
+      if (is_git_editor_tab(tab->id))
+        continue;
       git_edit_lock_prior_.emplace_back(tab->id, tab->editor.read_only());
       tab->editor.set_read_only(true);
     }
@@ -1680,7 +1684,13 @@ void App::close_document(document::Document &doc) {
 // cannot be missed in one copy.
 void App::destroy_tab_entry(Tab &tab, bool record_recently_closed,
                             bool close_live_parse, bool remove_registry) {
-  if (record_recently_closed && tab.session.has_path()) {
+  // A dying interactive-editor tab answers the git helper FIRST (accept or
+  // reject) while its document still lives. It is also never a reopen
+  // candidate: the session directory is temporary and gone with the job.
+  const bool git_editor_tab = is_git_editor_tab(tab.id);
+  if (git_editor_tab && remove_registry)
+    finish_git_editor_tab(tab);
+  if (record_recently_closed && !git_editor_tab && tab.session.has_path()) {
     const std::string key =
         watch_key(std::filesystem::path(tab.session.path()));
     if (!key.empty()) {
@@ -1748,7 +1758,11 @@ bool App::teardown_tab(std::uint64_t tab_id) {
   // the end). Id, not pointer — the erase+append in a nested teardown can
   // recycle the address (see Tab::id).
   const std::uint64_t dying_id = t.id;
-  if (t.session.has_path()) {
+  // Interactive-editor tabs answer their git helper in destroy_tab_entry and
+  // must never enter the reopen list (their session directory is temporary;
+  // the tab->job mapping or the deferred-close id marks them here).
+  const bool git_editor_tab = is_git_editor_tab(t.id);
+  if (t.session.has_path() && !git_editor_tab) {
     // The watch_key form doubles as the reopen entry: absolute +
     // lexically_normal is exactly what load_file accepts. RecencyLog's
     // dedupe is global — a re-close moves the path to the newest slot —

@@ -1837,6 +1837,9 @@ bool App::service_timers() {
   // script tick: a callback can queue another job, and a lazy plugin the
   // loader drains this frame still exists for the next tick.
   service_git_jobs();
+  // Interactive GIT_EDITOR sessions: open the message tab, answer the helper
+  // when the tab dies, and drain a settled slot into its Lua callback.
+  service_git_editor();
   // The diff split view's pipeline: a settled diff starts the side fetches,
   // a settled side fetch advances the pair build — all on this thread.
   if (service_diff_jobs())

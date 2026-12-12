@@ -1071,8 +1071,12 @@ bool App::service_save() {
     if (auto meta = platform::file_metadata(path); meta)
       anchor.meta = *meta;
     // Edits made while the worker wrote are not in the file: keep dirty.
-    if (at_saved_revision)
+    if (at_saved_revision) {
       owner->doc.mark_clean();
+      // An interactive-editor tab is live: only a save that landed at the
+      // snapshotted revision lets a later destruction accept the message.
+      note_git_editor_saved(owner_id);
+    }
     // A resolved conflict waits for exactly this: the disk now carries the
     // resolved bytes, so the `git add` can run.
     if (at_saved_revision) {

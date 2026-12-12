@@ -14094,3 +14094,505 @@ TEST_CASE("git commit: the configured template seeds the message prompt") {
   REQUIRE(cached.ok());
   CHECK(cached.out == "a.txt\n");
 }
+
+// -- interactive GIT_EDITOR through the Lua seam (G-K10) ---------------------
+
+namespace {
+
+std::string editor_trim_line_end(std::string text) {
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+    text.pop_back();
+  return text;
+}
+
+std::string editor_head_subject(const std::filesystem::path &root) {
+  const auto result = otter::git::run(
+      root, {"log", "-1", "--format=%s"}, otter::git::k_status_timeout);
+  REQUIRE(result.ok());
+  return editor_trim_line_end(result.out);
+}
+
+void configure_editor_identity(const std::filesystem::path &root) {
+  REQUIRE(otter::git::run(root, {"config", "user.name", "otter"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"config", "user.email", "otter@test"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"config", "commit.gpgsign", "false"},
+                          otter::git::k_local_timeout)
+              .ok());
+}
+
+bool editor_message_tab_active(otter::app::App &app) {
+  return app.tab_count() != 0 &&
+         app.tab_display_name(app.active_tab_index()) == "Git commit message";
+}
+
+bool editor_has_message_tab(otter::app::App &app) {
+  for (std::size_t i = 0; i < app.tab_count(); ++i)
+    if (app.tab_display_name(i) == "Git commit message")
+      return true;
+  return false;
+}
+
+struct Editor_timeout_reset {
+  otter::app::App &app;
+  ~Editor_timeout_reset() { app.clear_git_editor_timeout_for_test(); }
+};
+
+} // namespace
+
+TEST_CASE("otter.git.commit_editor refuses without a kernel and lists its "
+          "manifest row") {
+  Engine_fixture fx;
+  const std::vector<otter::script::ApiEntry> &manifest =
+      fx.engine.bindings()->manifest();
+  bool listed = false;
+  for (const otter::script::ApiEntry &entry : manifest)
+    if (entry.name == "git.commit_editor")
+      listed = true;
+  CHECK(listed);
+
+  script_ok(fx.engine, "CALLED = false");
+  const int id = script_value<int>(
+      fx.engine,
+      "return otter.git.commit_editor(function() CALLED = true end)");
+  CHECK(id == 0);
+  CHECK_FALSE(script_value<bool>(fx.engine, "return CALLED == true"));
+
+  // The same refusal with a real App that has no git kernel (the headless
+  // suite's default): the binding answers 0 and never registers a callback.
+  Quiet_app_env quiet_env;
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  CHECK(app.git_client() == nullptr);
+  script_ok(*app.script(), "APP_CALLED = false");
+  const int app_id = script_value<int>(
+      *app.script(),
+      "return otter.git.commit_editor(function() APP_CALLED = true end)");
+  CHECK(app_id == 0);
+  CHECK_FALSE(script_value<bool>(*app.script(), "return APP_CALLED == true"));
+}
+
+TEST_CASE("git plugin: git_commit_editor commits after save and close") {
+  const auto root = make_git_repo("otter_git_editor_command");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  const std::string base_oid = git_head_oid(root);
+
+  const std::string cache = otter::test::fresh_temp_dir(
+      "otter_git_editor_command_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(
+      "OP = nil; otter.hook.add('on_git_operation', function(v) OP = v.op end)");
+
+  execute_command(fx.app, "git_commit_editor");
+  pump_service_until(fx.app, [&] {
+    return fx.app.git_editor_sessions_for_test() == 1 &&
+           editor_message_tab_active(fx.app);
+  });
+  REQUIRE(fx.app.editor().select_all());
+  REQUIRE(fx.app.editor().on_text_input("plugin subject\n"));
+  execute_command(fx.app, "save_file");
+  pump_service_until(fx.app,
+                     [&] { return !fx.app.tab_dirty(fx.app.active_tab_index()); });
+  fx.app.tab_close();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_editor_sessions_for_test() == 0; });
+  // The session only leaves the map after its result was delivered to the
+  // Lua callback (same service tick), so the hook has fired by now.
+  CHECK(script_value<std::string>(*fx.app.script(), "return OP or ''") ==
+        "commit");
+  CHECK(editor_head_subject(root) == "plugin subject");
+  CHECK(any_notice_contains(fx.app, "Committed"));
+
+  // The commit is a normal undo record. Its after-state capture runs on the
+  // service pump after the callback's done(true), so give those jobs time to
+  // land before driving the undo (the same wait the prompt-commit tests use).
+  settle(fx.app, std::chrono::milliseconds(300));
+  command_until_head(fx.app, root, "git_undo", base_oid);
+  CHECK(git_head_oid(root) == base_oid);
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git plugin: an empty message fails the commit and records no undo") {
+  const auto root = make_git_repo("otter_git_editor_empty_message");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  const std::string base_oid = git_head_oid(root);
+
+  const std::string cache =
+      otter::test::fresh_temp_dir("otter_git_editor_empty_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  Smart_app fx(root);
+  execute_command(fx.app, "git_commit_editor");
+  pump_service_until(fx.app, [&] { return editor_message_tab_active(fx.app); });
+  REQUIRE(fx.app.editor().select_all());
+  // Whitespace-only: git's cleanup strips it and aborts with "empty commit
+  // message", i.e. the accept path reaches git but git then fails.
+  REQUIRE(fx.app.editor().on_text_input(" "));
+  execute_command(fx.app, "save_file");
+  pump_service_until(fx.app,
+                     [&] { return !fx.app.tab_dirty(fx.app.active_tab_index()); });
+  fx.app.tab_close();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_editor_sessions_for_test() == 0; });
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "empty commit"); });
+
+  CHECK(git_head_oid(root) == base_oid);
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("otter.git.commit_editor: an edit after saving cancels on close") {
+  const auto root = make_git_repo("otter_git_editor_save_then_edit");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  const std::string base_oid = git_head_oid(root);
+
+  const std::string cache =
+      otter::test::fresh_temp_dir("otter_git_editor_save_then_edit_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(
+      "R = nil; ID = otter.git.commit_editor(function(r) R = r end)");
+  REQUIRE(script_value<int>(*fx.app.script(), "return ID") > 0);
+  pump_service_until(fx.app, [&] { return editor_message_tab_active(fx.app); });
+
+  REQUIRE(fx.app.editor().select_all());
+  REQUIRE(fx.app.editor().on_text_input("saved subject\n"));
+  execute_command(fx.app, "save_file");
+  pump_service_until(fx.app,
+                     [&] { return !fx.app.tab_dirty(fx.app.active_tab_index()); });
+  // A save landed, but this edit is not in the file: closing must reject.
+  REQUIRE(fx.app.editor().on_text_input("late"));
+  fx.app.tab_close();
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(1); // Don't save
+
+  pump_service_until(fx.app, [&] {
+    return script_value<bool>(*fx.app.script(), "return R ~= nil");
+  });
+  CHECK(script_value<bool>(*fx.app.script(), "return R.cancelled == true"));
+  CHECK(script_value<bool>(*fx.app.script(), "return R.code ~= 0"));
+  CHECK(git_head_oid(root) == base_oid);
+}
+
+TEST_CASE("otter.git.commit_editor: the dirty-close card Save accepts") {
+  const auto root = make_git_repo("otter_git_editor_card_save");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+
+  const std::string cache =
+      otter::test::fresh_temp_dir("otter_git_editor_card_save_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(
+      "R = nil; ID = otter.git.commit_editor(function(r) R = r end)");
+  REQUIRE(script_value<int>(*fx.app.script(), "return ID") > 0);
+  pump_service_until(fx.app, [&] { return editor_message_tab_active(fx.app); });
+
+  REQUIRE(fx.app.editor().on_text_input("card subject\n"));
+  fx.app.tab_close();
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(0); // Save
+
+  pump_service_until(fx.app, [&] {
+    return script_value<bool>(*fx.app.script(), "return R ~= nil");
+  });
+  CHECK_FALSE(script_value<bool>(*fx.app.script(), "return R.cancelled == true"));
+  CHECK(script_value<bool>(*fx.app.script(), "return R.code == 0"));
+  CHECK(editor_head_subject(root) == "card subject");
+}
+
+TEST_CASE("otter.git.commit_editor: undo back to the save point accepts") {
+  const auto root = make_git_repo("otter_git_editor_save_point");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  const std::string base_oid = git_head_oid(root);
+
+  const std::string cache =
+      otter::test::fresh_temp_dir("otter_git_editor_save_point_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(
+      "OP = nil; otter.hook.add('on_git_operation', function(v) OP = v.op end)");
+
+  execute_command(fx.app, "git_commit_editor");
+  pump_service_until(fx.app, [&] { return editor_message_tab_active(fx.app); });
+  REQUIRE(fx.app.editor().select_all());
+  REQUIRE(fx.app.editor().on_text_input("saved subject\n"));
+  execute_command(fx.app, "save_file");
+  pump_service_until(fx.app,
+                     [&] { return !fx.app.tab_dirty(fx.app.active_tab_index()); });
+  // The ordinary save path recorded the save point: an edit followed by undo
+  // back to it counts as saved even though doc.modified() may still be set.
+  REQUIRE(fx.app.editor().on_text_input("late"));
+  execute_command(fx.app, "undo");
+  CHECK_FALSE(fx.app.tab_dirty(fx.app.active_tab_index()));
+
+  fx.app.tab_close();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_editor_sessions_for_test() == 0; });
+  pump_service_until(fx.app, [&] {
+    return editor_head_subject(root) == "saved subject" &&
+           script_value<std::string>(*fx.app.script(), "return OP or ''") ==
+               "commit";
+  });
+  // "Committed" is the plugin's code==0 / not-cancelled branch.
+  CHECK(any_notice_contains(fx.app, "Committed"));
+  CHECK_FALSE(any_notice_contains(fx.app, "Commit canceled"));
+
+  settle(fx.app, std::chrono::milliseconds(300));
+  command_until_head(fx.app, root, "git_undo", base_oid);
+  CHECK(git_head_oid(root) == base_oid);
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git plugin: closing the editor without saving cancels the commit") {
+  const auto root = make_git_repo("otter_git_editor_plugin_cancel");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  const std::string base_oid = git_head_oid(root);
+
+  const std::string cache =
+      otter::test::fresh_temp_dir("otter_git_editor_plugin_cancel_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  Smart_app fx(root);
+  execute_command(fx.app, "git_commit_editor");
+  pump_service_until(fx.app, [&] { return editor_message_tab_active(fx.app); });
+  fx.app.tab_close();
+  pump_service_until(fx.app,
+                     [&] { return fx.app.git_editor_sessions_for_test() == 0; });
+  pump_service_until(fx.app,
+                     [&] { return any_notice_contains(fx.app, "Commit canceled"); });
+
+  CHECK(git_head_oid(root) == base_oid);
+  REQUIRE(wait_nothing_to_undo(fx.app));
+}
+
+TEST_CASE("git editor: the message tab skips the session file and edit lock") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+
+  const auto root = make_git_repo("otter_git_editor_session_lock");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "notes.txt", "notes\n");
+
+  const std::string cache =
+      otter::test::fresh_temp_dir("otter_git_editor_session_lock_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE(app.git_client() != nullptr);
+  pump_service_until(app, [&] { return cache_bound_to(app, root); });
+  REQUIRE(app.load_file((root / "notes.txt").string()));
+  REQUIRE(app.git_commit_editor(1));
+  pump_service_until(app, [&] { return editor_message_tab_active(app); });
+  const std::string message_path = app.session_path();
+  CHECK(message_path.find("message.txt") != std::string::npos);
+
+  REQUIRE(app.save_session());
+  const std::string session_file = app.session_file_path();
+  REQUIRE_FALSE(session_file.empty());
+  auto content = otter::file::read_all(session_file);
+  REQUIRE(content);
+  CHECK(content->find("message.txt") == std::string::npos);
+  CHECK(content->find("git-editor") == std::string::npos);
+
+  // The edit lock freezes the ordinary file tab but not the message tab.
+  REQUIRE(app.git_set_edit_lock(true));
+  CHECK_FALSE(app.editor().read_only());
+  REQUIRE(app.switch_tab(0));
+  CHECK(app.editor().read_only());
+  REQUIRE(app.switch_tab(1));
+  CHECK_FALSE(app.editor().read_only());
+
+  REQUIRE(app.editor().select_all());
+  REQUIRE(app.editor().on_text_input("locked save\n"));
+  auto *save = app.commands().find_by_name("save_file");
+  REQUIRE(save != nullptr);
+  REQUIRE(app.commands().execute(save->id).has_value());
+  pump_service_until(app,
+                     [&] { return !app.tab_dirty(app.active_tab_index()); });
+  CHECK_FALSE(app.tab_dirty(app.active_tab_index()));
+
+  app.tab_close();
+  pump_service_until(app,
+                     [&] { return app.git_editor_sessions_for_test() == 0; });
+  CHECK(app.git_set_edit_lock(false));
+  // The message tab is gone; the ordinary file tab is active and editable.
+  CHECK(app.tab_display_name(app.active_tab_index()) == "notes.txt");
+  CHECK_FALSE(app.editor().read_only());
+}
+
+TEST_CASE("otter.git.commit_editor: closing the editor cancels the job") {
+  const auto root = make_git_repo("otter_git_editor_binding_cancel");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  const std::string base_oid = git_head_oid(root);
+
+  const std::string cache = otter::test::fresh_temp_dir(
+      "otter_git_editor_binding_cancel_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(
+      "R = nil; ID = otter.git.commit_editor(function(r) R = r end)");
+  REQUIRE(script_value<int>(*fx.app.script(), "return ID") > 0);
+  pump_service_until(fx.app, [&] { return editor_message_tab_active(fx.app); });
+
+  fx.app.tab_close();
+  pump_service_until(fx.app, [&] {
+    return script_value<bool>(*fx.app.script(), "return R ~= nil");
+  });
+  CHECK(script_value<bool>(*fx.app.script(), "return R.cancelled == true"));
+  CHECK(script_value<bool>(*fx.app.script(), "return R.code ~= 0"));
+  CHECK(git_head_oid(root) == base_oid);
+}
+
+TEST_CASE("otter.git.commit_editor: a timeout reports timed_out and closes the "
+          "tab") {
+  const auto root = make_git_repo("otter_git_editor_binding_timeout");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  const std::string base_oid = git_head_oid(root);
+
+  const std::string cache = otter::test::fresh_temp_dir(
+      "otter_git_editor_binding_timeout_cache");
+  std::filesystem::create_directories(cache);
+  const otter::test::Scoped_env_var cache_env("OTTER_CACHE_DIR", cache.c_str());
+  Smart_app fx(root);
+  Editor_timeout_reset reset{fx.app};
+  fx.app.set_git_editor_timeout_for_test(std::chrono::milliseconds(5000));
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  const auto started = std::chrono::steady_clock::now();
+  view.safe_script(
+      "R = nil; ID = otter.git.commit_editor(function(r) R = r end)");
+  REQUIRE(script_value<int>(*fx.app.script(), "return ID") > 0);
+  pump_service_until(fx.app, [&] { return editor_message_tab_active(fx.app); });
+  // The tab must be observed while the deadline is still in the future, not
+  // reconstructed after a timeout that fired before it ever opened.
+  CHECK(std::chrono::steady_clock::now() - started <
+        std::chrono::milliseconds(5000));
+
+  pump_service_until(fx.app, [&] {
+    return script_value<bool>(*fx.app.script(), "return R ~= nil");
+  });
+  CHECK(script_value<bool>(*fx.app.script(), "return R.timed_out == true"));
+  CHECK_FALSE(editor_has_message_tab(fx.app));
+  CHECK(git_head_oid(root) == base_oid);
+}
+
+TEST_CASE("git plugin: a read-only instance refuses the commit editor") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+
+  const auto root = make_git_repo("otter_git_editor_read_only");
+  force_branch_main(root);
+  configure_editor_identity(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "two\n");
+  REQUIRE(otter::git::run(root, {"add", "-A"}, otter::git::k_local_timeout)
+              .ok());
+  const std::string base_oid = git_head_oid(root);
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  execute_command(app, "git_commit_editor");
+  pump_service_until(app, [&] {
+    return any_notice_contains(app, "Read-only instance");
+  });
+  CHECK(app.git_editor_sessions_for_test() == 0);
+  CHECK_FALSE(editor_has_message_tab(app));
+  CHECK(git_head_oid(root) == base_oid);
+}

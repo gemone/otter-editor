@@ -23,6 +23,7 @@
 #include "app/app_internal.h"
 #include "git/cache.h"
 #include "git/client.h"
+#include "git/editor.h"
 #include "git/log_cache.h"
 #include "git/presentation.h"
 #include "ui/file_tree_view.h"
@@ -524,6 +525,293 @@ bool App::git_cancel_job(std::uint64_t job_id) {
     return false;
   it->second.cancel_requested = true;
   return true;
+}
+
+bool App::git_commit_editor(std::uint64_t job_id) {
+  if (job_id == 0 || !git_client_ || !git_cache_ || !git_cache_->root() ||
+      git_client_->shutting_down())
+    return false;
+  const std::chrono::milliseconds timeout =
+      git_editor_timeout_override_.value_or(git::k_editor_timeout);
+  git::Editor_request request =
+      git_client_->request_editor(*git_cache_->root(), {"commit"}, timeout);
+  if (request.slot == nullptr || request.id == 0)
+    return false; // refused synchronously or shutting down: no callback
+  Git_editor_session session;
+  session.phase = Git_editor_session::Phase::waiting_request;
+  session.slot = std::move(request.slot);
+  session.generation = git_cache_->generation();
+  git_editor_sessions_[job_id] = std::move(session);
+  return true;
+}
+
+bool App::is_git_editor_tab(std::uint64_t tab_id) const {
+  return git_editor_tab_job_.find(tab_id) != git_editor_tab_job_.end() ||
+         git_editor_close_pending_.find(tab_id) !=
+             git_editor_close_pending_.end();
+}
+
+bool App::open_git_editor_message(Git_editor_session &session,
+                                  std::uint64_t job_id) {
+  if (session.dir.empty())
+    return false;
+  const std::filesystem::path message = session.dir / "message.txt";
+  auto text = file::read_all(message.string());
+  if (!text)
+    return false;
+  if (dashboard_active_)
+    exit_dashboard_to_default();
+  // The message tab takes the window like any other open: park the outgoing
+  // tab and its parse, then append into the focused editor pane. Every
+  // path-keyed side effect (journal, watcher, recent files, session row,
+  // LSP binding, history) is deliberately skipped: the session directory is
+  // temporary and the tab is committed through the editor bridge, not the
+  // normal save path.
+  park_active_tab();
+  if (syntax_tab_ != nullptr)
+    syntax_.park(syntax_tab_->id, syntax_tab_->doc);
+  append_tab();
+  Tab &t = tab();
+  t.session.adopt(message.string());
+  t.session.adopt_title("Git commit message");
+  // The smart-checkout lock must never freeze this buffer: the commit waits
+  // on the user's answer here.
+  t.editor.set_read_only(false);
+  rebind_active_surfaces();
+  t.doc.set_text(std::move(*text));
+  t.doc.mark_clean();
+  session.tab_id = t.id;
+  git_editor_tab_job_[t.id] = job_id;
+  // Deliberately no note_tab_opened: this is a temporary session buffer, and
+  // running the user's open hooks here would re-enter Lua mid-commit.
+  // The tab is only useful if the user can see it: focus its pane.
+  if (Editor_pane *pane = focused_editor_pane())
+    focus_manager_.set_focus(pane->id);
+  return true;
+}
+
+void App::note_git_editor_saved(std::uint64_t tab_id) {
+  const auto tab_it = git_editor_tab_job_.find(tab_id);
+  if (tab_it == git_editor_tab_job_.end())
+    return;
+  const auto session_it = git_editor_sessions_.find(tab_it->second);
+  if (session_it != git_editor_sessions_.end())
+    session_it->second.saved = true;
+}
+
+void App::finish_git_editor_tab(Tab &tab) {
+  const auto tab_it = git_editor_tab_job_.find(tab.id);
+  if (tab_it == git_editor_tab_job_.end())
+    return;
+  const std::uint64_t job_id = tab_it->second;
+  git_editor_tab_job_.erase(tab_it);
+  const auto session_it = git_editor_sessions_.find(job_id);
+  if (session_it == git_editor_sessions_.end())
+    return;
+  Git_editor_session &session = session_it->second;
+  std::filesystem::path dir = session.dir;
+  {
+    std::lock_guard lock(session.slot->mutex);
+    if (dir.empty())
+      dir = session.slot->dir;
+  }
+  // Accept only a save that landed at the snapshotted revision and no
+  // further edit: note_git_editor_saved latched the former, unsaved() the
+  // latter (an edit during the write keeps the buffer dirty).
+  const bool accept = session.saved && !unsaved(tab);
+  std::string text;
+  if (accept)
+    text = tab.doc.text_in_range(0, tab.doc.byte_length());
+  static_cast<void>(git::complete(dir, accept, std::move(text)));
+  session.answered = true;
+  session.phase = accept ? Git_editor_session::Phase::accepting
+                         : Git_editor_session::Phase::cancelling;
+  session.tab_id = 0;
+}
+
+void App::service_git_editor() {
+  if (git_editor_sessions_.empty() && git_editor_close_pending_.empty())
+    return;
+  const std::uint64_t generation = git_cache_ ? git_cache_->generation() : 0;
+
+  struct Delivery {
+    std::uint64_t job_id = 0;
+    script::Git_job_result result;
+  };
+  std::vector<Delivery> deliveries;
+  const auto snapshot = [](const std::shared_ptr<git::Editor_slot> &slot) {
+    struct Snapshot {
+      bool done = false;
+      bool cancelled = false;
+      bool timed_out = false;
+      bool failed = false;
+      std::string error;
+      std::string out;
+      std::string err;
+      std::filesystem::path dir;
+      int code = -1;
+    } snap;
+    std::lock_guard lock(slot->mutex);
+    snap.done = slot->done;
+    snap.cancelled = slot->cancelled;
+    snap.timed_out = slot->timed_out;
+    snap.failed = slot->failed;
+    snap.error = slot->error;
+    snap.out = slot->out;
+    snap.err = slot->err;
+    snap.dir = slot->dir;
+    snap.code = slot->exit_code;
+    return snap;
+  };
+
+  // Phase 1: advance each session and collect finished deliveries. Writing
+  // markers and erasing mappings happen here; callbacks run only after the
+  // map is stable (a callback may start another job).
+  for (auto it = git_editor_sessions_.begin();
+       it != git_editor_sessions_.end();) {
+    const std::uint64_t job_id = it->first;
+    Git_editor_session &session = it->second;
+    const auto snap = snapshot(session.slot);
+    if (session.dir.empty())
+      session.dir = snap.dir;
+
+    const auto detach_tab = [&]() {
+      if (session.tab_id == 0)
+        return;
+      git_editor_tab_job_.erase(session.tab_id);
+      git_editor_close_pending_.insert(session.tab_id);
+      session.tab_id = 0;
+    };
+
+    // A workspace move drops the old repository: the request must be
+    // answered so git does not wait, the message tab is no longer ours, and
+    // the Lua callback learns the job was cancelled.
+    if (generation != session.generation) {
+      // The task may still be queued (editor jobs ride the network lane):
+      // the pre-run flag settles it without spawning git. A task already
+      // running is answered here only after the helper published its
+      // request; writing an exit marker earlier would be removed by the
+      // helper's own stale-marker cleanup.
+      {
+        std::lock_guard lock(session.slot->mutex);
+        session.slot->cancelled = true;
+      }
+      // Only an unanswered helper needs the rejection marker: an accepting
+      // session already wrote done (its git result is in flight). A helper
+      // that passed the pre-run check can publish `request` on a later tick,
+      // so keep retrying until a marker was written.
+      if (session.phase != Git_editor_session::Phase::accepting &&
+          !snap.done && !session.answered && !session.dir.empty() &&
+          git::request_present(session.dir)) {
+        static_cast<void>(git::complete(session.dir, false));
+        session.answered = true;
+      }
+      detach_tab();
+      if (!session.delivered) {
+        Delivery delivery;
+        delivery.job_id = job_id;
+        delivery.result.cancelled = true;
+        deliveries.push_back(std::move(delivery));
+        session.delivered = true;
+      }
+      // Keep the session until the slot settles: a worker that passed the
+      // pre-run check before our flag may still publish a request. Once it
+      // settles there is nothing left to answer.
+      session.phase = Git_editor_session::Phase::cancelling;
+      if (snap.done)
+        it = git_editor_sessions_.erase(it);
+      else
+        ++it;
+      continue;
+    }
+
+    if (snap.done) {
+      // git ended while the tab was open (timeout, shutdown, or a kill):
+      // the tab must not outlive the session directory.
+      const bool cancelling =
+          session.phase == Git_editor_session::Phase::cancelling;
+      detach_tab();
+      // A workspace-move delivery may have reported this job already; the
+      // session stayed only to answer a late request.
+      if (!session.delivered) {
+        Delivery delivery;
+        delivery.job_id = job_id;
+        if (snap.cancelled || cancelling) {
+          delivery.result.cancelled = true;
+          delivery.result.code = snap.code;
+        } else {
+          delivery.result.out = snap.out;
+          delivery.result.err = snap.err;
+          if (delivery.result.err.empty() && (snap.failed || snap.timed_out))
+            delivery.result.err = snap.error;
+          delivery.result.code = snap.code;
+          delivery.result.timed_out = snap.timed_out;
+        }
+        deliveries.push_back(std::move(delivery));
+      }
+      it = git_editor_sessions_.erase(it);
+      continue;
+    }
+
+    if (session.phase == Git_editor_session::Phase::waiting_request) {
+      // Never steal the keyboard mid-stream: the queued input belongs to
+      // the active buffer.
+      if (!active_streaming_edit() && git::request_present(session.slot)) {
+        if (!open_git_editor_message(session, job_id)) {
+          static_cast<void>(git::complete(session.dir, false));
+          session.answered = true;
+          session.phase = Git_editor_session::Phase::cancelling;
+        } else {
+          session.phase = Git_editor_session::Phase::editing;
+        }
+      }
+      ++it;
+      continue;
+    }
+
+    if (session.phase == Git_editor_session::Phase::editing &&
+        (session.tab_id == 0 || find_tab_by_id(session.tab_id) == nullptr)) {
+      // The tab vanished without destroy_tab_entry (defensive): drop the
+      // mapping so a dead id no longer looks like an editor tab, then
+      // reject.
+      if (session.tab_id != 0)
+        git_editor_tab_job_.erase(session.tab_id);
+      static_cast<void>(git::complete(session.dir, false));
+      session.answered = true;
+      session.tab_id = 0;
+      session.phase = Git_editor_session::Phase::cancelling;
+    }
+    ++it;
+  }
+
+  // Phase 2: deferred forced closes. Keeping the id in close_pending_ until
+  // teardown finishes is what lets destroy_tab_entry recognize the dying
+  // tab as ours (no reopen entry) after the tab->job mapping is gone.
+  for (auto it = git_editor_close_pending_.begin();
+       it != git_editor_close_pending_.end();) {
+    const std::uint64_t tab_id = *it;
+    Tab *tab = find_tab_by_id(tab_id);
+    if (tab == nullptr) {
+      it = git_editor_close_pending_.erase(it);
+      continue;
+    }
+    // A cut job or the tab's own save still writes the buffer: wait.
+    if (tab->editor.has_pending_edit_job() || save_in_flight_for(*tab)) {
+      ++it;
+      continue;
+    }
+    const bool closed = teardown_tab(tab_id);
+    if (closed || find_tab_by_id(tab_id) == nullptr)
+      it = git_editor_close_pending_.erase(it);
+    else
+      ++it;
+  }
+
+  // Phase 3: deliver. Erasing the sessions above means a callback that
+  // starts a new job cannot collide with the ids being settled.
+  if (script_ != nullptr)
+    for (Delivery &delivery : deliveries)
+      script_->complete_git_job(delivery.job_id, std::move(delivery.result));
 }
 
 void App::service_git_jobs() {

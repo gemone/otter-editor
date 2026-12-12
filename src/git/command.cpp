@@ -82,6 +82,27 @@ Command_result execute(std::string program, std::vector<std::string> args,
   return result;
 }
 
+// Always-on git hygiene, merged centrally so no caller can forget it:
+// never wait on a terminal credential prompt, never take index.lock for a
+// read-only query, and force the C locale so failure classifications
+// (the "not a git repository" / unborn-HEAD phrases) stay recognizable on
+// a localized system. A caller override wins.
+std::vector<std::pair<std::string, std::string>> hygiene_env() {
+  return {{"GIT_TERMINAL_PROMPT", "0"},
+          {"GIT_OPTIONAL_LOCKS", "0"},
+          {"LC_ALL", "C"},
+          {"LANG", "C"}};
+}
+
+// The shell path's share of the hygiene: a custom command may run git, and
+// that git must not sit on a credential prompt until the network deadline
+// nor take index.lock for a read-only query. The locale variables are
+// deliberately left out — a user-supplied command may want the user's
+// locale for its own output.
+std::vector<std::pair<std::string, std::string>> shell_hygiene_env() {
+  return {{"GIT_TERMINAL_PROMPT", "0"}, {"GIT_OPTIONAL_LOCKS", "0"}};
+}
+
 } // namespace
 
 Command_result run(const std::filesystem::path &repo,
@@ -89,16 +110,7 @@ Command_result run(const std::filesystem::path &repo,
                    std::chrono::milliseconds timeout,
                    std::stop_token stop,
                    std::vector<std::pair<std::string, std::string>> env) {
-  // Always-on git hygiene, merged centrally so no caller can forget it:
-  // never wait on a terminal credential prompt, never take index.lock for a
-  // read-only query, and force the C locale so failure classifications
-  // (the "not a git repository" / unborn-HEAD phrases) stay recognizable on
-  // a localized system. A caller override wins.
-  std::vector<std::pair<std::string, std::string>> merged{
-      {"GIT_TERMINAL_PROMPT", "0"},
-      {"GIT_OPTIONAL_LOCKS", "0"},
-      {"LC_ALL", "C"},
-      {"LANG", "C"}};
+  std::vector<std::pair<std::string, std::string>> merged = hygiene_env();
   for (auto &[name, value] : env) {
     bool replaced = false;
     for (auto &[existing_name, existing_value] : merged) {
@@ -119,11 +131,11 @@ Command_result run_shell(const std::filesystem::path &repo,
                          std::chrono::milliseconds timeout,
                          std::stop_token stop) {
 #if defined(_WIN32)
-  return execute("cmd.exe", {"/c", command_line}, repo.string(), timeout,
-                 stop, {});
+  return execute("cmd.exe", {"/c", command_line}, repo.string(), timeout, stop,
+                 shell_hygiene_env());
 #else
-  return execute("/bin/sh", {"-c", command_line}, repo.string(), timeout,
-                 stop, {});
+  return execute("/bin/sh", {"-c", command_line}, repo.string(), timeout, stop,
+                 shell_hygiene_env());
 #endif
 }
 

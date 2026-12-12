@@ -643,6 +643,18 @@ public:
 
   std::uint64_t generation() const;
 
+  // Queued (not yet started) jobs on the lane, straight from the executor.
+  // A diagnostic view: poll() warns when a lane backs up, and the tests read
+  // it to pin the depth without reaching into the executor.
+  std::size_t queued(Lane lane) const;
+
+  // Test seams only.
+  // Record a session directory as if request_editor had created it, so a test
+  // can prove the destructor sweeps what is left when a task never settles.
+  void record_editor_dir_for_test(const std::filesystem::path &dir);
+  // How many queue-depth warnings have been emitted so far.
+  std::size_t queue_warnings_for_test() const;
+
 private:
   // The outcome of a write's worker-side pre-flight. A refusal is reported
   // as failed with its message; no process has started at that point.

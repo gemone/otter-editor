@@ -14049,6 +14049,101 @@ TEST_CASE("git panel: a missing worktree directory and a single click do not "
   CHECK(cache_bound_to(app, repo.root));
 }
 
+TEST_CASE("git panel: a worktrees watch event reloads the Worktrees list") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_worktrees_event");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  // .git/worktrees must exist at bind time for the parent registration: a
+  // repository with no linked worktree yet has no such directory.
+  const std::filesystem::path first =
+      otter::test::fresh_temp_dir("otter_app_git_panel_worktrees_event_first");
+  REQUIRE(otter::git::run(repo.root, {"worktree", "add", first.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  // A one-hour TTL proves the reload below comes from the watch event, never
+  // from the per-kind expiry.
+  app.git_panel_set_list_ttl_for_test(std::chrono::hours(1));
+  git_panel_go_to(app, "Worktrees");
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  const std::uint64_t loads = app.git_panel_worktree_loads();
+  REQUIRE(loads >= 1);
+
+  // A second worktree appears outside the app. Its directory under
+  // <common>/worktrees is new, so the registered PARENT is what announces
+  // it.
+  const std::filesystem::path second =
+      otter::test::fresh_temp_dir("otter_app_git_panel_worktrees_event_second");
+  REQUIRE(otter::git::run(repo.root, {"worktree", "add", second.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::filesystem::path git_dir = app.git_client()->repo()->git_dir;
+  const std::uint64_t events = app.git_cache()->events();
+  app.handle_watch_event({otter::file::Watch_kind::created,
+                          git_dir / "worktrees" / second.filename()},
+                         otter::history::now_ms());
+  // The invalidation is synchronous: the snapshot is dirty before any tick.
+  CHECK(app.git_cache()->events() > events);
+  pump_service_until(app,
+                     [&] { return app.git_panel_worktree_loads() > loads; });
+  pump_service_until(app, [&] { return view->rows().size() == 3; });
+  bool saw_second = false;
+  for (const otter::ui::Git_view::Row &row : view->rows())
+    if (path_same(row.id, second))
+      saw_second = true;
+  CHECK(saw_second);
+}
+
+TEST_CASE("git panel: a reflog watch event reloads the Stash list") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_reflog_event");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  app.git_panel_set_list_ttl_for_test(std::chrono::hours(1));
+  git_panel_go_to(app, "Stash");
+  pump_service_until(app, [&] { return view->empty_text() == "No stashes"; });
+  const std::uint64_t loads = app.git_panel_stash_loads();
+  REQUIRE(loads >= 1);
+
+  // A stash lands outside the app; the reflog tree is the event's source.
+  write_repo_file(repo.root / "a.txt", "stash one\n");
+  REQUIRE(otter::git::run(repo.root, {"stash", "push", "-m", "one"},
+                          otter::git::k_local_timeout)
+              .ok());
+  const std::filesystem::path git_dir = app.git_client()->repo()->git_dir;
+  const std::uint64_t events = app.git_cache()->events();
+  app.handle_watch_event(
+      {otter::file::Watch_kind::modified, git_dir / "logs" / "refs" / "stash"},
+      otter::history::now_ms());
+  CHECK(app.git_cache()->events() > events);
+  pump_service_until(app, [&] { return app.git_panel_stash_loads() > loads; });
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows().size() == 1);
+  CHECK(view->rows()[0].id == "stash@{0}");
+}
+
 TEST_CASE("git panel: an install refreshes the visible Stash tab, showing "
           "reloads it") {
   REQUIRE(g_dummy_env);

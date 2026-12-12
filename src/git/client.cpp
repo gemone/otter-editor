@@ -37,6 +37,10 @@ constexpr char k_log_format[] =
 // capture; the cache's own budget is far below this.
 constexpr std::size_t k_max_log_limit = 1000;
 
+// Queue-depth monitoring: a lane that backs up this far gets one log line
+// (rate-limited), never a popup.
+constexpr std::size_t k_queue_warn_depth = 16;
+
 // git refuses an empty history with exit 128 and this phrase; the log is
 // then a valid empty page, not a failure.
 bool is_unborn_head(const Command_result &result) {
@@ -701,6 +705,41 @@ struct Client::Impl {
   // executor so a task still logging during the join sees it alive.
   std::mutex log_mutex;
   std::optional<std::chrono::steady_clock::time_point> last_failure_log;
+  std::optional<std::chrono::steady_clock::time_point> last_queue_log;
+  // Emitted queue-depth warnings; read by the test seam. Main-thread only,
+  // like the poll() that the warning is emitted from.
+  std::size_t queue_warnings = 0;
+
+  // Every editor session directory this client created and that has not
+  // settled yet. A session forgets its directory when it settles (the
+  // cleanup runs before the publish); whatever is still recorded when the
+  // client dies is swept here, so an unsettled session cannot outlive the
+  // process that owns it. Declared BEFORE the executor on purpose:
+  // destruction is reverse order, so both lanes are joined — and a
+  // finishing task can still record or forget — before this runs.
+  struct Session_dirs {
+    std::mutex mutex;
+    std::vector<std::filesystem::path> dirs;
+
+    void add(const std::filesystem::path &dir) {
+      if (dir.empty())
+        return;
+      std::lock_guard lock(mutex);
+      dirs.push_back(dir);
+    }
+
+    void forget(const std::filesystem::path &dir) {
+      std::lock_guard lock(mutex);
+      std::erase(dirs, dir);
+    }
+
+    ~Session_dirs() {
+      // No worker is alive any more: the executor joined first.
+      for (const std::filesystem::path &dir : dirs)
+        editor_detail::remove_dir_quiet(dir);
+    }
+  };
+  Session_dirs session_dirs;
 
   // Declared last: its destructor requests stop and joins both workers
   // before the state above (which a finishing task may still touch) is
@@ -714,6 +753,21 @@ struct Client::Impl {
       return; // rate limit: one line per five seconds at most
     last_failure_log = now;
     log_.warning("git discovery failed: {}", message);
+  }
+
+  // Same gate as note_failure, its own stamp: a lane that stays backed up
+  // must not write a line per poll tick, and a discovery failure must not
+  // swallow the depth warning (or the other way round). The one stamp is
+  // shared by the two lanes, so a double-lane backup is still one line.
+  void note_queue_depth(Lane lane, std::size_t depth) {
+    std::lock_guard lock(log_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (last_queue_log && now - *last_queue_log < std::chrono::seconds(5))
+      return; // rate limit: one line per five seconds at most
+    last_queue_log = now;
+    ++queue_warnings;
+    log_.warning("git {} lane queue depth is {}",
+                 lane == Lane::network ? "network" : "local", depth);
   }
 };
 
@@ -1270,10 +1324,15 @@ Detail_request Client::request_show(std::filesystem::path repo_root,
         }
 
         if (!cancelled && !no_repo && !failed) {
+          // The patch is display text (the file list comes from the -z
+          // header above), but it gets the same pinned shape as the parsed
+          // diff: UTF-8 bytes verbatim and the a//b/ prefixes even when the
+          // repository sets diff.noprefix.
           const Command_result patch = run(
               root,
-              {"show", "--no-color", "--no-ext-diff", "--no-textconv", "-U3",
-               "--format=", oid},
+              {"-c", "core.quotePath=false", "show", "--no-color",
+               "--no-ext-diff", "--no-textconv", "-U3", "--format=",
+               "--src-prefix=a/", "--dst-prefix=b/", oid},
               k_local_timeout, stop);
           cancelled = stop.stop_requested() || patch.cancelled;
           if (!cancelled) {
@@ -1655,12 +1714,21 @@ Stash_patch_request Client::request_stash_patch(
 
   // Pin the output shape against user config exactly like request_diff: no
   // C-quoted paths, no external/textconv drivers, readable three-line
-  // context. The ref is the last positional and cannot start with '-'.
-  std::vector<std::string> args{"-c",       "core.quotePath=false",
-                                "stash",    "show",
-                                "-p",       "--no-color",
-                                "--no-ext-diff", "--no-textconv",
-                                "-U3",      std::move(ref)};
+  // context and the a//b/ prefixes even when diff.noprefix is set. The
+  // patch is display text (it never reaches the patch parser). The ref is
+  // the last positional and cannot start with '-'.
+  std::vector<std::string> args{"-c",
+                                "core.quotePath=false",
+                                "stash",
+                                "show",
+                                "-p",
+                                "--no-color",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                "-U3",
+                                "--src-prefix=a/",
+                                "--dst-prefix=b/",
+                                std::move(ref)};
   const std::uint64_t id = impl_->executor.submit_task(
       Lane::local, [slot, root = std::move(repo_root),
                     args = std::move(args)](std::stop_token stop) {
@@ -2064,7 +2132,8 @@ Editor_request Client::submit_editor(
     return {};
 
   const std::uint64_t id = impl_->executor.submit_task(
-      lane, [slot, run = std::move(run)](std::stop_token stop) {
+      lane, [impl = impl_.get(), slot,
+             run = std::move(run)](std::stop_token stop) {
         {
           std::lock_guard lock(slot->mutex);
           if (slot->cancelled) {
@@ -2105,6 +2174,7 @@ Editor_request Client::submit_editor(
           dir = slot->dir;
         }
         editor_detail::remove_dir_quiet(dir);
+        impl->session_dirs.forget(dir);
 
         std::lock_guard lock(slot->mutex);
         slot->cancelled = cancelled;
@@ -2124,6 +2194,7 @@ Editor_request Client::submit_editor(
             dir = slot->dir;
           }
           editor_detail::remove_dir_quiet(dir);
+          impl->session_dirs.forget(dir);
           std::lock_guard lock(slot->mutex);
           slot->failed = true;
           slot->error = "editor session failed unexpectedly";
@@ -2215,7 +2286,7 @@ Editor_request Client::request_editor(std::filesystem::path repo_root,
   const std::filesystem::path work_root = repo_root;
   return submit_editor(
       Lane::network,
-      [work_root, args = std::move(args), timeout,
+      [impl = impl_.get(), work_root, args = std::move(args), timeout,
        slot](std::stop_token stop) -> Command_result {
         // A setup failure is reported through the runner's spawn_failed
         // path so the caller sees one settle shape for every outcome.
@@ -2232,8 +2303,13 @@ Editor_request Client::request_editor(std::filesystem::path repo_root,
           setup_failure.err = "cannot create the editor session directory";
           return setup_failure;
         }
+        // The client owns the directory from here on: a session that never
+        // reaches the settle below (a throw before the publish, say) would
+        // otherwise outlive the process. The settle forgets it again.
+        impl->session_dirs.add(dir);
         if (!editor_detail::write_script(dir)) {
           editor_detail::remove_dir_quiet(dir);
+          impl->session_dirs.forget(dir);
           setup_failure.err = "cannot write the editor helper script";
           return setup_failure;
         }
@@ -2728,6 +2804,14 @@ Git_request Client::request_worktree_prune(std::filesystem::path repo_root) {
 }
 
 bool Client::poll() {
+  // Queue-depth monitoring: a lane that backs up past the threshold is a
+  // log-only signal (rate-limited), never a popup.
+  for (const Lane lane : {Lane::local, Lane::network}) {
+    const std::size_t depth = impl_->executor.queued(lane);
+    if (depth >= k_queue_warn_depth)
+      impl_->note_queue_depth(lane, depth);
+  }
+
   bool installed = false;
   std::vector<Impl::Pending> still_pending;
   still_pending.reserve(impl_->pending.size());
@@ -2785,6 +2869,18 @@ void Client::shutdown() {
 }
 
 std::uint64_t Client::generation() const { return impl_->generation; }
+
+std::size_t Client::queued(Lane lane) const {
+  return impl_->executor.queued(lane);
+}
+
+void Client::record_editor_dir_for_test(const std::filesystem::path &dir) {
+  impl_->session_dirs.add(dir);
+}
+
+std::size_t Client::queue_warnings_for_test() const {
+  return impl_->queue_warnings;
+}
 
 bool Client::shutting_down() const { return impl_->shutting_down; }
 

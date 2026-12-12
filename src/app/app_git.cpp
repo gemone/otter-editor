@@ -252,6 +252,39 @@ void App::git_sync_watches() {
   watch_dir_tree(common / "refs" / "heads");
   watch_dir_tree(common / "refs" / "remotes");
   watch_dir_tree(common / "refs" / "tags");
+  // The rest of the repository state a panel list reads: the config (a
+  // remote or branch section changes a list), the linked worktrees and the
+  // reflog tree a stash push writes to. A linked worktree's own override is
+  // config.worktree (only present with extensions.worktreeConfig), not
+  // config. MERGE_HEAD and the rebase directories are deliberately NOT
+  // watched: they churn during an operation and would cause a status storm —
+  // that needs a debounce first.
+  watch_file_target(common / "config");
+  // The per-worktree override; in the main worktree git_dir == common, so
+  // this is the same file. It only exists with extensions.worktreeConfig.
+  watch_file_target(git_dir / "config.worktree");
+  const std::filesystem::path worktrees = common / "worktrees";
+  watch_dir_target(worktrees);
+  // One level of children: every linked worktree owns a directory there.
+  // This scan runs only at bind (and on a refs-root re-sync). A worktree
+  // added later is still announced by the parent watch, but its own admin
+  // directory stays unwatched until the next rebind or refs-root re-sync;
+  // the Worktrees list then falls back to its 5 s TTL. A repo with no
+  // worktree at bind time has no registration at all until the next
+  // repository rebind.
+  {
+    std::error_code ec;
+    if (std::filesystem::is_directory(worktrees, ec)) {
+      for (std::filesystem::directory_iterator it(worktrees, ec), end;
+           it != end; it.increment(ec)) {
+        if (ec)
+          break;
+        if (it->is_directory(ec) && !ec)
+          watch_dir_target(it->path());
+      }
+    }
+  }
+  watch_dir_target(common / "logs" / "refs");
 }
 
 void App::git_clear_watches() {

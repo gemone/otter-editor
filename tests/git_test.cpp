@@ -132,6 +132,29 @@ TEST_CASE("the shell runner speaks through the platform shell") {
   CHECK(result.out.find("otter-shell-ok") != std::string::npos);
 }
 
+TEST_CASE("the shell runner gets the git hygiene environment") {
+  // A shell-path git must never wait on a terminal credential prompt (it
+  // would sit there until the 120 s network deadline) and must not take
+  // index.lock for a read-only query. The locale variables are deliberately
+  // NOT injected here: a user-supplied command may want the user's locale
+  // for its own output, so the caller's values must survive untouched.
+#if defined(_WIN32)
+  const std::string line =
+      "echo %GIT_TERMINAL_PROMPT% %GIT_OPTIONAL_LOCKS% %LC_ALL% %LANG%";
+  const std::string expected = "0 0 otter-lc-all otter-lang";
+#else
+  const std::string line =
+      "printenv GIT_TERMINAL_PROMPT GIT_OPTIONAL_LOCKS LC_ALL LANG";
+  const std::string expected = "0\n0\notter-lc-all\notter-lang\n";
+#endif
+  const otter::test::Scoped_env_var lc_all("LC_ALL", "otter-lc-all");
+  const otter::test::Scoped_env_var lang("LANG", "otter-lang");
+  const auto result =
+      otter::git::run_shell({}, line, otter::git::k_local_timeout);
+  REQUIRE(result.ok());
+  CHECK(result.out.find(expected) != std::string::npos);
+}
+
 namespace {
 
 using otter::git::Command_result;
@@ -231,6 +254,41 @@ TEST_CASE("the queue depth counts a waiting job") {
   REQUIRE(exec.queued(Lane::local) == 0);
   (void)exec.submit(Lane::local, dir, {"--version"}, otter::git::k_local_timeout);
   CHECK(exec.queued(Lane::local) == 1);
+}
+
+TEST_CASE("the client reports its lane queue depth and polls clean") {
+  const std::filesystem::path dir = make_repo("otter_git_client_queue");
+  otter::git::Client client;
+  // One blocking local job occupies the worker; everything submitted after
+  // it waits in the lane's queue.
+  const otter::git::Git_request blocker = client.request_raw(
+      dir, {"cat-file", "--batch"}, otter::git::k_network_timeout);
+  REQUIRE(blocker.id > 0);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (client.queued(Lane::local) != 0 &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  REQUIRE(client.queued(Lane::local) == 0);
+
+  // The warning fires at >= 16, not at 15, and is rate-limited (one line
+  // per 5 s, shared by both lanes). The log line itself cannot be asserted
+  // (the logger writes to stderr); the seam counts the emitted lines.
+  for (int i = 0; i < 15; ++i)
+    (void)client.request_raw(dir, {"--version"}, otter::git::k_local_timeout);
+  REQUIRE(client.queued(Lane::local) == 15);
+  CHECK_FALSE(client.poll());
+  CHECK(client.queue_warnings_for_test() == 0);
+
+  (void)client.request_raw(dir, {"--version"}, otter::git::k_local_timeout);
+  REQUIRE(client.queued(Lane::local) == 16);
+  CHECK_FALSE(client.poll());
+  CHECK(client.queue_warnings_for_test() == 1);
+  // A second poll inside the same 5 s window emits nothing more.
+  CHECK_FALSE(client.poll());
+  CHECK(client.queue_warnings_for_test() == 1);
+  // The client's view is the executor's own queue depth, per lane.
+  CHECK(client.queued(Lane::local) == 16);
+  CHECK(client.queued(Lane::network) == 0);
 }
 
 TEST_CASE("the shell lane runs a custom command") {
@@ -4963,6 +5021,39 @@ TEST_CASE("stash patch S5 a truncated capture fails") {
   CHECK_FALSE(snapshot.patch.has_value());
 }
 
+TEST_CASE("raw text diffs carry the a/ and b/ prefixes, unquoted") {
+  // The two display-text consumers (commit detail, stash show) must pin the
+  // same shape as the parsed diff: no C-quoted paths and the a//b/ prefixes
+  // even when the repository sets diff.noprefix.
+  const auto root = make_repo("otter_git_raw_diff_shape");
+  git_ok(root, {"config", "diff.noprefix", "true"});
+  const std::string name = "\xE4\xB8\xAD\xE6\x96\x87.txt"; // 中文.txt
+  write_file(root / name, "one\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "base", 0);
+  write_file(root / name, "two\n");
+  git_ok(root, {"add", "-A"});
+  commit_with_date(root, "change", 1);
+  const std::string head = head_oid(root);
+
+  otter::git::Client client;
+  const Detail_snapshot detail =
+      settle_detail(client.request_show(root, head).slot);
+  REQUIRE(detail.detail.has_value());
+  CHECK(detail.detail->patch.find("a/" + name) != std::string::npos);
+  CHECK(detail.detail->patch.find("b/" + name) != std::string::npos);
+  CHECK(detail.detail->patch.find("\"\\") == std::string::npos);
+
+  write_file(root / name, "three\n");
+  git_ok(root, {"stash", "push", "-m", "shape"});
+  const Stash_patch_snapshot stash =
+      settle_stash_patch(client.request_stash_patch(root, "stash@{0}").slot);
+  REQUIRE(stash.patch.has_value());
+  CHECK(stash.patch->find("a/" + name) != std::string::npos);
+  CHECK(stash.patch->find("b/" + name) != std::string::npos);
+  CHECK(stash.patch->find("\"\\") == std::string::npos);
+}
+
 TEST_CASE("write W6 tag create reports a short oid and a duplicate fails") {
   const auto root = make_commit_repo("otter_git_write_w6");
   const std::string head = head_oid(root);
@@ -6584,6 +6675,43 @@ TEST_CASE("editor E11 complete refuses a removed session directory") {
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
   CHECK_FALSE(otter::git::complete(dir, true, "x"));
+}
+
+TEST_CASE("editor E12 the client destructor sweeps an unsettled session") {
+  const std::filesystem::path cache_root =
+      otter::test::fresh_temp_dir("otter_git_editor_dtor_cache");
+  const Scoped_cache_dir cache(cache_root);
+  const auto root = make_repo("otter_git_editor_dtor");
+  write_file(root / "a.txt", "hello\n");
+  git_ok(root, {"add", "a.txt"});
+
+  std::filesystem::path dir;
+  // A hand-made sibling in the same parent: the destructor may only remove
+  // the sessions this client created, never the whole directory.
+  const std::filesystem::path handmade = cache_root / "git-editor" /
+                                         "git-edit-handmade";
+  // A recorded leftover whose task never settles: the live session below
+  // settles as cancelled during the join and removes its own directory, so
+  // only this one makes the destructor sweep the failing mechanism.
+  const std::filesystem::path leftover =
+      cache_root / "git-editor" / "git-edit-leftover";
+  {
+    otter::git::Client client;
+    std::vector<std::string> args = editor_identity_args();
+    args.push_back("commit");
+    const otter::git::Editor_request request =
+        client.request_editor(root, std::move(args));
+    REQUIRE(request.id > 0);
+    dir = wait_editor_request(request);
+    REQUIRE_FALSE(dir.empty());
+    std::filesystem::create_directories(handmade);
+    std::filesystem::create_directories(leftover);
+    client.record_editor_dir_for_test(leftover);
+    // The session stays unsettled: no complete(), no shutdown().
+  } // ~Client joins the lanes, then sweeps what it still owns
+  CHECK_FALSE(std::filesystem::exists(dir));
+  CHECK_FALSE(std::filesystem::exists(leftover));
+  CHECK(std::filesystem::exists(handmade));
 }
 
 // ---------------------------------------------------------------------------

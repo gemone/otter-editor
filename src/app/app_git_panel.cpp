@@ -779,6 +779,12 @@ bool App::service_git_panel_loads() {
     bool cancelled = false;
     bool failed = false;
     std::string error;
+    // LATENT (behaviour deliberately unchanged): none of the five list arms
+    // below reads slot->no_repo, so an exit-128 "not a repository" read would
+    // take the success path — rows cleared, loaded=true, no failure notice.
+    // It is masked today because git_panel_push_active_rows derives no_repo
+    // from the cache root first, so a list is never read outside a bound
+    // repository. Recorded here so the gap is not mistaken for a handled case.
     switch (load.kind) {
     case Git_panel_load::Kind::branches: {
       std::optional<std::vector<git::Branch_entry>> entries;

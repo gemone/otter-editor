@@ -2194,6 +2194,10 @@ private:
   // repository must not warn on every retry.
   std::optional<std::chrono::steady_clock::time_point> git_panel_failure_log_;
   bool git_panel_placed_ = false;
+  // One-time latch: the first apply selects otter.git.panel.default_tab (or
+  // its fallback); later applies keep the user's tab unless the config
+  // disabled it.
+  bool git_panel_default_tab_applied_ = false;
   // The docking side the current tree was built with. A position config
   // change while the panel is shown re-docks on the next show.
   Git_panel_position git_panel_docked_position_ = Git_panel_position::left;
@@ -2221,9 +2225,10 @@ private:
   // service tick so a commit made while the panel is destroyed still retires
   // the pages.
   std::uint64_t git_log_cache_seq_ = 0;
-  // Re-read otter.git.panel and rebuild the strip order/names beside it,
-  // preserving the active KIND (its slot follows the new order). The show
-  // path calls it; a null engine leaves the defaults.
+  // Re-read otter.git.panel and rebuild the strip order/names beside it.
+  // tabs_enabled filters the seven kinds; the first apply selects
+  // default_tab, later applies keep the active KIND unless the config
+  // disabled it. The show path calls it; a null engine leaves the defaults.
   void apply_git_panel_config();
   // Dock the (unplaced) panel on `position`, keeping the editor tree intact.
   void dock_git_panel(Git_panel_position position);

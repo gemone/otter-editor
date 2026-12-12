@@ -1303,6 +1303,19 @@ otter.git.config = {}
 -- "history", "stash", "worktrees"; duplicates and unknown names are
 -- dropped, and names the list omits follow in the shipped order. The active
 -- tab is tracked by identity, so a reorder never retargets it.
+-- default_tab (contract name, default "status"): the tab a fresh panel
+-- starts on. Only an exact contract name is accepted; a wrong type or typo
+-- keeps "status". It applies on the first show only, so a tab the user
+-- switches to later is not reset; if the configured tab is not enabled, the
+-- panel starts on Status when enabled, else the first enabled tab. A panel
+-- destroyed and recreated (Lua reload, otter.panel rebuild) is fresh, so
+-- default_tab applies again.
+-- tabs_enabled (array of contract names, default all seven): limits the
+-- strip to these tabs. Unknown names and duplicates are dropped, and the
+-- enabled tabs keep their tab_order sequence; an absent, empty or fully
+-- invalid array enables every tab (the strip is never empty). A config
+-- change that disables the active tab moves the panel to default_tab when
+-- it is enabled, else the first enabled tab.
 -- collapse_on_conflict (boolean, default true): while the panel is visible
 -- and the status snapshot carries an unmerged row, the panel shrinks to the
 -- minimum share once (a live seam drag defers it, and a manual resize while
@@ -1312,6 +1325,9 @@ otter.git.config = {}
 --   position = "left",
 --   tab_order = { "status", "branches", "tags", "remotes",
 --                 "history", "stash", "worktrees" },
+--   default_tab = "status",
+--   tabs_enabled = { "status", "branches", "tags", "remotes",
+--                    "history", "stash", "worktrees" },
 --   collapse_on_conflict = true,
 -- }
 otter.git.panel = {}

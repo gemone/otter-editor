@@ -245,8 +245,8 @@ struct Worktree_info {
   - Worktrees：双击/[switch] 切 Workspace；右键 Add worktree… / Remove / Lock /
     Unlock / Move… / Repair… / Prune stale。
 - 冲突时面板折叠到最小宽度；冲突清零后恢复；可拖分割线。
-- Lua 配置 `otter.git.panel`：position（left/right/bottom）与 tab_order/
-  collapse_on_conflict（见 16.2；`default_tab`/`tabs.enabled` 未落地）。
+- Lua 配置 `otter.git.panel`：position（left/right/bottom）、tab_order、
+  default_tab、tabs_enabled 与 collapse_on_conflict（见 16.2）。
 - 行数据来自 K3 缓存快照；面板不自己跑 git。
 
 ### G-V3 Diff 视图
@@ -607,6 +607,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT14 | 评审修复：`worktree_add` 支持 existing/new/detached 三模式（`rev-parse` 探测 + "a branch named" 竞态单次回退）；`worktree_remove` 支持 force，dirty/unpushed 首拒后弹二次确认卡，locked/prunable 不弹。 |
 | EXT15 | 本地分支动作：Branches 右键菜单追加 Create branch… / Rename branch… / Delete branch（八行），`<leader>g b` 直达创建。三个 typed 绑定 `branch_create(name, cb)`（`git checkout -b`，创建并检出）、`branch_delete(name, force?, cb)`（`git branch -d`，force 为 `-D`）、`branch_rename(from, to, cb)`（`git branch -m -- from to`）。删除先弹单卡；失败文本含 "not fully merged" 时再弹「Delete branch <name> anyway?」卡，「Delete anyway」动作复检只读后以 force=true 重试一次，其它失败（当前分支 "checked out at" / "used by worktree"、被其它 worktree 使用等）只留原错误。成功发 `on_git_operation`，`op` 为 `branch_create` / `branch_delete` / `branch_rename`，`target` 为分支名（rename 取新名）。 |
 | EXT16 | 两处 V2 交互补齐。① Branches 单击：单击分支行打开该分支最新提交的只读详情（与 History 同一 `open_commit_detail` 缓冲）；Enter 与双击仍走既有 smart checkout。`Branch_entry` 增 `oid`（`%(objectname)`），Branches 行的 `id` 与 `panel_selection` 的 `{tab, name, oid}` 都带全 oid。② History 右键新增 `Checkout`（第二槽，紧跟 Open commit）：`git_history_checkout` 对选中提交跑 `git checkout --detach <oid>`，成功发 `on_git_operation {op="checkout", target=7 位短 oid}` 并记一条 `checkout` undo（Undo 按记录的前态恢复原分支或原 detached head）。 |
+| EXT17 | 面板配置补齐 `default_tab` 与 `tabs_enabled`。`default_tab` 只接受七个契约名之一，非法/缺失回 `"status"`；仅**首次显示**选中它（被禁用时先回 `status`（若启用）再回第一个启用项），后续 show 不重置用户已切换的标签。`tabs_enabled` 为契约名的 1-based 数组，未知项与重复项丢弃、保留首次出现；缺失/空/全非法视为全开（标签条永不为空），启用项保持 `tab_order` 顺序。配置禁用当前活动标签时，面板落到 `default_tab`（若启用）或第一个启用项；禁用项不会出现在标签条，next/prev 只在启用项间循环。PRD 草图的 `tabs.enabled` 在扁平表上即 `tabs_enabled`。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -716,12 +717,22 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   配置值只在变化时应用，缺失/非法不覆盖显式 setter；配置移除（nil）后已应用
   的 `true` 保持生效（与 `status.ttl_ms` / `status.untracked` 的 latch 先例
   一致）。
-- 面板配置（EXT4）：`otter.git.panel = { position, tab_order,
-  collapse_on_conflict }`。默认 `position = "left"`、七标签原顺序、
-  `collapse_on_conflict = true`；非法 `position` 回 `left`、非布尔
-  `collapse_on_conflict` 回 `true`、`tab_order` 非数组/空/全非法时回默认，
-  有效项去重并保留配置槽位，缺省项按默认顺序补齐（默认配置下标签条与活动
-  标签字节级不变）。面板**首次显示**时按 `position` 停靠：left 在 files 之后
+- 面板配置（EXT4 / EXT17）：`otter.git.panel = { position, tab_order,
+  default_tab, tabs_enabled, collapse_on_conflict }`。默认
+  `position = "left"`、七标签原顺序、`default_tab = "status"`、
+  `tabs_enabled` 为全七标签、`collapse_on_conflict = true`；非法
+  `position` 回 `left`、非布尔 `collapse_on_conflict` 回 `true`、
+  `tab_order` 非数组/空/全非法时回默认，有效项去重并保留配置槽位，缺省项按
+  默认顺序补齐（默认配置下标签条与活动标签字节级不变）。`default_tab` 只
+  接受七个契约名之一，非法/缺失回 `"status"`；它只在**首次显示**时选中：
+  该标签被禁用时先回 `status`（若启用）再回第一个启用项。后续 show 不重置
+  用户已切换的标签，只有配置把当前活动标签禁用时才落到 `default_tab`（若
+  启用）或第一个启用项；面板被销毁后重建（Lua reload / `otter.panel` 重建）
+  视为新面板，`default_tab` 会再次生效。`tabs_enabled` 是契约名的 1-based 数组，未知项与
+  重复项丢弃（保留首次出现）；缺失、空数组或全非法时视为全开，标签条永不
+  为空；启用项保持 `tab_order` 的顺序，next/prev 只在启用项间循环。PRD
+  草图的 `tabs.enabled` 在扁平表上写作 `tabs_enabled`。面板**首次显示**时按
+  `position` 停靠：left 在 files 之后
   （无 files 时最左）满高，right 置顶层 row 末尾满高，bottom 把整棵编辑器树
   包在 column 上方、git 占满下方全宽。面板已显示时的配置改动在**下一次
   show/toggle** 生效（hide + show；停靠侧变化会先拆掉旧 leaf 再重建）。
@@ -890,8 +901,6 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 
 ### 16.3 明确延后（不实现）
 
-- 面板配置的其余设计愿望项：`default_tab` / `tabs.enabled`（`otter.git.panel`
-  只落地 EXT4 的 position / tab_order / collapse_on_conflict）。
 - `diff.colors` 调色板配置。
 - `timeouts{}` 配置（超时为内核常量）。
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。

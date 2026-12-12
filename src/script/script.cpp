@@ -691,6 +691,37 @@ Git_panel_config ScriptEngine::git_panel_config() {
         out.tab_order = std::move(order);
       }
     }
+    // default_tab: only an exact contract name selects another start tab;
+    // anything else (wrong type, typo, absent) keeps Status.
+    const sol::object default_tab_obj = panel["default_tab"];
+    if (default_tab_obj.get_type() == sol::type::string) {
+      const std::string name = default_tab_obj.as<std::string>();
+      const std::vector<std::string> defaults = default_git_panel_tab_order();
+      if (std::find(defaults.begin(), defaults.end(), name) != defaults.end())
+        out.default_tab = name;
+    }
+    // tabs_enabled: a 1-based array of contract names. Unknown and duplicate
+    // names are dropped, first occurrence wins; an absent, empty or fully
+    // invalid array leaves the vector empty (= every tab enabled).
+    const sol::object enabled_obj = panel["tabs_enabled"];
+    if (enabled_obj.get_type() == sol::type::table) {
+      const sol::table list = enabled_obj.as<sol::table>();
+      const std::vector<std::string> defaults = default_git_panel_tab_order();
+      std::vector<std::string> enabled;
+      const std::size_t count = list.size();
+      for (std::size_t i = 1; i <= count; ++i) {
+        const sol::object entry = list[i];
+        if (entry.get_type() != sol::type::string)
+          continue;
+        const std::string name = entry.as<std::string>();
+        if (std::find(defaults.begin(), defaults.end(), name) == defaults.end())
+          continue; // unknown contract name
+        if (std::find(enabled.begin(), enabled.end(), name) != enabled.end())
+          continue; // duplicate: first occurrence wins
+        enabled.push_back(name);
+      }
+      out.tabs_enabled = std::move(enabled);
+    }
   } catch (const sol::error &e) {
     log_.warning("git panel config: {}", e.what());
     return Git_panel_config{};

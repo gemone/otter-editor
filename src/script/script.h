@@ -186,6 +186,11 @@ struct Git_panel_config {
   Position position = Position::left;
   std::vector<std::string> tab_order = default_git_panel_tab_order();
   bool collapse_on_conflict = true;
+  // The tab a fresh panel starts on (a contract name; "status" when the
+  // configured one is unknown) and the enabled tab subset (contract names in
+  // tab_order sequence; empty = every tab).
+  std::string default_tab = "status";
+  std::vector<std::string> tabs_enabled; // empty = every tab
 };
 
 // One finished otter.git job, in the App's sol-free vocabulary (G-K9, D3):

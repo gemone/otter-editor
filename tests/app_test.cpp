@@ -14626,6 +14626,180 @@ TEST_CASE("git panel: tab_order permutes the strip and keeps the active kind") {
   CHECK(view->rows().size() == 1);
 }
 
+TEST_CASE("git panel: default_tab and tabs_enabled trim the strip") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_default_tab");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script(
+      "otter.git.panel = { default_tab = 'history',"
+      " tabs_enabled = { 'status', 'history' } }");
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  // Only the two enabled tabs, in tab_order order, and the first show seats
+  // the configured default.
+  REQUIRE(view->tabs().size() == 2);
+  CHECK(view->tabs()[0] == "Status");
+  CHECK(view->tabs()[1] == "History");
+  CHECK(git_panel_tab_name(*view) == "History");
+  CHECK(view->active_tab() == 1);
+  CHECK(app.git_panel_active_tab() == 1);
+
+  // next visits only the enabled tabs: History -> Status -> History.
+  otter::test::run_command(app, "git_panel_next_tab");
+  CHECK(git_panel_tab_name(*view) == "Status");
+  otter::test::run_command(app, "git_panel_next_tab");
+  CHECK(git_panel_tab_name(*view) == "History");
+
+  // A user switch survives a hide/show: the default is applied once.
+  otter::test::run_command(app, "git_panel_next_tab"); // History -> Status
+  REQUIRE(git_panel_tab_name(*view) == "Status");
+  REQUIRE(app.git_panel_toggle()); // hide
+  REQUIRE(app.git_panel_toggle()); // show
+  CHECK(git_panel_tab_name(*view) == "Status");
+
+  // While hidden, tighten tabs_enabled: the active Status is now disabled,
+  // and the absent default "status" is too, so the first enabled tab wins.
+  lua.safe_script("otter.git.panel = { tabs_enabled = { 'history' } }");
+  REQUIRE(app.git_panel_toggle()); // hide
+  REQUIRE(app.git_panel_toggle()); // show
+  REQUIRE(view->tabs().size() == 1);
+  CHECK(view->tabs()[0] == "History");
+  CHECK(git_panel_tab_name(*view) == "History");
+
+  // Re-enable Status, switch to it, then hide: a configured default_tab that
+  // is itself disabled falls back to the first enabled tab (History).
+  lua.safe_script(
+      "otter.git.panel = { default_tab = 'history',"
+      " tabs_enabled = { 'status', 'history' } }");
+  REQUIRE(app.git_panel_toggle()); // hide
+  REQUIRE(app.git_panel_toggle()); // show
+  REQUIRE(view->tabs().size() == 2);
+  CHECK(git_panel_tab_name(*view) == "History");
+  otter::test::run_command(app, "git_panel_next_tab"); // History -> Status
+  REQUIRE(git_panel_tab_name(*view) == "Status");
+  lua.safe_script(
+      "otter.git.panel = { default_tab = 'branches',"
+      " tabs_enabled = { 'history' } }");
+  REQUIRE(app.git_panel_toggle()); // hide
+  REQUIRE(app.git_panel_toggle()); // show
+  REQUIRE(view->tabs().size() == 1);
+  CHECK(view->tabs()[0] == "History");
+  CHECK(git_panel_tab_name(*view) == "History");
+}
+
+TEST_CASE("git panel: default_tab falls back and tabs_enabled keeps tab_order") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_enabled_order");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script(
+      "otter.git.panel = { default_tab = 'branches',"
+      " tab_order = { 'history', 'status' },"
+      " tabs_enabled = { 'status', 'history' } }");
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  // The enabled subset keeps tab_order's sequence.
+  REQUIRE(view->tabs().size() == 2);
+  CHECK(view->tabs()[0] == "History");
+  CHECK(view->tabs()[1] == "Status");
+  // default_tab is disabled on the first show: the ladder prefers Status
+  // over the first enabled tab (History).
+  CHECK(git_panel_tab_name(*view) == "Status");
+
+  // prev/next cycle only the enabled pair.
+  otter::test::run_command(app, "git_panel_prev_tab");
+  CHECK(git_panel_tab_name(*view) == "History");
+  otter::test::run_command(app, "git_panel_next_tab");
+  CHECK(git_panel_tab_name(*view) == "Status");
+
+  // A later show keeps the user's tab even after default_tab becomes valid.
+  lua.safe_script(
+      "otter.git.panel = { default_tab = 'history',"
+      " tabs_enabled = { 'status', 'history' } }");
+  REQUIRE(app.git_panel_toggle()); // hide
+  REQUIRE(app.git_panel_toggle()); // show
+  CHECK(git_panel_tab_name(*view) == "Status");
+
+  // Disabling the active Status moves to the enabled default_tab (History),
+  // not the first enabled tab (Branches).
+  lua.safe_script(
+      "otter.git.panel = { default_tab = 'history',"
+      " tabs_enabled = { 'branches', 'history' } }");
+  REQUIRE(app.git_panel_toggle()); // hide
+  REQUIRE(app.git_panel_toggle()); // show
+  REQUIRE(view->tabs().size() == 2);
+  CHECK(view->tabs()[0] == "Branches");
+  CHECK(view->tabs()[1] == "History");
+  CHECK(git_panel_tab_name(*view) == "History");
+}
+
+TEST_CASE("git panel: a recreated panel re-applies default_tab") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_default_recreate");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.script() != nullptr);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script("otter.git.panel = { default_tab = 'history' }");
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  CHECK(git_panel_tab_name(*view) == "History");
+
+  // A destroyed panel is a fresh model with no user tab to keep: the next
+  // creation applies default_tab again instead of starting on Status.
+  REQUIRE(app.destroy_panel("git"));
+  CHECK(app.git_panel_view() == nullptr);
+  REQUIRE(app.git_panel_toggle());
+  view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  CHECK(git_panel_tab_name(*view) == "History");
+
+  // Both default_tab and Status disabled on a fresh panel: the first
+  // enabled tab is the fallback.
+  REQUIRE(app.destroy_panel("git"));
+  lua.safe_script(
+      "otter.git.panel = { default_tab = 'branches',"
+      " tabs_enabled = { 'history' } }");
+  REQUIRE(app.git_panel_toggle());
+  view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  REQUIRE(view->tabs().size() == 1);
+  CHECK(view->tabs()[0] == "History");
+  CHECK(git_panel_tab_name(*view) == "History");
+}
+
 TEST_CASE("git panel: an unmerged snapshot collapses and restores the share") {
   REQUIRE(g_dummy_env);
   Merge_repo repo("otter_app_git_panel_collapse");

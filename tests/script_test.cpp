@@ -5954,31 +5954,45 @@ TEST_CASE("git bindings: otter.git.panel declares the defaults and sanitizes") {
   CHECK(config.position == Config::Position::left);
   CHECK(config.collapse_on_conflict);
   CHECK(config.tab_order == defaults);
+  CHECK(config.default_tab == "status");
+  CHECK(config.tabs_enabled.empty());
 
   // A valid declaration: the configured names lead in their configured
   // order, the omitted ones follow in the shipped order, and the flag is
-  // taken as written.
+  // taken as written. default_tab selects a known contract; tabs_enabled
+  // drops the unknown/non-string/duplicate entries.
   view().safe_script(
       "otter.git.panel = { position = 'right', collapse_on_conflict = false,"
+      " default_tab = 'history',"
+      " tabs_enabled = { 'status', 'history', 'nope', 'history', 7 },"
       " tab_order = { 'history', 'status' } }");
   config = fx.engine.git_panel_config();
   CHECK(config.position == Config::Position::right);
   CHECK_FALSE(config.collapse_on_conflict);
+  CHECK(config.default_tab == "history");
+  CHECK(config.tabs_enabled == std::vector<std::string>{"status", "history"});
   CHECK(config.tab_order ==
         std::vector<std::string>{"history", "status", "branches", "tags",
                                  "remotes", "stash", "worktrees"});
 
   // Unknown position, a non-boolean collapse flag, duplicate names, an
-  // unknown contract and a non-string entry all fall back or drop.
+  // unknown contract and a non-string entry all fall back or drop. An
+  // unknown default_tab and a fully invalid tabs_enabled keep the defaults.
   view().safe_script(
       "otter.git.panel = { position = 'sidebar', collapse_on_conflict = 1,"
+      " default_tab = 'nope', tabs_enabled = { 'nope', 7 },"
       " tab_order = { 'history', 'history', 'nope', 7, 'status' } }");
   config = fx.engine.git_panel_config();
   CHECK(config.position == Config::Position::left);
   CHECK(config.collapse_on_conflict);
+  CHECK(config.default_tab == "status");
+  CHECK(config.tabs_enabled.empty());
   CHECK(config.tab_order ==
         std::vector<std::string>{"history", "status", "branches", "tags",
                                  "remotes", "stash", "worktrees"});
+  // A non-string default_tab keeps Status too.
+  view().safe_script("otter.git.panel = { default_tab = 7 }");
+  CHECK(fx.engine.git_panel_config().default_tab == "status");
 
   // A one-name list keeps its slot and appends the rest in shipped order.
   view().safe_script("otter.git.panel = { tab_order = { 'worktrees' } }");
@@ -5988,11 +6002,16 @@ TEST_CASE("git bindings: otter.git.panel declares the defaults and sanitizes") {
                                  "remotes", "history", "stash"});
 
   // An empty array, a non-array table and an absent table keep the shipped
-  // order.
-  view().safe_script("otter.git.panel = { tab_order = {} }");
+  // order; the same holds for an empty or non-table tabs_enabled.
+  view().safe_script(
+      "otter.git.panel = { tab_order = {}, tabs_enabled = {} }");
   CHECK(fx.engine.git_panel_config().tab_order == defaults);
-  view().safe_script("otter.git.panel = { tab_order = { status = 'x' } }");
+  CHECK(fx.engine.git_panel_config().tabs_enabled.empty());
+  view().safe_script(
+      "otter.git.panel = { tab_order = { status = 'x' } }");
   CHECK(fx.engine.git_panel_config().tab_order == defaults);
+  view().safe_script("otter.git.panel = { tabs_enabled = 'status' }");
+  CHECK(fx.engine.git_panel_config().tabs_enabled.empty());
   // Fully invalid: an unknown name twice plus a non-string entry leaves no
   // usable entry, so the shipped order wins (same as empty).
   view().safe_script(

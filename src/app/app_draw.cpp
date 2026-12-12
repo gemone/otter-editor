@@ -1076,8 +1076,10 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     auto view = std::make_unique<ui::Git_view>(id);
     // A fresh model: the strip order comes from otter.git.panel (the shipped
     // order without Lua) and the ref lists load when their tab first
-    // activates (or on the next install).
+    // activates (or on the next install). A recreated panel has no user tab
+    // to keep, so default_tab applies again.
     git_panel_tabs_ = Git_panel_tabs{};
+    git_panel_default_tab_applied_ = false;
     apply_git_panel_config();
     git_panel_loads_.clear();
     git_pending_commit_oid_.reset();

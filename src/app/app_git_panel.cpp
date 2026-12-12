@@ -308,11 +308,51 @@ void App::apply_git_panel_config() {
     if (const auto kind = git_tab_kind_from_contract(name))
       if (std::find(order.begin(), order.end(), *kind) == order.end())
         order.push_back(*kind);
+  // tabs_enabled filters the order to the named contracts, keeping their
+  // tab_order sequence. An empty list means every tab; a filter that would
+  // leave nothing keeps the full order, so the strip is never tabless.
+  if (!config.tabs_enabled.empty()) {
+    std::vector<Git_tab_kind> enabled;
+    enabled.reserve(order.size());
+    for (const Git_tab_kind kind : order) {
+      const std::string name(git_tab_contract_name(kind));
+      if (std::find(config.tabs_enabled.begin(), config.tabs_enabled.end(),
+                    name) != config.tabs_enabled.end())
+        enabled.push_back(kind);
+    }
+    if (!enabled.empty())
+      order = std::move(enabled);
+  }
   git_panel_tabs_.order = std::move(order);
   git_panel_tabs_.names.clear();
   for (const Git_tab_kind kind : git_panel_tabs_.order)
     git_panel_tabs_.names.push_back(
         git_tab_label(git_tab_contract_name(kind)));
+
+  // The active kind must always be one of the strip's tabs. The first apply
+  // selects default_tab when it is enabled, else Status when enabled, else
+  // the first enabled tab. Later applies keep the user's tab; only a config
+  // that disabled it moves the panel to default_tab (when enabled) or the
+  // first enabled tab.
+  const auto is_enabled = [&](Git_tab_kind kind) {
+    return std::find(git_panel_tabs_.order.begin(), git_panel_tabs_.order.end(),
+                     kind) != git_panel_tabs_.order.end();
+  };
+  const auto default_kind = git_tab_kind_from_contract(config.default_tab);
+  if (!git_panel_default_tab_applied_) {
+    git_panel_default_tab_applied_ = true;
+    if (default_kind && is_enabled(*default_kind))
+      git_panel_tabs_.active = *default_kind;
+    else if (is_enabled(kStatusTab))
+      git_panel_tabs_.active = kStatusTab;
+    else if (!git_panel_tabs_.order.empty())
+      git_panel_tabs_.active = git_panel_tabs_.order.front();
+  } else if (!is_enabled(git_panel_tabs_.active)) {
+    if (default_kind && is_enabled(*default_kind))
+      git_panel_tabs_.active = *default_kind;
+    else if (!git_panel_tabs_.order.empty())
+      git_panel_tabs_.active = git_panel_tabs_.order.front();
+  }
 
   Git_panel_position position = Git_panel_position::left;
   switch (config.position) {

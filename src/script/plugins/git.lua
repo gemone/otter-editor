@@ -778,6 +778,24 @@ local function record_undo(kind, before, after, label)
   redo_stack = {}
 end
 
+-- Worktree add/remove move no HEAD, so they cannot go through capture_state:
+-- the record names the operation, the worktree path and its branch ("" when
+-- detached). Undo runs the inverse operation, redo the original direction.
+-- Only the built-in commands push these; typed worktree writes do not.
+local function record_worktree_undo(kind, path, branch, label)
+  undo_stack[#undo_stack + 1] = {
+    repo_root = otter.workspace.root(),
+    kind = kind,
+    path = path,
+    branch = branch or "",
+    label = label,
+  }
+  while #undo_stack > UNDO_DEPTH do
+    table.remove(undo_stack, 1)
+  end
+  redo_stack = {}
+end
+
 -- Run one write flow and record the state move it made. `run` receives a
 -- `done` callback and reports ONE terminal outcome: done(true) on success,
 -- done(false) on a failure, refusal or cancellation. `after_record` (when
@@ -1894,6 +1912,9 @@ otter.command.register("git_worktree_remove", {
       return
     end
     local path = row.path
+    -- The panel spells a detached worktree "(detached)"; records keep the
+    -- kernel's empty-string convention so a re-add can pick the mode.
+    local branch = row.branch == "(detached)" and "" or row.branch
     local remove, confirm_force
     remove = function(force)
       local id = otter.git.worktree_remove(path, force, function(result)
@@ -1902,6 +1923,10 @@ otter.command.register("git_worktree_remove", {
         end
         if result.code == 0 then
           otter.git.refresh_status()
+          -- Record first: a hook handler reacting to worktree_remove may
+          -- undo it, and the record it undoes must already be on the stack.
+          record_worktree_undo("worktree_remove", path, branch,
+                               "remove worktree " .. path)
           emit_operation("worktree_remove", path)
           post("info", "Worktree removed")
           return
@@ -2080,6 +2105,11 @@ otter.command.register("git_worktree_add", {
                 end
                 if result.code == 0 then
                   otter.git.refresh_status()
+                  -- Record once, after the final success: the "new" -> "existing"
+                  -- fallback above may retry, and only the last attempt ran. A
+                  -- hook handler may undo at once, so the record goes in first.
+                  record_worktree_undo("worktree_add", path, branch,
+                                       "add worktree " .. path)
                   emit_operation("worktree_add", path)
                   post("info", "Worktree added")
                   return
@@ -2491,6 +2521,153 @@ local function apply_record(record, target, hard, on_success, on_failure)
   reset_head(target.head, hard, on_success, on_failure)
 end
 
+-- A worktree record names no HEAD state: undo/redo re-run the inverse or the
+-- original worktree operation instead of resetting. The branch survives a
+-- remove, so a re-add checks an existing branch out (or detaches when the
+-- record carries none); a branch gone in the meantime leaves the record.
+local function add_worktree_record(record, on_success, on_failure)
+  local branch = record.branch or ""
+  local mode = branch == "" and "detached" or "existing"
+  local id = otter.git.worktree_add(record.path, branch, mode,
+    function(result)
+      if result.cancelled then
+        on_failure()
+        return
+      end
+      if result.code == 0 then
+        otter.git.refresh_status()
+        on_success()
+        return
+      end
+      post("error", failure_text(result, "git worktree add failed"))
+      on_failure()
+    end)
+  if id == 0 then
+    post("warn", "Git is unavailable")
+    on_failure()
+  end
+end
+
+-- The typed remove binding requires an absolute path; worktree_add accepted a
+-- relative one and resolved it beside the repository. Resolve the recorded
+-- input the same way so an add/undo pair keeps one spelling.
+local function worktree_remove_path(record)
+  local path = record.path or ""
+  if path == "" then
+    return path
+  end
+  local first = path:sub(1, 1)
+  if first == "/" or first == "\\" or path:match("^%a:[/\\]") then
+    return path
+  end
+  local root = otter.git.repo_root()
+  local parent = root:match("^(.*)[/\\][^/\\]+$")
+  if parent == nil then
+    return path
+  end
+  return parent .. "/" .. path
+end
+
+-- Remove first without force; a dirty/unpushed refusal re-asks through the
+-- force card. The busy latch is released before the card opens (like the
+-- hard-reset card), so a Cancel or a dismissed card cannot leave undo
+-- latched; the Force action takes it again after checking the record is
+-- still on top.
+local function remove_worktree_record(record, on_success, on_failure, on_wait,
+                                      on_resume)
+  local path = worktree_remove_path(record)
+  local remove, confirm
+  remove = function(force)
+    local id = otter.git.worktree_remove(path, force, function(result)
+      if result.cancelled then
+        on_failure()
+        return
+      end
+      if result.code == 0 then
+        otter.git.refresh_status()
+        on_success()
+        return
+      end
+      if not force and text_contains(result, "force required") then
+        on_wait()
+        confirm()
+        return
+      end
+      post("error", failure_text(result, "git worktree remove failed"))
+      on_failure()
+    end)
+    if id == 0 then
+      post("warn", "Git is unavailable")
+      on_failure()
+    end
+  end
+  confirm = function()
+    otter.message.post("warn", "Remove worktree " .. path .. " anyway?", {
+      source = "git",
+      detail = "Any local changes and unpushed commits in the worktree "
+               .. "will be lost.",
+      actions = {
+        {
+          label = "Force",
+          run = function()
+            -- The card may sit while nothing moves; keep the guard's contract.
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            if not on_resume() then
+              return -- the record moved off the top while the card sat
+            end
+            remove(true)
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end
+  remove(false)
+end
+
+-- Worktree records skip the HEAD capture/expectation (they move no HEAD).
+-- Undo runs the inverse: add -> remove, remove -> add. Redo replays the
+-- original direction. The record pops only on success.
+local function run_worktree_history(stack, other, direction, record)
+  local function done()
+    undo_busy = false
+    if stack[#stack] ~= record then
+      return -- a stale completion must not pop a newer record
+    end
+    table.remove(stack)
+    other[#other + 1] = record
+    emit_operation(direction, record.path)
+    post("info", (direction == "undo" and "Undid " or "Redid ")
+                   .. record.label)
+  end
+  local function failed()
+    undo_busy = false
+    -- The record stays: the move did not happen.
+  end
+  local function wait_for_force()
+    undo_busy = false
+    -- The record stays; the force card decides whether to resume.
+  end
+  local function resume_force()
+    if stack[#stack] ~= record then
+      post("warn", "History is stale: the record moved")
+      return false
+    end
+    undo_busy = true
+    return true
+  end
+  undo_busy = true
+  local re_adds = (record.kind == "worktree_remove") == (direction == "undo")
+  if re_adds then
+    add_worktree_record(record, done, failed)
+  else
+    remove_worktree_record(record, done, failed, wait_for_force, resume_force)
+  end
+end
+
 local function run_history(stack, other, direction, verb)
   if rebase_running then
     post("warn", "Another git operation is in progress")
@@ -2510,6 +2687,12 @@ local function run_history(stack, other, direction, verb)
     return
   end
   if record == false then
+    return
+  end
+  -- Worktree records carry no before/after HEAD state: they take their own
+  -- inverse/original path and never consult the hard-mode reset card.
+  if record.kind == "worktree_add" or record.kind == "worktree_remove" then
+    run_worktree_history(stack, other, direction, record)
     return
   end
   local target = direction == "undo" and record.before or record.after

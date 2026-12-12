@@ -1237,15 +1237,21 @@ otter.git.custom_commands = {}
 -- read-only check. The card also gates redo.
 --
 -- The stacks are session state in the git plugin (depth 100, oldest
--- dropped): they record ONLY HEAD moves made by Otter's own write flows —
--- commit, the smart checkout/merge success paths, and stash pop/apply/drop
--- (a stash write usually leaves HEAD unchanged, so it records nothing).
--- Command-line git usage is invisible. `<leader>g u` / `<leader>g U` run
--- `git_undo` / `git_redo`; an empty stack warns `Nothing to undo` /
--- `Nothing to redo`. A workspace switch keeps the Lua state, so a record
--- whose stored repository root no longer matches clears both stacks with
--- `History cleared: workspace changed`. Undo also refuses on a read-only
--- instance (`Read-only instance`) like every other write command.
+-- dropped): they record Otter's own write flows — HEAD moves from commit,
+-- the smart checkout/merge success paths and stash pop/apply/drop (a stash
+-- write usually leaves HEAD unchanged, so it records nothing) — plus the
+-- worktree add/remove pair, which moves no HEAD: undo removes an added
+-- worktree or re-adds a removed one at the same path and branch; undoing an
+-- add whose worktree is dirty or unpushed first asks through a `Remove
+-- worktree <path> anyway?` card (the undo latch is released while the card
+-- sits, so a dismissal never wedges it; Force re-takes it). Command-line git
+-- usage is invisible.
+-- `<leader>g u` / `<leader>g U` run `git_undo` / `git_redo`; an empty stack
+-- warns `Nothing to undo` / `Nothing to redo`. A workspace switch keeps the
+-- Lua state, so a record whose stored repository root no longer matches
+-- clears both stacks with `History cleared: workspace changed`. Undo also
+-- refuses on a read-only instance (`Read-only instance`) like every other
+-- write command.
 --
 -- The stacks die with the Lua state on a script reload: that is the session
 -- scope. otter.git.undo_mode = "soft"

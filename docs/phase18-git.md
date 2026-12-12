@@ -608,6 +608,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT15 | 本地分支动作：Branches 右键菜单追加 Create branch… / Rename branch… / Delete branch（八行），`<leader>g b` 直达创建。三个 typed 绑定 `branch_create(name, cb)`（`git checkout -b`，创建并检出）、`branch_delete(name, force?, cb)`（`git branch -d`，force 为 `-D`）、`branch_rename(from, to, cb)`（`git branch -m -- from to`）。删除先弹单卡；失败文本含 "not fully merged" 时再弹「Delete branch <name> anyway?」卡，「Delete anyway」动作复检只读后以 force=true 重试一次，其它失败（当前分支 "checked out at" / "used by worktree"、被其它 worktree 使用等）只留原错误。成功发 `on_git_operation`，`op` 为 `branch_create` / `branch_delete` / `branch_rename`，`target` 为分支名（rename 取新名）。 |
 | EXT16 | 两处 V2 交互补齐。① Branches 单击：单击分支行打开该分支最新提交的只读详情（与 History 同一 `open_commit_detail` 缓冲）；Enter 与双击仍走既有 smart checkout。`Branch_entry` 增 `oid`（`%(objectname)`），Branches 行的 `id` 与 `panel_selection` 的 `{tab, name, oid}` 都带全 oid。② History 右键新增 `Checkout`（第二槽，紧跟 Open commit）：`git_history_checkout` 对选中提交跑 `git checkout --detach <oid>`，成功发 `on_git_operation {op="checkout", target=7 位短 oid}` 并记一条 `checkout` undo（Undo 按记录的前态恢复原分支或原 detached head）。 |
 | EXT17 | 面板配置补齐 `default_tab` 与 `tabs_enabled`。`default_tab` 只接受七个契约名之一，非法/缺失回 `"status"`；仅**首次显示**选中它（被禁用时先回 `status`（若启用）再回第一个启用项），后续 show 不重置用户已切换的标签。`tabs_enabled` 为契约名的 1-based 数组，未知项与重复项丢弃、保留首次出现；缺失/空/全非法视为全开（标签条永不为空），启用项保持 `tab_order` 顺序。配置禁用当前活动标签时，面板落到 `default_tab`（若启用）或第一个启用项；禁用项不会出现在标签条，next/prev 只在启用项间循环。PRD 草图的 `tabs.enabled` 在扁平表上即 `tabs_enabled`。 |
+| EXT18 | 工作树 add/remove 入会话 undo 栈（不碰 HEAD）。成功的内建 `git_worktree_add` 记 `{kind="worktree_add", path=<命令原串>, branch=<分支；detached 为 "">, label="add worktree <path>"}`；内建 `git_worktree_remove` 记 `{kind="worktree_remove", path=<行路径>, branch=<行分支；"(detached)" 归一为 "">, label="remove worktree <path>"}`。Undo：add 的逆是 remove（先 force=false；内核报 "force required" 时弹「Remove worktree <path> anyway?」卡，Cancel 保留记录、Force 复检只读后以 force=true 重试）；remove 的逆是按同一路径重新 add（branch 非空走 existing，空走 detached）。Redo 重放原方向，remove 方向同样先 force=false 并复用强制卡。成功发 `on_git_operation {op="undo"|"redo", target=<worktree path>}` 并刷新状态；失败/取消保留记录。lock/unlock/move/repair/prune 不入栈；typed `otter.git.worktree_add/remove` 直调不入栈；undo/redo 自身不产生新记录。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -673,6 +674,22 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   （“A worktree path is required”）。移动/修复没有跨进程协调：其它 Otter 实例
   或终端若仍持有被移动的 worktree，POSIX 上路径立即失效、Windows 上可能共享
   冲突，那边的保存可能失败。
+- worktree undo/redo（EXT18）：内建 Add / Remove 成功后各记一条工作树记录
+  （见 16.1 EXT18），这是唯一入栈的工作树操作；lock/unlock/move/repair/prune
+  与 typed 直调都不入栈。记录不动 HEAD，所以 undo/redo 不走 HEAD 快照与
+  「外移拒绝」，而是在记录的 `path` 上重放逆操作：add 的 undo 是 remove
+  （先 force=false，内核报 "force required" 时弹「Remove worktree <path>
+  anyway?」卡；Cancel 与失败都保留记录。卡片打开前先释放 undo 闩锁，关闭卡片
+  或 Cancel 不会卡住后续 undo；Force 动作确认记录仍在栈顶、复检只读后重新取
+  闩锁并以 force=true 重试一次）；remove 的 undo 是按同路径重新
+  add，`branch` 非空以 `existing` 检出（分支在 remove 后仍然存在）、为空以
+  `detached` 重建。add 的 undo 把记录里的原串交给 remove，相对路径在此时按
+  仓库根父目录解析成绝对路径。redo 重放原方向（add 再 add、remove 再
+  remove），remove 方向同样先 force=false 并复用强制卡。成功后才把记录从栈上
+  弹到另一侧并发 `on_git_operation {op="undo"|"redo", target=<worktree
+  path>}`、刷新状态；一次只跑一个操作、workspace 变更清栈、只读实例在命令
+  入口即拒绝。强制移除丢弃的本地改动与未推送提交无法由 undo 恢复（re-add 只
+  重建路径与分支检出）。
 - 配置（L6）：`otter.git.config = { smart = { stash_prefix }, commit = { template },
   status = { ttl_ms, untracked }, history = { all }, undo = { mode },
   conflict = { auto_open } }`；
@@ -906,8 +923,6 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
 - K7：Fetch / Pull / Push（网络 lane 只服务自定义 shell 命令）。本地分支的
   切换走既有的 smart checkout；创建 / 删除 / 重命名已在 EXT15 落地。
-- L5：worktree 操作入 undo 栈（`add` 的逆是 `remove`）；栈目前只记
-  commit / checkout / merge / rebase / revert / cherry-pick。
 - K5：未保存 buffer 的 no-index diff（内核 `request_diff_no_index` 已备，缺
   buffer 快照接线）；逐行 stage 的 diff 选行 UI（内核 patch builder 与
   `request_apply_patch` 已备，V3 明确不做 diff 内 stage）。

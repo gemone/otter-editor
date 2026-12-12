@@ -10385,6 +10385,404 @@ TEST_CASE("git actions: history checkout detaches and undo returns to the "
   CHECK(checked_out_branch(root) == "HEAD");
 }
 
+TEST_CASE("git undo: adding a worktree is undone by removing it and redone by "
+          "adding it") {
+  const auto root = make_git_repo("otter_ext18_wt_undo_add");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  const auto linked = root.parent_path() / "otter_ext18_add_undo_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  view["LINKED"] = linked.generic_string();
+  view.safe_script("ANSWERS = { LINKED, 'wt-undo' }; ANSWER_INDEX = 0");
+
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  REQUIRE(std::filesystem::exists(linked / ".git"));
+  CHECK(view["TARGET"].get<std::string>() == linked.generic_string());
+  CHECK(git_text(root, {"branch", "--list", "wt-undo"}).find("wt-undo") !=
+        std::string::npos);
+
+  // Undo removes the worktree; the branch created by the add survives.
+  view.safe_script("OP, TARGET = '', ''");
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "undo"; });
+  CHECK_FALSE(std::filesystem::exists(linked));
+  CHECK(git_text(root, {"branch", "--list", "wt-undo"}).find("wt-undo") !=
+        std::string::npos);
+  CHECK(generic_path_string(
+            std::filesystem::path(view["TARGET"].get<std::string>())) ==
+        generic_path_string(linked));
+
+  // Redo re-adds it, checking the surviving branch out again.
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_redo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "redo"; });
+  CHECK(std::filesystem::exists(linked / ".git"));
+  CHECK(checked_out_branch(linked) == "wt-undo");
+  CHECK(generic_path_string(
+            std::filesystem::path(view["TARGET"].get<std::string>())) ==
+        generic_path_string(linked));
+}
+
+TEST_CASE("git undo: removing a clean worktree is undone by re-adding it") {
+  const auto root = make_git_repo("otter_ext18_wt_undo_remove");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const auto linked = root.parent_path() / "otter_ext18_remove_undo_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  REQUIRE(otter::git::run(root, {"worktree", "add", "-b", "wt-rm",
+                                 linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  std::size_t index = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(linked))
+      index = i;
+  REQUIRE(index < panel->rows().size());
+  REQUIRE(panel->select_row(index));
+
+  execute_command(fx.app, "git_worktree_remove");
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(0); // Remove (force = false)
+  view.safe_script("OP, TARGET = '', ''");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_remove";
+  });
+  CHECK_FALSE(std::filesystem::exists(linked));
+
+  // Undo re-adds at the same path with the branch still checked out there.
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "undo"; });
+  CHECK(std::filesystem::exists(linked / ".git"));
+  CHECK(checked_out_branch(linked) == "wt-rm");
+  CHECK(generic_path_string(
+            std::filesystem::path(view["TARGET"].get<std::string>())) ==
+        generic_path_string(linked));
+
+  // Redo removes it again.
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_redo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "redo"; });
+  CHECK_FALSE(std::filesystem::exists(linked));
+}
+
+TEST_CASE("git undo: undoing an add with local changes asks before forcing") {
+  const auto root = make_git_repo("otter_ext18_wt_undo_force");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  const auto linked = root.parent_path() / "otter_ext18_force_undo_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  view["LINKED"] = linked.generic_string();
+  // An empty branch detaches at HEAD.
+  view.safe_script("ANSWERS = { LINKED, '' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  REQUIRE(std::filesystem::exists(linked / ".git"));
+  git_write(linked / "dirty.txt", "local\n");
+
+  // The first remove is refused; the force card names the path.
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title() ==
+        "Remove worktree " + linked.generic_string() + " anyway?");
+  CHECK(fx.app.popup_action_count() == 2);
+
+  // Cancel leaves both the worktree and the record in place: the card returns
+  // on the next undo rather than reporting an empty stack.
+  fx.app.popup_run_action(1); // Cancel
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 0; });
+  CHECK(std::filesystem::exists(linked));
+
+  // Dismissing the card (Esc) must release the busy latch too: otherwise the
+  // next undo would refuse with "An undo is already running" and never card.
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  fx.app.popup_dismiss(false);
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 0; });
+  CHECK(std::filesystem::exists(linked));
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title() ==
+        "Remove worktree " + linked.generic_string() + " anyway?");
+
+  // Force removes the dirty worktree and completes the undo.
+  fx.app.popup_run_action(0); // Force
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "undo"; });
+  CHECK_FALSE(std::filesystem::exists(linked));
+}
+
+TEST_CASE("git worktrees: the add hook can undo the just-added worktree") {
+  const auto root = make_git_repo("otter_ext18_wt_hook_undo");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+    -- The record must already be on the stack when this hook runs, or the
+    -- undo would consume an older record (or report an empty stack).
+    otter.hook.add("on_git_operation", function(v)
+      if v.op == "worktree_add" then
+        otter.command.execute("git_undo")
+      end
+    end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  const auto leaf = root.parent_path() / "otter_ext18_hook_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(leaf, ec);
+  view["LEAF"] = leaf.generic_string();
+  view.safe_script("ANSWERS = { LEAF, 'wt-hook' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "undo"; });
+  CHECK_FALSE(std::filesystem::exists(leaf));
+}
+
+TEST_CASE("git undo: a relative add path is resolved when the undo removes it") {
+  const auto root = make_git_repo("otter_ext18_wt_undo_relative");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    otter.prompt.ask = function(_, cb)
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  const auto leaf = root.parent_path() / "otter_ext18_rel_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(leaf, ec);
+  // A relative path resolves beside the repository root, exactly like the
+  // typed add binding.
+  view.safe_script("ANSWERS = { 'otter_ext18_rel_leaf', 'wt-rel' }");
+  view.safe_script("ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_worktree_add");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_add";
+  });
+  CHECK(std::filesystem::exists(leaf / ".git"));
+  CHECK(view["TARGET"].get<std::string>() == "otter_ext18_rel_leaf");
+
+  // The undo resolves the recorded spelling the same way before removing.
+  view.safe_script("OP, TARGET = '', ''");
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "undo"; });
+  CHECK_FALSE(std::filesystem::exists(leaf));
+  CHECK(view["TARGET"].get<std::string>() == "otter_ext18_rel_leaf");
+  CHECK(notice_contains(fx.app, "Undid add worktree"));
+
+  // Redo re-adds the same relative spelling with the branch checked out.
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_redo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "redo"; });
+  CHECK(std::filesystem::exists(leaf / ".git"));
+  CHECK(checked_out_branch(leaf) == "wt-rel");
+  CHECK(notice_contains(fx.app, "Redid add worktree"));
+}
+
+TEST_CASE("git undo: a detached worktree is re-added detached") {
+  const auto root = make_git_repo("otter_ext18_wt_undo_detached");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const auto linked = root.parent_path() / "otter_ext18_detached_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  REQUIRE(otter::git::run(root, {"worktree", "add", "--detach",
+                                 linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  std::size_t index = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(linked))
+      index = i;
+  REQUIRE(index < panel->rows().size());
+  REQUIRE(panel->select_row(index));
+
+  // The row spells it "(detached)": removal records an empty branch.
+  execute_command(fx.app, "git_worktree_remove");
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_remove";
+  });
+  CHECK_FALSE(std::filesystem::exists(linked));
+
+  // Undo re-adds at the same path, detached (the branch stayed empty).
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "undo"; });
+  REQUIRE(std::filesystem::exists(linked / ".git"));
+  CHECK(checked_out_branch(linked) == "HEAD");
+}
+
+TEST_CASE("git undo: a failed worktree re-add keeps the record") {
+  const auto root = make_git_repo("otter_ext18_wt_undo_failure");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const auto linked = root.parent_path() / "otter_ext18_failure_leaf";
+  std::error_code ec;
+  std::filesystem::remove_all(linked, ec);
+  REQUIRE(otter::git::run(root, {"worktree", "add", "-b", "wt-fail",
+                                 linked.string()},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+  )lua");
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Worktrees");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  std::size_t index = panel->rows().size();
+  for (std::size_t i = 0; i < panel->rows().size(); ++i)
+    if (generic_path_string(std::filesystem::path(panel->rows()[i].id)) ==
+        generic_path_string(linked))
+      index = i;
+  REQUIRE(index < panel->rows().size());
+  REQUIRE(panel->select_row(index));
+
+  execute_command(fx.app, "git_worktree_remove");
+  REQUIRE(fx.app.popup_count() == 1);
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "worktree_remove";
+  });
+  CHECK_FALSE(std::filesystem::exists(linked));
+
+  // The removal record names the branch; deleting it makes the re-add fail.
+  REQUIRE(otter::git::run(root, {"branch", "-D", "wt-fail"},
+                          otter::git::k_local_timeout)
+              .ok());
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "wt-fail"); });
+  CHECK_FALSE(std::filesystem::exists(linked));
+  CHECK(view["OP"].get<std::string>().empty());
+
+  // The record stays on the stack: a second undo retries the same failure
+  // instead of reporting an empty stack or a leaked busy latch. The retry is
+  // submitted synchronously before any service tick, so the negative checks
+  // below discriminate a pop/latch leak from a correct retry.
+  execute_command(fx.app, "git_undo");
+  const auto &latest = fx.app.notifications().history();
+  REQUIRE(!latest.empty());
+  CHECK(latest.front().text.find("wt-fail") != std::string::npos);
+  CHECK_FALSE(notice_contains(fx.app, "Nothing to undo"));
+  CHECK_FALSE(notice_contains(fx.app, "An undo is already running"));
+  CHECK_FALSE(std::filesystem::exists(linked));
+  CHECK(view["OP"].get<std::string>().empty());
+}
+
 TEST_CASE("git actions: history checkout refuses without a History row") {
   const auto root = make_git_repo("otter_ext16_history_checkout_refuse");
   force_branch_main(root);

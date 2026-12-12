@@ -735,9 +735,11 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   Repair… / Prune stale）；`<leader>g M` 与 `<leader>g E` 是同一命令的直达键。
   Move 先拒当前 worktree（插件看 `row.current`；typed 直调再由 binding 按
   `from` 与 workspace root 归一相等拒一次），prompt 预填 `<from>-moved`，无
-  确认卡。移动的拒绝面：main 由 git 拒；当前 workspace 由 Otter 拒；locked 由
-  git 拒；dirty 允许移动（可逆）。Repair 预填选中行路径，输入与它归一后相同即
-  拒绝（“Enter the new path after the manual move”），空值拒绝
+  确认卡。移动的拒绝面：当前 worktree 由内核 pre-flight 先拒（repo_root 等于它、
+  或位于它内部都算），文本是 “cannot move the current worktree”，先于 git 运行
+  ——所以 repo_root 就是 main 时走的也是这一条，而不是 git 的 “is a main working
+  tree”；locked 由 git 拒；dirty 允许移动（可逆）。Repair 预填选中行路径，输入与
+  它归一后相同即拒绝（“Enter the new path after the manual move”），空值拒绝
   （“A worktree path is required”）。移动/修复没有跨进程协调：其它 Otter 实例
   或终端若仍持有被移动的 worktree，POSIX 上路径立即失效、Windows 上可能共享
   冲突，那边的保存可能失败。

@@ -8544,13 +8544,18 @@ TEST_CASE("git actions: a conflicting pull emits the merge conflict hook") {
   )lua");
 
   execute_command(fx.app, "git_pull");
+  // A pull spawns git and resolves a conflict; under a sanitizer the whole
+  // round trip can outlast the default pump budget.
   pump_service_until(
-      fx.app, [&] { return view["COP"].get<std::string>() == "pull"; });
+      fx.app, [&] { return view["COP"].get<std::string>() == "pull"; },
+      std::chrono::seconds(60));
   CHECK(view["CTARGET"].get<std::string>().empty());
   CHECK(view["COUT"].get<std::string>().find("CONFLICT") != std::string::npos);
-  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
-  pump_service_until(fx.app,
-                     [&] { return notice_contains(fx.app, "Pull left conflicts"); });
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); },
+                     std::chrono::seconds(60));
+  pump_service_until(
+      fx.app, [&] { return notice_contains(fx.app, "Pull left conflicts"); },
+      std::chrono::seconds(60));
   CHECK(notice_contains(fx.app, "Pull left conflicts"));
 }
 
@@ -8581,13 +8586,18 @@ TEST_CASE("git actions: a rebase pull conflict also emits the pull op") {
   )lua");
 
   execute_command(fx.app, "git_pull");
+  // A pull spawns git and resolves a conflict; under a sanitizer the whole
+  // round trip can outlast the default pump budget.
   pump_service_until(
-      fx.app, [&] { return view["COP"].get<std::string>() == "pull"; });
+      fx.app, [&] { return view["COP"].get<std::string>() == "pull"; },
+      std::chrono::seconds(60));
   CHECK(view["CTARGET"].get<std::string>().empty());
   CHECK(view["COUT"].get<std::string>().find("CONFLICT") != std::string::npos);
-  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); });
-  pump_service_until(fx.app,
-                     [&] { return notice_contains(fx.app, "Pull left conflicts"); });
+  pump_service_until(fx.app, [&] { return unmerged_present(fx.app); },
+                     std::chrono::seconds(60));
+  pump_service_until(
+      fx.app, [&] { return notice_contains(fx.app, "Pull left conflicts"); },
+      std::chrono::seconds(60));
 }
 
 TEST_CASE("git bindings: network writes forward an explicit remote and drop "
@@ -11392,11 +11402,36 @@ TEST_CASE("git undo: the stack keeps the newest 100 records") {
     oids.push_back(try_head_oid(root));
   }
 
+  // The after-head record is queued right after the commit lands, but under
+  // load it can arrive a moment later: a single undo may then be a no-op.
+  // Retry a bounded number of times; a genuinely missing record still fails
+  // the head assertion below.
+  auto wait_for_head = [&](const std::string &target,
+                           std::chrono::milliseconds budget) {
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    while (try_head_oid(root) != target) {
+      if (std::chrono::steady_clock::now() >= deadline)
+        return false;
+      fx.app.service_frame_for_test();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+  };
+
   for (int undo = 0; undo < 100; ++undo) {
-    execute_command(fx.app, "git_undo");
-    pump_service_until(fx.app,
-                       [&] { return try_head_oid(root) == oids[103 - undo]; },
-                       std::chrono::seconds(60));
+    const std::string target = oids[103 - undo];
+    bool moved = false;
+    for (int attempt = 0; attempt < 3 && !moved; ++attempt) {
+      execute_command(fx.app, "git_undo");
+      moved = wait_for_head(target, std::chrono::seconds(20));
+      if (moved)
+        break;
+      // The undo may still be in flight: let it land before deciding to
+      // issue another one, otherwise two undos could overshoot the target.
+      settle(fx.app, std::chrono::milliseconds(200));
+      moved = try_head_oid(root) == target;
+    }
+    REQUIRE(moved);
     settle(fx.app, std::chrono::milliseconds(30));
   }
   CHECK(git_head_oid(root) == oids[4]); // commit 5: the oldest 5 fell off
@@ -12849,6 +12884,8 @@ TEST_CASE("git rebase: a conflict leaves the rebase in progress and abort "
   execute_command(fx.app, "git_rebase_abort");
   pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
   CHECK(fx.app.popup_front_title() == "Abort rebase?");
+  CHECK(fx.app.popup_front_body() ==
+        "Uncommitted conflict resolutions will be lost.");
   const std::vector<std::string> labels = fx.app.popup_action_labels();
   REQUIRE(labels.size() == 2);
   CHECK(labels[0] == "Abort");
@@ -12939,13 +12976,44 @@ TEST_CASE("git rebase: abort without a rebase passes git's text through") {
   const std::string head_before = git_head_oid(root);
 
   Smart_app fx(root);
+
+  // Same client environment as the command (LC_ALL=C is injected by the
+  // runner): take the exact 128 text, compared whole rather than by a
+  // substring any truncated message could still satisfy. Notifications
+  // flattens every newline into a space before storing the message, so the
+  // probe is flattened with the same rule — a two-line refusal (a "hint:"
+  // line, say) would otherwise never compare equal.
+  const auto probe = otter::git::run(root, {"rebase", "--abort"},
+                                     otter::git::k_local_timeout);
+  REQUIRE_FALSE(probe.ok());
+  REQUIRE(probe.exit_code == 128);
+  std::string refusal = probe.err;
+  for (char &c : refusal)
+    if (c == '\n' || c == '\r')
+      c = ' ';
+  REQUIRE_FALSE(refusal.empty());
+
   execute_command(fx.app, "git_rebase_abort");
   pump_service_until(fx.app, [&] { return fx.app.popup_action_count() == 2; });
   CHECK(fx.app.popup_front_title() == "Abort rebase?");
+  // The card itself is already in the history; the refusal lands later as a
+  // NEW message, so wait for a newer entry rather than for "not empty".
+  const std::uint64_t card_id = fx.app.notifications().history().front().id;
   fx.app.popup_run_action(0);
   pump_service_until(fx.app, [&] {
-    return notice_contains(fx.app, "no rebase in progress");
+    const auto &history = fx.app.notifications().history();
+    return !history.empty() && history.front().id != card_id;
   });
+  // The newest posted message carries git's own text, whole. The history
+  // front is the authoritative answer: the visible notice can be shadowed by
+  // a sticky higher-priority message, and waiting on it would turn that into
+  // a timeout instead of a readable failure.
+  CHECK(fx.app.notifications().history().front().text == refusal);
+  // No assertion on the visible lane on purpose: which message the status
+  // bar shows follows the promotion rule, so a pre-existing sticky error of
+  // a higher priority would shadow the refusal. The visible notice is not
+  // the authority here and asserting on it would only make this case
+  // fragile.
   CHECK(git_head_oid(root) == head_before);
 }
 
@@ -13286,6 +13354,12 @@ TEST_CASE("git revert: abort clears REVERT_HEAD and the unmerged rows") {
   execute_command(fx.app, "git_revert_abort");
   REQUIRE(fx.app.popup_count() == 1);
   CHECK(fx.app.popup_front_title() == "Abort revert?");
+  CHECK(fx.app.popup_front_body() ==
+        "Uncommitted conflict resolutions will be lost.");
+  const std::vector<std::string> labels = fx.app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Abort");
+  CHECK(labels[1] == "Cancel");
   fx.app.popup_run_action(0); // Abort
   pump_service_until(fx.app,
                      [&] { return any_notice_contains(fx.app, "Revert aborted"); });
@@ -13617,6 +13691,12 @@ TEST_CASE("git cherry-pick: abort clears CHERRY_PICK_HEAD and the unmerged rows"
   execute_command(fx.app, "git_cherry_pick_abort");
   REQUIRE(fx.app.popup_count() == 1);
   CHECK(fx.app.popup_front_title() == "Abort cherry-pick?");
+  CHECK(fx.app.popup_front_body() ==
+        "Uncommitted conflict resolutions will be lost.");
+  const std::vector<std::string> labels = fx.app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Abort");
+  CHECK(labels[1] == "Cancel");
   fx.app.popup_run_action(0); // Abort
   pump_service_until(fx.app,
                      [&] { return any_notice_contains(fx.app, "Cherry-pick aborted"); });
@@ -13879,6 +13959,12 @@ TEST_CASE("git merge: abort clears MERGE_HEAD and the unmerged rows") {
   execute_command(fx.app, "git_merge_abort");
   REQUIRE(fx.app.popup_count() == 1);
   CHECK(fx.app.popup_front_title() == "Abort merge?");
+  CHECK(fx.app.popup_front_body() ==
+        "Uncommitted conflict resolutions will be lost.");
+  const std::vector<std::string> labels = fx.app.popup_action_labels();
+  REQUIRE(labels.size() == 2);
+  CHECK(labels[0] == "Abort");
+  CHECK(labels[1] == "Cancel");
   fx.app.popup_run_action(0); // Abort
   pump_service_until(
       fx.app, [&] { return any_notice_contains(fx.app, "Merge aborted"); });

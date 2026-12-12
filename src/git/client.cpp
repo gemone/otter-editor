@@ -2647,7 +2647,8 @@ Git_request Client::request_worktree_move(std::filesystem::path repo_root,
   if (!valid_worktree_path(from) || !valid_worktree_path(to))
     return rejected_git("invalid worktree path");
 
-  auto preflight = [root = repo_root, destination = to](std::stop_token stop) {
+  auto preflight = [root = repo_root, source = from,
+                    destination = to](std::stop_token stop) {
     Preflight_result out;
     Collected_worktrees listed = collect_worktrees(root, stop);
     if (listed.cancelled) {
@@ -2665,6 +2666,26 @@ Git_request Client::request_worktree_move(std::filesystem::path repo_root,
     }
     const std::filesystem::path canonical_destination =
         canonical_worktree_path(destination);
+    const std::filesystem::path canonical_source =
+        canonical_worktree_path(source);
+    // The current worktree cannot move itself: `git worktree move` would
+    // rename the directory out from under the running process. A repository
+    // root inside a linked worktree counts as that worktree being current.
+    // This pass runs before the destination checks so the refusal never
+    // depends on the order `git worktree list` happens to report.
+    // canonical_worktree_path lowercases only under _WIN32, so on a
+    // case-insensitive volume elsewhere a case-mismatched `from` can miss
+    // this guard. That is the same pre-existing limitation the destination
+    // comparison below already carries; the comparison semantics are shared
+    // on purpose and must not be changed here.
+    for (const Worktree_info &entry : *listed.entries) {
+      if (entry.is_current &&
+          canonical_worktree_path(entry.path) == canonical_source) {
+        out.failed = true;
+        out.error = "cannot move the current worktree";
+        return out;
+      }
+    }
     for (const Worktree_info &entry : *listed.entries) {
       const std::filesystem::path canonical_entry =
           canonical_worktree_path(entry.path);

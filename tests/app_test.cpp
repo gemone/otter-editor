@@ -12659,6 +12659,115 @@ TEST_CASE("git panel: an install refreshes the visible Branches tab") {
   });
 }
 
+TEST_CASE("git panel: a refs watch event reloads the visible ref list") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_refs_event");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  REQUIRE(otter::git::run(repo.root, {"tag", "v0"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // The Remotes rows are remote NAMES (`git remote -v`), and the refs/remotes
+  // tree only gets registered at bind when the directory exists, so seed it
+  // before the App binds.
+  REQUIRE(otter::git::run(repo.root,
+                          {"remote", "add", "origin",
+                           "https://example.com/r.git"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(repo.root,
+                          {"update-ref", "refs/remotes/origin/seed", "HEAD"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  // A one-hour TTL proves the reloads below come from the refs watcher
+  // events, never from the per-kind expiry.
+  app.git_panel_set_list_ttl_for_test(std::chrono::hours(1));
+
+  git_panel_go_to(app, "Branches");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows()[0].text == "* main");
+  // The injected paths below use the per-worktree git_dir, which equals
+  // git_common_dir() only for a non-linked repository: a linked worktree's
+  // refs live in the main repository's .git (App::git_common_dir), and that
+  // has no public test accessor, so the linked case is not covered here.
+  const std::filesystem::path git_dir = app.git_client()->repo()->git_dir;
+  const std::uint64_t branch_events = app.git_cache()->events();
+  const std::uint64_t branch_loads = app.git_panel_branch_loads();
+
+  // A branch appears on disk and the refs watcher announces it.
+  REQUIRE(otter::git::run(repo.root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.handle_watch_event({otter::file::Watch_kind::modified,
+                          git_dir / "refs" / "heads" / "topic"},
+                         otter::history::now_ms());
+  // The invalidation is synchronous: the snapshot is dirty before any tick.
+  CHECK(app.git_cache()->events() > branch_events);
+  pump_service_until(
+      app, [&] { return app.git_panel_branch_loads() > branch_loads; });
+  pump_service_until(app, [&] {
+    return std::any_of(view->rows().begin(), view->rows().end(),
+                       [](const otter::ui::Git_view::Row &row) {
+                         return row.text == "  topic";
+                       });
+  });
+
+  // Tags is a separate ref tree; its own event reloads its own list.
+  git_panel_go_to(app, "Tags");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows()[0].name == "v0");
+  const std::uint64_t tag_events = app.git_cache()->events();
+  const std::uint64_t tag_loads = app.git_panel_tag_loads();
+
+  REQUIRE(otter::git::run(repo.root, {"tag", "v1"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.handle_watch_event({otter::file::Watch_kind::modified,
+                          git_dir / "refs" / "tags" / "v1"},
+                         otter::history::now_ms());
+  CHECK(app.git_cache()->events() > tag_events);
+  pump_service_until(app,
+                     [&] { return app.git_panel_tag_loads() > tag_loads; });
+  pump_service_until(app, [&] {
+    return std::any_of(view->rows().begin(), view->rows().end(),
+                       [](const otter::ui::Git_view::Row &row) {
+                         return row.name == "v1";
+                       });
+  });
+
+  // Remotes rides on the same refs tree: an event under refs/remotes reloads
+  // its own list. Its rows are remote NAMES (`git remote -v`), so the reload
+  // counter is the signal and the row set is unchanged.
+  git_panel_go_to(app, "Remotes");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows()[0].name == "origin");
+  const std::uint64_t remote_events = app.git_cache()->events();
+  const std::uint64_t remote_loads = app.git_panel_remote_loads();
+
+  REQUIRE(otter::git::run(repo.root,
+                          {"update-ref", "refs/remotes/origin/x", "HEAD"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.handle_watch_event({otter::file::Watch_kind::modified,
+                          git_dir / "refs" / "remotes" / "origin" / "x"},
+                         otter::history::now_ms());
+  CHECK(app.git_cache()->events() > remote_events);
+  pump_service_until(
+      app, [&] { return app.git_panel_remote_loads() > remote_loads; });
+  REQUIRE(view->rows().size() == 1);
+  CHECK(view->rows()[0].name == "origin");
+}
+
 TEST_CASE("git panel: a fresh ref list stays cached until its TTL elapses") {
   REQUIRE(g_dummy_env);
   Diff_repo repo("otter_app_git_panel_list_ttl");
@@ -14593,6 +14702,73 @@ TEST_CASE("git diff EXT19: saving the buffer returns to the disk diff") {
   CHECK(app.tab_display_name(app.active_tab_index()) ==
         "b/a.txt (worktree)");
   CHECK(otter::test::text_of(app.document()) == "one\ntwo\n");
+}
+
+TEST_CASE("git diff EXT19: a deleted row diffs the index against the disk") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_deleted");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  // Dirty the buffer WITHOUT saving so it keeps two lines in memory.
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\ntwo\n"));
+  REQUIRE(app.document().modified());
+
+  // Drop the tab's watch first: the on-disk delete must not clear the tab's
+  // path, or the row would no longer be a dirty buffer to fall back to.
+  app.unwatch_key_for_test(repo.root / "a.txt");
+  std::error_code ec;
+  REQUIRE(std::filesystem::remove(repo.root / "a.txt", ec));
+  REQUIRE_FALSE(ec);
+  app.git_cache()->mark_dirty();
+  pump_service_until(app, [&] {
+    const auto snapshot = app.git_cache()->get();
+    if (!snapshot)
+      return false;
+    for (const otter::git::File_status &file : snapshot->files)
+      if (file.path == "a.txt")
+        return file.worktree == otter::git::Change::deleted;
+    return false;
+  });
+
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] {
+    return std::any_of(view->rows().begin(), view->rows().end(),
+                       [](const otter::ui::Git_view::Row &row) {
+                         return !row.header && row.path == "a.txt";
+                       });
+  });
+  std::size_t row = view->rows().size();
+  for (std::size_t i = 0; i < view->rows().size(); ++i)
+    if (!view->rows()[i].header && view->rows()[i].path == "a.txt")
+      row = i;
+  REQUIRE(row < view->rows().size());
+  REQUIRE(view->select_row(row));
+
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  // A deleted worktree has no buffer side: the index blob still holds "one"
+  // and the new side is empty. The unsaved two-line buffer must not answer.
+  // The a-side assertions below are intentionally NON-discriminating: the
+  // buffer form shows the same index side. The discriminating signal is the
+  // empty b-side — the buffer form would carry "one\ntwo\n" there.
+  REQUIRE(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(app.active_tab_index()) == "b/ (worktree)");
+  CHECK(otter::test::text_of(app.document()).empty());
 }
 
 TEST_CASE("git diff EXT19: a second open supersedes an in-flight build") {

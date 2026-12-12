@@ -783,9 +783,11 @@ void Git_bindings::bind_all(sol::state &lua) {
   // otter.git.worktree_move(from, to, cb): move a linked worktree. Both
   // paths follow worktree_add's contract (a '~' prefix is refused, a
   // relative path resolves beside the repository root); a destination that
-  // is already a worktree is refused by the kernel's pre-flight. git itself
-  // refuses the main and locked worktrees but not the current one, so the
-  // current workspace is refused here; a dirty worktree moves (reversible).
+  // is already a worktree is refused by the kernel's pre-flight, which also
+  // refuses the current worktree (the entry that contains repo_root, the
+  // main one included) before git runs. git itself still refuses locked
+  // worktrees; the current workspace is refused here as well, up front. A
+  // dirty worktree moves (reversible).
   git.set_function(
       "worktree_move",
       [app, &engine](sol::object from_obj, sol::object to_obj,

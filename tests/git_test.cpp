@@ -2463,6 +2463,106 @@ TEST_CASE("log L19 history_all orders by commit time, not topology") {
   CHECK(page.page->entries[2].subject == "child");
 }
 
+TEST_CASE("log L20 history_all covers detached HEAD, remote and tag refs") {
+  const auto root = make_repo("otter_git_log_l20");
+  commit_all(root, "base", 0);
+  const std::string base_oid = head_oid(root);
+  const auto branch = otter::git::run(
+      root, {"rev-parse", "--abbrev-ref", "HEAD"},
+      otter::git::k_status_timeout);
+  REQUIRE(branch.ok());
+  const std::string main_branch = chomp(branch.out);
+
+  // A detached HEAD commit is reachable only through HEAD itself, and the
+  // three explicit ref flags omit HEAD; without the explicit HEAD token the
+  // commit would never enter History.
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "--detach"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "detached", 1);
+  const std::string detached_oid = head_oid(root);
+
+  otter::git::Client client;
+  client.set_history_all(true);
+  const auto has_oid = [](const Log_snapshot &snapshot,
+                          const std::string &oid) {
+    return snapshot.page.has_value() &&
+           std::any_of(snapshot.page->entries.begin(),
+                       snapshot.page->entries.end(),
+                       [&](const otter::git::Log_entry &entry) {
+                         return entry.oid == oid;
+                       });
+  };
+  const Log_snapshot detached =
+      settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(detached.page.has_value());
+  CHECK(has_oid(detached, detached_oid));
+  CHECK(has_oid(detached, base_oid)); // positive control
+
+  // Back on the branch the detached commit lives only in the reflog, which
+  // History deliberately ignores.
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+  const Log_snapshot after_checkout =
+      settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(after_checkout.page.has_value());
+  CHECK_FALSE(has_oid(after_checkout, detached_oid));
+  // Positive control: the page is not empty, so the CHECK_FALSE above is a
+  // real exclusion rather than an empty answer.
+  CHECK(has_oid(after_checkout, base_oid));
+
+  // A branch that survives only as a remote-tracking ref is still History
+  // (--remotes), but not in the default HEAD-only scope.
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "temp-only"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "remote only", 2);
+  const std::string remote_oid = head_oid(root);
+  REQUIRE(otter::git::run(
+              root, {"update-ref", "refs/remotes/origin/only", remote_oid},
+              otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"branch", "-q", "-D", "temp-only"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  // A commit that survives only as a tag is History through --tags.
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "temp-tag"},
+                          otter::git::k_local_timeout)
+              .ok());
+  commit_all(root, "tag only", 3);
+  const std::string tag_oid = head_oid(root);
+  REQUIRE(otter::git::run(root, {"tag", "v-only", tag_oid},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"checkout", "-q", main_branch},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"branch", "-q", "-D", "temp-tag"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  const Log_snapshot every_ref =
+      settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(every_ref.page.has_value());
+  CHECK(has_oid(every_ref, remote_oid));
+  CHECK(has_oid(every_ref, tag_oid));
+  CHECK(has_oid(every_ref, base_oid)); // positive control
+
+  client.set_history_all(false);
+  const Log_snapshot head_only =
+      settle_log(client.request_log(root, 0, 10).slot);
+  REQUIRE(head_only.page.has_value());
+  CHECK_FALSE(has_oid(head_only, remote_oid));
+  CHECK_FALSE(has_oid(head_only, tag_oid));
+  // Positive control: the page is not empty.
+  CHECK(has_oid(head_only, base_oid));
+}
+
 TEST_CASE("log L12 log and show classify a non-repository root") {
   const std::filesystem::path dir =
       otter::test::fresh_temp_dir("otter_git_log_nonrepo");
@@ -5754,13 +5854,59 @@ TEST_CASE("worktree K9 move, repair and prune follow the repository") {
 
   const Git_snapshot move =
       settle_git(client.request_worktree_move(root, first, moved).slot);
-  CHECK_FALSE(move.failed);
+  CHECK_FALSE(move.failed); // a NON-current linked worktree still moves
   CHECK(move.exit_code == 0);
   Worktree_snapshot snapshot =
       settle_worktrees(client.request_worktrees(root).slot);
   REQUIRE(snapshot.entries.has_value());
   CHECK(find_worktree(*snapshot.entries, moved) != nullptr);
   CHECK(find_worktree(*snapshot.entries, first) == nullptr);
+
+  // The current worktree cannot move itself. The discriminating signal is
+  // the failed flag plus the exact pre-flight text: git refuses to move the
+  // main worktree too, so the absent destination below would also hold
+  // without the guard and proves nothing by itself.
+  const auto root_self = parent / "root-self";
+  const Git_snapshot current_rejected =
+      settle_git(client.request_worktree_move(root, root, root_self).slot);
+  CHECK(current_rejected.failed);
+  CHECK(current_rejected.error == "cannot move the current worktree");
+  CHECK_FALSE(std::filesystem::exists(root_self)); // not discriminating
+
+  // Precedence: with the source being the current worktree AND the
+  // destination being an existing worktree, the current-worktree refusal
+  // wins — it runs before the destination checks, so it never depends on
+  // the order `git worktree list` happens to report.
+  const Git_snapshot precedence =
+      settle_git(client.request_worktree_move(root, root, moved).slot);
+  CHECK(precedence.failed);
+  CHECK(precedence.error == "cannot move the current worktree");
+  CHECK(std::filesystem::exists(moved)); // nothing moved
+
+  // A repository root inside a linked worktree still counts as that worktree
+  // being current: it cannot move itself either.
+  std::filesystem::create_directories(moved / "sub");
+  const auto linked_self = parent / "linked-self";
+  const Git_snapshot linked_rejected = settle_git(
+      client.request_worktree_move(moved / "sub", moved, linked_self).slot);
+  CHECK(linked_rejected.failed);
+  CHECK(linked_rejected.error == "cannot move the current worktree");
+  CHECK_FALSE(std::filesystem::exists(linked_self));
+  std::filesystem::remove(moved / "sub");
+
+  // The main worktree seen from one of its own subdirectories: repo_root
+  // inside it still counts as current. Again the failed flag and the exact
+  // text are the discriminating signals.
+  std::filesystem::create_directories(root / "sub");
+  const auto main_self = parent / "main-self";
+  const Git_snapshot main_rejected = settle_git(
+      client.request_worktree_move(root / "sub", root, main_self).slot);
+  CHECK(main_rejected.failed);
+  CHECK(main_rejected.error == "cannot move the current worktree");
+  // Not discriminating: git refuses to move the main worktree itself, so the
+  // destination would stay absent without the guard too.
+  CHECK_FALSE(std::filesystem::exists(main_self));
+  std::filesystem::remove(root / "sub");
 
   // A destination that is already a worktree is refused by the pre-flight:
   // the main worktree is listed too, so moving onto it fails before any

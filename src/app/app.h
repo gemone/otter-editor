@@ -724,6 +724,9 @@ public:
   // refresh_status(), not the .git watcher. Watches are re-registered only
   // on a repository root change (git_sync_watches).
   void git_clear_watches_for_test() { git_clear_watches(); }
+  // Test seam only: drop one open-document watch so a later on-disk delete
+  // never reaches the tab (the loaded buffer keeps its path and edits).
+  void unwatch_key_for_test(const std::filesystem::path &path);
   // The focused panel's git view, or null. The shared list vocabulary
   // (list_next/list_prev/...) routes here before the file tree.
   ui::Git_view *focused_git_view() const;
@@ -1509,6 +1512,11 @@ public:
   const std::string &popup_front_title() const {
     static const std::string empty;
     return popups_.empty() ? empty : popups_.front().title;
+  }
+  // Test seam: the live card's body/detail ("" when none).
+  const std::string &popup_front_body() const {
+    static const std::string empty;
+    return popups_.empty() ? empty : popups_.front().body;
   }
   // Test seam: place the stashed pointer (the press path stores it; the
   // context-menu command reads it). Coordinates are window pixels, the

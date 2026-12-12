@@ -90,6 +90,10 @@ void App::unwatch_key(const std::string &key) {
   pending_watch_.erase(key);
 }
 
+void App::unwatch_key_for_test(const std::filesystem::path &path) {
+  unwatch_key(watch_key(path));
+}
+
 void App::rewatch_path(const std::string &old_path,
                        const std::string &new_path) {
   // A save-as or a rename moves the registration: the old name's queued

@@ -609,6 +609,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT16 | 两处 V2 交互补齐。① Branches 单击：单击分支行打开该分支最新提交的只读详情（与 History 同一 `open_commit_detail` 缓冲）；Enter 与双击仍走既有 smart checkout。`Branch_entry` 增 `oid`（`%(objectname)`），Branches 行的 `id` 与 `panel_selection` 的 `{tab, name, oid}` 都带全 oid。② History 右键新增 `Checkout`（第二槽，紧跟 Open commit）：`git_history_checkout` 对选中提交跑 `git checkout --detach <oid>`，成功发 `on_git_operation {op="checkout", target=7 位短 oid}` 并记一条 `checkout` undo（Undo 按记录的前态恢复原分支或原 detached head）。 |
 | EXT17 | 面板配置补齐 `default_tab` 与 `tabs_enabled`。`default_tab` 只接受七个契约名之一，非法/缺失回 `"status"`；仅**首次显示**选中它（被禁用时先回 `status`（若启用）再回第一个启用项），后续 show 不重置用户已切换的标签。`tabs_enabled` 为契约名的 1-based 数组，未知项与重复项丢弃、保留首次出现；缺失/空/全非法视为全开（标签条永不为空），启用项保持 `tab_order` 顺序。配置禁用当前活动标签时，面板落到 `default_tab`（若启用）或第一个启用项；禁用项不会出现在标签条，next/prev 只在启用项间循环。PRD 草图的 `tabs.enabled` 在扁平表上即 `tabs_enabled`。 |
 | EXT18 | 工作树 add/remove 入会话 undo 栈（不碰 HEAD）。成功的内建 `git_worktree_add` 记 `{kind="worktree_add", path=<命令原串>, branch=<分支；detached 为 "">, label="add worktree <path>"}`；内建 `git_worktree_remove` 记 `{kind="worktree_remove", path=<行路径>, branch=<行分支；"(detached)" 归一为 "">, label="remove worktree <path>"}`。Undo：add 的逆是 remove（先 force=false；内核报 "force required" 时弹「Remove worktree <path> anyway?」卡，Cancel 保留记录、Force 复检只读后以 force=true 重试）；remove 的逆是按同一路径重新 add（branch 非空走 existing，空走 detached）。Redo 重放原方向，remove 方向同样先 force=false 并复用强制卡。成功发 `on_git_operation {op="undo"|"redo", target=<worktree path>}` 并刷新状态；失败/取消保留记录。lock/unlock/move/repair/prune 不入栈；typed `otter.git.worktree_add/remove` 直调不入栈；undo/redo 自身不产生新记录。 |
+| EXT19 | Status 面板对 worktree_vs_index 行自动改看「index vs 未保存 buffer」。命中条件：同路径的 tab 存在且 `modified()`，文档非流式且不超过 8 MiB（diff 侧上限），行不是 worktree 删除态；未命中时仍走原有磁盘 diff。命中时快照 `text_in_range(0, byte_length())`，内核 `request_index_blob`（`git show :<path>`，新 typed 读）取 index 字节，两处唯一临时文件写快照与 index 后跑 `git diff --no-index`，旧侧=index、新侧=buffer（行标签仍为 `a/<path> (index)` / `b/<path> (worktree)`）。index 读取/临时文件失败自动回退磁盘 diff；staged 行（index_vs_head）、untracked、commit range、missing/gone 行行为不变。buffer 快照带 64 位内容键：同键的活 pair 只重聚焦，不同键先关闭该路径旧 pair/在途 build 再建新 pair（不叠加窗格）。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -623,6 +624,17 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `{tab, name, oid}`，Remotes 页返回 `{tab, name}`。
 - 执行：`run_async(args, cb)`、`run_shell_async(line, cb)`、`cancel(id)`。
 - 面板：`panel_toggle()`、`diff(range, path, a, b)`、`edit_lock(on)`。
+- diff 面板行为（EXT19，**无新 API**）：Status 行按 Enter/双击打开 worktree_vs_index
+  时，若该文件在编辑器里打开且有未保存修改，比较的是 **index 与内存 buffer**
+  （`git show :<path>` 取 index，快照写临时文件，`git diff --no-index`），完整覆盖
+  已保存但未暂存的改动之外再加未保存编辑；无打开 tab 或 buffer 未修改时仍是磁盘
+  worktree_vs_index diff。staged 行保持 index vs HEAD；untracked/commit range/
+  missing 行不变；worktree 已删除的行、流式文档或超过 8 MiB 的 buffer 也保持磁盘
+  diff（快照有界，不把整份内容拷到主线程）。index 读取或临时文件失败时回退磁盘
+  diff，不把用户留在无 diff 的状态。同一 buffer 快照（64 位内容键相同）重开只
+  聚焦已有 pair；快照变化时先关闭
+  该路径的旧 pair 与在途 build 再建新 pair，所以不会叠加显示过期内容的窗格。保存
+  后（buffer 变干净）重开自然回到磁盘 diff。
 - typed 写：`stash_push(message, cb)`、`stash_pop(index, cb)`、
   `stash_apply(index, cb)`、`stash_drop(index, cb)`、`worktree_remove(path,
   force?, cb)`、`worktree_lock(path, cb)`、`worktree_unlock(path, cb)`、
@@ -923,8 +935,7 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
 - K7：Fetch / Pull / Push（网络 lane 只服务自定义 shell 命令）。本地分支的
   切换走既有的 smart checkout；创建 / 删除 / 重命名已在 EXT15 落地。
-- K5：未保存 buffer 的 no-index diff（内核 `request_diff_no_index` 已备，缺
-  buffer 快照接线）；逐行 stage 的 diff 选行 UI（内核 patch builder 与
+- K5：逐行 stage 的 diff 选行 UI（内核 patch builder 与
   `request_apply_patch` 已备，V3 明确不做 diff 内 stage）。
 - L2/K10：`GIT_EDITOR` 编辑器提交流（`request_editor` 已备；`git_commit` 仍是
   prompt + `-m`，`--continue` 类操作需终端收尾）。

@@ -872,6 +872,9 @@ function otter.git.cancel(id) end
 ---vs HEAD) or "range" (requires a and b). False with one warning when the
 ---request is refused: an unknown range, no session/repository, or a diff that
 ---cannot start.
+---This API always compares the disk. The Status panel's own open action
+---additionally compares the index against an open buffer with unsaved edits
+---(buffer vs index) for the "worktree" range.
 ---@param range string
 ---@param path string
 ---@param a string?

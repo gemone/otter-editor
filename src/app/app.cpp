@@ -489,6 +489,10 @@ App::~App() {
   // member teardown keeps shutdown deterministic.
   if (git_client_)
     git_client_->shutdown();
+  // A buffer snapshot holds user bytes that must not outlive the process;
+  // remove the temps only after the workers stopped (an in-flight
+  // `git diff --no-index` may still hold one open on Windows).
+  clear_diff_temp_files();
   git_log_cache_.reset();
   git_cache_.reset();
   git_client_.reset();

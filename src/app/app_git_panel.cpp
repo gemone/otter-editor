@@ -1602,6 +1602,7 @@ void App::git_panel_activate(const ui::Git_view::Row &row) {
   // index side at all, so it takes the empty-vs-worktree form.
   git::Diff_range range = git::Diff_range::worktree_vs_index;
   bool untracked = false;
+  bool deleted = false;
   if (const auto &snapshot = git_cache_->get()) {
     for (const git::File_status &file : snapshot->files) {
       if (file.path != path)
@@ -1610,11 +1611,15 @@ void App::git_panel_activate(const ui::Git_view::Row &row) {
         untracked = true;
       else if (!file.unmerged && file.index != git::Change::none)
         range = git::Diff_range::index_vs_head;
+      deleted = file.worktree == git::Change::deleted;
       break;
     }
   }
   if (untracked)
     static_cast<void>(open_diff_untracked(path));
+  else if (range == git::Diff_range::worktree_vs_index && !deleted &&
+           open_buffer_diff(path))
+    return; // EXT19: an open dirty buffer diffed against the index
   else
     static_cast<void>(open_diff(path, range));
 }

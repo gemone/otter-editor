@@ -119,11 +119,55 @@ Side_poll poll_git_side(const std::shared_ptr<git::Git_slot> &slot) {
   return out;
 }
 
-// The empty side of an untracked comparison: a zero-byte file under the
-// cache dir. The client's --no-index request takes a caller-owned temp path;
-// service_diff_jobs removes it when the diff settles (an aborted quit may
-// leave one zero-byte file behind, which is harmless).
-std::filesystem::path make_untracked_temp() {
+// One settled index-blob read for the buffer form. Unlike a git-write slot,
+// an empty `out` is a valid (empty) index file, so success carries the bytes
+// verbatim instead of treating emptiness as a missing side.
+struct Blob_poll {
+  bool pending = false;
+  bool ok = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  std::string error;
+  std::string text;
+};
+
+Blob_poll poll_blob(const std::shared_ptr<git::Blob_slot> &slot) {
+  Blob_poll out;
+  if (!slot) {
+    out.ok = true;
+    return out;
+  }
+  std::lock_guard lock(slot->mutex);
+  if (!slot->done) {
+    out.pending = true;
+    return out;
+  }
+  out.cancelled = slot->cancelled;
+  out.no_repo = slot->no_repo;
+  if (out.cancelled) {
+    out.error = "cancelled";
+    return out;
+  }
+  if (out.no_repo) {
+    out.error = "not a git repository";
+    return out;
+  }
+  if (slot->failed) {
+    out.error = slot->error.empty() ? "git show failed" : slot->error;
+    return out;
+  }
+  out.ok = true;
+  out.text = std::move(slot->out);
+  return out;
+}
+
+// A caller-owned temp file under the cache dir holding `bytes` verbatim
+// (binary-safe). An empty `bytes` is the untracked comparison's empty side;
+// the buffer form writes its snapshot and the index blob to two of these.
+// service_diff_jobs removes every queued build's temps (an aborted quit may
+// leave one file behind, which the startup sweep does not target — harmless,
+// but the buffer bytes are only ever there until the pair is built).
+std::filesystem::path make_diff_temp(std::string_view bytes) {
   const std::filesystem::path cache = platform::cache_dir();
   if (cache.empty())
     return {};
@@ -136,15 +180,45 @@ std::filesystem::path make_untracked_temp() {
   const auto stamp =
       std::chrono::steady_clock::now().time_since_epoch().count();
   const std::filesystem::path file =
-      dir / ("untracked-" + std::to_string(stamp) + "-" +
+      dir / ("diff-" + std::to_string(stamp) + "-" +
              std::to_string(sequence.fetch_add(1)) + ".tmp");
   std::ofstream out(file, std::ios::binary | std::ios::trunc);
-  if (!out.good())
+  if (!out.good()) {
+    std::filesystem::remove(file, ec);
     return {};
+  }
+  if (!bytes.empty())
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   out.close();
-  if (!out.good())
+  if (!out.good()) {
+    std::filesystem::remove(file, ec);
     return {};
+  }
   return file;
+}
+
+void remove_temp_paths(std::vector<std::string> &paths) {
+  for (const std::string &path : paths) {
+    if (path.empty())
+      continue;
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+  paths.clear();
+}
+
+// EXT19's in-process identity of one snapshot: a 64-bit FNV-1a over the
+// bytes with the size folded in, so two lengths always differ and a stable
+// snapshot reuses its pair.
+std::uint64_t buffer_content_key(std::string_view text) {
+  std::uint64_t hash = 1469598103934665603ULL;
+  for (const unsigned char c : text) {
+    hash ^= c;
+    hash *= 1099511628211ULL;
+  }
+  hash ^= static_cast<std::uint64_t>(text.size()) + 0x9e3779b97f4a7c15ULL;
+  hash *= 1099511628211ULL;
+  return hash;
 }
 
 } // namespace
@@ -179,20 +253,28 @@ bool App::open_diff_impl(std::string path, git::Diff_range range, std::string a,
   // Prune first: a half-dead pair's surviving side is retired there, so a
   // rebuild reuses the pane without stacking another stale snapshot.
   prune_diff_pairs();
+  // EXT19: an explicit disk request supersedes a buffer-generated pane for
+  // the same worktree view (after a save, the disk is the current answer).
+  if (range == git::Diff_range::worktree_vs_index)
+    retire_buffer_diff(path, /*buffer_only=*/true);
   // A live pair for the identical request is re-focused, never duplicated.
+  // A buffer-generated pair is not this request's answer: its bytes are a
+  // snapshot, not the disk.
   for (const Diff_pair &pair : diff_pairs_) {
     if (pair.path == path && pair.range == range && pair.a == a &&
-        pair.b == b && pair.untracked == untracked && reuse_diff_pair(pair)) {
+        pair.b == b && pair.untracked == untracked && !pair.from_buffer &&
+        reuse_diff_pair(pair)) {
       return true;
     }
   }
   // An identical request already in flight (the diff or a side fetch still
   // pending) must not queue a second build: that would open a duplicate
   // split when both settle. A build from an older generation is about to
-  // be dropped, so it never answers the new request.
+  // be dropped, so it never answers the new request. A buffer build is a
+  // different comparison and never dedupes against this one.
   for (const Diff_build &build : diff_builds_)
     if (build.path == path && build.range == range && build.a == a &&
-        build.b == b && build.untracked == untracked &&
+        build.b == b && build.untracked == untracked && !build.from_buffer &&
         build.generation == cache->generation())
       return true;
 
@@ -210,7 +292,7 @@ bool App::open_diff_impl(std::string path, git::Diff_range range, std::string a,
     // `git diff` has no index side for a file git does not know: compare an
     // empty temp file against the worktree path with --no-index (exit 1
     // means "there are differences", which the client treats as success).
-    const std::filesystem::path temp = make_untracked_temp();
+    const std::filesystem::path temp = make_diff_temp(std::string_view{});
     if (temp.empty()) {
       status_notice_ = "Cannot read the diff";
       return false;
@@ -218,24 +300,132 @@ bool App::open_diff_impl(std::string path, git::Diff_range range, std::string a,
     // The client's request takes the path's narrow spelling (the std::string
     // member keeps the temp removable; std::filesystem::path does not
     // convert to std::string on MSVC).
-    build.temp_path = temp.string();
-    request = client->request_diff_no_index(*cache->root(), build.temp_path,
+    build.temp_paths.push_back(temp.string());
+    request = client->request_diff_no_index(*cache->root(),
+                                            build.temp_paths.back(),
                                             build.path);
   } else {
     request = client->request_diff(*cache->root(), range, build.path, build.a,
                                    build.b);
   }
   if (request.slot == nullptr || request.id == 0) {
-    if (!build.temp_path.empty()) {
-      std::error_code ec;
-      std::filesystem::remove(build.temp_path, ec);
-    }
+    remove_temp_paths(build.temp_paths);
     status_notice_ = "Cannot read the diff";
     return false;
   }
   build.diff_slot = std::move(request.slot);
   diff_builds_.push_back(std::move(build));
   return true;
+}
+
+bool App::open_buffer_diff(std::string path) {
+  git::Client *client = git_client();
+  git::State_cache *cache = git_cache();
+  if (client == nullptr || cache == nullptr || !cache->root())
+    return false;
+  if (path.empty() || path.find('\0') != std::string::npos)
+    return false; // the disk form reports the invalid path
+
+  const std::filesystem::path file = *cache->root() / path;
+  Tab *tab = find_tab_by_path(file.string());
+  if (tab == nullptr || !tab->doc.modified())
+    return false; // no dirty buffer: the disk diff is the answer
+  // Every diff side is bounded: a streaming or oversized document would
+  // copy/snapshot gigabytes on the UI thread, so it keeps the disk diff.
+  if (tab->doc.streaming() || tab->doc.byte_length() > kDiffSideCap)
+    return false;
+
+  std::string snapshot =
+      tab->doc.text_in_range(0, tab->doc.byte_length());
+  const std::uint64_t key = buffer_content_key(snapshot);
+  const std::uint64_t generation = cache->generation();
+  constexpr git::Diff_range kRange = git::Diff_range::worktree_vs_index;
+
+  prune_diff_pairs();
+  // A live pair of the SAME snapshot re-focuses; a later edit's bytes never
+  // answer as if they were current (and must not leave the stale pane up).
+  for (const Diff_pair &pair : diff_pairs_) {
+    if (pair.from_buffer && pair.path == path && pair.range == kRange &&
+        pair.generation == generation && pair.buffer_key == key &&
+        reuse_diff_pair(pair))
+      return true;
+  }
+  // An identical snapshot already in flight rides that build.
+  for (const Diff_build &build : diff_builds_)
+    if (build.from_buffer && build.path == path && build.range == kRange &&
+        build.generation == generation && build.buffer_key == key)
+      return true;
+
+  // Queue the snapshot temp and the index read BEFORE retiring the old
+  // state: a synchronous failure leaves the previous pair alive and lets the
+  // caller fall back to the disk diff.
+  const std::filesystem::path buffer_temp = make_diff_temp(snapshot);
+  if (buffer_temp.empty())
+    return false;
+  git::Blob_request request = client->request_index_blob(*cache->root(), path);
+  if (request.slot == nullptr || request.id == 0) {
+    std::error_code ec;
+    std::filesystem::remove(buffer_temp, ec);
+    return false;
+  }
+
+  // A different snapshot supersedes any older view of the same path and
+  // range, live or in flight: the new pair must be the only pane for it.
+  retire_buffer_diff(path);
+
+  Diff_build build;
+  build.id = next_diff_id_++;
+  build.path = std::move(path);
+  build.range = kRange;
+  build.generation = generation;
+  build.from_buffer = true;
+  build.buffer_key = key;
+  build.buffer_text = std::move(snapshot);
+  build.temp_paths.push_back(buffer_temp.string());
+  build.blob_slot = std::move(request.slot);
+  diff_builds_.push_back(std::move(build));
+  return true;
+}
+
+void App::retire_buffer_diff(const std::string &path, bool buffer_only) {
+  // Collect the side tabs first: teardown_tab runs user hooks, and a hook
+  // may call back into the pair vectors.
+  const auto matches = [&](const Diff_pair &pair) {
+    return pair.path == path &&
+           pair.range == git::Diff_range::worktree_vs_index &&
+           (!buffer_only || pair.from_buffer);
+  };
+  std::vector<std::uint64_t> retiring;
+  for (auto it = diff_pairs_.begin(); it != diff_pairs_.end();) {
+    if (matches(*it)) {
+      retiring.push_back(it->left_tab);
+      retiring.push_back(it->right_tab);
+      it = diff_pairs_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // Retire the builds (and their temps) BEFORE the tab hooks run: a hook
+  // may queue a fresh diff for the same path, and that new build must not be
+  // erased by this sweep.
+  for (auto it = diff_builds_.begin(); it != diff_builds_.end();) {
+    if ((!buffer_only || it->from_buffer) && it->path == path &&
+        it->range == git::Diff_range::worktree_vs_index) {
+      remove_temp_paths(it->temp_paths);
+      it = diff_builds_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const std::uint64_t id : retiring)
+    if (find_tab_by_id(id) != nullptr)
+      static_cast<void>(teardown_tab(id));
+}
+
+void App::clear_diff_temp_files() {
+  for (Diff_build &build : diff_builds_)
+    remove_temp_paths(build.temp_paths);
+  diff_builds_.clear();
 }
 
 std::size_t App::diff_pair_count() {
@@ -253,6 +443,16 @@ bool App::service_diff_jobs() {
   for (std::size_t i = 0; i < diff_builds_.size(); ++i) {
     Diff_build &build = diff_builds_[i];
     if (!build.diff_settled) {
+      // The buffer form reads the index blob first; the no-index diff starts
+      // only once that read settled.
+      if (build.blob_slot && !build.blob_settled) {
+        std::lock_guard lock(build.blob_slot->mutex);
+        if (build.blob_slot->done) {
+          pick = i;
+          break;
+        }
+        continue;
+      }
       if (build.diff_slot) {
         std::lock_guard lock(build.diff_slot->mutex);
         if (build.diff_slot->done) {
@@ -288,17 +488,67 @@ bool App::service_diff_jobs() {
   // side texts in the new workspace.
   if (git_cache_ == nullptr || !git_cache_->root() ||
       build.generation != git_cache_->generation()) {
-    // The stale build went away; its untracked temp file goes with it.
-    if (!build.temp_path.empty()) {
-      std::error_code ec;
-      std::filesystem::remove(build.temp_path, ec);
-    }
+    // The stale build went away; every temp it owned goes with it.
+    remove_temp_paths(build.temp_paths);
     return true;
   }
 
   bool keep = true;
   bool acted = false;
-  if (!build.diff_settled) {
+  bool fallback_to_disk = false;
+  if (!build.diff_settled && build.blob_slot && !build.blob_settled) {
+    // EXT19 stage one: the index blob. On a read failure the disk diff is
+    // still available, so the build falls back to it instead of erroring.
+    acted = true;
+    Blob_poll blob = poll_blob(build.blob_slot);
+    if (blob.pending) {
+      diff_builds_.push_back(std::move(build));
+      return acted;
+    }
+    build.blob_settled = true;
+    if (blob.cancelled) {
+      keep = false;
+    } else if (blob.no_repo) {
+      status_notice_ = "Not a git repository";
+      keep = false;
+    } else if (!blob.ok) {
+      fallback_to_disk = true;
+      keep = false;
+    } else {
+      build.index_text = std::move(blob.text);
+      // The snapshot temp must exist before a second temp is written; a
+      // missing one means the build is already unusable.
+      if (build.temp_paths.empty()) {
+        fallback_to_disk = true;
+        keep = false;
+      } else {
+        const std::filesystem::path index_temp =
+            make_diff_temp(build.index_text);
+        if (index_temp.empty()) {
+          fallback_to_disk = true;
+          keep = false;
+        } else {
+          // Old = index blob, new = the buffer snapshot (the first temp).
+          build.temp_paths.push_back(index_temp.string());
+          git::Client *client = git_client();
+          git::Diff_request request =
+              client != nullptr
+                  ? client->request_diff_no_index(*git_cache_->root(),
+                                                  build.temp_paths.back(),
+                                                  build.temp_paths.front())
+                  : git::Diff_request{};
+          if (request.slot == nullptr || request.id == 0) {
+            fallback_to_disk = true;
+            keep = false;
+          } else {
+            build.diff_slot = std::move(request.slot);
+            diff_builds_.push_back(std::move(build));
+            return true;
+          }
+        }
+      }
+    }
+  } else if (!build.diff_settled) {
     acted = true; // every path below settles, fails or drops the build
     std::optional<git::File_diff> diff;
     bool cancelled = false;
@@ -313,13 +563,9 @@ bool App::service_diff_jobs() {
       error = build.diff_slot->error;
       diff = std::move(build.diff_slot->diff);
     }
-    // The untracked form's empty side file has done its job once the diff
-    // settled, whatever the outcome.
-    if (!build.temp_path.empty()) {
-      std::error_code ec;
-      std::filesystem::remove(build.temp_path, ec);
-      build.temp_path.clear();
-    }
+    // The temp files have done their job once the diff settled, whatever
+    // the outcome (an untracked empty side, or the buffer/index pair).
+    remove_temp_paths(build.temp_paths);
     if (cancelled ||
         (git_cache_ != nullptr && build.generation != git_cache_->generation())) {
       keep = false;
@@ -336,13 +582,26 @@ bool App::service_diff_jobs() {
       status_notice_ = "Binary file: " + build.path;
       keep = false;
     } else {
-      // The no-index diff names the empty temp as its old side; the pair's
-      // old side is empty by definition, and the new side is the path.
+      // The no-index diff names the temp as its old side; the pair's own
+      // sides come from the form (empty for untracked; index/buffer for the
+      // buffer form; the header paths for a range diff).
       build.old_path = build.untracked ? std::string{} : diff->old_path;
       build.new_path = build.untracked ? build.path : diff->new_path;
       build.diff = std::move(*diff);
       build.diff_settled = true;
-      keep = start_diff_side_fetches(build);
+      if (build.from_buffer) {
+        // Both sides are already in hand: old = the index blob, new = the
+        // snapshot. No side fetch runs for this form.
+        build.old_path = build.path;
+        build.new_path = build.path;
+        build.old_text = std::move(build.index_text);
+        build.new_text = std::move(build.buffer_text);
+        build.old_ready = true;
+        build.new_ready = true;
+        keep = true;
+      } else {
+        keep = start_diff_side_fetches(build);
+      }
     }
   }
 
@@ -385,6 +644,10 @@ bool App::service_diff_jobs() {
     static_cast<void>(build_diff_pair(build));
     keep = false;
   }
+  if (!keep)
+    remove_temp_paths(build.temp_paths);
+  if (!keep && fallback_to_disk)
+    static_cast<void>(open_diff(std::move(build.path), build.range));
   if (keep)
     diff_builds_.push_back(std::move(build));
   return true; // built a pair or dropped the build with a notice
@@ -560,6 +823,8 @@ bool App::build_diff_pair(Diff_build &build) {
   pair.b = build.b;
   pair.generation = build.generation;
   pair.untracked = build.untracked;
+  pair.from_buffer = build.from_buffer;
+  pair.buffer_key = build.buffer_key;
   pair.diff = std::move(build.diff);
   diff_pairs_.push_back(std::move(pair));
   return true;

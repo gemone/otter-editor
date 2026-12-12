@@ -113,6 +113,7 @@ enum class Overwrite_op : std::uint8_t;
 enum class Worktree_add_mode;
 struct Branch_slot;
 struct Branch_status;
+struct Blob_slot;
 struct Commit_detail;
 struct Diff_slot;
 struct Git_slot;
@@ -357,6 +358,13 @@ public:
   std::size_t active_tab_index() const {
     Editor_pane *pane = focused_editor_pane();
     return pane != nullptr ? pane->tabs.active : 0;
+  }
+  // The focused editor tab's monotonic id (0 without a tab). Test seam: a
+  // rebuilt generated tab gets a fresh id even when the surrounding counts
+  // look unchanged.
+  std::uint64_t active_tab_id() const {
+    Editor_pane *pane = focused_editor_pane();
+    return pane != nullptr && pane->tab() != nullptr ? pane->tab()->id : 0;
   }
   // The tab holding `path`, or null. Compared by file identity, so a
   // relative path, a symlink or an 8.3 alias still finds the tab.
@@ -2071,6 +2079,11 @@ private:
     // and sync never treat it as the current repository's view.
     std::uint64_t generation = 0;
     bool untracked = false;
+    // EXT19: the pair compares the index against an open UNSAVED buffer (the
+    // `worktree` label still names the new side). `buffer_key` identifies the
+    // exact snapshot bytes, so a later edit's build replaces this pair.
+    bool from_buffer = false;
+    std::uint64_t buffer_key = 0;
     git::File_diff diff;
   };
   // One in-flight open_diff: the first-stage diff request, then up to two
@@ -2086,7 +2099,20 @@ private:
     // True for the untracked form: stage one diffs an empty temp file
     // against the path; the temp is removed when the diff settles.
     bool untracked = false;
-    std::string temp_path;
+    // Every caller-owned temp file this build wrote (the untracked empty
+    // side; the buffer snapshot and the index blob for EXT19). Removed on
+    // every failure path, on settle and on shutdown.
+    std::vector<std::string> temp_paths;
+    // EXT19: the buffer form reads the index blob first, writes it beside the
+    // snapshot, then diffs the two temps. `buffer_key` names the snapshot;
+    // `index_text`/`buffer_text` become the pair's two sides without a
+    // second read.
+    bool from_buffer = false;
+    std::uint64_t buffer_key = 0;
+    std::shared_ptr<git::Blob_slot> blob_slot;
+    bool blob_settled = false;
+    std::string index_text;
+    std::string buffer_text;
     std::shared_ptr<git::Diff_slot> diff_slot;
     bool diff_settled = false;
     std::shared_ptr<git::Git_slot> old_slot;
@@ -2306,6 +2332,17 @@ private:
   // request: a range diff or the untracked no-index form).
   bool open_diff_impl(std::string path, git::Diff_range range, std::string a,
                       std::string b, bool untracked);
+  // EXT19: try the buffer-vs-index pair for an open, dirty document at
+  // `path` (repository-relative). False means no dirty buffer or the build
+  // could not start; the caller then takes the normal disk diff.
+  bool open_buffer_diff(std::string path);
+  // Retire every pair/build for `path`'s worktree_vs_index view (side tabs
+  // torn down, temps removed) so a new buffer key never stacks a stale pane.
+  // `buffer_only` limits the sweep to EXT19's buffer-generated records, which
+  // is what an explicit disk request supersedes.
+  void retire_buffer_diff(const std::string &path, bool buffer_only = false);
+  // Remove the temp files of every queued diff build (App shutdown).
+  void clear_diff_temp_files();
   // Queue both side fetches for a settled diff (the show argv or the
   // worktree read). False means a status notice was set and the build must
   // be dropped.

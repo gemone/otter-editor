@@ -98,6 +98,27 @@ struct Stage_request {
   std::shared_ptr<Stage_slot> slot;
 };
 
+// Written by the index-blob worker, read by the caller on the main thread.
+// `out` is the raw stdout bytes of `git show :<path>` (binary-safe); the
+// status fields mirror the write slot so a failed read reports git's stderr
+// and exit code.
+struct Blob_slot {
+  std::mutex mutex;
+  bool done = false;
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::string out;
+  std::string err;
+  int exit_code = -1;
+};
+
+struct Blob_request {
+  std::uint64_t id = 0;
+  std::shared_ptr<Blob_slot> slot;
+};
+
 // One page of commit summaries. `limit` is the clamped row count actually
 // asked of git (the client caps at 1000); `has_more` is true when git had at
 // least one more row past that limit.
@@ -367,6 +388,17 @@ public:
   // only.
   Stage_request request_stage_blob(std::filesystem::path repo_root,
                                    std::string path, int stage);
+
+  // Queues one index-version blob read on the local lane:
+  //   git show :<path>
+  // `path` must be a non-empty repository-relative path: no embedded NUL,
+  // no leading '/' (an absolute path) and no ASCII control byte; anything
+  // else settles a failed slot with id 0 without spawning git. Raw stdout
+  // is kept verbatim in `out` (an empty index blob is an ok, empty read); a
+  // non-zero exit settles failed with git's stderr. The worker settles the
+  // slot as ok, no repository, failed or cancelled. Main thread only.
+  Blob_request request_index_blob(std::filesystem::path repo_root,
+                                  std::string path);
 
   // Queues a log page read on the local lane:
   //   git log [HEAD --branches --remotes --tags] --format=<six NUL fields>

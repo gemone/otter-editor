@@ -3507,6 +3507,32 @@ std::string stage_record(std::string_view mode, std::string_view oid,
   return out;
 }
 
+struct Blob_snapshot {
+  bool cancelled = false;
+  bool no_repo = false;
+  bool failed = false;
+  std::string error;
+  std::string out;
+  std::string err;
+  int exit_code = -1;
+};
+
+Blob_snapshot settle_blob(
+    const std::shared_ptr<otter::git::Blob_slot> &slot) {
+  REQUIRE(slot != nullptr);
+  REQUIRE(wait_slot(slot));
+  std::lock_guard lock(slot->mutex);
+  Blob_snapshot snapshot;
+  snapshot.cancelled = slot->cancelled;
+  snapshot.no_repo = slot->no_repo;
+  snapshot.failed = slot->failed;
+  snapshot.error = slot->error;
+  snapshot.out = slot->out;
+  snapshot.err = slot->err;
+  snapshot.exit_code = slot->exit_code;
+  return snapshot;
+}
+
 } // namespace
 
 TEST_CASE("merge M1 an in-progress conflict lists the unmerged row") {
@@ -3550,6 +3576,89 @@ TEST_CASE("merge M2 stage blobs return base, ours and theirs text") {
   REQUIRE_FALSE(theirs.failed);
   REQUIRE(theirs.text.has_value());
   CHECK(*theirs.text == "theirs\n");
+}
+
+// EXT19: the buffer-vs-index diff reads the index side through `git show
+// :<path>`.
+TEST_CASE("index blob B1 reads the index version, not the worktree") {
+  const auto root = make_repo("otter_git_blob_b1");
+  write_file(root / "a.txt", "one\n");
+  git_ok(root, {"add", "a.txt"});
+  commit_with_date(root, "base", 0);
+  // Stage "two", then leave a different worktree byte: the index must win.
+  write_file(root / "a.txt", "two\n");
+  git_ok(root, {"add", "a.txt"});
+  write_file(root / "a.txt", "three\n");
+
+  otter::git::Client client;
+  const Blob_snapshot snapshot =
+      settle_blob(client.request_index_blob(root, "a.txt").slot);
+  CHECK_FALSE(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK(snapshot.exit_code == 0);
+  CHECK(snapshot.out == "two\n");
+}
+
+TEST_CASE("index blob B2 an absent path fails with git's stderr") {
+  const auto root = make_repo("otter_git_blob_b2");
+  write_file(root / "a.txt", "one\n");
+  git_ok(root, {"add", "a.txt"});
+  commit_with_date(root, "base", 0);
+
+  otter::git::Client client;
+  const auto request = client.request_index_blob(root, "missing.txt");
+  CHECK(request.id != 0);
+  const Blob_snapshot snapshot = settle_blob(request.slot);
+  CHECK(snapshot.failed);
+  CHECK_FALSE(snapshot.no_repo);
+  CHECK_FALSE(snapshot.cancelled);
+  CHECK(snapshot.exit_code != 0);
+  CHECK_FALSE(snapshot.err.empty());
+  CHECK(snapshot.error == snapshot.err); // the failure text is git's stderr
+  CHECK(snapshot.out.empty());
+}
+
+TEST_CASE("index blob B3 rejects bad paths without spawning git") {
+  const auto root = make_repo("otter_git_blob_b3");
+  otter::git::Client client;
+  const auto rejected = [](const Blob_snapshot &snapshot) {
+    CHECK(snapshot.failed);
+    CHECK_FALSE(snapshot.no_repo);
+    CHECK_FALSE(snapshot.cancelled);
+    CHECK(snapshot.exit_code == -1);
+    CHECK(snapshot.error.rfind("invalid", 0) == 0);
+  };
+
+  const auto absolute = client.request_index_blob(root, "/etc/passwd");
+  CHECK(absolute.id == 0);
+  rejected(settle_blob(absolute.slot));
+
+  const auto empty = client.request_index_blob(root, "");
+  CHECK(empty.id == 0);
+  rejected(settle_blob(empty.slot));
+
+  const auto nul = client.request_index_blob(root, std::string("a\0b", 3));
+  CHECK(nul.id == 0);
+  rejected(settle_blob(nul.slot));
+
+  const auto control = client.request_index_blob(root, std::string("a\nb"));
+  CHECK(control.id == 0);
+  rejected(settle_blob(control.slot));
+
+  // A Windows drive-absolute spelling never reaches git either.
+  const auto drive = client.request_index_blob(root, "C:\\repo\\a.txt");
+  CHECK(drive.id == 0);
+  rejected(settle_blob(drive.slot));
+
+  // `:<path>` leaves the first colon to git: a leading ':' or a stage
+  // spelling would select revision syntax instead of the filename.
+  const auto colon = client.request_index_blob(root, ":a");
+  CHECK(colon.id == 0);
+  rejected(settle_blob(colon.slot));
+  const auto stage = client.request_index_blob(root, "1:a");
+  CHECK(stage.id == 0);
+  rejected(settle_blob(stage.slot));
 }
 
 TEST_CASE("merge M3 a delete/modify conflict is UD with an absent theirs") {

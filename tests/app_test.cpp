@@ -13766,6 +13766,386 @@ void show_git_panel_clean(App &app, const std::filesystem::path &root) {
 
 } // namespace
 
+// -- EXT19: buffer vs index ------------------------------------------------
+
+TEST_CASE("git diff EXT19: a dirty buffer diffs the index against the buffer") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_dirty");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  // The status row exists because the DISK differs from the index; the
+  // buffer then diverges further without saving.
+  write_repo_file(repo.root / "a.txt", "one\ndisk\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  // Edit WITHOUT saving: the whole body becomes "one\ntwo\n".
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\ntwo\n"));
+  REQUIRE(app.document().modified());
+
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  REQUIRE(view->rows()[view->selected()].path == "a.txt");
+
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  // Old side: the INDEX stays "one\n"; the unsaved "two" must not appear.
+  REQUIRE(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  CHECK(otter::test::text_of(app.document()).find("two") == std::string::npos);
+  const std::uint64_t left_tab_id = app.active_tab_id();
+
+  // New side: the in-memory buffer, including the unsaved edit.
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "b/a.txt (worktree)");
+  CHECK(otter::test::text_of(app.document()) == "one\ntwo\n");
+
+  // The identical snapshot re-focuses the existing pair instead of opening a
+  // second one or rebuilding the split.
+  const std::size_t tabs_before = app.tab_count();
+  otter::test::run_command(app, "git_panel_open");
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK(app.diff_pair_count() == 1);
+  CHECK(app.tab_count() == tabs_before);
+  CHECK(app.editor_pane_count() == 2);
+  // The same side tab, not a rebuilt one: a retire-and-rebuild would mint a
+  // fresh tab id even though the counts converge.
+  CHECK(app.active_tab_id() == left_tab_id);
+}
+
+TEST_CASE("git diff EXT19: a new buffer edit replaces the stale pair") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_stale");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  // A disk-side change keeps the status row while the buffer is dirty.
+  write_repo_file(repo.root / "a.txt", "one\ndisk\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\ntwo\n"));
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  // Save through the real key path, then edit again to a different dirty
+  // body.
+  REQUIRE(app.switch_tab(0));
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  REQUIRE_FALSE(app.document().modified());
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\nthree\n"));
+  REQUIRE(app.document().modified());
+
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  // The old snapshot pair is gone; the new pair is the only one, in the
+  // reused split, and shows the current bytes rather than the stale "two".
+  CHECK(app.editor_pane_count() == 2);
+  REQUIRE(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "b/a.txt (worktree)");
+  CHECK(otter::test::text_of(app.document()) == "one\nthree\n");
+  CHECK(otter::test::text_of(app.document()).find("two") == std::string::npos);
+}
+
+TEST_CASE("git diff EXT19: saving the buffer returns to the disk diff") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_saved");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one\ndisk\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\ntwo\n"));
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  REQUIRE(app.switch_tab(0));
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+  REQUIRE_FALSE(app.document().modified());
+
+  // The clean buffer no longer qualifies: the saved disk bytes are the new
+  // side (the earlier snapshot pair is retired).
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  REQUIRE(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "b/a.txt (worktree)");
+  CHECK(otter::test::text_of(app.document()) == "one\ntwo\n");
+}
+
+TEST_CASE("git diff EXT19: a second open supersedes an in-flight build") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_inflight");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one\ndisk\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\ntwo\n"));
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  // Queue the first buffer build and edit again before it settles: the
+  // second request retires the in-flight build rather than racing it.
+  otter::test::run_command(app, "git_panel_open");
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\nfour\n"));
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  REQUIRE(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(otter::test::text_of(app.document()) == "one\nfour\n");
+  CHECK(otter::test::text_of(app.document()).find("two") == std::string::npos);
+}
+
+TEST_CASE("git diff EXT19: a temp-file failure falls back to the disk diff") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_fallback");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one\ndisk\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\ntwo\n"));
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  // Point the cache dir at a regular file: the snapshot temp cannot be
+  // created, so the buffer form declines and the disk diff answers.
+  const std::string cache_dir =
+      otter::test::fresh_temp_dir("otter_ext19_cache");
+  std::error_code ec;
+  std::filesystem::create_directories(cache_dir, ec);
+  REQUIRE_FALSE(ec);
+  const std::string blocker = cache_dir + "/blocker";
+  {
+    std::ofstream out(blocker, std::ios::binary);
+    out << "x";
+    REQUIRE(out.good());
+  }
+  {
+    const Scoped_env_var cache("OTTER_CACHE_DIR", blocker.c_str());
+    otter::test::run_command(app, "git_panel_open");
+    pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  }
+
+  REQUIRE(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "b/a.txt (worktree)");
+  CHECK(otter::test::text_of(app.document()) == "one\ndisk\n");
+  CHECK(otter::test::text_of(app.document()).find("two") == std::string::npos);
+}
+
+TEST_CASE("git diff EXT19: an async index-temp failure falls back to the disk "
+          "diff") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_async_fallback");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one\ndisk\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("one\ntwo\n"));
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  const std::string writable =
+      otter::test::fresh_temp_dir("otter_ext19_async_cache");
+  std::error_code ec;
+  std::filesystem::create_directories(writable, ec);
+  REQUIRE_FALSE(ec);
+  const std::string blocker_dir =
+      otter::test::fresh_temp_dir("otter_ext19_async_block");
+  std::filesystem::create_directories(blocker_dir, ec);
+  REQUIRE_FALSE(ec);
+  const std::string blocker = blocker_dir + "/blocker";
+  {
+    std::ofstream out(blocker, std::ios::binary);
+    out << "x";
+    REQUIRE(out.good());
+  }
+
+  {
+    // The snapshot temp succeeds under the writable cache dir; the queued
+    // blob then settles while the cache dir points at a file, so writing the
+    // INDEX temp fails inside service_diff_jobs and the async fallback runs.
+    const Scoped_env_var cache("OTTER_CACHE_DIR", writable.c_str());
+    otter::test::run_command(app, "git_panel_open");
+    const Scoped_env_var blocked("OTTER_CACHE_DIR", blocker.c_str());
+    pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  }
+
+  REQUIRE(app.active_tab_index() == 1);
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(otter::test::text_of(app.document()) == "one\ndisk\n");
+  CHECK(otter::test::text_of(app.document()).find("two") == std::string::npos);
+}
+
+TEST_CASE("git diff EXT19: an oversized dirty buffer keeps the disk diff") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_huge");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one\ndisk\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "a.txt").string()));
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input(
+      std::string(8 * 1024 * 1024 + 1, 'x')));
+  REQUIRE(app.document().modified());
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  // The snapshot would exceed the diff-side cap: the disk diff answers.
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  REQUIRE(app.active_tab_index() == 1);
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(otter::test::text_of(app.document()) == "one\ndisk\n");
+}
+
+TEST_CASE("git diff EXT19: a clean buffer keeps the disk diff") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_clean");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "a.txt").string())); // clean buffer
+  REQUIRE_FALSE(app.document().modified());
+
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+
+  CHECK(app.tab_display_name(app.active_tab_index()) == "a/a.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "one\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "b/a.txt (worktree)");
+  CHECK(otter::test::text_of(app.document()) == "one changed\n");
+}
+
+TEST_CASE("git diff EXT19: a staged row keeps index vs HEAD with a dirty "
+          "buffer") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_diff_buffer_staged");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "staged.txt", "s\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "staged.txt", "s staged\n");
+  REQUIRE(otter::git::run(repo.root, {"add", "staged.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] { return cache_bound_to(app, repo.root); });
+  REQUIRE(app.load_file((repo.root / "staged.txt").string()));
+  otter::test::run_command(app, "select_all");
+  REQUIRE(app.editor().on_text_input("s buffer\n"));
+  REQUIRE(app.document().modified());
+
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  REQUIRE(view->rows()[view->selected()].path == "staged.txt");
+
+  // The staged row is index_vs_head: the dirty buffer does not change it.
+  otter::test::run_command(app, "git_panel_open");
+  pump_service_until(app, [&] { return app.diff_pair_count() == 1; });
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "a/staged.txt (HEAD)");
+  CHECK(otter::test::text_of(app.document()) == "s\n");
+  otter::test::run_command(app, "window_next");
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        "b/staged.txt (index)");
+  CHECK(otter::test::text_of(app.document()) == "s staged\n");
+}
+
 TEST_CASE("git menu: refusals leave the panel untouched") {
   REQUIRE(g_dummy_env);
   Diff_repo repo("otter_app_git_menu_refusals");

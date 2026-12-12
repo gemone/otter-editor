@@ -1044,6 +1044,88 @@ Stage_request Client::request_stage_blob(std::filesystem::path repo_root,
   return Stage_request{id, std::move(slot)};
 }
 
+Blob_request Client::request_index_blob(std::filesystem::path repo_root,
+                                        std::string path) {
+  if (impl_->shutting_down)
+    return {};
+
+  auto slot = std::make_shared<Blob_slot>();
+  const auto settle_failed = [&slot](std::string error) {
+    std::lock_guard lock(slot->mutex);
+    slot->failed = true;
+    slot->error = std::move(error);
+    slot->done = true;
+    return Blob_request{0, std::move(slot)};
+  };
+  // The index spec is a repository-relative path: an absolute or control-byte
+  // path (and a NUL, which argv cannot carry) never reaches git.
+  if (path.empty())
+    return settle_failed("invalid path");
+  if (path.front() == '/')
+    return settle_failed("invalid path");
+  // A Windows drive-absolute spelling is not a repository-relative path
+  // (POSIX keeps ':' legal in names, so only the drive pattern is refused).
+  if (path.size() >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') ||
+                           (path[0] >= 'a' && path[0] <= 'z')) &&
+      path[1] == ':' && (path[2] == '/' || path[2] == '\\'))
+    return settle_failed("invalid path");
+  // `:<path>` treats a leading ':' or a leading "<digit>:" as git revision
+  // syntax (stage selection), not as part of the filename.
+  if (path.front() == ':')
+    return settle_failed("invalid path");
+  if (path.size() >= 2 && path[0] >= '0' && path[0] <= '9' && path[1] == ':')
+    return settle_failed("invalid path");
+  for (const unsigned char c : path)
+    if (c < 0x20 || c == 0x7f)
+      return settle_failed("invalid path");
+
+  const std::string spec = ":" + std::move(path);
+  const std::uint64_t id = impl_->executor.submit_task(
+      Lane::local, [slot, root = std::move(repo_root),
+                    spec = std::move(spec)](std::stop_token stop) {
+        {
+          std::lock_guard lock(slot->mutex);
+          if (slot->cancelled) {
+            slot->done = true;
+            return;
+          }
+        }
+
+        const Command_result result =
+            run(root, {"show", spec}, k_local_timeout, stop);
+        const bool cancelled = stop.stop_requested() || result.cancelled;
+        bool no_repo = false;
+        bool failed = false;
+        std::string error;
+        std::string out;
+        if (!cancelled) {
+          if (result.output_truncated) {
+            // A cut blob is unusable; the caller falls back to the disk diff.
+            failed = true;
+            error = "git show output truncated";
+          } else if (result.exit_code == 128 && is_not_a_repository(result)) {
+            no_repo = true;
+          } else if (!result.ok()) {
+            failed = true;
+            error = result.err.empty() ? "git show failed" : result.err;
+          } else {
+            out = std::move(result.out); // may be empty (an empty blob)
+          }
+        }
+
+        std::lock_guard lock(slot->mutex);
+        slot->cancelled = cancelled;
+        slot->no_repo = no_repo;
+        slot->failed = failed;
+        slot->error = std::move(error);
+        slot->out = std::move(out);
+        slot->err = result.err;
+        slot->exit_code = result.exit_code;
+        slot->done = true;
+      });
+  return Blob_request{id, std::move(slot)};
+}
+
 Log_request Client::request_log(std::filesystem::path repo_root,
                                 std::size_t offset, std::size_t limit) {
   if (impl_->shutting_down)

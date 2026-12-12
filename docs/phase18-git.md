@@ -605,6 +605,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT12 | `commit.template` 的提示初始文本访问器 `App::prompt_text()`，用例 `git commit: the configured template seeds the message prompt` 钉住种子与取消后暂存不变。 |
 | EXT13 | 评审修复：staged rename 的 Unstage/Discard 同时处理 `orig_path`（卡片动作内用 `otter.file.exists` 复检重建的旧路径，拒绝覆盖；C 行只 reset 目标；RD 不声称留盘）；stash pop/apply 统一 `has_conflict`，apply 补冲突分支与新 op `stash_apply`，普通失败也 refresh。 |
 | EXT14 | 评审修复：`worktree_add` 支持 existing/new/detached 三模式（`rev-parse` 探测 + "a branch named" 竞态单次回退）；`worktree_remove` 支持 force，dirty/unpushed 首拒后弹二次确认卡，locked/prunable 不弹。 |
+| EXT15 | 本地分支动作：Branches 右键菜单追加 Create branch… / Rename branch… / Delete branch（八行），`<leader>g b` 直达创建。三个 typed 绑定 `branch_create(name, cb)`（`git checkout -b`，创建并检出）、`branch_delete(name, force?, cb)`（`git branch -d`，force 为 `-D`）、`branch_rename(from, to, cb)`（`git branch -m -- from to`）。删除先弹单卡；失败文本含 "not fully merged" 时再弹「Delete branch <name> anyway?」卡，「Delete anyway」动作复检只读后以 force=true 重试一次，其它失败（当前分支 "checked out at" / "used by worktree"、被其它 worktree 使用等）只留原错误。成功发 `on_git_operation`，`op` 为 `branch_create` / `branch_delete` / `branch_rename`，`target` 为分支名（rename 取新名）。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -624,7 +625,16 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `reset(oid, mode, cb)`、`save_all_dirty(cb)`，以及 EXT1 的 `tag_create(name,
   cb)`、`tag_delete(name, cb)`、`remote_add(name, url, cb)`、
   `remote_remove(name, cb)`（名字/URL 由内核校验：空、以 `-` 开头或含控制字符
-  的值不 spawn git，回调收到 failed 结果）。EXT3 的 `worktree_add(path,
+  的值不 spawn git，回调收到 failed 结果）。EXT15 的 `branch_create(name, cb)`
+  跑 `git checkout -b`，**创建并检出**新分支；`branch_delete(name, force?, cb)`
+  跑 `git branch -d -- name`，`force` 是显式布尔、`nil` 等同 false，为 true 时
+  改用 `-D`；`branch_rename(from, to, cb)` 跑 `git branch -m -- from to`，对
+  当前分支同样有效。三个名字都由内核校验（空、以 `-` 开头或含控制字符的值不
+  spawn git）。删除一个还有未合并提交的分支时 git 拒绝，错误文本含 "not fully
+  merged"，内建插件弹第二张卡「Delete branch <name> anyway?」，「Delete anyway」
+  动作复检只读后以 force=true 重试一次；当前分支（git 报 "checked out at" 或 "used by
+  worktree"）或已被其它 worktree 使用的分支只保留单卡原错误。
+  `on_git_operation` 的 `target` 对 rename 取新名。EXT3 的 `worktree_add(path,
   branch?, mode?, cb)` 把相对 path 解析到仓库根的父目录（仓库内路径被内核
   pre-flight 拒绝）：`mode` 为 `"new"`（在 HEAD 新建 branch）、`"existing"`
   （检出已有 branch）或 `"detached"`（忽略 branch）；省略时空/nil branch 建
@@ -732,7 +742,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `stash_pop`/`stash_apply`/`stash_drop`/`worktree_add`/`worktree_prune`/
   `worktree_remove`/`worktree_lock`/`worktree_unlock`/`worktree_move`/
   `worktree_repair`/`undo`/`redo`/
-  `tag_create`/`tag_delete`/`remote_add`/`remote_remove`；
+  `tag_create`/`tag_delete`/`remote_add`/`remote_remove`/
+  `branch_create`/`branch_delete`/`branch_rename`；
   冲突钩子的 `op` 为 `merge`/`rebase`/`revert`/`cherry_pick`/`stash_pop`/
   `stash_apply`，`out` 是点名冲突的命令输出。
   revert 的成功 `on_git_operation` 与冲突 `on_git_conflict` 的 `target` 统一为
@@ -867,8 +878,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - `diff.colors` 调色板配置。
 - `timeouts{}` 配置（超时为内核常量）。
 - 动态面板键的三表 Lua 绑定（面板键仍走内核 `bind_default_keys` + `<leader>g`）。
-- K7：Fetch / Pull / Push（网络 lane 只服务自定义 shell 命令），以及分支的
-  切换 / 创建 / 删除 / 重命名动作。
+- K7：Fetch / Pull / Push（网络 lane 只服务自定义 shell 命令）。本地分支的
+  切换走既有的 smart checkout；创建 / 删除 / 重命名已在 EXT15 落地。
 - L5：worktree 操作入 undo 栈（`add` 的逆是 `remove`）；栈目前只记
   commit / checkout / merge / rebase / revert / cherry-pick。
 - K5：未保存 buffer 的 no-index diff（内核 `request_diff_no_index` 已备，缺

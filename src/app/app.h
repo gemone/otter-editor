@@ -572,6 +572,14 @@ public:
   bool git_tag_delete(std::uint64_t job_id, std::string name);
   bool git_remote_add(std::uint64_t job_id, std::string name, std::string url);
   bool git_remote_remove(std::uint64_t job_id, std::string name);
+  // The local branch writes behind the otter.git.branch_* bindings. Create
+  // checks the new branch out (`git checkout -b`); delete is `git branch -d`
+  // (or -D when force); rename is `git branch -m`. The kernel validates every
+  // name before any process starts.
+  bool git_branch_create(std::uint64_t job_id, std::string name);
+  bool git_branch_delete(std::uint64_t job_id, std::string name, bool force);
+  bool git_branch_rename(std::uint64_t job_id, std::string from,
+                         std::string to);
   // Stores one typed request beside the raw jobs. A synchronously rejected
   // write (a failed slot with id 0) is still stored so its error reaches the
   // Lua callback; a null slot (shutting down) returns false.

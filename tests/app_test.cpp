@@ -12405,6 +12405,64 @@ TEST_CASE("git panel: an install refreshes the visible Branches tab") {
   });
 }
 
+TEST_CASE("git panel: renamed and created branches refresh the visible "
+          "Branches tab") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_branch_writes");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  REQUIRE(otter::git::run(repo.root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) &&
+           app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, "Branches");
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  REQUIRE(app.git_branch_rename(9003, "feature", "renamed"));
+  pump_service_until(app, [&] {
+    const auto listed = otter::git::run(repo.root, {"branch", "--list"},
+                                        otter::git::k_status_timeout);
+    return listed.ok() && listed.out.find("renamed") != std::string::npos &&
+           listed.out.find("feature") == std::string::npos;
+  });
+
+  // Create also checks the new branch out.
+  REQUIRE(app.git_branch_create(9004, "created"));
+  pump_service_until(app, [&] {
+    const auto head = otter::git::run(repo.root,
+                                      {"rev-parse", "--abbrev-ref", "HEAD"},
+                                      otter::git::k_status_timeout);
+    return head.ok() && head.out.rfind("created", 0) == 0;
+  });
+
+  REQUIRE(app.git_branch_delete(9005, "renamed", false));
+  pump_service_until(app, [&] {
+    const auto listed = otter::git::run(repo.root, {"branch", "--list"},
+                                        otter::git::k_status_timeout);
+    return listed.ok() && listed.out.find("renamed") == std::string::npos;
+  });
+
+  pump_service_until(app, [&] { return !app.git_cache()->in_flight(); });
+  app.git_cache()->mark_dirty();
+  REQUIRE(app.git_refresh_status());
+  pump_service_until(app, [&] {
+    return view->rows().size() == 2 && view->rows()[0].name == "created" &&
+           view->rows()[1].name == "main";
+  });
+  CHECK(view->rows()[0].text == "* created");
+  CHECK(view->rows()[1].text == "  main");
+}
+
 TEST_CASE("git panel: a workspace switch drops and reloads the tab data") {
   REQUIRE(g_dummy_env);
   const auto repo_a = make_git_repo("otter_app_git_panel_tabs_a");
@@ -13721,8 +13779,9 @@ TEST_CASE("git menu: every tab builds its own card") {
   app.pump_frame_for_test();
   REQUIRE(app.popup_count() == 0);
 
-  // Branches: Checkout, Merge, Rebase onto…, Abort merge and Abort rebase
-  // rows titled by the branch name.
+  // Branches: Checkout, Merge, Rebase onto…, Abort merge, Abort rebase,
+  // Create branch…, Rename branch… and Delete branch, titled by the branch
+  // name.
   git_panel_go_to(app, "Branches");
   pump_service_until(app, [&] { return view->rows().size() == 2; });
   REQUIRE(view->active_tab_name() == "branches");
@@ -13730,7 +13789,7 @@ TEST_CASE("git menu: every tab builds its own card") {
   REQUIRE_FALSE(branch.empty());
   right_press_git_row(app, *view, 0);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 5);
+  CHECK(app.popup_action_count() == 8);
   CHECK(app.popup_front_title() == branch);
   // The menu's Rebase onto… row reaches the plugin command and its card.
   app.popup_run_action(2);

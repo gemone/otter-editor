@@ -6,7 +6,7 @@
 -- type surface.
 --
 -- The declaration lines are GENERATED from the runtime api manifest
--- (255 rows at this revision: 240 dotted declarations + 15 doc: rows) by
+-- (258 rows at this revision: 243 dotted declarations + 15 doc: rows) by
 -- tools/gen_lua_types.cpp, which canonicalizes through
 -- src/script/lua_types_gen; `xmake gen-lua-types` rewrites this file in
 -- place. Everything else — this header, the namespace tables, the
@@ -1052,6 +1052,40 @@ function otter.git.remote_add(name, url, cb) end
 ---@return integer
 function otter.git.remote_remove(name, cb) end
 
+---Create the branch `name` and check it out (`git checkout -b name`). cb
+---receives the same result table as run_async; returns the job id or 0 (a
+---non-string name, no session/repository). An empty name, a leading '-' or a
+---control byte is refused by the kernel: the callback still runs, with a
+---failed result and no process started.
+---@param name string
+---@param cb function
+---@return integer
+function otter.git.branch_create(name, cb) end
+
+---Delete the local branch `name` (`git branch -d -- name`, or `-D` when
+---`force`). cb receives the same result table as run_async; returns the job id
+---or 0. A branch with commits not merged into HEAD is refused without `force`
+---(the built-in plugin then offers a second confirmation card); a
+---checked-out branch or one used by another worktree is refused by git.
+---`force` is an explicit boolean, `nil` meaning false.
+---@overload fun(name:string, cb:function):integer
+---@param name string
+---@param force boolean?
+---@param cb function
+---@return integer
+function otter.git.branch_delete(name, force, cb) end
+
+---Rename the local branch `from` to `to` (`git branch -m -- from to`); works
+---on the current branch too. cb receives the same result table as run_async;
+---returns the job id or 0. The kernel validates both names, and git refuses an
+---existing target name or a branch used by another worktree. The
+---`on_git_operation` target is the NEW name.
+---@param from string
+---@param to string
+---@param cb function
+---@return integer
+function otter.git.branch_rename(from, to, cb) end
+
 ---Non-mutating smart-checkout/merge probe (G-L3). `op` is "checkout" or
 ---"merge". The callback's result code is 0 (clean), 1 (would_overwrite;
 ---`out` is a NUL-separated list of overlapping paths) or 2
@@ -1284,6 +1318,7 @@ otter.git.panel = {}
 -- "stash_pop"|"stash_apply"|"stash_drop"|"worktree_add"|"worktree_prune"|
 -- "worktree_remove"|"worktree_lock"|"worktree_unlock"|"worktree_move"|
 -- "worktree_repair"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
+-- "branch_create"|"branch_delete"|"branch_rename"|
 -- "undo"|"redo", target = string} ("" when the operation has no single
 -- target). on_git_conflict fires when a smart merge, a rebase, a
 -- single-commit revert, a cherry-pick, a stash pop or a stash apply leaves

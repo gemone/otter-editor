@@ -12,7 +12,8 @@
 -- to bind. The actions join the global <leader>g group instead. The L1 rows
 -- stay as they were (s = summary, f = file list); the actions take different
 -- letters: a add (stage), r reset (unstage), x discard, X custom commands
--- (G-L4), A stage all, R unstage all, c commit, t toggle the panel.
+-- (G-L4), A stage all, R unstage all, c commit, t toggle the panel, b create
+-- a branch.
 --
 -- The declaration must stay the first statement: the loader's probe executes
 -- the file in a throwaway environment and aborts on this call, so the body
@@ -2264,6 +2265,123 @@ otter.command.register("git_remote_remove", {
   end,
 })
 
+-- -- G18-EXT15: local branch actions --------------------------------------
+
+otter.command.register("git_branch_create", {
+  description = "Git: create and check out a branch",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    otter.prompt.ask("New branch name", function(name)
+      if name == "" then
+        post("warn", "Branch name is required")
+        return
+      end
+      run_typed(function(cb) return otter.git.branch_create(name, cb) end,
+                "git branch create failed", "Branch created", "branch_create",
+                name)
+    end)
+  end,
+})
+
+otter.command.register("git_branch_rename", {
+  description = "Git: rename the selected branch",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = branch_selection()
+    if row == nil then return end
+    local previous = row.name
+    otter.prompt.ask("Rename branch " .. previous .. " to", function(name)
+      if name == "" then
+        post("warn", "A new branch name is required")
+        return
+      end
+      if name == previous then
+        post("warn", "The branch already has that name")
+        return
+      end
+      run_typed(
+        function(cb) return otter.git.branch_rename(previous, name, cb) end,
+        "git branch rename failed", "Branch renamed", "branch_rename", name)
+    end, { initial = previous })
+  end,
+})
+
+otter.command.register("git_branch_delete", {
+  description = "Git: delete the selected branch",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = branch_selection()
+    if row == nil then return end
+    local name = row.name
+    local remove, confirm_force
+    remove = function(force)
+      local id = otter.git.branch_delete(name, force, function(result)
+        if result.cancelled then
+          return
+        end
+        if result.code == 0 then
+          otter.git.refresh_status()
+          emit_operation("branch_delete", name)
+          post("info", "Branch deleted")
+          return
+        end
+        -- An unmerged branch is the ONLY refusal that asks for a second card;
+        -- a checked-out branch, a name used by another worktree or a missing
+        -- branch keeps the single-card failure.
+        if not force and text_contains(result, "not fully merged") then
+          confirm_force()
+          return
+        end
+        post("error", failure_text(result, "git branch delete failed"))
+      end)
+      if id == 0 then
+        post("warn", "Git is unavailable")
+      end
+    end
+    confirm_force = function()
+      otter.message.post("warn", "Delete branch " .. name .. " anyway?", {
+        source = "git",
+        detail = "The branch has commits not merged into HEAD; they will be "
+                 .. "lost.",
+        actions = {
+          {
+            label = "Delete anyway",
+            run = function()
+              -- The read-only latch is taken once at startup, but the card may
+              -- sit while the mode never changes; keep the guard's contract.
+              if otter.git.read_only() then
+                post("warn", "Read-only instance")
+                return
+              end
+              remove(true)
+            end,
+          },
+          { label = "Cancel", run = function() end },
+        },
+      })
+    end
+    otter.message.post("warn", "Delete branch " .. name .. "?", {
+      source = "git",
+      actions = {
+        {
+          label = "Delete",
+          run = function()
+            if otter.git.read_only() then
+              post("warn", "Read-only instance")
+              return
+            end
+            remove(false)
+          end,
+        },
+        { label = "Cancel", run = function() end },
+      },
+    })
+  end,
+})
+
 -- -- G-L5: undo / redo commands ------------------------------------------
 
 -- Read live on every undo/redo: config.undo.mode = "hard" (or, while the
@@ -2734,6 +2852,9 @@ if menu ~= nil then
       { label = "Rebase onto…", command = "git_rebase_branch" },
       { label = "Abort merge",  command = "git_merge_abort" },
       { label = "Abort rebase", command = "git_rebase_abort" },
+      { label = "Create branch…", command = "git_branch_create" },
+      { label = "Rename branch…", command = "git_branch_rename" },
+      { label = "Delete branch",  command = "git_branch_delete" },
     }
   end
   if menu.tags == nil then
@@ -2797,6 +2918,7 @@ otter.keymap.bind({
     -- pointer, so an empty page needs its own entry into the write actions.
     T = "git_tag_create",
     N = "git_remote_add",
+    b = "git_branch_create",
     -- The Worktrees page's write actions, reachable on an empty page.
     W = "git_worktree_add",
     M = "git_worktree_move",

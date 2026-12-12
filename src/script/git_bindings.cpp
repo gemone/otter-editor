@@ -1009,6 +1009,101 @@ void Git_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "git.remote_remove", "name:string, cb:function",
                    "integer");
 
+  // otter.git.branch_create(name, cb): `git checkout -b <name>`, i.e. create
+  // and check out. The kernel validates the name before any process starts.
+  git.set_function(
+      "branch_create",
+      [app, &engine](sol::object name_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return typed_git_job<std::string>(
+            engine, app, "otter.git.branch_create", name_obj, std::move(cb),
+            &git_name_arg, [](app::App &a, std::uint64_t id,
+                              const std::string &name) {
+              return a.git_branch_create(id, name);
+            });
+      });
+  record_api_entry(manifest, "git.branch_create", "name:string, cb:function",
+                   "integer");
+
+  // otter.git.branch_delete(name, force?, cb): `git branch -d -- <name>`, or
+  // `-D` when force. `(name, cb)` is the compatibility spelling; force is an
+  // explicit boolean or nil (false).
+  git.set_function(
+      "branch_delete",
+      [app, &engine](sol::object name_obj,
+                     sol::variadic_args va) -> std::uint64_t {
+        return guarded("otter.git.branch_delete", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning(
+                               "otter.git.branch_delete: no editor session");
+                           return 0;
+                         }
+                         sol::protected_function cb;
+                         bool force = false;
+                         if (va.size() < 1 || va.size() > 2 ||
+                             va[va.size() - 1].get_type() !=
+                                 sol::type::function) {
+                           log_.warning("otter.git.branch_delete: expected "
+                                        "name, force?, cb");
+                           return 0;
+                         }
+                         if (va.size() == 2) {
+                           if (va[0].get_type() == sol::type::boolean) {
+                             force = va[0].as<bool>();
+                           } else if (va[0].get_type() != sol::type::nil) {
+                             log_.warning("otter.git.branch_delete: force "
+                                          "must be a boolean or nil");
+                             return 0;
+                           }
+                         }
+                         const auto name =
+                             read_string("otter.git.branch_delete", name_obj);
+                         if (!name)
+                           return 0;
+                         cb = va[va.size() - 1].as<sol::protected_function>();
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, name = *name, force](std::uint64_t id) {
+                               return app->git_branch_delete(id, name, force);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.branch_delete",
+                   "name:string, force:boolean?, cb:function", "integer");
+
+  // otter.git.branch_rename(from, to, cb): `git branch -m -- <from> <to>`.
+  // Both names are validated by the kernel; the target should be the NEW
+  // name.
+  git.set_function(
+      "branch_rename",
+      [app, &engine](sol::object from_obj, sol::object to_obj,
+                     sol::protected_function cb) -> std::uint64_t {
+        return guarded("otter.git.branch_rename", std::uint64_t{0},
+                       [&]() -> std::uint64_t {
+                         if (app == nullptr) {
+                           log_.warning(
+                               "otter.git.branch_rename: no editor session");
+                           return 0;
+                         }
+                         const auto from =
+                             read_string("otter.git.branch_rename", from_obj);
+                         if (!from)
+                           return 0;
+                         const auto to =
+                             read_string("otter.git.branch_rename", to_obj);
+                         if (!to)
+                           return 0;
+                         return start_git_job(
+                             engine, *app, std::move(cb),
+                             [app, from = *from, to = *to](std::uint64_t id) {
+                               return app->git_branch_rename(id, from, to);
+                             });
+                       });
+      });
+  record_api_entry(manifest, "git.branch_rename",
+                   "from:string, to:string, cb:function", "integer");
+
   // otter.git.would_overwrite(target, op, cb): the non-mutating G-L3 probe.
   // op is "checkout" or "merge"; the callback's code is 0 (clean), 1
   // (would_overwrite; out is a NUL-separated path list) or 2

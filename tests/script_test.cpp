@@ -5276,6 +5276,160 @@ TEST_CASE("git bindings: typed tag and remote writes go through the kernel") {
   CHECK(remotes_bad.out.empty());
 }
 
+TEST_CASE("git bindings: branch writes parse force spellings and validate "
+          "names") {
+  const auto root = make_git_repo("otter_ext15_branch_bindings");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"branch", "feature2"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "unmerged"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "u.txt", "u\n");
+  commit_all(root, "unmerged work");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+  // The suite-wide helper sits in a later anonymous namespace; this test
+  // needs only the trimmed stdout.
+  const auto git_text = [&](const std::filesystem::path &repo,
+                            std::vector<std::string> args) -> std::string {
+    const auto result =
+        otter::git::run(repo, std::move(args), otter::git::k_status_timeout);
+    REQUIRE(result.ok());
+    std::string text = result.out;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+      text.pop_back();
+    return text;
+  };
+
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", "1");
+  const otter::test::Scoped_env_var no_session("OTTER_NO_SESSION", "1");
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  otter::app::App app;
+  REQUIRE(app.script() != nullptr);
+  pump_service_until(app,
+                     [&] { return app.git_cache()->root().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  // `(name, cb)` and `(name, nil, cb)` both dispatch an unforced `-d`.
+  view.safe_script(R"lua(
+    TWO_ID = otter.git.branch_delete("feature", function(r) TWO = r end)
+    NIL_ID = otter.git.branch_delete("feature2", nil, function(r) NIL = r end)
+  )lua");
+  CHECK(lua_integer(view, "TWO_ID") > 0);
+  CHECK(lua_integer(view, "NIL_ID") > 0);
+  pump_service_until(app,
+                     [&] { return lua_type(view, "TWO") == sol::type::table; });
+  pump_service_until(app,
+                     [&] { return lua_type(view, "NIL") == sol::type::table; });
+  CHECK(view["TWO"]["code"].get<int>() == 0);
+  CHECK(view["NIL"]["code"].get<int>() == 0);
+  CHECK(git_text(root, {"branch", "--list", "feature"}).empty());
+  CHECK(git_text(root, {"branch", "--list", "feature2"}).empty());
+
+  // A non-boolean, non-nil force is misuse: zero and no callback.
+  view.safe_script(R"lua(
+    BAD_FORCE_ID = otter.git.branch_delete("unmerged", 7,
+                                           function(r) BAD_FORCE_RAN = true end)
+  )lua");
+  CHECK(lua_integer(view, "BAD_FORCE_ID") == 0);
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK(lua_type(view, "BAD_FORCE_RAN") == sol::type::nil);
+  CHECK(git_text(root, {"branch", "--list", "unmerged"}) == "  unmerged");
+
+  // false refuses the unmerged branch with -d; true retries with -D.
+  view.safe_script(R"lua(
+    SOFT_ID = otter.git.branch_delete("unmerged", false, function(r) SOFT = r end)
+  )lua");
+  pump_service_until(app,
+                     [&] { return lua_type(view, "SOFT") == sol::type::table; });
+  CHECK(view["SOFT"]["code"].get<int>() != 0);
+  CHECK(view["SOFT"]["err"].get<std::string>().find("not fully merged") !=
+        std::string::npos);
+  CHECK(git_text(root, {"branch", "--list", "unmerged"}) == "  unmerged");
+  view.safe_script(R"lua(
+    FORCED_ID = otter.git.branch_delete("unmerged", true, function(r) FORCED = r end)
+  )lua");
+  pump_service_until(
+      app, [&] { return lua_type(view, "FORCED") == sol::type::table; });
+  CHECK(view["FORCED"]["code"].get<int>() == 0);
+  CHECK(git_text(root, {"branch", "--list", "unmerged"}).empty());
+
+  // Create checks the branch out and rename moves it; invalid names still
+  // reach the callback with the kernel's message.
+  view.safe_script(R"lua(
+    CREATE_ID = otter.git.branch_create("topic", function(r) CREATE = r end)
+  )lua");
+  pump_service_until(
+      app, [&] { return lua_type(view, "CREATE") == sol::type::table; });
+  CHECK(view["CREATE"]["code"].get<int>() == 0);
+  CHECK(git_text(root, {"rev-parse", "--abbrev-ref", "HEAD"}) == "topic");
+  view.safe_script(R"lua(
+    RENAME_ID = otter.git.branch_rename("topic", "topic2",
+                                        function(r) RENAME = r end)
+  )lua");
+  pump_service_until(
+      app, [&] { return lua_type(view, "RENAME") == sol::type::table; });
+  CHECK(view["RENAME"]["code"].get<int>() == 0);
+  CHECK(git_text(root, {"branch", "--list", "topic2"}) == "* topic2");
+  CHECK(git_text(root, {"branch", "--list", "topic"}).empty());
+  view.safe_script(R"lua(
+    BAD_CREATE_ID = otter.git.branch_create("-x", function(r) BAD_CREATE = r end)
+    BAD_RENAME_ID = otter.git.branch_rename("-x", "y",
+                                            function(r) BAD_RENAME = r end)
+  )lua");
+  pump_service_until(
+      app, [&] { return lua_type(view, "BAD_CREATE") == sol::type::table; });
+  pump_service_until(
+      app, [&] { return lua_type(view, "BAD_RENAME") == sol::type::table; });
+  CHECK(view["BAD_CREATE"]["code"].get<int>() != 0);
+  CHECK(view["BAD_CREATE"]["err"].get<std::string>() == "invalid branch name");
+  CHECK(view["BAD_RENAME"]["code"].get<int>() != 0);
+  CHECK(view["BAD_RENAME"]["err"].get<std::string>() == "invalid branch name");
+
+  // A non-string name is misuse at the seam: zero and no callback.
+  view.safe_script(R"lua(
+    NON_STRING_ID = otter.git.branch_delete(7,
+                                            function(r) NON_STRING_RAN = true end)
+  )lua");
+  CHECK(lua_integer(view, "NON_STRING_ID") == 0);
+  for (int i = 0; i < 20; ++i)
+    app.service_frame_for_test();
+  CHECK(lua_type(view, "NON_STRING_RAN") == sol::type::nil);
+
+  // With no repository bound all three return zero and drop the callback.
+  {
+    const std::string bare =
+        otter::test::fresh_temp_dir("otter_ext15_branch_unbound");
+    const otter::test::Scoped_env_var unbound("OTTER_ROOT", bare.c_str());
+    otter::app::App bare_app;
+    REQUIRE(bare_app.script() != nullptr);
+    sol::state_view bare_view(bare_app.script()->lua_state()->raw());
+    bare_view.safe_script(R"lua(
+      U_CREATE = otter.git.branch_create("x", function() U_RAN = true end)
+      U_DELETE = otter.git.branch_delete("x", function() U_RAN = true end)
+      U_RENAME = otter.git.branch_rename("x", "y", function() U_RAN = true end)
+    )lua");
+    CHECK(lua_integer(bare_view, "U_CREATE") == 0);
+    CHECK(lua_integer(bare_view, "U_DELETE") == 0);
+    CHECK(lua_integer(bare_view, "U_RENAME") == 0);
+    for (int i = 0; i < 20; ++i)
+      bare_app.service_frame_for_test();
+    CHECK(lua_type(bare_view, "U_RAN") == sol::type::nil);
+  }
+}
+
 TEST_CASE("git seam: malformed requests return zero and drop the callback") {
   const auto root = make_git_repo("otter_script_git_bad");
   force_branch_main(root);
@@ -6894,7 +7048,18 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
   CHECK(names("branches") ==
         std::vector<std::string>{"git_checkout_branch", "git_merge_branch",
                                  "git_rebase_branch", "git_merge_abort",
-                                 "git_rebase_abort"});
+                                 "git_rebase_abort", "git_branch_create",
+                                 "git_branch_rename", "git_branch_delete"});
+  {
+    std::vector<std::string> labels;
+    for (const otter::script::Git_menu_action &row :
+         app.script()->build_git_menu("branches", 9).rows)
+      labels.push_back(row.label);
+    CHECK(labels == std::vector<std::string>{
+                        "Checkout", "Merge", "Rebase onto…", "Abort merge",
+                        "Abort rebase", "Create branch…", "Rename branch…",
+                        "Delete branch"});
+  }
   CHECK(names("tags") ==
         std::vector<std::string>{"git_tag_create", "git_tag_delete"});
   CHECK(names("remotes") ==
@@ -7916,6 +8081,178 @@ TEST_CASE("git actions: tag and remote commands write and emit the hook") {
   CHECK(view["OP"].get<std::string>().empty());
 }
 
+TEST_CASE("git actions: branch create, rename and delete commands write and emit "
+          "the hook") {
+  const auto root = make_git_repo("otter_ext15_branch_commands");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  REQUIRE(otter::git::run(root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "-b", "unmerged"},
+                          otter::git::k_local_timeout)
+              .ok());
+  git_write(root / "u.txt", "unmerged\n");
+  commit_all(root, "unmerged work");
+  REQUIRE(otter::git::run(root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+    ANSWERS, ANSWER_INDEX = {}, 0
+    PROMPT_INITIAL = nil
+    otter.prompt.ask = function(_, cb, opts)
+      PROMPT_INITIAL = opts and opts.initial or nil
+      ANSWER_INDEX = ANSWER_INDEX + 1
+      cb(ANSWERS[ANSWER_INDEX] or "")
+    end
+  )lua");
+
+  otter::ui::Git_view *panel = open_branches(fx.app, 3);
+
+  // Rename an unselected local branch: the prompt starts from the current
+  // name and the hook target is the new name.
+  select_branch_row(panel, "topic");
+  view.safe_script("OP = ''; ANSWERS = { 'topic2' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_branch_rename");
+  CHECK(view["PROMPT_INITIAL"].get<std::string>() == "topic");
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "branch_rename"; });
+  CHECK(view["TARGET"].get<std::string>() == "topic2");
+  pump_service_until(fx.app, [&] {
+    for (const otter::ui::Git_view::Row &row : panel->rows())
+      if (row.text == "  topic2")
+        return true;
+    return false;
+  });
+  CHECK(git_text(root, {"branch", "--list", "topic2"}) == "  topic2");
+  CHECK(git_text(root, {"branch", "--list", "topic"}).empty());
+
+  // An empty or unchanged name stops before any write.
+  select_branch_row(panel, "topic2");
+  view.safe_script("OP = ''; ANSWERS = { '' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_branch_rename");
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK(git_text(root, {"branch", "--list", "topic2"}) == "  topic2");
+  view.safe_script("OP = ''; ANSWERS = { 'topic2' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_branch_rename");
+  pump_service_until(
+      fx.app, [&] { return notice_contains(fx.app, "already has that name"); });
+  CHECK(view["OP"].get<std::string>().empty());
+
+  // Delete the merged branch: one confirmation card, then the branch is gone.
+  select_branch_row(panel, "topic2");
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_branch_delete");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  CHECK(fx.app.popup_front_title().find("topic2") != std::string::npos);
+  fx.app.popup_run_action(0);
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "branch_delete"; });
+  CHECK(view["TARGET"].get<std::string>() == "topic2");
+  CHECK(git_text(root, {"branch", "--list", "topic2"}).empty());
+
+  // An unmerged branch is refused with -d; the second card's force retry is
+  // what deletes it.
+  select_branch_row(panel, "unmerged");
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_branch_delete");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    return fx.app.popup_count() == 1 &&
+           fx.app.popup_front_title().find("anyway") != std::string::npos;
+  });
+  CHECK(view["OP"].get<std::string>().empty());
+
+  // The force action rechecks read-only: the card can sit while the mode
+  // changes, so a latched check at startup is not enough.
+  view.safe_script(
+      "REAL_READ_ONLY = otter.git.read_only; READ_ONLY_CALLS = 0; "
+      "otter.git.read_only = function() "
+      "READ_ONLY_CALLS = READ_ONLY_CALLS + 1; return true end");
+  fx.app.popup_run_action(0);
+  for (int i = 0; i < 40; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(lua_integer(view, "READ_ONLY_CALLS") >= 1);
+  CHECK(fx.app.popup_count() == 0);
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK(notice_contains(fx.app, "Read-only instance"));
+  CHECK(git_text(root, {"branch", "--list", "unmerged"}) == "  unmerged");
+  view.safe_script("otter.git.read_only = REAL_READ_ONLY");
+
+  // Reopen the two-card flow and force it for real.
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_branch_delete");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    return fx.app.popup_count() == 1 &&
+           fx.app.popup_front_title().find("anyway") != std::string::npos;
+  });
+  fx.app.popup_run_action(0);
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "branch_delete"; });
+  CHECK(git_text(root, {"branch", "--list", "unmerged"}).empty());
+
+  // The current branch is refused with one card and no second one; the exact
+  // wording ("checked out at" / "used by worktree") depends on the git
+  // version, so the branch name is the stable part.
+  view.safe_script("OP = ''");
+  {
+    bool selected = false;
+    for (std::size_t i = 0; i < panel->rows().size(); ++i) {
+      if (panel->rows()[i].text.rfind("* ", 0) == 0) {
+        REQUIRE(panel->select_row(i));
+        selected = true;
+        break;
+      }
+    }
+    REQUIRE(selected);
+  }
+  // The burst budget is five posts per window; the rapid card and prompt
+  // posts above can swallow git's refusal. Roll the window so it is observed.
+  auto clock_now = otter::app::Notifications::Clock::now();
+  clock_now += std::chrono::seconds(2);
+  fx.app.notifications().tick(clock_now, false);
+  execute_command(fx.app, "git_branch_delete");
+  pump_service_until(fx.app, [&] { return fx.app.popup_count() == 1; });
+  fx.app.popup_run_action(0);
+  pump_service_until(fx.app, [&] {
+    return notice_contains(fx.app, "delete branch 'main'");
+  });
+  CHECK(fx.app.popup_count() == 0);
+  CHECK(view["OP"].get<std::string>().empty());
+
+  // Create asks for a name and checks the new branch out.
+  view.safe_script("OP = ''; ANSWERS = { 'created' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_branch_create");
+  pump_service_until(
+      fx.app, [&] { return view["OP"].get<std::string>() == "branch_create"; });
+  CHECK(view["TARGET"].get<std::string>() == "created");
+  CHECK(git_text(root, {"rev-parse", "--abbrev-ref", "HEAD"}) == "created");
+  CHECK(git_text(root, {"branch", "--list", "created"}) == "* created");
+
+  // An empty name stops before any write.
+  const std::string branches = git_text(root, {"branch", "--list"});
+  view.safe_script("OP = ''; ANSWERS = { '' }; ANSWER_INDEX = 0");
+  execute_command(fx.app, "git_branch_create");
+  for (int i = 0; i < 20; ++i)
+    fx.app.service_frame_for_test();
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK(git_text(root, {"branch", "--list"}) == branches);
+}
+
 TEST_CASE("git actions: a read-only instance refuses the tag and remote writes") {
   const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
   const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
@@ -7964,6 +8301,7 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
 
   const std::string tags_before = git_text(root, {"tag", "--list"});
   const std::string remotes_before = git_text(root, {"remote"});
+  const std::string branches_before = git_text(root, {"branch", "--list"});
   const std::string head_before = git_head_oid(root);
   REQUIRE(tags_before == "v1.0");
   REQUIRE(remotes_before == "origin");
@@ -8000,6 +8338,14 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
   for (const char *name : names)
     refused(name);
 
+  // The window is full after five refusals; roll it so the branch writes are
+  // observed on their own.
+  roll_window();
+  const char *const branch_writes[] = {"git_branch_create", "git_branch_delete",
+                                       "git_branch_rename"};
+  for (const char *name : branch_writes)
+    refused(name);
+
   // The window is full after five refusals; roll it so the worktree writes
   // are observed on their own.
   roll_window();
@@ -8027,6 +8373,7 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
 
   CHECK(git_text(root, {"tag", "--list"}) == tags_before);
   CHECK(git_text(root, {"remote"}) == remotes_before);
+  CHECK(git_text(root, {"branch", "--list"}) == branches_before);
   // No write reached git: HEAD and the worktree stay where they were.
   CHECK(git_head_oid(root) == head_before);
   CHECK(git_text(root, {"status", "--porcelain"}).empty());

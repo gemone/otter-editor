@@ -7011,6 +7011,34 @@ TEST_CASE("git menu: the declarative table resolves commands and skips unknowns"
   CHECK(build.skipped[0] == "no_such");
   CHECK_FALSE(build.truncated);
 
+  // row_agnostic is honored only as boolean true: 1 and "yes" stay bound.
+  view.safe_script(R"lua(
+    otter.git.menu.status = {
+      { label = "Agnostic", command = "menu_probe", row_agnostic = true },
+      { label = "One",      command = "menu_probe", row_agnostic = 1 },
+      { label = "Yes",      command = "menu_probe", row_agnostic = "yes" },
+    }
+  )lua");
+  const otter::script::Git_menu_build flags =
+      app.script()->build_git_menu("status", 9);
+  REQUIRE(flags.rows.size() == 3);
+  CHECK(flags.rows[0].row_agnostic);
+  CHECK_FALSE(flags.rows[1].row_agnostic);
+  CHECK_FALSE(flags.rows[2].row_agnostic);
+
+  // A user replacement table without the key is entirely row-bound.
+  view.safe_script(R"lua(
+    otter.git.menu.status = {
+      { label = "Alpha", command = "menu_probe" },
+      { label = "Beta",  command = "menu_probe" },
+    }
+  )lua");
+  const otter::script::Git_menu_build replaced =
+      app.script()->build_git_menu("status", 9);
+  REQUIRE(replaced.rows.size() == 2);
+  CHECK_FALSE(replaced.rows[0].row_agnostic);
+  CHECK_FALSE(replaced.rows[1].row_agnostic);
+
   // A tab with no array builds nothing; a non-table menu degrades to empty.
   CHECK(app.script()->build_git_menu("mystery", 9).rows.empty());
   view.safe_script("otter.git.menu = 'nope'");
@@ -7082,7 +7110,28 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
 
   CHECK(names("status") ==
         std::vector<std::string>{"git_stage", "git_unstage", "git_discard",
-                                 "git_panel_open"});
+                                 "git_panel_open", "git_stage_all",
+                                 "git_unstage_all", "git_commit"});
+  {
+    // Seven rows stay under the nine-row slot cap, and only the three batch
+    // rows are row-agnostic: a status install while the card is open must not
+    // fail them with "Git row changed".
+    const otter::script::Git_menu_build build =
+        app.script()->build_git_menu("status", 9);
+    CHECK_FALSE(build.truncated);
+    REQUIRE(build.rows.size() == 7);
+    std::vector<std::string> labels;
+    std::vector<bool> agnostic;
+    for (const otter::script::Git_menu_action &row : build.rows) {
+      labels.push_back(row.label);
+      agnostic.push_back(row.row_agnostic);
+    }
+    CHECK(labels == std::vector<std::string>{"Stage", "Unstage", "Discard",
+                                             "Open diff", "Stage all",
+                                             "Unstage all", "Commit…"});
+    CHECK(agnostic == std::vector<bool>{false, false, false, false, true, true,
+                                        true});
+  }
   CHECK(names("branches") ==
         std::vector<std::string>{"git_checkout_branch", "git_merge_branch",
                                  "git_rebase_branch", "git_merge_abort",

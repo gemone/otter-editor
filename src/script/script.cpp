@@ -606,7 +606,16 @@ Git_menu_build ScriptEngine::build_git_menu(const std::string_view tab,
         out.truncated = true;
         break;
       }
-      out.rows.push_back(Git_menu_action{label, cmd->id});
+      // Only a boolean true marks a row as agnostic; any other value (or a
+      // missing key) keeps the row bound to the pressed row. Agnostic rows
+      // are for WHOLE-TAB actions only: marking a selection-dependent row
+      // (e.g. Branches Checkout) makes it act on the current selection after
+      // a refs install instead of the pressed row.
+      const sol::object agnostic_obj = entry["row_agnostic"];
+      const bool row_agnostic =
+          agnostic_obj.get_type() == sol::type::boolean &&
+          agnostic_obj.as<bool>();
+      out.rows.push_back(Git_menu_action{label, cmd->id, row_agnostic});
     }
     // One line per build naming every skipped command: the menu is small and
     // the user should learn the whole typo set from one open.

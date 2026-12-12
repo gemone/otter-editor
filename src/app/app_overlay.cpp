@@ -6,6 +6,7 @@
 #include "editor/wrap.h"
 #include "file/file.h"
 #include "file/operations.h"
+#include "git/cache.h"
 #include "history/blake3.h"
 #include "history/linear_history.h"
 #include "history/paths.h"
@@ -747,22 +748,42 @@ void App::open_git_menu() {
     return; // nothing registered: never move the selection
   std::vector<Popup_action> card;
   card.reserve(build.rows.size());
-  // The card outlives async installs that rebuild the rows: every action
-  // re-checks that the selected row is still the one the card was opened on,
-  // so Stage/Open never act on a clamped-away neighbor.
+  // The card outlives async installs that rebuild the rows: every row-bound
+  // action re-checks that the selected row is still the one the card was
+  // opened on, so Stage/Open never act on a clamped-away neighbor. Rows that
+  // act on the whole tab (Stage all / Unstage all / Commit…) skip that check
+  // — a 5 s status install must not fail them — while still re-checking the
+  // tab, the repository binding and the command's liveness.
   const std::string expected_identity = git_row_identity(pressed, tab);
+  // The cache generation bumps on bind / invalidate_status, never on a status
+  // install: an agnostic row captured before a workspace rebind must not run
+  // against the new repository.
+  const std::uint64_t generation =
+      git_cache_ != nullptr ? git_cache_->generation() : 0;
   for (const script::Git_menu_action &menu : build.rows) {
     Popup_action action;
     action.label = menu.label;
     // The command id is re-checked at pick time: a reload/rollback may have
     // retired it between open and pick.
     const command::CommandId id = menu.command;
-    action.run = [this, id, tab, expected_identity]() {
+    const bool row_agnostic = menu.row_agnostic;
+    action.run = [this, id, tab, expected_identity, row_agnostic,
+                  generation]() {
       ui::Git_view *current = git_panel_view();
-      if (current == nullptr || current->active_tab_name() != tab ||
-          current->selected() >= current->rows().size() ||
-          git_row_identity(current->rows()[current->selected()], tab) !=
-              expected_identity) {
+      if (current == nullptr || current->active_tab_name() != tab) {
+        status_notice_ = "Git row changed; reopen the menu";
+        return;
+      }
+      if (row_agnostic) {
+        const std::uint64_t now =
+            git_cache_ != nullptr ? git_cache_->generation() : 0;
+        if (now != generation) {
+          status_notice_ = "Workspace changed; reopen the menu";
+          return;
+        }
+      } else if (current->selected() >= current->rows().size() ||
+                 git_row_identity(current->rows()[current->selected()], tab) !=
+                     expected_identity) {
         status_notice_ = "Git row changed; reopen the menu";
         return;
       }

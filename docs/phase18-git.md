@@ -253,8 +253,9 @@ struct Worktree_info {
 - 新 `Widget_kind::git`；Panel 内自带七标签：Status / Branches / Tags / Remotes /
   History / Stash / Worktrees；默认左侧、默认 Status；标签切换不并列。
 - Status 子面板：Staged / Unstaged / Conflicts 分组；行 = XY 字母 + 路径；
-  点击开 diff；右键（菜单来自 Lua `otter.git.menu`）Stage/Unstage/Discard/Open；
-  顶部批量按钮 Stage All / Unstage All / Commit…（Lua 动作）。
+  点击开 diff；右键（菜单来自 Lua `otter.git.menu`，共七行）Stage / Unstage /
+  Discard / Open diff / Stage all / Unstage all / Commit…（后三行为整树动作；
+  键位保留，没有顶部按钮行）。
 - Branches/Tags/Remotes/History/Stash/Worktrees：列表 + 底部动作条（动作全部走 Lua 命令）。
   - Branches：点击看最新提交；双击 smart checkout；右键 Checkout / Merge /
     Abort merge。
@@ -326,6 +327,8 @@ builtin/plugins/git.lua          唯一入口（lazy）
 
 - Stage / Unstage / Discard / Stage All / Unstage All / Commit：
   Lua → `run_async`；成功后等待 `on_git_status` 新快照刷新面板与树。
+  Stage All / Unstage All / Commit 除键位外也在 Status 右键菜单里（后三行，
+  标记为 row-agnostic，见 EXT25），键位不变。
 - Commit 消息：`git_commit` 仍是 prompt + `-m`；`git_commit_editor`
   （`<leader>g C`）走交互式 `GIT_EDITOR`，在「Git commit message」tab 里编辑、
   保存并关页即提交，未保存关闭/超时即取消（回调 `cancelled`）。两条路径共享
@@ -622,7 +625,7 @@ watcher(.git/*) ──即时置脏──▶ cache.dirty
 | K8 | `WorktreeManager` 列表/remove/lock/unlock；remove 默认不 force，dirty/unpushed 由插件二次确认后 force。 |
 | K9 | Lua 桥：`status`/`run_async`/`run_shell_async`/`cancel`/typed writes，及 `on_git_repo`/`on_git_status`。 |
 | K10 | 交互式 `GIT_EDITOR` 桥（内核 + App tab 接入）：`service_git_editor()` 把 `message.txt` 开成可编辑 tab，保存并关页 → `complete(true, 文本)`；未保存关闭/超时/workspace 切换 → 拒绝或取消。Lua `otter.git.commit_editor(cb)` 与命令 `git_commit_editor`（`<leader>g C`）为入口；`git_commit` 的 prompt + `-m` 保留。 |
-| V2a | Git Panel Widget：标签骨架、Status 分组/行、顶部批量动作。 |
+| V2a | Git Panel Widget：标签骨架、Status 分组/行、Status 右键七行（前四行为按行动作，后三行为整树批量动作）。 |
 | V2b-1 | Branches/Remotes 两页；refs 列表按事件序列刷新、内容门控 install_seq。 |
 | V2b-2 | History/Stash/Worktrees 列表：History 分页与提交详情、Stash 详情只读缓冲、失败/销毁代际守卫。 |
 | V2c-1 | 声明式右键菜单 `otter.git.menu[tab]`（`<mouse-right>`；未知命令跳过、九行截断限频）。 |
@@ -631,7 +634,7 @@ watcher(.git/*) ──即时置脏──▶ cache.dirty
 | V4 | Merge 视图与 Accept Ours/Theirs/Both、冲突标记着色；冲突后由内建插件自动打开第一个可打开的冲突文件（见 16.2）。 |
 | V5 | Worktrees 行 Enter/双击经 `set_workspace` 切换（无独立 workspace 注册表，session 即注册表）。 |
 | L1 | 单文件懒插件 `git.lua`（`on_git_repo` / `cmd git` / `keys <leader>g`），非仓库零加载。 |
-| L2 | 状态动作：Stage/Unstage/Discard/Stage All/Unstage All/Commit（只读实例先拒绝）；`git_commit_editor` 走 GIT_EDITOR tab。 |
+| L2 | 状态动作：Stage/Unstage/Discard/Stage All/Unstage All/Commit（只读实例先拒绝）；Stage All / Unstage All / Commit 同时是 Status 右键菜单的后三行（键位保留，见 EXT25）；`git_commit_editor` 走 GIT_EDITOR tab。 |
 | L3 | smart checkout/merge 状态机：探针三态、确认卡、save→lock→stash→op→pop、冲突留 stash、worktree-elsewhere 建议切 workspace。 |
 | L4 | `otter.git.custom_commands`（live 读取、畸形跳过、九条上限、confirm 卡）+ `<leader>g X` picker + `{{token}}` 替换。 |
 | L5 | 会话 undo/redo：最近 100 次 Otter 状态移动、soft/hard、外移拒绝、workspace 变更清栈。 |
@@ -660,6 +663,7 @@ watcher(.git/*) ──即时置脏──▶ cache.dirty
 | EXT22 | 交互式提交编辑器接入 App：新增 `otter.git.commit_editor(cb)` typed 绑定与命令 `git_commit_editor`（`<leader>g C`，无右键菜单行），`git_commit` 的 prompt + `-m` 路径保持不变。App 在 `service_git_jobs()` 之后跑 `service_git_editor()`：helper 写 `request` 后把 `<cache>/git-editor/git-edit-*/message.txt` 开成标题「Git commit message」的可编辑 tab（临时 tab，不挂 watcher、不进最近文件/会话/最近关闭列表，也不被 smart checkout 的编辑锁冻结）；保存到快照 revision 后再关页 → `complete(true, 文本)`；未保存关闭（脏卡选 Don't save）→ `complete(false)`，回调 `cancelled`；git 超时 → 强制关 tab，回调 `timed_out`。workspace 切换（cache generation 变化）先给 slot 置 `cancelled`（排队中的 network-lane 任务在 pre-run 检查处直接收口，不会 spawn git）：未应答的 session 每个 tick 检查 helper 是否已写 `request`，一旦出现就补 `complete(false)`（只写一次），回调 `cancelled`；结果已在途的 accepting 阶段不写拒绝标记，只等内核收口。session 不立即删除：先投递一次 `cancelled`，之后即使 worker 晚到地发布 request 也能被回答，等 `done` 再擦除且不二次投递。App 退出（shutdown）不投递回调，也不强关 tab——内核按 cancelled 收口，残留 session 目录由下次启动清扫。强制关闭走 `teardown_tab`，该 tab 的 cut/save 在跑时顺延到下一帧。tab→job 映射在写标记前擦除，session 在回调前擦除（workspace 切换的延迟 session 除外）；`cancel(id)` 不适用于这类任务。message.txt 走普通保存路径（`mark_saved` 记录保存点）：保存后再编辑、再 undo 回保存点算已保存，关页接受；只有越过保存点或未保存就关页才取消。 |
 | EXT23 | 评审修复：`worktree move` 的内核 pre-flight 拒绝移动**当前** worktree（`is_current` 且规范化路径等于 `from`；仓库根落在某个 linked worktree 里也算），判定放在目标检查之前，不依赖 `git worktree list` 的报告顺序；git 自身仍会拒绝 main 与 locked worktree。另补两个测试缝 `unwatch_key_for_test` 与 `popup_front_body`。 |
 | EXT24 | 收尾包。① shell lane（`run_shell`，Custom Commands）注入 `GIT_TERMINAL_PROMPT=0` 与 `GIT_OPTIONAL_LOCKS=0`——shell 里跑的 git 同样会卡在凭据提示、同样会为只读查询抢 index.lock；locale 两个变量只给 argv runner，调用方的 `LC_ALL`/`LANG` 原样保留。② 两处原始文本 diff 补齐完整形状：commit 详情 patch 加 `-c core.quotePath=false`，commit 详情与 `stash show` 都追加 `--src-prefix=a/ --dst-prefix=b/`（两者都是展示文本，不进 patch 解析器）。③ git 状态监视补 `<common>/config`（另加 `git_dir/config.worktree`：主 worktree 下它与 `<common>/config.worktree` 是同一文件，linked worktree 下是覆盖项，只在 `extensions.worktreeConfig` 打开时存在）、`<common>/worktrees` 及其一层子目录、`<common>/logs/refs`；MERGE_HEAD 与 rebase 目录**故意不监视**——它们在操作中频繁变动，会引发 status 风暴，要先有去抖才谈得上。worktree 的父目录与一层子目录只在绑定（和 refs 根重同步）时扫描：绑定之后新增的 worktree 由父目录事件宣布，它的 admin 子目录要到下次重绑或 refs 根重同步触发的重扫才被监视，期间 Worktrees 列表靠自己的 5 s TTL 兜底；绑定那一刻还没有任何 worktree 的仓库，直到下次重绑或 refs 根重同步都没有 worktrees 监视。④ 队列深度监控：`Client::queued(Lane)` 读执行器队列，`poll()` 里两条 lane 分别与阈值比较，任一 ≥ 16 记一条 warning（5 s 限频，两条 lane 共用一个时间戳、与发现失败日志各用各的；纯日志、不弹窗）。⑤ Client 析构清扫自己未收口的 editor 会话目录（`request_editor` 建目录即登记，收口时撤销登记，析构兜底删除）。 |
+| EXT25 | Status 右键菜单在既有四行之后追加 Stage all / Unstage all / Commit…（追加不前置，共七行，仍在九行上限内；键位不变，不新增按钮行）。这三行在 `otter.git.menu` 里标记 `row_agnostic = true`（只认布尔 true，缺失或其它值按 false），`Git_menu_action` 携带该位；App 在选点时对这类行跳过 `git_row_identity` 复检，所以面板打开期间的 5 s 状态刷新把行重新分组后，它们不会再以「Git row changed」失败，但仍复检标签页、仓库绑定与命令存活：打开时捕获 `git_cache_->generation()`，选点时若绑定已变（workspace rebind）以「Workspace changed; reopen the menu」丢弃；generation 只在 bind / invalidate_status 时变化，5 s 状态安装不会触发。原有 Stage / Unstage / Discard / Open diff 四行保持行绑定，身份复检不变。 |
 
 ### 16.2 真实可用的 Lua API
 

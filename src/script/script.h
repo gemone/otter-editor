@@ -158,6 +158,10 @@ struct Menu_build {
 struct Git_menu_action {
   std::string label;
   command::CommandId command = 0;
+  // True for rows that act on the whole tab (Stage all / Unstage all /
+  // Commit…) rather than the pressed row: the App skips its row-identity
+  // re-check at pick time so a status install does not fail them.
+  bool row_agnostic = false;
 };
 
 // The git panel's per-tab menu build: rows from otter.git.menu[tab] whose

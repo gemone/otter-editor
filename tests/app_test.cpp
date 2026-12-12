@@ -15181,10 +15181,11 @@ TEST_CASE("git menu: every tab builds its own card") {
   otter::sdl::push_quit();
   REQUIRE(app.run() == 0);
 
-  // Status: Stage / Unstage / Discard / Open diff, titled by the path.
+  // Status: Stage / Unstage / Discard / Open diff / Stage all / Unstage all /
+  // Commit…, titled by the path.
   right_press_git_row(app, *view, 1);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 4);
+  CHECK(app.popup_action_count() == 7);
   CHECK(app.popup_front_title() == path);
   otter::sdl::push_key(otter::sdl::Key::escape);
   app.pump_frame_for_test();
@@ -15336,6 +15337,388 @@ TEST_CASE("git menu: the picked entry acts on the pointer row") {
     return view->rows().size() == 4 && view->rows()[0].text == "Staged (1)";
   });
   CHECK(view->rows()[1].path == "b.txt");
+}
+
+TEST_CASE("git menu: the batch rows act on the whole tree") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr); // built-in on
+  Diff_repo repo("otter_app_git_menu_batch");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  write_repo_file(repo.root / "b.txt", "b\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "a changed\n");
+  write_repo_file(repo.root / "b.txt", "b changed\n");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  pump_service_until(app, [&] { return view->rows().size() == 3; });
+  REQUIRE(view->rows()[1].path == "a.txt");
+  REQUIRE(view->rows()[2].path == "b.txt");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Slot 4 (Stage all) stages both modified files, not just the pointer row.
+  right_press_git_row(app, *view, 2);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(4);
+  CHECK(app.popup_count() == 0);
+  pump_service_until(app, [&] {
+    const auto staged = otter::git::run(repo.root,
+                                        {"diff", "--cached", "--name-only"},
+                                        otter::git::k_status_timeout);
+    return staged.ok() && staged.out == "a.txt\nb.txt\n";
+  });
+
+  // Slot 5 (Unstage all) clears the index again.
+  pump_service_until(app, [&] {
+    return view->rows().size() == 3 && view->rows()[0].text == "Staged (2)";
+  });
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(5);
+  CHECK(app.popup_count() == 0);
+  pump_service_until(app, [&] {
+    const auto staged = otter::git::run(repo.root,
+                                        {"diff", "--cached", "--name-only"},
+                                        otter::git::k_status_timeout);
+    return staged.ok() && staged.out.empty();
+  });
+
+  // Slot 6 (Commit…) opens the typed-message prompt; the test does not
+  // commit.
+  pump_service_until(app, [&] {
+    return view->rows().size() == 3 && view->rows()[0].text == "Unstaged (2)";
+  });
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  app.popup_run_action(6);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.prompt_title() == "Commit message");
+  otter::sdl::push_key(otter::sdl::Key::escape);
+  app.pump_frame_for_test();
+}
+
+TEST_CASE("the batch rows refuse in a read-only instance") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  // The workspace writer lock only runs with persistence on.
+  const Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+
+  Diff_repo repo("otter_app_git_menu_batch_readonly");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  // Another instance's writer lock, at the exact path the App derives.
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", repo.root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  App app;
+  REQUIRE(app.read_only());
+  load_git_plugin(app, repo.root);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+  REQUIRE(view->rows()[1].path == "a.txt");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Each slot's refusal must be its own post: clear the live lane first so a
+  // deduped "Read-only instance" from the previous slot cannot mask a later
+  // one, then compare the history front id.
+  const auto expect_index = [&](std::string_view expected) {
+    const auto staged = otter::git::run(repo.root,
+                                        {"diff", "--cached", "--name-only"},
+                                        otter::git::k_status_timeout);
+    REQUIRE(staged.ok());
+    CHECK(staged.out == expected);
+  };
+  const auto pick = [&](std::size_t slot) {
+    app.notifications().clear();
+    const auto &before = app.notifications().history();
+    const std::uint64_t before_id = before.empty() ? 0 : before.front().id;
+    right_press_git_row(app, *view, 1);
+    REQUIRE(app.popup_count() == 1);
+    app.popup_run_action(slot);
+    CHECK(app.popup_count() == 0);
+    CHECK(app.prompt_title().empty()); // the refusal precedes any prompt
+    const auto &history = app.notifications().history();
+    REQUIRE(!history.empty());
+    CHECK(history.front().id != before_id); // this slot posted its own refusal
+    CHECK(history.front().text == "Read-only instance");
+  };
+
+  // Slot 4 (Stage all): nothing staged, nothing may become staged.
+  pick(4);
+  expect_index("");
+
+  // Slot 5 (Unstage all): stage a file behind Otter's back first, so the
+  // refusal is not vacuous.
+  REQUIRE(otter::git::run(repo.root, {"add", "--", "a.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  pick(5);
+  expect_index("a.txt\n");
+
+  // Slot 6 (Commit…): the staged index stays put and no prompt opens.
+  pick(6);
+  expect_index("a.txt\n");
+}
+
+TEST_CASE("row-agnostic batch rows survive a status install") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_row_agnostic");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  write_repo_file(repo.root / "b.txt", "b\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "a changed\n");
+  write_repo_file(repo.root / "b.txt", "b changed\n");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  pump_service_until(app, [&] { return view->rows().size() == 3; });
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Open the card on b.txt, then remove that row externally: the install
+  // falls back to a.txt, so the captured identity no longer matches.
+  right_press_git_row(app, *view, 2);
+  REQUIRE(app.popup_count() == 1);
+  const std::uint64_t installs = app.git_cache()->install_seq();
+  REQUIRE(otter::git::run(repo.root, {"add", "--", "b.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(repo.root,
+                          {"-c", "user.email=otter@test", "-c",
+                           "user.name=otter", "commit", "-q", "-m", "only b"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > installs; });
+  pump_service_until(app, [&] {
+    return view->rows().size() == 2 &&
+           view->rows()[0].text == "Unstaged (1)" &&
+           view->rows()[1].path == "a.txt";
+  });
+  REQUIRE(view->selected() == 1);
+
+  // Stage all is row-agnostic: it runs against the whole tree even though the
+  // selected row is no longer the one the card was opened on.
+  app.popup_run_action(4);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.status_notice().find("Git row changed") == std::string::npos);
+  pump_service_until(app, [&] {
+    const auto staged = otter::git::run(repo.root,
+                                        {"diff", "--cached", "--name-only"},
+                                        otter::git::k_status_timeout);
+    return staged.ok() && staged.out == "a.txt\n";
+  });
+
+  // A row-bound action keeps the identity re-check: opening the card on the
+  // staged a.txt row and then removing it externally makes Discard refuse.
+  pump_service_until(app, [&] {
+    return view->rows().size() == 2 && view->rows()[0].text == "Staged (1)" &&
+           view->rows()[1].path == "a.txt";
+  });
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  const std::uint64_t installs2 = app.git_cache()->install_seq();
+  REQUIRE(otter::git::run(repo.root,
+                          {"-c", "user.email=otter@test", "-c",
+                           "user.name=otter", "commit", "-q", "-m", "only a"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.git_cache()->mark_dirty();
+  pump_service_until(
+      app, [&] { return app.git_cache()->install_seq() > installs2; });
+  pump_service_until(app, [&] { return view->rows().empty(); });
+  app.popup_run_action(2);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.status_notice() == "Git row changed; reopen the menu");
+}
+
+TEST_CASE("git menu: the status card caps at nine rows") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_menu_cap");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app; // plugin off: the test assigns the table
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script(R"lua(
+    local rows = {}
+    for i = 1, 10 do
+      rows[i] = { label = "Probe " .. i, command = "list_next" }
+    end
+    otter.git.menu.status = rows
+  )lua");
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  CHECK(app.popup_action_count() == 9); // the tenth row is beyond the cap
+}
+
+TEST_CASE("git menu: agnostic rows still re-check the tab and command") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_agnostic_guards");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Tab re-check: the card opened on Status, then the panel switches tabs.
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  git_panel_go_to(app, "Branches");
+  REQUIRE(view->active_tab_name() == "branches");
+  app.popup_run_action(4);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.status_notice() == "Git row changed; reopen the menu");
+
+  // Command liveness: retire the id after the card is built.
+  git_panel_go_to(app, "Status");
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  sol::state_view lua(app.script()->lua_state()->raw());
+  lua.safe_script("otter.command.unregister('git_stage_all')");
+  app.popup_run_action(4);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.status_notice() == "Git action is unavailable");
+}
+
+TEST_CASE("git menu: an agnostic row is dropped after a workspace rebind") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const auto first = make_git_repo("otter_app_git_menu_rebind_a");
+  force_branch_main(first);
+  write_repo_file(first / "a.txt", "one\n");
+  commit_all(first, "base");
+  write_repo_file(first / "a.txt", "one changed\n");
+  const Scoped_env_var workspace("OTTER_ROOT", first.string().c_str());
+
+  const auto second = make_git_repo("otter_app_git_menu_rebind_b");
+  force_branch_main(second);
+  write_repo_file(second / "b.txt", "two\n");
+  commit_all(second, "base");
+  write_repo_file(second / "b.txt", "two changed\n");
+
+  App app;
+  load_git_plugin(app, first);
+  show_git_panel(app, first);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  REQUIRE(app.set_workspace(second));
+  pump_service_until(app, [&] { return cache_bound_to(app, second); });
+
+  // The card survived the rebind; Stage all must not run against the new repo.
+  app.popup_run_action(4);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.status_notice() == "Workspace changed; reopen the menu");
+  const auto second_staged =
+      otter::git::run(second, {"diff", "--cached", "--name-only"},
+                      otter::git::k_status_timeout);
+  REQUIRE(second_staged.ok());
+  CHECK(second_staged.out.empty());
+  const auto first_staged =
+      otter::git::run(first, {"diff", "--cached", "--name-only"},
+                      otter::git::k_status_timeout);
+  REQUIRE(first_staged.ok());
+  CHECK(first_staged.out.empty());
+}
+
+TEST_CASE("git menu: an agnostic row survives an empty status tab") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  Diff_repo repo("otter_app_git_menu_agnostic_empty");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  write_repo_file(repo.root / "a.txt", "one changed\n");
+
+  App app;
+  load_git_plugin(app, repo.root);
+  show_git_panel(app, repo.root);
+  auto *view = app.git_panel_view();
+  REQUIRE(view->rows().size() == 2);
+
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  // Open on the only row, then remove it externally: the install leaves the
+  // Status tab with no rows at all.
+  right_press_git_row(app, *view, 1);
+  REQUIRE(app.popup_count() == 1);
+  const std::uint64_t installs = app.git_cache()->install_seq();
+  REQUIRE(otter::git::run(repo.root, {"add", "--", "a.txt"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(repo.root,
+                          {"-c", "user.email=otter@test", "-c",
+                           "user.name=otter", "commit", "-q", "-m", "clean"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > installs; });
+  pump_service_until(app, [&] { return view->rows().empty(); });
+
+  // A brand-new untracked file, deliberately NOT installed into the view:
+  // Stage all must still run from the zero-row card and stage it.
+  write_repo_file(repo.root / "c.txt", "new\n");
+  app.popup_run_action(4);
+  CHECK(app.popup_count() == 0);
+  CHECK(app.status_notice().find("Git row changed") == std::string::npos);
+  pump_service_until(app, [&] {
+    const auto staged = otter::git::run(repo.root,
+                                        {"diff", "--cached", "--name-only"},
+                                        otter::git::k_status_timeout);
+    return staged.ok() && staged.out == "c.txt\n";
+  });
 }
 
 TEST_CASE("git menu: Discard reuses the confirmation card") {

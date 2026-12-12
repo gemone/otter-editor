@@ -3218,6 +3218,14 @@ if menu ~= nil then
       { label = "Unstage",   command = "git_unstage" },
       { label = "Discard",   command = "git_discard" },
       { label = "Open diff", command = "git_panel_open" },
+      -- Whole-tree actions: row_agnostic keeps them working when a status
+      -- install regroups the rows while the card is open.
+      { label = "Stage all",   command = "git_stage_all",
+        row_agnostic = true },
+      { label = "Unstage all", command = "git_unstage_all",
+        row_agnostic = true },
+      { label = "Commit…",     command = "git_commit",
+        row_agnostic = true },
     }
   end
   if menu.branches == nil then

@@ -55,6 +55,49 @@ constexpr Git_tab_kind kHistoryTab = Git_tab_kind::history;
 constexpr Git_tab_kind kStashTab = Git_tab_kind::stash;
 constexpr Git_tab_kind kWorktreesTab = Git_tab_kind::worktrees;
 
+// EXT21: how long a successfully installed ref list stays fresh. A tab
+// activation re-reads a loaded list only once its TTL has elapsed; the
+// install/.git-event invalidation (which clears the loaded flag) still wins
+// within the window. Internal constants: no config/API surface.
+constexpr std::chrono::milliseconds kBranchesListTtl{30'000};
+constexpr std::chrono::milliseconds kTagsListTtl{30'000};
+constexpr std::chrono::milliseconds kRemotesListTtl{30'000};
+constexpr std::chrono::milliseconds kStashesListTtl{10'000};
+constexpr std::chrono::milliseconds kWorktreesListTtl{5'000};
+
+// The per-kind list TTL: the test override replaces every entry, else the
+// PRD table above applies. Status and History keep their own caches and never
+// consult this table.
+std::chrono::milliseconds git_panel_list_ttl(
+    Git_tab_kind kind,
+    const std::optional<std::chrono::milliseconds> &override_ttl) {
+  if (override_ttl)
+    return *override_ttl;
+  switch (kind) {
+  case Git_tab_kind::branches:
+    return kBranchesListTtl;
+  case Git_tab_kind::tags:
+    return kTagsListTtl;
+  case Git_tab_kind::remotes:
+    return kRemotesListTtl;
+  case Git_tab_kind::stash:
+    return kStashesListTtl;
+  case Git_tab_kind::worktrees:
+    return kWorktreesListTtl;
+  default:
+    return std::chrono::milliseconds::zero();
+  }
+}
+
+// True when a loaded list's install is older than its TTL. A zero TTL is
+// always expired, which is what the deterministic tests rely on. `now` is the
+// caller's (possibly test-shifted) ref-list clock.
+bool git_panel_list_expired(std::chrono::steady_clock::time_point now,
+                            std::chrono::steady_clock::time_point loaded_at,
+                            std::chrono::milliseconds ttl) {
+  return now - loaded_at >= ttl;
+}
+
 std::string_view git_tab_contract_name(Git_tab_kind kind) {
   switch (kind) {
   case Git_tab_kind::status:
@@ -596,8 +639,15 @@ bool App::git_panel_sync() {
       git_cache_ != nullptr ? git_cache_->events() : 0;
   const bool content_changed = seq != git_panel_seq_;
   const bool events_changed = events != git_panel_events_;
-  if (!content_changed && !events_changed)
+  if (!content_changed && !events_changed) {
+    // No install or event this tick. A visible ref list still re-reads once
+    // its own TTL elapses (the refocus path has no activation of its own);
+    // the request is a no-op while the list is fresh.
+    const ui::Panel *panel = focus_manager_.find("git");
+    if (panel != nullptr && panel->visible())
+      git_panel_request_active_load(/*loaded_only=*/true);
     return changed;
+  }
   git_panel_seq_ = seq;
   git_panel_events_ = events;
   // Every install or external event invalidates the typed lists: a branch,
@@ -624,27 +674,36 @@ bool App::git_panel_sync() {
     rebuild_git_panel_rows();
   const ui::Panel *panel = focus_manager_.find("git");
   if (panel != nullptr && panel->visible()) {
-    switch (git_panel_tabs_.active) {
-    case kBranchesTab:
-      git_panel_refetch_branches();
-      break;
-    case kTagsTab:
-      git_panel_refetch_tags();
-      break;
-    case kRemotesTab:
-      git_panel_refetch_remotes();
-      break;
-    case kHistoryTab:
+    if (events_changed) {
+      // A real invalidation (watcher or write refresh): drop the loaded flags
+      // and force the visible ref list to re-read. A status settle no longer
+      // bumps `events`, so the per-kind TTLs are not reset every five seconds.
+      switch (git_panel_tabs_.active) {
+      case kBranchesTab:
+        git_panel_refetch_branches();
+        break;
+      case kTagsTab:
+        git_panel_refetch_tags();
+        break;
+      case kRemotesTab:
+        git_panel_refetch_remotes();
+        break;
+      case kHistoryTab:
+        git_panel_request_active_load();
+        break;
+      case kStashTab:
+        git_panel_refetch_stashes();
+        break;
+      case kWorktreesTab:
+        git_panel_refetch_worktrees();
+        break;
+      default:
+        break;
+      }
+    } else {
+      // No hard event: a visible list re-reads only once its own TTL has
+      // elapsed (the refocus path has no show/activation of its own).
       git_panel_request_active_load();
-      break;
-    case kStashTab:
-      git_panel_refetch_stashes();
-      break;
-    case kWorktreesTab:
-      git_panel_refetch_worktrees();
-      break;
-    default:
-      break;
     }
     git_panel_push_active_rows();
   }
@@ -744,8 +803,10 @@ bool App::service_git_panel_loads() {
       }
       if (failed) {
         // Keep the last good list: a timed-out read must not clear the tab.
-        // loaded stays false so the next activation retries; a latched
-        // install still earns its refetch.
+        // The attempt time defers the per-tick TTL retry, so a persistently
+        // failing read is retried on activation/event or after a full TTL,
+        // never at frame rate. A latched install still earns its refetch.
+        git_panel_tabs_.branches_loaded_at = git_panel_list_now();
         note_git_panel_failure("git branches read failed", error);
         if (load.again)
           reload_branches = true;
@@ -756,6 +817,7 @@ bool App::service_git_panel_loads() {
       if (entries)
         git_panel_tabs_.branch_rows = build_branch_rows(*entries);
       git_panel_tabs_.branches_loaded = true;
+      git_panel_tabs_.branches_loaded_at = git_panel_list_now();
       if (git_panel_tabs_.active == kBranchesTab)
         active_changed = true;
       if (load.again) {
@@ -786,9 +848,8 @@ bool App::service_git_panel_loads() {
         continue;
       }
       if (failed) {
-        // Keep the last good list: a timed-out read must not clear the tab.
-        // loaded stays false so the next activation retries; a latched
-        // install still earns its refetch.
+        // Keep the last good list and defer the per-tick TTL retry.
+        git_panel_tabs_.tags_loaded_at = git_panel_list_now();
         note_git_panel_failure("git tags read failed", error);
         if (load.again)
           reload_tags = true;
@@ -799,6 +860,7 @@ bool App::service_git_panel_loads() {
       if (entries)
         git_panel_tabs_.tag_rows = build_tag_rows(*entries);
       git_panel_tabs_.tags_loaded = true;
+      git_panel_tabs_.tags_loaded_at = git_panel_list_now();
       if (git_panel_tabs_.active == kTagsTab)
         active_changed = true;
       if (load.again) {
@@ -828,6 +890,8 @@ bool App::service_git_panel_loads() {
         continue;
       }
       if (failed) {
+        // Defer the per-tick TTL retry: a failing read waits for the TTL.
+        git_panel_tabs_.remotes_loaded_at = git_panel_list_now();
         note_git_panel_failure("git remotes read failed", error);
         if (load.again)
           reload_remotes = true;
@@ -838,6 +902,7 @@ bool App::service_git_panel_loads() {
       if (entries)
         git_panel_tabs_.remote_rows = build_remote_rows(*entries);
       git_panel_tabs_.remotes_loaded = true;
+      git_panel_tabs_.remotes_loaded_at = git_panel_list_now();
       if (git_panel_tabs_.active == kRemotesTab)
         active_changed = true;
       if (load.again) {
@@ -867,6 +932,8 @@ bool App::service_git_panel_loads() {
         continue;
       }
       if (failed) {
+        // Defer the per-tick TTL retry: a failing read waits for the TTL.
+        git_panel_tabs_.stashes_loaded_at = git_panel_list_now();
         note_git_panel_failure("git stash read failed", error);
         if (load.again)
           reload_stashes = true;
@@ -877,6 +944,7 @@ bool App::service_git_panel_loads() {
       if (entries)
         git_panel_tabs_.stash_rows = build_stash_rows(*entries);
       git_panel_tabs_.stashes_loaded = true;
+      git_panel_tabs_.stashes_loaded_at = git_panel_list_now();
       if (git_panel_tabs_.active == kStashTab)
         active_changed = true;
       if (load.again) {
@@ -907,6 +975,8 @@ bool App::service_git_panel_loads() {
         continue;
       }
       if (failed) {
+        // Defer the per-tick TTL retry: a failing read waits for the TTL.
+        git_panel_tabs_.worktrees_loaded_at = git_panel_list_now();
         note_git_panel_failure("git worktree read failed", error);
         if (load.again)
           reload_worktrees = true;
@@ -917,6 +987,7 @@ bool App::service_git_panel_loads() {
       if (entries)
         git_panel_tabs_.worktree_rows = build_worktree_rows(*entries);
       git_panel_tabs_.worktrees_loaded = true;
+      git_panel_tabs_.worktrees_loaded_at = git_panel_list_now();
       if (git_panel_tabs_.active == kWorktreesTab)
         active_changed = true;
       if (load.again) {
@@ -1308,20 +1379,30 @@ void App::git_panel_push_active_rows() {
   }
 }
 
-void App::git_panel_request_active_load() {
+void App::git_panel_request_active_load(bool loaded_only) {
   if (git_panel_ == nullptr)
     return;
+  const auto now = git_panel_list_now();
+  const auto want = [&](bool loaded, std::chrono::steady_clock::time_point at,
+                        Git_tab_kind kind) {
+    const bool expired = git_panel_list_expired(
+        now, at, git_panel_list_ttl(kind, git_panel_list_ttl_override_));
+    return loaded_only ? (loaded && expired) : (!loaded || expired);
+  };
   switch (git_panel_tabs_.active) {
   case kBranchesTab:
-    if (!git_panel_tabs_.branches_loaded)
+    if (want(git_panel_tabs_.branches_loaded,
+             git_panel_tabs_.branches_loaded_at, kBranchesTab))
       static_cast<void>(git_panel_request_branches());
     return;
   case kTagsTab:
-    if (!git_panel_tabs_.tags_loaded)
+    if (want(git_panel_tabs_.tags_loaded,
+             git_panel_tabs_.tags_loaded_at, kTagsTab))
       static_cast<void>(git_panel_request_tags());
     return;
   case kRemotesTab:
-    if (!git_panel_tabs_.remotes_loaded)
+    if (want(git_panel_tabs_.remotes_loaded,
+             git_panel_tabs_.remotes_loaded_at, kRemotesTab))
       static_cast<void>(git_panel_request_remotes());
     return;
   case kHistoryTab:
@@ -1332,11 +1413,13 @@ void App::git_panel_request_active_load() {
           0, git::Log_cache::k_default_page));
     return;
   case kStashTab:
-    if (!git_panel_tabs_.stashes_loaded)
+    if (want(git_panel_tabs_.stashes_loaded,
+             git_panel_tabs_.stashes_loaded_at, kStashTab))
       static_cast<void>(git_panel_request_stashes());
     return;
   case kWorktreesTab:
-    if (!git_panel_tabs_.worktrees_loaded)
+    if (want(git_panel_tabs_.worktrees_loaded,
+             git_panel_tabs_.worktrees_loaded_at, kWorktreesTab))
       static_cast<void>(git_panel_request_worktrees());
     return;
   default:

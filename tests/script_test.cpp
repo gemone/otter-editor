@@ -4771,6 +4771,17 @@ void pump_service_until(
   }
 }
 
+// Wait for one status read submitted AFTER this call to settle. A settle no
+// longer bumps the cache event counter (ref lists follow their own TTLs), so
+// the submission counter plus an idle cache is the deterministic seam.
+inline void pump_until_status_settle(otter::app::App &app) {
+  const std::uint64_t submissions = app.git_cache()->submissions();
+  pump_service_until(app, [&] {
+    return app.git_cache()->submissions() > submissions &&
+           !app.git_cache()->in_flight();
+  });
+}
+
 bool cache_bound_to(const otter::app::App &app,
                     const std::filesystem::path &root) {
   if (app.git_cache() == nullptr || !app.git_cache()->root())
@@ -11838,20 +11849,16 @@ TEST_CASE("git config: history.all applies through a status emission") {
   view.safe_script("otter.git.config.history = { all = true }");
   // mark_dirty() only bumps events(); the status job, its settle and the
   // resulting on_git_status emission are what apply the changed value. A
-  // settle bumps events even when the porcelain bytes are identical, while
-  // install_seq only moves on a content change.
+  // settle no longer bumps events (ref lists have their own TTLs), so wait
+  // for the submitted read itself.
   fx.app.git_cache()->mark_dirty();
-  const std::uint64_t first_settle = fx.app.git_cache()->events();
-  pump_service_until(fx.app,
-                     [&] { return fx.app.git_cache()->events() > first_settle; });
+  pump_until_status_settle(fx.app);
   CHECK(fx.app.git_client()->history_all());
 
   // The same hook applies a changed false back through the setter.
   view.safe_script("otter.git.config.history = { all = false }");
   fx.app.git_cache()->mark_dirty();
-  const std::uint64_t second_settle = fx.app.git_cache()->events();
-  pump_service_until(fx.app,
-                     [&] { return fx.app.git_cache()->events() > second_settle; });
+  pump_until_status_settle(fx.app);
   CHECK_FALSE(fx.app.git_client()->history_all());
 }
 
@@ -11873,17 +11880,13 @@ TEST_CASE("git config: an invalid history.all keeps an explicit setter") {
   // Wait for a real status settle (not just the synchronous mark_dirty event
   // bump): the on_git_status emission must actually run the plugin hook.
   fx.app.git_cache()->mark_dirty();
-  std::uint64_t settled = fx.app.git_cache()->events();
-  pump_service_until(fx.app,
-                     [&] { return fx.app.git_cache()->events() > settled; });
+  pump_until_status_settle(fx.app);
   CHECK(fx.app.git_client()->history_all());
 
   // A missing section likewise leaves the explicit mode alone.
   view.safe_script("otter.git.config.history = {}");
   fx.app.git_cache()->mark_dirty();
-  settled = fx.app.git_cache()->events();
-  pump_service_until(fx.app,
-                     [&] { return fx.app.git_cache()->events() > settled; });
+  pump_until_status_settle(fx.app);
   CHECK(fx.app.git_client()->history_all());
 }
 
@@ -11898,9 +11901,7 @@ TEST_CASE("git config: history.all latches an applied value against emissions") 
   // The plugin applies the config once; the latch remembers that value.
   view.safe_script("otter.git.config.history = { all = true }");
   fx.app.git_cache()->mark_dirty();
-  std::uint64_t settled = fx.app.git_cache()->events();
-  pump_service_until(fx.app,
-                     [&] { return fx.app.git_cache()->events() > settled; });
+  pump_until_status_settle(fx.app);
   REQUIRE(fx.app.git_client()->history_all());
 
   // The user overrides the config explicitly. A later install sees the same
@@ -11914,9 +11915,7 @@ TEST_CASE("git config: history.all latches an applied value against emissions") 
   // an unlatched re-apply would still bump the log-cache generation.
   const std::uint64_t generation = fx.app.git_log_cache()->generation();
   fx.app.git_cache()->mark_dirty();
-  settled = fx.app.git_cache()->events();
-  pump_service_until(fx.app,
-                     [&] { return fx.app.git_cache()->events() > settled; });
+  pump_until_status_settle(fx.app);
   CHECK_FALSE(fx.app.git_client()->history_all());
   CHECK(fx.app.git_log_cache()->generation() == generation);
 }
@@ -12025,14 +12024,12 @@ void merge_feature(otter::app::App &app) {
 
 // Pump until one status read that carries the conflict rows settled after
 // the call: the negative cases need a snapshot the policy could have acted
-// on. The event sequence (not install_seq) is the wait: an identical
-// refetch installs no new content and leaves the install sequence alone.
+// on. A settle no longer bumps the event sequence, so wait on the submitted
+// read itself.
 void pump_until_conflict_install(otter::app::App &app) {
   for (int round = 0; round < 20; ++round) {
     app.git_refresh_status();
-    const std::uint64_t events = app.git_cache()->events();
-    pump_service_until(app,
-                       [&] { return app.git_cache()->events() > events; });
+    pump_until_status_settle(app);
     if (unmerged_present(app))
       return;
   }

@@ -167,10 +167,11 @@ bool State_cache::poll() {
     impl_->note_failure(error);
     return false; // transient: keep the last known snapshot
   }
-  // A settled status read is also the natural ref-refresh cadence: the ref
-  // lists do not follow the porcelain bytes (git branch can change with
-  // none), and a missed watcher event must not freeze them forever.
-  ++impl_->events;
+  // A settled status read is NOT an invalidation event: the ref lists keep
+  // their own per-kind TTLs (K3/EXT21) and the panel refreshes a visible list
+  // when that TTL elapses. Only a real dirty marker (a watcher event or a
+  // write refresh) bumps `events`, so an identical-content status poll cannot
+  // reset the ref lists every five seconds.
   // The install sequence gates derived material (the git panel's rows and
   // ref lists): a TTL refetch that returns identical content must not look
   // like a change and reset the view every five seconds.

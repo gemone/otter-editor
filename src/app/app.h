@@ -674,6 +674,22 @@ public:
   std::uint64_t git_panel_worktree_loads() const {
     return git_panel_worktree_loads_;
   }
+  // Test seam only: replace every ref-list TTL (Branches/Tags/Remotes/Stash/
+  // Worktrees) with one span so a case can expire them without sleeping.
+  // `git_panel_clear_list_ttl_for_test()` restores the production table
+  // (30/30/30/10/5 s); production code never calls either.
+  void git_panel_set_list_ttl_for_test(std::chrono::milliseconds ttl) {
+    git_panel_list_ttl_override_ = ttl;
+  }
+  void git_panel_clear_list_ttl_for_test() {
+    git_panel_list_ttl_override_.reset();
+    git_panel_list_clock_offset_ = std::chrono::milliseconds::zero();
+  }
+  // Test seam: advance the ref-list clock without sleeping, so a case can
+  // show a per-kind timestamp growing stale while another kind just installed.
+  void git_panel_advance_list_clock_for_test(std::chrono::milliseconds delta) {
+    git_panel_list_clock_offset_ += delta;
+  }
   // Asks the cache for a refetch without clearing the visible snapshot: the
   // panel keeps its rows until the new install lands (mark_dirty, then
   // ensure_fresh). True when a refetch was submitted; false with no bound
@@ -2179,6 +2195,16 @@ private:
     bool remotes_loaded = false;
     bool stashes_loaded = false;
     bool worktrees_loaded = false;
+    // EXT21: when each list last installed successfully. An activation
+    // reloads a loaded list only once its per-kind TTL has elapsed; an
+    // install/.git event still clears the matching `*_loaded` flag, so
+    // invalidation wins over an unexpired TTL. The timestamps are read only
+    // while the flag is set.
+    std::chrono::steady_clock::time_point branches_loaded_at{};
+    std::chrono::steady_clock::time_point tags_loaded_at{};
+    std::chrono::steady_clock::time_point remotes_loaded_at{};
+    std::chrono::steady_clock::time_point stashes_loaded_at{};
+    std::chrono::steady_clock::time_point worktrees_loaded_at{};
     // True when the accumulated History pages report a next page.
     bool history_has_more = false;
   };
@@ -2226,6 +2252,18 @@ private:
   // One log line per five seconds for the ref reads: a persistently broken
   // repository must not warn on every retry.
   std::optional<std::chrono::steady_clock::time_point> git_panel_failure_log_;
+  // EXT21 test seam: when set, replaces every ref-list TTL. Null in
+  // production, where the PRD table in app_git_panel.cpp applies.
+  std::optional<std::chrono::milliseconds> git_panel_list_ttl_override_;
+  // EXT21 test seam: shifts the ref-list clock so a stale per-kind timestamp
+  // can be demonstrated without sleeping. Zero in production.
+  std::chrono::milliseconds git_panel_list_clock_offset_{0};
+  // The ref-list clock: real time plus the test offset. Used both when an
+  // install records its timestamp and when expiry is evaluated, so a test can
+  // space installs apart deterministically.
+  std::chrono::steady_clock::time_point git_panel_list_now() const {
+    return std::chrono::steady_clock::now() + git_panel_list_clock_offset_;
+  }
   bool git_panel_placed_ = false;
   // One-time latch: the first apply selects otter.git.panel.default_tab (or
   // its fallback); later applies keep the user's tab unless the config
@@ -2317,7 +2355,11 @@ private:
   void git_panel_prev_tab();
   void git_panel_switch_tab(std::size_t index);
   void git_panel_push_active_rows();
-  void git_panel_request_active_load();
+  // Queue the active ref list's read when it is not loaded or its TTL
+  // elapsed. `loaded_only` is the per-tick TTL path: it never starts a
+  // never-loaded list (activation/show does that), so a failing first read
+  // cannot be retried at frame rate.
+  void git_panel_request_active_load(bool loaded_only = false);
   bool git_panel_request_branches();
   bool git_panel_request_tags();
   bool git_panel_request_remotes();

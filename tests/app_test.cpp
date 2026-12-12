@@ -12405,6 +12405,435 @@ TEST_CASE("git panel: an install refreshes the visible Branches tab") {
   });
 }
 
+TEST_CASE("git panel: a fresh ref list stays cached until its TTL elapses") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_list_ttl");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+  REQUIRE(otter::git::run(repo.root, {"tag", "v1"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  // Watches off for the whole case: the TTL is the only way a later external
+  // branch can arrive, so no stray .git event can blur the counters.
+  app.git_clear_watches_for_test();
+
+  // Branches installs once and keeps its row.
+  git_panel_go_to(app, "Branches");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows()[0].text == "* main");
+
+  // Tags is the non-branch kind: it installs once as well.
+  git_panel_go_to(app, "Tags");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows()[0].name == "v1");
+
+  // Switching away and back inside the default TTL re-paints the remembered
+  // rows without re-reading git. The counter is sampled at the switch itself
+  // (request_active_load runs synchronously there, with no service tick in
+  // between), so this cannot be blurred by a background status install.
+  const std::uint64_t branch_loads = app.git_panel_branch_loads();
+  otter::test::run_command(app, "git_panel_prev_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Branches");
+  CHECK(app.git_panel_branch_loads() == branch_loads);
+  // The cached rows are painted synchronously, never a "Loading…" flash.
+  REQUIRE(view->rows().size() == 1);
+  CHECK(view->rows()[0].text == "* main");
+  CHECK(view->empty_text() != "Loading branches…");
+
+  const std::uint64_t tag_loads = app.git_panel_tag_loads();
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Tags");
+  CHECK(app.git_panel_tag_loads() == tag_loads);
+  REQUIRE(view->rows().size() == 1);
+  CHECK(view->rows()[0].name == "v1");
+
+  // An EMPTY list also records its install: this repo has no remotes, so a
+  // revisit inside the TTL must keep "No remotes" without a re-read.
+  git_panel_go_to(app, "Remotes");
+  pump_service_until(app,
+                     [&] { return view->empty_text() == "No remotes"; });
+  const std::uint64_t remote_loads = app.git_panel_remote_loads();
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "History");
+  otter::test::run_command(app, "git_panel_prev_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Remotes");
+  CHECK(app.git_panel_remote_loads() == remote_loads);
+  CHECK(view->empty_text() == "No remotes");
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "History");
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Stash");
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Worktrees");
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Status");
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Branches");
+
+  // A zero TTL expires every list: a switch re-reads and repaints the
+  // installed rows. The branch is created with watches off, so only the TTL
+  // (not a watcher/install event) can bring it in.
+  REQUIRE(otter::git::run(repo.root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.git_panel_set_list_ttl_for_test(std::chrono::milliseconds(0));
+
+  const std::uint64_t branch_before = app.git_panel_branch_loads();
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Tags");
+  otter::test::run_command(app, "git_panel_prev_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Branches");
+  // The expired refresh is in flight: the old rows stay painted.
+  REQUIRE(view->rows().size() == 1);
+  CHECK(view->empty_text() != "Loading branches…");
+  pump_service_until(app, [&] {
+    return app.git_panel_branch_loads() > branch_before &&
+           view->rows().size() == 2;
+  });
+  CHECK(app.git_panel_branch_loads() > branch_before);
+  bool topic_seen = false;
+  for (const otter::ui::Git_view::Row &row : view->rows())
+    if (row.text == "  topic")
+      topic_seen = true;
+  CHECK(topic_seen);
+
+  // The Tags list carries its own timestamp: it re-reads under the timeout
+  // even though Branches just did.
+  const std::uint64_t tag_before = app.git_panel_tag_loads();
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Tags");
+  pump_service_until(app,
+                     [&] { return app.git_panel_tag_loads() > tag_before; });
+  CHECK(app.git_panel_tag_loads() > tag_before);
+
+  // Clearing the seam restores the production table: another switch inside
+  // the 30 s window reuses the list again.
+  app.git_panel_clear_list_ttl_for_test();
+  const std::uint64_t branch_after_clear = app.git_panel_branch_loads();
+  otter::test::run_command(app, "git_panel_prev_tab"); // Tags -> Branches
+  REQUIRE(git_panel_tab_name(*view) == "Branches");
+  otter::test::run_command(app, "git_panel_next_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Tags");
+  otter::test::run_command(app, "git_panel_prev_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Branches");
+  CHECK(app.git_panel_branch_loads() == branch_after_clear);
+}
+
+TEST_CASE("git panel: per-kind list timestamps age independently") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_list_ttl_per_kind");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  app.git_clear_watches_for_test();
+
+  // Stash installs at t=0 (its TTL is 10 s).
+  git_panel_go_to(app, "Stash");
+  pump_service_until(app,
+                     [&] { return view->empty_text() == "No stashes"; });
+  app.git_panel_advance_list_clock_for_test(std::chrono::seconds(6));
+
+  // Worktrees installs at t=6 (its TTL is 5 s). A shared timestamp would now
+  // read 6, making the stash look 5 s old and skip its refresh.
+  git_panel_go_to(app, "Worktrees");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  app.git_panel_advance_list_clock_for_test(std::chrono::seconds(5));
+
+  const std::uint64_t stash_before = app.git_panel_stash_loads();
+  otter::test::run_command(app, "git_panel_prev_tab");
+  REQUIRE(git_panel_tab_name(*view) == "Stash");
+  pump_service_until(
+      app, [&] { return app.git_panel_stash_loads() > stash_before; });
+  CHECK(app.git_panel_stash_loads() > stash_before);
+
+  app.git_panel_clear_list_ttl_for_test();
+}
+
+TEST_CASE("git panel: a visible list refreshes on its TTL, not on a status "
+          "settle") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_list_ttl_visible");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  app.git_clear_watches_for_test();
+  git_panel_go_to(app, "Branches");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  const std::uint64_t loads = app.git_panel_branch_loads();
+  const std::uint64_t events = app.git_cache()->events();
+
+  // Force one status read + settle through the cache seam (a headless App
+  // does not poll status on its own). Raise the TTL again immediately so the
+  // tick does not chain another submission while we wait. A settle is not an
+  // invalidation: the event counter and the fresh list stay put.
+  app.git_cache()->set_ttl(std::chrono::milliseconds(0));
+  REQUIRE(app.git_cache()->ensure_fresh());
+  app.git_cache()->set_ttl(std::chrono::hours(1));
+  pump_service_until(app, [&] { return !app.git_cache()->in_flight(); });
+  CHECK(app.git_cache()->events() == events);
+  CHECK(app.git_panel_branch_loads() == loads);
+
+  // The visible list refreshes when its own TTL elapses, without a tab
+  // switch: the next service tick asks for it.
+  app.git_panel_advance_list_clock_for_test(std::chrono::seconds(31));
+  app.service_frame_for_test();
+  pump_service_until(app,
+                     [&] { return app.git_panel_branch_loads() > loads; });
+  CHECK(app.git_panel_branch_loads() > loads);
+
+  app.git_panel_clear_list_ttl_for_test();
+  app.git_cache()->set_ttl(std::chrono::milliseconds(5000));
+}
+
+#ifndef _WIN32
+TEST_CASE("git panel: a failing ref refresh waits for its TTL") {
+  REQUIRE(g_dummy_env);
+  if (::geteuid() == 0)
+    return; // root ignores permission bits
+  Diff_repo repo("otter_app_git_panel_list_ttl_failure");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  app.git_clear_watches_for_test();
+  git_panel_go_to(app, "Branches");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  const std::uint64_t loads = app.git_panel_branch_loads();
+
+  // A PATH shim that fails only `git branch`: status and the other reads
+  // keep working, so the cache stays bound and the panel stays on Branches.
+  std::string real_git;
+  {
+    std::FILE *pipe = ::popen("command -v git", "r");
+    if (pipe == nullptr)
+      return;
+    char buf[1024];
+    if (::fgets(buf, sizeof buf, pipe) != nullptr)
+      real_git = buf;
+    ::pclose(pipe);
+    while (!real_git.empty() &&
+           (real_git.back() == '\n' || real_git.back() == '\r'))
+      real_git.pop_back();
+  }
+  if (real_git.empty())
+    return;
+  const std::string shim_dir =
+      otter::test::fresh_temp_dir("otter_ext21_git_shim");
+  std::error_code ec;
+  std::filesystem::create_directories(shim_dir, ec);
+  if (ec)
+    return;
+  const std::string shim = shim_dir + "/git";
+  {
+    std::ofstream out(shim, std::ios::binary);
+    out << "#!/bin/sh\n"
+        << "if [ \"$1\" = \"branch\" ]; then\n"
+        << "  echo 'shim: branch read failed' >&2\n"
+        << "  exit 1\n"
+        << "fi\n"
+        << "exec \"" << real_git << "\" \"$@\"\n";
+    REQUIRE(out.good());
+  }
+  std::filesystem::permissions(shim, std::filesystem::perms::owner_all, ec);
+  if (ec)
+    return;
+  const char *old_path = std::getenv("PATH");
+  const std::string new_path =
+      shim_dir + ":" + (old_path != nullptr ? old_path : "");
+
+  // Expire the list, then tick under the failing shim: one attempt is made,
+  // the failure records its time, and no per-frame retry follows.
+  app.git_panel_advance_list_clock_for_test(std::chrono::seconds(31));
+  {
+    const Scoped_env_var path("PATH", new_path.c_str());
+    app.service_frame_for_test();
+    pump_service_until(app,
+                       [&] { return app.git_panel_branch_loads() > loads; });
+    // Let the submitted read settle (the failure records its attempt time)
+    // before opening the no-retry window.
+    pump_service_for(app, std::chrono::milliseconds(100));
+    const std::uint64_t failed = app.git_panel_branch_loads();
+    for (int i = 0; i < 100; ++i)
+      app.service_frame_for_test();
+    CHECK(app.git_panel_branch_loads() == failed);
+  }
+
+  // PATH restored; the attempt clock is cleared with the TTL seam so later
+  // cases see the production table.
+  app.git_panel_clear_list_ttl_for_test();
+}
+TEST_CASE("git panel: a cold list is not retried from the per-tick path") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_list_ttl_cold");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  std::string real_git;
+  {
+    std::FILE *pipe = ::popen("command -v git", "r");
+    if (pipe == nullptr)
+      return;
+    char buf[1024];
+    if (::fgets(buf, sizeof buf, pipe) != nullptr)
+      real_git = buf;
+    ::pclose(pipe);
+    while (!real_git.empty() &&
+           (real_git.back() == '\n' || real_git.back() == '\r'))
+      real_git.pop_back();
+  }
+  if (real_git.empty())
+    return;
+  const std::string shim_dir =
+      otter::test::fresh_temp_dir("otter_ext21_git_shim_cold");
+  std::error_code ec;
+  std::filesystem::create_directories(shim_dir, ec);
+  if (ec)
+    return;
+  const std::string shim = shim_dir + "/git";
+  {
+    std::ofstream out(shim, std::ios::binary);
+    out << "#!/bin/sh\n"
+        << "if [ \"$1\" = \"branch\" ]; then\n"
+        << "  echo 'shim: branch read failed' >&2\n"
+        << "  exit 1\n"
+        << "fi\n"
+        << "exec \"" << real_git << "\" \"$@\"\n";
+    REQUIRE(out.good());
+  }
+  std::filesystem::permissions(shim, std::filesystem::perms::owner_all, ec);
+  if (ec)
+    return;
+  const char *old_path = std::getenv("PATH");
+  const std::string new_path =
+      shim_dir + ":" + (old_path != nullptr ? old_path : "");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  app.git_clear_watches_for_test();
+
+  // The first Branches activation fails under the shim: the list stays cold,
+  // and the per-tick path must not retry it.
+  {
+    const Scoped_env_var path("PATH", new_path.c_str());
+    git_panel_go_to(app, "Branches");
+    REQUIRE(app.git_panel_branch_loads() >= 1);
+    // Let the failing read settle before the no-retry window.
+    pump_service_for(app, std::chrono::milliseconds(100));
+    const std::uint64_t cold = app.git_panel_branch_loads();
+    for (int i = 0; i < 100; ++i)
+      app.service_frame_for_test();
+    CHECK(app.git_panel_branch_loads() == cold);
+  }
+
+  // A user activation after the shim is gone retries and loads the list.
+  const std::uint64_t before = app.git_panel_branch_loads();
+  otter::test::run_command(app, "git_panel_next_tab");
+  otter::test::run_command(app, "git_panel_prev_tab");
+  pump_service_until(app, [&] {
+    return app.git_panel_branch_loads() > before && view->rows().size() == 1;
+  });
+  CHECK(app.git_panel_branch_loads() > before);
+}
+#endif
+
+TEST_CASE("git panel: an install invalidates a ref list despite an "
+          "unexpired TTL") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_list_ttl_invalidate");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "a\n");
+  commit_all(repo.root, "base");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, "Branches");
+  pump_service_until(app, [&] { return view->rows().size() == 1; });
+  REQUIRE(view->rows()[0].text == "* main");
+  const std::uint64_t loads = app.git_panel_branch_loads();
+  REQUIRE(loads >= 1);
+
+  // A TTL far in the future: only the invalidation can re-read.
+  app.git_panel_set_list_ttl_for_test(std::chrono::hours(1));
+
+  // Hide the panel, add a branch, and mark the cache dirty. `mark_dirty` is
+  // the suite's refresh/install seam: it bumps the event sequence, so the next
+  // service tick clears every loaded list even though the TTL is unexpired.
+  // A hidden panel pays nothing.
+  REQUIRE(app.git_panel_toggle());
+  CHECK_FALSE(panel_of(app, "git")->visible());
+  app.git_clear_watches_for_test();
+  REQUIRE(otter::git::run(repo.root, {"branch", "topic"},
+                          otter::git::k_local_timeout)
+              .ok());
+  app.git_cache()->mark_dirty();
+  app.service_frame_for_test(); // git_panel_sync consumes the event bump
+  CHECK(app.git_panel_branch_loads() == loads);
+
+  // Re-activating reloads because the invalidation cleared the loaded flag,
+  // even though the TTL has not expired.
+  REQUIRE(app.git_panel_toggle());
+  CHECK(app.git_panel_branch_loads() > loads);
+  pump_service_until(app, [&] {
+    if (view->rows().size() != 2)
+      return false;
+    for (const otter::ui::Git_view::Row &row : view->rows())
+      if (row.text == "  topic")
+        return true;
+    return false;
+  });
+
+  app.git_panel_clear_list_ttl_for_test();
+}
+
 TEST_CASE("git panel: renamed and created branches refresh the visible "
           "Branches tab") {
   REQUIRE(g_dummy_env);

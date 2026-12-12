@@ -611,6 +611,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT18 | 工作树 add/remove 入会话 undo 栈（不碰 HEAD）。成功的内建 `git_worktree_add` 记 `{kind="worktree_add", path=<命令原串>, branch=<分支；detached 为 "">, label="add worktree <path>"}`；内建 `git_worktree_remove` 记 `{kind="worktree_remove", path=<行路径>, branch=<行分支；"(detached)" 归一为 "">, label="remove worktree <path>"}`。Undo：add 的逆是 remove（先 force=false；内核报 "force required" 时弹「Remove worktree <path> anyway?」卡，Cancel 保留记录、Force 复检只读后以 force=true 重试）；remove 的逆是按同一路径重新 add（branch 非空走 existing，空走 detached）。Redo 重放原方向，remove 方向同样先 force=false 并复用强制卡。成功发 `on_git_operation {op="undo"|"redo", target=<worktree path>}` 并刷新状态；失败/取消保留记录。lock/unlock/move/repair/prune 不入栈；typed `otter.git.worktree_add/remove` 直调不入栈；undo/redo 自身不产生新记录。 |
 | EXT19 | Status 面板对 worktree_vs_index 行自动改看「index vs 未保存 buffer」。命中条件：同路径的 tab 存在且 `modified()`，文档非流式且不超过 8 MiB（diff 侧上限），行不是 worktree 删除态；未命中时仍走原有磁盘 diff。命中时快照 `text_in_range(0, byte_length())`，内核 `request_index_blob`（`git show :<path>`，新 typed 读）取 index 字节，两处唯一临时文件写快照与 index 后跑 `git diff --no-index`，旧侧=index、新侧=buffer（行标签仍为 `a/<path> (index)` / `b/<path> (worktree)`）。index 读取/临时文件失败自动回退磁盘 diff；staged 行（index_vs_head）、untracked、commit range、missing/gone 行行为不变。buffer 快照带 64 位内容键：同键的活 pair 只重聚焦，不同键先关闭该路径旧 pair/在途 build 再建新 pair（不叠加窗格）。 |
 | EXT20 | Fetch / Pull / Push：Remotes 右键追加 Fetch / Pull / Push（共五行，在九行上限内），`<leader>g F` / `L` / `S` 直达。三者都在内核 network lane（`k_network_timeout`，120 s）执行；runner 已集中注入 `GIT_TERMINAL_PROMPT=0`，缺凭据直接失败而不会卡在终端提示，Otter 不提供提示 UI。Fetch/Push 接受可选 remote（空 = git 默认；非空复用 `valid_name`，`-` 开头或控制字符以 id 0 的 failed 结果收口、不 spawn git）；git 面板聚焦时从 Remotes 选中行取 remote（右键卡与面板内的键位），面板隐藏/失焦或在编辑器里按键时用默认远程。Pull 固定 `git pull --no-edit`（no-edit 保证合并不打开编辑器）。成功分别发 `on_git_operation {op="fetch"|"pull"|"push", target=<remote；pull 为 "">}`、刷新状态并 post `Fetched` / `Pulled` / `Pushed`；失败 post git 的错误文本。Push 先弹确认卡：选中 remote 时标题「Push to <remote>?」、detail 指向该 remote；否则「Push the current branch?」并指向 upstream。Push 动作复检只读后提交。Pull 冲突（`has_conflict`）：发 `on_git_conflict {op="pull", target="", out=原文}`、刷新状态、由既有 hook 在下次 status 安装时打开首个冲突文件，并提示「Pull left conflicts — resolve them, then commit (merge) or continue the rebase in a terminal; or abort the operation from the Branches menu.」（`op="pull"` 不猜合并/变基：`pull.rebase` 由用户配置决定）。三者都不入 undo 栈。 |
+| EXT21 | 面板 ref 列表 TTL：Branches / Tags / Remotes 30 s、Stash 10 s、Worktrees 5 s。成功安装时为各列表记一个 `*_loaded_at` 时间戳；可见列表由面板 tick 在 TTL 到期后重读，隐藏列表在下一次显示/激活时检查（列表未加载或已过期才发起重读；Status 与 History 保持各自的缓存/TTL，不在此表）。状态轮询 settle 不再 bump `events`（只有 watcher/写后 refresh 的真实 dirty 才算失效），所以 5 s 的状态刷新不会重置 ref 列表；安装或 `.git` 事件仍清 `*_loaded`，失效优先于未到期 TTL。TTL 触发的刷新在途时旧行继续绘制，不显示 "Loading…"。TTL 为内部常量，无 API / 配置面；测试缝可覆盖 TTL 并平移 ref 列表时钟（确定性过期/按类老化）。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -625,6 +626,11 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `{tab, name, oid}`，Remotes 页返回 `{tab, name}`。
 - 执行：`run_async(args, cb)`、`run_shell_async(line, cb)`、`cancel(id)`。
 - 面板：`panel_toggle()`、`diff(range, path, a, b)`、`edit_lock(on)`。
+- 面板 ref 列表缓存（EXT21，**无新 API**）：Branches/Tags/Remotes 30 s、
+  Stash 10 s、Worktrees 5 s。可见列表在面板 tick 上按自己的 TTL 重取，隐藏
+  面板在下一次显示时检查；状态轮询 settle 不再触发 ref 失效，只有 watcher/写后
+  refresh 的真实 dirty 或安装才清 `*_loaded`（失效优先于未到期 TTL）。TTL 到期
+  的刷新在途时旧行继续显示。TTL 是内部常量，不可配置。
 - diff 面板行为（EXT19，**无新 API**）：Status 行按 Enter/双击打开 worktree_vs_index
   时，若该文件在编辑器里打开且有未保存修改，比较的是 **index 与内存 buffer**
   （`git show :<path>` 取 index，快照写临时文件，`git diff --no-index`），完整覆盖
@@ -958,8 +964,6 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   `request_apply_patch` 已备，V3 明确不做 diff 内 stage）。
 - L2/K10：`GIT_EDITOR` 编辑器提交流（`request_editor` 已备；`git_commit` 仍是
   prompt + `-m`，`--continue` 类操作需终端收尾）。
-- K3：Branch / Remote / Stash / Tag / Worktree 列表的 TTL 缓存（30/10/5s）；
-  现按事件/安装序列重取，只有 in-flight 去重。
 - V2：右键 "Open in New Window"。
 - L1：`:git <subcommand>` 命令族（现只有一个汇总命令）。
 - K8：dirty 检测之外的 unpushed 判定只在分支有 upstream 且非 detached 时生效；

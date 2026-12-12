@@ -22,7 +22,8 @@ void assign(std::string &target, sv source) {
 
 // Splits one newline-framed record on NUL, keeping a trailing empty field.
 // The branch format puts a NUL between every pair of fields, so an empty
-// upstream ends the line with a NUL and must still count as its fourth field.
+// upstream is an empty chunk between two NULs and must still count as its
+// fourth field.
 std::vector<sv> split_fields(sv line) {
   std::vector<sv> fields;
   std::size_t pos = 0;
@@ -83,10 +84,10 @@ Branches_result parse_branches(sv raw) {
       continue; // the final newline's empty tail, never a record
 
     const std::vector<sv> fields = split_fields(line);
-    if (fields.size() != 4) {
+    if (fields.size() != 5) {
       return Branches_result{
           std::nullopt,
-          "branch: record " + std::to_string(index) + ": expected 4 fields (" +
+          "branch: record " + std::to_string(index) + ": expected 5 fields (" +
               std::to_string(fields.size()) + ")"};
     }
     const sv refname = fields[0];
@@ -103,6 +104,7 @@ Branches_result parse_branches(sv raw) {
     assign(entry.short_name, fields[1]);
     entry.is_head = fields[2] == "*";
     assign(entry.upstream, fields[3]);
+    assign(entry.oid, fields[4]);
     entry.is_remote = is_remote;
     entries.push_back(std::move(entry));
     ++index;

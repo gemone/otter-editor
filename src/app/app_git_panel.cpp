@@ -172,6 +172,9 @@ build_branch_rows(const std::vector<git::Branch_entry> &entries) {
       name.erase(0, kHeads.size());
     ui::Git_view::Row row;
     row.name = name;
+    // The full tip oid: a single click opens that commit's detail, and the
+    // History rows carry the same identity.
+    row.id = branch.oid;
     row.text = std::string(branch.is_head ? "* " : "  ") + name;
     if (!branch.upstream.empty())
       row.text += " -> " + branch.upstream;
@@ -1054,6 +1057,29 @@ void App::open_commit_detail(const git::Commit_detail &detail) {
   static_cast<void>(open_buffer_text(title, std::move(text), true));
 }
 
+bool App::git_panel_request_commit(const std::string &oid) {
+  if (oid.empty() || git_log_cache_ == nullptr)
+    return false;
+  // A cached detail is immutable: open it at once. Otherwise ask and keep the
+  // oid; the service tick opens the buffer when the read installs.
+  if (const git::Commit_detail *detail = git_log_cache_->detail(oid)) {
+    open_commit_detail(*detail);
+    return true;
+  }
+  const bool submitted = git_log_cache_->ensure_detail(oid);
+  if (!submitted && !git_log_cache_->in_flight()) {
+    // The cache declined (no repository, or a backoff from a recent failure):
+    // no read is coming, so do not park a "Loading commit…".
+    status_notice_ = "Commit detail unavailable";
+    return false;
+  }
+  if (!git_pending_commit_oid_ || *git_pending_commit_oid_ != oid) {
+    git_pending_commit_oid_ = oid;
+    status_notice_ = "Loading commit…";
+  }
+  return true;
+}
+
 void App::clear_stash_loading_notice() {
   if (status_notice_ == "Loading stash…" ||
       status_notice_ == "A stash diff is still loading")
@@ -1431,11 +1457,14 @@ void App::git_panel_activate(const ui::Git_view::Row &row) {
   // The row's meaning comes from the tab, not the callback payload: the ref
   // lists carry no path and the data tabs carry their identity in `id`.
   if (git_panel_tabs_.active == kBranchesTab) {
-    // A single click only selects the row; the keyboard (Enter) and the
-    // double click run the checkout (docs/phase18-git.md: click views,
-    // double click checks out). A stray click must not mutate the tree.
-    if (git_panel_->activate_clicks() == 1)
+    // A single click views the branch's latest commit in the read-only detail
+    // buffer; the keyboard (Enter) and the double click run the checkout
+    // (docs/phase18-git.md: click views, double click checks out). A stray
+    // click must not mutate the tree.
+    if (git_panel_->activate_clicks() == 1) {
+      static_cast<void>(git_panel_request_commit(row.id));
       return;
+    }
     command::Command *checkout =
         commands_.find_by_name("git_checkout_branch");
     if (checkout == nullptr) {
@@ -1456,26 +1485,7 @@ void App::git_panel_activate(const ui::Git_view::Row &row) {
     return;
   }
   if (git_panel_tabs_.active == kHistoryTab) {
-    const std::string &oid = row.id;
-    if (oid.empty() || git_log_cache_ == nullptr)
-      return;
-    // A cached detail is immutable: open it at once. Otherwise ask and keep
-    // the oid; the service tick opens the buffer when the read installs.
-    if (const git::Commit_detail *detail = git_log_cache_->detail(oid)) {
-      open_commit_detail(*detail);
-      return;
-    }
-    const bool submitted = git_log_cache_->ensure_detail(oid);
-    if (!submitted && !git_log_cache_->in_flight()) {
-      // The cache declined (no repository, or a backoff from a recent
-      // failure): no read is coming, so do not park a "Loading commit…".
-      status_notice_ = "Commit detail unavailable";
-      return;
-    }
-    if (!git_pending_commit_oid_ || *git_pending_commit_oid_ != oid) {
-      git_pending_commit_oid_ = oid;
-      status_notice_ = "Loading commit…";
-    }
+    static_cast<void>(git_panel_request_commit(row.id));
     return;
   }
   if (git_panel_tabs_.active == kStashTab) {

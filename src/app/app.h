@@ -2253,6 +2253,10 @@ private:
   void git_panel_history_more();
   // Open (or focus) the generated read-only buffer for one commit detail.
   void open_commit_detail(const git::Commit_detail &detail);
+  // Open the commit detail for `oid`: a cached detail opens at once; else a
+  // read is queued and the pending oid parks until the service tick opens it.
+  // Returns false for an empty oid, a missing cache, or a declined read.
+  bool git_panel_request_commit(const std::string &oid);
   // Drain the in-flight stash patch read: a settled slot opens the generated
   // read-only buffer, or reports the failure. True when the state changed.
   bool service_git_stash_patch();

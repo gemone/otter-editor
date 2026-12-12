@@ -884,9 +884,10 @@ function otter.git.diff(range, path, a, b) end
 ---"tags" | "remotes" | "history" | "stash" | "worktrees". The Status table
 ---carries {tab, path, index, worktree, unmerged, group}; group is "staged" |
 ---"unstaged" | "conflicts" (an index letter other than space is staged unless
----the row is unmerged). The Branches table carries {tab, name}, name being the
----branch without the current marker or upstream suffix; Tags carries {tab,
----name, oid} (oid is the short object name the tag points at) and Remotes
+---the row is unmerged). The Branches table carries {tab, name, oid}: name is
+---the branch without the current marker or upstream suffix and oid is the
+---branch tip's full object name; Tags carries {tab, name, oid} (oid is the
+---short object name the tag points at) and Remotes
 ---{tab, name}. The History table carries {tab, oid, subject}; Stash {tab, ref,
 ---message}; Worktrees {tab, path, branch, current, dirty, locked} (path is the
 ---worktree root, branch is "(detached)" when HEAD is detached).
@@ -1176,14 +1177,18 @@ function otter.git.set_history_all(all) end
 --     { label = "Open diff", command = "git_panel_open" },
 --   },
 --   branches = {
---     { label = "Checkout",     command = "git_checkout_branch" },
---     { label = "Merge",        command = "git_merge_branch" },
---     { label = "Rebase onto…", command = "git_rebase_branch" },
---     { label = "Abort merge",  command = "git_merge_abort" },
---     { label = "Abort rebase", command = "git_rebase_abort" },
+--     { label = "Checkout",        command = "git_checkout_branch" },
+--     { label = "Merge",           command = "git_merge_branch" },
+--     { label = "Rebase onto…",    command = "git_rebase_branch" },
+--     { label = "Abort merge",     command = "git_merge_abort" },
+--     { label = "Abort rebase",    command = "git_rebase_abort" },
+--     { label = "Create branch…",  command = "git_branch_create" },
+--     { label = "Rename branch…",  command = "git_branch_rename" },
+--     { label = "Delete branch",   command = "git_branch_delete" },
 --   },
 --   history = {
 --     { label = "Open commit",        command = "git_panel_open" },
+--     { label = "Checkout",           command = "git_history_checkout" },
 --     { label = "Copy hash",          command = "git_copy_hash" },
 --     { label = "Revert commit",      command = "git_revert_commit" },
 --     { label = "Abort revert",       command = "git_revert_abort" },
@@ -1320,7 +1325,9 @@ otter.git.panel = {}
 -- "worktree_repair"|"tag_create"|"tag_delete"|"remote_add"|"remote_remove"|
 -- "branch_create"|"branch_delete"|"branch_rename"|
 -- "undo"|"redo", target = string} ("" when the operation has no single
--- target). on_git_conflict fires when a smart merge, a rebase, a
+-- target; op="checkout" targets the branch name for a smart checkout and the
+-- 7-char oid for a History checkout). on_git_conflict fires when a smart
+-- merge, a rebase, a
 -- single-commit revert, a cherry-pick, a stash pop or a stash apply leaves
 -- conflicts with
 -- {op = "merge"|"rebase"|"revert"|"cherry_pick"|"stash_pop"|"stash_apply",

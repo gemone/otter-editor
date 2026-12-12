@@ -216,7 +216,8 @@ Discovery discover_repo(const std::filesystem::path &workspace_root,
 const std::vector<std::string> &branch_list_argv() {
   static const std::vector<std::string> argv{
       "branch", "--sort=refname", "-a",
-      "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)"};
+      "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)"
+      "%00%(objectname)"};
   return argv;
 }
 

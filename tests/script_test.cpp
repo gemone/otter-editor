@@ -6594,6 +6594,14 @@ TEST_CASE("git bindings: panel_selection reports the active tab and name") {
   REQUIRE(lua_type(view, "SEL_BRANCH") == sol::type::table);
   CHECK(view["SEL_BRANCH"]["tab"].get<std::string>() == "branches");
   CHECK(view["SEL_BRANCH"]["name"].get<std::string>() == "feature");
+  const std::string branch_oid =
+      view["SEL_BRANCH"]["oid"].get<std::string>();
+  CHECK_FALSE(branch_oid.empty());
+  const auto feature_ref =
+      otter::git::run(root, {"rev-parse", "refs/heads/feature"},
+                      otter::git::k_status_timeout);
+  REQUIRE(feature_ref.ok());
+  CHECK(branch_oid == trim_lines(feature_ref.out));
 
   // Tags carry the tab, the name and the short oid the tag points at.
   git_panel_goto(app, panel, "Tags");
@@ -7065,9 +7073,9 @@ TEST_CASE("git menu: the built-in plugin fills every tab table") {
   CHECK(names("remotes") ==
         std::vector<std::string>{"git_remote_add", "git_remote_remove"});
   CHECK(names("history") ==
-        std::vector<std::string>{"git_panel_open", "git_copy_hash",
-                                 "git_revert_commit", "git_revert_abort",
-                                 "git_cherry_pick_commit",
+        std::vector<std::string>{"git_panel_open", "git_history_checkout",
+                                 "git_copy_hash", "git_revert_commit",
+                                 "git_revert_abort", "git_cherry_pick_commit",
                                  "git_cherry_pick_abort"});
   CHECK(names("stash") ==
         std::vector<std::string>{"git_panel_open", "git_stash_pop",
@@ -8360,7 +8368,8 @@ TEST_CASE("git actions: a read-only instance refuses the tag and remote writes")
   roll_window();
   const char *const history_writes[] = {"git_revert_commit", "git_revert_abort",
                                         "git_cherry_pick_commit",
-                                        "git_cherry_pick_abort"};
+                                        "git_cherry_pick_abort",
+                                        "git_history_checkout"};
   for (const char *name : history_writes)
     refused(name);
 
@@ -10297,6 +10306,182 @@ TEST_CASE("git undo: a smart checkout records and undo returns to the "
   CHECK(git_text(root, {"symbolic-ref", "--short", "HEAD"}).find("feature") ==
         0);
   CHECK(read_bytes(root / "b.txt") == "feature\n");
+}
+
+TEST_CASE("git actions: history checkout detaches and undo returns to the "
+          "branch") {
+  const auto root = make_git_repo("otter_ext16_history_checkout");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string older = git_head_oid(root);
+  git_write(root / "a.txt", "two\n");
+  commit_all(root, "second");
+  const std::string main_head = git_head_oid(root);
+  REQUIRE(main_head != older);
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+  )lua");
+
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  // Rows are newest first: the older commit is the second row.
+  REQUIRE(panel->rows()[1].id == older);
+  REQUIRE(panel->select_row(1));
+
+  const std::string short_older = older.substr(0, 7);
+  execute_command(fx.app, "git_history_checkout");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "checkout" &&
+           view["TARGET"].get<std::string>() == short_older;
+  });
+  // The hook fires after the undo entry is recorded, so undo is ready here.
+  CHECK(git_head_oid(root) == older);
+  // A detached checkout reports the literal branch name "HEAD".
+  CHECK(checked_out_branch(root) == "HEAD");
+
+  // Undo restores the before state: the main branch at its original head.
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "undo"; });
+  CHECK(git_head_oid(root) == main_head);
+  CHECK(checked_out_branch(root) == "main");
+
+  // Redo returns to the detached older commit.
+  view.safe_script("OP = ''");
+  execute_command(fx.app, "git_redo");
+  pump_service_until(fx.app,
+                     [&] { return view["OP"].get<std::string>() == "redo"; });
+  CHECK(git_head_oid(root) == older);
+  CHECK(checked_out_branch(root) == "HEAD");
+}
+
+TEST_CASE("git actions: history checkout refuses without a History row") {
+  const auto root = make_git_repo("otter_ext16_history_checkout_refuse");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string head = git_head_oid(root);
+
+  Smart_app fx(root);
+  // No panel at all: panel_selection() is nil, so the command refuses.
+  execute_command(fx.app, "git_history_checkout");
+  pump_service_until(
+      fx.app, [&] { return notice_contains(fx.app, "Select a History row"); });
+  CHECK(checked_out_branch(root) == "main");
+  CHECK(git_head_oid(root) == head);
+
+  // A non-History tab carries no History row: the same refusal, no write.
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "Status");
+  execute_command(fx.app, "git_history_checkout");
+  pump_service_until(
+      fx.app, [&] { return notice_contains(fx.app, "Select a History row"); });
+  CHECK(checked_out_branch(root) == "main");
+  CHECK(git_head_oid(root) == head);
+}
+
+TEST_CASE("git actions: history checkout passes an explicit --detach") {
+  const auto root = make_git_repo("otter_ext16_history_checkout_detach");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string older = git_head_oid(root);
+  git_write(root / "a.txt", "two\n");
+  commit_all(root, "second");
+  REQUIRE(git_head_oid(root) != older);
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP, TARGET = "", ""
+    otter.hook.add("on_git_operation", function(v)
+      OP = v.op or ""
+      TARGET = v.target or ""
+    end)
+    -- Spy on the runner: the command must keep --detach explicit (a plain
+    -- `git checkout <oid>` detaches too, so the end state cannot pin it).
+    REAL_RUN_ASYNC = otter.git.run_async
+    CHECKOUT_ARGV = nil
+    otter.git.run_async = function(args, cb)
+      if args[1] == "checkout" then CHECKOUT_ARGV = args end
+      return REAL_RUN_ASYNC(args, cb)
+    end
+  )lua");
+  REQUIRE(fx.app.git_panel_toggle());
+  auto *panel = fx.app.git_panel_view();
+  REQUIRE(panel != nullptr);
+  git_panel_goto(fx.app, panel, "History");
+  pump_service_until(fx.app, [&] { return panel->rows().size() == 2; });
+  REQUIRE(panel->rows()[1].id == older);
+  REQUIRE(panel->select_row(1));
+
+  execute_command(fx.app, "git_history_checkout");
+  pump_service_until(fx.app, [&] {
+    return view["OP"].get<std::string>() == "checkout" &&
+           view["TARGET"].get<std::string>() == older.substr(0, 7);
+  });
+  REQUIRE(lua_type(view, "CHECKOUT_ARGV") == sol::type::table);
+  const sol::table argv = view["CHECKOUT_ARGV"];
+  CHECK(argv[1].get<std::string>() == "checkout");
+  CHECK(argv[2].get<std::string>() == "--detach");
+  CHECK(argv[3].get<std::string>() == older);
+  CHECK(git_head_oid(root) == older);
+  CHECK(checked_out_branch(root) == "HEAD");
+}
+
+TEST_CASE("git actions: history checkout rejects invalid and missing commits") {
+  const auto root = make_git_repo("otter_ext16_history_checkout_bad");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  const std::string head = git_head_oid(root);
+
+  Smart_app fx(root);
+  sol::state_view view(fx.app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    OP = ""
+    otter.hook.add("on_git_operation", function(v) OP = v.op or "" end)
+  )lua");
+
+  // A non-hex oid is refused before any process starts.
+  view.safe_script(
+      "otter.git.panel_selection = function() "
+      "return { tab = 'history', oid = 'not-hex' } end");
+  execute_command(fx.app, "git_history_checkout");
+  pump_service_until(
+      fx.app, [&] { return notice_contains(fx.app, "Invalid commit id"); });
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK(git_head_oid(root) == head);
+  CHECK(checked_out_branch(root) == "main");
+
+  // A well-formed oid that names no commit fails through git, emits no hook
+  // and records no undo entry.
+  const std::string missing(40, 'd');
+  view.safe_script("otter.git.panel_selection = function() "
+                   "return { tab = 'history', oid = '" +
+                   missing + "' } end");
+  execute_command(fx.app, "git_history_checkout");
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, missing); });
+  CHECK(view["OP"].get<std::string>().empty());
+  CHECK(git_head_oid(root) == head);
+  execute_command(fx.app, "git_undo");
+  pump_service_until(fx.app,
+                     [&] { return notice_contains(fx.app, "Nothing to undo"); });
+  CHECK(git_head_oid(root) == head);
 }
 
 TEST_CASE("git undo: hard mode confirms the card and discards worktree "

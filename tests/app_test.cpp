@@ -12516,7 +12516,7 @@ TEST_CASE("git panel: a workspace switch drops and reloads the tab data") {
     CHECK(row.text.find("feature") == std::string::npos);
 }
 
-TEST_CASE("git panel: a single click on a Branches row only selects") {
+TEST_CASE("git panel: a single click on a Branches row does not check out") {
   REQUIRE(g_dummy_env);
   Diff_repo repo("otter_app_git_panel_click_branch");
   force_branch_main(repo.root);
@@ -12539,8 +12539,9 @@ TEST_CASE("git panel: a single click on a Branches row only selects") {
   REQUIRE(view->rows()[0].text == "* feature");
   REQUIRE(view->rows()[1].text == "  main");
 
-  // Select main (the row a click would mutate from) and single-click it: the
-  // working tree must not move and the action must not even dispatch.
+  // Select main (the row a click could mutate from) and single-click it: the
+  // click views that commit's detail, never a checkout, so the working tree
+  // must not move and the checkout action must not dispatch.
   otter::test::run_command(app, "list_next");
   REQUIRE(view->rows()[view->selected()].text == "  main");
   view->activate_for_test(/*clicks=*/1);
@@ -12557,6 +12558,82 @@ TEST_CASE("git panel: a single click on a Branches row only selects") {
   // The double click still dispatches the checkout.
   view->activate_for_test(/*clicks=*/2);
   CHECK(app.status_notice() == "No git action plugin");
+}
+
+TEST_CASE("git panel: a single click on a branch row opens its latest commit") {
+  REQUIRE(g_dummy_env);
+  Diff_repo repo("otter_app_git_panel_click_detail");
+  force_branch_main(repo.root);
+  write_repo_file(repo.root / "a.txt", "one\n");
+  commit_all(repo.root, "base");
+  REQUIRE(otter::git::run(repo.root, {"checkout", "-q", "-b", "feature"},
+                          otter::git::k_local_timeout)
+              .ok());
+  write_repo_file(repo.root / "b.txt", "feature\n");
+  commit_all(repo.root, "feature work");
+  const auto git_run = [&](std::vector<std::string> args) {
+    std::string out =
+        otter::git::run(repo.root, std::move(args), otter::git::k_local_timeout)
+            .out;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r'))
+      out.pop_back();
+    return out;
+  };
+  const std::string feature_oid = git_run({"rev-parse", "HEAD"});
+  const std::string feature_short = git_run({"rev-parse", "--short", "HEAD"});
+  REQUIRE_FALSE(feature_oid.empty());
+  REQUIRE(otter::git::run(repo.root, {"checkout", "-q", "main"},
+                          otter::git::k_local_timeout)
+              .ok());
+
+  // The plugin is needed for the double click's checkout.
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  const Scoped_env_var no_session("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  otter::test::Leader_guard leader("<space>");
+
+  App app;
+  otter::test::hide_files_panel(app);
+  const auto base = otter::sdl::base_path();
+  REQUIRE(base);
+  app.script()->loader()->load_all(*base);
+  pump_service_until(app, [&] {
+    return app.script()->loader()->is_loaded("git") &&
+           cache_bound_to(app, repo.root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.git_panel_toggle());
+  auto *view = app.git_panel_view();
+  REQUIRE(view != nullptr);
+  git_panel_go_to(app, "Branches");
+  pump_service_until(app, [&] { return view->rows().size() == 2; });
+
+  std::size_t feature_row = view->rows().size();
+  for (std::size_t i = 0; i < view->rows().size(); ++i)
+    if (view->rows()[i].text == "  feature")
+      feature_row = i;
+  REQUIRE(feature_row < view->rows().size());
+  REQUIRE(view->select_row(feature_row));
+
+  // A single click opens the feature tip's read-only commit detail and must
+  // not move HEAD off main.
+  const std::size_t before = app.tab_count();
+  view->activate_for_test(/*clicks=*/1);
+  pump_service_until(app, [&] { return app.tab_count() == before + 1; });
+  CHECK(app.tab_display_name(app.active_tab_index()) ==
+        feature_short + " (commit)");
+  CHECK(text_of(app.document()).find(feature_oid) != std::string::npos);
+  CHECK(git_run({"rev-parse", "--abbrev-ref", "HEAD"}) == "main");
+
+  // The double click still runs the checkout. SDL delivers it as two presses:
+  // the first already opened the preview, so its read-only tab remains (the
+  // file tree's "first click already acted" model).
+  view->activate_for_test(/*clicks=*/2);
+  pump_service_until(app, [&] {
+    return git_run({"rev-parse", "--abbrev-ref", "HEAD"}) == "feature";
+  });
+  CHECK(app.tab_count() == before + 1);
 }
 
 TEST_CASE("git panel: showing a hidden panel reloads its stale ref tab") {
@@ -13824,8 +13901,8 @@ TEST_CASE("git menu: every tab builds its own card") {
   app.pump_frame_for_test();
   REQUIRE(app.popup_count() == 0);
 
-  // History: Open commit / Copy hash / Revert commit / Abort revert /
-  // Cherry-pick commit / Abort cherry-pick, titled by the short oid.
+  // History: Open commit / Checkout / Copy hash / Revert commit / Abort
+  // revert / Cherry-pick commit / Abort cherry-pick, titled by the short oid.
   git_panel_go_to(app, "History");
   pump_service_until(app, [&] { return !view->rows().empty(); });
   REQUIRE(view->active_tab_name() == "history");
@@ -13833,7 +13910,7 @@ TEST_CASE("git menu: every tab builds its own card") {
   REQUIRE_FALSE(short_oid.empty());
   right_press_git_row(app, *view, 0);
   REQUIRE(app.popup_count() == 1);
-  CHECK(app.popup_action_count() == 6);
+  CHECK(app.popup_action_count() == 7);
   CHECK(app.popup_front_title() == short_oid);
   otter::sdl::push_key(otter::sdl::Key::escape);
   app.pump_frame_for_test();

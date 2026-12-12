@@ -381,7 +381,7 @@ void Git_bindings::bind_all(sol::state &lua) {
 
   // otter.git.panel_selection(): the selected row of the panel's ACTIVE tab,
   // or nil. The tab drives the shape: the Status table keeps its porcelain
-  // fields, Branches answer {tab, name}, Tags {tab, name, oid}, Remotes
+  // fields, Branches answer {tab, name, oid}, Tags {tab, name, oid}, Remotes
   // {tab, name}, History {tab, oid, subject}, Stash {tab, ref, message} and
   // Worktrees the branch/state tuple. A header (and a missing panel)
   // answers nil.
@@ -409,6 +409,7 @@ void Git_bindings::bind_all(sol::state &lua) {
           out["tab"] = tab;
           if (tab == "branches") {
             out["name"] = row.name;
+            out["oid"] = row.id;
             return sol::make_object(view, out);
           }
           if (tab == "tags") {

@@ -780,11 +780,17 @@ end
 
 -- Run one write flow and record the state move it made. `run` receives a
 -- `done` callback and reports ONE terminal outcome: done(true) on success,
--- done(false) on a failure, refusal or cancellation.
-local function with_undo(kind, label, run)
+-- done(false) on a failure, refusal or cancellation. `after_record` (when
+-- set) runs once the undo entry is in place, so a hook fired there can undo
+-- the move it names.
+local function with_undo(kind, label, run, after_record)
   capture_state(function(before)
     if before == nil then
-      run(function() end) -- an unborn head is never recorded
+      run(function(ok)
+        if ok and after_record ~= nil then
+          after_record()
+        end
+      end) -- an unborn head is never recorded
       return
     end
     run(function(ok)
@@ -793,6 +799,9 @@ local function with_undo(kind, label, run)
       end
       capture_state(function(after)
         record_undo(kind, before, after, label)
+        if after_record ~= nil then
+          after_record()
+        end
       end)
     end)
   end)
@@ -2614,6 +2623,56 @@ otter.command.register("git_copy_hash", {
   end,
 })
 
+-- Checks the selected History commit out in detached HEAD through the undo
+-- stack: the record's before-state is the current branch (or a detached
+-- head), so Undo restores it. No confirmation card: a detached checkout
+-- rewrites nothing and is reversible from the history stack.
+otter.command.register("git_history_checkout", {
+  description = "Git: check out the selected commit (detached)",
+  category = "git",
+  handler = function()
+    if not writable() then return end
+    local row = otter.git.panel_selection()
+    if row == nil or row.tab ~= "history" or type(row.oid) ~= "string"
+       or row.oid == "" then
+      post("warn", "Select a History row")
+      return
+    end
+    local oid = row.oid
+    -- Lua patterns have no {4,64} quantifier: spell the length bound out.
+    if #oid < 4 or #oid > 64 or string.match(oid, "^%x+$") == nil then
+      post("warn", "Invalid commit id")
+      return
+    end
+    local short = short_oid(oid)
+    -- The hook and the notice wait for the undo entry: a handler reacting to
+    -- op="checkout" can undo the move it just observed.
+    with_undo("checkout", "check out " .. short, function(done)
+      local id = otter.git.run_async({ "checkout", "--detach", oid },
+        function(result)
+          if result.cancelled then
+            done(false)
+            return
+          end
+          if result.code == 0 then
+            otter.git.refresh_status()
+            done(true)
+          else
+            post("error", failure_text(result, "git checkout failed"))
+            done(false)
+          end
+        end)
+      if id == 0 then
+        post("warn", "Git is unavailable")
+        done(false)
+      end
+    end, function()
+      emit_operation("checkout", short)
+      post("info", "Checked out " .. short .. " (detached)")
+    end)
+  end,
+})
+
 -- One commit reverted into a new commit on top of HEAD. The History row names
 -- the commit; a revert ADDS history instead of rewriting it, so there is no
 -- confirmation card. A conflicted revert leaves HEAD where it was (no undo
@@ -2872,6 +2931,7 @@ if menu ~= nil then
   if menu.history == nil then
     menu.history = {
       { label = "Open commit",        command = "git_panel_open" },
+      { label = "Checkout",           command = "git_history_checkout" },
       { label = "Copy hash",          command = "git_copy_hash" },
       { label = "Revert commit",      command = "git_revert_commit" },
       { label = "Abort revert",       command = "git_revert_abort" },

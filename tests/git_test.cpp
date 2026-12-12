@@ -3834,10 +3834,13 @@ using otter::git::Remote_entry;
 using otter::git::Stash_entry;
 using otter::git::Tag_entry;
 
-// One branch record exactly as the format emits it: four NUL-separated
-// fields and a newline. An empty upstream leaves a NUL before the newline.
+// One branch record exactly as the format emits it: five NUL-separated
+// fields and a newline. An empty upstream leaves a NUL between the HEAD and
+// oid fields. The default oid keeps the four-argument calls valid.
 std::string branch_record(std::string_view refname, std::string_view short_name,
-                          std::string_view head, std::string_view upstream) {
+                          std::string_view head, std::string_view upstream,
+                          std::string_view oid =
+                              "0123456789abcdef0123456789abcdef01234567") {
   std::string out;
   out.append(refname);
   out.push_back('\0');
@@ -3846,6 +3849,8 @@ std::string branch_record(std::string_view refname, std::string_view short_name,
   out.append(head);
   out.push_back('\0');
   out.append(upstream);
+  out.push_back('\0');
+  out.append(oid);
   out.push_back('\n');
   return out;
 }
@@ -4073,10 +4078,12 @@ Git_snapshot settle_git(const std::shared_ptr<Git_slot> &slot) {
 
 } // namespace
 
-TEST_CASE("refs P1 parses four-field branch records and skips pseudo rows") {
+TEST_CASE("refs P1 parses five-field branch records and skips pseudo rows") {
   const std::string raw =
-      branch_record("refs/heads/feature", "feature", " ", "") +
-      branch_record("refs/heads/main", "main", "*", "origin/main") +
+      branch_record("refs/heads/feature", "feature", " ", "",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") +
+      branch_record("refs/heads/main", "main", "*", "origin/main",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") +
       branch_record("(HEAD detached at abc1234)",
                     "(HEAD detached at abc1234)", "*", "") +
       branch_record("refs/remotes/origin/HEAD", "origin", " ", "") +
@@ -4091,6 +4098,7 @@ TEST_CASE("refs P1 parses four-field branch records and skips pseudo rows") {
   CHECK(feature->name == "refs/heads/feature");
   CHECK_FALSE(feature->is_head);
   CHECK(feature->upstream.empty());
+  CHECK(feature->oid == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
   CHECK_FALSE(feature->is_remote);
 
   const Branch_entry *main = find_branch(branches, "main");
@@ -4098,6 +4106,7 @@ TEST_CASE("refs P1 parses four-field branch records and skips pseudo rows") {
   CHECK(main->name == "refs/heads/main");
   CHECK(main->is_head);
   CHECK(main->upstream == "origin/main");
+  CHECK(main->oid == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
   CHECK_FALSE(main->is_remote);
 
   const Branch_entry *remote = find_branch(branches, "origin/main");
@@ -4229,24 +4238,26 @@ TEST_CASE("refs P5 empty input is an empty list and wrong arity is an error") {
   REQUIRE(tags.ok());
   CHECK(tags.entries->empty());
 
-  std::string three_fields;
-  three_fields.append("refs/heads/main");
-  three_fields.push_back('\0');
-  three_fields.append("main");
-  three_fields.push_back('\0');
-  three_fields.append("*");
-  three_fields.push_back('\n');
-  const auto short_branch = otter::git::parse_branches(three_fields);
+  std::string four_fields;
+  four_fields.append("refs/heads/main");
+  four_fields.push_back('\0');
+  four_fields.append("main");
+  four_fields.push_back('\0');
+  four_fields.append("*");
+  four_fields.push_back('\0');
+  four_fields.append("origin/main");
+  four_fields.push_back('\n');
+  const auto short_branch = otter::git::parse_branches(four_fields);
   CHECK_FALSE(short_branch.ok());
   CHECK(short_branch.error.rfind("branch:", 0) == 0);
 
-  std::string five_fields =
+  std::string six_fields =
       branch_record("refs/heads/main", "main", "*", "origin/main");
-  five_fields.pop_back();
-  five_fields.push_back('\0');
-  five_fields.append("extra");
-  five_fields.push_back('\n');
-  const auto long_branch = otter::git::parse_branches(five_fields);
+  six_fields.pop_back();
+  six_fields.push_back('\0');
+  six_fields.append("extra");
+  six_fields.push_back('\n');
+  const auto long_branch = otter::git::parse_branches(six_fields);
   CHECK_FALSE(long_branch.ok());
   CHECK(long_branch.error.rfind("branch:", 0) == 0);
 }
@@ -4281,11 +4292,14 @@ TEST_CASE("refs L1 lists local, remote and upstream branches with one head") {
   REQUIRE(head != nullptr);
   CHECK(head->short_name == base);
   CHECK(head->upstream == "origin/" + base);
+  CHECK(head->oid == chomp(git_ok(root, {"rev-parse", "HEAD"}).out));
   CHECK_FALSE(head->is_remote);
 
   const Branch_entry *feature = find_branch(branches, "feature");
   REQUIRE(feature != nullptr);
   CHECK(feature->upstream.empty());
+  CHECK(feature->oid ==
+        chomp(git_ok(root, {"rev-parse", "refs/heads/feature"}).out));
   CHECK_FALSE(feature->is_remote);
   CHECK_FALSE(feature->is_head);
 

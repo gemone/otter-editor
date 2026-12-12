@@ -6,9 +6,11 @@
 // VERIFIED BYTE LAYOUT (git 2.56.1, recorded in the fixtures):
 //   git branch --sort=refname -a
 //       --format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)
-//     one record per line, four NUL-separated fields and a trailing '\n'.
-//     %(HEAD) is '*' or ' ', and the upstream field is empty when a branch
-//     has none, so a record may end in a NUL right before the newline.
+//                %00%(objectname)
+//     one record per line, five NUL-separated fields and a trailing '\n'.
+//     %(HEAD) is '*' or ' ', the upstream field is empty when a branch has
+//     none (so a record may carry an empty field right before the newline),
+//     and %(objectname) is the branch tip's full oid.
 //     `-a` also prints a detached pseudo row whose "refname" is
 //     "(HEAD detached at <oid>)" and a `refs/remotes/*/HEAD` symref whose
 //     short name is just the remote name; both are skipped.
@@ -36,6 +38,7 @@ struct Branch_entry {
   std::string short_name; // %(refname:short)
   bool is_head = false;   // %(HEAD) == '*'
   std::string upstream;   // %(upstream:short); empty when none
+  std::string oid;        // %(objectname): the branch tip (full oid)
   bool is_remote = false; // refs/remotes/*
 };
 

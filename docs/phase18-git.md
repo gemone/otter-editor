@@ -606,6 +606,7 @@ watcher(.git/*) ──500ms 去抖──▶ cache.dirty
 | EXT13 | 评审修复：staged rename 的 Unstage/Discard 同时处理 `orig_path`（卡片动作内用 `otter.file.exists` 复检重建的旧路径，拒绝覆盖；C 行只 reset 目标；RD 不声称留盘）；stash pop/apply 统一 `has_conflict`，apply 补冲突分支与新 op `stash_apply`，普通失败也 refresh。 |
 | EXT14 | 评审修复：`worktree_add` 支持 existing/new/detached 三模式（`rev-parse` 探测 + "a branch named" 竞态单次回退）；`worktree_remove` 支持 force，dirty/unpushed 首拒后弹二次确认卡，locked/prunable 不弹。 |
 | EXT15 | 本地分支动作：Branches 右键菜单追加 Create branch… / Rename branch… / Delete branch（八行），`<leader>g b` 直达创建。三个 typed 绑定 `branch_create(name, cb)`（`git checkout -b`，创建并检出）、`branch_delete(name, force?, cb)`（`git branch -d`，force 为 `-D`）、`branch_rename(from, to, cb)`（`git branch -m -- from to`）。删除先弹单卡；失败文本含 "not fully merged" 时再弹「Delete branch <name> anyway?」卡，「Delete anyway」动作复检只读后以 force=true 重试一次，其它失败（当前分支 "checked out at" / "used by worktree"、被其它 worktree 使用等）只留原错误。成功发 `on_git_operation`，`op` 为 `branch_create` / `branch_delete` / `branch_rename`，`target` 为分支名（rename 取新名）。 |
+| EXT16 | 两处 V2 交互补齐。① Branches 单击：单击分支行打开该分支最新提交的只读详情（与 History 同一 `open_commit_detail` 缓冲）；Enter 与双击仍走既有 smart checkout。`Branch_entry` 增 `oid`（`%(objectname)`），Branches 行的 `id` 与 `panel_selection` 的 `{tab, name, oid}` 都带全 oid。② History 右键新增 `Checkout`（第二槽，紧跟 Open commit）：`git_history_checkout` 对选中提交跑 `git checkout --detach <oid>`，成功发 `on_git_operation {op="checkout", target=7 位短 oid}` 并记一条 `checkout` undo（Undo 按记录的前态恢复原分支或原 detached head）。 |
 
 ### 16.2 真实可用的 Lua API
 
@@ -616,7 +617,8 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
 - 读：`status()`、`panel_selection()`、`refresh_status()`、`read_only()`、
   `would_overwrite(target, op, cb)`、`repo_root()`（绑定的仓库根，UTF-8；无会话 /
   无内核 / 未绑定仓库时为 `""`；status 行的 path 都相对它）。`panel_selection()`
-  在 Tags 页返回 `{tab, name, oid}`，在 Remotes 页返回 `{tab, name}`。
+  在 Branches 页返回 `{tab, name, oid}`（oid 为分支尖端的全 oid），Tags 页返回
+  `{tab, name, oid}`，Remotes 页返回 `{tab, name}`。
 - 执行：`run_async(args, cb)`、`run_shell_async(line, cb)`、`cancel(id)`。
 - 面板：`panel_toggle()`、`diff(range, path, a, b)`、`edit_lock(on)`。
 - typed 写：`stash_push(message, cb)`、`stash_pop(index, cb)`、
@@ -785,6 +787,21 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   EXT8）后改为 `git log HEAD --branches --remotes --tags`，其它本地/远程分支与
   tag 的提交也进入列表，跨分支 cherry-pick 直接从 History 选取即可（reflog、
   stash、notes 不在范围内）。
+- History 右键 `Checkout`（EXT16，第二槽，紧跟 Open commit）与 Branches 单击预览：
+  选中 History 行跑 `git_history_checkout`，即 `git checkout --detach <oid>`，HEAD
+  移向该提交但保持 detached（不改写历史、无确认卡）。成功发
+  `on_git_operation {op="checkout", target=7 位短 oid}` 并记一条 `checkout` undo，
+  Undo 按记录的前态恢复（原分支用 `git checkout <branch>`，原 detached head 用
+  `--detach <head>`）；失败只留原文、不记 undo。History 菜单因此为七行（Open
+  commit / Checkout / Copy hash / Revert commit / Abort revert / Cherry-pick
+  commit / Abort cherry-pick）。另：Branches 单击一行打开该分支尖端提交的只读
+  详情（与 History 的 Enter/双击用同一个 `open_commit_detail` 缓冲），Enter 与
+  双击仍走 smart checkout；Branches 的 `panel_selection` 因此为
+  `{tab, name, oid}`。SDL 把一次真实双击拆成两次按下（clicks=1 再 clicks=2）：
+  第一次按下已打开详情，第二次按下执行 checkout，所以双击会在检出后留下该提交的
+  只读详情页——与文件树「首次点击已生效」的既有模型一致，不额外做延迟判定。
+  `on_git_operation` 的 `checkout` target 因此在 smart checkout 中是分支名，在
+  History Checkout 中是 7 位短 oid。
 - 状态动作的 rename 双路径（包 A 确认评审修复）：Status 页一条 staged rename
   （index `R`，可再带 worktree `M`/`D`）同时欠两个路径的状态——索引里旧路径
   `orig_path` 的删除与新路径 `path` 的新增。`git_unstage` 用一次
@@ -889,8 +906,7 @@ manifest 对等）；第五节的设计愿望单（`log`/`show`/`commit`/`merge`
   prompt + `-m`，`--continue` 类操作需终端收尾）。
 - K3：Branch / Remote / Stash / Tag / Worktree 列表的 TTL 缓存（30/10/5s）；
   现按事件/安装序列重取，只有 in-flight 去重。
-- V2：Branches 单击查看最新提交；右键 "Open in New Window"；History 右键
-  "Checkout"。
+- V2：右键 "Open in New Window"。
 - L1：`:git <subcommand>` 命令族（现只有一个汇总命令）。
 - K8：dirty 检测之外的 unpushed 判定只在分支有 upstream 且非 detached 时生效；
   无 upstream 分支的独有提交不会触发二次确认（文档声明，移除仍按 git 语义）。

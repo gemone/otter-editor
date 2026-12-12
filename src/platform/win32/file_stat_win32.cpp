@@ -75,6 +75,34 @@ std::optional<File_stat> stat(const std::filesystem::path &path) {
   return from_data(data);
 }
 
+std::optional<File_stat> stat_follow(const std::filesystem::path &path) {
+  // CreateFileW without FILE_FLAG_OPEN_REPARSE_POINT follows a symlink (or a
+  // junction): the handle names the target, which is what the reader opened.
+  // FILE_FLAG_BACKUP_SEMANTICS keeps directories readable.
+  const std::wstring wide = long_path(path).wstring();
+  const HANDLE handle = ::CreateFileW(
+      wide.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE)
+    return std::nullopt;
+  BY_HANDLE_FILE_INFORMATION info{};
+  const BOOL ok = ::GetFileInformationByHandle(handle, &info);
+  ::CloseHandle(handle);
+  if (!ok)
+    return std::nullopt;
+  File_stat out;
+  out.attributes = info.dwFileAttributes;
+  out.is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  out.is_symlink = false; // followed: the target is reported
+  out.is_regular = !out.is_dir;
+  out.size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |
+             static_cast<std::uint64_t>(info.nFileSizeLow);
+  out.mtime_ns = filetime_to_ns(info.ftLastWriteTime);
+  out.ctime_ns = filetime_to_ns(info.ftCreationTime);
+  return out;
+}
+
 std::unordered_map<std::string, File_stat>
 stat_batch(std::span<const Stat_batch_request> requests) {
   std::unordered_map<std::string, File_stat> out;

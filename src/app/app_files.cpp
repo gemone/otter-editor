@@ -16,6 +16,7 @@
 #include "lsp/features.h"
 #include "lsp/position.h"
 #include "platform/config.h"
+#include "platform/file_stat.h"
 #include "platform/heap.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
@@ -110,6 +111,8 @@ void App::forget_path(Tab &t) {
   if (t.session.has_path())
     unwatch_key(watch_key(std::filesystem::path(t.session.path())));
   t.session.adopt("");
+  // No path, no loaded-file baseline: a later save-as records a fresh one.
+  t.loaded_stat.reset();
   // The tab's session row lost its path: the throttled session write must
   // know (the row will now serialize as untitled).
   note_session_change();
@@ -252,9 +255,11 @@ bool App::adopt_external_content(const std::string &path) {
   const std::size_t saved_byte = t.editor.cursor().byte();
   std::string content;
   std::shared_ptr<const platform::Mapped_file> mapped;
-  if (!read_for_open(path, t.session, content, mapped))
+  std::optional<platform::File_stat> loaded_stat;
+  if (!read_for_open(path, t.session, content, mapped, loaded_stat))
     return false;
-  finish_buffer_swap(path, std::move(content), std::move(mapped));
+  finish_buffer_swap(path, std::move(content), std::move(mapped),
+                     std::move(loaded_stat));
   t.editor.select_range(saved_byte, saved_byte);
   if (Editor_pane *focused = focused_editor_pane())
     if (Tab *focused_tab = focused->tab())
@@ -498,6 +503,64 @@ bool App::announce_change(Tab::External_change kind) {
     return true;
   }
   return false;
+}
+
+// A settled git status read just walked the worktree: a checkout, a stash
+// pop or an external tool can rewrite open files with no watcher event this
+// App can route. Stat every open document against the metadata it was
+// loaded/saved with and latch the existing stale notice. This mirrors the
+// watcher policy instead of inventing a second reload path:
+//   - an ACTIVE tab that can resolve now only latches; the same tick's
+//     resolve_external_change owns the decision (clean -> silent adopt,
+//     dirty -> announce posts once, busy -> latch stays);
+//   - a BACKGROUND tab, or an active tab whose resolve has to wait (edit
+//     job, streaming edit, git edit lock), also posts the notice now.
+// The re-check itself NEVER reloads, so a dirty buffer keeps its bytes.
+//
+// Tradeoff (A6): the gate is a real install (install_seq advanced). A
+// rewrite whose porcelain status is unchanged (e.g. one modified file
+// rewritten again) produces no new install, so this fallback cannot see it;
+// the file watcher owns open documents, and this re-check is the fallback
+// for real installs. A stat failure (the file is gone) does NOT latch:
+// deletion stays the watcher's case, so a missed delete is reported by the
+// watcher path rather than guessed here.
+void App::recheck_stale_tabs() {
+  const std::uint64_t active_id = active_tab_id();
+  for (const auto &holder : tabs_) {
+    Tab &t = *holder;
+    if (!t.session.has_path())
+      continue;
+    // The write owns the file; its completion records the fresh metadata.
+    if (save_in_flight_for(t))
+      continue;
+    // Already latched by a watcher event or an earlier install: the notice
+    // was posted then (idempotent against a later watcher event).
+    if (t.external_change != Tab::External_change::none)
+      continue;
+    // Without a load/save baseline there is nothing to compare against
+    // (GIT_EDITOR's message.txt tab and other generated buffers).
+    if (!t.loaded_stat)
+      continue;
+    ++stale_recheck_stats_;
+    // Follow symlinks: the reader consumed the target's bytes.
+    const std::optional<platform::File_stat> now =
+        platform::stat_follow(std::filesystem::path(t.session.path()));
+    if (!now)
+      continue; // gone (A5): the watcher owns the deleted case
+    if (now->mtime_ns == t.loaded_stat->mtime_ns &&
+        now->size == t.loaded_stat->size)
+      continue;
+    t.external_change = Tab::External_change::modified;
+    // Latch-time baseline refresh (A2): this disk state is now the reported
+    // one, so the next unrelated install does not warn again; a FURTHER
+    // rewrite still differs.
+    t.loaded_stat = now;
+    // An active, unblocked tab resolves in the same service tick: its
+    // policy decides adopt-vs-notice, so posting here would double-report.
+    if (t.id == active_id && !reload_blocked() && !git_edit_lock_)
+      continue;
+    post_message(Severity::warn, "file changed on disk");
+  }
 }
 
 // -- file operations ---------------------------------------------------------
@@ -1070,6 +1133,10 @@ bool App::service_save() {
     // drop the cached stat here: the next listing must see the new size.
     stat_cache_.invalidate(std::filesystem::path(path));
     stat_cache_.invalidate_dir(std::filesystem::path(path).parent_path());
+    // The bytes on disk are now this buffer's: record the metadata the
+    // status-install re-check compares against (a save-as lands at `path`;
+    // following symlinks matches the read side).
+    owner->loaded_stat = platform::stat_follow(std::filesystem::path(path));
     history::Save_anchor anchor;
     anchor.blocks = std::move(outcome->blocks);
     if (auto meta = platform::file_metadata(path); meta)

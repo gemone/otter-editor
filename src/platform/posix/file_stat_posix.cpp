@@ -50,6 +50,14 @@ std::optional<File_stat> stat(const std::filesystem::path &path) {
   return from_stat(st);
 }
 
+std::optional<File_stat> stat_follow(const std::filesystem::path &path) {
+  struct stat st{};
+  // stat (not lstat): follow a symlink to the file the reader opened.
+  if (::stat(path.c_str(), &st) != 0)
+    return std::nullopt;
+  return from_stat(st);
+}
+
 std::unordered_map<std::string, File_stat>
 stat_batch(std::span<const Stat_batch_request> requests) {
   std::unordered_map<std::string, File_stat> out;

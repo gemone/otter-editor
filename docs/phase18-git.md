@@ -426,9 +426,19 @@ watcher(.git/*) ──即时置脏──▶ cache.dirty
 `on_git_operation` → `ensure_fresh` → 新快照。
 
 **写操作与打开缓冲**：git 写操作（checkout/reset/merge/stash pop…）可能一次重写大量文件，
-事件速率会超过 watcher 的逐条处理。`on_git_operation` 完成后 App 对**所有打开 tab**做一次
-轻量 stat 比对：mtime/size 变化的按既有 `apply_watch_event` 语义处理（干净缓冲静默重载，
-脏缓冲挂 stale 提示），不重复造第二套重载逻辑。
+事件速率会超过 watcher 的逐条处理。所以 stale 检测不再只依赖 watcher：每次状态轮询**真正
+安装**新快照（`install_seq` 前进；内容相同的 TTL 轮询不触发）后，App 对**所有有基线的
+打开 tab**做一次轻量 stat 比对——mtime/size 对上 tab 打开/保存时记录的 `loaded_stat`
+（跟随符号链接，比对目标文件；`forget_path` 清除基线，GIT_EDITOR 的 `message.txt` 等
+无基线 tab 跳过）。发现被改写时先刷新 `loaded_stat`（同一磁盘状态不会在下一次无关安装
+重复提示），再按 watcher 的既有策略处理：**活动且可立即解析**的 tab 只挂
+`external_change`，由同一 service tick 的 `resolve_external_change` 决定——干净缓冲照旧
+静默重载（与 watcher 路径一致），脏缓冲由 announce 只提示一次；**后台 tab 或解析被阻塞的
+活动 tab**（编辑任务、流式编辑、git 编辑锁）则当场 post 一次 `file changed on disk`。
+这条复查路径本身绝不重载，脏缓冲保留自己的字节，解析仍由既有 resolve 流程接管。
+已知边界：门禁是“真实安装”，若改写后的 porcelain 状态不变（例如已是 ` M` 的文件再次
+被改写）就不会有新安装——打开文档的 watcher 路径负责这种情况，复查只是真实安装时的兜底。
+stat 失败（文件消失）不挂闩：删除仍归 watcher。
 
 ---
 
@@ -664,6 +674,7 @@ watcher(.git/*) ──即时置脏──▶ cache.dirty
 | EXT23 | 评审修复：`worktree move` 的内核 pre-flight 拒绝移动**当前** worktree（`is_current` 且规范化路径等于 `from`；仓库根落在某个 linked worktree 里也算），判定放在目标检查之前，不依赖 `git worktree list` 的报告顺序；git 自身仍会拒绝 main 与 locked worktree。另补两个测试缝 `unwatch_key_for_test` 与 `popup_front_body`。 |
 | EXT24 | 收尾包。① shell lane（`run_shell`，Custom Commands）注入 `GIT_TERMINAL_PROMPT=0` 与 `GIT_OPTIONAL_LOCKS=0`——shell 里跑的 git 同样会卡在凭据提示、同样会为只读查询抢 index.lock；locale 两个变量只给 argv runner，调用方的 `LC_ALL`/`LANG` 原样保留。② 两处原始文本 diff 补齐完整形状：commit 详情 patch 加 `-c core.quotePath=false`，commit 详情与 `stash show` 都追加 `--src-prefix=a/ --dst-prefix=b/`（两者都是展示文本，不进 patch 解析器）。③ git 状态监视补 `<common>/config`（另加 `git_dir/config.worktree`：主 worktree 下它与 `<common>/config.worktree` 是同一文件，linked worktree 下是覆盖项，只在 `extensions.worktreeConfig` 打开时存在）、`<common>/worktrees` 及其一层子目录、`<common>/logs/refs`；MERGE_HEAD 与 rebase 目录**故意不监视**——它们在操作中频繁变动，会引发 status 风暴，要先有去抖才谈得上。worktree 的父目录与一层子目录只在绑定（和 refs 根重同步）时扫描：绑定之后新增的 worktree 由父目录事件宣布，它的 admin 子目录要到下次重绑或 refs 根重同步触发的重扫才被监视，期间 Worktrees 列表靠自己的 5 s TTL 兜底；绑定那一刻还没有任何 worktree 的仓库，直到下次重绑或 refs 根重同步都没有 worktrees 监视。④ 队列深度监控：`Client::queued(Lane)` 读执行器队列，`poll()` 里两条 lane 分别与阈值比较，任一 ≥ 16 记一条 warning（5 s 限频，两条 lane 共用一个时间戳、与发现失败日志各用各的；纯日志、不弹窗）。⑤ Client 析构清扫自己未收口的 editor 会话目录（`request_editor` 建目录即登记，收口时撤销登记，析构兜底删除）。 |
 | EXT25 | Status 右键菜单在既有四行之后追加 Stage all / Unstage all / Commit…（追加不前置，共七行，仍在九行上限内；键位不变，不新增按钮行）。这三行在 `otter.git.menu` 里标记 `row_agnostic = true`（只认布尔 true，缺失或其它值按 false），`Git_menu_action` 携带该位；App 在选点时对这类行跳过 `git_row_identity` 复检，所以面板打开期间的 5 s 状态刷新把行重新分组后，它们不会再以「Git row changed」失败，但仍复检标签页、仓库绑定与命令存活：打开时捕获 `git_cache_->generation()`，选点时若绑定已变（workspace rebind）以「Workspace changed; reopen the menu」丢弃；generation 只在 bind / invalidate_status 时变化，5 s 状态安装不会触发。原有 Stage / Unstage / Discard / Open diff 四行保持行绑定，身份复检不变。 |
+| EXT26 | 状态安装时的 stale 复查：每次状态轮询真正安装新快照（`install_seq` 前进）后，App 对**所有打开 tab** 做一次 stat 比对——不再只靠 watcher 事件，也不再只看活动 tab。每个 tab 在打开/缓冲交换（含 `adopt_external_content`，在读取**之前**取基线，读取竞态偏向提示）成功保存时记录 `loaded_stat`（mtime+size，**跟随符号链接**：读者拿到的是目标文件的字节）；`forget_path` 清除基线，GIT_EDITOR 的 `message.txt` 等无基线 tab 跳过。安装时对每个有路径且有基线的 tab 重新 stat，跳过保存在途、文件已消失（stat 失败不挂闩：删除归 watcher）和已挂闩（`external_change != none`，对后续 watcher 事件幂等）的 tab；mtime/size 不同即置 `external_change = modified` 并把 `loaded_stat` 刷新到本次 stat（同一磁盘状态不在下一次无关安装重复提示，再次改写仍会命中）。提示策略与 watcher 一致：**活动且可立即解析**（非 `reload_blocked()`、非 git 编辑锁）的 tab 只挂闩、不在这里 post——同一 service tick 的 `resolve_external_change` 决定，干净缓冲静默重载（与 watcher 路径相同），脏缓冲由 announce 只提示一次；**后台 tab 或解析被阻塞的活动 tab** 当场按既有文案 post 一次 `file changed on disk`。复查路径本身绝不重载，脏/流式/编辑锁缓冲保留自己的字节。已知边界：门禁是“真实安装”，porcelain 状态不变的再次改写不会产生新安装（打开文档由 watcher 兜底，复查只覆盖真实安装）；内容相同的 TTL 轮询因 `install_seq` 未前进而不触发任何 stat。 |
 
 ### 16.2 真实可用的 Lua API
 

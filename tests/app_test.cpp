@@ -28,6 +28,7 @@
 #include "key/key.h"
 #include "key_helpers.h"
 #include "platform/file_lock.h"
+#include "platform/file_stat.h"
 #include "platform/uri.h"
 #include "render/render.h"
 #include "ui/tab_bar.h"
@@ -10901,6 +10902,383 @@ TEST_CASE("git: a repository workspace installs and serves a snapshot") {
   // first status on its own.
   pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
   CHECK(app.git_cache()->submissions() >= 1);
+}
+
+// -- EXT26: install-time stale re-check -------------------------------------
+// A status install stat-compares every open tab against the metadata it was
+// loaded/saved with; it only latches (never reloads), so dirty buffers keep
+// their bytes.
+
+namespace {
+
+std::size_t notice_count(const App &app, const std::string &text) {
+  std::size_t count = 0;
+  for (const auto &message : app.notifications().history())
+    if (message.text == text)
+      ++count;
+  return count;
+}
+
+// Run the production save command (save_file is private; the command
+// registry is the public seam the keymap uses).
+void save_active(App &app) {
+  const auto *save = app.commands().find_by_name("save_file");
+  REQUIRE(save != nullptr);
+  REQUIRE(app.commands().execute(save->id).has_value());
+}
+
+} // namespace
+
+TEST_CASE("git stale: a status install re-checks every open tab") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_recheck");
+  write_repo_file(root / "a.txt", "alpha\n");
+  write_repo_file(root / "b.txt", "beta\n");
+  commit_all(root, "base");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_client() != nullptr);
+  REQUIRE(app.git_cache() != nullptr);
+  // Baseline install before the tabs open, so the install under test is a
+  // real snapshot change (clean -> modified): install_seq advances.
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file((root / "a.txt").string()));
+  REQUIRE(app.load_file((root / "b.txt").string()));
+  REQUIRE(app.tab_count() == 2);
+  REQUIRE(app.active_tab_index() == 1);
+
+  // No watch event: the non-active tab's path is unwatched before the
+  // rewrite, so only the install-time re-check can see the new bytes.
+  app.unwatch_key_for_test(root / "a.txt");
+  write_repo_file(root / "a.txt", "alpha rewritten on disk\n");
+  const std::size_t stats_before = app.stale_recheck_stats_for_test();
+  const std::uint64_t installs = app.git_cache()->install_seq();
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > installs; });
+
+  CHECK(app.tab_external_change(0) ==
+        otter::app::Tab::External_change::modified);
+  REQUIRE_FALSE(app.notifications().history().empty());
+  CHECK(app.notifications().history().front().text == "file changed on disk");
+  // The real install stats BOTH path tabs (the background one and the
+  // untouched active one): the sweep is not limited to the active tab.
+  CHECK(app.stale_recheck_stats_for_test() == stats_before + 2);
+}
+
+TEST_CASE("git stale: an untouched clean file produces no notice") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_clean");
+  write_repo_file(root / "a.txt", "alpha\n");
+  write_repo_file(root / "b.txt", "beta\n");
+  commit_all(root, "base");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_cache() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file((root / "a.txt").string()));
+  REQUIRE(app.load_file((root / "b.txt").string()));
+  REQUIRE(app.active_tab_index() == 1);
+  const std::size_t before = notice_count(app, "file changed on disk");
+
+  app.unwatch_key_for_test(root / "a.txt");
+  write_repo_file(root / "a.txt", "alpha rewritten on disk\n");
+  const std::uint64_t installs = app.git_cache()->install_seq();
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > installs; });
+
+  // The untouched tab never latches and adds no notice of its own: exactly
+  // the rewritten file's one warning appears (the background rewrite case).
+  CHECK(app.tab_external_change(1) == otter::app::Tab::External_change::none);
+  CHECK(notice_count(app, "file changed on disk") == before + 1);
+}
+
+TEST_CASE("git stale: a dirty buffer keeps its bytes") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_dirty");
+  write_repo_file(root / "a.txt", "alpha\n");
+  write_repo_file(root / "b.txt", "beta\n");
+  commit_all(root, "base");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_cache() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file((root / "a.txt").string()));
+  REQUIRE(app.load_file((root / "b.txt").string()));
+  REQUIRE(app.active_tab_index() == 1);
+  REQUIRE(app.editor().on_text_input("X")); // local edit: dirty
+  const std::string dirty_text = text_of(app.document());
+  const std::size_t dirty_bytes = app.document().byte_length();
+  REQUIRE(dirty_text == "Xbeta\n");
+  const std::size_t before = notice_count(app, "file changed on disk");
+
+  app.unwatch_key_for_test(root / "b.txt");
+  write_repo_file(root / "b.txt", "beta rewritten with different length\n");
+  const std::uint64_t installs = app.git_cache()->install_seq();
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > installs; });
+
+  // Notice only: the install-time re-check latches (no post for an active,
+  // unblocked tab), and the existing resolution policy announces once and
+  // never rewrites a dirty buffer.
+  CHECK(text_of(app.document()) == dirty_text);
+  CHECK(app.document().byte_length() == dirty_bytes);
+  CHECK(app.status_notice() == "file changed on disk");
+  CHECK(notice_count(app, "file changed on disk") == before + 1);
+  REQUIRE_FALSE(app.notifications().history().empty());
+  CHECK(app.notifications().history().front().text == "file changed on disk");
+  // One post, not two: the re-check stays silent and resolve announces once.
+  CHECK(app.notifications().history().front().count == 1);
+}
+
+TEST_CASE("git stale: an identical poll does not re-stat") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_identical");
+  const std::filesystem::path file = root / "a.txt";
+  write_repo_file(file, "one\n");
+  commit_all(root, "base");
+  // Leave the file already modified: every later status poll returns the
+  // SAME snapshot (still ` M`), so install_seq must not advance.
+  write_repo_file(file, "one changed\n");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_cache() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file(file.string()));
+  REQUIRE(app.active_tab_index() == 0);
+
+  app.unwatch_key_for_test(file);
+  const auto loaded = otter::platform::stat(file);
+  REQUIRE(loaded.has_value());
+  const std::uint64_t installs = app.git_cache()->install_seq();
+  const std::size_t before = notice_count(app, "file changed on disk");
+
+  // The bytes change on disk while the porcelain status stays identical.
+  write_repo_file(file, "one changed more\n");
+  const auto rewritten = otter::platform::stat(file);
+  REQUIRE(rewritten.has_value());
+  CHECK(rewritten->size != loaded->size);
+
+  // Force a status read that SETTLES with the same snapshot: install_seq
+  // holds, so the re-check is never entered and no stat/notice happens.
+  // The no-vacuity check below relies on no other status job being in
+  // flight when the settle counter is captured.
+  REQUIRE_FALSE(app.git_cache()->in_flight());
+  const std::size_t settles = app.git_status_settles_for_test();
+  const std::size_t stats_before = app.stale_recheck_stats_for_test();
+  app.git_cache()->mark_dirty();
+  pump_service_until(
+      app, [&] { return app.git_status_settles_for_test() > settles; });
+  CHECK(app.git_cache()->install_seq() == installs);
+  CHECK(app.stale_recheck_stats_for_test() == stats_before);
+  CHECK(notice_count(app, "file changed on disk") == before);
+  CHECK(app.tab_external_change(0) == otter::app::Tab::External_change::none);
+}
+
+TEST_CASE("git stale: a clean active tab adopts silently") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_active_clean");
+  write_repo_file(root / "a.txt", "alpha\n");
+  write_repo_file(root / "b.txt", "beta\n");
+  commit_all(root, "base");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_cache() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file((root / "a.txt").string()));
+  REQUIRE(app.load_file((root / "b.txt").string()));
+  REQUIRE(app.active_tab_index() == 1);
+  const std::size_t before = notice_count(app, "file changed on disk");
+
+  // The ACTIVE tab is rewritten with no watch event. The re-check latches
+  // but stays silent; the same tick's resolve decides, and a clean buffer
+  // takes the watcher's silent-adopt path (no notice).
+  app.unwatch_key_for_test(root / "b.txt");
+  write_repo_file(root / "b.txt", "beta rewritten on disk\n");
+  const std::uint64_t installs = app.git_cache()->install_seq();
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > installs; });
+
+  CHECK(text_of(app.document()) == "beta rewritten on disk\n");
+  CHECK(app.tab_external_change(1) == otter::app::Tab::External_change::none);
+  CHECK(notice_count(app, "file changed on disk") == before);
+}
+
+TEST_CASE("git stale: a deleted file does not latch") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_deleted");
+  write_repo_file(root / "a.txt", "alpha\n");
+  write_repo_file(root / "b.txt", "beta\n");
+  commit_all(root, "base");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_cache() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file((root / "a.txt").string()));
+  REQUIRE(app.load_file((root / "b.txt").string()));
+  const std::size_t before = notice_count(app, "file changed on disk");
+
+  // Removing a tracked file changes the status (D), so a real install lands;
+  // the re-check's stat fails and must NOT latch: deletion belongs to the
+  // watcher, which alone may drop the path and post the deleted notice.
+  app.unwatch_key_for_test(root / "a.txt");
+  std::error_code ec;
+  std::filesystem::remove(root / "a.txt", ec);
+  REQUIRE_FALSE(ec);
+  const std::uint64_t installs = app.git_cache()->install_seq();
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > installs; });
+
+  CHECK(app.tab_external_change(0) == otter::app::Tab::External_change::none);
+  CHECK(app.tab_external_change(1) == otter::app::Tab::External_change::none);
+  CHECK(notice_count(app, "file changed on disk") == before);
+}
+
+TEST_CASE("git stale: an already latched tab is not re-reported") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_latched");
+  write_repo_file(root / "a.txt", "alpha\n");
+  write_repo_file(root / "b.txt", "beta\n");
+  commit_all(root, "base");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_cache() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file((root / "a.txt").string()));
+  REQUIRE(app.load_file((root / "b.txt").string()));
+
+  app.unwatch_key_for_test(root / "a.txt");
+  write_repo_file(root / "a.txt", "alpha rewritten on disk\n");
+  const std::uint64_t first = app.git_cache()->install_seq();
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > first; });
+  REQUIRE(app.tab_external_change(0) ==
+          otter::app::Tab::External_change::modified);
+  REQUIRE(notice_count(app, "file changed on disk") == 1);
+
+  // A second real install (the file is staged now: M -> M staged): the
+  // already-latched tab is skipped, so the notice is not repeated.
+  REQUIRE(
+      otter::git::run(root, {"add", "--", "a.txt"}, otter::git::k_local_timeout)
+          .ok());
+  const std::uint64_t second = app.git_cache()->install_seq();
+  app.git_cache()->mark_dirty();
+  pump_service_until(app,
+                     [&] { return app.git_cache()->install_seq() > second; });
+  CHECK(app.tab_external_change(0) ==
+        otter::app::Tab::External_change::modified);
+  CHECK(notice_count(app, "file changed on disk") == 1);
+}
+
+TEST_CASE("git stale: a successful save refreshes the baseline") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_saved");
+  const std::filesystem::path file = root / "a.txt";
+  write_repo_file(file, "one\n");
+  commit_all(root, "base");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_cache() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file(file.string()));
+  app.unwatch_key_for_test(file);
+  REQUIRE(app.editor().on_text_input("X"));
+  const std::size_t notice_before = notice_count(app, "file changed on disk");
+
+  // Save the edit through the real background writer: completion records
+  // the fresh metadata. The counter is taken after the pump: a status
+  // settle that lands during the save may already have stat'ed the tab,
+  // and the direct re-check below must add exactly one more.
+  save_active(app);
+  pump_service_until(app,
+                     [&] { return !app.tab_busy(0) && !app.tab_dirty(0); });
+  const std::size_t stats_before = app.stale_recheck_stats_for_test();
+
+  // The save changed the worktree status (clean -> modified); the re-check
+  // stats the tab and finds it current: no stale notice for our own write.
+  app.recheck_stale_tabs_for_test();
+  CHECK(app.tab_external_change(0) == otter::app::Tab::External_change::none);
+  CHECK(notice_count(app, "file changed on disk") == notice_before);
+  CHECK(app.stale_recheck_stats_for_test() == stats_before + 1);
+}
+
+TEST_CASE("git stale: a save in flight is skipped") {
+  REQUIRE(g_dummy_env);
+  const auto root = make_git_repo("otter_app_stale_saving");
+  const std::filesystem::path file = root / "a.txt";
+  write_repo_file(file, "one\n");
+  commit_all(root, "base");
+  const Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const Scoped_env_var workspace("OTTER_ROOT", root.string().c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.git_cache() != nullptr);
+  pump_service_until(app, [&] {
+    return cache_bound_to(app, root) && app.git_cache()->get().has_value();
+  });
+  REQUIRE(app.load_file(file.string()));
+  app.unwatch_key_for_test(file);
+  const std::size_t stats_before = app.stale_recheck_stats_for_test();
+  const std::size_t notice_before = notice_count(app, "file changed on disk");
+
+  // The disk differs from the loaded baseline, but a save owns the tab: the
+  // write's completion records the metadata, so the re-check must skip it.
+  // save_ stays held until a service tick services the outcome, which makes
+  // the direct re-check deterministic even if the worker already finished.
+  write_repo_file(file, "one rewritten externally\n");
+  save_active(app);
+  app.recheck_stale_tabs_for_test();
+  CHECK(app.tab_external_change(0) == otter::app::Tab::External_change::none);
+  CHECK(app.stale_recheck_stats_for_test() == stats_before);
+  CHECK(notice_count(app, "file changed on disk") == notice_before);
+
+  pump_service_until(app, [&] { return !app.tab_busy(0); });
 }
 
 TEST_CASE("git: a non-repository workspace installs nothing and never polls") {

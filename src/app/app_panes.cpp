@@ -15,6 +15,7 @@
 #include "lsp/features.h"
 #include "lsp/position.h"
 #include "platform/config.h"
+#include "platform/file_stat.h"
 #include "platform/heap.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
@@ -1046,7 +1047,8 @@ bool App::load_file(const std::string &path) {
 
 bool App::read_for_open(const std::string &path, file::File_session &session,
                         std::string &content,
-                        std::shared_ptr<const platform::Mapped_file> &mapped) {
+                        std::shared_ptr<const platform::Mapped_file> &mapped,
+                        std::optional<platform::File_stat> &loaded_stat) {
   // Sweep once per process, on the first open: the sweep is a startup
   // cleanup, so re-scanning the whole temp dir on every open is pure
   // waste (a 100k-entry temp dir would tax every file open). A plain
@@ -1061,6 +1063,12 @@ bool App::read_for_open(const std::string &path, file::File_session &session,
     history::sweep_orphan_payloads();
   }
   file::recover_interrupted_save(path);
+  // The loaded baseline at-or-before the bytes: a rewrite racing the read
+  // then looks newer than what was consumed, so the next status install
+  // errs toward a stale notice rather than silently missing the change.
+  // Follows symlinks: the reader opens the target, so its metadata is the
+  // baseline (platform::stat itself is lstat semantics).
+  loaded_stat = platform::stat_follow(std::filesystem::path(path));
   std::error_code size_ec;
   const auto file_size = std::filesystem::file_size(path, size_ec);
   const bool stream_open = !size_ec && file_size >= stream_threshold_;
@@ -1092,8 +1100,9 @@ bool App::read_for_open(const std::string &path, file::File_session &session,
 bool App::open_tab(const std::string &path) {
   std::string content;
   std::shared_ptr<const platform::Mapped_file> mapped;
+  std::optional<platform::File_stat> loaded_stat;
   file::File_session session;
-  if (!read_for_open(path, session, content, mapped))
+  if (!read_for_open(path, session, content, mapped, loaded_stat))
     return false;
 
   // An untitled, clean active tab is a placeholder — the startup seed, or
@@ -1121,7 +1130,8 @@ bool App::open_tab(const std::string &path) {
     append_tab();
   }
   tab().session = std::move(session);
-  finish_buffer_swap(path, std::move(content), std::move(mapped));
+  finish_buffer_swap(path, std::move(content), std::move(mapped),
+                     std::move(loaded_stat));
   // The opened hook fires only when a NEW tab was appended — a
   // placeholder-replacement (the startup seed) reuses the existing slot,
   // so nothing "opened" — and never while the session restore replays its
@@ -1137,7 +1147,8 @@ bool App::open_tab(const std::string &path) {
 // and run the full open wiring.
 void App::finish_buffer_swap(
     const std::string &path, std::string content,
-    std::shared_ptr<const platform::Mapped_file> mapped) {
+    std::shared_ptr<const platform::Mapped_file> mapped,
+    std::optional<platform::File_stat> loaded_stat) {
   Tab &t = tab();
   // Captured before open_mapped consumes the pointer: the journal decision
   // below depends on HOW the buffer opened, not on the (then empty) handle.
@@ -1253,6 +1264,10 @@ void App::finish_buffer_swap(
       log_.warning(
           "undo history: weak base (identity differs, checked blocks match)");
   }
+  // The metadata captured when the bytes were read (A4: at-or-before the
+  // read): the status-install re-check (App::recheck_stale_tabs) compares it
+  // against the disk to spot a rewrite no watcher event named.
+  t.loaded_stat = std::move(loaded_stat);
   // The buffer now names this file: watch it (the session adopted the path
   // on both the heap and the streaming open paths).
   watch_path(path);
@@ -2069,6 +2084,10 @@ document::Document &App::tab_document_mutable(std::size_t index) {
 
 bool App::tab_dirty(std::size_t index) const {
   return unsaved(*focused_editor_pane()->tabs.at(index));
+}
+
+Tab::External_change App::tab_external_change(std::size_t index) const {
+  return focused_editor_pane()->tabs.at(index)->external_change;
 }
 
 bool App::tab_busy(std::size_t index) const {

@@ -41,6 +41,11 @@ struct File_stat {
 // nullopt when the path cannot be read (missing, permissions, bad name).
 std::optional<File_stat> stat(const std::filesystem::path &path);
 
+// As stat(), but follows symbolic links: the reported size/mtime are the
+// TARGET's (a symlinked document is checked against the bytes its reader
+// actually consumed). nullopt when the path or its target cannot be read.
+std::optional<File_stat> stat_follow(const std::filesystem::path &path);
+
 struct Stat_batch_request {
   std::filesystem::path dir;
   std::vector<std::filesystem::path> children;

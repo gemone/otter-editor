@@ -403,6 +403,10 @@ public:
   // bad-index contract as the const form.
   document::Document &tab_document_mutable(std::size_t index);
   bool tab_dirty(std::size_t index) const;
+  // The tab's latched external change (none / modified / deleted). The
+  // status-install re-check and the watcher write the same latch; tests read
+  // it to prove a background tab noticed a rewrite it never switched to.
+  Tab::External_change tab_external_change(std::size_t index) const;
   // A cut streams into the tab's document, or its save is being written.
   bool tab_busy(std::size_t index) const;
   // Test seams over the single syntax engine: the parse counter proves a
@@ -524,6 +528,20 @@ public:
   // Completed discoveries observed by the service seam (test seam: settles
   // the "did the constructor path reach install" question without sleeps).
   std::uint64_t git_install_count() const { return git_install_count_; }
+  // EXT26 test seams: every SETTLED status read (whether or not it installed
+  // a new snapshot) and every stat the install-time re-check performed. The
+  // pair proves the install_seq gate actually skips the stat sweep on an
+  // identical poll.
+  std::size_t git_status_settles_for_test() const {
+    return git_status_settles_;
+  }
+  std::size_t stale_recheck_stats_for_test() const {
+    return stale_recheck_stats_;
+  }
+  // Drive the re-check directly (the save-in-flight skip needs the job still
+  // held, which a full service tick would already have completed). Same
+  // contract as the install-path call.
+  void recheck_stale_tabs_for_test() { recheck_stale_tabs(); }
 
   // -- otter.git transport (G-K9) -----------------------------------------
   // The App owns the pending-job table (plain slot/generation/cancel state,
@@ -1862,9 +1880,13 @@ private:
   // heap bytes with `session` adopting the path. Nothing live is touched,
   // and a failure posts "Open failed — …". Exactly one of `content` (then
   // non-empty only for a non-empty file) and `mapped` is set.
+  // `loaded_stat` is captured at-or-before the bytes: a rewrite racing the
+  // read must look older than what was consumed, so the next status install
+  // errs toward a stale notice instead of missing the change.
   bool read_for_open(const std::string &path, file::File_session &session,
                      std::string &content,
-                     std::shared_ptr<const platform::Mapped_file> &mapped);
+                     std::shared_ptr<const platform::Mapped_file> &mapped,
+                     std::optional<platform::File_stat> &loaded_stat);
   // Open `path` in a NEW tab and make it active (an untitled, clean active
   // tab is a placeholder the file takes the place of). The read happens
   // first so a failure leaves the tab list untouched.
@@ -1884,7 +1906,8 @@ private:
   // outgoing body first; a brand-new tab's document was never opened, so
   // both close calls are no-ops there.
   void finish_buffer_swap(const std::string &path, std::string content,
-                          std::shared_ptr<const platform::Mapped_file> mapped);
+                          std::shared_ptr<const platform::Mapped_file> mapped,
+                          std::optional<platform::File_stat> loaded_stat);
   // Open the single syntax parse for `t`'s buffer (the extension picks the
   // grammar; streamed documents parse only a viewport window).
   void open_syntax_for(Tab &t, bool park_outgoing = false);
@@ -1946,6 +1969,13 @@ private:
   // wait for the tab's own save or an edit: the latch then stays for the
   // service tick.
   bool resolve_external_change();
+  // Re-check every open document against the metadata it was loaded/saved
+  // with, on a real git status install (install_seq advanced). A rewrite no
+  // watcher event named (a checkout, a stash pop, an external tool) latches
+  // the existing stale notice here. This path never reloads: resolution stays
+  // with the watcher's switch-in flow, so dirty/streaming/edit-locked buffers
+  // keep their bytes.
+  void recheck_stale_tabs();
   // The active buffer cannot be re-read in place right now: an edit job,
   // the tab's own save or a streaming edit is working on it.
   bool reload_blocked() const;
@@ -2103,6 +2133,11 @@ private:
   std::set<std::string> git_watched_;
   // Settled discoveries the service seam installed.
   std::uint64_t git_install_count_ = 0;
+  // EXT26: settled status reads and install-time re-check stats (test seams;
+  // the settle counter lets the identical-poll test wait for a real settle
+  // instead of a submission).
+  std::size_t git_status_settles_ = 0;
+  std::size_t stale_recheck_stats_ = 0;
   // Derived display state (V1b): the status bar label and the tree mark
   // table. Both are rebuilt only when `git_display_stale_` is set (a rebind,
   // an install, a workspace/tree-root move); the mark provider reads the map

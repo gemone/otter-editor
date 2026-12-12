@@ -21,6 +21,7 @@
 #include "lsp/completion.h"
 #include "lsp/features.h"
 #include "lsp/position.h"
+#include "platform/file_stat.h"
 
 namespace otter::app {
 
@@ -49,6 +50,14 @@ public:
   // time; only its notice waits for the switch-in).
   enum class External_change : std::uint8_t { none, modified, deleted };
   External_change external_change = External_change::none;
+
+  // The file metadata this buffer was last loaded from (open, buffer swap,
+  // external adopt) or written to (save completion). A settled git status
+  // install re-checks every open document against it: a worktree rewrite
+  // (checkout, stash pop, an external tool) may land with no watcher event
+  // naming the path, and this is the baseline that spots it. nullopt for an
+  // untitled/generated buffer or a stat that failed at load time.
+  std::optional<platform::File_stat> loaded_stat;
 
   // Merge-marker spans derived from this buffer (G-V4), cached by revision
   // and rebuilt only while the repository reports unmerged rows. The draw

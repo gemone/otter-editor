@@ -1748,8 +1748,17 @@ bool App::service_timers() {
         git_display_generation_ = generation;
         git_display_stale_ = true;
       }
+      const std::uint64_t installs_before = git_cache_->install_seq();
       if (git_cache_->poll()) {
+        ++git_status_settles_;
         git_display_stale_ = true;
+        // A settled status read means the worktree was just walked: a file
+        // may have been rewritten with no watcher event naming it. Re-check
+        // every open document, but only on a REAL install — install_seq
+        // bumps only when the snapshot changed, so an identical TTL poll
+        // never stats.
+        if (git_cache_->install_seq() != installs_before)
+          recheck_stale_tabs();
         // An install is the on_git_status point (G-K9): the snapshot is
         // copied and its operation flags filled BEFORE any callback, so the
         // hook carries the same table otter.git.status() would return.

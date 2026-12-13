@@ -1468,7 +1468,7 @@ bool App::consume_rename_txn(bool forward) {
         return false;
       continue;
     }
-    std::ifstream in(part.path, std::ios::binary);
+    std::ifstream in(platform::path_from_utf8(part.path), std::ios::binary);
     if (!in)
       return false;
     std::ostringstream buffer;

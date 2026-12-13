@@ -97,7 +97,7 @@ std::unordered_map<std::string, File_stat> File_stat_cache::get_batch(
       if (position != cache_.end() && !expired(position->second)) {
         touch_locked(position);
         ++hits_;
-        out.emplace(path.string(), position->second.stat);
+        out.emplace(platform::path_to_utf8(path), position->second.stat);
         continue;
       }
       if (position != cache_.end())
@@ -115,7 +115,7 @@ std::unordered_map<std::string, File_stat> File_stat_cache::get_batch(
   std::unordered_map<std::string, std::size_t> by_parent;
   for (const std::filesystem::path &path : missing) {
     const std::filesystem::path parent = path.parent_path();
-    const std::string key = parent.string();
+    const std::string key = platform::path_to_utf8(parent);
     const auto position = by_parent.find(key);
     if (position == by_parent.end()) {
       by_parent.emplace(key, requests.size());
@@ -131,11 +131,11 @@ std::unordered_map<std::string, File_stat> File_stat_cache::get_batch(
 
   std::lock_guard lock(mutex_);
   for (std::size_t index = 0; index < missing.size(); ++index) {
-    const auto position = found.find(missing[index].string());
+    const auto position = found.find(platform::path_to_utf8(missing[index]));
     if (position == found.end())
       continue;
     store_locked(missing_keys[index], position->second);
-    out.emplace(missing[index].string(), position->second);
+    out.emplace(platform::path_to_utf8(missing[index]), position->second);
   }
   return out;
 }

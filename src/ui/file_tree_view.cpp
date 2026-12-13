@@ -1,4 +1,5 @@
 #include "ui/file_tree_view.h"
+#include "platform/path.h"
 
 #include "render/theme.h"
 
@@ -216,7 +217,7 @@ void File_tree_view::render(render::Backend &backend, const Rect &rect,
       std::optional<std::string> answer;
       if (asks && decorate_) {
         row.index = i;
-        row.path = node.path.string();
+        row.path = platform::path_to_utf8(node.path);
         row.name = node.name;
         row.is_dir = node.is_dir;
         row.is_symlink = node.is_symlink;

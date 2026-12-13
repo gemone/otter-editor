@@ -53,7 +53,7 @@ std::string lower(std::string s) {
 } // namespace
 
 bool looks_like_font_file(const std::string &path) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(platform::path_from_utf8(path), std::ios::binary);
   if (!in)
     return false; // missing, unreadable, or a directory
   unsigned char magic[4] = {};

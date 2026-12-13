@@ -1,4 +1,5 @@
 #include "render/theme.h"
+#include "platform/path.h"
 
 #include <fstream>
 #include <sstream>
@@ -145,7 +146,7 @@ ThemeDef default_theme() {
 }
 
 bool load_theme(const std::string &path, ThemeDef &out) {
-  std::ifstream in(path);
+  std::ifstream in(platform::path_from_utf8(path));
   if (!in)
     return false;
   std::ostringstream buffer;

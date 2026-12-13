@@ -365,7 +365,8 @@ void ScriptLoader::load_default_keymap() {
 std::filesystem::path
 ScriptLoader::builtin_asset(std::string_view relative) const {
   const std::filesystem::path rel =
-      std::filesystem::path("builtin") / std::filesystem::path(relative);
+      std::filesystem::path("builtin") /
+      platform::path_from_utf8(relative);
   if (const std::filesystem::path from_env = platform::resource_dir();
       !from_env.empty())
     return from_env / rel;

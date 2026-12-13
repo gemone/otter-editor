@@ -76,6 +76,11 @@ int echo_child(bool with_stderr, int exit_code) {
 // The environment probe: echoes the value of one variable, or "<unset>" so
 // an inherited variable and a set-but-empty one stay distinguishable.
 int env_child(const char *name) {
+#ifdef _WIN32
+  // The cases compare exact bytes: text mode would turn the trailing newline
+  // into CRLF and every expectation would miss on Windows only.
+  (void)::_setmode(::_fileno(stdout), _O_BINARY);
+#endif
   const char *value = std::getenv(name);
   std::fputs(value != nullptr ? value : "<unset>", stdout);
   std::fputc('\n', stdout);

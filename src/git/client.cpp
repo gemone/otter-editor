@@ -1604,7 +1604,7 @@ Apply_request Client::request_apply_patch(std::filesystem::path repo_root,
                 args.push_back("-R");
               args.push_back("--whitespace=nowarn");
               args.push_back("--");
-              args.push_back(temp.string());
+              args.push_back(path_utf8(temp));
 
               const Command_result result =
                   run(root, args, k_local_timeout, stop);

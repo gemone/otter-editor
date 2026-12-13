@@ -22,6 +22,15 @@ constexpr std::size_t k_max_capture = 8 * 1024 * 1024;
 // and cancellation (quit) observes the stop request promptly.
 constexpr auto k_poll_interval = std::chrono::milliseconds(10);
 
+// A path as UTF-8 bytes: the process layer reads argv and cwd as UTF-8,
+// while path::string() uses the ANSI code page on Windows and may throw for
+// a name outside it — a non-ASCII repository path would then fail to spawn.
+std::string path_utf8(const std::filesystem::path &path) {
+  const std::u8string bytes = path.u8string();
+  return std::string(reinterpret_cast<const char *>(bytes.data()),
+                     bytes.size());
+}
+
 Command_result execute(std::string program, std::vector<std::string> args,
                        std::string cwd, std::chrono::milliseconds timeout,
                        std::stop_token stop,
@@ -411,7 +420,8 @@ Command_result run(const std::filesystem::path &repo,
     if (!replaced)
       merged.emplace_back(std::move(name), std::move(value));
   }
-  return execute("git", args, repo.string(), timeout, stop, std::move(merged));
+  return execute("git", args, path_utf8(repo), timeout, stop,
+                 std::move(merged));
 }
 
 Command_result run_shell(const std::filesystem::path &repo,
@@ -419,11 +429,11 @@ Command_result run_shell(const std::filesystem::path &repo,
                          std::chrono::milliseconds timeout,
                          std::stop_token stop) {
 #if defined(_WIN32)
-  return execute("cmd.exe", {"/c", command_line}, repo.string(), timeout, stop,
-                 shell_hygiene_env());
+  return execute("cmd.exe", {"/c", command_line}, path_utf8(repo), timeout,
+                 stop, shell_hygiene_env());
 #else
-  return execute("/bin/sh", {"-c", command_line}, repo.string(), timeout, stop,
-                 shell_hygiene_env());
+  return execute("/bin/sh", {"-c", command_line}, path_utf8(repo), timeout,
+                 stop, shell_hygiene_env());
 #endif
 }
 

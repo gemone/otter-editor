@@ -2284,10 +2284,15 @@ Editor_request Client::request_editor(std::filesystem::path repo_root,
 
   auto slot = std::make_shared<Editor_slot>();
   const std::filesystem::path work_root = repo_root;
+  // The task captures its own reference: the same call also moves `slot`
+  // into submit_editor, and argument evaluation order is unspecified (MSVC
+  // evaluates right to left). Capturing `slot` there would then copy an
+  // already-moved-from pointer and the worker would lock a null slot->mutex.
+  const std::shared_ptr<Editor_slot> task_slot = slot;
   return submit_editor(
       Lane::network,
       [impl = impl_.get(), work_root, args = std::move(args), timeout,
-       slot](std::stop_token stop) -> Command_result {
+       slot = task_slot](std::stop_token stop) -> Command_result {
         // A setup failure is reported through the runner's spawn_failed
         // path so the caller sees one settle shape for every outcome.
         Command_result setup_failure;

@@ -32,6 +32,10 @@ namespace {
 constexpr DWORD kPipeBuffer = 64 * 1024;
 constexpr DWORD kWriteTimeoutMs = 2000;
 constexpr DWORD kStopGraceMs = 500;
+// One bounded wait per read in the stop drain. The child is dead by then, so
+// a read completes at once with its bytes or EOF; the timeout only fires when
+// a process outside the job still holds the pipe open.
+constexpr DWORD kDrainMs = 500;
 
 std::wstring make_pipe_name() {
   static std::atomic<unsigned long long> counter{0};
@@ -312,13 +316,7 @@ public:
     if (stopped_)
       return;
     stopped_ = true;
-    stopping_ = true;
     alive_ = false;
-    if (stop_event_ != nullptr)
-      ::SetEvent(stop_event_);
-    if (io_.joinable())
-      io_.join();
-
     if (stdin_pipe_ != INVALID_HANDLE_VALUE) {
       ::CloseHandle(stdin_pipe_); // the child sees EOF on stdin
       stdin_pipe_ = INVALID_HANDLE_VALUE;
@@ -345,6 +343,16 @@ public:
       ::CloseHandle(job_);
       job_ = nullptr;
     }
+    // The child and its job are closed, so every write end of the pipes is
+    // gone: what it wrote before exiting is either delivered already or
+    // waiting in a completed overlapped read. Only now may the pump stop —
+    // stopping it first cancelled those reads and lost the bytes, which for
+    // a fast git command read as "exit 0, empty path".
+    stopping_ = true;
+    if (stop_event_ != nullptr)
+      ::SetEvent(stop_event_);
+    if (io_.joinable())
+      io_.join();
     close_stream(out_);
     close_stream(err_);
     if (stop_event_ != nullptr) {
@@ -536,11 +544,14 @@ private:
     }
   }
 
-  void begin_read(Stream &stream) {
+  // `draining` is the stop path's: it runs after the child is gone and must
+  // keep reading until EOF, where the steady state stops issuing reads once
+  // stop() is in flight.
+  void begin_read(Stream &stream, bool draining = false) {
     // A synchronous completion must not stop the pump: keep reading while
     // data is already buffered, otherwise the child eventually blocks on a
     // full stdout pipe while it should be draining stdin.
-    while (!stopping_ && !stream.eof && !stream.pending &&
+    while ((draining || !stopping_) && !stream.eof && !stream.pending &&
            stream.pipe != INVALID_HANDLE_VALUE) {
       ::ResetEvent(stream.event);
       ZeroMemory(&stream.ov, sizeof(stream.ov));
@@ -590,10 +601,40 @@ private:
     stream.pending = false;
   }
 
+  // Runs on the IO thread once stop() has closed the child and its job. Every
+  // write end is gone, so a read can only return bytes the child wrote before
+  // exiting, or EOF: waiting for it is what keeps the tail of the output.
+  // kDrainMs bounds the wait for a process outside the job that still holds
+  // the pipe open.
+  void drain_on_stop() {
+    Stream *streams[2] = {&out_, &err_};
+    for (Stream *stream : streams) {
+      begin_read(*stream, true);
+      while (stream->pending) {
+        if (::WaitForSingleObject(stream->event, kDrainMs) == WAIT_TIMEOUT) {
+          cancel_read(*stream);
+          stream->eof = true;
+          break;
+        }
+        finish_read(*stream);
+        if (stream->eof)
+          break;
+        begin_read(*stream, true);
+      }
+    }
+  }
+
   void io_loop() {
     begin_read(out_);
     begin_read(err_);
-    while (!stopping_) {
+    for (;;) {
+      // stop() latches only after the child and its job are closed; the
+      // drain takes what the child wrote, where breaking out at once used to
+      // cancel the completed reads and drop it.
+      if (stopping_.load()) {
+        drain_on_stop();
+        break;
+      }
       HANDLE waits[3];
       DWORD count = 0;
       int out_index = -1;
@@ -616,8 +657,10 @@ private:
       if (ready == WAIT_FAILED)
         break;
       const int index = static_cast<int>(ready - WAIT_OBJECT_0);
-      if (index == static_cast<int>(count) - 1)
+      if (index == static_cast<int>(count) - 1) {
+        drain_on_stop();
         break; // stop event
+      }
       Stream &stream = index == out_index ? out_ : err_;
       finish_read(stream);
       begin_read(stream);

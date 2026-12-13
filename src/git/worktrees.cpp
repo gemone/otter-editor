@@ -1,5 +1,7 @@
 #include "git/worktrees.h"
 
+#include "platform/path.h"
+
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -19,14 +21,6 @@ namespace {
 
 using sv = std::string_view;
 
-// Git reports paths as UTF-8 bytes. On Windows the narrow path constructor
-// would decode them through the ANSI code page, so build from bytes instead.
-std::filesystem::path path_from_git(sv raw) {
-  std::u8string bytes;
-  bytes.assign(reinterpret_cast<const char8_t *>(raw.data()), raw.size());
-  return std::filesystem::path(bytes);
-}
-
 // One record under construction. Porcelain emits the fields in a fixed
 // order, but the parser reads them independently so an unknown or a future
 // label can never shift the record.
@@ -45,7 +39,7 @@ struct Record {
 void consume_field(Record &record, sv label, sv value) {
   record.has_fields = true;
   if (label == "worktree") {
-    record.path = path_from_git(value);
+    record.path = platform::path_from_utf8(value);
   } else if (label == "HEAD") {
     record.commit_hash.assign(value.data(), value.size());
     record.has_head = true;

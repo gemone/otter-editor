@@ -1,4 +1,5 @@
 #include "git/overwrite.h"
+#include "platform/path.h"
 
 #include <algorithm>
 #include <exception>
@@ -8,16 +9,6 @@ namespace otter::git {
 namespace {
 
 constexpr std::size_t kMax_paths = 50;
-
-std::string path_bytes(const std::filesystem::path &path) {
-  try {
-    const std::u8string bytes = path.u8string();
-    return std::string(reinterpret_cast<const char *>(bytes.data()),
-                       bytes.size());
-  } catch (const std::exception &) {
-    return path.string();
-  }
-}
 
 void insert_path(std::set<std::string> &out, const std::string &path) {
   if (!path.empty())
@@ -40,7 +31,7 @@ int Overwrite_verdict::exit_code() const {
 
 std::string Overwrite_verdict::payload() const {
   if (kind == Overwrite_kind::worktree_elsewhere)
-    return path_bytes(worktree);
+    return platform::path_to_utf8(worktree);
   std::string out;
   for (std::size_t i = 0; i < paths.size(); ++i) {
     if (i != 0)

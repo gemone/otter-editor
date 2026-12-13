@@ -5,6 +5,7 @@
 #include "git/executor.h"
 #include "log/log.h"
 #include "platform/config.h"
+#include "platform/path.h"
 
 #include <atomic>
 #include <chrono>
@@ -211,8 +212,10 @@ Discovery discover_repo(const std::filesystem::path &workspace_root,
     return discovery;
   }
   discovery.kind = Discovery_kind::found;
-  discovery.repo = Repo_info{std::filesystem::path(std::move(root)),
-                             std::filesystem::path(std::move(dir))};
+  // git prints paths as UTF-8; the narrow path constructor would decode
+  // them through the ANSI code page on Windows.
+  discovery.repo = Repo_info{platform::path_from_utf8(root),
+                             platform::path_from_utf8(dir)};
   return discovery;
 }
 
@@ -256,15 +259,6 @@ const std::vector<std::string> &worktree_list_lines_argv() {
   return argv;
 }
 
-// A path as UTF-8 bytes for an argv entry: git prints and accepts UTF-8,
-// while path::string() uses the ANSI code page on Windows and may throw for
-// a name outside it.
-std::string path_utf8(const std::filesystem::path &path) {
-  const std::u8string bytes = path.u8string();
-  return std::string(reinterpret_cast<const char *>(bytes.data()),
-                     bytes.size());
-}
-
 // A worktree path that is safe as a positional argument: absolute, no
 // ASCII control (a NUL cannot ride an argv entry), never a leading '-'
 // (which would read as an option even though it follows "--").
@@ -273,7 +267,7 @@ bool valid_worktree_path(const std::filesystem::path &path) {
     return false;
   std::string text;
   try {
-    text = path_utf8(path);
+    text = platform::path_to_utf8(path);
   } catch (const std::exception &) {
     return false;
   }
@@ -316,7 +310,7 @@ void recover_rebase_branch(Worktree_info &entry, const std::stop_token &stop,
   if (dir.empty())
     return;
 
-  const std::filesystem::path git_dir(dir);
+  const std::filesystem::path git_dir = platform::path_from_utf8(dir);
   std::optional<std::string> head =
       read_marker(git_dir / "rebase-merge" / "head-name");
   if (!head)
@@ -908,7 +902,7 @@ Merge_request Client::request_merge_state(std::filesystem::path repo_root) {
               failed = true;
               error = "rev-parse returned an empty git dir";
             } else {
-              git_dir = std::filesystem::path(dir);
+              git_dir = platform::path_from_utf8(dir);
             }
           }
         }
@@ -1604,7 +1598,7 @@ Apply_request Client::request_apply_patch(std::filesystem::path repo_root,
                 args.push_back("-R");
               args.push_back("--whitespace=nowarn");
               args.push_back("--");
-              args.push_back(path_utf8(temp));
+              args.push_back(platform::path_to_utf8(temp));
 
               const Command_result result =
                   run(root, args, k_local_timeout, stop);
@@ -2522,21 +2516,21 @@ Git_request Client::request_worktree_add(std::filesystem::path repo_root,
   switch (mode) {
   case Worktree_add_mode::existing_branch:
     args.push_back("--");
-    args.push_back(path_utf8(path));
+    args.push_back(platform::path_to_utf8(path));
     args.push_back(branch);
     break;
   case Worktree_add_mode::new_branch:
     args.push_back("-b");
     args.push_back(branch);
     args.push_back("--");
-    args.push_back(path_utf8(path));
+    args.push_back(platform::path_to_utf8(path));
     if (!base.empty())
       args.push_back(base);
     break;
   case Worktree_add_mode::detached:
     args.push_back("--detach");
     args.push_back("--");
-    args.push_back(path_utf8(path));
+    args.push_back(platform::path_to_utf8(path));
     if (!base.empty())
       args.push_back(base);
     break;
@@ -2603,7 +2597,7 @@ Git_request Client::request_worktree_remove(std::filesystem::path repo_root,
   if (force)
     args.push_back("-f");
   args.push_back("--");
-  args.push_back(path_utf8(path));
+  args.push_back(platform::path_to_utf8(path));
 
   auto preflight = [root = repo_root, target = path,
                     force](std::stop_token stop) {
@@ -2705,7 +2699,7 @@ Git_request Client::request_worktree_lock(std::filesystem::path repo_root,
     args.push_back(std::move(reason));
   }
   args.push_back("--");
-  args.push_back(path_utf8(path));
+  args.push_back(platform::path_to_utf8(path));
   return submit_git(std::move(repo_root), std::move(args), k_worktree_timeout);
 }
 
@@ -2716,7 +2710,7 @@ Git_request Client::request_worktree_unlock(std::filesystem::path repo_root,
   if (!valid_worktree_path(path))
     return rejected_git("invalid worktree path");
   return submit_git(std::move(repo_root),
-                    {"worktree", "unlock", "--", path_utf8(path)},
+                    {"worktree", "unlock", "--", platform::path_to_utf8(path)},
                     k_worktree_timeout);
 }
 
@@ -2784,7 +2778,7 @@ Git_request Client::request_worktree_move(std::filesystem::path repo_root,
     return out;
   };
   return submit_git(std::move(repo_root),
-                    {"worktree", "move", "--", path_utf8(from), path_utf8(to)},
+                    {"worktree", "move", "--", platform::path_to_utf8(from), platform::path_to_utf8(to)},
                     k_worktree_timeout, std::move(preflight));
 }
 
@@ -2796,7 +2790,7 @@ Git_request Client::request_worktree_repair(
   for (const std::filesystem::path &path : paths) {
     if (!valid_worktree_path(path))
       return rejected_git("invalid worktree path");
-    args.push_back(path_utf8(path));
+    args.push_back(platform::path_to_utf8(path));
   }
   return submit_git(std::move(repo_root), std::move(args), k_worktree_timeout);
 }

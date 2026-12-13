@@ -1,5 +1,7 @@
 #include "git/presentation.h"
 
+#include "platform/path.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <string>
@@ -122,14 +124,6 @@ bool escapes(const std::filesystem::path &relative) {
   return !relative.empty() && *relative.begin() == "..";
 }
 
-// Git reports paths as UTF-8 bytes. On Windows the narrow path constructor
-// would decode them through the ANSI code page, so build from bytes instead.
-std::filesystem::path from_git_path(const std::string &raw) {
-  std::u8string bytes;
-  bytes.assign(reinterpret_cast<const char8_t *>(raw.data()), raw.size());
-  return std::filesystem::path(bytes);
-}
-
 // Joins `relative` onto `root` one path component at a time. Constructing
 // the git string directly would treat its '/' (or, on Windows, its mixed
 // separators) as the native separator in whatever way path parsing chose;
@@ -211,7 +205,7 @@ Status_marks build_status_marks(const Repo_status &status,
     // canonical tree root: the tree may root itself at any directory (a
     // subdir or a parent of the workspace), so `relative` must never be
     // joined onto the tree root as if it were workspace-relative.
-    const std::filesystem::path absolute = join_components(repo, from_git_path(raw));
+    const std::filesystem::path absolute = join_components(repo, platform::path_from_utf8(raw));
     if (!same_root) {
       const std::filesystem::path in_workspace =
           absolute.lexically_relative(workspace);

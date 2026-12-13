@@ -14,6 +14,10 @@ if is_plat("windows") then
     -- /utf-8 MSVC decodes sources with the system code page, turning those
     -- literals into mojibake (fuzzy matching of non-ASCII file names broke).
     add_cxflags("/utf-8", {force = true})
+    -- The doctest suites (app_test, script_test now) put more code sections
+    -- into one object than MSVC's default cap allows: fatal C1128. The larger
+    -- format is the compiler's own recommendation and costs nothing here.
+    add_cxflags("/bigobj", {force = true})
 else
     set_toolchains("clang")
 end

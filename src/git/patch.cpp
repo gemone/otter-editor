@@ -81,17 +81,100 @@ bool parse_hunk_header(sv line, Hunk &hunk) {
   return pos == line.size() || line[pos] == ' ';
 }
 
+// git C-quotes a path that holds a quote, a backslash or a control byte
+// (and, while core.quotePath is on, non-ASCII bytes): "a/C:\\dir\\x". Undo
+// that so a Windows snapshot path or an awkward POSIX name parses like any
+// other path.
+bool unquote_git_path(sv text, std::string &out) {
+  out.clear();
+  if (text.size() < 2 || text.front() != '"' || text.back() != '"')
+    return false;
+  const std::size_t last = text.size() - 1;
+  for (std::size_t i = 1; i < last; ++i) {
+    const char c = text[i];
+    if (c != '\\') {
+      out.push_back(c);
+      continue;
+    }
+    if (++i >= last)
+      return false;
+    switch (text[i]) {
+    case 'a': out.push_back('\a'); break;
+    case 'b': out.push_back('\b'); break;
+    case 'f': out.push_back('\f'); break;
+    case 'n': out.push_back('\n'); break;
+    case 'r': out.push_back('\r'); break;
+    case 't': out.push_back('\t'); break;
+    case 'v': out.push_back('\v'); break;
+    case '"': out.push_back('"'); break;
+    case '\\': out.push_back('\\'); break;
+    default: {
+      if (text[i] < '0' || text[i] > '7')
+        return false;
+      int value = 0;
+      int digits = 0;
+      for (; digits < 3 && i < last && text[i] >= '0' && text[i] <= '7';
+           ++digits, ++i)
+        value = value * 8 + (text[i] - '0');
+      --i; // the loop's ++i moves past the last digit consumed here
+      out.push_back(static_cast<char>(value));
+      break;
+    }
+    }
+  }
+  return true;
+}
+
+// One path as git spelled it: a bare token or a C-quoted one.
+void assign_path(sv text, std::string &out) {
+  std::string decoded;
+  if (!text.empty() && text.front() == '"' && unquote_git_path(text, decoded))
+    out.assign(decoded);
+  else
+    out.assign(text);
+}
+
 // `diff --git a/<old> b/<new>`; the last " b/" separates the two paths so a
-// space inside a file name survives.
+// space inside a file name survives. Either side may instead be C-quoted.
 bool parse_git_header(sv line, std::string &old_path, std::string &new_path) {
   sv rest = line.substr(11); // length of "diff --git "
-  if (!rest.starts_with("a/"))
+  std::string old_side;
+  sv new_text;
+  if (!rest.empty() && rest.front() == '"') {
+    // A quoted old side ends at its closing quote; the new side follows.
+    std::size_t close = 1;
+    while (close < rest.size()) {
+      if (rest[close] == '\\')
+        close += 2;
+      else if (rest[close] == '"')
+        break;
+      else
+        ++close;
+    }
+    if (close + 1 >= rest.size() || rest[close + 1] != ' ')
+      return false;
+    if (!unquote_git_path(rest.substr(0, close + 1), old_side))
+      return false;
+    new_text = rest.substr(close + 2);
+  } else {
+    const std::size_t sep = rest.rfind(" b/");
+    const std::size_t quoted = rest.rfind(" \"b/");
+    if (quoted != sv::npos && (sep == sv::npos || quoted > sep)) {
+      old_side.assign(rest.substr(0, quoted));
+      new_text = rest.substr(quoted + 1);
+    } else {
+      if (sep == sv::npos || sep < 3)
+        return false;
+      old_side.assign(rest.substr(0, sep));
+      new_text = rest.substr(sep + 1);
+    }
+  }
+  std::string new_side;
+  assign_path(new_text, new_side);
+  if (!old_side.starts_with("a/") || !new_side.starts_with("b/"))
     return false;
-  const std::size_t sep = rest.rfind(" b/");
-  if (sep == sv::npos || sep < 3)
-    return false;
-  old_path.assign(rest.substr(2, sep - 2));
-  new_path.assign(rest.substr(sep + 3));
+  old_path.assign(old_side.substr(2));
+  new_path.assign(new_side.substr(2));
   return true;
 }
 
@@ -100,6 +183,9 @@ bool parse_git_header(sv line, std::string &old_path, std::string &new_path) {
 std::string diff_path(sv text) {
   if (text == "/dev/null")
     return {};
+  std::string decoded;
+  if (!text.empty() && text.front() == '"' && unquote_git_path(text, decoded))
+    text = decoded;
   if (text.starts_with("a/") || text.starts_with("b/"))
     text.remove_prefix(2);
   // Git appends one TAB to an unquoted ---/+++ operand to disambiguate the
@@ -183,19 +269,19 @@ Diff_result parse_unified_diff(sv raw) {
       continue;
     }
     if (line.starts_with("rename from ")) {
-      file.old_path.assign(line.substr(12));
+      assign_path(line.substr(12), file.old_path);
       continue;
     }
     if (line.starts_with("rename to ")) {
-      file.new_path.assign(line.substr(10));
+      assign_path(line.substr(10), file.new_path);
       continue;
     }
     if (line.starts_with("copy from ")) {
-      file.old_path.assign(line.substr(10));
+      assign_path(line.substr(10), file.old_path);
       continue;
     }
     if (line.starts_with("copy to ")) {
-      file.new_path.assign(line.substr(8));
+      assign_path(line.substr(8), file.new_path);
       continue;
     }
     if (line.starts_with("--- ")) {

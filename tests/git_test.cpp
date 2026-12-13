@@ -3057,6 +3057,48 @@ TEST_CASE("diff R3 the parser tolerates git's boundary shapes") {
   CHECK_FALSE(otter::git::parse_unified_diff(std::string_view{}).ok());
 }
 
+TEST_CASE("diff R13 a C-quoted header keeps the path bytes") {
+  // A Windows snapshot path (backslashes, a drive colon) makes git C-quote
+  // the header even with core.quotePath off; either side must decode, and
+  // the octet escapes of a non-ASCII name must turn back into its bytes.
+  const std::string quoted_old =
+      "diff --git \"a/C:\\\\temp\\\\x y.txt\" b/a.txt\n"
+      "--- \"a/C:\\\\temp\\\\x y.txt\"\n"
+      "+++ b/a.txt\n"
+      "@@ -1 +1 @@\n"
+      "-unsaved\n"
+      "+on disk\n";
+  const auto decoded = otter::git::parse_unified_diff(quoted_old);
+  REQUIRE(decoded.ok());
+  CHECK(decoded.diff->old_path == "C:\\temp\\x y.txt");
+  CHECK(decoded.diff->new_path == "a.txt");
+  REQUIRE(decoded.diff->hunks.size() == 1);
+
+  const std::string quoted_new =
+      "diff --git a/plain.txt \"b/C:\\\\dir\\\\y.txt\"\n"
+      "--- a/plain.txt\n"
+      "+++ \"b/C:\\\\dir\\\\y.txt\"\n"
+      "@@ -1 +1 @@\n"
+      "-a\n"
+      "+b\n";
+  const auto decoded_new = otter::git::parse_unified_diff(quoted_new);
+  REQUIRE(decoded_new.ok());
+  CHECK(decoded_new.diff->old_path == "plain.txt");
+  CHECK(decoded_new.diff->new_path == "C:\\dir\\y.txt");
+
+  const std::string octal =
+      "diff --git \"a/x\\346\\226\\207.txt\" \"b/x\\346\\226\\207.txt\"\n"
+      "--- \"a/x\\346\\226\\207.txt\"\n"
+      "+++ \"b/x\\346\\226\\207.txt\"\n"
+      "@@ -1 +1 @@\n"
+      "-a\n"
+      "+b\n";
+  const auto octal_diff = otter::git::parse_unified_diff(octal);
+  REQUIRE(octal_diff.ok());
+  CHECK(octal_diff.diff->old_path == "x\xE6\x96\x87.txt");
+  CHECK(octal_diff.diff->new_path == "x\xE6\x96\x87.txt");
+}
+
 TEST_CASE("diff R4 one of two added lines stages alone") {
   const auto root = make_repo("otter_git_diff_r4");
   write_file(root / "f.txt", "a\n");

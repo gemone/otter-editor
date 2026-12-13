@@ -55,16 +55,19 @@ exit 1
 )SH";
 
 // The Windows twin. `%~dp0` ends with a backslash, so "%d%message.txt"
-// names the file inside the session directory. ping -n 2 -w 100 is the
-// portable one-second sleep; 590 iterations sit just under the runner's
-// ten-minute hard backstop, leaving room for a clean editor timeout.
-// Lines are joined with CRLF below (no BOM).
+// names the file inside the session directory. git hands the editor a
+// forward-slash path (C:/repo/.git/COMMIT_EDITMSG) and cmd's copy rejects
+// one, so `%%~ff` resolves the argument to a native full path first.
+// ping -n 2 -w 100 is the portable one-second sleep; 590 iterations sit
+// just under the runner's ten-minute hard backstop, leaving room for a
+// clean editor timeout. Lines are joined with CRLF below (no BOM).
 constexpr const char *k_windows_script_lines[] = {
     "@echo off",
     "rem Otter's GIT_EDITOR bridge (phase 18 G-K10).",
     "setlocal",
     "set \"d=%~dp0\"",
-    "copy /y \"%~1\" \"%d%message.txt\" >nul || exit /b 1",
+    "for %%f in (\"%~1\") do set \"src=%%~ff\"",
+    "copy /y \"%src%\" \"%d%message.txt\" >nul || exit /b 1",
     "del /q \"%d%done\" \"%d%exit\" 2>nul",
     "echo.>\"%d%request\" || exit /b 1",
     "set /a i=0",
@@ -77,7 +80,7 @@ constexpr const char *k_windows_script_lines[] = {
     "ping -n 2 -w 100 127.0.0.1 >nul",
     "goto wait",
     ":accepted",
-    "copy /y \"%d%message.txt\" \"%~1\" >nul",
+    "copy /y \"%d%message.txt\" \"%src%\" >nul",
     "if errorlevel 1 exit /b 1",
     "del /q \"%d%request\" \"%d%done\" \"%d%exit\" 2>nul",
     "exit /b 0",

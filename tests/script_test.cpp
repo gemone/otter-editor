@@ -4767,13 +4767,10 @@ std::string git_head_oid(const std::filesystem::path &root) {
   return oid;
 }
 
-// The 20 s budget (not 10): on a Windows box an anti-virus scan can stall a
-// git.exe spawn for seconds, and the pump exists to catch a hang — a loaded
-// machine must not turn one stalled spawn into a failure.
 template <typename Pred>
 void pump_service_until(
     otter::app::App &app, Pred pred,
-    std::chrono::milliseconds budget = std::chrono::seconds(20)) {
+    std::chrono::milliseconds budget = std::chrono::seconds(10)) {
   const auto deadline = std::chrono::steady_clock::now() + budget;
   while (!pred()) {
     REQUIRE_MESSAGE(std::chrono::steady_clock::now() < deadline,
@@ -7960,6 +7957,12 @@ struct Smart_app {
 
   explicit Smart_app(const std::filesystem::path &root)
       : workspace("OTTER_ROOT", root.string().c_str()) {
+    // Count-budget mode (the Engine_fixture rule): a suite-load stall must
+    // never abort a deterministic callback — the plugin's job completions
+    // run inside the frame's Lua budget, and a wall-clock trip there loses
+    // the undo record the case is about to assert. Each limit_ms maps to a
+    // deterministic instruction budget; a runaway handler still trips.
+    app.script()->memory_guard().set_count_budget_mode(true);
     const auto exe_dir = otter::platform::executable_dir();
     app.script()->loader()->load_all(exe_dir.string());
     pump_service_until(app, [&] {

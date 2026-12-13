@@ -18,6 +18,7 @@
 #include "document/document.h"
 #include "document_helpers.h"
 #include "env_helper.h"
+#include "mapped_blob.h"
 #include "file/file.h"
 #include "git/cache.h"
 #include "git/client.h"
@@ -14915,7 +14916,12 @@ TEST_CASE("merge marker spans cover marker lines from parsed regions") {
                            "theirs\n"
                            ">>>>>>> feature\n"
                            "last\n";
-  const auto spans = otter::app::merge_marker_spans(text);
+  const auto spans_of = [](std::string_view body) {
+    otter::document::Document doc;
+    doc.set_text(std::string(body));
+    return otter::app::merge_marker_spans(doc);
+  };
+  const auto spans = spans_of(text);
   REQUIRE(spans.size() == 3);
   const std::string start_marker = "<<<<<<< HEAD";
   const std::string separator_marker = "=======";
@@ -14934,9 +14940,40 @@ TEST_CASE("merge marker spans cover marker lines from parsed regions") {
 
   // Marker-shaped lines OUTSIDE a region (a divider, an RST underline, an
   // unclosed start) paint nothing: the spans derive from the parser.
-  CHECK(otter::app::merge_marker_spans("title\n=======\nbody\n").empty());
-  CHECK(otter::app::merge_marker_spans("<<<<<<<< nope\n=======\n").empty());
-  CHECK(otter::app::merge_marker_spans("<<<<<<< A\nunclosed\n").empty());
+  CHECK(spans_of("title\n=======\nbody\n").empty());
+  CHECK(spans_of("<<<<<<<< nope\n=======\n").empty());
+  CHECK(spans_of("<<<<<<< A\nunclosed\n").empty());
+}
+
+TEST_CASE("merge marker spans read a mapped document across a chunk boundary") {
+  // The scanner consumes the document's chunk views. A marker line split by
+  // the 1 MiB leaf boundary must still paint: the prefix here starts three
+  // bytes before the boundary, and the CRLFs make the span ends trim.
+  constexpr std::size_t kChunk = 1u << 20;
+  std::string body(kChunk - 3, 'x');
+  body.back() = '\n'; // the marker line starts at the last filler byte + 1
+  const std::size_t begin = body.size();
+  body += "<<<<<<< HEAD\r\n";
+  body += "ours\r\n";
+  const std::size_t separator = body.size();
+  body += "=======\r\n";
+  body += "theirs\r\n";
+  const std::size_t theirs_line = body.size();
+  body += ">>>>>>> feature\r\n";
+
+  otter::test::Mapped_blob blob =
+      otter::test::make_blob("otter_app_merge_chunk.txt", body);
+  otter::document::Document doc;
+  doc.open_mapped(blob.file, kChunk);
+  const auto spans = otter::app::merge_marker_spans(doc);
+  REQUIRE(spans.size() == 3);
+  CHECK(spans[0].start_byte == begin);
+  CHECK(spans[0].end_byte == begin + std::string("<<<<<<< HEAD").size());
+  CHECK(spans[1].start_byte == separator);
+  CHECK(spans[1].end_byte == separator + std::string("=======").size());
+  CHECK(spans[2].start_byte == theirs_line);
+  CHECK(spans[2].end_byte ==
+        theirs_line + std::string(">>>>>>> feature").size());
 }
 
 TEST_CASE("merge accept: ours replaces the region as one undo step") {

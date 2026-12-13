@@ -7183,6 +7183,52 @@ std::vector<std::string> paths_of(std::initializer_list<const char *> items) {
 
 } // namespace
 
+TEST_CASE("merge markers: a chunked scan matches the whole-buffer scan") {
+  // The draw path feeds this scanner the Document's chunk views; a chunk
+  // boundary may split a 7-byte prefix, the eighth-repeat check or a CRLF
+  // at any byte. Every chunk size must reproduce the whole-buffer regions
+  // exactly (labels stay empty on the streaming path).
+  const std::string texts[] = {
+      "zero\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\nlast\n",
+      "a\n<<<<<<< HEAD\nours\n||||||| base\nbase\n=======\ntheirs\n"
+      ">>>>>>> feature\n",
+      "<<<<<<< A\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> B\r\n",
+      "<<<<<<< A\nx\n=======\ny\n>>>>>>> B", // no trailing newline
+      "<<<<<<< A\n",
+      "title\n=======\nbody\n",
+      "<<<<<<<< nope\n=======\n",
+      "x\n<<<<<<< A\n=======\n=======\n>>>>>>> B\n",
+      "<<<<<<< A\nx\n<<<<<<< B\nz\n=======\nw\n>>>>>>> D\n",
+      "",
+  };
+  const std::size_t sizes[] = {1, 2, 3, 7, 8, 9, 4096};
+  for (const std::string &text : texts) {
+    const auto expected = otter::git::find_conflict_regions(text);
+    for (const std::size_t size : sizes) {
+      otter::git::Conflict_scan scan;
+      std::vector<otter::git::Conflict_region> got;
+      for (std::size_t offset = 0; offset < text.size(); offset += size) {
+        scan.feed(offset, std::string_view(text).substr(offset, size));
+        for (auto &region : scan.take())
+          got.push_back(std::move(region));
+      }
+      scan.finish();
+      for (auto &region : scan.take())
+        got.push_back(std::move(region));
+      REQUIRE(got.size() == expected.size());
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        CHECK(got[i].begin == expected[i].begin);
+        CHECK(got[i].ours_end == expected[i].ours_end);
+        CHECK(got[i].separator == expected[i].separator);
+        CHECK(got[i].end == expected[i].end);
+        CHECK(got[i].theirs_begin == expected[i].theirs_begin);
+        CHECK(got[i].ours_label.empty());
+        CHECK(got[i].theirs_label.empty());
+      }
+    }
+  }
+}
+
 TEST_CASE("overwrite O1 a clean tree never overwrites") {
   const Repo_status status = status_with({});
   const std::vector<std::string> touched = paths_of({"a.txt"});

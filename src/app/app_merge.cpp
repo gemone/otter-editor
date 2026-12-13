@@ -55,24 +55,47 @@ std::filesystem::path repo_relative(const std::string &path,
 
 } // namespace
 
-std::vector<document::PropertySpan> merge_marker_spans(std::string_view text) {
+namespace {
+
+// End of `line_start`'s content (the newline excluded, a CRLF pair trimmed)
+// read through the document's chunk views: no whole-buffer copy.
+std::size_t line_content_end(const document::Document &doc,
+                             std::size_t line_start) {
+  const std::size_t total = doc.byte_length();
+  for (std::size_t pos = line_start; pos < total;) {
+    const std::string_view view = doc.view_at(pos);
+    if (view.empty())
+      break;
+    const std::size_t newline = view.find('\n');
+    if (newline == std::string_view::npos) {
+      pos += view.size();
+      continue;
+    }
+    std::size_t end = pos + newline;
+    if (end > line_start) {
+      const std::string_view before = doc.view_at(end - 1);
+      if (!before.empty() && before.front() == '\r')
+        --end;
+    }
+    return end;
+  }
+  return total;
+}
+
+} // namespace
+
+std::vector<document::PropertySpan>
+merge_marker_spans(const document::Document &doc) {
   // Derived from the parsed regions, never from prefixes alone: a divider
   // or an RST underline is not a conflict. One span per marker line (the
-  // '|||||||' base line included when diff3), CR/LF excluded.
+  // '|||||||' base line included when diff3), CR/LF excluded. The scan runs
+  // on the document's chunk views, so draw preparation never copies the
+  // buffer (the D7 zero-allocation invariant).
   std::vector<document::PropertySpan> spans;
-  const auto line_start_of = [](std::string_view body, std::size_t pos) {
-    while (pos > 0 && body[pos - 1] != '\n')
-      --pos;
-    return pos;
-  };
-  const auto add_line = [&](std::string_view body, std::size_t line_start) {
-    const std::size_t newline = body.find('\n', line_start);
-    std::size_t end = newline == std::string_view::npos ? body.size() : newline;
-    if (end > line_start && body[end - 1] == '\r')
-      --end;
+  const auto add_line = [&](std::size_t line_start) {
     document::PropertySpan span;
     span.start_byte = line_start;
-    span.end_byte = end;
+    span.end_byte = line_content_end(doc, line_start);
     span.source = "merge-marker";
     // Over the text faces (syntax, Lua rules and LSP land at 10) so the
     // marker line reads even inside highlighted code; diagnostics (100)
@@ -81,15 +104,19 @@ std::vector<document::PropertySpan> merge_marker_spans(std::string_view text) {
     span.props.emplace("face", std::string("diag.error"));
     spans.push_back(std::move(span));
   };
-  for (const git::Conflict_region &region : git::find_conflict_regions(text)) {
-    add_line(text, region.begin);
+  git::Conflict_scan scan;
+  doc.for_each_span(0, doc.byte_length(),
+                    [&scan](std::size_t offset, std::string_view chunk) {
+                      scan.feed(offset, chunk);
+                      return true;
+                    });
+  scan.finish();
+  for (const git::Conflict_region &region : scan.take()) {
+    add_line(region.begin);
     if (region.ours_end != region.separator)
-      add_line(text, region.ours_end); // the diff3 base marker line
-    add_line(text, region.separator);
-    const std::size_t end_line = region.end > 0 && text[region.end - 1] == '\n'
-                                     ? region.end - 1
-                                     : region.end;
-    add_line(text, line_start_of(text, end_line));
+      add_line(region.ours_end); // the diff3 base marker line
+    add_line(region.separator);
+    add_line(region.theirs_begin);
   }
   return spans;
 }

@@ -403,8 +403,9 @@ void App::draw() {
     // Merge result markers (G-V4): the ACTIVE pane's marker lines get the
     // diagnostic face above the syntax/Lua text faces (diagnostics keep
     // priority 100). The spans are derived from the parsed regions once per
-    // revision (the repo must report unmerged rows) and clipped to this
-    // pane's visible window — no per-frame document copy.
+    // revision (the repo must report unmerged rows) through the document's
+    // chunk views — no buffer copy at all (the D7 draw invariant) — and are
+    // clipped to this pane's visible window.
     if (pane_tab == &tab()) {
       const std::uint64_t install =
           git_cache_ != nullptr ? git_cache_->install_seq() : 0;
@@ -414,13 +415,12 @@ void App::draw() {
       if (pane_tab->merge_marker_revision != revision ||
           pane_tab->merge_marker_install != install) {
         pane_tab->merge_marker_spans.clear();
+        // The cap bounds the scan work, not a copy: the scanner walks the
+        // document's spans directly.
         constexpr std::uint64_t kMax_marker_scan = 8u * 1024u * 1024u;
         if (merge_tab_conflicted(*pane_tab) &&
-            pane_tab->doc.byte_length() <= kMax_marker_scan) {
-          const std::string text =
-              pane_tab->doc.text_in_range(0, pane_tab->doc.byte_length());
-          pane_tab->merge_marker_spans = merge_marker_spans(text);
-        }
+            pane_tab->doc.byte_length() <= kMax_marker_scan)
+          pane_tab->merge_marker_spans = merge_marker_spans(pane_tab->doc);
         pane_tab->merge_marker_revision = revision;
         pane_tab->merge_marker_install = install;
       }

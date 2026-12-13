@@ -176,12 +176,14 @@ struct Script_action {
   std::uint64_t ref = 0;
 };
 
-// Spans covering every marker LINE of the conflict regions in the whole
-// text, with face "diag.error" (one span per marker line, the label
-// included, CR/LF excluded). Derived from the parsed regions, so a divider
-// or an RST underline is never painted. The App caches the result per tab
-// revision and clips it to each pane's visible window.
-std::vector<document::PropertySpan> merge_marker_spans(std::string_view text);
+// Spans covering every marker LINE of the conflict regions in `doc`, with
+// face "diag.error" (one span per marker line, the label included, CR/LF
+// excluded). Derived from the parsed regions, so a divider or an RST
+// underline is never painted. The scan reads the document's chunk views
+// (no whole-buffer copy); the App caches the result per tab revision and
+// clips it to each pane's visible window.
+std::vector<document::PropertySpan>
+merge_marker_spans(const document::Document &doc);
 
 // Fixed slots per card; extras are dropped with a log line.
 inline constexpr std::size_t kPopupActionSlots = 9;

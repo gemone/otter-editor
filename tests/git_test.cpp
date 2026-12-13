@@ -49,10 +49,27 @@ std::string chomp(std::string text) {
   return text;
 }
 
+// A fixture path from UTF-8 bytes: the narrow path constructor interprets
+// its input through the ANSI code page on Windows, so a UTF-8 literal would
+// name a different file there than on POSIX (the app itself converts through
+// u8string; see binding_support and path_utf8 in the git kernel).
+std::filesystem::path utf8_path(std::string_view text) {
+  const auto *bytes = reinterpret_cast<const char8_t *>(text.data());
+  return std::filesystem::path(std::u8string(bytes, bytes + text.size()));
+}
+
 std::filesystem::path make_repo(const std::string &name) {
   const std::filesystem::path dir = otter::test::fresh_temp_dir(name);
   std::filesystem::create_directories(dir);
   REQUIRE(otter::git::run(dir, {"init", "-q"}, otter::git::k_local_timeout)
+              .ok());
+  // A repo-local identity: commits run by the app (and by cases that commit
+  // without -c overrides) must not depend on the developer's global config.
+  REQUIRE(otter::git::run(dir, {"config", "user.name", "Otter"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(dir, {"config", "user.email", "otter@example.com"},
+                          otter::git::k_local_timeout)
               .ok());
   return dir;
 }
@@ -3368,7 +3385,7 @@ TEST_CASE("diff R11 a no-newline replacement never corrupts the index") {
 
 TEST_CASE("diff R12 a UTF-8 path diffs and stages") {
   const auto root = make_repo("otter_git_diff_r12");
-  const std::filesystem::path path = root / "目录 文档.txt";
+  const std::filesystem::path path = root / utf8_path("目录 文档.txt");
   write_file(path, "a\n");
   commit_all(root, "base", 0);
   write_file(path, "a\nb\n");
@@ -3658,19 +3675,19 @@ Conflict_repo make_conflict(const std::string &name,
   Conflict_repo repo;
   repo.root = make_repo(name);
   const auto &root = repo.root;
-  write_file(root / rel_path, "base\n");
+  write_file(root / utf8_path(rel_path), "base\n");
   git_ok(root, {"add", "-A"});
   commit_with_date(root, "base", 0);
   git_ok(root, {"branch", "-m", "trunk"});
 
   git_ok(root, {"checkout", "-b", "theirs"});
-  write_file(root / rel_path, "theirs\n");
+  write_file(root / utf8_path(rel_path), "theirs\n");
   git_ok(root, {"add", "-A"});
   commit_with_date(root, "theirs", 1);
   repo.theirs_oid = head_oid(root);
 
   git_ok(root, {"checkout", "trunk"});
-  write_file(root / rel_path, "ours\n");
+  write_file(root / utf8_path(rel_path), "ours\n");
   git_ok(root, {"add", "-A"});
   commit_with_date(root, "ours", 2);
   repo.ours_oid = head_oid(root);
@@ -5162,10 +5179,10 @@ TEST_CASE("raw text diffs carry the a/ and b/ prefixes, unquoted") {
   const auto root = make_repo("otter_git_raw_diff_shape");
   git_ok(root, {"config", "diff.noprefix", "true"});
   const std::string name = "\xE4\xB8\xAD\xE6\x96\x87.txt"; // 中文.txt
-  write_file(root / name, "one\n");
+  write_file(root / utf8_path(name), "one\n");
   git_ok(root, {"add", "-A"});
   commit_with_date(root, "base", 0);
-  write_file(root / name, "two\n");
+  write_file(root / utf8_path(name), "two\n");
   git_ok(root, {"add", "-A"});
   commit_with_date(root, "change", 1);
   const std::string head = head_oid(root);
@@ -5178,7 +5195,7 @@ TEST_CASE("raw text diffs carry the a/ and b/ prefixes, unquoted") {
   CHECK(detail.detail->patch.find("b/" + name) != std::string::npos);
   CHECK(detail.detail->patch.find("\"\\") == std::string::npos);
 
-  write_file(root / name, "three\n");
+  write_file(root / utf8_path(name), "three\n");
   git_ok(root, {"stash", "push", "-m", "shape"});
   const Stash_patch_snapshot stash =
       settle_stash_patch(client.request_stash_patch(root, "stash@{0}").slot);
@@ -6247,7 +6264,7 @@ TEST_CASE("worktree K10 a rebase recovers the branch for both backends") {
 TEST_CASE("worktree K11 a UTF-8 path with a space survives and is current") {
   const auto root = make_commit_repo("otter_git_wt_k11");
   const auto parent = fresh_parent("otter_git_wt_k11_parent");
-  const auto linked = parent / "linked worktree \xc3\xbc";
+  const auto linked = parent / utf8_path("linked worktree \xc3\xbc");
   git_ok(root, {"branch", "topic"});
 
   otter::git::Client client;
@@ -6266,7 +6283,9 @@ TEST_CASE("worktree K11 a UTF-8 path with a space survives and is current") {
   REQUIRE(entry != nullptr);
   CHECK(entry->branch == "topic");
   CHECK(entry->is_current);
-  CHECK(entry->path.generic_string().find("linked worktree \xc3\xbc") !=
+  // Compare UTF-8 bytes: generic_string() would re-encode through the ANSI
+  // code page on Windows.
+  CHECK(utf8_arg(entry->path).find("linked worktree \xc3\xbc") !=
         std::string::npos);
 
   remove_worktree_force(root, linked);
@@ -7450,7 +7469,9 @@ TEST_CASE("overwrite W3 the client probe reports a linked worktree") {  const au
           .slot);
   CHECK_FALSE(snapshot.failed);
   CHECK(snapshot.exit_code == 2);
-  const std::u8string bytes = linked.u8string();
+  // git spells worktree paths with forward slashes; compare in that form so
+  // the expectation matches on Windows too.
+  const std::u8string bytes = linked.generic_u8string();
   CHECK(snapshot.out ==
         std::string(reinterpret_cast<const char *>(bytes.data()),
                     bytes.size()));

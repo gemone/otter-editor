@@ -10560,6 +10560,14 @@ std::filesystem::path make_git_repo(const std::string &name) {
   std::filesystem::create_directories(root);
   REQUIRE(otter::git::run(root, {"init", "-q"}, otter::git::k_local_timeout)
               .ok());
+  // A repo-local identity: App-run commits must not depend on the
+  // developer's global git config (a bare CI or Windows box has none).
+  REQUIRE(otter::git::run(root, {"config", "user.name", "Otter"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"config", "user.email", "otter@example.com"},
+                          otter::git::k_local_timeout)
+              .ok());
   return root;
 }
 

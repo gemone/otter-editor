@@ -4710,6 +4710,15 @@ std::filesystem::path make_git_repo(const std::string &name) {
   std::filesystem::create_directories(root);
   REQUIRE(otter::git::run(root, {"init", "-q"}, otter::git::k_local_timeout)
               .ok());
+  // A repo-local identity: the plugin runs `git commit`/`git notes` without
+  // -c overrides, and a developer's global config must not decide whether
+  // the case passes (a bare CI or Windows box has no global identity).
+  REQUIRE(otter::git::run(root, {"config", "user.name", "Otter"},
+                          otter::git::k_local_timeout)
+              .ok());
+  REQUIRE(otter::git::run(root, {"config", "user.email", "otter@example.com"},
+                          otter::git::k_local_timeout)
+              .ok());
   return root;
 }
 
@@ -4758,10 +4767,13 @@ std::string git_head_oid(const std::filesystem::path &root) {
   return oid;
 }
 
+// The 20 s budget (not 10): on a Windows box an anti-virus scan can stall a
+// git.exe spawn for seconds, and the pump exists to catch a hang — a loaded
+// machine must not turn one stalled spawn into a failure.
 template <typename Pred>
 void pump_service_until(
     otter::app::App &app, Pred pred,
-    std::chrono::milliseconds budget = std::chrono::seconds(10)) {
+    std::chrono::milliseconds budget = std::chrono::seconds(20)) {
   const auto deadline = std::chrono::steady_clock::now() + budget;
   while (!pred()) {
     REQUIRE_MESSAGE(std::chrono::steady_clock::now() < deadline,
@@ -12271,13 +12283,29 @@ std::string utf8_path(const std::filesystem::path &path) {
   return std::string(reinterpret_cast<const char *>(text.data()), text.size());
 }
 
-// The absolute path the policy builds for one repo-relative status row: the
-// product concatenates the UTF-8 root and "/" .. relative, so the fixture
-// must too (fs::path / relative would use the host separator).
+// The body of a Lua single-quoted string literal from arbitrary UTF-8 text:
+// a Windows path's backslashes would otherwise read as escape sequences.
+std::string lua_escape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (const char c : text) {
+    if (c == '\\' || c == '\'')
+      out.push_back('\\');
+    out.push_back(c);
+  }
+  return out;
+}
+
+// The absolute path the policy builds for one repo-relative status row. The
+// product joins the UTF-8 root and the relative path, then normalizes in the
+// App; normalize here the same way so the two compare equal on every host.
 std::string repo_path(const otter::app::App &app, const char *relative) {
   REQUIRE(app.git_cache() != nullptr);
   REQUIRE(app.git_cache()->root().has_value());
-  return utf8_path(*app.git_cache()->root()) + "/" + relative;
+  // Normalize like the App does (git reports the root with forward slashes;
+  // the tab path is the native spelling), so the two compare equal on
+  // Windows as well as POSIX.
+  return utf8_path((*app.git_cache()->root() / relative).lexically_normal());
 }
 
 std::string active_tab_path(otter::app::App &app) {
@@ -12865,8 +12893,8 @@ TEST_CASE("git conflict: a workspace switch drops the latched event") {
   // naming A's conflicted row arrives. The plugin clears the latch lazily,
   // when the next install compares its root with the current workspace.
   emit_git_conflict(fx.app);
-  view.safe_script("assert(otter.workspace.set_root('" + utf8_path(other) +
-                   "'))");
+  view.safe_script("assert(otter.workspace.set_root('" +
+                   lua_escape(utf8_path(other)) + "'))");
   emit_git_status_rows(fx.app, kModifiedUnmergedRow);
   CHECK(active_tab_path(fx.app) != target);
   CHECK(tab_count(fx.app) == before);

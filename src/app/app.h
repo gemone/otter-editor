@@ -549,6 +549,13 @@ public:
   // calls these. Completions dispatch from service_git_jobs() on the main
   // thread. Each runner returns false when the job was refused (no kernel,
   // no bound repository, shutting down, or a null slot).
+  //
+  // EXT27's kernel gate for every write transport: true (and a "Read-only
+  // instance" warning posted) when another instance owns this workspace's
+  // writer lock, so the caller must refuse before evaluating any
+  // request_*. Reads never call it; git_run_argv consults it only for argv
+  // that is not a classified read.
+  bool git_refuse_read_only();
   bool git_run_argv(std::uint64_t job_id, std::vector<std::string> args);
   bool git_run_shell(std::uint64_t job_id, std::string command_line);
   // The typed write transports (G-V2c-2) behind the otter.git.stash_* and

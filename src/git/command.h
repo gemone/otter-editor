@@ -47,6 +47,23 @@ inline bool is_not_a_repository(const Command_result &result) {
   return result.err.find("not a git repository") != std::string::npos;
 }
 
+// EXT27's read-only classifier: true when this argv is a git read that a
+// read-only instance may still run. Keyed on the first non-option token
+// (global options before the subcommand are skipped, including the ones that
+// consume a following value such as -C <path>).
+//
+// DELIBERATELY CONSERVATIVE (deny by default): broad read subcommands pass
+// only when they do not redirect output (no --output; no -o for
+// diff/log/show/diff-tree); `config` must start with --get/--get-all/--list/-l
+// and stay within that shape; branch/tag accept only list/query flags with at
+// most one pattern; remote accepts only -v/--verbose or show/get-url NAME;
+// stash accepts only list/show; worktree accepts only list; symbolic-ref
+// accepts only its reading form (quiet/short flags + exactly one ref). A
+// `--` before the subcommand and every unknown or write-shaped subcommand
+// deny. Exotic reads may therefore be refused to user scripts — they must be
+// added here deliberately rather than inherit access.
+bool argv_is_read_only(const std::vector<std::string> &argv);
+
 // Per-call budgets (phase 18's ruling): a status query is cheap, a local
 // write may take a moment, a network round trip is the only one allowed to
 // wait long. A timeout kills the child (and, on Windows, its tree).

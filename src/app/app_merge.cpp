@@ -156,6 +156,11 @@ bool App::merge_tab_conflicted(const Tab &tab) const {
 }
 
 void App::queue_merge_stage(std::string path) {
+  // EXT27: the resolved-buffer save must not stage in a read-only instance.
+  // The guard posts the notice and drops the staging; the buffer stays as it
+  // was saved, the index is untouched, and the status row stays unmerged.
+  if (git_refuse_read_only())
+    return;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return;

@@ -544,7 +544,7 @@ local function run_custom(entry)
     end
     post("error", failure_text(result, entry.name .. " failed"))
   end)
-  if id == 0 then
+  if id == 0 and not otter.git.read_only() then
     post("warn", entry.name .. ": no git repository")
   end
 end

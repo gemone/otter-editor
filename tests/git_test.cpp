@@ -155,6 +155,98 @@ TEST_CASE("the shell runner gets the git hygiene environment") {
   CHECK(result.out.find(expected) != std::string::npos);
 }
 
+TEST_CASE("the read-only argv classifier allows reads and denies writes") {
+  using otter::git::argv_is_read_only;
+
+  // Read subcommands.
+  CHECK(argv_is_read_only({"status"}));
+  CHECK(argv_is_read_only({"diff", "--cached", "--name-only"}));
+  CHECK(argv_is_read_only({"log", "--oneline", "-n", "5"}));
+  CHECK(argv_is_read_only({"show", "HEAD"}));
+  CHECK(argv_is_read_only({"rev-parse", "HEAD"}));
+  CHECK(
+      argv_is_read_only({"rev-parse", "--verify", "--quiet", "refs/heads/x"}));
+  CHECK(argv_is_read_only({"rev-list", "--count", "HEAD"}));
+  CHECK(argv_is_read_only({"ls-files"}));
+  CHECK(argv_is_read_only({"cat-file", "-p", "HEAD"}));
+  CHECK(argv_is_read_only({"merge-base", "HEAD", "main"}));
+  CHECK(argv_is_read_only({"for-each-ref", "refs/heads"}));
+  CHECK(argv_is_read_only({"symbolic-ref", "--quiet", "--short", "HEAD"}));
+  CHECK(argv_is_read_only({"diff-tree", "--no-commit-id", "HEAD"}));
+  CHECK(argv_is_read_only({"blame", "a.txt"}));
+
+  // Global options before the subcommand are skipped, value-taking ones too.
+  CHECK(argv_is_read_only({"--no-pager", "log"}));
+  CHECK(argv_is_read_only({"-C", "/tmp", "status"}));
+  CHECK(argv_is_read_only({"-c", "core.quotePath=false", "diff"}));
+
+  // config reads require a get/list form.
+  CHECK(argv_is_read_only({"config", "--get", "user.name"}));
+  CHECK(argv_is_read_only({"config", "--get-all", "remote.origin.url"}));
+  CHECK(argv_is_read_only({"config", "--list"}));
+  CHECK(argv_is_read_only({"config", "-l"}));
+  CHECK_FALSE(argv_is_read_only({"config", "user.name", "otter"}));
+  CHECK_FALSE(argv_is_read_only({"config", "--unset", "user.name"}));
+
+  // The list-only forms of branch/tag/remote/stash/worktree.
+  CHECK(argv_is_read_only({"branch"}));
+  CHECK(argv_is_read_only({"branch", "--list"}));
+  CHECK(argv_is_read_only({"branch", "-a"}));
+  CHECK_FALSE(argv_is_read_only({"branch", "-d", "x"}));
+  CHECK_FALSE(argv_is_read_only({"branch", "new"}));
+  CHECK(argv_is_read_only({"tag"}));
+  CHECK(argv_is_read_only({"tag", "-l"}));
+  CHECK_FALSE(argv_is_read_only({"tag", "-d", "v1"}));
+  CHECK_FALSE(argv_is_read_only({"tag", "v1"}));
+  CHECK(argv_is_read_only({"remote"}));
+  CHECK(argv_is_read_only({"remote", "-v"}));
+  CHECK_FALSE(argv_is_read_only({"remote", "add", "o", "url"}));
+  CHECK(argv_is_read_only({"stash", "list"}));
+  CHECK(argv_is_read_only({"stash", "list", "--format=%H", "-n", "1"}));
+  CHECK(argv_is_read_only({"stash", "show"}));
+  CHECK(argv_is_read_only({"stash", "show", "stash@{0}"}));
+  CHECK_FALSE(argv_is_read_only({"stash", "show", "--output=x"}));
+  CHECK_FALSE(
+      argv_is_read_only({"stash", "show", "--output", ".git/index"}));
+  CHECK_FALSE(argv_is_read_only({"stash", "push", "-m", "x"}));
+  CHECK_FALSE(argv_is_read_only({"stash"}));
+  CHECK(argv_is_read_only({"worktree", "list"}));
+  CHECK_FALSE(argv_is_read_only({"worktree", "add", "p"}));
+  CHECK_FALSE(argv_is_read_only({"worktree", "move", "a", "b"}));
+
+  // Strict per-subcommand shapes (EXT27 review).
+  CHECK(argv_is_read_only({"--git-dir", "/tmp/x", "status"}));
+  CHECK_FALSE(argv_is_read_only({"--", "status"}));
+  CHECK_FALSE(argv_is_read_only({"config", "foo.bar", "baz", "--list"}));
+  CHECK(argv_is_read_only({"symbolic-ref", "--short", "HEAD"}));
+  CHECK(argv_is_read_only({"symbolic-ref", "-q", "--short", "HEAD"}));
+  CHECK_FALSE(argv_is_read_only({"symbolic-ref", "HEAD", "refs/heads/x"}));
+  CHECK_FALSE(argv_is_read_only({"symbolic-ref", "--delete", "HEAD"}));
+  CHECK(argv_is_read_only({"branch", "--list", "pat"}));
+  CHECK_FALSE(argv_is_read_only({"branch", "--set-upstream-to=other"}));
+  CHECK(argv_is_read_only({"tag", "-l", "pat"}));
+  CHECK_FALSE(argv_is_read_only({"tag", "-d", "x"}));
+  CHECK(argv_is_read_only({"remote", "show", "origin"}));
+  CHECK_FALSE(argv_is_read_only({"remote", "add", "origin", "url"}));
+  CHECK(argv_is_read_only({"worktree", "list", "--porcelain"}));
+  CHECK_FALSE(argv_is_read_only({"worktree", "add", "p", "b"}));
+  CHECK_FALSE(argv_is_read_only({"status", "--output=x"}));
+  CHECK_FALSE(argv_is_read_only({"diff", "--output=x"}));
+  CHECK_FALSE(argv_is_read_only({"log", "--output=x"}));
+  CHECK_FALSE(argv_is_read_only({"diff", "-o", "out"}));
+
+  // Writes and unknown subcommands deny; so does an empty argv.
+  CHECK_FALSE(argv_is_read_only({"add", "-A"}));
+  CHECK_FALSE(argv_is_read_only({"commit", "-m", "x"}));
+  CHECK_FALSE(argv_is_read_only({"reset", "--hard"}));
+  CHECK_FALSE(argv_is_read_only({"checkout", "--", "a"}));
+  CHECK_FALSE(argv_is_read_only({"push"}));
+  CHECK_FALSE(argv_is_read_only({"fetch"}));
+  CHECK_FALSE(argv_is_read_only({"pull"}));
+  CHECK_FALSE(argv_is_read_only({"frobnicate"}));
+  CHECK_FALSE(argv_is_read_only({}));
+}
+
 namespace {
 
 using otter::git::Command_result;

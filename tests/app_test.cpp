@@ -14968,6 +14968,74 @@ TEST_CASE("merge accept: the last accept stages the resolved path") {
   });
 }
 
+TEST_CASE("merge stage: a read-only instance refuses the resolved add") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+
+  Merge_repo repo("otter_app_merge_stage_readonly");
+  // Two separated conflict regions, exactly as the writable staging case: the
+  // second accept saves the resolved buffer, and the save completion is what
+  // would hand the path to `git add`.
+  make_conflicts(repo.root, {"conflict.txt"},
+                 {"one\nbase-one\nthree\nfour\nfive\nsix\nseven\n"
+                  "eight\nbase-two\nnine\n"},
+                 {"one\nours-one\nthree\nfour\nfive\nsix\nseven\n"
+                  "eight\nours-two\nnine\n"},
+                 {"one\ntheirs-one\nthree\nfour\nfive\nsix\nseven\n"
+                  "eight\ntheirs-two\nnine\n"});
+
+  // Another instance's writer lock, at the exact path the App derives.
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", repo.root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  App app;
+  REQUIRE(app.read_only());
+  otter::test::hide_files_panel(app);
+  pump_conflict_snapshot(app, repo.root);
+  REQUIRE(app.load_file((repo.root / "conflict.txt").string()));
+
+  auto regions = otter::git::find_conflict_regions(text_of(app.document()));
+  REQUIRE(regions.size() == 2);
+  REQUIRE(app.editor().select_range(regions[0].begin + 7,
+                                    regions[0].begin + 7));
+  otter::test::run_command(app, "merge_accept_ours");
+  regions = otter::git::find_conflict_regions(text_of(app.document()));
+  REQUIRE(regions.size() == 1);
+  REQUIRE(app.editor().select_range(regions.front().begin + 7,
+                                    regions.front().begin + 7));
+  otter::test::run_command(app, "merge_accept_theirs");
+
+  // The save completion would stage the resolved path; the kernel gate refuses
+  // it, so the index stays empty, the row stays unmerged, and exactly one
+  // read-only refusal is posted (a later watcher notice may front it).
+  pump_service_until(app, [&] {
+    for (const otter::app::Message &message : app.notifications().history())
+      if (message.text == "Read-only instance")
+        return true;
+    return false;
+  });
+  int read_only_notices = 0;
+  for (const otter::app::Message &message : app.notifications().history())
+    if (message.text == "Read-only instance")
+      ++read_only_notices;
+  CHECK(read_only_notices == 1);
+  // An unmerged path already shows in `diff --cached`, so "not staged" is the
+  // remaining conflict stages: a successful `git add` would clear them.
+  const auto conflict_stages =
+      otter::git::run(repo.root, {"ls-files", "-u", "--", "conflict.txt"},
+                      otter::git::k_local_timeout);
+  REQUIRE(conflict_stages.ok());
+  CHECK_FALSE(conflict_stages.out.empty());
+  CHECK(snapshot_lists_unmerged(app, "conflict.txt"));
+}
+
 // -- git panel context menu (G-V2c-1) ---------------------------------------
 
 namespace {

@@ -6481,6 +6481,232 @@ TEST_CASE("git actions: a read-only instance refuses every write") {
   CHECK_FALSE(stashes.out.empty());
 }
 
+TEST_CASE("git kernel: a read-only instance refuses writes at the transport") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  // The workspace writer lock only runs with persistence on.
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+
+  const auto root = make_git_repo("otter_ext27_kernel_read_only");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  // A worktree change, so a leaked `git add -A` would stage something.
+  git_write(root / "a.txt", "one changed\n");
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+
+  // A raw write argv returns 0 before any request: no submission, no
+  // callback, and the index is untouched.
+  const std::uint64_t submissions = app.git_cache()->submissions();
+  view.safe_script(R"lua(
+    ADD_FIRED = false
+    ADD_ID = otter.git.run_async({ "add", "-A" }, function(result)
+      ADD_FIRED = true
+    end)
+  )lua");
+  CHECK(lua_integer(view, "ADD_ID") == 0);
+  CHECK(app.git_cache()->submissions() == submissions);
+  app.service_frame_for_test();
+  CHECK_FALSE(view["ADD_FIRED"].get<bool>());
+  const auto staged = otter::git::run(root,
+                                      {"diff", "--cached", "--name-only"},
+                                      otter::git::k_status_timeout);
+  REQUIRE(staged.ok());
+  CHECK(staged.out.empty());
+  REQUIRE_FALSE(app.notifications().history().empty());
+  CHECK(app.notifications().history().front().text == "Read-only instance");
+  // One refusal, not a deduplicated burst: the callback was dropped before a
+  // request could be submitted.
+  CHECK(app.notifications().history().front().count == 1);
+
+  // A typed write is refused in the kernel too: 0, no callback, no tag.
+  view.safe_script(R"lua(
+    TAG_FIRED = false
+    TAG_ID = otter.git.tag_create("ext27", function(result)
+      TAG_FIRED = true
+    end)
+  )lua");
+  CHECK(lua_integer(view, "TAG_ID") == 0);
+  app.service_frame_for_test();
+  CHECK_FALSE(view["TAG_FIRED"].get<bool>());
+  const auto tags =
+      otter::git::run(root, {"tag", "--list", "ext27"},
+                      otter::git::k_status_timeout);
+  REQUIRE(tags.ok());
+  CHECK(tags.out.empty());
+
+  // Reads still pass: the installed snapshot, a refresh, and a raw read argv.
+  view.safe_script("STATUS_OK = otter.git.status() ~= nil");
+  CHECK(view["STATUS_OK"].get<bool>());
+  view.safe_script("REFRESH_OK = otter.git.refresh_status()");
+  CHECK(view["REFRESH_OK"].get<bool>());
+  view.safe_script(R"lua(
+    HEAD_CODE = -1
+    HEAD_ID = otter.git.run_async({ "rev-parse", "HEAD" }, function(result)
+      HEAD_CODE = result.code
+    end)
+  )lua");
+  CHECK(lua_integer(view, "HEAD_ID") > 0);
+  pump_service_until(app, [&] { return lua_integer(view, "HEAD_CODE") == 0; });
+  CHECK(lua_integer(view, "HEAD_CODE") == 0);
+
+  // A typed write refused while a read is in flight: the read still settles.
+  view.safe_script(R"lua(
+    HEAD2_CODE = -1
+    HEAD2_ID = otter.git.run_async({ "rev-parse", "HEAD" }, function(result)
+      HEAD2_CODE = result.code
+    end)
+    TAG2_ID = otter.git.tag_create("ext27b", function(result) end)
+  )lua");
+  CHECK(lua_integer(view, "HEAD2_ID") > 0);
+  CHECK(lua_integer(view, "TAG2_ID") == 0);
+  pump_service_until(app, [&] { return lua_integer(view, "HEAD2_CODE") == 0; });
+  CHECK(lua_integer(view, "HEAD2_CODE") == 0);
+}
+
+TEST_CASE("git kernel: an instance without the writer lock runs writes") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  // Persistence on, but no other instance holds the lock: writable.
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+
+  const auto root = make_git_repo("otter_ext27_kernel_writable");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "base");
+  git_write(root / "a.txt", "one changed\n");
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+
+  otter::app::App app;
+  REQUIRE_FALSE(app.read_only());
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+  pump_service_until(app, [&] { return app.git_cache()->get().has_value(); });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  view.safe_script(R"lua(
+    ADD_CODE = -1
+    ADD_OK = otter.git.run_async({ "add", "-A" }, function(result)
+      ADD_CODE = result.code
+    end)
+  )lua");
+  CHECK(lua_integer(view, "ADD_OK") > 0);
+  pump_service_until(app, [&] { return lua_integer(view, "ADD_CODE") == 0; });
+  CHECK(lua_integer(view, "ADD_CODE") == 0);
+  const auto staged = otter::git::run(root,
+                                      {"diff", "--cached", "--name-only"},
+                                      otter::git::k_status_timeout);
+  REQUIRE(staged.ok());
+  CHECK(staged.out.find("a.txt") != std::string::npos);
+}
+
+TEST_CASE("git custom commands: a kernel refusal posts one read-only notice") {
+  const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
+  const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const otter::test::Scoped_env_var no_config("OTTER_NO_CONFIG", "1");
+  // The workspace writer lock only runs with persistence on.
+  const otter::test::Scoped_env_var session_on("OTTER_NO_SESSION", nullptr);
+  const otter::test::Scoped_env_var no_dashboard("OTTER_NO_DASHBOARD", "1");
+  const otter::test::Scoped_env_var no_res("OTTER_RESOURCE_DIR", nullptr);
+  const otter::test::Leader_guard leader("<space>");
+  const auto root = make_git_repo("otter_ext27_custom_read_only");
+  force_branch_main(root);
+  git_write(root / "a.txt", "one\n");
+  commit_all(root, "init");
+
+  const otter::test::Scoped_env_var workspace("OTTER_ROOT",
+                                              root.string().c_str());
+  const std::string lock_path = otter::history::hashed_key_path(
+      otter::platform::data_dir(), "workspaces", root.string(), ".lock");
+  std::error_code ec;
+  std::filesystem::create_directories(
+      std::filesystem::path(lock_path).parent_path(), ec);
+  otter::platform::File_lock held;
+  REQUIRE(held.try_acquire(lock_path));
+
+  otter::app::App app;
+  REQUIRE(app.read_only());
+  REQUIRE(app.script() != nullptr);
+  const auto exe_dir = otter::platform::executable_dir();
+  app.script()->loader()->load_all(exe_dir.string());
+  auto *loader = app.script()->loader();
+  REQUIRE(loader != nullptr);
+  pump_service_until(app, [&] {
+    return loader->is_loaded("git") && cache_bound_to(app, root);
+  });
+
+  sol::state_view view(app.script()->lua_state()->raw());
+  // Let the picker open (the plugin's front guard is the `read_only()`
+  // getter), then restore the real answer before the action runs. The shell
+  // transport is still the kernel's read-only instance, so the kernel must
+  // post the notice and run_custom must not add "Git is unavailable".
+  view.safe_script(R"lua(
+    REAL_READ_ONLY = otter.git.read_only
+    otter.git.read_only = function() return false end
+    otter.git.custom_commands = { { name = "Noop", command = "echo should-not-run" } }
+    assert(otter.command.execute('git_custom_commands') == true)
+  )lua");
+  REQUIRE(app.popup_count() == 1);
+  view.safe_script("otter.git.read_only = REAL_READ_ONLY");
+  app.notifications().clear();
+  app.popup_run_action(0);
+  pump_service_until(app, [&] {
+    const auto &history = app.notifications().history();
+    return !history.empty() && history.front().text == "Read-only instance";
+  });
+  int read_only_notices = 0;
+  int unavailable_notices = 0;
+  int repository_notices = 0;
+  for (const otter::app::Message &message : app.notifications().history()) {
+    if (message.text == "Read-only instance")
+      ++read_only_notices;
+    if (message.text == "Git is unavailable")
+      ++unavailable_notices;
+    if (message.text.find("no git repository") != std::string::npos)
+      ++repository_notices;
+  }
+  CHECK(read_only_notices == 1);
+  CHECK(unavailable_notices == 0);
+  CHECK(repository_notices == 0);
+}
+
 TEST_CASE("git actions: a failed commit surfaces git's stderr") {
   const otter::test::Scoped_env_var no_git("OTTER_NO_GIT", nullptr);
   const otter::test::Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);

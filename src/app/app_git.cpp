@@ -294,7 +294,18 @@ void App::git_clear_watches() {
   git_watched_.clear();
 }
 
+bool App::git_refuse_read_only() {
+  if (!read_only_)
+    return false;
+  post_message(Severity::warn, "Read-only instance");
+  return true;
+}
+
 bool App::git_run_argv(std::uint64_t job_id, std::vector<std::string> args) {
+  // EXT27: a read-only instance may run only classified read commands. The
+  // read check comes first, so a read neither posts a refusal nor is denied.
+  if (!git::argv_is_read_only(args) && git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -308,6 +319,10 @@ bool App::git_run_argv(std::uint64_t job_id, std::vector<std::string> args) {
 }
 
 bool App::git_run_shell(std::uint64_t job_id, std::string command_line) {
+  // EXT27: a shell line cannot be classified as a read, so a read-only
+  // instance always refuses it.
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -333,6 +348,8 @@ bool App::git_submit_typed(std::uint64_t job_id, git::Git_request request) {
 }
 
 bool App::git_stash_pop(std::uint64_t job_id, std::size_t index) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -341,6 +358,8 @@ bool App::git_stash_pop(std::uint64_t job_id, std::size_t index) {
 }
 
 bool App::git_stash_apply(std::uint64_t job_id, std::size_t index) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -349,6 +368,8 @@ bool App::git_stash_apply(std::uint64_t job_id, std::size_t index) {
 }
 
 bool App::git_stash_drop(std::uint64_t job_id, std::size_t index) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -357,6 +378,8 @@ bool App::git_stash_drop(std::uint64_t job_id, std::size_t index) {
 }
 
 bool App::git_reset(std::uint64_t job_id, std::string oid, bool hard) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -376,6 +399,8 @@ bool App::git_would_overwrite(std::uint64_t job_id, std::string target,
 }
 
 bool App::git_stash_push(std::uint64_t job_id, std::string message) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -386,6 +411,8 @@ bool App::git_stash_push(std::uint64_t job_id, std::string message) {
 
 bool App::git_worktree_add(std::uint64_t job_id, std::filesystem::path path,
                            std::string branch, git::Worktree_add_mode mode) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -398,6 +425,8 @@ bool App::git_worktree_add(std::uint64_t job_id, std::filesystem::path path,
 
 bool App::git_worktree_remove(std::uint64_t job_id, std::filesystem::path path,
                               bool force) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -408,6 +437,8 @@ bool App::git_worktree_remove(std::uint64_t job_id, std::filesystem::path path,
 
 bool App::git_worktree_lock(std::uint64_t job_id,
                             std::filesystem::path path) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -418,6 +449,8 @@ bool App::git_worktree_lock(std::uint64_t job_id,
 
 bool App::git_worktree_unlock(std::uint64_t job_id,
                               std::filesystem::path path) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -429,6 +462,8 @@ bool App::git_worktree_unlock(std::uint64_t job_id,
 
 bool App::git_worktree_move(std::uint64_t job_id, std::filesystem::path from,
                             std::filesystem::path to) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -439,6 +474,8 @@ bool App::git_worktree_move(std::uint64_t job_id, std::filesystem::path from,
 
 bool App::git_worktree_repair(std::uint64_t job_id,
                               std::filesystem::path path) {
+  if (git_refuse_read_only())
+    return false;
   // A bare repair does not fix a moved worktree: the path is the command.
   if (path.empty())
     return false;
@@ -451,6 +488,8 @@ bool App::git_worktree_repair(std::uint64_t job_id,
 }
 
 bool App::git_worktree_prune(std::uint64_t job_id) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -459,6 +498,8 @@ bool App::git_worktree_prune(std::uint64_t job_id) {
 }
 
 bool App::git_tag_create(std::uint64_t job_id, std::string name) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -468,6 +509,8 @@ bool App::git_tag_create(std::uint64_t job_id, std::string name) {
 }
 
 bool App::git_tag_delete(std::uint64_t job_id, std::string name) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -478,6 +521,8 @@ bool App::git_tag_delete(std::uint64_t job_id, std::string name) {
 
 bool App::git_remote_add(std::uint64_t job_id, std::string name,
                          std::string url) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -488,6 +533,8 @@ bool App::git_remote_add(std::uint64_t job_id, std::string name,
 }
 
 bool App::git_remote_remove(std::uint64_t job_id, std::string name) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -497,6 +544,8 @@ bool App::git_remote_remove(std::uint64_t job_id, std::string name) {
 }
 
 bool App::git_branch_create(std::uint64_t job_id, std::string name) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -507,6 +556,8 @@ bool App::git_branch_create(std::uint64_t job_id, std::string name) {
 
 bool App::git_branch_delete(std::uint64_t job_id, std::string name,
                             bool force) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -517,6 +568,8 @@ bool App::git_branch_delete(std::uint64_t job_id, std::string name,
 
 bool App::git_branch_rename(std::uint64_t job_id, std::string from,
                             std::string to) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -527,6 +580,8 @@ bool App::git_branch_rename(std::uint64_t job_id, std::string from,
 }
 
 bool App::git_fetch(std::uint64_t job_id, std::string remote) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -536,6 +591,8 @@ bool App::git_fetch(std::uint64_t job_id, std::string remote) {
 }
 
 bool App::git_pull(std::uint64_t job_id) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -544,6 +601,8 @@ bool App::git_pull(std::uint64_t job_id) {
 }
 
 bool App::git_push(std::uint64_t job_id, std::string remote) {
+  if (git_refuse_read_only())
+    return false;
   if (!git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;
@@ -561,6 +620,8 @@ bool App::git_cancel_job(std::uint64_t job_id) {
 }
 
 bool App::git_commit_editor(std::uint64_t job_id) {
+  if (git_refuse_read_only())
+    return false;
   if (job_id == 0 || !git_client_ || !git_cache_ || !git_cache_->root() ||
       git_client_->shutting_down())
     return false;

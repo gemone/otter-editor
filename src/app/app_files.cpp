@@ -19,6 +19,7 @@
 #include "platform/file_stat.h"
 #include "platform/heap.h"
 #include "platform/mmap.h"
+#include "platform/path.h"
 #include "platform/uri.h"
 #include "render/render.h"
 #include "script/loader.h"
@@ -69,7 +70,7 @@ void App::watch_path(const std::string &path) {
   }
   // An unreadable parent is not an error worth a UI: the file simply goes
   // unwatched. watch_file is idempotent for an already-registered path.
-  const std::string key = watch_key(std::filesystem::path(path));
+  const std::string key = watch_key(platform::path_from_utf8(path));
   if (!key.empty())
     static_cast<void>(watcher_->watch_file(key));
 }
@@ -79,15 +80,17 @@ std::string App::watched_path() const {
   if (watcher_ == nullptr || !active.session.has_path())
     return {};
   const std::string key =
-      watch_key(std::filesystem::path(active.session.path()));
-  return key.empty() || !watcher_->watching(key) ? std::string{} : key;
+      watch_key(platform::path_from_utf8(active.session.path()));
+  return key.empty() || !watcher_->watching(platform::path_from_utf8(key))
+             ? std::string{}
+             : key;
 }
 
 void App::unwatch_key(const std::string &key) {
   if (key.empty())
     return;
   if (watcher_)
-    watcher_->unwatch(key); // a no-op for an unregistered path
+    watcher_->unwatch(platform::path_from_utf8(key)); // no-op when unregistered
   pending_watch_.erase(key);
 }
 
@@ -100,7 +103,7 @@ void App::rewatch_path(const std::string &old_path,
   // A save-as or a rename moves the registration: the old name's queued
   // events would name a file the buffer no longer is.
   if (!old_path.empty())
-    unwatch_key(watch_key(std::filesystem::path(old_path)));
+    unwatch_key(watch_key(platform::path_from_utf8(old_path)));
   watch_path(new_path);
 }
 
@@ -109,7 +112,7 @@ void App::forget_path(Tab &t) {
   // registration go, so a later save asks for a name instead of
   // recreating the deleted file.
   if (t.session.has_path())
-    unwatch_key(watch_key(std::filesystem::path(t.session.path())));
+    unwatch_key(watch_key(platform::path_from_utf8(t.session.path())));
   t.session.adopt("");
   // No path, no loaded-file baseline: a later save-as records a fresh one.
   t.loaded_stat.reset();
@@ -119,7 +122,7 @@ void App::forget_path(Tab &t) {
 }
 
 void App::note_save_for_watch(const std::string &path, std::uint64_t now_ms) {
-  last_save_path_ = watch_key(std::filesystem::path(path));
+  last_save_path_ = watch_key(platform::path_from_utf8(path));
   last_save_ms_ = now_ms;
 }
 
@@ -447,7 +450,7 @@ bool App::apply_tree_watch(const std::string &key, bool dir_deleted,
     watcher_->unwatch(key);
     tree_watched_.erase(key);
     const std::string parent_key =
-        watch_key(std::filesystem::path(key).parent_path());
+        watch_key(platform::path_from_utf8(key).parent_path());
     if (!parent_key.empty() && tree_watched_.contains(parent_key) &&
         watched_tree_node(parent_key) != nullptr) {
       tree_pending_[parent_key] = {now_ms + kWatchDebounceMs, false};
@@ -464,7 +467,7 @@ bool App::apply_tree_watch(const std::string &key, bool dir_deleted,
   // collapse's own generation bump.
   if (watched_tree_node(key) == nullptr)
     return false;
-  file_tree_.refresh_node(std::filesystem::path(key));
+  file_tree_.refresh_node(platform::path_from_utf8(key));
   return true;
 }
 
@@ -544,7 +547,7 @@ void App::recheck_stale_tabs() {
     ++stale_recheck_stats_;
     // Follow symlinks: the reader consumed the target's bytes.
     const std::optional<platform::File_stat> now =
-        platform::stat_follow(std::filesystem::path(t.session.path()));
+        platform::stat_follow(platform::path_from_utf8(t.session.path()));
     if (!now)
       continue; // gone (A5): the watcher owns the deleted case
     if (now->mtime_ns == t.loaded_stat->mtime_ns &&
@@ -578,7 +581,7 @@ std::optional<std::filesystem::path> App::file_selection() const {
     try {
       // Absolute so file_base_dir and resolve_typed_path() join onto one base
       // even when the document was opened with a relative path.
-      return absolute_path(std::filesystem::path(tab().session.path()));
+      return absolute_path(platform::path_from_utf8(tab().session.path()));
     } catch (const std::exception &) {
       return std::nullopt;
     }
@@ -1131,12 +1134,12 @@ bool App::service_save() {
     note_save_for_watch(path, history::now_ms());
     // The suppression also hides the save's own metadata invalidation, so
     // drop the cached stat here: the next listing must see the new size.
-    stat_cache_.invalidate(std::filesystem::path(path));
-    stat_cache_.invalidate_dir(std::filesystem::path(path).parent_path());
+    stat_cache_.invalidate(platform::path_from_utf8(path));
+    stat_cache_.invalidate_dir(platform::path_from_utf8(path).parent_path());
     // The bytes on disk are now this buffer's: record the metadata the
     // status-install re-check compares against (a save-as lands at `path`;
     // following symlinks matches the read side).
-    owner->loaded_stat = platform::stat_follow(std::filesystem::path(path));
+    owner->loaded_stat = platform::stat_follow(platform::path_from_utf8(path));
     history::Save_anchor anchor;
     anchor.blocks = std::move(outcome->blocks);
     if (auto meta = platform::file_metadata(path); meta)
@@ -1547,7 +1550,7 @@ bool App::set_workspace(const std::filesystem::path &dir) {
   workspace_root_ = target.lexically_normal();
   // Language servers index the workspace: every server instance is keyed
   // and launched by this root (documents from outside get their own).
-  lsp_.set_workspace_root(workspace_root_.string());
+  lsp_.set_workspace_root(path_string(workspace_root_).value_or(""));
   // The file tree is the workspace view: re-root it. A script that wants a
   // DIFFERENT tree root uses otter.filetree.set_root without moving the
   // workspace's notion of "current directory".

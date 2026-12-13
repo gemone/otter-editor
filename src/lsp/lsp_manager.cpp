@@ -10,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 #include <utility>
+#include "platform/path.h"
 
 namespace otter::lsp {
 
@@ -52,7 +53,8 @@ bool source_is_provider(const LspManager::Args_source &source) {
 }
 
 std::string normalized_extension(const std::string &path) {
-  std::string ext = lowercase(std::filesystem::path(path).extension().string());
+  std::string ext = lowercase(
+      platform::path_to_utf8(platform::path_from_utf8(path).extension()));
   if (!ext.empty() && ext.front() != '.')
     ext.insert(ext.begin(), '.');
   return ext;
@@ -61,7 +63,8 @@ std::string normalized_extension(const std::string &path) {
 // Exact-basename matching is the one claim that outranks an extension: the
 // comparison is case-insensitive so a Windows "Xmake.lua" still matches.
 std::string normalized_filename(const std::string &path) {
-  return lowercase(std::filesystem::path(path).filename().string());
+  return lowercase(
+      platform::path_to_utf8(platform::path_from_utf8(path).filename()));
 }
 
 // Glob match: '*' stays inside one path component, '**' crosses '/', '?'
@@ -478,14 +481,14 @@ void LspManager::cleanup_client(const Client_key &key) {
 
 void LspManager::set_workspace_root(std::string root) {
   if (!root.empty()) {
-    std::filesystem::path p(root);
+    std::filesystem::path p = platform::path_from_utf8(root);
     if (p.is_relative()) {
       std::error_code ec;
       const auto cwd = std::filesystem::current_path(ec);
       if (!ec)
         p = cwd / p;
     }
-    root = p.lexically_normal().string();
+    root = platform::path_to_utf8(p.lexically_normal());
   }
   workspace_root_ = std::move(root);
 }
@@ -494,11 +497,12 @@ std::string LspManager::root_for(const std::string &path) const {
   if (!workspace_root_.empty())
     return workspace_root_;
   const std::filesystem::path parent =
-      std::filesystem::path(path).parent_path();
+      platform::path_from_utf8(path).parent_path();
   std::error_code ec;
   const std::filesystem::path root =
       parent.empty() ? std::filesystem::current_path(ec) : parent;
-  return ec ? std::string{} : root.lexically_normal().string();
+  return ec ? std::string{}
+            : platform::path_to_utf8(root.lexically_normal());
 }
 
 std::string LspManager::uri_for(const document::Document &doc) const {

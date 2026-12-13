@@ -112,7 +112,7 @@ stat_batch(std::span<const Stat_batch_request> requests) {
     for (const std::filesystem::path &child : request.children) {
       const std::wstring name = lower(child.filename().wstring());
       if (!name.empty())
-        wanted.emplace(name, child.string());
+        wanted.emplace(name, platform::path_to_utf8(child));
     }
     if (wanted.empty())
       continue;

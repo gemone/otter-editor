@@ -20,6 +20,7 @@
 #include <thread>
 
 #include "process/process.h"
+#include "platform/path.h"
 
 namespace otter::platform {
 
@@ -57,7 +58,7 @@ Result<void> run_and_wait(const C_compiler &cc,
                           std::stop_token stop = {}) {
   std::string out;
   std::string err;
-  auto child = process::spawn({cc.program, args, cwd.string(),
+  auto child = process::spawn({cc.program, args, platform::path_to_utf8(cwd),
                                [&](std::string_view chunk) { out += chunk; },
                                [&](std::string_view chunk) { err += chunk; }});
   if (child == nullptr)
@@ -113,14 +114,16 @@ Result<void> publish_library(const std::filesystem::path &temp,
         Error{Error_code::toolchain,
               {},
               0,
-              "cannot replace " + out.string() + ": " + ec.message()});
+              "cannot replace " + platform::path_to_utf8(out) + ": " +
+              ec.message()});
   std::filesystem::rename(temp, out, ec);
   if (ec)
     return std::unexpected(
         Error{Error_code::toolchain,
               {},
               0,
-              "cannot publish " + out.string() + ": " + ec.message()});
+              "cannot publish " + platform::path_to_utf8(out) + ": " +
+              ec.message()});
   return {};
 }
 
@@ -179,23 +182,23 @@ compile_shared_lib(const std::filesystem::path &out_path,
   std::filesystem::path temp = out;
   temp += ".tmp" + std::to_string(::GetCurrentProcessId());
   for (const auto &source : sources)
-    args.push_back(abs(source).string());
+    args.push_back(platform::path_to_utf8(abs(source)));
   if (cc.clang_cl) {
     // clang-cl speaks MSVC: /LD builds a DLL. Objects land in the child's
     // cwd, which the caller keeps inside the cache dir.
     args.push_back("/nologo");
     args.push_back("/LD");
     for (const auto &dir : include_dirs)
-      args.push_back("/I" + dir.string());
-    args.push_back("/Fe" + temp.string());
+      args.push_back("/I" + platform::path_to_utf8(dir));
+    args.push_back("/Fe" + platform::path_to_utf8(temp));
   } else {
     for (const auto &dir : include_dirs)
-      args.push_back("-I" + abs(dir).string());
+      args.push_back("-I" + platform::path_to_utf8(abs(dir)));
     // clang targets *-windows-msvc here: -fPIC is a POSIX-only flag and
     // the driver rejects it. -shared alone produces the DLL.
     args.push_back("-shared");
     args.push_back("-o");
-    args.push_back(temp.string());
+    args.push_back(platform::path_to_utf8(temp));
   }
 
   if (const auto built = run_and_wait(cc, args, out.parent_path(), stop);

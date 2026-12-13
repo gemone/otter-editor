@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include "platform/path.h"
 
 namespace otter::platform {
 
@@ -71,7 +72,7 @@ inline std::string message(const Error &error) {
     return error.detail;
   }
   std::string out = what;
-  out += error.path.string();
+  out += otter::platform::path_to_utf8(error.path);
   if (error.system_error != 0)
     out += ": " + std::system_category().message(error.system_error);
   else if (!error.detail.empty())

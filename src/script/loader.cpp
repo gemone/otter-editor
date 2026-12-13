@@ -1,6 +1,8 @@
 #include "script/loader.h"
 
+#include "file/file.h"
 #include "log/log.h"
+#include "platform/path.h"
 #include "platform/config.h"
 #include "script/rollback.h"
 #include "script/script.h"
@@ -97,10 +99,10 @@ std::optional<Plugin_manifest> read_manifest(const std::filesystem::path &dir,
     *err = "manifest.json: \"name\" must match [A-Za-z0-9_-]+";
     return std::nullopt;
   }
-  if (name != dir.filename().string()) {
+  if (name != platform::path_to_utf8(dir.filename())) {
     *err = "manifest.json: \"name\" '" + name +
-           "' does not match the directory name '" + dir.filename().string() +
-           "'";
+           "' does not match the directory name '" +
+           platform::path_to_utf8(dir.filename()) + "'";
     return std::nullopt;
   }
 
@@ -173,17 +175,20 @@ std::vector<Discovered> discover(const std::filesystem::path &dir) {
         // vanish silently); a bare directory without init.lua is simply
         // not a plugin (quiet, the pre-B behavior).
         if (manifest)
-          found.push_back({p.filename().string(), entry_file_path.string(),
+          found.push_back({platform::path_to_utf8(p.filename()),
+                           platform::path_to_utf8(entry_file_path),
                            "manifest entry '" + entry_file + "' is missing"});
         else if (!err.empty())
-          found.push_back({p.filename().string(), {}, err});
+          found.push_back({platform::path_to_utf8(p.filename()), {}, err});
         continue;
       }
-      found.push_back({p.filename().string(), entry_file_path.string(), err});
+      found.push_back({platform::path_to_utf8(p.filename()),
+                       platform::path_to_utf8(entry_file_path), err});
       continue;
     }
     if (p.extension() == ".lua")
-      found.push_back({p.stem().string(), p.string()});
+      found.push_back(
+          {platform::path_to_utf8(p.stem()), platform::path_to_utf8(p)});
   }
   std::sort(
       found.begin(), found.end(),
@@ -207,7 +212,8 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
   // "overrides the built-in" line). The barebones "" stays "".
   builtin_dir_ = builtin_dir.empty()
                      ? std::string{}
-                     : platform::canon_or_same(builtin_dir).string();
+                     : platform::path_to_utf8(
+                           platform::canon_or_same(builtin_dir));
   // A load_all is the whole sequence (also after a reload): tables
   // rebuild from scratch.
   pending_.clear();
@@ -224,7 +230,7 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
   if (!platform::env_var("OTTER_NO_PLUGIN")) {
     const std::filesystem::path modal = builtin_asset("modal_vim.lua");
     if (file_exists(modal)) {
-      auto loaded = load_file(modal.string());
+      auto loaded = load_file(platform::path_to_utf8(modal));
       if (!loaded)
         log_.warning("builtin plugin failed, defaults retained: " +
                      script::message(loaded.error()));
@@ -237,7 +243,7 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
     const std::filesystem::path default_keys =
         builtin_asset("default_keys.lua");
     if (file_exists(default_keys)) {
-      auto loaded = load_file(default_keys.string());
+      auto loaded = load_file(platform::path_to_utf8(default_keys));
       if (!loaded)
         log_.warning("builtin key layers failed, defaults retained: " +
                      script::message(loaded.error()));
@@ -248,7 +254,7 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
     // (otter.font.open_picker) plus the picker's key rows.
     const std::filesystem::path font_panel = builtin_asset("font_panel.lua");
     if (file_exists(font_panel)) {
-      auto loaded = load_file(font_panel.string());
+      auto loaded = load_file(platform::path_to_utf8(font_panel));
       if (!loaded)
         log_.warning("builtin font panel failed: " +
                      script::message(loaded.error()));
@@ -262,7 +268,7 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
     // a load failure leaves NO default rows (nothing retained).
     const std::filesystem::path menu = builtin_asset("filetree_menu.lua");
     if (file_exists(menu)) {
-      auto loaded = load_file(menu.string());
+      auto loaded = load_file(platform::path_to_utf8(menu));
       if (!loaded)
         log_.warning("builtin filetree menu failed to load: " +
                      script::message(loaded.error()));
@@ -273,7 +279,7 @@ void ScriptLoader::load_all(const std::string &builtin_dir) {
     // preloading it keeps a mode from depending on directory order.
     const std::filesystem::path shared = builtin_asset("shared.lua");
     if (file_exists(shared)) {
-      auto loaded = load_file(shared.string());
+      auto loaded = load_file(platform::path_to_utf8(shared));
       if (!loaded)
         log_.warning("builtin helpers failed, modes may degrade: " +
                      script::message(loaded.error()));
@@ -342,7 +348,7 @@ void ScriptLoader::load_default_keymap() {
     warn_missing_asset(path);
     return;
   }
-  auto loaded = load_file(path.string());
+  auto loaded = load_file(platform::path_to_utf8(path));
   if (!loaded)
     log_.warning("fallback keymap failed, C++ defaults retained: " +
                  script::message(loaded.error()));
@@ -363,7 +369,7 @@ ScriptLoader::builtin_asset(std::string_view relative) const {
   if (const std::filesystem::path from_env = platform::resource_dir();
       !from_env.empty())
     return from_env / rel;
-  return builtin_dir_.empty() ? rel : std::filesystem::path(builtin_dir_) / rel;
+  return builtin_dir_.empty() ? rel : platform::path_from_utf8(builtin_dir_) / rel;
 }
 
 void ScriptLoader::warn_missing_asset(
@@ -374,14 +380,15 @@ void ScriptLoader::warn_missing_asset(
   // builtin/ is a packaging error.
   if (builtin_dir_.empty() && platform::resource_dir().empty())
     return;
-  log_.warning("builtin asset missing: {}", asset.string());
+  log_.warning("builtin asset missing: {}", platform::path_to_utf8(asset));
 }
 
 std::string ScriptLoader::user_config_path() const {
   if (auto custom = platform::env_var("OTTER_CONFIG"))
     return *custom;
   const std::filesystem::path dir = platform::config_dir();
-  return dir.empty() ? std::string() : (dir / "init.lua").string();
+  return dir.empty() ? std::string{}
+                     : platform::path_to_utf8(dir / "init.lua");
 }
 
 std::filesystem::path ScriptLoader::plugins_dir() const {
@@ -390,7 +397,7 @@ std::filesystem::path ScriptLoader::plugins_dir() const {
 }
 
 script::Result<void> ScriptLoader::load_file(const std::string &path) {
-  if (!file_exists(path))
+  if (!file_exists(platform::path_from_utf8(path)))
     return {}; // no file: nothing to do, defaults stand
   // Per-file rollback (ruling 1): a broken file leaves exactly what
   // earlier files loaded intact.
@@ -405,10 +412,18 @@ script::Result<void> ScriptLoader::load_file(const std::string &path) {
 script::Result<void> ScriptLoader::run_file(const std::string &path,
                                             const sol::environment *env) {
   sol::state &lua = engine_.lua_state()->sol();
+  // Read through the file layer: its paths are UTF-8 on every platform,
+  // while lua's loadfile would decode the name through the ANSI code page
+  // on Windows. The chunk name keeps error messages naming the file.
+  const auto bytes = file::read_all(path);
+  if (!bytes)
+    return std::unexpected(script::Error{
+        "cannot read " + path + ": " + file::message(bytes.error()), {}});
+  const std::string chunk = "@" + path;
   const sol::protected_function_result result =
       env == nullptr
-          ? lua.safe_script_file(path, sol::script_pass_on_error)
-          : lua.safe_script_file(path, *env, sol::script_pass_on_error);
+          ? lua.safe_script(*bytes, sol::script_pass_on_error, chunk)
+          : lua.safe_script(*bytes, *env, sol::script_pass_on_error, chunk);
   if (result.valid())
     return {};
   const sol::error err = result;
@@ -432,7 +447,8 @@ void ScriptLoader::note_for_triggers(const std::string &path,
     return;
   // The path extension normalizes the same way the mode manager does:
   // lowercase, leading dot included.
-  std::string ext = std::filesystem::path(path).extension().string();
+  std::string ext =
+      platform::path_to_utf8(platform::path_from_utf8(path).extension());
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });
@@ -718,7 +734,7 @@ std::filesystem::path ScriptLoader::resource_root() const {
   // executable directory), which itself may be empty (the barebones
   // contract: "" resolves relative to the working directory).
   const std::filesystem::path from_env = platform::resource_dir();
-  return from_env.empty() ? std::filesystem::path(builtin_dir_) : from_env;
+  return from_env.empty() ? platform::path_from_utf8(builtin_dir_) : from_env;
 }
 
 std::filesystem::path ScriptLoader::builtin_plugins_dir() const {

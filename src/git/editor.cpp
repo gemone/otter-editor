@@ -1,6 +1,7 @@
 #include "git/editor.h"
 
 #include "platform/config.h"
+#include "platform/path.h"
 
 #include <atomic>
 #include <chrono>
@@ -181,7 +182,7 @@ bool write_script(const std::filesystem::path &dir) {
 }
 
 std::string editor_env_value(const std::filesystem::path &script) {
-  const std::string raw = script.string();
+  const std::string raw = platform::path_to_utf8(script);
 #ifdef _WIN32
   // Git runs the editor through its shell: escape the double quote so a
   // cache path containing one cannot corrupt the command line.
@@ -269,7 +270,7 @@ std::size_t sweep_stale_editor_dirs(std::chrono::milliseconds max_age) {
     std::error_code type_ec;
     if (!it->is_directory(type_ec) || type_ec)
       continue;
-    if (path.filename().string().rfind("git-edit-", 0) != 0)
+    if (platform::path_to_utf8(path.filename()).rfind("git-edit-", 0) != 0)
       continue;
     std::error_code time_ec;
     const auto mtime = std::filesystem::last_write_time(path, time_ec);

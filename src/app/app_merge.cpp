@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include "platform/path.h"
 #include <mutex>
 #include <optional>
 #include <string>
@@ -26,9 +27,7 @@ namespace {
 // through the Windows ANSI code page (the same shape git/presentation.cpp
 // uses).
 std::filesystem::path from_git_path(const std::string &raw) {
-  std::u8string bytes;
-  bytes.assign(reinterpret_cast<const char8_t *>(raw.data()), raw.size());
-  return std::filesystem::path(bytes).lexically_normal();
+  return platform::path_from_utf8(raw).lexically_normal();
 }
 
 std::filesystem::path canonical_or_lexical(const std::filesystem::path &path) {
@@ -45,7 +44,7 @@ std::filesystem::path repo_relative(const std::string &path,
   if (path.empty())
     return {};
   const std::filesystem::path target =
-      canonical_or_lexical(std::filesystem::path(path));
+      canonical_or_lexical(from_git_path(path));
   const std::filesystem::path base = canonical_or_lexical(root);
   const std::filesystem::path relative = target.lexically_relative(base);
   if (relative.empty() || relative == std::filesystem::path(".") ||

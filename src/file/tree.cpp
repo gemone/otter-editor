@@ -6,6 +6,7 @@
 #include <system_error>
 #include <unordered_map>
 #include <utility>
+#include "platform/path.h"
 
 namespace otter::file {
 
@@ -68,14 +69,12 @@ std::filesystem::path normalized_path(const std::filesystem::path &path) {
   return out;
 }
 
-// path::string() can throw std::system_error (or its filesystem_error
-// subclass) on Windows for names that are not representable in the active
-// code page. The model promises no exceptions escaping, so such an entry is
-// reported as unnamed and skipped rather than propagated.
+// The model's names are UTF-8 (platform::path_to_utf8); an ill-formed
+// native name still reports as unnamed instead of throwing out of the tree.
 std::optional<std::string> to_name(const std::filesystem::path &path) {
   try {
-    return path.filename().string();
-  } catch (const std::system_error &) {
+    return platform::path_to_utf8(path.filename());
+  } catch (const std::exception &) {
     return std::nullopt;
   }
 }
@@ -202,7 +201,7 @@ void Tree::load_children(TreeNode &node) {
   for (Candidate &candidate : candidates) {
     bool is_symlink = false;
     bool is_dir = false;
-    const auto found = stats.find(candidate.path.string());
+    const auto found = stats.find(platform::path_to_utf8(candidate.path));
     if (found != stats.end()) {
       // The stat reports a symlink as itself, so a link to a directory is
       // never treated as a traversable directory — the same rule

@@ -39,6 +39,7 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include "platform/path.h"
 
 namespace otter::app {
 
@@ -283,7 +284,7 @@ build_worktree_rows(const std::vector<git::Worktree_info> &entries) {
     ui::Git_view::Row row;
     row.branch =
         worktree.branch.empty() ? std::string("(detached)") : worktree.branch;
-    row.id = worktree.path.string();
+    row.id = platform::path_to_utf8(worktree.path);
     row.current = worktree.is_current;
     row.dirty = worktree.is_dirty;
     row.locked = worktree.is_locked;

@@ -1,7 +1,12 @@
 #include "history/payload_store.h"
 
 #include "platform/mmap.h"
+#include "platform/path.h"
 #include "platform/process.h"
+
+#ifdef _WIN32
+#include "platform/win32/win32_string.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +31,18 @@
 #include "platform/config.h"
 
 namespace otter::history {
+
+// stdio through a UTF-8 path: the wide CRT call on Windows (fopen would
+// decode the bytes through the ANSI code page), the plain call elsewhere.
+std::FILE *open_utf8(const std::string &path, const char *mode) {
+#ifdef _WIN32
+  const std::wstring wide_path = platform::utf8_to_utf16(path);
+  const std::wstring wide_mode(mode, mode + std::strlen(mode));
+  return ::_wfopen(wide_path.c_str(), wide_mode.c_str());
+#else
+  return std::fopen(path.c_str(), mode);
+#endif
+}
 
 namespace {
 constexpr std::size_t kChunk = 128u * 1024u;
@@ -106,7 +123,7 @@ Payload_store::~Payload_store() {
   // payloads.bin now and must stay).
   if (temp_ && !path_.empty()) {
 #ifdef _WIN32
-    const std::wstring wide = std::filesystem::path(path_).wstring();
+    const std::wstring wide = platform::path_from_utf8(path_).wstring();
     if (::DeleteFileW(wide.c_str()) == 0) {
       // Zero-copy rope leaves still map payloads.bin: Windows refuses to
       // delete a mapped file, so schedule it for the next reboot instead
@@ -115,7 +132,7 @@ Payload_store::~Payload_store() {
                           MOVEFILE_DELAY_UNTIL_REBOOT);
     }
 #else
-    std::remove(path_.c_str());
+    std::filesystem::remove(platform::path_from_utf8(path_));
 #endif
   }
 }
@@ -163,9 +180,9 @@ Result<Payload_store> Payload_store::open(const std::string &dir,
     static std::atomic<unsigned> counter{0};
     const auto tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
     store.path_ =
-        (base / ("otter-payloads-" + std::to_string(own_pid()) + "-" +
-                 std::to_string(tid) + "-" + std::to_string(counter++)))
-            .string();
+        platform::path_to_utf8(
+            base / ("otter-payloads-" + std::to_string(own_pid()) + "-" +
+                    std::to_string(tid) + "-" + std::to_string(counter++)));
     store.temp_ = true;
   } else {
     store.path_ = dir + "/payloads.bin";
@@ -182,7 +199,7 @@ Result<Payload_store> Payload_store::open(const std::string &dir,
 #else
   constexpr const char *kMode = "ab+e";
 #endif
-  store.file_ = std::fopen(store.path_.c_str(), kMode);
+  store.file_ = open_utf8(store.path_, kMode);
   if (store.file_ == nullptr)
     return std::unexpected(
         Error{Error_code::io, store.path_, "cannot open payloads.bin"});
@@ -296,10 +313,11 @@ Result<void> Payload_store::move_into(const std::string &dir) {
   flush_buffers();
   const std::string target = dir + "/payloads.bin";
   std::error_code ec;
-  std::filesystem::rename(path_, target, ec);
+  std::filesystem::rename(platform::path_from_utf8(path_),
+                          platform::path_from_utf8(target), ec);
   if (ec) {
     // cross-device (tmpfs vs disk): copy in chunks, then switch over
-    FILE *out = std::fopen(target.c_str(), "wb");
+    FILE *out = open_utf8(target, "wb");
     if (out == nullptr)
       return std::unexpected(
           Error{Error_code::io, target, "cannot create payloads.bin"});
@@ -481,7 +499,8 @@ void sweep_orphan_payloads() {
     // (The parse input is the file name as bytes; ours are pure ASCII.)
     std::uint64_t pid = 0;
     try {
-      if (!temp_payload_pid(entry.path().filename().string(), pid))
+      if (!temp_payload_pid(
+              platform::path_to_utf8(entry.path().filename()), pid))
         continue;
     } catch (...) {
       continue;

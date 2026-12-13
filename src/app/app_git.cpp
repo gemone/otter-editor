@@ -650,7 +650,7 @@ bool App::open_git_editor_message(Git_editor_session &session,
   if (session.dir.empty())
     return false;
   const std::filesystem::path message = session.dir / "message.txt";
-  auto text = file::read_all(message.string());
+  auto text = file::read_all(platform::path_to_utf8(message));
   if (!text)
     return false;
   if (dashboard_active_)
@@ -666,7 +666,7 @@ bool App::open_git_editor_message(Git_editor_session &session,
     syntax_.park(syntax_tab_->id, syntax_tab_->doc);
   append_tab();
   Tab &t = tab();
-  t.session.adopt(message.string());
+  t.session.adopt(platform::path_to_utf8(message));
   t.session.adopt_title("Git commit message");
   // The smart-checkout lock must never freeze this buffer: the commit waits
   // on the user's answer here.

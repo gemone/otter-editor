@@ -9,6 +9,7 @@
 #include "core/json_reader.h"
 #include "file/file.h"
 #include "platform/config.h"
+#include "platform/path.h"
 
 namespace otter::history {
 
@@ -16,7 +17,8 @@ namespace {
 
 std::string data_path(const char *name) {
   const std::filesystem::path dir = platform::data_dir();
-  return dir.empty() ? std::string{} : (dir / name).string();
+  return dir.empty() ? std::string{}
+                     : platform::path_to_utf8(dir / name);
 }
 
 } // namespace
@@ -132,7 +134,7 @@ bool save_recent(const RecencyLog<RecentFile> &log, const std::string &path) {
 bool load_commands(RecencyLog<std::string> &log, const std::string &path) {
   if (path.empty())
     return false;
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(platform::path_from_utf8(path), std::ios::binary);
   if (!in)
     return false;
   std::vector<std::string> items;
@@ -250,7 +252,7 @@ std::string unescape_field(std::string_view value) {
 bool load_replace(RecencyLog<ReplacePair> &log, const std::string &path) {
   if (path.empty())
     return false;
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(platform::path_from_utf8(path), std::ios::binary);
   if (!in)
     return false;
   std::vector<ReplacePair> items;

@@ -20,6 +20,11 @@
 #include "history/blake3.h"
 #include "history/sha256.h"
 #include "platform/config.h"
+#include "platform/path.h"
+
+#ifdef _WIN32
+#include "platform/win32/win32_string.h"
+#endif
 
 namespace otter::history {
 
@@ -34,7 +39,8 @@ constexpr std::size_t kMaxSegments = 8;
 // WAL descriptor; a libc without 'e' gets the fcntl fallback.
 std::FILE *open_append(const std::string &path) {
 #ifdef _WIN32
-  return ::_fsopen(path.c_str(), "ab", _SH_DENYNO);
+  return ::_wfsopen(platform::utf8_to_utf16(path).c_str(), L"ab",
+                    _SH_DENYNO);
 #else
   if (std::FILE *file = std::fopen(path.c_str(), "abe"))
     return file;
@@ -200,7 +206,8 @@ void UndoJournal::worker_loop(std::stop_token stop) {
 }
 
 std::string UndoJournal::path_of(std::string_view name) const {
-  return (std::filesystem::path(dir_) / std::string(name)).string();
+  return platform::path_to_utf8(platform::path_from_utf8(dir_) /
+                                std::string(name));
 }
 
 Result<UndoJournal::Open_scaffold>
@@ -209,7 +216,8 @@ UndoJournal::open_scaffold(const std::string &dir,
   auto journal = std::unique_ptr<UndoJournal>(new UndoJournal());
   journal->payload_cache_bytes_ = payload_cache_bytes;
   journal->dir_ = dir;
-  journal->doc_id_ = std::filesystem::path(dir).filename().string();
+  journal->doc_id_ = platform::path_to_utf8(
+      platform::path_from_utf8(dir).filename());
 
   if (dir.empty()) {
     // RAM journal: the payload store lives in the system temp directory
@@ -229,7 +237,8 @@ UndoJournal::open_scaffold(const std::string &dir,
   // WAL appends and manifest swaps with the first. It falls back to
   // in-memory history instead (the Editor keeps its RAM journal).
   if (auto locked =
-          journal->lock_.try_acquire(std::filesystem::path(dir) / "lock");
+          journal->lock_.try_acquire(platform::path_from_utf8(dir) /
+                                     "lock");
       !locked)
     return std::unexpected(platform_error(locked.error(), dir));
 
@@ -451,8 +460,9 @@ void UndoJournal::remove_stale_files() {
                        const std::string &name) {
     return std::find(files.begin(), files.end(), name) != files.end();
   };
-  for (const auto &entry : std::filesystem::directory_iterator(dir_, ec)) {
-    const std::string name = entry.path().filename().string();
+  for (const auto &entry : std::filesystem::directory_iterator(
+           platform::path_from_utf8(dir_), ec)) {
+    const std::string name = platform::path_to_utf8(entry.path().filename());
     const bool remove = [&] {
       switch (classify(name)) {
       case Journal_file::segment:
@@ -1789,26 +1799,29 @@ void UndoJournal::set_checkpoint_threshold(std::size_t records) {
 // the target ready for the journal's files.
 Result<void> UndoJournal::prepare_target(const std::string &dir,
                                          platform::File_lock &target_lock) {
-  const auto parent = std::filesystem::path(dir).parent_path();
+  const auto parent = platform::path_from_utf8(dir).parent_path();
   std::error_code ec;
   if (!parent.empty()) {
     if (auto made = platform::ensure_dir(parent); !made)
-      return std::unexpected(platform_error(made.error(), parent.string()));
+      return std::unexpected(
+          platform_error(made.error(), platform::path_to_utf8(parent)));
   }
   if (auto made = platform::ensure_dir(dir); !made)
     return std::unexpected(platform_error(made.error(), dir));
   if (auto locked =
-          target_lock.try_acquire(std::filesystem::path(dir) / "lock");
+          target_lock.try_acquire(platform::path_from_utf8(dir) / "lock");
       !locked)
     return std::unexpected(platform_error(locked.error(), dir));
-  for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+  for (const auto &entry : std::filesystem::directory_iterator(
+           platform::path_from_utf8(dir), ec)) {
     if (entry.path().filename() == "lock")
       continue;
     std::error_code remove_ec;
     std::filesystem::remove_all(entry.path(), remove_ec);
     if (remove_ec)
       return std::unexpected(
-          io_error(entry.path().string(), remove_ec.message()));
+          io_error(platform::path_to_utf8(entry.path()),
+                   remove_ec.message()));
   }
   if (ec)
     return std::unexpected(io_error(dir, ec.message()));
@@ -1827,7 +1840,7 @@ Result<void> UndoJournal::begin_migration(const std::string &new_dir) {
   const std::string old_dir = dir_;
   dir_ = new_dir;
   remove_stale_files(); // raced leftovers; the RAM journal keeps no files
-  doc_id_ = std::filesystem::path(new_dir).filename().string();
+  doc_id_ = platform::path_to_utf8(platform::path_from_utf8(new_dir).filename());
   generation_ = 1;
 
   // every in-memory node (branches included) becomes one cold segment;
@@ -1949,7 +1962,7 @@ Result<void> UndoJournal::relocate_to(const std::string &new_dir) {
     if (entry.path().filename() == "lock")
       continue;
     const auto target =
-        std::filesystem::path(new_dir) / entry.path().filename();
+        platform::path_from_utf8(new_dir) / entry.path().filename();
     std::error_code move_ec;
     std::filesystem::rename(entry.path(), target, move_ec);
     if (move_ec) {
@@ -1963,7 +1976,7 @@ Result<void> UndoJournal::relocate_to(const std::string &new_dir) {
     std::error_code back_ec;
     for (const auto &path : moved)
       std::filesystem::rename(
-          path, std::filesystem::path(old_dir) / path.filename(), back_ec);
+          path, platform::path_from_utf8(old_dir) / path.filename(), back_ec);
     (void)open_wal(wal_name_);
     return std::unexpected(
         io_error(old_dir, "cannot move journal files: " + ec.message()));
@@ -1974,7 +1987,7 @@ Result<void> UndoJournal::relocate_to(const std::string &new_dir) {
   lock_ = std::move(target_lock);
   std::filesystem::remove_all(old_dir, ec); // holds only the old lock file
   dir_ = new_dir;
-  doc_id_ = std::filesystem::path(new_dir).filename().string();
+  doc_id_ = platform::path_to_utf8(platform::path_from_utf8(new_dir).filename());
   if (auto opened = Payload_store::open(new_dir, payload_cache_bytes_); !opened)
     return std::unexpected(opened.error());
   else

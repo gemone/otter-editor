@@ -15,6 +15,7 @@
 #include "lsp/features.h"
 #include "lsp/position.h"
 #include "platform/config.h"
+#include "platform/path.h"
 #include "platform/heap.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
@@ -423,7 +424,7 @@ std::size_t App::apply_session_data(const Session_data &session) {
         continue;
       }
       std::error_code ec;
-      if (!std::filesystem::exists(std::filesystem::path(row.path), ec)) {
+      if (!std::filesystem::exists(platform::path_from_utf8(row.path), ec)) {
         log_.info("session: missing, skipped: " + row.path);
         row_tabs.push_back(nullptr);
         continue;
@@ -532,7 +533,7 @@ void App::load_dashboard_logo() {
   if (const auto root = platform::env_var("OTTER_RESOURCE_DIR");
       root && !root->empty()) {
     const std::filesystem::path candidate =
-        std::filesystem::path(*root) / "logo.svg";
+        platform::path_from_utf8(*root) / "logo.svg";
     std::error_code ec;
     if (std::filesystem::exists(candidate, ec))
       logo = candidate;
@@ -626,7 +627,8 @@ void App::dashboard_activate_row(const ui::Dashboard_view::Row &row) {
     if (script_ != nullptr && script_->loader() != nullptr)
       config = script_->loader()->user_config_path();
     if (config.empty())
-      config = (std::filesystem::path(platform::config_dir()) / "init.lua").string();
+      config =
+          platform::path_to_utf8(platform::config_dir() / "init.lua");
     static_cast<void>(open_path(config));
     return;
   }
@@ -757,8 +759,9 @@ bool App::clear_session() {
 
 std::string App::canon_path_or_same(const std::string &path) {
   try {
-    return platform::canon_or_same(std::filesystem::path(path)).string();
-  } catch (const std::system_error &) {
+    return platform::path_to_utf8(
+        platform::canon_or_same(platform::path_from_utf8(path)));
+  } catch (const std::exception &) {
     return path; // keep the raw spelling; the history is best-effort
   }
 }

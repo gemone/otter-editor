@@ -10,6 +10,7 @@
 #include "ui/editor_view.h"
 #include "ui/focus_manager.h"
 #include "platform/fonts.h"
+#include "platform/path.h"
 #include "ui/layout.h"
 #include "ui/widget.h"
 
@@ -582,7 +583,8 @@ void View_bindings::bind_all(sol::state &lua) {
       return out;
     std::set<std::string> stems;
     for (const std::string &f : platform::font_files())
-      stems.insert(std::filesystem::path(f).stem().string());
+      stems.insert(platform::path_to_utf8(
+          platform::path_from_utf8(f).stem()));
     std::size_t i = 1;
     for (const std::string &stem : stems)
       out[i++] = stem;

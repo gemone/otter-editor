@@ -1,4 +1,5 @@
 #include "platform/fonts.h"
+#include "platform/path.h"
 
 #include <algorithm>
 #include <cctype>
@@ -40,7 +41,7 @@ std::vector<std::string> default_roots() {
 }
 
 std::string stem_of(const std::string &path) {
-  return std::filesystem::path(path).stem().string();
+  return platform::path_to_utf8(platform::path_from_utf8(path).stem());
 }
 
 std::string lower(std::string s) {
@@ -86,7 +87,7 @@ std::vector<std::string> font_files(const std::vector<std::string> &roots) {
       const auto &entry = *it;
       if (!entry.is_regular_file(ec) || ec)
         continue;
-      const std::string path = entry.path().string();
+      const std::string path = platform::path_to_utf8(entry.path());
       if (looks_like_font_file(path))
         found.insert(path);
     }

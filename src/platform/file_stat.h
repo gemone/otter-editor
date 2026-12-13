@@ -12,9 +12,9 @@
 //     clear — callers decide whether to traverse;
 //   - ctime_ns is the Unix change time on POSIX and the creation time on
 //     Windows — the Windows-only field name is deliberate;
-//   - stat_batch keys the result by the child path's exact string form (the
-//     caller's spelling, not a canonicalized one) and simply omits children
-//     that could not be read.
+//   - stat_batch keys the result by the child path's exact UTF-8 string form
+//     (the caller's spelling, not a canonicalized one) and simply omits
+//     children that could not be read.
 
 #pragma once
 
@@ -51,8 +51,8 @@ struct Stat_batch_request {
   std::vector<std::filesystem::path> children;
 };
 
-// Keyed by `child.string()` as the caller spelled it. A child missing from
-// the directory (or unreadable) is absent from the map.
+// Keyed by the child's UTF-8 string form as the caller spelled it. A child
+// missing from the directory (or unreadable) is absent from the map.
 std::unordered_map<std::string, File_stat>
 stat_batch(std::span<const Stat_batch_request> requests);
 

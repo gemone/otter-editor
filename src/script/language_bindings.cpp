@@ -3,6 +3,7 @@
 #include "log/log.h"
 #include "platform/c_toolchain.h"
 #include "platform/config.h"
+#include "platform/path.h"
 #include "syntax/syntax.h"
 
 #include <algorithm>
@@ -44,11 +45,12 @@ std::vector<std::filesystem::path> grammar_sources(const Language_spec &spec) {
 // contract; conservative — any unreadable input forces a compile).
 bool cache_fresh(const std::filesystem::path &cache,
                  const std::vector<std::filesystem::path> &sources) {
-  const auto cache_meta = platform::file_metadata(cache.string());
+  const auto cache_meta =
+      platform::file_metadata(platform::path_to_utf8(cache));
   if (!cache_meta)
     return false;
   for (const auto &source : sources) {
-    const auto meta = platform::file_metadata(source.string());
+    const auto meta = platform::file_metadata(platform::path_to_utf8(source));
     if (!meta || cache_meta->mtime_ns <= meta->mtime_ns)
       return false; // conservative: any unreadable input forces a compile
   }
@@ -120,7 +122,7 @@ void Grammar_loader::register_language(Language_spec spec,
       });
   jobs_.emplace(spec.name, std::move(job));
   log_.info("grammar '{}' queued for compile ({})", spec.name,
-            captured_path.string());
+            platform::path_to_utf8(captured_path));
 }
 
 void Grammar_loader::drain() {
@@ -231,7 +233,8 @@ void Language_bindings::bind_all(sol::state &lua) {
         if (!spec["source"].is<std::string>() ||
             spec.get<std::string>("source").empty())
           throw std::invalid_argument("register: source = <path> required");
-        const std::filesystem::path source(spec.get<std::string>("source"));
+        const std::filesystem::path source =
+            platform::path_from_utf8(spec.get<std::string>("source"));
 
         std::string highlights;
         const sol::object highlights_field = spec["highlights"];
@@ -264,11 +267,13 @@ void Language_bindings::bind_all(sol::state &lua) {
         // fixed layout); the include dir rides along.
         std::error_code ec;
         if (!std::filesystem::is_directory(source, ec))
-          throw std::invalid_argument("register: source is not a directory: " +
-                                      source.string());
+          throw std::invalid_argument(
+              "register: source is not a directory: " +
+              platform::path_to_utf8(source));
         if (!std::filesystem::is_regular_file(source / "src" / "parser.c", ec))
-          throw std::invalid_argument("register: no src/parser.c under " +
-                                      source.string());
+          throw std::invalid_argument(
+              "register: no src/parser.c under " +
+              platform::path_to_utf8(source));
 
         const std::filesystem::path cache_path = cache_path_for(name);
         if (cache_path.empty())

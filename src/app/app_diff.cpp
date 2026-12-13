@@ -16,6 +16,7 @@
 #include "git/client.h"
 #include "git/diff_map.h"
 #include "platform/config.h"
+#include "platform/path.h"
 #include "ui/editor_view.h"
 
 #include <algorithm>
@@ -202,7 +203,7 @@ void remove_temp_paths(std::vector<std::string> &paths) {
     if (path.empty())
       continue;
     std::error_code ec;
-    std::filesystem::remove(path, ec);
+    std::filesystem::remove(platform::path_from_utf8(path), ec);
   }
   paths.clear();
 }
@@ -300,7 +301,7 @@ bool App::open_diff_impl(std::string path, git::Diff_range range, std::string a,
     // The client's request takes the path's narrow spelling (the std::string
     // member keeps the temp removable; std::filesystem::path does not
     // convert to std::string on MSVC).
-    build.temp_paths.push_back(temp.string());
+    build.temp_paths.push_back(platform::path_to_utf8(temp));
     request = client->request_diff_no_index(*cache->root(),
                                             build.temp_paths.back(),
                                             build.path);
@@ -326,8 +327,9 @@ bool App::open_buffer_diff(std::string path) {
   if (path.empty() || path.find('\0') != std::string::npos)
     return false; // the disk form reports the invalid path
 
-  const std::filesystem::path file = *cache->root() / path;
-  Tab *tab = find_tab_by_path(file.string());
+  const std::filesystem::path file =
+      *cache->root() / platform::path_from_utf8(path);
+  Tab *tab = find_tab_by_path(platform::path_to_utf8(file));
   if (tab == nullptr || !tab->doc.modified())
     return false; // no dirty buffer: the disk diff is the answer
   // Every diff side is bounded: a streaming or oversized document would
@@ -381,7 +383,7 @@ bool App::open_buffer_diff(std::string path) {
   build.from_buffer = true;
   build.buffer_key = key;
   build.buffer_text = std::move(snapshot);
-  build.temp_paths.push_back(buffer_temp.string());
+  build.temp_paths.push_back(platform::path_to_utf8(buffer_temp));
   build.blob_slot = std::move(request.slot);
   diff_builds_.push_back(std::move(build));
   return true;
@@ -529,7 +531,7 @@ bool App::service_diff_jobs() {
           keep = false;
         } else {
           // Old = index blob, new = the buffer snapshot (the first temp).
-          build.temp_paths.push_back(index_temp.string());
+          build.temp_paths.push_back(platform::path_to_utf8(index_temp));
           git::Client *client = git_client();
           git::Diff_request request =
               client != nullptr
@@ -691,18 +693,20 @@ bool App::start_diff_side_fetches(Diff_build &build) {
   if (build.new_path.empty()) {
     build.new_ready = true;
   } else if (worktree_range(build.range)) {
-    const std::filesystem::path file = root / build.new_path;
+    const std::filesystem::path file =
+        root / platform::path_from_utf8(build.new_path);
     std::error_code ec;
     const auto size = std::filesystem::file_size(file, ec);
     if (ec) {
-      status_notice_ = "Cannot read '" + file.string() + "': " + ec.message();
+      status_notice_ =
+          "Cannot read '" + platform::path_to_utf8(file) + "': " + ec.message();
       return false;
     }
     if (size > kDiffSideCap) {
       status_notice_ = "Diff too large: " + build.path;
       return false;
     }
-    auto content = file::read_all(file.string());
+    auto content = file::read_all(platform::path_to_utf8(file));
     if (!content) {
       status_notice_ = file::message(content.error());
       return false;

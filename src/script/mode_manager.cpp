@@ -1,6 +1,7 @@
 #include "script/mode_manager.h"
 
 #include "log/log.h"
+#include "platform/path.h"
 
 #include <algorithm>
 #include <cctype>
@@ -19,7 +20,8 @@ namespace {
 // leading dot included. Ruling 11 resolves conflicts by later-wins (the
 // register_mode warnings cover it).
 std::string normalized_extension(const std::string &path) {
-  std::string ext = std::filesystem::path(path).extension().string();
+  std::string ext =
+      platform::path_to_utf8(platform::path_from_utf8(path).extension());
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });

@@ -20,6 +20,7 @@
 #include "platform/heap.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
+#include "platform/path.h"
 #include "render/render.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
@@ -1068,16 +1069,14 @@ void App::fuzzy_refilter() {
 // explains why -- and the exit unwinds to the state captured at open.
 void App::fuzzy_accept_selected(const std::string &relative) {
   const std::filesystem::path absolute =
-      fuzzy_open_root_ / std::filesystem::path(relative);
+      fuzzy_open_root_ / platform::path_from_utf8(relative);
   const std::string return_to = fuzzy_return_state_;
-  std::string narrow;
-  try {
-    narrow = absolute.string();
-  } catch (const std::system_error &) {
+  const std::optional<std::string> narrow = path_string(absolute);
+  if (!narrow) {
     show_status_notice("Cannot open: unrepresentable path");
     return;
   }
-  if (!load_file(narrow))
+  if (!load_file(*narrow))
     return;
   fuzzy_.reset();
   if (states_.active_name() == "fuzzy") {
@@ -1111,10 +1110,10 @@ void App::draw_fuzzy(float line_h) {
   // screen.
   std::string root_label;
   try {
-    root_label = fuzzy_->root.filename().string();
+    root_label = platform::path_to_utf8(fuzzy_->root.filename());
     if (root_label.empty())
-      root_label = fuzzy_->root.generic_string();
-  } catch (const std::system_error &) {
+      root_label = platform::path_to_utf8(fuzzy_->root);
+  } catch (const std::exception &) {
     root_label = "<unrepresentable root>";
   }
   const std::string label =
@@ -1368,7 +1367,8 @@ void App::open_font_picker() {
   // insensitive substring), accept resolves and applies the family.
   auto stems = std::make_shared<std::vector<std::string>>();
   for (const std::string &f : platform::font_files())
-    stems->push_back(std::filesystem::path(f).stem().string());
+    stems->push_back(
+        platform::path_to_utf8(platform::path_from_utf8(f).stem()));
   std::sort(stems->begin(), stems->end());
   detail::List_panel panel;
   panel.refill = [stems, this](detail::List_panel &p) {

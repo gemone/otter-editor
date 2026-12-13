@@ -1,4 +1,5 @@
 #include "platform/file_stat.h"
+#include "platform/path.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -72,9 +73,9 @@ stat_batch(std::span<const Stat_batch_request> requests) {
     std::unordered_multimap<std::string, std::string> wanted;
     wanted.reserve(request.children.size());
     for (const std::filesystem::path &child : request.children) {
-      const std::string name = child.filename().string();
+      const std::string name = platform::path_to_utf8(child.filename());
       if (!name.empty())
-        wanted.emplace(name, child.string());
+        wanted.emplace(name, platform::path_to_utf8(child));
     }
 
     while (const dirent *entry = ::readdir(dir)) {

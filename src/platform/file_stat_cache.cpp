@@ -1,4 +1,5 @@
 #include "platform/file_stat_cache.h"
+#include "platform/path.h"
 
 #include <vector>
 
@@ -14,7 +15,7 @@ bool File_stat_cache::expired(const Entry &entry) const {
 
 std::string
 File_stat_cache::key_for(const std::filesystem::path &path) const {
-  std::string key = path.lexically_normal().string();
+  std::string key = platform::path_to_utf8(path.lexically_normal());
 #ifdef _WIN32
   // Windows names compare case-insensitively. ASCII-only folding: folding
   // UTF-8 continuation bytes would corrupt the name.
@@ -151,7 +152,8 @@ void File_stat_cache::invalidate_dir(const std::filesystem::path &dir) {
   const std::string dir_key = key_for(dir);
   std::lock_guard lock(mutex_);
   for (auto it = cache_.begin(); it != cache_.end();) {
-    if (std::filesystem::path(it->first).parent_path().string() == dir_key) {
+    if (platform::path_to_utf8(
+            platform::path_from_utf8(it->first).parent_path()) == dir_key) {
       lru_.erase(it->second.lru);
       it = cache_.erase(it);
     } else {

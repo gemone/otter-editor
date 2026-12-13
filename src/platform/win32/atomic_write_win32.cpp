@@ -11,8 +11,8 @@
 namespace otter::platform {
 
 std::filesystem::path atomic_temp_path(const std::filesystem::path &target) {
-  return std::filesystem::path(
-      target.string() + ".tmp-" +
+  return platform::path_from_utf8(
+      platform::path_to_utf8(target) + ".tmp-" +
       std::to_string(::GetCurrentProcessId()));
 }
 

@@ -4,6 +4,7 @@
 #include "file/fuzzy.h"
 #include "file/operations.h"
 #include "script/binding_support.h"
+#include "platform/path.h"
 #include "script/script.h"
 #include "ui/file_tree_view.h"
 #include "ui/output_view.h"
@@ -439,7 +440,16 @@ void Workspace_bindings::bind_all(sol::state &lua) {
           const std::string narrow = app->session_path();
           if (narrow.empty())
             return {};
-          return path_to_utf8(std::filesystem::path(narrow)).value_or(narrow);
+          // The session path is the internal UTF-8 seam; normalize like the
+          // tab row does (absolute + lexical) through the same encoding.
+          std::error_code ec;
+          std::filesystem::path path = platform::path_from_utf8(narrow);
+          if (path.is_relative()) {
+            const auto absolute = std::filesystem::absolute(path, ec);
+            if (!ec)
+              path = absolute;
+          }
+          return path_to_utf8(path.lexically_normal()).value_or(narrow);
         });
   });
   record_api_entry(manifest, "file.current_path", "", "string");

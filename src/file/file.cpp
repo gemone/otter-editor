@@ -1,5 +1,7 @@
 #include "file/file.h"
 
+#include "platform/path.h"
+
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -229,7 +231,7 @@ write_atomic_stream(const std::string &path,
   }
   // the rename itself is only durable once the directory entry is synced;
   // directory fsync is unsupported on some platforms — best effort
-  const auto dir = std::filesystem::path(path).parent_path();
+  const auto dir = platform::path_from_utf8(path).parent_path();
   const int dfd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY);
   if (dfd >= 0) {
     ::fsync(dfd);
@@ -252,7 +254,7 @@ write_atomic_stream(const std::string &path,
     const Error err = produced.error();
     std::fclose(out);
     std::error_code remove_ec;
-    std::filesystem::remove(tmp, remove_ec);
+    std::filesystem::remove(platform::path_from_utf8(tmp), remove_ec);
     return std::unexpected(err);
   }
   Error_code code = Error_code::write_failed;
@@ -274,12 +276,12 @@ write_atomic_stream(const std::string &path,
   }
   std::error_code ec;
   if (!ok) {
-    std::filesystem::remove(tmp, ec);
+    std::filesystem::remove(platform::path_from_utf8(tmp), ec);
     return std::unexpected(make_error(code, tmp, system_error));
   }
   std::string aside;
   if (auto replaced = replace_target(tmp, path, aside); !replaced) {
-    std::filesystem::remove(tmp, ec);
+    std::filesystem::remove(platform::path_from_utf8(tmp), ec);
     return std::unexpected(replaced.error());
   }
   return aside;
@@ -293,15 +295,15 @@ namespace {
 // instance (or one stalled on a slow disk) is never disturbed.
 void sweep_stale_temps(const std::string &path) {
   std::error_code ec;
-  const std::filesystem::path target(path);
+  const std::filesystem::path target = platform::path_from_utf8(path);
   const std::filesystem::path dir = target.parent_path().empty()
                                         ? std::filesystem::path(".")
                                         : target.parent_path();
   const std::string prefix =
-      target.filename().string() + std::string(kTemp_infix);
+      platform::path_to_utf8(target.filename()) + std::string(kTemp_infix);
   const auto now = std::filesystem::file_time_type::clock::now();
   for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
-    const std::string name = entry.path().filename().string();
+    const std::string name = platform::path_to_utf8(entry.path().filename());
     if (!name.starts_with(prefix))
       continue;
     std::error_code time_ec;
@@ -321,11 +323,11 @@ void recover_interrupted_save(const std::string &path) {
   (void)path;
 #else
   std::error_code ec;
-  if (std::filesystem::exists(path, ec))
+  if (std::filesystem::exists(platform::path_from_utf8(path), ec))
     return;
   const std::string aside = path + ".otter-old";
   std::error_code aside_ec;
-  if (!std::filesystem::exists(aside, aside_ec))
+  if (!std::filesystem::exists(platform::path_from_utf8(aside), aside_ec))
     return;
   const std::wstring path_w = platform::utf8_to_utf16(path);
   const std::wstring aside_w = platform::utf8_to_utf16(aside);
@@ -353,7 +355,7 @@ Result<void> write_state_file(const std::string &path,
     return std::unexpected(
         make_error(Error_code::invalid_path, path, 0, "empty path"));
   const std::filesystem::path parent =
-      std::filesystem::path(path).parent_path();
+      platform::path_from_utf8(path).parent_path();
   if (!parent.empty() && !platform::ensure_dir(parent))
     return std::unexpected(make_error(Error_code::create_failed, path, 0,
                                       "cannot create the parent directory"));
@@ -361,12 +363,13 @@ Result<void> write_state_file(const std::string &path,
 }
 
 Result<std::string> read_all(const std::string &path) {
+  const std::filesystem::path file_path = platform::path_from_utf8(path);
   std::error_code ec;
-  const auto size = std::filesystem::file_size(path, ec);
+  const auto size = std::filesystem::file_size(file_path, ec);
   if (ec)
     return std::unexpected(
         make_error(Error_code::open_failed, path, 0, ec.message()));
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in(file_path, std::ios::binary);
   if (!in)
     return std::unexpected(make_error(Error_code::open_failed, path, errno));
   std::string content(static_cast<std::size_t>(size), '\0');

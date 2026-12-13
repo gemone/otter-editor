@@ -20,6 +20,7 @@
 #include "platform/config.h"
 #include "platform/fonts.h"
 #include "platform/heap.h"
+#include "platform/path.h"
 #include "platform/mmap.h"
 #include "platform/uri.h"
 #include "render/render.h"
@@ -125,12 +126,12 @@ std::vector<std::string> font_fallback_chain() {
 // opened file's folder instead of the types dir. Best-effort: on failure
 // the restart still passes --configpath at the build-time template.
 bool write_luals_config(const std::string &types_dir) {
+  const std::filesystem::path dir = platform::path_from_utf8(types_dir);
   std::error_code ec;
-  std::filesystem::create_directories(types_dir, ec);
+  std::filesystem::create_directories(dir, ec);
   if (ec)
     return false;
-  std::ofstream out(std::filesystem::path(types_dir) / "config.lua",
-                    std::ios::binary | std::ios::trunc);
+  std::ofstream out(dir / "config.lua", std::ios::binary | std::ios::trunc);
   if (!out)
     return false;
   out << "-- LuaLS fallback configuration: the built-in editor API type\n"
@@ -357,10 +358,11 @@ App::App() {  // The tree classifies each listing through the metadata cache: on
     if (!render::load_theme(*custom, theme_))
       log_.warning("theme: cannot read " + *custom);
   } else if (auto dir = platform::executable_dir(); !dir.empty()) {
-    const std::string path = (dir / "themes" / "dark.json").string();
+    const std::filesystem::path path = dir / "themes" / "dark.json";
     std::error_code ec;
-    if (std::filesystem::exists(path, ec) && !render::load_theme(path, theme_))
-      log_.warning("theme: cannot read " + path);
+    if (std::filesystem::exists(path, ec) &&
+        !render::load_theme(platform::path_to_utf8(path), theme_))
+      log_.warning("theme: cannot read " + platform::path_to_utf8(path));
   }
   // The one theme application path (see apply_theme); the emission is a
   // no-op here — the script engine does not exist yet — so the startup
@@ -395,23 +397,23 @@ App::App() {  // The tree classifies each listing through the metadata cache: on
   if (const auto root = platform::resource_dir(); !root.empty())
     types_dir = root / "types";
   else if (!builtin_base_.empty())
-    types_dir = std::filesystem::path(builtin_base_) / "types";
+    types_dir = platform::path_from_utf8(builtin_base_) / "types";
   if (!types_dir.empty()) {
     std::error_code ec;
     if (std::filesystem::exists(types_dir / "otter.lua", ec)) {
-      const std::string types = types_dir.generic_string();
+      const std::string types = platform::path_to_utf8(types_dir);
       lsp_.register_server(
           "lua-language-server", "lua", {".lua"}, "lua-language-server",
           [types]() -> std::vector<std::string> {
             (void)write_luals_config(types);
-            return {
-                "--configpath=" +
-                (std::filesystem::path(types) / "config.lua").generic_string()};
+            return {"--configpath=" +
+                    platform::path_to_utf8(platform::path_from_utf8(types) /
+                                           "config.lua")};
           },
           []() -> std::vector<std::string> { return {}; });
     } else {
       log_.warning("lua-language-server: type definitions missing (" +
-                   (types_dir / "otter.lua").string() +
+                   platform::path_to_utf8(types_dir / "otter.lua") +
                    "); registering without the otter.lua library");
       lsp_.register_server("lua-language-server", "lua", {".lua"},
                            "lua-language-server");
@@ -467,9 +469,10 @@ void App::acquire_workspace_lock() {
   const std::string lock_path =
       history::hashed_key_path(base, "workspaces", root, ".lock");
   const std::filesystem::path parent =
-      std::filesystem::path(lock_path).parent_path();
+      platform::path_from_utf8(lock_path).parent_path();
   if (auto made = platform::ensure_dir(parent); !made) {
-    log_.warning("workspace lock: cannot create " + parent.string());
+    log_.warning("workspace lock: cannot create " +
+                 platform::path_to_utf8(parent));
     return;
   }
   // One exclusive writer per workspace. A shared-lock fallback cannot work

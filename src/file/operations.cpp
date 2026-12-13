@@ -5,6 +5,7 @@
 #include <fstream>
 #include <system_error>
 #include <utility>
+#include "platform/path.h"
 
 namespace otter::file {
 
@@ -25,7 +26,9 @@ Error from_ec(Error_code code, const std::string &path,
 // status() follows symlinks; symlink_status() sees the entry itself. The
 // operations classify with symlink_status so a link to a directory is handled
 // as the link it is (removable/copyable) rather than traversed.
-fs::path to_path(const std::string &path) { return fs::path(path); }
+fs::path to_path(const std::string &path) {
+  return platform::path_from_utf8(path);
+}
 
 // Is any entry present at `path`? symlink_status, not exists: exists() follows
 // links and calls a DANGLING symlink "absent", so a create would write through

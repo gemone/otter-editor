@@ -13,6 +13,7 @@
 #include "log/log.h"
 #include "history/paths.h"
 #include "platform/config.h"
+#include "platform/path.h"
 
 namespace otter::app {
 
@@ -204,7 +205,7 @@ std::vector<Workspace_session_entry> enumerate_workspace_sessions() {
   std::vector<Workspace_session_entry> out;
   std::error_code ec;
   const std::filesystem::path dir =
-      std::filesystem::path(platform::config_dir()) / "workspaces";
+      platform::config_dir() / "workspaces";
   if (!std::filesystem::is_directory(dir, ec))
     return out;
   for (std::filesystem::directory_iterator it(dir, ec), end; it != end;
@@ -222,14 +223,14 @@ std::vector<Workspace_session_entry> enumerate_workspace_sessions() {
     const auto data = parse_session(bytes);
     if (!data || data->version != 3 || data->workspace_root.empty()) {
       log_.warning("session: enumerate skips {}",
-                   path.filename().string());
+                   platform::path_to_utf8(path.filename()));
       continue;
     }
     const auto ftime = std::filesystem::last_write_time(path, ec);
     if (ec)
       continue;
     Workspace_session_entry entry;
-    entry.path = path.string();
+    entry.path = platform::path_to_utf8(path);
     entry.root = data->workspace_root;
     for (const Session_pane &pane : data->panes)
       entry.tab_count += pane.tabs.size();

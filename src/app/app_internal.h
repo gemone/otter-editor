@@ -2,6 +2,8 @@
 // Shared file-local helpers lifted out of app.cpp (M0 split).
 #include "app/app.h"
 
+#include "platform/path.h"
+
 namespace otter::app::detail {
 
 // Wrap-around list selection shared by the palette, the finder and the
@@ -292,14 +294,16 @@ inline void draw_markdown_line(render::Backend &backend,
 }
 
 
-// std::filesystem::path::string() throws std::system_error on Windows when the
-// name is not representable in the active code page. Every path that reaches
-// a status notice or a file operation goes through this guard (the tree
-// model's to_name() guards the same conversion).
+// The internal narrow path string is UTF-8 on every platform
+// (platform::path_to_utf8): the file API, git kernel, LSP URIs and Lua
+// bindings all speak UTF-8, so an ANSI-code-page spelling here would change
+// the bytes between layers on Windows. u8string() can still throw for an
+// ill-formed UTF-16 name; every path that reaches a status notice or a file
+// operation goes through this guard.
 inline std::optional<std::string> path_string(const std::filesystem::path &path) {
   try {
-    return path.string();
-  } catch (const std::system_error &) {
+    return platform::path_to_utf8(path);
+  } catch (const std::exception &) {
     return std::nullopt;
   }
 }

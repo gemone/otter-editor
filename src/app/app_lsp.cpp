@@ -17,6 +17,7 @@
 #include "platform/config.h"
 #include "platform/heap.h"
 #include "platform/mmap.h"
+#include "platform/path.h"
 #include "platform/uri.h"
 #include "render/render.h"
 #include "script/loader.h"
@@ -162,11 +163,11 @@ void App::rebuild_refs_rows() {
         std::error_code ec;
         const std::filesystem::path rel =
             std::filesystem::relative(path, base, ec);
-        if (!ec && !rel.empty() && !rel.string().starts_with(".."))
+        if (!ec && !rel.empty() && !platform::path_to_utf8(rel).starts_with(".."))
           shown = rel;
       }
-      label = shown.string();
-    } catch (const std::system_error &) {
+      label = platform::path_to_utf8(shown);
+    } catch (const std::exception &) {
       label = "<unrepresentable path>";
     }
     label += ':' + std::to_string(ref.start.line + 1) + ':' +
@@ -210,7 +211,8 @@ void App::enrich_ref_rows(std::size_t budget) {
     style.to = style.from + window[highlight].size();
     style.segments = syntax_segments(
         text, syntax::language_for_path(
-                  platform::uri_to_path(band.refs[index].uri).string()));
+                  platform::path_to_utf8(
+                      platform::uri_to_path(band.refs[index].uri))));
     // The peek mirrors the selected row's label: keep its title current as
     // the row gains its snippet.
     if (index == band.selected && references_peek_)
@@ -457,7 +459,8 @@ bool App::build_ref_window(const lsp::Ref_location &ref,
   const std::size_t begin = line > 4 ? line - 4 : 0;
   highlight = line - begin;
   const std::filesystem::path path = platform::uri_to_path(ref.uri);
-  const Tab *target = path.empty() ? nullptr : find_tab_by_path(path.string());
+  const Tab *target =
+      path.empty() ? nullptr : find_tab_by_path(platform::path_to_utf8(path));
   bool sliced = false;
   if (target != nullptr) {
     // Open tab: one bounded slice (the rope throws on an out-of-range
@@ -531,7 +534,8 @@ void App::refresh_references_peek() {
     window += '\n';
   }
   peek.segments =
-      syntax_segments(window, syntax::language_for_path(path.string()));
+      syntax_segments(window,
+                      syntax::language_for_path(platform::path_to_utf8(path)));
   references_peek_ = std::move(peek);
 }
 
@@ -911,7 +915,7 @@ void App::jump_to_lsp_location(const std::string &request_uri,
     status_notice_ = "No local file for this location";
     return;
   }
-  pending_jump_ = detail::Pending_jump{path.string(), start};
+  pending_jump_ = detail::Pending_jump{platform::path_to_utf8(path), start};
 }
 
 void App::lsp_find_references() {
@@ -1264,7 +1268,7 @@ void App::rename_apply() {
   const std::filesystem::path request_path =
       platform::uri_to_path(references_band_->request_uri);
   if (!request_path.empty()) {
-    if (Tab *t = find_tab_by_path(request_path.string());
+    if (Tab *t = find_tab_by_path(platform::path_to_utf8(request_path));
         t != nullptr && t->doc.revision() != references_band_->revision) {
       references_close();
       status_notice_ = "Rename is stale — try again";
@@ -1290,7 +1294,8 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
     if (file.edits.empty())
       continue;
     const std::filesystem::path path = platform::uri_to_path(file.uri);
-    Tab *target = path.empty() ? nullptr : find_tab_by_path(path.string());
+    Tab *target =
+        path.empty() ? nullptr : find_tab_by_path(platform::path_to_utf8(path));
     if (target == nullptr) {
       // No tab holds the file: rename it on disk. The edits are pre-edit
       // UTF-16 positions, applied bottom-up so earlier offsets stay valid,
@@ -1360,12 +1365,15 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
         buffer << in2.rdbuf();
         return buffer.str();
       }();
-      if (auto written = file::write_atomic(path.string(), content); !written) {
+      if (auto written =
+              file::write_atomic(platform::path_to_utf8(path), content);
+          !written) {
         ++failed;
         continue;
       }
       txn.parts.push_back(
-          detail::Rename_txn::Part{path.string(), false, 0, 0, pre, content});
+          detail::Rename_txn::Part{platform::path_to_utf8(path), false, 0, 0,
+                                   pre, content});
       ++renamed;
       continue;
     }
@@ -1413,7 +1421,8 @@ bool App::apply_workspace_edits(const std::vector<lsp::File_edits> &files,
       continue;
     }
     txn.parts.push_back(detail::Rename_txn::Part{
-        path.string(), true, target->id, target->doc.revision(), {}, {}});
+        platform::path_to_utf8(path), true, target->id,
+        target->doc.revision(), {}, {}});
     ++renamed;
     if (target == &tab())
       lsp_ui_dirty_ = true;

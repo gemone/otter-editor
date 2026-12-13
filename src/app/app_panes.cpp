@@ -18,6 +18,7 @@
 #include "platform/file_stat.h"
 #include "platform/heap.h"
 #include "platform/mmap.h"
+#include "platform/path.h"
 #include "platform/uri.h"
 #include "render/render.h"
 #include "script/loader.h"
@@ -927,7 +928,7 @@ std::vector<Tab *> App::tabs_holding(const std::filesystem::path &path) const {
 }
 
 Tab *App::find_tab_by_path(const std::string &path) const {
-  const auto holders = tabs_holding(std::filesystem::path(path));
+  const auto holders = tabs_holding(platform::path_from_utf8(path));
   return holders.empty() ? nullptr : holders.front();
 }
 
@@ -936,7 +937,7 @@ Tab *App::find_tab_by_key(const std::string &key) const {
     return nullptr;
   for (const auto &candidate : tabs_)
     if (candidate->session.has_path() &&
-        watch_key(std::filesystem::path(candidate->session.path())) == key)
+        watch_key(platform::path_from_utf8(candidate->session.path())) == key)
       return candidate.get();
   return nullptr;
 }
@@ -964,7 +965,7 @@ bool App::tabs_follow_rename(const std::vector<Tab *> &holders,
   for (Tab *holder : holders) {
     // The registration was made under the tab's own spelling of the name
     // (an alias may differ from the operation's).
-    unwatch_key(watch_key(std::filesystem::path(holder->session.path())));
+    unwatch_key(watch_key(platform::path_from_utf8(holder->session.path())));
     holder->session.adopt(new_text);
     active_followed |= holder == active;
   }
@@ -1069,7 +1070,7 @@ bool App::read_for_open(const std::string &path, file::File_session &session,
   // errs toward a stale notice rather than silently missing the change.
   // Follows symlinks: the reader opens the target, so its metadata is the
   // baseline (platform::stat itself is lstat semantics).
-  loaded_stat = platform::stat_follow(std::filesystem::path(path));
+  loaded_stat = platform::stat_follow(platform::path_from_utf8(path));
   std::error_code size_ec;
   const auto file_size = std::filesystem::file_size(path, size_ec);
   const bool stream_open = !size_ec && file_size >= stream_threshold_;
@@ -1213,7 +1214,7 @@ void App::finish_buffer_swap(
   bool weak_base = false;
   if (!undo_dir.empty()) {
     const bool has_journal = std::filesystem::exists(
-        std::filesystem::path(undo_dir) / "manifest.json");
+        platform::path_from_utf8(undo_dir) / "manifest.json");
     if (streamed && !has_journal) {
       t.history_deferred_dir = undo_dir;
     } else {
@@ -1708,7 +1709,7 @@ void App::destroy_tab_entry(Tab &tab, bool record_recently_closed,
     finish_git_editor_tab(tab);
   if (record_recently_closed && !git_editor_tab && tab.session.has_path()) {
     const std::string key =
-        watch_key(std::filesystem::path(tab.session.path()));
+        watch_key(platform::path_from_utf8(tab.session.path()));
     if (!key.empty()) {
       recently_closed_.touch(key);
       unwatch_key(key);
@@ -1784,7 +1785,8 @@ bool App::teardown_tab(std::uint64_t tab_id) {
     // dedupe is global — a re-close moves the path to the newest slot —
     // and it caps the list by itself; an empty key (unrepresentable path)
     // is not recorded, it never was openable text.
-    const std::string key = watch_key(std::filesystem::path(t.session.path()));
+    const std::string key =
+        watch_key(platform::path_from_utf8(t.session.path()));
     if (!key.empty())
       recently_closed_.touch(key);
     unwatch_key(key);
@@ -2303,18 +2305,15 @@ void App::discard_all_unsaved() {
 }
 
 bool App::open_path(const std::filesystem::path &path) {
-  // path::string() can throw std::system_error on Windows when the native
-  // path is not representable in the narrow encoding; the tree model's
-  // to_name() guards the same conversion, so fail into a notice instead of
-  // letting an exception escape the event loop.
-  std::string name;
-  try {
-    name = path.string();
-  } catch (const std::system_error &) {
+  // The internal narrow encoding is UTF-8 (platform::path_to_utf8); an
+  // ill-formed name still fails into a notice instead of letting an
+  // exception escape the event loop.
+  const std::optional<std::string> name = path_string(path);
+  if (!name) {
     show_status_notice("Cannot open file: unrepresentable path");
     return false;
   }
-  if (!load_file(name))
+  if (!load_file(*name))
     return false;
   // A tree CLICK opens the file but keeps the tree focused (the user is
   // browsing; the next click or wheel must stay in the panel). Every other

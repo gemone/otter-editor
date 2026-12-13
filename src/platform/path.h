@@ -14,10 +14,30 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
+#include <string_view>
 
 namespace otter::platform {
 
 std::filesystem::path long_path(const std::filesystem::path &path);
 std::filesystem::path normalize_for_comparison(const std::filesystem::path &path);
+
+// The internal narrow encoding is UTF-8 on every platform. path::string()
+// uses the ANSI code page on Windows (and throws for a name outside it)
+// while every other layer — the file API, the git kernel, LSP URIs, the Lua
+// bindings, the fuzzy index — already speaks UTF-8, so a path that crossed
+// the app once came back as different bytes. These two helpers are the only
+// sanctioned meeting point; the Win32 boundary below them converts UTF-8 to
+// UTF-16 (see utf8_to_utf16).
+inline std::string path_to_utf8(const std::filesystem::path &path) {
+  const std::u8string bytes = path.u8string();
+  return std::string(reinterpret_cast<const char *>(bytes.data()),
+                     bytes.size());
+}
+
+inline std::filesystem::path path_from_utf8(std::string_view text) {
+  const auto *bytes = reinterpret_cast<const char8_t *>(text.data());
+  return std::filesystem::path(std::u8string(bytes, bytes + text.size()));
+}
 
 } // namespace otter::platform

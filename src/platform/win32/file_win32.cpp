@@ -90,15 +90,19 @@ std::size_t File::pread(void *buffer, std::size_t length,
                         std::uint64_t offset) {
   if (handle_ < 0)
     return 0;
-  OVERLAPPED position{};
-  position.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
-  position.OffsetHigh = static_cast<DWORD>(offset >> 32);
-  DWORD got = 0;
-  // The handle is synchronous (no FILE_FLAG_OVERLAPPED), so ReadFile uses
-  // the OVERLAPPED offsets as a position without a completion port.
-  if (!::ReadFile(as_handle(handle_), buffer, static_cast<DWORD>(length), &got,
-                  &position))
+  // A synchronous handle ignores OVERLAPPED's offset (it reads at the file
+  // pointer), so address the position the portable way: seek, read, restore.
+  LARGE_INTEGER saved{};
+  if (!::SetFilePointerEx(as_handle(handle_), {}, &saved, FILE_CURRENT))
     return 0;
+  LARGE_INTEGER target{};
+  target.QuadPart = static_cast<LONGLONG>(offset);
+  if (!::SetFilePointerEx(as_handle(handle_), target, nullptr, FILE_BEGIN)) {
+    ::SetFilePointerEx(as_handle(handle_), saved, nullptr, FILE_BEGIN);
+    return 0;
+  }
+  const std::size_t got = read(buffer, length);
+  ::SetFilePointerEx(as_handle(handle_), saved, nullptr, FILE_BEGIN);
   return got;
 }
 
@@ -106,13 +110,17 @@ std::size_t File::pwrite(const void *buffer, std::size_t length,
                          std::uint64_t offset) {
   if (handle_ < 0)
     return 0;
-  OVERLAPPED position{};
-  position.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
-  position.OffsetHigh = static_cast<DWORD>(offset >> 32);
-  DWORD put = 0;
-  if (!::WriteFile(as_handle(handle_), buffer, static_cast<DWORD>(length), &put,
-                   &position))
+  LARGE_INTEGER saved{};
+  if (!::SetFilePointerEx(as_handle(handle_), {}, &saved, FILE_CURRENT))
     return 0;
+  LARGE_INTEGER target{};
+  target.QuadPart = static_cast<LONGLONG>(offset);
+  if (!::SetFilePointerEx(as_handle(handle_), target, nullptr, FILE_BEGIN)) {
+    ::SetFilePointerEx(as_handle(handle_), saved, nullptr, FILE_BEGIN);
+    return 0;
+  }
+  const std::size_t put = write(buffer, length);
+  ::SetFilePointerEx(as_handle(handle_), saved, nullptr, FILE_BEGIN);
   return put;
 }
 

@@ -69,8 +69,20 @@ Session_layout session_layout_of(const ui::Layout_node &node) {
   out.kind = Session_layout::Kind::split;
   out.direction =
       node.direction() == ui::Split_direction::row ? "row" : "column";
-  for (const ui::Layout_node &child : node.children())
+  for (const ui::Layout_node &child : node.children()) {
+    // The git panel is created lazily and re-docked from its config, so no
+    // restore can ever satisfy a leaf naming it: apply_session_data's
+    // valid_layout rejects a leaf with no registered panel, and one rejected
+    // leaf invalidates the WHOLE tree — every saved pane would collapse into
+    // the primary column. Save the tree without it.
+    if (child.is_leaf() && child.panel_id() == "git")
+      continue;
     out.children.push_back(session_layout_of(child));
+  }
+  // Dropping the leaf can leave a one-child split behind; promote the survivor
+  // so the written tree still satisfies the two-children split rule.
+  if (out.children.size() == 1)
+    return out.children.front();
   return out;
 }
 
@@ -350,16 +362,14 @@ std::size_t App::apply_session_data(const Session_data &session) {
           out.set_weight(node.weight);
           return out;
         };
-    panel_layout_ = convert(session.layout);
+    set_panel_layout(convert(session.layout));
   } else {
     // A bad tree must not strand the current one (on the dashboard the
     // current tree is the dashboard leaf): fall back to the default
     // layout. At startup the current tree IS the default, so the fallback
     // is identical there — behavior-preserving for the startup path.
-    panel_layout_ = make_default_panel_layout();
+    set_panel_layout(make_default_panel_layout());
   }
-  layout_dirty_ = true;
-  recompute_layout_rects();
 
   struct Resolved {
     Editor_pane *pane;

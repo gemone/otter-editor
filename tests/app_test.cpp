@@ -13,6 +13,7 @@
 
 #include "app/app.h"
 #include "app/progress.h"
+#include "app/session.h"
 #include "app_helper.h"
 #include "document/document.h"
 #include "document_helpers.h"
@@ -11628,6 +11629,84 @@ TEST_CASE("git: untracked mode all moves the marks onto the files") {
   CHECK(view->rows()[0].header);
   CHECK(view->rows()[1].path == "build/deep/x.txt");
   CHECK(view->rows()[2].path == "build/out.txt");
+}
+
+TEST_CASE("git panel: a restored layout hides it and the next toggle re-docks") {
+  REQUIRE(g_dummy_env);
+  App app;
+  otter::test::hide_files_panel(app);
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  REQUIRE(app.git_panel_toggle());
+  auto *git = app.focus_manager().find("git");
+  REQUIRE(git != nullptr);
+  REQUIRE(git->visible());
+  REQUIRE_FALSE(git->rect().empty());
+
+  // A session restore replaces the tree with the saved one, which cannot
+  // name the lazily created git panel. The replacement has to clear the
+  // placement latch: a stale "placed" outlives the leaf, and every later
+  // toggle then shows a panel with an empty rect instead of docking it.
+  otter::app::Session_data session;
+  session.layout.kind = otter::app::Session_layout::Kind::split;
+  session.layout.direction = "row";
+  otter::app::Session_layout files;
+  files.panel_id = "files";
+  otter::app::Session_layout column;
+  column.kind = otter::app::Session_layout::Kind::split;
+  column.direction = "column";
+  for (const char *id : {"editor", "terminal", "output"}) {
+    otter::app::Session_layout leaf;
+    leaf.panel_id = id;
+    column.children.push_back(leaf);
+  }
+  session.layout.children.push_back(files);
+  session.layout.children.push_back(column);
+  otter::app::Session_pane pane;
+  pane.id = "editor";
+  session.panes.push_back(pane);
+  session.focused_pane = "editor";
+  (void)app.apply_session_data(session);
+
+  CHECK_FALSE(git->visible());
+  REQUIRE(app.git_panel_toggle());
+  CHECK(git->visible());
+  CHECK_FALSE(git->rect().empty());
+}
+
+TEST_CASE("git panel: the saved session never names its leaf") {
+  REQUIRE(g_dummy_env);
+  const std::string root = otter::test::temp_path("otter_app_git_session_root");
+  const std::string config =
+      otter::test::temp_path("otter_app_git_session_config");
+  std::filesystem::create_directories(root);
+  std::filesystem::create_directories(config);
+  const Scoped_env_var workspace("OTTER_ROOT", root.c_str());
+  const Scoped_env_var config_dir("OTTER_CONFIG_DIR", config.c_str());
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", nullptr);
+  const Scoped_env_var no_session("OTTER_NO_SESSION", nullptr);
+
+  {
+    // No run(): the dashboard is what the loop would enter, and its write
+    // gate is a different case. The dock only needs the layout tree.
+    App app;
+    REQUIRE(app.git_panel_toggle());
+    REQUIRE(app.save_session());
+  }
+
+  // A leaf naming the lazily created panel would fail apply_session_data's
+  // validation and take the whole saved tree with it (every pane collapsing
+  // into the primary column), so the write must leave it out.
+  const std::string saved =
+      otter::test::read_file(otter::app::session_file_for_root(root));
+  REQUIRE_FALSE(saved.empty());
+  CHECK(saved.find("\"layout\"") != std::string::npos);
+  CHECK(saved.find("\"git\"") == std::string::npos);
+
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::remove_all(config, ec);
 }
 
 TEST_CASE("git: a changed snapshot redraws, an identical one does not") {

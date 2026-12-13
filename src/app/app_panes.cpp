@@ -458,9 +458,10 @@ bool App::teardown_to_fresh_state() {
   set_panel_visible("files", true);
   set_panel_visible("terminal", false);
   set_panel_visible("output", false);
-  panel_layout_ = make_default_panel_layout();
-  layout_dirty_ = true;
-  recompute_layout_rects();
+  // Through the guarded seam: a replaced tree that omits a lazily docked
+  // panel must clear its placement latch and hide it, or the next toggle
+  // would show a panel with no leaf.
+  set_panel_layout(make_default_panel_layout());
   return true;
 }
 

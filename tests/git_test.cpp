@@ -19,6 +19,7 @@
 #include "git/status.h"
 #include "git/worktrees.h"
 #include "platform/config.h"
+#include "platform/path.h"
 
 #include <algorithm>
 #include <atomic>
@@ -52,7 +53,7 @@ std::string chomp(std::string text) {
 // A fixture path from UTF-8 bytes: the narrow path constructor interprets
 // its input through the ANSI code page on Windows, so a UTF-8 literal would
 // name a different file there than on POSIX (the app itself converts through
-// u8string; see binding_support and path_utf8 in the git kernel).
+// u8string; see binding_support and platform::path_from_utf8).
 std::filesystem::path utf8_path(std::string_view text) {
   const auto *bytes = reinterpret_cast<const char8_t *>(text.data());
   return std::filesystem::path(std::u8string(bytes, bytes + text.size()));
@@ -592,7 +593,7 @@ TEST_CASE("a linked worktree reports a git dir inside .git/worktrees") {
       otter::test::fresh_temp_dir("otter_git_client_worktree_linked"));
   REQUIRE(otter::git::run(main,
                           {"worktree", "add", "-b", "otter-wt",
-                           linked.string()},
+                           otter::platform::path_to_utf8(linked)},
                           otter::git::k_worktree_timeout)
               .ok());
 
@@ -2904,7 +2905,7 @@ struct Scoped_cache_dir {
   std::optional<std::string> previous;
   explicit Scoped_cache_dir(const std::filesystem::path &dir)
       : previous(otter::platform::env_var("OTTER_CACHE_DIR")) {
-    otter::test::set_env_var("OTTER_CACHE_DIR", dir.string().c_str());
+    otter::test::set_env_var("OTTER_CACHE_DIR", otter::platform::path_to_utf8(dir).c_str());
   }
   ~Scoped_cache_dir() {
     if (previous)
@@ -2977,7 +2978,7 @@ TEST_CASE("diff R2 no-index compares an unsaved snapshot and accepts exit 1") {
 
   otter::git::Client client;
   Diff_snapshot snapshot = settle_diff(
-      client.request_diff_no_index(root, temp.string(), "a.txt").slot);
+      client.request_diff_no_index(root, otter::platform::path_to_utf8(temp), "a.txt").slot);
   CHECK_FALSE(snapshot.cancelled);
   CHECK_FALSE(snapshot.failed);
   REQUIRE(snapshot.diff.has_value());
@@ -4365,12 +4366,12 @@ Network_repo make_network_repo(const std::string &name) {
   repo.second = repo.base / "second";
   REQUIRE(otter::git::run(repo.base,
                           {"init", "--bare", "-q", "-b", "main",
-                           repo.bare.string()},
+                           otter::platform::path_to_utf8(repo.bare)},
                           otter::git::k_local_timeout)
               .ok());
   REQUIRE(otter::git::run(repo.base,
-                          {"clone", "-q", repo.bare.string(),
-                           repo.first.string()},
+                          {"clone", "-q", otter::platform::path_to_utf8(repo.bare),
+                           otter::platform::path_to_utf8(repo.first)},
                           otter::git::k_local_timeout)
               .ok());
   write_file(repo.first / "a.txt", "base\n");
@@ -4378,8 +4379,8 @@ Network_repo make_network_repo(const std::string &name) {
   commit_with_date(repo.first, "base", 0);
   git_ok(repo.first, {"push", "-q", "-u", "origin", "main"});
   REQUIRE(otter::git::run(repo.base,
-                          {"clone", "-q", repo.bare.string(),
-                           repo.second.string()},
+                          {"clone", "-q", otter::platform::path_to_utf8(repo.bare),
+                           otter::platform::path_to_utf8(repo.second)},
                           otter::git::k_local_timeout)
               .ok());
   // A kernel pull that merges needs a repo-local identity (CI has no global
@@ -4880,7 +4881,7 @@ TEST_CASE("write W2 checkout refuses a branch used by another worktree") {
       otter::test::fresh_temp_dir("otter_git_write_w2_wt");
   std::filesystem::create_directories(parent);
   const std::filesystem::path worktree = parent / "linked";
-  git_ok(root, {"worktree", "add", worktree.string(), "feature"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(worktree), "feature"});
 
   otter::git::Client client;
   const Git_snapshot snapshot =
@@ -4891,7 +4892,7 @@ TEST_CASE("write W2 checkout refuses a branch used by another worktree") {
   // Wording differs across git versions; both known variants say "already".
   CHECK(snapshot.error.find("already") != std::string::npos);
 
-  git_ok(root, {"worktree", "remove", "--force", worktree.string()});
+  git_ok(root, {"worktree", "remove", "--force", otter::platform::path_to_utf8(worktree)});
 }
 
 TEST_CASE("write W3 branch create, rename and -d vs -D on an unmerged branch") {
@@ -5839,7 +5840,7 @@ TEST_CASE("worktree K3 only a dirty linked worktree reports dirty") {
   const auto parent = fresh_parent("otter_git_wt_k3_parent");
   const auto linked = parent / "linked";
   git_ok(root, {"branch", "topic"});
-  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(linked), "topic"});
 
   write_file(linked / "a.txt", "dirty\n");
 
@@ -5868,7 +5869,7 @@ TEST_CASE("worktree K4 unpushed is per branch upstream") {
   const auto parent = fresh_parent("otter_git_wt_k4_parent");
   const auto linked = parent / "linked";
   git_ok(root, {"branch", "topic"});
-  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(linked), "topic"});
 
   otter::git::Client client;
   const Worktree_snapshot snapshot =
@@ -5895,7 +5896,7 @@ TEST_CASE("worktree K5 lock and unlock carry the reason") {
   const auto parent = fresh_parent("otter_git_wt_k5_parent");
   const auto linked = parent / "linked";
   git_ok(root, {"branch", "topic"});
-  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(linked), "topic"});
 
   otter::git::Client client;
   const Git_snapshot lock = settle_git(
@@ -5929,7 +5930,7 @@ TEST_CASE("worktree K6 remove refuses a dirty or unpushed worktree") {
   const auto parent = fresh_parent("otter_git_wt_k6_parent");
   const auto linked = parent / "linked";
   git_ok(root, {"branch", "topic"});
-  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(linked), "topic"});
 
   otter::git::Client client;
   write_file(linked / "a.txt", "changed\n");
@@ -5971,8 +5972,8 @@ TEST_CASE("worktree K7 remove refuses a locked worktree even with force") {
   const auto parent = fresh_parent("otter_git_wt_k7_parent");
   const auto linked = parent / "linked";
   git_ok(root, {"branch", "topic"});
-  git_ok(root, {"worktree", "add", linked.string(), "topic"});
-  git_ok(root, {"worktree", "lock", "--reason", "keep", linked.string()});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(linked), "topic"});
+  git_ok(root, {"worktree", "lock", "--reason", "keep", otter::platform::path_to_utf8(linked)});
 
   otter::git::Client client;
   const Git_snapshot refused =
@@ -6092,7 +6093,7 @@ TEST_CASE("worktree K9 move, repair and prune follow the repository") {
   otter::git::Client client;
   const auto first = parent / "first";
   const auto moved = parent / "moved";
-  git_ok(root, {"worktree", "add", first.string(), "topic"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(first), "topic"});
 
   const Git_snapshot move =
       settle_git(client.request_worktree_move(root, first, moved).slot);
@@ -6189,7 +6190,7 @@ TEST_CASE("worktree K9 move, repair and prune follow the repository") {
   // Deleting a linked worktree's directory leaves a prunable record; prune
   // removes it.
   const auto second = parent / "second";
-  git_ok(root, {"worktree", "add", second.string(), "topic2"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(second), "topic2"});
   std::filesystem::remove_all(second);
 
   const Worktree_snapshot before =
@@ -6225,7 +6226,7 @@ TEST_CASE("worktree K10 a rebase recovers the branch for both backends") {
 
   const auto parent = fresh_parent("otter_git_wt_k10_parent");
   const auto linked = parent / "linked";
-  git_ok(root, {"worktree", "add", linked.string(), "topic"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(linked), "topic"});
 
   otter::git::Client client;
 
@@ -6806,7 +6807,7 @@ TEST_CASE("editor E10 a missing cache directory fails the session") {
     out << "not a directory";
   }
   const otter::test::Scoped_env_var cache("OTTER_CACHE_DIR",
-                                          blocker.string().c_str());
+                                          otter::platform::path_to_utf8(blocker).c_str());
   const auto root = make_repo("otter_git_editor_nocache_repo");
   otter::git::Client client;
   std::vector<std::string> args = editor_identity_args();
@@ -7459,7 +7460,7 @@ TEST_CASE("overwrite W3 the client probe reports a linked worktree") {  const au
       otter::test::fresh_temp_dir("otter_git_overwrite_wt");
   std::filesystem::create_directories(parent);
   const std::filesystem::path linked = parent / "linked";
-  git_ok(root, {"worktree", "add", linked.string(), "feature"});
+  git_ok(root, {"worktree", "add", otter::platform::path_to_utf8(linked), "feature"});
 
   otter::git::Client client;
   const auto snapshot = settle_git(
@@ -7476,7 +7477,7 @@ TEST_CASE("overwrite W3 the client probe reports a linked worktree") {  const au
         std::string(reinterpret_cast<const char *>(bytes.data()),
                     bytes.size()));
   CHECK(current_branch(root) == base);
-  git_ok(root, {"worktree", "remove", "--force", linked.string()});
+  git_ok(root, {"worktree", "remove", "--force", otter::platform::path_to_utf8(linked)});
 }
 
 TEST_CASE("overwrite W4 the client probe reports a merge already up to date "

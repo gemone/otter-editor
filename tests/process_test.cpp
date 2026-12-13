@@ -165,6 +165,34 @@ options_for_env(Capture &capture, std::vector<std::string> args,
 
 } // namespace
 
+// The bulk writer: dumps a payload far larger than a pipe buffer and exits,
+// so the reader cannot have finished in one read when the parent stops it.
+int bulk_child(int bytes) {
+#ifdef _WIN32
+  const int out_fd = ::_fileno(stdout);
+  (void)::_setmode(out_fd, _O_BINARY);
+#else
+  const int out_fd = STDOUT_FILENO;
+#endif
+  constexpr int k_chunk = 8192;
+  const std::string block(k_chunk, 'x');
+  int remaining = bytes;
+  while (remaining > 0) {
+    const std::size_t want =
+        remaining > k_chunk ? k_chunk : static_cast<std::size_t>(remaining);
+#ifdef _WIN32
+    const int written =
+        ::_write(out_fd, block.data(), static_cast<unsigned>(want));
+#else
+    const ssize_t written = ::write(out_fd, block.data(), want);
+#endif
+    if (written <= 0)
+      return 1;
+    remaining -= static_cast<int>(written);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc >= 2 && std::strcmp(argv[1], "--echo-child") == 0)
     return echo_child(false, 0);
@@ -174,6 +202,8 @@ int main(int argc, char **argv) {
     return std::atoi(argv[2]);
   if (argc >= 3 && std::strcmp(argv[1], "--env-child") == 0)
     return env_child(argv[2]);
+  if (argc >= 3 && std::strcmp(argv[1], "--bulk-child") == 0)
+    return bulk_child(std::atoi(argv[2]));
 
   doctest::Context context;
   context.applyCommandLine(argc, argv);
@@ -260,6 +290,41 @@ TEST_CASE("an environment override wins over the inherited value") {
   child->stop();
   CHECK(child->exit_code() == 0);
   otter::test::unset_env_var("OTTER_PROCESS_OVERRIDE");
+}
+
+TEST_CASE("stop still delivers everything the child wrote") {
+  // The payload cannot be drained in one read, so a capture that gives up as
+  // soon as stop() is called loses the tail — and the child it is reaping is
+  // exactly the fast-exit case git's command runner hits.
+  constexpr std::size_t k_bytes = 1 << 20;
+  Capture capture;
+  auto child = otter::process::spawn(
+      options_for(capture, {"--bulk-child", std::to_string(k_bytes)}));
+  REQUIRE(child);
+  child->stop();
+  CHECK(child->exit_code() == 0);
+  CHECK(capture.out_size() == k_bytes);
+}
+
+TEST_CASE("a child that exits at once still has its output captured") {
+  // Capture must not race the reap: a caller that waits for the exit and only
+  // then reads (git's command runner does exactly that) used to see exit 0
+  // with empty output when the child finished before the reader thread was
+  // scheduled.
+  int empty = 0;
+  for (int i = 0; i < 100; ++i) {
+    Capture capture;
+    auto child = otter::process::spawn(
+        options_for_env(capture, {"--env-child", "OTTER_PROCESS_FAST"},
+                        {{"OTTER_PROCESS_FAST", "fast"}}));
+    REQUIRE(child);
+    while (child->alive())
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    child->stop();
+    if (child->exit_code() != 0 || capture.out_copy() != "fast\n")
+      ++empty;
+  }
+  CHECK(empty == 0);
 }
 
 TEST_CASE("unrelated variables are still inherited when overrides apply") {

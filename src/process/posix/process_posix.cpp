@@ -229,42 +229,50 @@ public:
     if (stopped_)
       return;
     stopped_ = true;
-    stopping_ = true;
     alive_ = false;
     if (stdin_fd_ >= 0) {
       ::close(stdin_fd_); // the child sees EOF on stdin
       stdin_fd_ = -1;
     }
-    if (reader_.joinable())
-      reader_.join();
 
-    std::lock_guard lock(state_mtx_);
-    if (pid_ > 0 && !reaped_) {
-      int status = 0;
-      bool done = false;
-      for (int i = 0; i < 50 && !done; ++i) {
-        if (::waitpid(pid_, &status, WNOHANG) == pid_)
-          done = true;
-        else
-          std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      }
-      if (!done) {
-        ::kill(pid_, SIGTERM);
-        for (int i = 0; i < 30 && !done; ++i) {
+    {
+      std::lock_guard lock(state_mtx_);
+      if (pid_ > 0 && !reaped_) {
+        int status = 0;
+        bool done = false;
+        for (int i = 0; i < 50 && !done; ++i) {
           if (::waitpid(pid_, &status, WNOHANG) == pid_)
             done = true;
           else
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        if (!done) {
+          ::kill(pid_, SIGTERM);
+          for (int i = 0; i < 30 && !done; ++i) {
+            if (::waitpid(pid_, &status, WNOHANG) == pid_)
+              done = true;
+            else
+              std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+        }
+        if (!done) {
+          ::kill(pid_, SIGKILL);
+          (void)::waitpid(pid_, &status, 0);
+        }
+        exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        reaped_ = true;
+        pid_ = -1;
       }
-      if (!done) {
-        ::kill(pid_, SIGKILL);
-        (void)::waitpid(pid_, &status, 0);
-      }
-      exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-      reaped_ = true;
-      pid_ = -1;
     }
+    // The child is gone, so no more bytes can appear: the reader may now do
+    // its final drain and finish. Reaping first is what makes the capture
+    // complete — a fast child (git rev-parse exits in a few milliseconds)
+    // writes and exits while the reader thread may not have been scheduled
+    // yet, and stopping the reader before the reap dropped those bytes,
+    // yielding exit 0 with empty output.
+    stopping_ = true;
+    if (reader_.joinable())
+      reader_.join();
     if (stdout_fd_ >= 0) {
       ::close(stdout_fd_);
       stdout_fd_ = -1;
@@ -370,22 +378,30 @@ private:
     char buffer[8192];
     bool stdout_open = true;
     bool stderr_open = true;
-    while (!stopping_ && (stdout_open || stderr_open)) {
+    // The loop runs to EOF; stopping_ only ever asks for one last drain, so
+    // bytes buffered while the reader was being scheduled are never dropped.
+    while (stdout_open || stderr_open) {
+      const bool finishing = stopping_.load();
       pollfd fds[2] = {{stdout_open ? stdout_fd_ : -1, POLLIN, 0},
                        {stderr_open ? stderr_fd_ : -1, POLLIN, 0}};
-      const int ready = ::poll(fds, 2, 100);
+      const int ready = ::poll(fds, 2, finishing ? 0 : 100);
       if (ready < 0) {
         if (errno == EINTR)
           continue;
         break;
       }
-      if (ready == 0)
+      if (ready == 0) {
+        if (finishing)
+          break; // stop() asked to finish and nothing was left to drain
         continue;
+      }
+      bool progressed = false;
       if (stdout_open && (fds[0].revents & (POLLIN | POLLHUP)) != 0) {
         const ssize_t got = ::read(stdout_fd_, buffer, sizeof buffer);
         if (got > 0) {
           if (options_.on_stdout)
             options_.on_stdout({buffer, static_cast<std::size_t>(got)});
+          progressed = true;
         } else if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK &&
                                 errno != EINTR)) {
           stdout_open = false;
@@ -396,11 +412,14 @@ private:
         if (got > 0) {
           if (options_.on_stderr)
             options_.on_stderr({buffer, static_cast<std::size_t>(got)});
+          progressed = true;
         } else if (got == 0 || (errno != EAGAIN && errno != EWOULDBLOCK &&
                                 errno != EINTR)) {
           stderr_open = false;
         }
       }
+      if (finishing && !progressed)
+        break; // the pipe is drained: nothing more can arrive
     }
   }
 

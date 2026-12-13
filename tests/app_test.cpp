@@ -30,6 +30,7 @@
 #include "key_helpers.h"
 #include "platform/file_lock.h"
 #include "platform/file_stat.h"
+#include "platform/path.h"
 #include "platform/uri.h"
 #include "render/render.h"
 #include "ui/tab_bar.h"
@@ -357,6 +358,39 @@ TEST_CASE("typed input drives the document through the event loop") {
   CHECK(text.find("\ntail") != std::string::npos);
   CHECK(doc.line_count() == 5); // 4 seed lines + 1 split
   CHECK(app.editor().cursor().line(app.document()) == 1);
+}
+
+TEST_CASE("a UTF-8 file name opens and saves through the app seam") {
+  REQUIRE(g_dummy_env);
+  // The internal path seam is UTF-8 on every platform (platform::path_to_utf8
+  // / path_from_utf8). On Windows the old ANSI-code-page round trip named a
+  // different file (or failed outright), so this case is the regression pin
+  // for non-ASCII names on all three platforms.
+  const std::string dir = otter::test::fresh_temp_dir("otter_app_utf8_name");
+  std::filesystem::create_directories(dir);
+  // "目录 文档.txt" as UTF-8 bytes.
+  const std::string path =
+      dir + "/\xE7\x9B\xAE\xE5\xBD\x95 \xE6\x96\x87\xE6\xA1\xA3.txt";
+  {
+    std::ofstream out(otter::platform::path_from_utf8(path), std::ios::binary);
+    REQUIRE(out.good());
+    out << "one\n";
+  }
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.load_file(path));
+  CHECK(app.session_path() == path);
+
+  otter::sdl::push_text_input("two");
+  otter::sdl::push_key(Key::enter);
+  push_save();
+  otter::sdl::push_quit();
+  REQUIRE(app.run() == 0);
+
+  const auto saved = otter::file::read_all(path);
+  REQUIRE(saved);
+  CHECK(*saved == "two\none\n");
 }
 
 TEST_CASE("backspace at column zero joins lines") {

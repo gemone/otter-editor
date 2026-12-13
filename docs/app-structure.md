@@ -13,6 +13,7 @@
 | `81e9c1a` | D8：restore_session 一次解算窗格映射（去重 id、降级落主窗格、布局先验证）→ 每窗格单循环开行记录 Tab* → 按映射直涂状态。按路径重匹配、两套去重集合删除 |
 | `d155cea` | D4：`percent_of(done,total)` 归一四处百分比；`cancel_streaming_jobs()` 接管分发层 Esc 取消序列 |
 | `a3dbec9` | D7 切片：draw 准备期零堆分配（span 栈数组 + 属性树成员复用 clear_all + focus_span 复用）；load_syntax lambda 删除（open_syntax_for 加 park_outgoing 参数） |
+| `2fd2505` | D7 补：merge 标记扫描改走 `git::Conflict_scan` 分块扫描文档视图（`for_each_span`/`view_at`），draw 准备期零整档拷贝；`Conflict_region` 增 `theirs_begin` |
 | `155e01b` | D9 清扫：browser_filter 死访问器删除 |
 | `d3efdd0` | D5a：Cached_highlight 结构（编译缓存与查询键一体）；search_problem_ 单槽（通知写入时预制） |
 | `a2dfde5` | D6 切片：Refs_band 带 Lsp_stamp，漂移判定走统一的 lsp_stamp_tab 谓词（uri 留给跳转、gen 计数器留给实例陈旧性） |

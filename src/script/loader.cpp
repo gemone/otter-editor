@@ -4,6 +4,7 @@
 #include "log/log.h"
 #include "platform/path.h"
 #include "platform/config.h"
+#include "script/plugin_admin.h"
 #include "script/rollback.h"
 #include "script/script.h"
 #include "version.h"
@@ -256,6 +257,11 @@ std::vector<Discovered> discover(const std::filesystem::path &dir) {
     const bool is_dir = it->is_directory(dir_ec);
     it.increment(ec);
     if (is_dir) {
+      // The catalog's name rule is the installer's identity rule: hidden or
+      // oddly-named leftovers (install staging/backup siblings) never become
+      // plugins.
+      if (!valid_plugin_name(platform::path_to_utf8(p.filename())))
+        continue;
       // The manifest is optional (drop-in UX): a bare <name>/init.lua
       // keeps working exactly as before. A present manifest defines the
       // entry file; its name field must equal the directory name, so the
@@ -285,9 +291,12 @@ std::vector<Discovered> discover(const std::filesystem::path &dir) {
                        manifest});
       continue;
     }
-    if (p.extension() == ".lua")
-      found.push_back(
-          {platform::path_to_utf8(p.stem()), platform::path_to_utf8(p)});
+    if (p.extension() == ".lua") {
+      const std::string stem = platform::path_to_utf8(p.stem());
+      if (!valid_plugin_name(stem))
+        continue;
+      found.push_back({stem, platform::path_to_utf8(p)});
+    }
   }
   std::sort(
       found.begin(), found.end(),

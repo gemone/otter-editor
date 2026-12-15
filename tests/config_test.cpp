@@ -18,6 +18,7 @@
 #include "script/mode_manager.h"
 #include "script/permissions.h"
 #include "script/plugin.h"
+#include "script/plugin_admin.h"
 #include "script/plugin_registry.h"
 #include "script/script.h"
 #include "sdl/sdl.h"
@@ -3741,6 +3742,87 @@ TEST_CASE("otter.plugin installs and removes user plugins") {
   app.script()->tick();
   CHECK_FALSE(std::filesystem::exists(installed_file));
   CHECK_FALSE(app.script()->loader()->is_loaded("single_installed"));
+}
+
+// Review follow-up: both installed forms (<name>/ and <name>.lua) are one
+// plugin identity; installing the other form with overwrite replaces it, a
+// trailing separator still names the directory, hidden staging leftovers
+// never become catalog entries, and removing a missing copy reports why.
+TEST_CASE("plugin install replaces the other form and skips hidden leftovers") {
+  Config_loader_fixture fx;
+  using otter::script::install_plugin;
+  using otter::script::remove_plugin;
+  using otter::script::valid_plugin_name;
+  const std::filesystem::path config_root =
+      otter::platform::path_from_utf8(fx.dir);
+  const std::string src_root =
+      otter::test::fresh_temp_dir("otter_plugin_admin_src");
+  std::filesystem::create_directories(src_root);
+  {
+    std::ofstream out(std::filesystem::path(src_root) / "form_probe.lua",
+                      std::ios::binary);
+    out << "otter.config.set('form_probe_file', true)\n";
+  }
+  const otter::script::Install_result first =
+      install_plugin(src_root + "/form_probe.lua", false, config_root);
+  REQUIRE(first.ok);
+  CHECK(first.name == "form_probe");
+  CHECK(std::filesystem::is_regular_file(config_root / "plugins" /
+                                         "form_probe.lua"));
+
+  const std::filesystem::path dir_src =
+      std::filesystem::path(src_root) / "form_probe";
+  std::filesystem::create_directories(dir_src);
+  {
+    std::ofstream out(dir_src / "init.lua", std::ios::binary);
+    out << "otter.config.set('form_probe_dir', true)\n";
+  }
+  const std::string trailing = dir_src.string() + "/";
+  const otter::script::Install_result existing =
+      install_plugin(trailing, false, config_root);
+  CHECK_FALSE(existing.ok);
+  CHECK(existing.exists);
+  CHECK(existing.name == "form_probe");
+  const otter::script::Install_result replaced =
+      install_plugin(trailing, true, config_root);
+  REQUIRE(replaced.ok);
+  CHECK(std::filesystem::is_directory(config_root / "plugins" /
+                                      "form_probe"));
+  CHECK_FALSE(std::filesystem::exists(config_root / "plugins" /
+                                      "form_probe.lua"));
+
+  // No hidden staging/backup siblings remain; every entry is a valid name
+  // and the loader ignores any dot-prefixed leftovers a crash could leave.
+  for (const auto &entry :
+       std::filesystem::directory_iterator(config_root / "plugins"))
+    CHECK(valid_plugin_name(
+        otter::platform::path_to_utf8(entry.path().filename())));
+  const std::filesystem::path hidden =
+      config_root / "plugins" / ".old-form_probe-1";
+  std::filesystem::create_directories(hidden);
+  {
+    std::ofstream out(hidden / "init.lua", std::ios::binary);
+    out << "otter.config.set('staging_ran', true)\n";
+  }
+
+  App app;
+  otter::test::hide_files_panel(app);
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->loader()->is_loaded("form_probe"));
+  CHECK_FALSE(app.script()->config().has("staging_ran"));
+  for (const auto &row : app.script()->plugins().rows())
+    CHECK(row.name.find("old-") == std::string::npos);
+
+  const otter::script::Remove_result removed =
+      remove_plugin("user-plugin:form_probe", config_root);
+  CHECK(removed.removed);
+  CHECK(removed.changed);
+  CHECK(removed.error.empty());
+  const otter::script::Remove_result again =
+      remove_plugin("user-plugin:form_probe", config_root);
+  CHECK_FALSE(again.removed);
+  CHECK_FALSE(again.changed);
+  CHECK(again.error.find("not installed") != std::string::npos);
 }
 
 // Review follow-up: panel.unbind and git.would_overwrite are documented

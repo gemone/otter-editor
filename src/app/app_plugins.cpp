@@ -105,6 +105,7 @@ void App::close_plugin_manager() {
   if (plugin_view_ == nullptr)
     return;
   reload_reopen_manager_ = false; // an explicit close wins over a pending reopen
+  plugin_reselect_id_.clear();
   std::string id = "plugins";
   if (const ui::Panel *panel =
           focus_manager_.find_by_kind(ui::Widget_kind::plugins))
@@ -217,6 +218,11 @@ void App::plugin_install_path(const std::string &source, bool overwrite) {
   const script::Install_result result =
       script::install_plugin(path, overwrite, platform::config_dir());
   if (result.ok) {
+    if (!result.warning.empty())
+      log_.warning("otter.plugin.install: " + result.warning);
+    // Re-select the freshly installed row when the deferred reload reopens
+    // the manager; the reload sweeps the panel and resets its selection.
+    plugin_reselect_id_ = "user-plugin:" + result.name;
     show_status_notice("plugin '" + result.name + "' installed; reloading");
     reload_plugins();
     return;
@@ -237,12 +243,16 @@ void App::plugin_install_path(const std::string &source, bool overwrite) {
 }
 
 void App::plugin_remove_selected() {
-  if (script_ == nullptr || plugin_view_ == nullptr)
+  if (script_ == nullptr)
     return;
+  if (plugin_view_ == nullptr) {
+    show_status_notice("plugin manager is not open");
+    return;
+  }
   const ui::Plugin_view::Row *row = plugin_view_->selected_row();
-  if (row == nullptr || row->id.empty())
+  if (row == nullptr)
     return;
-  if (!row->id.starts_with("user-plugin:")) {
+  if (row->id.empty() || !row->id.starts_with("user-plugin:")) {
     show_status_notice(
         "plugin manager: only installed user plugins can be removed");
     return;
@@ -258,15 +268,20 @@ void App::plugin_remove_selected() {
       [this, id, label] {
         const script::Remove_result result =
             script::remove_plugin(id, platform::config_dir());
-        if (!result.removed) {
-          show_status_notice("plugin remove: " + result.error);
+        if (result.failed) {
+          show_status_notice("plugin '" + label +
+                             "' partially removed: " +
+                             (result.error.empty() ? "failed" : result.error));
+          if (result.changed)
+            reload_plugins();
           return;
         }
-        if (result.failed)
-          show_status_notice("plugin '" + label +
-                             "' partially removed: " + result.error);
-        else
-          show_status_notice("plugin '" + label + "' removed; reloading");
+        if (!result.removed) {
+          show_status_notice("plugin remove: " +
+                             (result.error.empty() ? "failed" : result.error));
+          return;
+        }
+        show_status_notice("plugin '" + label + "' removed; reloading");
         reload_plugins();
       },
       {}, Severity::warn);
@@ -283,21 +298,34 @@ void App::reload_plugins() {
   reload_reopen_manager_ = reload_reopen_manager_ || plugin_view_ != nullptr;
   reload_reopen_dashboard_ =
       reload_reopen_dashboard_ || dashboard_active_;
+  // Keep the highlighted row across the rebuild (an explicit reselect from
+  // the install flow wins).
+  if (plugin_view_ != nullptr && plugin_reselect_id_.empty()) {
+    if (const ui::Plugin_view::Row *row = plugin_view_->selected_row();
+        row != nullptr && !row->id.empty())
+      plugin_reselect_id_ = row->id;
+  }
   script_->request_reload();
 }
 
 void App::finish_deferred_reload() {
   if (script_ == nullptr || script_->reload_pending())
     return;
-  if (!reload_reopen_manager_ && !reload_reopen_dashboard_)
+  if (!reload_reopen_manager_ && !reload_reopen_dashboard_) {
+    plugin_reselect_id_.clear();
     return;
+  }
   const bool manager = reload_reopen_manager_;
   const bool dashboard = reload_reopen_dashboard_;
   reload_reopen_manager_ = false;
   reload_reopen_dashboard_ = false;
-  if (manager)
+  const std::string reselect = std::move(plugin_reselect_id_);
+  plugin_reselect_id_.clear();
+  if (manager) {
     open_plugin_manager();
-  else if (dashboard)
+    if (!reselect.empty() && plugin_view_ != nullptr)
+      static_cast<void>(plugin_view_->select_id(reselect));
+  } else if (dashboard)
     enter_dashboard(false);
 }
 

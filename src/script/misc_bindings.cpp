@@ -8,7 +8,6 @@
 #include "script/plugin_admin.h"
 
 #include <chrono>
-#include <filesystem>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -305,6 +304,8 @@ void Misc_bindings::bind_all(sol::state &lua) {
           log_.warning("otter.plugin.install: " + result.error);
           return false;
         }
+        if (!result.warning.empty())
+          log_.warning("otter.plugin.install: " + result.warning);
         engine.request_reload();
         return true;
       });
@@ -318,16 +319,16 @@ void Misc_bindings::bind_all(sol::state &lua) {
           return false;
         }
         const Remove_result result = remove_plugin(id, platform::config_dir());
-        if (!result.removed) {
-          log_.warning("otter.plugin.remove: " + result.error);
-          return false;
-        }
         // A partial removal still changed the on-disk set: reload so the
         // running catalog cannot keep pointing at deleted files.
-        engine.request_reload();
-        if (result.failed)
-          log_.warning("otter.plugin.remove: " + result.error);
-        return !result.failed;
+        if (result.changed)
+          engine.request_reload();
+        if (result.failed || !result.removed) {
+          log_.warning("otter.plugin.remove: " +
+                       (result.error.empty() ? "failed" : result.error));
+          return false;
+        }
+        return true;
       });
   record_api_entry(manifest, "plugin.remove", "id:string", "boolean");
 

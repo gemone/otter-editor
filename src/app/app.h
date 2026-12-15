@@ -3226,6 +3226,9 @@ private:
   // created). create_panel and destroy_panel are the only writers, so the
   // pointer cannot outlive a rollback/reload sweep.
   ui::Plugin_view *plugin_view_ = nullptr;
+  // Row id to re-select when the deferred reload reopens the manager (an
+  // install/remove/reload captures the highlight before tick sweeps panels).
+  std::string plugin_reselect_id_;
   // Canonical roots the trust card already showed for, once per session.
   std::set<std::string> prompted_trust_roots_;
   // The deferred plugin reload's reopen intent (captured before tick

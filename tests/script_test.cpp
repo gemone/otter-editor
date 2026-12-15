@@ -4770,7 +4770,11 @@ std::string git_head_oid(const std::filesystem::path &root) {
 template <typename Pred>
 void pump_service_until(
     otter::app::App &app, Pred pred,
-    std::chrono::milliseconds budget = std::chrono::seconds(10)) {
+    // Failure detection only: a full parallel Windows run of this suite can
+    // stretch a git round trip past 10 s under contention (the 16-way matrix
+    // exposed the undo-mode card around 10 s once); 30 s keeps the budget a
+    // real-hang detector without flaking on a loaded host.
+    std::chrono::milliseconds budget = std::chrono::seconds(30)) {
   const auto deadline = std::chrono::steady_clock::now() + budget;
   while (!pred()) {
     REQUIRE_MESSAGE(std::chrono::steady_clock::now() < deadline,

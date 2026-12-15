@@ -17384,15 +17384,19 @@ TEST_CASE("plugin manager installs from a path and removes a user copy") {
   CHECK_FALSE(std::filesystem::exists(std::filesystem::path(cfg) /
                                       "plugins" / "ui_probe"));
 
-  // The path copy and its deferred reload: the manager reopens on the tick.
+  // The path copy and its deferred reload: the manager reopens on the tick
+  // with the freshly installed row selected.
   app.plugin_install_path(src_plugin.string(), false);
   app.service_timers_for_test();
   REQUIRE(app.plugin_view() != nullptr);
   CHECK(app.script()->loader()->is_loaded("ui_probe"));
+  REQUIRE(app.plugin_view()->selected_row() != nullptr);
+  CHECK(app.plugin_view()->selected_row()->id == "user-plugin:ui_probe");
   REQUIRE(app.plugin_view()->select_id("user-plugin:ui_probe"));
 
   // Installing a different source with the same name offers the replace
-  // confirmation; accepting overwrites the installed copy and reloads.
+  // confirmation; declining keeps the old copy, accepting overwrites and
+  // reloads.
   {
     const std::filesystem::path update_root =
         std::filesystem::path(src_root) / "update";
@@ -17405,6 +17409,11 @@ TEST_CASE("plugin manager installs from a path and removes a user copy") {
     app.plugin_install_path(update.string(), false);
     REQUIRE(app.popup_modal_active());
     CHECK(app.popup_front_title() == "Plugin already installed");
+    app.popup_dismiss(false);
+    CHECK_FALSE(app.script()->config().has("ui_probe_v2"));
+    CHECK(app.script()->loader()->is_loaded("ui_probe"));
+    app.plugin_install_path(update.string(), false);
+    REQUIRE(app.popup_modal_active());
     app.popup_dismiss(true);
     app.service_timers_for_test();
     REQUIRE(app.plugin_view() != nullptr);
@@ -17413,17 +17422,39 @@ TEST_CASE("plugin manager installs from a path and removes a user copy") {
     REQUIRE(app.plugin_view()->select_id("user-plugin:ui_probe"));
   }
 
-  // 'd' asks before deleting; the confirm's accept deletes the copy and the
-  // reload drops the row.
+  // A failed install reports the reason in the message lane.
+  app.plugin_install_path((std::filesystem::path(src_root) / "missing").string(),
+                          false);
+  REQUIRE_FALSE(app.notifications().history().empty());
+  CHECK(app.notifications().history().front().text.find("plugin install:") !=
+        std::string::npos);
+
+  // 'd' asks before deleting; declining keeps the copy, accepting deletes
+  // it and the reload drops the row.
+  REQUIRE(app.plugin_view()->select_id("user-plugin:ui_probe"));
   run_command(app, "plugin_remove");
   REQUIRE(app.popup_modal_active());
   CHECK(app.popup_front_title() == "Remove plugin");
+  app.popup_dismiss(false);
+  CHECK(std::filesystem::exists(std::filesystem::path(cfg) / "plugins" /
+                               "ui_probe"));
+  CHECK(app.script()->plugins().find("user-plugin:ui_probe") != nullptr);
+  run_command(app, "plugin_remove");
+  REQUIRE(app.popup_modal_active());
   app.popup_dismiss(true);
   app.service_timers_for_test();
   REQUIRE(app.plugin_view() != nullptr);
   CHECK(app.script()->plugins().find("user-plugin:ui_probe") == nullptr);
   CHECK_FALSE(std::filesystem::exists(std::filesystem::path(cfg) /
                                       "plugins" / "ui_probe"));
+
+  // With the manager closed the remove command explains itself instead of
+  // silently doing nothing.
+  run_command(app, "plugin_manager_close");
+  run_command(app, "plugin_remove");
+  REQUIRE_FALSE(app.notifications().history().empty());
+  CHECK(app.notifications().history().front().text.find(
+            "plugin manager is not open") != std::string::npos);
 }
 
 // WP7 (phase 20): an untrusted workspace with candidates raises one modal

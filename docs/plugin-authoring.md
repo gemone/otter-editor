@@ -158,7 +158,9 @@ otter.plugin.remove(id)               -- 删除 user-plugin 的已安装副本�
 也接到了 UI：`i` 输入本地路径安装（同名目标已存在时先弹替换确认），`d` 对选中的
 user-plugin 行弹确认卡删除已安装副本；面板与 Lua API 共用同一份
 `install_plugin` / `remove_plugin` 实现，成功后都延迟到下一 tick 重载并保持面板
-打开。
+打开。目录形式（`<name>/`）与单文件形式（`<name>.lua`）视为同一个
+`user-plugin:<name>`：任一形式已存在都算“已安装”，覆盖安装另一种形式会移除旧
+副本；安装临时的 `.installing-*` / `.old-*` 隐藏条目不会被插件扫描当作插件加载。
 
 row 包含 `id`、`name`、`version`、`description`、`path`、`root`、
 `workspace_root`、`permissions`、`permissions_source`（`builtin` / `manifest` /

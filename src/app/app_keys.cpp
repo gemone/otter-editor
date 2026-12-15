@@ -617,7 +617,7 @@ void App::setup_keymap() {
               "dashboard", gd(&ui::Dashboard_view::list_activate));
   // -- plugin manager (phase 20, WP6) -------------------------------------
   // The manager is a full-window panel over the catalog; its own key layer
-  // binds j/k/Enter/r/q/esc to these commands.
+  // binds j/k/Enter/i/d/r/q/esc to these commands.
   add_command("plugin_manager", "Plugins: manage installed plugins", "plugins",
               [this] { open_plugin_manager(); });
   add_command("plugin_manager_close", "Plugins: close the manager", "plugins",

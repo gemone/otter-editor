@@ -934,6 +934,13 @@ public:
   void close_plugin_manager();
   void rebuild_plugin_rows();
   void plugin_activate_row(const ui::Plugin_view::Row &row);
+  // Manager install/remove (phase 20 follow-up): install asks for a local
+  // directory or .lua path (an existing destination offers a replace
+  // confirmation), remove deletes the installed copy of the selected user
+  // plugin after a confirmation card. Both request the deferred reload.
+  void plugin_install_prompt();
+  void plugin_install_path(const std::string &source, bool overwrite);
+  void plugin_remove_selected();
   void reload_plugins();
   // The deferred reload's panel hand-off: service_timers runs it after
   // ScriptEngine::tick() consumed the request, so a reload is never

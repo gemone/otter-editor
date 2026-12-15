@@ -154,7 +154,11 @@ otter.plugin.remove(id)               -- 删除 user-plugin 的已安装副本�
 
 `install` / `remove` 与 `set_enabled` 共用同一调用者门禁，并且只操作
 `<config_dir>/plugins` 下的用户插件；`remove` 拒绝 `builtin-*`、workspace 和
-`user-config:` id，名字必须是 `[A-Za-z0-9_-]+`。
+`user-config:` id，名字必须是 `[A-Za-z0-9_-]+`。插件管理面板（`Plugins`）把这两项
+也接到了 UI：`i` 输入本地路径安装（同名目标已存在时先弹替换确认），`d` 对选中的
+user-plugin 行弹确认卡删除已安装副本；面板与 Lua API 共用同一份
+`install_plugin` / `remove_plugin` 实现，成功后都延迟到下一 tick 重载并保持面板
+打开。
 
 row 包含 `id`、`name`、`version`、`description`、`path`、`root`、
 `workspace_root`、`permissions`、`permissions_source`（`builtin` / `manifest` /

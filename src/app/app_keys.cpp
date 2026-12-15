@@ -639,6 +639,10 @@ void App::setup_keymap() {
                 if (plugin_view_ != nullptr)
                   plugin_view_->list_activate();
               });
+  add_command("plugin_install", "Plugins: install a plugin from a local path",
+              "plugins", [this] { plugin_install_prompt(); });
+  add_command("plugin_remove", "Plugins: remove the installed copy", "plugins",
+              [this] { plugin_remove_selected(); });
   // The list vocabulary serves every list panel: a focused git panel owns
   // the keys; otherwise the file tree does (the historical target).
   add_command("list_next", "Select the next row", "list", [this] {

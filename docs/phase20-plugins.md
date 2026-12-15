@@ -138,10 +138,12 @@ otter.plugin.remove(id)              -- 删除 user-plugin 的已安装副本
 已落地：manifest v2、权限声明/优先级、owner 栈、能力执行、目录、`plugins.json`
 持久化、workspace 根与信任、`otter.plugin.*` 管理 API、依赖并入 requires、
 `Plugin_view` 管理面板（`Plugins` 命令族，dashboard 的 “Manage plugins...” 入口，
-j/k/Enter/r/q/esc 键位，未信任 workspace 的合成信任行）、dashboard/管理面板的
-悬空指针清理、启动与 workspace 切换时的 workspace 信任卡片（每个 canonical
-根每会话一次；信任写入信任文件并触发一次 host 侧 reload；切换本身不自动
-reload，旧根记录标 `stale`）、`otter.plugin.install/remove`（本地目录/单文件
+j/k/Enter/i/d/r/q/esc 键位，未信任 workspace 的合成信任行；`i` 打开安装路径
+提示并在目标已存在时弹替换确认，`d` 对选中的 user-plugin 行弹确认卡删除已安装
+副本，二者与 Lua API 共用 `plugin_admin` 实现并走延迟重载）、dashboard/管理
+面板的悬空指针清理、启动与 workspace 切换时的 workspace 信任卡片（每个
+canonical 根每会话一次；信任写入信任文件并触发一次 host 侧 reload；切换本身不
+自动 reload，旧根记录标 `stale`）、`otter.plugin.install/remove`（本地目录/单文件
 插件安装与用户插件删除，写 config_dir 后延迟重载）。
 
 计划内的 WP1–WP9 已闭环。三平台真机复验（2026-12-15）全绿：

@@ -95,6 +95,7 @@ void Plugin_view::bind_default_keys(const command::CommandRegistry &commands) {
       {"<down>", "plugin_next"},   {"j", "plugin_next"},
       {"<up>", "plugin_prev"},     {"k", "plugin_prev"},
       {"<ret>", "plugin_activate"}, {"r", "plugin_reload"},
+      {"i", "plugin_install"},     {"d", "plugin_remove"},
       {"q", "plugin_manager_close"},
       {"<esc>", "plugin_manager_close"},
       {"<wheel-down>", "plugin_next"},

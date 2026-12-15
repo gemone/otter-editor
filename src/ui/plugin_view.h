@@ -50,6 +50,8 @@ public:
   void set_rows(std::vector<Row> rows);
   const std::vector<Row> &rows() const { return rows_; }
   std::size_t selected() const { return selected_; }
+  // The highlighted row, or null when nothing is selectable.
+  const Row *selected_row() const;
   // Test/programmatic seam: select the first selectable row with this id.
   bool select_id(std::string_view id);
   void
@@ -64,7 +66,6 @@ public:
 
 private:
   void clamp_selection();
-  [[nodiscard]] const Row *selected_row() const;
 
   std::string id_;
   std::string title_;

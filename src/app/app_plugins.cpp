@@ -6,6 +6,7 @@
 #include "platform/config.h"
 #include "platform/path.h"
 #include "script/loader.h"
+#include "script/plugin_admin.h"
 #include "script/plugin_registry.h"
 #include "script/script.h"
 
@@ -37,6 +38,17 @@ std::string canonical_workspace(std::string_view root) {
     return {};
   return platform::path_to_utf8(
       platform::canon_or_same(platform::path_from_utf8(root)));
+}
+
+std::string trimmed(std::string_view text) {
+  std::size_t begin = 0;
+  while (begin < text.size() &&
+         (text[begin] == ' ' || text[begin] == '\t'))
+    ++begin;
+  std::size_t end = text.size();
+  while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t'))
+    --end;
+  return std::string(text.substr(begin, end - begin));
 }
 
 std::string row_detail(const otter::script::Plugin_row &row) {
@@ -155,7 +167,8 @@ void App::rebuild_plugin_rows() {
 
   plugin_view_->set_rows(std::move(rows));
   plugin_view_->set_title("Plugins",
-                          "enter toggle, r reload, j/k move, q close");
+                          "enter toggle, i install, d remove, r reload, "
+                          "j/k move, q close");
 }
 
 void App::plugin_activate_row(const ui::Plugin_view::Row &row) {
@@ -182,6 +195,81 @@ void App::plugin_activate_row(const ui::Plugin_view::Row &row) {
   show_status_notice("plugin '" + row.label + "' " +
                      (row.enabled ? "disabled" : "enabled"));
   rebuild_plugin_rows();
+}
+
+void App::plugin_install_prompt() {
+  if (script_ == nullptr)
+    return;
+  open_text_prompt("Install plugin from directory or .lua file", "",
+                   [this](const std::string &source) {
+                     plugin_install_path(source, /*overwrite=*/false);
+                   });
+}
+
+void App::plugin_install_path(const std::string &source, bool overwrite) {
+  if (script_ == nullptr)
+    return;
+  const std::string path = trimmed(source);
+  if (path.empty()) {
+    show_status_notice("plugin install: a local path is required");
+    return;
+  }
+  const script::Install_result result =
+      script::install_plugin(path, overwrite, platform::config_dir());
+  if (result.ok) {
+    show_status_notice("plugin '" + result.name + "' installed; reloading");
+    reload_plugins();
+    return;
+  }
+  // An existing destination is an answer, not a failure: offer the replace
+  // confirmation instead of making the user retype the path.
+  if (result.exists && !overwrite) {
+    open_modal_popup(
+        "Plugin already installed",
+        "Plugin '" + result.name +
+            "' is already installed. Replace the installed copy?",
+        /*default_yes=*/false,
+        [this, path] { plugin_install_path(path, /*overwrite=*/true); }, {},
+        Severity::warn);
+    return;
+  }
+  show_status_notice("plugin install: " + result.error);
+}
+
+void App::plugin_remove_selected() {
+  if (script_ == nullptr || plugin_view_ == nullptr)
+    return;
+  const ui::Plugin_view::Row *row = plugin_view_->selected_row();
+  if (row == nullptr || row->id.empty())
+    return;
+  if (!row->id.starts_with("user-plugin:")) {
+    show_status_notice(
+        "plugin manager: only installed user plugins can be removed");
+    return;
+  }
+  const std::string id = row->id;
+  const std::string label = row->label;
+  open_modal_popup(
+      "Remove plugin",
+      "Remove plugin '" + label +
+          "'? The installed copy under the user plugin directory will be "
+          "deleted.",
+      /*default_yes=*/false,
+      [this, id, label] {
+        const script::Remove_result result =
+            script::remove_plugin(id, platform::config_dir());
+        if (!result.removed) {
+          show_status_notice("plugin remove: " + result.error);
+          return;
+        }
+        if (result.failed)
+          show_status_notice("plugin '" + label +
+                             "' partially removed: " + result.error);
+        else
+          show_status_notice("plugin '" + label + "' removed; reloading");
+        reload_plugins();
+      },
+      {}, Severity::warn);
 }
 
 void App::reload_plugins() {

@@ -1423,11 +1423,13 @@ paste	clipboard	Paste the unnamed register at the caret
 paste_after	clipboard	Paste the unnamed register at/after the caret (line-wise below)
 paste_before	clipboard	Paste before the caret / a line above
 plugin_activate	plugins	Plugins: toggle the selected plugin
+plugin_install	plugins	Plugins: install a plugin from a local path
 plugin_manager	plugins	Plugins: manage installed plugins
 plugin_manager_close	plugins	Plugins: close the manager
 plugin_next	plugins	Plugins: select the next row
 plugin_prev	plugins	Plugins: select the previous row
 plugin_reload	plugins	Plugins: reload every plugin
+plugin_remove	plugins	Plugins: remove the installed copy
 popup_accept	app	detail::Popup: choose the default answer
 popup_action_1	app	detail::Popup: choose action 1
 popup_action_2	app	detail::Popup: choose action 2
@@ -17344,6 +17346,84 @@ TEST_CASE("plugin manager lists the catalog and toggles a plugin") {
   run_command(app, "plugin_manager_close");
   CHECK(app.plugin_view() == nullptr);
   CHECK(app.focus_manager().find("plugins") == nullptr);
+}
+
+// WP6 follow-up: the manager installs a local plugin through the path prompt
+// (the deferred reload lands on the service tick) and removes the installed
+// copy through the confirmation card.
+TEST_CASE("plugin manager installs from a path and removes a user copy") {
+  REQUIRE(g_dummy_env);
+  const std::string cfg = otter::test::fresh_temp_dir("otter_pm_install_cfg");
+  std::filesystem::create_directories(cfg);
+  const std::string src_root =
+      otter::test::fresh_temp_dir("otter_pm_install_src");
+  const std::filesystem::path src_plugin =
+      std::filesystem::path(src_root) / "ui_probe";
+  std::filesystem::create_directories(src_plugin);
+  {
+    std::ofstream out(src_plugin / "init.lua", std::ios::binary);
+    out << "otter.config.set('ui_probe_ran', true)\n";
+  }
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", nullptr);
+  const Scoped_env_var config_dir("OTTER_CONFIG_DIR", cfg.c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  app.script()->loader()->load_all("");
+  run_command(app, "plugin_manager");
+  REQUIRE(app.plugin_view() != nullptr);
+
+  // 'i' opens the install path prompt; cancelling leaves the catalog alone.
+  run_command(app, "plugin_install");
+  CHECK(app.states().active_name() == "prompt");
+  CHECK(app.prompt_title() ==
+        "Install plugin from directory or .lua file");
+  run_command(app, "prompt_cancel");
+  CHECK(app.states().active_name() != "prompt");
+  CHECK_FALSE(std::filesystem::exists(std::filesystem::path(cfg) /
+                                      "plugins" / "ui_probe"));
+
+  // The path copy and its deferred reload: the manager reopens on the tick.
+  app.plugin_install_path(src_plugin.string(), false);
+  app.service_timers_for_test();
+  REQUIRE(app.plugin_view() != nullptr);
+  CHECK(app.script()->loader()->is_loaded("ui_probe"));
+  REQUIRE(app.plugin_view()->select_id("user-plugin:ui_probe"));
+
+  // Installing a different source with the same name offers the replace
+  // confirmation; accepting overwrites the installed copy and reloads.
+  {
+    const std::filesystem::path update_root =
+        std::filesystem::path(src_root) / "update";
+    const std::filesystem::path update = update_root / "ui_probe";
+    std::filesystem::create_directories(update);
+    {
+      std::ofstream out(update / "init.lua", std::ios::binary);
+      out << "otter.config.set('ui_probe_v2', true)\n";
+    }
+    app.plugin_install_path(update.string(), false);
+    REQUIRE(app.popup_modal_active());
+    CHECK(app.popup_front_title() == "Plugin already installed");
+    app.popup_dismiss(true);
+    app.service_timers_for_test();
+    REQUIRE(app.plugin_view() != nullptr);
+    CHECK(app.script()->loader()->is_loaded("ui_probe"));
+    CHECK(app.script()->config().has("ui_probe_v2"));
+    REQUIRE(app.plugin_view()->select_id("user-plugin:ui_probe"));
+  }
+
+  // 'd' asks before deleting; the confirm's accept deletes the copy and the
+  // reload drops the row.
+  run_command(app, "plugin_remove");
+  REQUIRE(app.popup_modal_active());
+  CHECK(app.popup_front_title() == "Remove plugin");
+  app.popup_dismiss(true);
+  app.service_timers_for_test();
+  REQUIRE(app.plugin_view() != nullptr);
+  CHECK(app.script()->plugins().find("user-plugin:ui_probe") == nullptr);
+  CHECK_FALSE(std::filesystem::exists(std::filesystem::path(cfg) /
+                                      "plugins" / "ui_probe"));
 }
 
 // WP7 (phase 20): an untrusted workspace with candidates raises one modal

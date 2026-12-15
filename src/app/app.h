@@ -541,6 +541,10 @@ public:
   std::size_t stale_recheck_stats_for_test() const {
     return stale_recheck_stats_;
   }
+  // Async otter.git jobs (run_async / typed wrappers) still pending dispatch:
+  // the plugin's chained completion callbacks (commit -> after-state capture
+  // -> undo record) keep this non-empty until the whole flow has settled.
+  std::size_t git_pending_jobs_for_test() const { return git_pending_.size(); }
   // Drive the re-check directly (the save-in-flight skip needs the job still
   // held, which a full service tick would already have completed). Same
   // contract as the install-path call.

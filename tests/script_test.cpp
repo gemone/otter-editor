@@ -4770,10 +4770,10 @@ std::string git_head_oid(const std::filesystem::path &root) {
 template <typename Pred>
 void pump_service_until(
     otter::app::App &app, Pred pred,
-    // Failure detection only: a full parallel Windows run of this suite can
-    // stretch a git round trip past 10 s under contention (the 16-way matrix
-    // exposed the undo-mode card around 10 s once); 30 s keeps the budget a
-    // real-hang detector without flaking on a loaded host.
+    // Failure detection only: running this suite under the ASan lane or a
+    // 16-way parallel Windows matrix can stretch a git round trip well past
+    // 10 s; 30 s keeps the budget a real-hang detector without flaking on a
+    // loaded host.
     std::chrono::milliseconds budget = std::chrono::seconds(30)) {
   const auto deadline = std::chrono::steady_clock::now() + budget;
   while (!pred()) {
@@ -10890,14 +10890,18 @@ void settle(otter::app::App &app, std::chrono::milliseconds span) {
   pump_for(app, span);
 }
 
-// Trigger one command and wait until HEAD reaches `expected`, then let the
-// completion callback run.
+// Trigger one command and wait until HEAD reaches `expected` AND the
+// plugin's chained completion callbacks settled (no async git job left: a
+// commit's after-state capture and undo record run as follow-up job
+// callbacks, so the external HEAD move alone is not the contract).
 void command_until_head(otter::app::App &app,
                         const std::filesystem::path &root,
                         const char *command, const std::string &expected) {
   execute_command(app, command);
-  pump_service_until(app, [&] { return try_head_oid(root) == expected; });
-  settle(app, std::chrono::milliseconds(30));
+  pump_service_until(app, [&] {
+    return try_head_oid(root) == expected &&
+           app.git_pending_jobs_for_test() == 0;
+  });
 }
 
 // One commit through the patched prompt, then the after-head record read.
@@ -10906,8 +10910,10 @@ void commit_and_wait(otter::app::App &app,
                      const std::filesystem::path &root,
                      const std::string &before) {
   execute_command(app, "git_commit");
-  pump_service_until(app, [&] { return try_head_oid(root) != before; });
-  settle(app, std::chrono::milliseconds(150));
+  pump_service_until(app, [&] {
+    return try_head_oid(root) != before &&
+           app.git_pending_jobs_for_test() == 0;
+  });
 }
 
 // An empty stack only warns, so re-running the command is harmless; retrying
@@ -11633,9 +11639,10 @@ TEST_CASE("git undo: hard mode confirms the card and discards worktree "
   commit_and_wait(fx.app, root, base_oid);
   command_until_head(fx.app, root, "git_undo", base_oid); // soft
   execute_command(fx.app, "git_redo");
-  pump_service_until(fx.app,
-                     [&] { return try_head_oid(root) != base_oid; });
-  settle(fx.app, std::chrono::milliseconds(30));
+  pump_service_until(fx.app, [&] {
+    return try_head_oid(root) != base_oid &&
+           fx.app.git_pending_jobs_for_test() == 0;
+  });
   const std::string post_oid = git_head_oid(root);
   REQUIRE(post_oid != base_oid);
 

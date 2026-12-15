@@ -10,7 +10,7 @@
 | `otter.lua`（类型定义） | script 的下游工具 | lua-language-server（通过生成的 `config.lua` 的 `workspace.library`；Otter 自身从不读取） | `.lua` 文档打开、LSP 启动时 | Otter 运行不受影响；`otter.lua` 不存在时 App 记一条 warning（`OTTER_RESOURCE_DIR` 设置时指名 `<root>/types/otter.lua`——安装位置），并注册不带类型库的服务 | `src/script/lua-types/` | 构建/测试目录：`<exe>/types/otter.lua`（+ 构建期生成的 `config.lua` 模板）；安装版：`<root>/types/`（`OTTER_RESOURCE_DIR` 指向 `<root>`，设置时 exe 目录的 `types/` 不再消费） |
 | `modal_vim.lua`、`shared.lua`、`modes/*.lua` | script | `ScriptLoader::load_all`（`OTTER_NO_PLUGIN` 关闭时） | 启动时；`default_keymap.lua` 额外在 `init.lua` 失败回滚后加载 | 逐文件快照回滚，C++ 默认行为保留；显式根缺少某个资源时每个资源一条 warning；空根（barebones 二进制）完全静默。`OTTER_RESOURCE_DIR` 设置时 `<root>/builtin/` 是唯一读取位置（缺失 warning 也指名安装位置），exe 目录不再消费 | `src/script/builtin/` | 构建/测试目录：`<exe>/builtin/{modal_vim.lua,shared.lua,default_keymap.lua,modes/*.lua}`；安装版：`<root>/builtin/` |
 | 主题调色板 | render | `App` 构造时 `render::load_theme`（`OTTER_THEME` 优先） | 启动时 | 缺失/解析失败 -> 内置默认调色板，`themes/dark.json` 只做覆盖 | `src/render/themes/dark.json` | `<exe>/themes/dark.json` |
-| 内置插件 | script | `ScriptLoader::scan_plugins` 两根扫描：内置根 `<resource_root>/plugins` 先探测，用户根 `<config_dir>/plugins` 后探测，同名用户胜出；内置根由 `OTTER_NO_PLUGIN` 单独关，用户根由 `OTTER_NO_CONFIG` 单独关 | 启动时探测；eager 项在 `init.lua` 之后的一次 drain 里加载，lazy 项等触发器 | `manifest.json` 可选（裸 `<name>/init.lua` 照常加载）；无效 manifest 只跳过该插件——一条 warning，兄弟插件不受影响；加载失败照常回滚 + warning | `src/script/plugins/<name>/{manifest.json,init.lua}` | 构建/测试目录：`<exe>/plugins/`（`ship_plugins` 拷贝）；安装版：`<root>/plugins/` |
+| 内置插件 | script | `ScriptLoader::scan_plugins` 三根扫描：内置根 `<resource_root>/plugins` 先探测，用户根 `<config_dir>/plugins` 次之，workspace 根 `<workspace>/.otter/plugins` 最后且仅在信任后探测；同名后者胜出。内置根由 `OTTER_NO_PLUGIN` 单独关，用户根由 `OTTER_NO_CONFIG` 单独关，workspace 根由 `OTTER_NO_WORKSPACE_PLUGINS` 单独关 | 启动时探测；eager 项在 `init.lua` 之后的一次 drain 里加载，lazy 项等触发器 | `manifest.json` 可选（裸 `<name>/init.lua` 照常加载）；无效 manifest 只跳过该插件——一条 warning，兄弟插件不受影响；加载失败照常回滚 + warning；未信任的 workspace 条目只进 catalog（`error` 说明原因），不 probe | `src/script/plugins/<name>/{manifest.json,init.lua}` | 构建/测试目录：`<exe>/plugins/`（`ship_plugins` 拷贝）；安装版：`<root>/plugins/` |
 
 ## 加载顺序与路径解析
 
@@ -24,8 +24,9 @@
 4. 用户 `init.lua`（`OTTER_CONFIG` 或 `<config_dir>/init.lua`）
 5. 失败回滚后 `<base>/builtin/default_keymap.lua`（C++ 默认键位的 Lua 孪生）
 6. 插件扫描：内置根 `<resource_root>/plugins` 先探测、用户根
-   `<config_dir>/plugins` 后探测（eager 项在 `init.lua` 之后的一次
-   drain 里加载，lazy 等触发器）
+   `<config_dir>/plugins` 次之、workspace 根
+   `<workspace>/.otter/plugins`（信任后）最后（eager 项在 `init.lua`
+   之后的一次 drain 里加载，lazy 等触发器）
 
 `base_dir` 为空时，上述路径相对当前工作目录解析（`builtin/...`），并且缺失
 资源不告警——这是裸二进制/测试的约定。显式传入的非空根缺少预期资源时，每个
@@ -37,8 +38,8 @@
 缺失都指名它，exe 目录不再消费；未设置时 exe 目录回退。queries 的顺序
 是 `OTTER_RUNTIME_DIR` → 资源根 `queries/` → exe
 `runtime/queries/` → cwd。内置根与用户根相同
-（config_dir == exe 目录的开发树形态）时只扫描一次，且两个开关
-（`OTTER_NO_PLUGIN`/`OTTER_NO_CONFIG`）都需开启。
+（config_dir == exe 目录的开发树形态）时只扫描一次，且
+`OTTER_NO_PLUGIN` / `OTTER_NO_CONFIG` 任一存在都会抑制它。
 
 ## 构建期资源拷贝（xmake）
 
@@ -58,11 +59,20 @@
 
 ## 内置插件与安装版资源根（已实施）
 
-- 插件根有两处：内置根 `<resource_root>/plugins`（`OTTER_RESOURCE_DIR`
+- 插件根有三处：内置根 `<resource_root>/plugins`（`OTTER_RESOURCE_DIR`
   设置时取它，否则可执行文件目录）先探测，用户根 `<config_dir>/plugins`
-  后探测。同名插件用户胜出（后一次 probe 覆盖 pending 表项）。内置根由
-  `OTTER_NO_PLUGIN` 单独关闭，用户根由 `OTTER_NO_CONFIG` 单独关闭；两根
-  相同时只扫描一次，且两个开关都需开启。
+  次之，workspace 根 `<workspace>/.otter/plugins` 最后。同名插件后者胜出
+  （后一次 probe 覆盖 pending 表项）；被禁用的高优先级副本不会遮蔽低优先级
+  副本。三个开关各自只关自己：`OTTER_NO_PLUGIN` / `OTTER_NO_CONFIG` /
+  `OTTER_NO_WORKSPACE_PLUGINS`；内置根与用户根相同时只扫描一次，且两个
+  开关都需开启。
+- 启用/禁用状态持久化在 `<config_dir>/plugins.json`
+  （`{"version":1,"disabled":[...]}`，按 owner id 记录；未知 id 原样保留）。
+  每次 `load_all` 重读该文件；`OTTER_NO_PLUGIN_STATE` 改为纯内存。
+- workspace 根默认不信任：未信任时只把发现的条目写进 catalog（`error`
+  说明原因），不 probe。信任来源：`<config_dir>/workspaces/<sha256(root)>.trust.json`
+  或本次会话的 `OTTER_TRUST_WORKSPACE=1`（不写文件）；切换 workspace 不会
+  自动 reload，旧根记录标 `stale`，直到显式重载。
 - `manifest.json`（manifest v1，可选）：`name` 必填、限定
   `[A-Za-z0-9_-]+` 且必须等于所在目录名；`version`、`description`、`entry`
   可选字符串（默认 entry `init.lua`），entry 必须相对且不逃出插件目录。

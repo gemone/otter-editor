@@ -149,8 +149,9 @@ canonical 根每会话一次；信任写入信任文件并触发一次 host 侧 
 计划内的 WP1–WP9 已闭环。三平台真机复验（2026-12-15）全绿：
 
 - Linux：`xmake test -y` 46/46 目标通过。
-- macOS（arm64，Xcode 27.2 SDK）：两次全量 46/46 通过。
+- macOS（arm64，Xcode 27.2 SDK）：全量 46/46 通过（多轮）。
 - Windows Server 2025（MSVC 14.44）：`xmake test -y -v` 46/46 通过。
+- ASan 车道（`build-asan` + `tests/lsan.supp`）：全量 46/46 通过（复跑确认；一次并行运行出现过 `test_script` 单例超时，单跑与全量复跑均绿，属并行墙钟抖动）。
 
 复验顺带修掉的跨平台问题：sol2 在 macOS SDK 下不定义 `sol::nil`/`sol::type::nil`
 （统一改用 `sol::lua_nil`/`sol::type::lua_nil`）、`git stash show` 不转发

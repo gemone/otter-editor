@@ -198,6 +198,13 @@ void App::plugin_activate_row(const ui::Plugin_view::Row &row) {
   rebuild_plugin_rows();
 }
 
+std::string App::plugin_selected_id() const {
+  if (plugin_view_ == nullptr)
+    return {};
+  const ui::Plugin_view::Row *row = plugin_view_->selected_row();
+  return row != nullptr ? row->id : std::string{};
+}
+
 void App::plugin_install_prompt() {
   if (script_ == nullptr)
     return;
@@ -223,7 +230,9 @@ void App::plugin_install_path(const std::string &source, bool overwrite) {
     // Re-select the freshly installed row when the deferred reload reopens
     // the manager; the reload sweeps the panel and resets its selection.
     plugin_reselect_id_ = "user-plugin:" + result.name;
-    show_status_notice("plugin '" + result.name + "' installed; reloading");
+    show_status_notice("plugin '" + result.name +
+                       "' installed; reloading" +
+                       (result.warning.empty() ? "" : " (cleanup warning)"));
     reload_plugins();
     return;
   }
@@ -269,8 +278,9 @@ void App::plugin_remove_selected() {
         const script::Remove_result result =
             script::remove_plugin(id, platform::config_dir());
         if (result.failed) {
-          show_status_notice("plugin '" + label +
-                             "' partially removed: " +
+          const std::string what =
+              result.changed ? "partially removed" : "could not remove";
+          show_status_notice("plugin '" + label + "' " + what + ": " +
                              (result.error.empty() ? "failed" : result.error));
           if (result.changed)
             reload_plugins();

@@ -947,6 +947,10 @@ public:
   // synchronous under a Lua call stack.
   void finish_deferred_reload();
   ui::Plugin_view *plugin_view() { return plugin_view_; }
+  // The manager's highlighted row id (empty when the manager is closed or
+  // nothing is selectable): captured before a reload sweep so the reopened
+  // manager keeps the highlight.
+  std::string plugin_selected_id() const;
   // Workspace plugins (WP7): the startup/switch trust card and its action.
   // maybe_prompt_workspace_trust() prompts once per canonical root per
   // session when the root holds untrusted candidates; trust_workspace_plugins

@@ -160,7 +160,10 @@ user-plugin 行弹确认卡删除已安装副本；面板与 Lua API 共用同�
 `install_plugin` / `remove_plugin` 实现，成功后都延迟到下一 tick 重载并保持面板
 打开。目录形式（`<name>/`）与单文件形式（`<name>.lua`）视为同一个
 `user-plugin:<name>`：任一形式已存在都算“已安装”，覆盖安装另一种形式会移除旧
-副本；安装临时的 `.installing-*` / `.old-*` 隐藏条目不会被插件扫描当作插件加载。
+副本；安装临时的 `.installing-*` / `.old-*` 隐藏条目不会被插件扫描当作插件加载，
+下一次安装会顺手清理这批隐藏残留。裸目录/单文件插件的目录名或文件主名仍可
+使用任意非隐藏名字（加载器只跳过以 `.` 开头的条目）；manifest 的 `name` 与安装
+API 的身份名仍要求 `[A-Za-z0-9_-]+`。
 
 row 包含 `id`、`name`、`version`、`description`、`path`、`root`、
 `workspace_root`、`permissions`、`permissions_source`（`builtin` / `manifest` /

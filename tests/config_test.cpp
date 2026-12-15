@@ -3752,7 +3752,6 @@ TEST_CASE("plugin install replaces the other form and skips hidden leftovers") {
   Config_loader_fixture fx;
   using otter::script::install_plugin;
   using otter::script::remove_plugin;
-  using otter::script::valid_plugin_name;
   const std::filesystem::path config_root =
       otter::platform::path_from_utf8(fx.dir);
   const std::string src_root =
@@ -3791,12 +3790,13 @@ TEST_CASE("plugin install replaces the other form and skips hidden leftovers") {
   CHECK_FALSE(std::filesystem::exists(config_root / "plugins" /
                                       "form_probe.lua"));
 
-  // No hidden staging/backup siblings remain; every entry is a valid name
-  // and the loader ignores any dot-prefixed leftovers a crash could leave.
+  // No hidden staging/backup siblings remain after a clean install.
   for (const auto &entry :
        std::filesystem::directory_iterator(config_root / "plugins"))
-    CHECK(valid_plugin_name(
-        otter::platform::path_to_utf8(entry.path().filename())));
+    CHECK(otter::platform::path_to_utf8(entry.path().filename()).front() != '.');
+  // A hidden crash leftover stays invisible, while a dotted drop-in that
+  // loaded before the installer existed keeps loading (the loader only
+  // skips dot-prefixed entries, not the installer's name charset).
   const std::filesystem::path hidden =
       config_root / "plugins" / ".old-form_probe-1";
   std::filesystem::create_directories(hidden);
@@ -3804,11 +3804,18 @@ TEST_CASE("plugin install replaces the other form and skips hidden leftovers") {
     std::ofstream out(hidden / "init.lua", std::ios::binary);
     out << "otter.config.set('staging_ran', true)\n";
   }
+  {
+    std::ofstream out(config_root / "plugins" / "dotted.name.lua",
+                      std::ios::binary);
+    out << "otter.config.set('dotted_ran', true)\n";
+  }
 
   App app;
   otter::test::hide_files_panel(app);
   app.script()->loader()->load_all("");
   CHECK(app.script()->loader()->is_loaded("form_probe"));
+  CHECK(app.script()->loader()->is_loaded("dotted.name"));
+  CHECK(app.script()->config().has("dotted_ran"));
   CHECK_FALSE(app.script()->config().has("staging_ran"));
   for (const auto &row : app.script()->plugins().rows())
     CHECK(row.name.find("old-") == std::string::npos);
@@ -3824,6 +3831,47 @@ TEST_CASE("plugin install replaces the other form and skips hidden leftovers") {
   CHECK_FALSE(again.changed);
   CHECK(again.error.find("not installed") != std::string::npos);
 }
+
+#ifndef _WIN32
+// Review follow-up: a directory removal that deletes some entries and then
+// fails still reports `changed`, so both callers request the reload instead
+// of leaving the catalog pointing at a half-deleted directory.
+TEST_CASE("plugin remove reports a partial directory removal as changed") {
+  const std::string cfg =
+      otter::test::fresh_temp_dir("otter_plugin_partial_remove_cfg");
+  std::filesystem::create_directories(cfg);
+  const std::filesystem::path config_root =
+      otter::platform::path_from_utf8(cfg);
+  const std::filesystem::path plugin =
+      config_root / "plugins" / "partial_probe";
+  const std::filesystem::path locked = plugin / "locked";
+  std::filesystem::create_directories(locked);
+  {
+    std::ofstream out(locked / "entry.txt", std::ios::binary);
+    out << "x\n";
+  }
+  {
+    std::ofstream out(plugin / "init.lua", std::ios::binary);
+    out << "-- partial\n";
+  }
+  std::error_code ec;
+  std::filesystem::permissions(
+      locked,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+      std::filesystem::perm_options::replace, ec);
+  REQUIRE_FALSE(ec);
+  const otter::script::Remove_result result =
+      otter::script::remove_plugin("user-plugin:partial_probe", config_root);
+  CHECK(result.changed);
+  CHECK(result.failed);
+  CHECK_FALSE(result.error.empty());
+  // Restore permissions so the temp directory can be reclaimed.
+  std::filesystem::permissions(
+      locked, std::filesystem::perms::owner_all,
+      std::filesystem::perm_options::replace, ec);
+  std::filesystem::remove_all(config_root / "plugins", ec);
+}
+#endif
 
 // Review follow-up: panel.unbind and git.would_overwrite are documented
 // privileged surfaces and must fail closed for a zero-permission plugin.

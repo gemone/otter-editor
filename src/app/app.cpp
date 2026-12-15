@@ -1888,12 +1888,16 @@ bool App::service_timers() {
     // memory hard verdict cannot arm App-side reopen flags itself.
     const std::uint64_t generation = script_->reload_generation();
     const bool manager_open = plugin_view_ != nullptr;
+    const std::string manager_selection =
+        manager_open ? plugin_selected_id() : std::string{};
     const bool dashboard_open = dashboard_active_;
     script_->tick();
     if (script_->reload_generation() != generation) {
       reload_reopen_manager_ = reload_reopen_manager_ || manager_open;
       reload_reopen_dashboard_ =
           reload_reopen_dashboard_ || dashboard_open;
+      if (!manager_selection.empty() && plugin_reselect_id_.empty())
+        plugin_reselect_id_ = manager_selection;
     }
     finish_deferred_reload();
   }

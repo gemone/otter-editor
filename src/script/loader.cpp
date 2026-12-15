@@ -4,7 +4,6 @@
 #include "log/log.h"
 #include "platform/path.h"
 #include "platform/config.h"
-#include "script/plugin_admin.h"
 #include "script/rollback.h"
 #include "script/script.h"
 #include "version.h"
@@ -257,10 +256,10 @@ std::vector<Discovered> discover(const std::filesystem::path &dir) {
     const bool is_dir = it->is_directory(dir_ec);
     it.increment(ec);
     if (is_dir) {
-      // The catalog's name rule is the installer's identity rule: hidden or
-      // oddly-named leftovers (install staging/backup siblings) never become
-      // plugins.
-      if (!valid_plugin_name(platform::path_to_utf8(p.filename())))
+      // Hidden entries are the installer's staging/backup siblings
+      // (".installing-*", ".old-*"); they never become catalog entries.
+      const std::string dir_name = platform::path_to_utf8(p.filename());
+      if (!dir_name.empty() && dir_name.front() == '.')
         continue;
       // The manifest is optional (drop-in UX): a bare <name>/init.lua
       // keeps working exactly as before. A present manifest defines the
@@ -278,22 +277,20 @@ std::vector<Discovered> discover(const std::filesystem::path &dir) {
         // vanish silently); a bare directory without init.lua is simply
         // not a plugin (quiet, the pre-B behavior).
         if (manifest)
-          found.push_back({platform::path_to_utf8(p.filename()),
-                           platform::path_to_utf8(entry_file_path),
+          found.push_back({dir_name, platform::path_to_utf8(entry_file_path),
                            "manifest entry '" + entry_file + "' is missing",
                            manifest});
         else if (!err.empty())
-          found.push_back({platform::path_to_utf8(p.filename()), {}, err});
+          found.push_back({dir_name, {}, err});
         continue;
       }
-      found.push_back({platform::path_to_utf8(p.filename()),
-                       platform::path_to_utf8(entry_file_path), err,
+      found.push_back({dir_name, platform::path_to_utf8(entry_file_path), err,
                        manifest});
       continue;
     }
     if (p.extension() == ".lua") {
       const std::string stem = platform::path_to_utf8(p.stem());
-      if (!valid_plugin_name(stem))
+      if (!stem.empty() && stem.front() == '.')
         continue;
       found.push_back({stem, platform::path_to_utf8(p)});
     }

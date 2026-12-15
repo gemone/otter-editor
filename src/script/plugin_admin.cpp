@@ -24,6 +24,11 @@ Install_result install_plugin(std::string_view source_utf8, bool overwrite,
                               const std::filesystem::path &config_root) {
   Install_result result;
   const std::string source(source_utf8);
+  const auto append_warning = [&result](const std::string &message) {
+    if (!result.warning.empty())
+      result.warning += "; ";
+    result.warning += message;
+  };
   std::error_code ec;
   const std::filesystem::path src = platform::path_from_utf8(source_utf8);
   const bool src_is_dir = std::filesystem::is_directory(src, ec);
@@ -65,6 +70,28 @@ Install_result install_plugin(std::string_view source_utf8, bool overwrite,
   if (auto made = platform::ensure_dir(plugins_root); !made) {
     result.error = platform::message(made.error());
     return result;
+  }
+  // Reclaim hidden staging/backup leftovers of an interrupted earlier install
+  // (a locked copy included) before making new ones; best effort, reported
+  // as a warning. The loader skips dot-prefixed entries, so none of these
+  // are ever catalog entries.
+  {
+    std::error_code iter_ec;
+    for (std::filesystem::directory_iterator it(plugins_root, iter_ec), end;
+         !iter_ec && it != end; it.increment(iter_ec)) {
+      const std::string filename =
+          platform::path_to_utf8(it->path().filename());
+      if (filename.empty() || filename.front() != '.')
+        continue;
+      std::error_code rm_ec;
+      std::filesystem::remove_all(it->path(), rm_ec);
+      if (rm_ec)
+        append_warning("could not clear leftover '" + filename +
+                       "': " + rm_ec.message());
+    }
+    if (iter_ec)
+      append_warning("could not scan '" + platform::path_to_utf8(plugins_root) +
+                     "' for leftovers: " + iter_ec.message());
   }
   // A plugin identity has two installed forms (<name>/ and <name>.lua): both
   // map to owner id `user-plugin:<name>`, so both count as "already
@@ -112,6 +139,28 @@ Install_result install_plugin(std::string_view source_utf8, bool overwrite,
     result.exists = true;
     result.error = "'" + name + "' is already installed";
     return result;
+  }
+  // Reclaim hidden staging/backup leftovers of an interrupted earlier install
+  // (a locked copy included) before making new ones; best effort, reported
+  // as a warning. The loader skips dot-prefixed entries, so none of these
+  // are ever catalog entries.
+  {
+    std::error_code iter_ec;
+    for (std::filesystem::directory_iterator it(plugins_root, iter_ec), end;
+         !iter_ec && it != end; it.increment(iter_ec)) {
+      const std::string filename =
+          platform::path_to_utf8(it->path().filename());
+      if (filename.empty() || filename.front() != '.')
+        continue;
+      std::error_code rm_ec;
+      std::filesystem::remove_all(it->path(), rm_ec);
+      if (rm_ec)
+        append_warning("could not clear leftover '" + filename +
+                       "': " + rm_ec.message());
+    }
+    if (iter_ec)
+      append_warning("could not scan '" + platform::path_to_utf8(plugins_root) +
+                     "' for leftovers: " + iter_ec.message());
   }
   // Stage into a dot-hidden sibling (the loader skips names outside the
   // plugin charset, so a crash-leftover never becomes a catalog entry) and
@@ -197,19 +246,16 @@ Install_result install_plugin(std::string_view source_utf8, bool overwrite,
       result.error += "; " + restore_error;
     return result;
   }
-  const auto drop_backup = [&result](const std::filesystem::path &backup,
-                                     bool moved) {
+  const auto drop_backup = [&append_warning](const std::filesystem::path &backup,
+                                             bool moved) {
     if (!moved)
       return;
     std::error_code cleanup_ec;
     std::filesystem::remove_all(backup, cleanup_ec);
-    if (cleanup_ec) {
-      if (!result.warning.empty())
-        result.warning += "; ";
-      result.warning += "could not remove backup '" +
-                        platform::path_to_utf8(backup) + "': " +
-                        cleanup_ec.message();
-    }
+    if (cleanup_ec)
+      append_warning("could not remove backup '" +
+                     platform::path_to_utf8(backup) + "': " +
+                     cleanup_ec.message());
   };
   drop_backup(backup_dest, dest_moved);
   drop_backup(backup_other, other_moved);

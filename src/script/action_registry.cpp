@@ -15,7 +15,8 @@ std::uint64_t id_of(std::uint64_t ref) { return ref & 0xFFFFFFFFu; }
 } // namespace
 
 std::uint64_t ActionRegistry::add(std::string label, std::string key,
-                                  sol::protected_function fn) {
+                                  sol::protected_function fn,
+                                  std::string owner) {
   const std::uint64_t id = next_id_++;
   Row row;
   row.id = id;
@@ -23,6 +24,7 @@ std::uint64_t ActionRegistry::add(std::string label, std::string key,
   row.label = std::move(label);
   row.key = std::move(key);
   row.run = std::move(fn);
+  row.owner = std::move(owner);
   rows_.insert_or_assign(id, std::move(row));
   return (generation_ << 32) | id;
 }
@@ -34,6 +36,8 @@ ActionRegistry::Outcome ActionRegistry::run(std::uint64_t ref) {
   if (found == rows_.end() || found->second.generation != generation_)
     return Outcome::gone;
   try {
+    // The registering owner is active for the run (phase 20).
+    Plugin_scope scope(owners_, found->second.owner);
     sol::protected_function_result result = found->second.run();
     if (!result.valid()) {
       const sol::error error = result;

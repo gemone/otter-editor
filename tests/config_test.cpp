@@ -9,21 +9,28 @@
 #include "app_helper.h"
 #include "document/property.h"
 #include "env_helper.h"
+#include "history/paths.h"
 #include "key/key.h"
 #include "key_helpers.h"
 #include "platform/config.h"
+#include "platform/path.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
+#include "script/permissions.h"
+#include "script/plugin.h"
+#include "script/plugin_registry.h"
 #include "script/script.h"
 #include "sdl/sdl.h"
 #include "ui/editor_view.h"
 #include "ui/file_tree_view.h"
 #include "ui/output_view.h"
+#include "version.h"
 
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -50,6 +57,10 @@ const bool g_dummy_env = [] {
   // hidden/focusable-on-demand (otter.panel.visible("files") == false). Each
   // case calls otter::test::hide_files_panel right after constructing the App;
   // production no longer has an env escape for the sidebar default.
+  // Workspace plugins are opt-in (phase 20): the workspace cases unset this
+  // per test with Scoped_env_var.
+  otter::test::set_env_var("OTTER_NO_WORKSPACE_PLUGINS", "1");
+  otter::test::unset_env_var("OTTER_TRUST_WORKSPACE");
   return true;
 }();
 
@@ -894,6 +905,7 @@ TEST_CASE(
     "reload sweeps the App registries: gen-2 re-registers, no dead handlers") {
   Config_loader_fixture fx;
   const std::string path = write_config("reload_cfg", R"lua(
+-- @permissions: ui_control
 hits = 0
 otter.keymap.bind({ ["<f8>"] = function() hits = hits + 1 end })
 otter.key.alias("reload_key", "<f9>")
@@ -2244,4 +2256,1734 @@ assert(otter.command.execute('git_files') == true)
   CHECK(lines[3] == "M  f001.txt");
   CHECK(lines[201] == "M  f199.txt"); // the 200th row: rows 2..201
   CHECK(lines[202] == "... 3 more");
+}
+
+// WP1 (phase 20): the version constant is the single source for the
+// manifest min_otter_version gate. Asserting the exact spelling also proves
+// the root OTTER_VERSION_STRING define reached this target; a target that
+// lost it would fall back to "0.20.0-dev" and fail here.
+TEST_CASE("the build version is visible and semver-comparable") {
+  CHECK(otter::kOtterVersion == "0.20.0");
+  const auto have = otter::parse_build_semver(otter::kOtterVersion);
+  REQUIRE(have.has_value());
+  CHECK(have->major == 0);
+  CHECK(have->minor == 20);
+  CHECK(have->patch == 0);
+
+  CHECK(otter::parse_semver("1.2.3").has_value());
+  CHECK_FALSE(otter::parse_semver("1.2").has_value());
+  CHECK_FALSE(otter::parse_semver("01.2.3").has_value());
+  CHECK_FALSE(otter::parse_semver("1.2.3-rc1").has_value());
+  CHECK_FALSE(otter::parse_semver("1.2.3.4").has_value());
+  CHECK_FALSE(otter::parse_semver("").has_value());
+
+  std::string error;
+  CHECK_FALSE(otter::version_too_new("0.1.0", error));
+  CHECK(error.empty());
+  CHECK(otter::version_too_new("99.0.0", error));
+  CHECK(error.find("99.0.0") != std::string::npos);
+  CHECK(error.find("0.20.0") != std::string::npos);
+  CHECK(otter::version_too_new("1.2", error));
+  CHECK(error.find("MAJOR.MINOR.PATCH") != std::string::npos);
+}
+
+// WP2 (phase 20): the permission vocabulary, its implications, and the
+// leading-directive parser. The directive is deliberately byte-scanned
+// (never executed), so a plugin's declaration is known before its probe.
+TEST_CASE("plugin permissions: names, implications, directive") {
+  using otter::script::Permission;
+  using otter::script::Permission_set;
+  using otter::script::parse_permission_directive;
+
+  CHECK(otter::script::permission_name(Permission::document_write) ==
+        "document_write");
+  CHECK(otter::script::permission_from_name("ui_control") ==
+        Permission::ui_control);
+  CHECK_FALSE(otter::script::permission_from_name("teleport").has_value());
+
+  Permission_set set;
+  set.add(Permission::filesystem_write);
+  CHECK(set.has(Permission::filesystem_read)); // implied
+  CHECK(set.has(Permission::filesystem_write));
+  CHECK_FALSE(set.has(Permission::document_write));
+  CHECK(set.names() == std::vector<std::string>{"filesystem_write"});
+
+  Permission_set parsed;
+  std::string error;
+  REQUIRE(parse_permission_directive(
+      "-- header\n-- @permissions: document_write, ui_control\nreturn 1\n",
+      parsed, error));
+  CHECK(error.empty());
+  CHECK(parsed.has(Permission::document_write));
+  CHECK(parsed.has(Permission::ui_control));
+
+  // Only the leading comment block counts: an executable line ends it.
+  Permission_set late;
+  CHECK_FALSE(parse_permission_directive(
+      "local x = 1\n-- @permissions: ui_control\n", late, error));
+  CHECK(late.empty());
+
+  // Unknown names are load errors, never silent grants.
+  Permission_set bad;
+  CHECK(parse_permission_directive("-- @permissions: teleport\n", bad, error));
+  CHECK(error.find("teleport") != std::string::npos);
+
+  // A block comment terminates the scan.
+  Permission_set blocked;
+  CHECK_FALSE(parse_permission_directive(
+      "--[[ header ]]--\n-- @permissions: ui_control\n", blocked, error));
+}
+
+// WP2: manifest v2 declarations reach the catalog, and the catalog answers
+// the permission check (host/builtin trust, declared sets, implications).
+TEST_CASE("manifest v2 records its declarations in the catalog") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  const auto write = [&](const std::string &relative, const std::string &body) {
+    const std::string path = plugins + "/" + relative;
+    std::filesystem::create_directories(
+        std::filesystem::path(path).parent_path());
+    std::ofstream out(path, std::ios::binary);
+    out << body;
+  };
+
+  write("v2demo/manifest.json", R"json({
+    "name": "v2demo",
+    "version": "1.2.0",
+    "description": "v2 demo",
+    "type": "lua",
+    "permissions": ["document_write", "ui_control"],
+    "dependencies": ["dep_demo"],
+    "min_otter_version": "0.1.0"
+  })json");
+  write("v2demo/init.lua", "otter.config.set('v2demo_ran', true)\n");
+  write("dep_demo/init.lua", "otter.config.set('dep_demo_ran', true)\n");
+
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->loader()->is_loaded("v2demo"));
+  CHECK(app.script()->loader()->is_loaded("dep_demo"));
+  CHECK(app.script()->config().has("v2demo_ran"));
+
+  const auto *record = app.script()->plugins().find("user-plugin:v2demo");
+  REQUIRE(record != nullptr);
+  CHECK(record->version == "1.2.0");
+  CHECK(record->description == "v2 demo");
+  CHECK(record->permissions_source == "manifest");
+  CHECK(record->permissions.has(otter::script::Permission::document_write));
+  CHECK_FALSE(
+      record->permissions.has(otter::script::Permission::clipboard_write));
+
+  auto &registry = app.script()->plugins();
+  CHECK(registry.permits("user-plugin:v2demo",
+                         otter::script::Permission::document_write));
+  CHECK_FALSE(registry.permits("user-plugin:v2demo",
+                               otter::script::Permission::clipboard_write));
+  CHECK(registry.permits("", otter::script::Permission::process_spawn));
+  CHECK(registry.permits("builtin:modal_vim",
+                         otter::script::Permission::process_spawn));
+  CHECK_FALSE(registry.permits("user-plugin:missing",
+                               otter::script::Permission::process_spawn));
+}
+
+// WP2: a bad v2 declaration skips only that plugin (the manifest error is
+// recorded so the manager can explain it); sibling isolation is unchanged.
+TEST_CASE("manifest v2 rejects mixed, unknown permissions, future versions") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  const auto make = [&](const char *name, const char *manifest) {
+    const std::string dir = plugins + "/" + name;
+    std::filesystem::create_directories(dir);
+    {
+      std::ofstream out(dir + "/manifest.json", std::ios::binary);
+      out << manifest;
+    }
+    {
+      std::ofstream out(dir + "/init.lua", std::ios::binary);
+      out << "otter.config.set('" << name << "_ran', true)\n";
+    }
+  };
+
+  make("mixed_plugin", R"json({"name":"mixed_plugin","type":"mixed"})json");
+  make("bad_perm",
+       R"json({"name":"bad_perm","permissions":["teleport"]})json");
+  make("future",
+       R"json({"name":"future","min_otter_version":"99.0.0"})json");
+  make("good_v2", R"json({"name":"good_v2","type":"lua"})json");
+
+  app.script()->loader()->load_all("");
+  CHECK_FALSE(app.script()->loader()->is_loaded("mixed_plugin"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("bad_perm"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("future"));
+  CHECK(app.script()->loader()->is_loaded("good_v2"));
+  CHECK_FALSE(app.script()->config().has("mixed_plugin_ran"));
+  CHECK_FALSE(app.script()->config().has("bad_perm_ran"));
+  CHECK_FALSE(app.script()->config().has("future_ran"));
+
+  const auto *mixed =
+      app.script()->plugins().find("user-plugin:mixed_plugin");
+  REQUIRE(mixed != nullptr);
+  CHECK(mixed->error.find("native plugins") != std::string::npos);
+  const auto *bad = app.script()->plugins().find("user-plugin:bad_perm");
+  REQUIRE(bad != nullptr);
+  CHECK(bad->error.find("teleport") != std::string::npos);
+  const auto *future = app.script()->plugins().find("user-plugin:future");
+  REQUIRE(future != nullptr);
+  CHECK(future->error.find("99.0.0") != std::string::npos);
+}
+
+// WP2: precedence. An explicit empty manifest array outranks a directive;
+// a define.permissions table outranks a directive for a single-file plugin.
+TEST_CASE("permission declarations: manifest > define > directive") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins + "/locked");
+
+  {
+    std::ofstream out(plugins + "/locked/manifest.json", std::ios::binary);
+    out << R"json({"name":"locked","permissions":[]})json";
+  }
+  {
+    std::ofstream out(plugins + "/locked/init.lua", std::ios::binary);
+    out << "-- @permissions: document_write\n"
+           "otter.config.set('locked_ran', true)\n";
+  }
+  {
+    std::ofstream out(plugins + "/single.lua", std::ios::binary);
+    out << "-- @permissions: document_write\n"
+           "otter.plugin.define{ cmd = {\"single_cmd\"},"
+           " permissions = {\"ui_control\"} }\n"
+           "otter.command.register(\"single_cmd\", {\n"
+           "  handler = function() otter.config.set('single_ran', true) end,\n"
+           "})\n";
+  }
+
+  app.script()->loader()->load_all("");
+  const auto *locked = app.script()->plugins().find("user-plugin:locked");
+  REQUIRE(locked != nullptr);
+  CHECK(locked->permissions_source == "manifest");
+  CHECK(locked->permissions.empty());
+  CHECK_FALSE(app.script()->plugins().permits(
+      "user-plugin:locked", otter::script::Permission::document_write));
+
+  const auto *single = app.script()->plugins().find("user-plugin:single");
+  REQUIRE(single != nullptr);
+  CHECK(single->permissions_source == "define");
+  CHECK(single->permissions.has(otter::script::Permission::ui_control));
+  CHECK_FALSE(
+      single->permissions.has(otter::script::Permission::document_write));
+
+  REQUIRE(app.script()->lua_state() != nullptr);
+  const sol::protected_function_result ran =
+      app.script()->lua_state()->sol().safe_script(
+          "assert(otter.command.execute('single_cmd') == true)");
+  REQUIRE_MESSAGE(ran.valid(), "single_cmd did not load on its cmd trigger");
+  CHECK(app.script()->config().has("single_ran"));
+}
+
+// WP2: load_owned_file is the builtin/init path. Builtin roots carry
+// implicit trust; user config starts empty and only a directive raises it.
+TEST_CASE("builtin owners are trusted; user config is default-deny") {
+  Config_loader_fixture fx;
+  std::filesystem::create_directories(fx.dir); // fresh_temp_dir removes only
+  App app;
+  otter::test::hide_files_panel(app);
+
+  const std::string trusted_path =
+      (std::filesystem::path(fx.dir) / "trusted.lua").string();
+  {
+    std::ofstream out(trusted_path, std::ios::binary);
+    out << "otter.config.set('trusted_ran', true)\n";
+  }
+  auto loaded = app.script()->loader()->load_owned_file(
+      trusted_path, "builtin:trusted_test",
+      otter::script::Plugin_root::builtin_asset, "trusted_test");
+  REQUIRE(loaded.has_value());
+  CHECK(app.script()->config().has("trusted_ran"));
+  const auto *trusted =
+      app.script()->plugins().find("builtin:trusted_test");
+  REQUIRE(trusted != nullptr);
+  CHECK(trusted->permissions_source == "builtin");
+  CHECK(trusted->permissions.has(otter::script::Permission::session_write));
+  CHECK(app.script()->plugins().permits(
+      "builtin:trusted_test", otter::script::Permission::process_spawn));
+
+  const std::string user_path =
+      (std::filesystem::path(fx.dir) / "user.lua").string();
+  {
+    std::ofstream out(user_path, std::ios::binary);
+    out << "-- @permissions: ui_control\n"
+           "otter.config.set('user_ran', true)\n";
+  }
+  loaded = app.script()->loader()->load_owned_file(
+      user_path, "user-config:test", otter::script::Plugin_root::user_config,
+      "test");
+  REQUIRE(loaded.has_value());
+  CHECK(app.script()->config().has("user_ran"));
+  const auto *user = app.script()->plugins().find("user-config:test");
+  REQUIRE(user != nullptr);
+  CHECK(user->permissions_source == "directive");
+  CHECK(user->permissions.has(otter::script::Permission::ui_control));
+  CHECK_FALSE(
+      user->permissions.has(otter::script::Permission::document_write));
+  CHECK(app.script()->plugins().permits(
+      "user-config:test", otter::script::Permission::ui_control));
+  CHECK_FALSE(app.script()->plugins().permits(
+      "user-config:test", otter::script::Permission::clipboard_write));
+}
+
+// WP3 (phase 20): the owner stack. A file runs under its catalog id, and
+// every stored callback re-pushes the owner that registered it — including
+// the host, whose empty owner must shadow an enclosing plugin.
+TEST_CASE("the owner stack tags files, commands, hooks, and host shadowing") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+
+  // A HOST command (registered outside any plugin file) checks that it runs
+  // with the empty owner even when a plugin handler calls it.
+  run_lua(app,
+          "otter.command.register('host_owner_probe', {\n"
+          "  handler = function()\n"
+          "    assert(otter._internal.owner() == '', otter._internal.owner())\n"
+          "    otter.config.set('owner_host_ok', true)\n"
+          "  end,\n"
+          "})\n");
+
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/owner_probe.lua", std::ios::binary);
+    out << R"lua(
+assert(otter._internal.owner() == "user-plugin:owner_probe",
+       otter._internal.owner())
+otter.command.register("owner_probe", {
+  handler = function()
+    assert(otter._internal.owner() == "user-plugin:owner_probe",
+           otter._internal.owner())
+    otter.config.set("owner_cmd_ok", true)
+    assert(otter.command.execute("host_owner_probe") == true)
+  end,
+})
+otter.hook.add("on_owner_probe", function()
+  assert(otter._internal.owner() == "user-plugin:owner_probe",
+         otter._internal.owner())
+  otter.config.set("owner_hook_ok", true)
+end)
+)lua";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("owner_probe"));
+  CHECK_FALSE(app.script()->config().has("owner_cmd_ok"));
+  run_lua(app, "assert(otter.command.execute('owner_probe') == true)");
+  CHECK(app.script()->config().has("owner_cmd_ok"));
+  CHECK(app.script()->config().has("owner_host_ok"));
+
+  run_lua(app, "otter.hook.emit('on_owner_probe')");
+  CHECK(app.script()->config().has("owner_hook_ok"));
+
+  // Direct host safe_script: the stack is empty again.
+  run_lua(app, "assert(otter._internal.owner() == '', otter._internal.owner())");
+}
+
+// WP4 (phase 20): enforcement. An undeclared plugin fails closed — the
+// document is untouched, value-returning APIs answer their fallback, and
+// throwing APIs raise the structured permission_denied error.
+TEST_CASE("unpermitted plugin APIs fail closed without side effects") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/unpermitted.lua", std::ios::binary);
+    out << R"lua(
+local ok, err = pcall(function() otter.buffer.insert(0, "U") end)
+otter.config.set("deny_write", not ok)
+otter.config.set("deny_error", tostring(err))
+local exists_ok, exists_err =
+    pcall(otter.file.exists, "/tmp/definitely-absent-otter")
+otter.config.set("deny_exists", exists_ok)
+otter.config.set("deny_exists_error", tostring(exists_err))
+local post_ok = pcall(otter.message.post, "info", "denied")
+otter.config.set("deny_post", post_ok)
+)lua";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("unpermitted"));
+  CHECK(app.script()->config().get("deny_write").as<bool>());
+  CHECK(app.script()->config().get("deny_exists").as<bool>() == false);
+  CHECK(app.script()->config().get("deny_post").as<bool>() == false);
+  const std::string exists_error =
+      app.script()->config().get("deny_exists_error").as<std::string>();
+  CHECK(exists_error.find("permission denied") != std::string::npos);
+  CHECK(exists_error.find("filesystem_read") != std::string::npos);
+  const std::string error =
+      app.script()->config().get("deny_error").as<std::string>();
+  CHECK(error.find("permission denied") != std::string::npos);
+  CHECK(error.find("document_write") != std::string::npos);
+  // No side effect: the rejected insert left the buffer alone.
+  CHECK(document_text(app).find('U') == std::string::npos);
+}
+
+// WP4: the same APIs succeed when the plugin declares the capabilities —
+// the manifest/directive grant is the whole switch.
+TEST_CASE("declared permissions unlock the matching API surfaces") {
+  Config_loader_fixture fx;
+  std::filesystem::create_directories(fx.dir); // fresh_temp_dir removes only
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string permitted =
+      (std::filesystem::path(fx.dir) / "permitted.txt").string();
+  {
+    std::ofstream out(permitted, std::ios::binary);
+    out << "probe\n";
+  }
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    // The Lua string literal must not carry native backslashes: a Windows
+    // path would hit invalid escapes ("\U").
+    const std::string permitted_lua =
+        std::filesystem::path(permitted).generic_string();
+    std::ofstream out(plugins + "/permitted.lua", std::ios::binary);
+    out << "-- @permissions: document_write, filesystem_read, ui_control\n"
+           "otter.buffer.insert(0, \"P\")\n"
+           "assert(otter.buffer.text_in_range(0, 1) == \"P\")\n"
+           "assert(otter.file.exists(\"" << permitted_lua << "\") == true)\n"
+           "assert(otter.message.post(\"info\", \"permitted\") > 0)\n"
+           "otter.config.set(\"permitted_ok\", true)\n";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("permitted"));
+  CHECK(app.script()->config().has("permitted_ok"));
+  CHECK(document_text(app).find('P') != std::string::npos);
+  const auto *record = app.script()->plugins().find("user-plugin:permitted");
+  REQUIRE(record != nullptr);
+  CHECK(record->permissions_source == "directive");
+  CHECK(record->permissions.has(otter::script::Permission::document_write));
+  CHECK(record->permissions.has(otter::script::Permission::filesystem_read));
+  CHECK(record->permissions.has(otter::script::Permission::ui_control));
+}
+
+// WP1 boundary: the manifest/directive vocabulary. Empty, whitespace,
+// mixed case, duplicates, unknown names, and the header-scan rules.
+TEST_CASE("permission declaration parsing covers the boundaries") {
+  using otter::script::Permission;
+  using otter::script::Permission_set;
+  using otter::script::parse_permission_directive;
+  using otter::script::parse_permission_list;
+  std::string error;
+
+  Permission_set empty;
+  CHECK(parse_permission_list("", empty, error));
+  CHECK(empty.empty());
+  CHECK(empty.names().empty());
+
+  Permission_set spaced;
+  CHECK(parse_permission_list("  document_write ,  filesystem_read  ", spaced,
+                              error));
+  CHECK(spaced.names().size() == 2);
+  CHECK(spaced.has(Permission::document_write));
+  CHECK(spaced.has(Permission::filesystem_read));
+
+  Permission_set mixed_case;
+  CHECK(parse_permission_list("Document_Write, UI_CONTROL", mixed_case, error));
+  CHECK(mixed_case.has(Permission::document_write));
+  CHECK(mixed_case.has(Permission::ui_control));
+
+  Permission_set duplicate;
+  CHECK(parse_permission_list("ui_control, UI_CONTROL", duplicate, error));
+  CHECK(duplicate.names().size() == 1);
+
+  Permission_set unknown;
+  CHECK_FALSE(parse_permission_list("ui_control, telepathy", unknown, error));
+  CHECK(error.find("telepathy") != std::string::npos);
+
+  Permission_set directive;
+  CHECK(parse_permission_directive("-- @permissions: git_read\nreturn 1",
+                                   directive, error));
+  CHECK(directive.has(Permission::git_read));
+
+  Permission_set shebang;
+  CHECK(parse_permission_directive(
+      "#!/usr/bin/env lua\n\n-- header\n-- @permissions: ui_control\nx = 1",
+      shebang, error));
+  CHECK(shebang.has(Permission::ui_control));
+
+  Permission_set block;
+  CHECK_FALSE(parse_permission_directive(
+      "--[[ block ]]\n-- @permissions: ui_control\n", block, error));
+  Permission_set after_code;
+  CHECK_FALSE(parse_permission_directive(
+      "local x = 1\n-- @permissions: ui_control\n", after_code, error));
+
+  Permission_set bare;
+  CHECK(parse_permission_directive("-- @permissions:\n", bare, error));
+  CHECK(bare.empty());
+
+  Permission_set bad;
+  CHECK(parse_permission_directive("-- @permissions: nope\n", bad, error));
+  CHECK(error.find("nope") != std::string::npos);
+}
+
+// WP2: otter.plugins is the read-only catalog surface, and enable/disable
+// agree with the loader on the next scan.
+TEST_CASE("otter.plugins lists the catalog and toggles user plugins") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/a_toggle.lua", std::ios::binary);
+    out << "otter.config.set(\"a_toggle_loaded\", true)\n";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("a_toggle"));
+  run_lua(app,
+          "local found = false\n"
+          "for _, row in ipairs(otter.plugins.all()) do\n"
+          "  if row.id == 'user-plugin:a_toggle' then\n"
+          "    found = true\n"
+          "    assert(row.root == 'user')\n"
+          "    assert(row.loaded == true)\n"
+          "    assert(row.enabled == true)\n"
+          "  end\n"
+          "end\n"
+          "assert(found)\n");
+
+  // Builtin/nonexistent ids are not toggleable; the user plugin is.
+  run_lua(app,
+          "assert(otter.plugins.disable('builtin-plugin:nope') == false)\n"
+          "assert(otter.plugins.disable('user-plugin:a_toggle') == true)\n");
+  app.script()->loader()->load_all("");
+  CHECK_FALSE(app.script()->loader()->is_loaded("a_toggle"));
+  const auto *record = app.script()->plugins().find("user-plugin:a_toggle");
+  REQUIRE(record != nullptr);
+  CHECK_FALSE(record->enabled);
+  CHECK_FALSE(record->loaded);
+
+  run_lua(app,
+          "assert(otter.plugins.enable('user-plugin:a_toggle') == true)");
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->loader()->is_loaded("a_toggle"));
+}
+
+// WP5 (phase 20): the per-file rollback restores the owner-tagged rows of
+// the previous generation and drops everything the failing file registered.
+TEST_CASE("a failed file rolls back its registrations and keeps owners") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/a_keeper.lua", std::ios::binary);
+    out << R"lua(
+otter.command.register("keeper_cmd", {
+  handler = function()
+    assert(otter._internal.owner() == "user-plugin:a_keeper",
+           otter._internal.owner())
+    otter.config.set("keeper_ran", true)
+  end,
+})
+otter.hook.add("on_keeper", function()
+  assert(otter._internal.owner() == "user-plugin:a_keeper",
+         otter._internal.owner())
+  otter.config.set("keeper_hook", true)
+end)
+)lua";
+  }
+  {
+    std::ofstream out(plugins + "/z_broken.lua", std::ios::binary);
+    out << R"lua(
+otter.command.register("broken_cmd", {
+  handler = function() otter.config.set("broken_ran", true) end,
+})
+otter.hook.add("on_broken", function()
+  otter.config.set("broken_hook", true)
+end)
+error("boom")
+)lua";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("a_keeper"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("z_broken"));
+  CHECK(app.commands().find_by_name("broken_cmd") == nullptr);
+  CHECK(app.commands().find_by_name("keeper_cmd") != nullptr);
+
+  run_lua(app, "assert(otter.command.execute('keeper_cmd') == true)");
+  CHECK(app.script()->config().has("keeper_ran"));
+  run_lua(app, "otter.hook.emit('on_broken')");
+  CHECK_FALSE(app.script()->config().has("broken_hook"));
+  run_lua(app, "otter.hook.emit('on_keeper')");
+  CHECK(app.script()->config().has("keeper_hook"));
+}
+
+// WP5: reload clears the stack and rebuilds every registration with its
+// owner; the dying generation's callbacks must not resurrect.
+TEST_CASE("reload rebuilds callbacks with their owner and drops the old ones") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/keeper.lua", std::ios::binary);
+    out << R"lua(
+otter.command.register("keeper_cmd", {
+  handler = function()
+    assert(otter._internal.owner() == "user-plugin:keeper",
+           otter._internal.owner())
+    otter.config.set("keeper_ran", true)
+  end,
+})
+otter.hook.add("on_keeper", function()
+  assert(otter._internal.owner() == "user-plugin:keeper",
+         otter._internal.owner())
+  otter.config.set("keeper_hook", true)
+end)
+)lua";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("keeper"));
+  run_lua(app, "assert(otter.command.execute('keeper_cmd') == true)");
+  CHECK(app.script()->config().has("keeper_ran"));
+
+  app.script()->reload();
+  // reload() rebuilds the state and re-runs the load sequence itself: the
+  // plugin is loaded again in the new generation, its callbacks carry the
+  // same owner, and the config the old generation set is gone.
+  CHECK(app.script()->owners().depth() == 0);
+  CHECK_FALSE(app.script()->config().has("keeper_ran"));
+  CHECK_FALSE(app.script()->config().has("keeper_hook"));
+  REQUIRE(app.commands().find_by_name("keeper_cmd") != nullptr);
+  run_lua(app, "assert(otter._internal.owner() == '', otter._internal.owner())");
+  run_lua(app, "assert(otter.command.execute('keeper_cmd') == true)");
+  CHECK(app.script()->config().has("keeper_ran"));
+  run_lua(app, "otter.hook.emit('on_keeper')");
+  CHECK(app.script()->config().has("keeper_hook"));
+}
+
+// WP5 (phase 20): plugins.json is the disabled-set source of truth. A
+// fresh registry reads it back, unknown ids survive a re-scan, and a
+// missing/corrupt file degrades to an empty set instead of failing.
+TEST_CASE("plugins.json round-trips the disabled set") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_plugin_state");
+  std::filesystem::create_directories(dir);
+
+  otter::script::Plugin_record record;
+  record.id = "user-plugin:persisted";
+  record.name = "persisted";
+  record.root = otter::script::Plugin_root::user_plugin;
+
+  otter::script::Plugin_registry registry;
+  registry.set_state_dir(dir);
+  registry.upsert(record);
+  REQUIRE(registry.set_enabled("user-plugin:persisted", false));
+
+  const std::string state_file =
+      (std::filesystem::path(dir) / "plugins.json").string();
+  REQUIRE(std::filesystem::exists(state_file));
+
+  // A fresh registry derives `enabled` from the persisted set.
+  otter::script::Plugin_registry restored;
+  restored.set_state_dir(dir);
+  CHECK(restored.load_state());
+  restored.upsert(record);
+  const auto *row = restored.find("user-plugin:persisted");
+  REQUIRE(row != nullptr);
+  CHECK_FALSE(row->enabled);
+  CHECK(restored.is_disabled("user-plugin:persisted"));
+
+  // An unknown id stays disabled when the plugin reappears later, and a
+  // known id from the same file is applied on upsert.
+  {
+    std::ofstream out(state_file, std::ios::binary);
+    out << "{\"version\":1,\"disabled\":[\"user-plugin:later\","
+           "\"user-plugin:persisted\"]}";
+  }
+  otter::script::Plugin_registry later;
+  later.set_state_dir(dir);
+  CHECK(later.load_state());
+  CHECK(later.is_disabled("user-plugin:later"));
+  later.upsert(record);
+  CHECK_FALSE(later.find("user-plugin:persisted")->enabled);
+
+  // Corruption and absence are empty states, not failures that abort.
+  {
+    std::ofstream out(state_file, std::ios::binary);
+    out << "not json";
+  }
+  otter::script::Plugin_registry broken;
+  broken.set_state_dir(dir);
+  CHECK_FALSE(broken.load_state());
+  CHECK_FALSE(broken.is_disabled("user-plugin:persisted"));
+
+  // A non-toggleable root never writes.
+  otter::script::Plugin_record builtin;
+  builtin.id = "builtin-plugin:shipped";
+  builtin.name = "shipped";
+  builtin.root = otter::script::Plugin_root::builtin_plugin;
+  otter::script::Plugin_registry guarded;
+  guarded.set_state_dir(dir);
+  guarded.upsert(builtin);
+  CHECK_FALSE(guarded.set_enabled("builtin-plugin:shipped", false));
+}
+
+// WP5: OTTER_NO_PLUGIN_STATE keeps the toggles in memory and writes no
+// files; the loader still honors them for the rest of the session.
+TEST_CASE("plugin state can stay in memory") {
+  const std::string dir = otter::test::fresh_temp_dir("otter_plugin_memory");
+  std::filesystem::create_directories(dir);
+  const otter::test::Scoped_env_var no_state("OTTER_NO_PLUGIN_STATE", "1");
+
+  otter::script::Plugin_record record;
+  record.id = "user-plugin:memory";
+  record.name = "memory";
+  record.root = otter::script::Plugin_root::user_plugin;
+
+  otter::script::Plugin_registry registry;
+  registry.set_state_dir(dir);
+  registry.upsert(record);
+  REQUIRE(registry.set_enabled("user-plugin:memory", false));
+  CHECK(registry.is_disabled("user-plugin:memory"));
+  CHECK_FALSE(
+      std::filesystem::exists(std::filesystem::path(dir) / "plugins.json"));
+  CHECK_FALSE(registry.load_state()); // in-memory set is left untouched
+  CHECK(registry.is_disabled("user-plugin:memory"));
+}
+
+// WP5: the loader's disable -> rescan path goes through plugins.json, so a
+// disabled plugin stays disabled without the in-memory set carrying it.
+TEST_CASE("the loader re-reads plugins.json on every scan") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/persisted.lua", std::ios::binary);
+    out << "otter.config.set('persisted_ran', true)\n";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("persisted"));
+  run_lua(app, "assert(otter.plugins.disable('user-plugin:persisted'))");
+  const std::string state_file =
+      (std::filesystem::path(fx.dir) / "plugins.json").string();
+  REQUIRE(std::filesystem::exists(state_file));
+  {
+    std::ifstream in(state_file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.find("user-plugin:persisted") != std::string::npos);
+  }
+
+  app.script()->loader()->load_all("");
+  CHECK_FALSE(app.script()->loader()->is_loaded("persisted"));
+  const auto *row =
+      app.script()->plugins().find("user-plugin:persisted");
+  REQUIRE(row != nullptr);
+  CHECK_FALSE(row->enabled);
+
+  run_lua(app, "assert(otter.plugins.enable('user-plugin:persisted'))");
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->loader()->is_loaded("persisted"));
+}
+
+// WP5: the workspace root's .otter/plugins is probed only when trusted.
+// Untrusted entries are catalog candidates; OTTER_TRUST_WORKSPACE grants
+// session-only trust; trust_workspace() writes the per-root file.
+TEST_CASE("workspace plugins require an explicit trust decision") {
+  Config_loader_fixture fx;
+  const otter::test::Scoped_env_var workspace_on(
+      "OTTER_NO_WORKSPACE_PLUGINS", nullptr);
+  const otter::test::Scoped_env_var no_trust("OTTER_TRUST_WORKSPACE", nullptr);
+
+  const std::string workspace =
+      otter::test::fresh_temp_dir("otter_workspace_plugins");
+  const std::filesystem::path ws_plugins =
+      std::filesystem::path(workspace) / ".otter" / "plugins";
+  std::filesystem::create_directories(ws_plugins);
+  {
+    std::ofstream out(ws_plugins / "ws_plug.lua", std::ios::binary);
+    out << "-- @permissions: ui_control\n"
+           "otter.config.set('ws_plug_loaded', true)\n";
+  }
+  const std::string canonical_workspace = otter::platform::path_to_utf8(
+      otter::platform::canon_or_same(
+          otter::platform::path_from_utf8(workspace)));
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.set_workspace(workspace));
+  CHECK(app.script()->loader()->workspace_root() ==
+        app.workspace_root_string());
+
+  // Untrusted: discovered, never probed.
+  app.script()->loader()->load_all("");
+  CHECK_FALSE(app.script()->loader()->is_loaded("ws_plug"));
+  CHECK_FALSE(app.script()->config().has("ws_plug_loaded"));
+  const auto *candidate =
+      app.script()->plugins().find("workspace-plugin:ws_plug");
+  REQUIRE(candidate != nullptr);
+  CHECK(candidate->error.find("not trusted") != std::string::npos);
+  CHECK(candidate->workspace_root == canonical_workspace);
+  CHECK_FALSE(candidate->loaded);
+
+  // Session trust: OTTER_TRUST_WORKSPACE=1, no file written.
+  {
+    const otter::test::Scoped_env_var trust("OTTER_TRUST_WORKSPACE", "1");
+    app.script()->loader()->load_all("");
+    REQUIRE(app.script()->loader()->is_loaded("ws_plug"));
+    CHECK(app.script()->config().has("ws_plug_loaded"));
+    const auto *row =
+        app.script()->plugins().find("workspace-plugin:ws_plug");
+    REQUIRE(row != nullptr);
+    CHECK(row->permissions_source == "directive");
+    CHECK(row->permissions.has(
+        otter::script::Permission::ui_control));
+    CHECK_FALSE(row->permissions.has(
+        otter::script::Permission::document_write));
+    CHECK(row->workspace_root == canonical_workspace);
+    // Workspace roots are never implicitly trusted for capabilities.
+    CHECK(app.script()->plugins().permits(
+        "workspace-plugin:ws_plug", otter::script::Permission::ui_control));
+    CHECK_FALSE(app.script()->plugins().permits(
+        "workspace-plugin:ws_plug",
+        otter::script::Permission::clipboard_write));
+  }
+
+  // Back to untrusted, then record the decision in the trust file.
+  app.script()->loader()->load_all("");
+  CHECK_FALSE(app.script()->loader()->is_loaded("ws_plug"));
+  CHECK(app.script()->plugins().trust_workspace(workspace));
+  const std::string trust_file = otter::history::hashed_key_path(
+      otter::platform::path_from_utf8(fx.dir), "workspaces",
+      canonical_workspace, ".trust.json");
+  CHECK(std::filesystem::exists(trust_file));
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->loader()->is_loaded("ws_plug"));
+
+  // The discovery escape suppresses the workspace pass entirely.
+  {
+    const otter::test::Scoped_env_var off("OTTER_NO_WORKSPACE_PLUGINS", "1");
+    app.script()->loader()->load_all("");
+    CHECK_FALSE(app.script()->loader()->is_loaded("ws_plug"));
+    CHECK(app.script()->plugins().find("workspace-plugin:ws_plug") ==
+          nullptr);
+  }
+}
+
+// WP5: precedence is builtin < user < workspace. A workspace copy wins over
+// the user's; disabling the workspace copy lets the user copy load again.
+TEST_CASE("workspace plugins override the user copy unless disabled") {
+  Config_loader_fixture fx;
+  const otter::test::Scoped_env_var workspace_on(
+      "OTTER_NO_WORKSPACE_PLUGINS", nullptr);
+  const otter::test::Scoped_env_var trust("OTTER_TRUST_WORKSPACE", "1");
+
+  const std::string workspace =
+      otter::test::fresh_temp_dir("otter_workspace_precedence");
+  const std::filesystem::path ws_plugins =
+      std::filesystem::path(workspace) / ".otter" / "plugins";
+  std::filesystem::create_directories(ws_plugins);
+  {
+    std::ofstream out(ws_plugins / "both.lua", std::ios::binary);
+    out << "otter.config.set('both_workspace', true)\n";
+  }
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/both.lua", std::ios::binary);
+    out << "otter.config.set('both_user', true)\n";
+  }
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.set_workspace(workspace));
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("both"));
+  CHECK(app.script()->config().has("both_workspace"));
+  CHECK_FALSE(app.script()->config().has("both_user"));
+
+  const auto *user_row = app.script()->plugins().find("user-plugin:both");
+  REQUIRE(user_row != nullptr);
+  CHECK(user_row->overridden);
+  const auto *workspace_row =
+      app.script()->plugins().find("workspace-plugin:both");
+  REQUIRE(workspace_row != nullptr);
+  CHECK(workspace_row->loaded);
+  CHECK_FALSE(workspace_row->overridden);
+  // Name lookup resolves the active (workspace) copy, not the shadowed one.
+  run_lua(app,
+          "local row = otter.plugin.info('both')\n"
+          "assert(row ~= nil and row.root == 'workspace')");
+
+  // Disable the workspace copy: it no longer shadows the user copy.
+  REQUIRE(app.script()->plugins().set_enabled("workspace-plugin:both",
+                                              false));
+  run_lua(app, "otter.config.clear()");
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("both"));
+  CHECK(app.script()->config().has("both_user"));
+  CHECK_FALSE(app.script()->config().has("both_workspace"));
+}
+
+// WP5: manifest dependencies and a define's requires share one chain (the
+// union loads both); a workspace record from another root is marked stale
+// when the workspace switches without a reload.
+TEST_CASE("dependencies fold into requires and stale roots are marked") {
+  Config_loader_fixture fx;
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins + "/dir_consumer");
+  {
+    std::ofstream out(plugins + "/dir_consumer/manifest.json",
+                      std::ios::binary);
+    out << R"json({"name":"dir_consumer","dependencies":["dep_base"]})json";
+  }
+  {
+    std::ofstream out(plugins + "/dir_consumer/init.lua", std::ios::binary);
+    out << "otter.plugin.define{ requires = {\"dep_extra\"} }\n"
+           "otter.config.set('dir_consumer_ran', true)\n";
+  }
+  {
+    std::ofstream out(plugins + "/dep_base.lua", std::ios::binary);
+    out << "otter.config.set('dep_base_ran', true)\n";
+  }
+  {
+    std::ofstream out(plugins + "/dep_extra.lua", std::ios::binary);
+    out << "otter.config.set('dep_extra_ran', true)\n";
+  }
+
+  App app;
+  otter::test::hide_files_panel(app);
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("dir_consumer"));
+  CHECK(app.script()->config().has("dir_consumer_ran"));
+  CHECK(app.script()->config().has("dep_base_ran"));
+  CHECK(app.script()->config().has("dep_extra_ran"));
+
+  // Staleness is derived against the current root, not latched.
+  otter::script::Plugin_registry registry;
+  otter::script::Plugin_record record;
+  record.id = "workspace-plugin:old_root_plug";
+  record.name = "old_root_plug";
+  record.root = otter::script::Plugin_root::workspace_plugin;
+  record.workspace_root = "/workspace/one";
+  registry.upsert(record);
+  registry.mark_workspace_stale("/workspace/two");
+  CHECK(registry.find("workspace-plugin:old_root_plug")->stale);
+  registry.mark_workspace_stale("/workspace/one");
+  CHECK_FALSE(registry.find("workspace-plugin:old_root_plug")->stale);
+}
+
+// WP6 (phase 20): otter.plugin is the management surface. list/info read
+// the catalog; set_enabled persists and reload is deferred to the next
+// tick; both mutators are denied to user/workspace plugin callers.
+TEST_CASE("otter.plugin lists, finds, toggles, and reloads") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/manage.lua", std::ios::binary);
+    out << R"lua(
+otter.config.set("manage_ran", true)
+assert(otter._internal.current_plugin() == "user-plugin:manage",
+       otter._internal.current_plugin())
+-- A plugin cannot manage itself: both mutators answer false.
+assert(otter.plugin.set_enabled("user-plugin:manage", false) == false)
+assert(otter.plugin.reload() == false)
+assert(otter.plugins.enable("user-plugin:manage") == false)
+assert(otter.plugins.disable("user-plugin:manage") == false)
+otter.command.register("manage_cmd", {
+  handler = function() otter.config.set("manage_cmd_ran", true) end,
+})
+)lua";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("manage"));
+
+  run_lua(app, R"lua(
+local found = false
+for _, row in ipairs(otter.plugin.list()) do
+  if row.id == "user-plugin:manage" then
+    found = true
+    assert(row.name == "manage")
+    assert(row.root == "user")
+    assert(row.enabled == true)
+    assert(row.loaded == true)
+    assert(row.trusted == false)
+  end
+end
+assert(found)
+local row = otter.plugin.info("user-plugin:manage")
+assert(row ~= nil and row.name == "manage")
+local by_name = otter.plugin.info("manage")
+assert(by_name ~= nil and by_name.id == "user-plugin:manage")
+assert(otter.plugin.info("no_such_plugin") == nil)
+)lua");
+
+  // Host callers toggle; the decision persists through plugins.json.
+  run_lua(app, "assert(otter.plugin.set_enabled('user-plugin:manage', false))");
+  CHECK(std::filesystem::exists(std::filesystem::path(fx.dir) /
+                                "plugins.json"));
+  app.script()->loader()->load_all("");
+  CHECK_FALSE(app.script()->loader()->is_loaded("manage"));
+  CHECK_FALSE(app.script()->plugins()
+                  .find("user-plugin:manage")
+                  ->enabled);
+
+  // Re-enable, then ask for a reload: it is deferred, not run inside Lua.
+  run_lua(app, "assert(otter.plugin.set_enabled('user-plugin:manage', true))");
+  run_lua(app, "otter.config.clear()");
+  CHECK_FALSE(app.script()->config().has("manage_ran"));
+  run_lua(app, "assert(otter.plugin.reload())");
+  app.script()->tick();
+  CHECK(app.script()->loader()->is_loaded("manage"));
+  CHECK(app.script()->config().has("manage_ran"));
+  run_lua(app, "assert(otter.command.execute('manage_cmd') == true)");
+  CHECK(app.script()->config().has("manage_cmd_ran"));
+}
+
+// WP6: the Lua management surface exposes the workspace trust decision.
+// trust_workspace() records the root and requests a reload when it is the
+// active workspace; workspace_trusted() is readable from a plugin.
+TEST_CASE("plugin Lua API trusts a workspace and reloads") {
+  Config_loader_fixture fx;
+  const otter::test::Scoped_env_var workspace_on(
+      "OTTER_NO_WORKSPACE_PLUGINS", nullptr);
+  const otter::test::Scoped_env_var no_trust("OTTER_TRUST_WORKSPACE", nullptr);
+
+  const std::string workspace =
+      otter::test::fresh_temp_dir("otter_workspace_trust_api");
+  const std::filesystem::path ws_plugins =
+      std::filesystem::path(workspace) / ".otter" / "plugins";
+  std::filesystem::create_directories(ws_plugins);
+  {
+    std::ofstream out(ws_plugins / "ws_trust_api.lua", std::ios::binary);
+    out << "otter.config.set('ws_trust_api_ran', true)\n"
+           "assert(otter.plugin.trust_workspace() == false)\n"
+           "assert(otter.plugin.workspace_trusted() == true)\n";
+  }
+
+  App app;
+  otter::test::hide_files_panel(app);
+  // load_all configures the registry's state dir before the workspace
+  // switch; the trust file is written there.
+  app.script()->loader()->load_all("");
+  REQUIRE(app.set_workspace(workspace));
+
+  run_lua(app, "assert(otter.plugin.workspace_trusted() == false)");
+  run_lua(app, "assert(otter.plugin.trust_workspace())");
+  run_lua(app, "assert(otter.plugin.workspace_trusted() == true)");
+
+  // The trust decision requests a reload; the tick applies it and the
+  // workspace plugin loads (its own trust assertion runs then).
+  app.script()->tick();
+  REQUIRE(app.script()->loader()->is_loaded("ws_trust_api"));
+  CHECK(app.script()->config().has("ws_trust_api_ran"));
+}
+
+// WP7/review: the plugin_reload command is deferred even when invoked
+// through otter.command.execute inside Lua — the state is never closed
+// under a live Lua frame.
+TEST_CASE("plugin_reload command is deferred from Lua") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/reload_probe.lua", std::ios::binary);
+    out << "otter.config.set('reload_probe_ran', true)\n";
+  }
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("reload_probe"));
+  run_lua(app,
+          "assert(otter.command.execute('plugin_reload') == true)");
+  // The request is queued, not executed inside this Lua frame.
+  CHECK(app.script()->reload_pending());
+  app.script()->tick();
+  CHECK(app.script()->loader()->is_loaded("reload_probe"));
+  CHECK(app.script()->config().has("reload_probe_ran"));
+}
+
+// Review: a broken higher-priority copy must not shadow the working lower
+// copy; a manifest declaration outranks a typo'd directive; an oversized
+// manifest is rejected before it is read; a failed eager plugin leaves no
+// ghost pending entry.
+TEST_CASE("broken higher copy falls back and manifests outrank directives") {
+  Config_loader_fixture fx;
+  const otter::test::Scoped_env_var workspace_on(
+      "OTTER_NO_WORKSPACE_PLUGINS", nullptr);
+  const otter::test::Scoped_env_var trust("OTTER_TRUST_WORKSPACE", "1");
+  const std::string workspace =
+      otter::test::fresh_temp_dir("otter_fallback_lower");
+  const std::filesystem::path ws_plugins =
+      std::filesystem::path(workspace) / ".otter" / "plugins";
+  std::filesystem::create_directories(ws_plugins);
+  {
+    std::ofstream out(ws_plugins / "fallback.lua", std::ios::binary);
+    out << "this is not valid lua\n";
+  }
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/fallback.lua", std::ios::binary);
+    out << "otter.config.set('fallback_user_ran', true)\n";
+  }
+  std::filesystem::create_directories(plugins + "/manifest_auth");
+  {
+    std::ofstream out(plugins + "/manifest_auth/manifest.json",
+                      std::ios::binary);
+    out << R"json({"name":"manifest_auth","permissions":[]})json";
+  }
+  {
+    std::ofstream out(plugins + "/manifest_auth/init.lua", std::ios::binary);
+    out << "-- @permissions: typo_not_real\n"
+           "otter.config.set('manifest_auth_ran', true)\n";
+  }
+  std::filesystem::create_directories(plugins + "/oversized");
+  {
+    std::ofstream out(plugins + "/oversized/manifest.json", std::ios::binary);
+    out << std::string((2u << 20), ' ');
+  }
+  {
+    std::ofstream out(plugins + "/oversized/init.lua", std::ios::binary);
+    out << "otter.config.set('oversized_ran', true)\n";
+  }
+  {
+    std::ofstream out(plugins + "/broken_eager.lua", std::ios::binary);
+    out << "error('intentional eager failure')\n";
+  }
+
+  App app;
+  otter::test::hide_files_panel(app);
+  REQUIRE(app.set_workspace(workspace));
+  app.script()->loader()->load_all("");
+
+  // The user copy loaded; the broken workspace copy did not shadow it.
+  REQUIRE(app.script()->loader()->is_loaded("fallback"));
+  CHECK(app.script()->config().has("fallback_user_ran"));
+  const auto *user_row = app.script()->plugins().find("user-plugin:fallback");
+  REQUIRE(user_row != nullptr);
+  CHECK_FALSE(user_row->overridden);
+  const auto *ws_row =
+      app.script()->plugins().find("workspace-plugin:fallback");
+  REQUIRE(ws_row != nullptr);
+  CHECK_FALSE(ws_row->loaded);
+  CHECK_FALSE(ws_row->error.empty());
+
+  // Manifest permissions outrank the directive, even when the directive has
+  // an unknown name.
+  REQUIRE(app.script()->loader()->is_loaded("manifest_auth"));
+  CHECK(app.script()->config().has("manifest_auth_ran"));
+  const auto *auth = app.script()->plugins().find("user-plugin:manifest_auth");
+  REQUIRE(auth != nullptr);
+  CHECK(auth->permissions_source == "manifest");
+  CHECK(auth->permissions.empty());
+
+  // Oversized manifest: skipped without reading its content.
+  CHECK_FALSE(app.script()->loader()->is_loaded("oversized"));
+  CHECK_FALSE(app.script()->config().has("oversized_ran"));
+  const auto *big = app.script()->plugins().find("user-plugin:oversized");
+  REQUIRE(big != nullptr);
+  CHECK(big->error.find("1 MiB") != std::string::npos);
+
+  // A failed eager plugin is terminal and leaves no ghost pending row.
+  CHECK_FALSE(app.script()->loader()->is_loaded("broken_eager"));
+  run_lua(app, "assert(otter.plugin.load('broken_eager') == false)");
+  CHECK(app.script()->loader()->pending_count() == 0);
+}
+
+// Review: a failed trust-file write must not leave a session-wide trust
+// the caller was told failed; a hand-edited builtin id in plugins.json is
+// ignored.
+TEST_CASE("failed trust writes do not stick and builtin ids are not toggles") {
+  const std::string dir =
+      otter::test::fresh_temp_dir("otter_trust_write_block");
+  std::filesystem::create_directories(dir);
+  const std::string blocker =
+      (std::filesystem::path(dir) / "blocker").string();
+  {
+    std::ofstream out(blocker, std::ios::binary);
+    out << "not a directory\n";
+  }
+  otter::script::Plugin_registry registry;
+  registry.set_state_dir(blocker);
+  CHECK_FALSE(registry.trust_workspace("/tmp/otter-untrusted-root"));
+  CHECK_FALSE(registry.workspace_trusted("/tmp/otter-untrusted-root"));
+
+  otter::script::Plugin_record builtin;
+  builtin.id = "builtin-plugin:shipped";
+  builtin.name = "shipped";
+  builtin.root = otter::script::Plugin_root::builtin_plugin;
+  otter::script::Plugin_registry state;
+  state.set_state_dir(dir);
+  {
+    const std::string file =
+        (std::filesystem::path(dir) / "plugins.json").string();
+    std::ofstream out(file, std::ios::binary);
+    out << "{\"version\":1,\"disabled\":[\"builtin-plugin:shipped\"]}";
+  }
+  CHECK(state.load_state());
+  state.upsert(builtin);
+  REQUIRE(state.find("builtin-plugin:shipped") != nullptr);
+  CHECK(state.find("builtin-plugin:shipped")->enabled);
+}
+
+// Phase 20 boundary (WP4): a zero-permission user plugin (no manifest, no
+// directive) is refused by every newly gated surface with the structured
+// permission_denied error naming the missing capability. Each call runs
+// under pcall so the plugin body itself completes and the denials are
+// recorded for the C++ side to assert.
+TEST_CASE("zero-permission user plugin is denied the gated surfaces") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/deny_probe.lua", std::ios::binary);
+    out << R"lua(
+local function probe(name, fn, ...)
+  local ok, err = pcall(fn, ...)
+  otter.config.set(name .. "_denied", not ok)
+  otter.config.set(name .. "_error", tostring(err))
+end
+probe("keymap_bind", otter.keymap.bind, "ctrl-q", "quit")
+probe("state_define", otter.state.define, "deny_probe_state", {})
+probe("mode_define", otter.mode.define, "deny_probe_mode", { keys = {} })
+probe("lsp_register_server", otter.lsp.register_server,
+      "deny_probe_lsp", { command = "true" })
+probe("editor_set_caret", otter.editor.set_caret, "bar")
+probe("editor_configure", otter.editor.configure,
+      { padding = { top = 1 } })
+probe("message_configure", otter.message.configure,
+      { popup_position = "bottom-right" })
+probe("git_repo_root", otter.git.repo_root)
+probe("git_edit_lock", otter.git.edit_lock, true)
+)lua";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("deny_probe"));
+  const auto check_denied = [&](const std::string &key,
+                                const std::string &permission) {
+    CAPTURE(key);
+    CAPTURE(permission);
+    REQUIRE(app.script()->config().has(key + "_denied"));
+    CHECK(app.script()->config().get(key + "_denied").as<bool>());
+    const std::string error =
+        app.script()->config().get(key + "_error").as<std::string>();
+    CHECK(error.find("permission denied") != std::string::npos);
+    CHECK(error.find(permission) != std::string::npos);
+  };
+  check_denied("keymap_bind", "ui_control");
+  check_denied("state_define", "ui_control");
+  check_denied("mode_define", "ui_control");
+  check_denied("lsp_register_server", "process_spawn");
+  check_denied("editor_set_caret", "editor_control");
+  check_denied("editor_configure", "editor_control");
+  check_denied("message_configure", "ui_control");
+  check_denied("git_repo_root", "git_read");
+  check_denied("git_edit_lock", "git_write");
+}
+
+// Phase 20 boundary (WP4): the same surface calls pass when the plugin's
+// leading directive declares the capabilities. Calls are pcall-guarded and
+// asserted as pcall ok (not return truthiness): git.repo_root and
+// git.edit_lock answer ""/false-ish values without a repository, and the
+// test App runs with OTTER_NO_GIT. edit_lock is released right away so no
+// buffer stays read-only.
+TEST_CASE("plugin declaring the five permissions passes the gated surfaces") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/allow_probe.lua", std::ios::binary);
+    out << R"lua(
+-- @permissions: ui_control, editor_control, process_spawn, git_read, git_write
+local function probe(name, fn, ...)
+  local ok, err = pcall(fn, ...)
+  otter.config.set(name .. "_ok", ok)
+  otter.config.set(name .. "_error", tostring(err))
+end
+probe("keymap_bind", otter.keymap.bind, "ctrl-q", "quit")
+probe("state_define", otter.state.define, "allow_probe_state", {})
+probe("mode_define", otter.mode.define, "allow_probe_mode", { keys = {} })
+probe("lsp_register_server", otter.lsp.register_server,
+      "allow_probe_lsp", { command = "true" })
+probe("editor_set_caret", otter.editor.set_caret, "bar")
+probe("editor_configure", otter.editor.configure,
+      { padding = { top = 1 } })
+probe("message_configure", otter.message.configure,
+      { popup_position = "bottom-right" })
+probe("git_repo_root", otter.git.repo_root)
+probe("git_edit_lock", otter.git.edit_lock, true)
+probe("git_edit_lock_off", otter.git.edit_lock, false)
+)lua";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("allow_probe"));
+  const auto *record = app.script()->plugins().find("user-plugin:allow_probe");
+  REQUIRE(record != nullptr);
+  CHECK(record->permissions_source == "directive");
+  CHECK(record->permissions.has(otter::script::Permission::ui_control));
+  CHECK(record->permissions.has(otter::script::Permission::editor_control));
+  CHECK(record->permissions.has(otter::script::Permission::process_spawn));
+  CHECK(record->permissions.has(otter::script::Permission::git_read));
+  CHECK(record->permissions.has(otter::script::Permission::git_write));
+
+  const auto check_ok = [&](const std::string &key) {
+    CAPTURE(key);
+    REQUIRE(app.script()->config().has(key + "_ok"));
+    const std::string error =
+        app.script()->config().get(key + "_error").as<std::string>();
+    CHECK_MESSAGE(app.script()->config().get(key + "_ok").as<bool>(), error);
+  };
+  check_ok("keymap_bind");
+  check_ok("state_define");
+  check_ok("mode_define");
+  check_ok("lsp_register_server");
+  check_ok("editor_set_caret");
+  check_ok("editor_configure");
+  check_ok("message_configure");
+  check_ok("git_repo_root");
+  check_ok("git_edit_lock");
+  check_ok("git_edit_lock_off");
+}
+
+// Phase 20 boundary (WP4): otter.git.run_async classifies argv before the
+// permission check — a read-only argv needs git_read, anything else needs
+// git_write. With OTTER_NO_GIT the kernel is absent, so the read call may
+// return job id 0; the contract is pcall ok (no permission denied) versus
+// the structured git_write denial for the write argv.
+TEST_CASE("otter.git.run_async classifies argv as read vs write") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/git_argv_probe.lua", std::ios::binary);
+    out << R"lua(
+-- @permissions: git_read
+local read_ok, read_result =
+    pcall(otter.git.run_async, { "status" }, function() end)
+otter.config.set("run_async_read_ok", read_ok)
+otter.config.set("run_async_read_error", tostring(read_result))
+local write_ok, write_error =
+    pcall(otter.git.run_async, { "commit", "-m", "x" }, function() end)
+otter.config.set("run_async_write_ok", write_ok)
+otter.config.set("run_async_write_error", tostring(write_error))
+)lua";
+  }
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("git_argv_probe"));
+  const auto *record =
+      app.script()->plugins().find("user-plugin:git_argv_probe");
+  REQUIRE(record != nullptr);
+  CHECK(record->permissions_source == "directive");
+  CHECK(record->permissions.has(otter::script::Permission::git_read));
+  CHECK_FALSE(record->permissions.has(otter::script::Permission::git_write));
+
+  REQUIRE(app.script()->config().has("run_async_read_ok"));
+  CHECK(app.script()->config().get("run_async_read_ok").as<bool>());
+  REQUIRE(app.script()->config().has("run_async_write_ok"));
+  CHECK_FALSE(app.script()->config().get("run_async_write_ok").as<bool>());
+  const std::string error =
+      app.script()->config().get("run_async_write_error").as<std::string>();
+  CHECK(error.find("permission denied") != std::string::npos);
+  CHECK(error.find("git_write") != std::string::npos);
+}
+
+// The shipped examples/plugins/wordcount manifest (ui_control) is the
+// end-to-end permission-boundary probe: it loads into the catalog under
+// user-plugin:wordcount with manifest permissions, registers its command,
+// and the command runs (posting its warning when no document is focused)
+// rather than failing the message.post permission check.
+TEST_CASE(
+    "the shipped wordcount example loads and runs under its manifest "
+    "permissions") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::filesystem::path source = otter::platform::executable_dir() /
+                                       "examples" / "plugins" / "wordcount";
+  REQUIRE(std::filesystem::exists(source / "manifest.json"));
+  REQUIRE(std::filesystem::exists(source / "init.lua"));
+  const std::filesystem::path dest =
+      std::filesystem::path(fx.dir) / "plugins" / "wordcount";
+  std::filesystem::create_directories(dest);
+  std::filesystem::copy_file(source / "manifest.json",
+                             dest / "manifest.json");
+  std::filesystem::copy_file(source / "init.lua", dest / "init.lua");
+
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("wordcount"));
+  const auto *record = app.script()->plugins().find("user-plugin:wordcount");
+  REQUIRE(record != nullptr);
+  CHECK(record->permissions_source == "manifest");
+  CHECK(record->permissions.has(otter::script::Permission::ui_control));
+  const otter::command::Command *command =
+      app.commands().find_by_name("wordcount");
+  REQUIRE(command != nullptr);
+
+  run_lua(app, "assert(otter.command.execute('wordcount') == true)");
+}
+
+// WP6 follow-up: otter.plugin.install copies a directory or single-file
+// plugin into <config_dir>/plugins and requests a reload; remove deletes
+// only user plugins and rejects path-like ids.
+TEST_CASE("otter.plugin installs and removes user plugins") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  app.script()->loader()->load_all("");
+
+  const std::string src_root =
+      otter::test::fresh_temp_dir("otter_plugin_install_src");
+  const std::filesystem::path dir_plugin =
+      std::filesystem::path(src_root) / "installed_probe";
+  std::filesystem::create_directories(dir_plugin);
+  {
+    std::ofstream out(dir_plugin / "init.lua", std::ios::binary);
+    out << "otter.config.set('installed_probe_ran', true)\n";
+  }
+  const std::filesystem::path file_plugin =
+      std::filesystem::path(src_root) / "single_installed.lua";
+  {
+    std::ofstream out(file_plugin, std::ios::binary);
+    out << "otter.config.set('single_installed_ran', true)\n";
+  }
+
+  const auto call = [&](const std::string &code) {
+    const sol::protected_function_result result =
+        app.script()->lua_state()->sol().safe_script(code);
+    REQUIRE_MESSAGE(result.valid(), code);
+  };
+  call("assert(otter.plugin.install([==[" + dir_plugin.string() + "]==]))");
+  app.script()->tick();
+  CHECK(app.script()->loader()->is_loaded("installed_probe"));
+  CHECK(app.script()->config().has("installed_probe_ran"));
+
+  // An existing install refuses without overwrite.
+  call("assert(otter.plugin.install([==[" + dir_plugin.string() +
+       "]==], false) == false)");
+
+  call("assert(otter.plugin.install([==[" + file_plugin.string() + "]==]))");
+  app.script()->tick();
+  CHECK(app.script()->loader()->is_loaded("single_installed"));
+  CHECK(app.script()->config().has("single_installed_ran"));
+
+  // Reinstall in place (source == destination) with overwrite: the staged
+  // swap must keep the plugin intact.
+  call("assert(otter.plugin.install([==[" +
+       (std::filesystem::path(fx.dir) / "plugins" /
+        "installed_probe").string() + "]==], true))");
+  app.script()->tick();
+  CHECK(app.script()->loader()->is_loaded("installed_probe"));
+
+  // Remove drops the installed copy and reloads it away.
+  call("assert(otter.plugin.remove('user-plugin:installed_probe'))");
+  app.script()->tick();
+  CHECK_FALSE(app.script()->loader()->is_loaded("installed_probe"));
+  const std::filesystem::path installed_dir =
+      std::filesystem::path(fx.dir) / "plugins" / "installed_probe";
+  const std::filesystem::path installed_file =
+      std::filesystem::path(fx.dir) / "plugins" / "single_installed.lua";
+  CHECK_FALSE(std::filesystem::exists(installed_dir));
+  CHECK(std::filesystem::exists(installed_file));
+  call("assert(otter.plugin.remove('user-plugin:installed_probe') == false)");
+  call("assert(otter.plugin.remove('user-plugin:../escape') == false)");
+  call("assert(otter.plugin.remove('builtin-plugin:x') == false)");
+  call("assert(otter.plugin.remove('user-plugin:single_installed'))");
+  app.script()->tick();
+  CHECK_FALSE(std::filesystem::exists(installed_file));
+  CHECK_FALSE(app.script()->loader()->is_loaded("single_installed"));
+}
+
+// Review follow-up: panel.unbind and git.would_overwrite are documented
+// privileged surfaces and must fail closed for a zero-permission plugin.
+TEST_CASE("panel.unbind and git.would_overwrite require permissions") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/surface_probe.lua", std::ios::binary);
+    out << R"lua(
+local unbind_ok, unbind_err =
+    pcall(otter.panel.unbind, "editor", "ctrl-x")
+otter.config.set("unbind_ok", unbind_ok)
+otter.config.set("unbind_err", tostring(unbind_err))
+local probe_ok, probe_err =
+    pcall(otter.git.would_overwrite, "HEAD", "checkout", function() end)
+otter.config.set("would_ok", probe_ok)
+otter.config.set("would_err", tostring(probe_err))
+)lua";
+  }
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("surface_probe"));
+  CHECK_FALSE(app.script()->config().get("unbind_ok").as<bool>());
+  CHECK_FALSE(app.script()->config().get("would_ok").as<bool>());
+  const std::string unbind_error =
+      app.script()->config().get("unbind_err").as<std::string>();
+  CHECK(unbind_error.find("permission denied") != std::string::npos);
+  CHECK(unbind_error.find("ui_control") != std::string::npos);
+  const std::string would_error =
+      app.script()->config().get("would_err").as<std::string>();
+  CHECK(would_error.find("permission denied") != std::string::npos);
+  CHECK(would_error.find("git_read") != std::string::npos);
+}
+
+// A manifest dependency that is neither discovered nor loaded rejects the
+// dependent whole: no side effects, no failed retry accepted, no pending row.
+TEST_CASE("a missing manifest dependency keeps the dependent unloaded") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  const std::string dir = plugins + "/needs_missing";
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream out(dir + "/manifest.json", std::ios::binary);
+    out << R"json({"name":"needs_missing","dependencies":["ghost_dep"]})json";
+  }
+  {
+    std::ofstream out(dir + "/init.lua", std::ios::binary);
+    out << "otter.config.set('needs_missing_ran', true)\n";
+  }
+
+  app.script()->loader()->load_all("");
+  const auto *record =
+      app.script()->plugins().find("user-plugin:needs_missing");
+  REQUIRE(record != nullptr);
+  CHECK_FALSE(record->loaded);
+  CHECK_FALSE(app.script()->config().has("needs_missing_ran"));
+  run_lua(app, "assert(otter.plugin.load('needs_missing') == false)");
+  CHECK(app.script()->loader()->pending_count() == 0);
+}
+
+// A dependency loop is rejected as a chain: neither init.lua runs, both
+// catalog rows exist unloaded, and the rejection is terminal (no pending).
+TEST_CASE("manifest dependency cycles are rejected") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  const auto make = [&](const char *name, const char *dependency,
+                        const char *marker) {
+    const std::string dir = plugins + "/" + name;
+    std::filesystem::create_directories(dir);
+    {
+      std::ofstream out(dir + "/manifest.json", std::ios::binary);
+      out << "{\"name\":\"" << name << "\",\"dependencies\":[\""
+          << dependency << "\"]}";
+    }
+    {
+      std::ofstream out(dir + "/init.lua", std::ios::binary);
+      out << "otter.config.set('" << marker << "', true)\n";
+    }
+  };
+  make("cycle_a", "cycle_b", "cycle_a_ran");
+  make("cycle_b", "cycle_a", "cycle_b_ran");
+
+  app.script()->loader()->load_all("");
+  CHECK_FALSE(app.script()->config().has("cycle_a_ran"));
+  CHECK_FALSE(app.script()->config().has("cycle_b_ran"));
+  const auto *a = app.script()->plugins().find("user-plugin:cycle_a");
+  REQUIRE(a != nullptr);
+  CHECK_FALSE(a->loaded);
+  const auto *b = app.script()->plugins().find("user-plugin:cycle_b");
+  REQUIRE(b != nullptr);
+  CHECK_FALSE(b->loaded);
+  CHECK(app.script()->loader()->pending_count() == 0);
+}
+
+// Malformed manifest v2 boundary fields reject only their own plugin; a
+// valid sibling with an explicit empty dependency list still loads.
+TEST_CASE("manifest v2 rejects malformed version and dependency fields") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  const auto make = [&](const char *name, const char *manifest) {
+    const std::string dir = plugins + "/" + name;
+    std::filesystem::create_directories(dir);
+    {
+      std::ofstream out(dir + "/manifest.json", std::ios::binary);
+      out << manifest;
+    }
+    {
+      std::ofstream out(dir + "/init.lua", std::ios::binary);
+      out << "otter.config.set('" << name << "_ran', true)\n";
+    }
+  };
+  make("bad_version",
+       R"json({"name":"bad_version","min_otter_version":"1.2"})json");
+  make("bad_dep_type",
+       R"json({"name":"bad_dep_type","dependencies":"not-an-array"})json");
+  make("bad_dep_item",
+       R"json({"name":"bad_dep_item","dependencies":["ok",7]})json");
+  make("good_control", R"json({"name":"good_control",
+      "min_otter_version":"0.1.0","dependencies":[]})json");
+
+  app.script()->loader()->load_all("");
+  CHECK_FALSE(app.script()->loader()->is_loaded("bad_version"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("bad_dep_type"));
+  CHECK_FALSE(app.script()->loader()->is_loaded("bad_dep_item"));
+  CHECK_FALSE(app.script()->config().has("bad_version_ran"));
+  CHECK_FALSE(app.script()->config().has("bad_dep_type_ran"));
+  CHECK_FALSE(app.script()->config().has("bad_dep_item_ran"));
+
+  const auto *bad_version =
+      app.script()->plugins().find("user-plugin:bad_version");
+  REQUIRE(bad_version != nullptr);
+  CHECK_FALSE(bad_version->loaded);
+  CHECK_FALSE(bad_version->error.empty());
+  const auto *bad_dep_type =
+      app.script()->plugins().find("user-plugin:bad_dep_type");
+  REQUIRE(bad_dep_type != nullptr);
+  CHECK_FALSE(bad_dep_type->loaded);
+  CHECK_FALSE(bad_dep_type->error.empty());
+  const auto *bad_dep_item =
+      app.script()->plugins().find("user-plugin:bad_dep_item");
+  REQUIRE(bad_dep_item != nullptr);
+  CHECK_FALSE(bad_dep_item->loaded);
+  CHECK_FALSE(bad_dep_item->error.empty());
+
+  REQUIRE(app.script()->loader()->is_loaded("good_control"));
+  CHECK(app.script()->config().has("good_control_ran"));
+  const auto *good =
+      app.script()->plugins().find("user-plugin:good_control");
+  REQUIRE(good != nullptr);
+  CHECK(good->loaded);
+  CHECK(good->error.empty());
+}
+
+// Review follow-up: the remaining newly gated surfaces deny a
+// zero-permission plugin and accept a plugin that declares the capability.
+TEST_CASE("key and git settings follow the declared permissions") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/settings_denied.lua", std::ios::binary);
+    out << R"lua(
+local function deny(name, fn)
+  local ok, err = pcall(fn)
+  otter.config.set(name .. "_ok", ok)
+  otter.config.set(name .. "_err", tostring(err))
+end
+deny("alias", function() otter.key.alias("probe_alias", "<f8>") end)
+deny("leader", function() otter.key.set_leader("<f9>") end)
+deny("ttl", function() otter.git.set_status_ttl(1000) end)
+deny("untracked", function() otter.git.set_untracked_mode("all") end)
+deny("history", function() otter.git.set_history_all(true) end)
+)lua";
+  }
+  {
+    std::ofstream out(plugins + "/settings_allowed.lua", std::ios::binary);
+    out << "-- @permissions: ui_control\n"
+           "local ok = pcall(function()\n"
+           "  otter.key.alias('allowed_alias', '<f8>')\n"
+           "  otter.key.set_leader('<f9>')\n"
+           "  otter.git.set_status_ttl(1000)\n"
+           "  otter.git.set_untracked_mode('all')\n"
+           "  otter.git.set_history_all(true)\n"
+           "end)\n"
+           "otter.config.set('settings_allowed_ok', ok)\n";
+  }
+  app.script()->loader()->load_all("");
+
+  for (const char *name : {"alias", "leader", "ttl", "untracked", "history"}) {
+    const std::string ok_key = std::string(name) + "_ok";
+    const std::string err_key = std::string(name) + "_err";
+    REQUIRE(app.script()->config().has(ok_key));
+    CHECK_FALSE(app.script()->config().get(ok_key).as<bool>());
+    const std::string error =
+        app.script()->config().get(err_key).as<std::string>();
+    CHECK(error.find("permission denied") != std::string::npos);
+    CHECK(error.find("ui_control") != std::string::npos);
+  }
+  CHECK(app.script()->config().get("settings_allowed_ok").as<bool>());
+}
+
+// Review follow-up: the argv classifier hardening is visible through
+// run_async — explicit external-helper options and remote show need more
+// than git_read.
+TEST_CASE("run_async rejects helper options and remote show for git_read") {
+  Config_loader_fixture fx;
+  App app;
+  otter::test::hide_files_panel(app);
+  const std::string plugins =
+      (std::filesystem::path(fx.dir) / "plugins").string();
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins + "/argv_hardening.lua", std::ios::binary);
+    out << "-- @permissions: git_read\n"
+           "local function denied(args)\n"
+           "  local ok, err = pcall(otter.git.run_async, args, function() end)\n"
+           "  return not ok and tostring(err):find('permission denied') ~= nil\n"
+           "end\n"
+           "otter.config.set('ext_diff_denied', denied({'--ext-diff', 'diff'}))\n"
+           "otter.config.set('remote_show_denied', denied({'remote', 'show', 'origin'}))\n"
+           "otter.config.set('dir_denied', denied({'--git-dir', '/tmp/x', 'status'}))\n"
+           "local ok = pcall(otter.git.run_async, {'status'}, function() end)\n"
+           "otter.config.set('status_ok', ok)\n";
+  }
+  app.script()->loader()->load_all("");
+  CHECK(app.script()->config().get("ext_diff_denied").as<bool>());
+  CHECK(app.script()->config().get("remote_show_denied").as<bool>());
+  CHECK(app.script()->config().get("dir_denied").as<bool>());
+  CHECK(app.script()->config().get("status_ok").as<bool>());
 }

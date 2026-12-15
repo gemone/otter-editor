@@ -781,12 +781,33 @@ void File_dialog::deliver(std::string path) {
   path_ = std::move(path);
 }
 
+namespace {
+
+// The dummy video driver (headless tests/benchmarks) has no desktop to host
+// an OS dialog: SDL still reaches the native panel on macOS and blocks in
+// runModal. Treat the request as an immediate cancel, matching the Linux
+// headless behavior, so tests never freeze on a save/open panel.
+bool headless_video() {
+  const char *video = SDL_GetCurrentVideoDriver();
+  return video != nullptr && std::strcmp(video, "dummy") == 0;
+}
+
+} // namespace
+
 void File_dialog::show_open(const Window &window) {
+  if (headless_video()) {
+    deliver(std::string());
+    return;
+  }
   SDL_ShowOpenFileDialog(callback, this, window.window_, nullptr, 0, nullptr,
                          false);
 }
 
 void File_dialog::show_save(const Window &window) {
+  if (headless_video()) {
+    deliver(std::string());
+    return;
+  }
   SDL_ShowSaveFileDialog(callback, this, window.window_, nullptr, 0, nullptr);
 }
 

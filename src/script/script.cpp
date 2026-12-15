@@ -10,6 +10,7 @@
 #include "script/language_bindings.h"
 #include "script/loader.h"
 #include "script/mode_manager.h"
+#include "script/permission_denied.h"
 #include "script/rollback.h"
 #include "ui/file_tree_view.h"
 
@@ -28,6 +29,18 @@ namespace otter::script {
 const otter::log::Logger ScriptEngine::log_ = {};
 
 ScriptEngine::ScriptEngine(app::App *app) : app_(app) {}
+
+bool ScriptEngine::has_permission(Permission permission) const {
+  return plugins_.permits(owners_.current(), permission);
+}
+
+void ScriptEngine::require_permission(Permission permission,
+                                      std::string_view action) const {
+  if (has_permission(permission))
+    return;
+  throw Permission_denied(std::string(owners_.current()), permission,
+                          std::string(action));
+}
 
 // Out of line: the unique_ptr members delete through types completed in
 // this file (and, for the loader, through its header).
@@ -97,8 +110,7 @@ bool ScriptEngine::build_state() {
   return true;
 }
 
-bool ScriptEngine::initialize() {
-  // The mode manager and the loader are stateless toward Lua (the
+bool ScriptEngine::initialize() {  // The mode manager and the loader are stateless toward Lua (the
   // loader keeps only file paths and its tables, which load_all
   // rebuilds), so they exist from the first initialize; the early
   // return below keeps the reload path from rebuilding them.
@@ -125,6 +137,15 @@ bool ScriptEngine::initialize() {
   // the first bind pass; reload() keeps it and clears it in place.
   if (git_jobs_ == nullptr)
     git_jobs_ = std::make_unique<Git_jobs>();
+  // The owner stack outlives every registry (it is a plain engine member);
+  // hand its address to each registry that invokes a Lua callback.
+  hooks_.set_owners(&owners_);
+  slots_.set_owners(&owners_);
+  actions_.set_owners(&owners_);
+  if (modes_ != nullptr)
+    modes_->set_owners(&owners_);
+  if (git_jobs_ != nullptr)
+    git_jobs_->set_owners(&owners_);
   if (lua_ != nullptr)
     return true;
   // The C++-only baseline, captured before the first Lua ran (the App's
@@ -137,6 +158,13 @@ bool ScriptEngine::initialize() {
 }
 
 void ScriptEngine::tick() {
+  // A management reload was requested since the last frame: run it now,
+  // outside any Lua call stack. The rebuilt state handles this frame.
+  if (reload_requested_) {
+    reload_requested_ = false;
+    reload();
+    return;
+  }
   if (lua_ == nullptr || memory_.disabled())
     return;
   // The load queue drains every frame; a trigger enqueued since the
@@ -545,7 +573,7 @@ Menu_build ScriptEngine::build_menu(const Menu_row &row,
     action.label = menu.name;
     action.ref = actions_.add(
         menu.name, /*key=*/"",
-        sol::protected_function(scratch.get<sol::function>("run")));
+        sol::protected_function(scratch.get<sol::function>("run")), menu.owner);
     out.rows.push_back(std::move(action));
   }
   if (out.truncated) {
@@ -744,6 +772,10 @@ Git_panel_config ScriptEngine::git_panel_config() {
 void ScriptEngine::reload() {
   if (modes_ == nullptr || lua_ == nullptr)
     return; // never built: nothing to reload
+  ++reload_generation_; // App observes completed reloads across a tick
+  // No callback is running now (reload is host-driven between frames), so
+  // the old generation's owner must not leak into the rebuilt one.
+  owners_.clear();
   // Every sol reference of the dying state must drop WHILE the state is
   // still alive (their destructors luaL_unref through the state's
   // registry — touching a closed state corrupts the heap). The

@@ -10,6 +10,7 @@
 #include "command/command.h"
 #include "keymap/keymap.h"
 #include "script/hook_dispatcher.h"
+#include "script/plugin_scope.h"
 
 #include <functional>
 #include <memory>
@@ -57,6 +58,10 @@ struct ModeDef {
   // the minor through the full enable_minor_mode flow. Empty = never.
   std::function<bool(const document::Document &)> auto_enable;
 
+  // The registering plugin's id ("" = host); the lifecycle and
+  // auto_enable invocations re-push it (phase 20).
+  std::string owner;
+
   // -- lifecycle ------------------------------------------------------------
   // Protected calls; a failure logs and the flow continues (never
   // leaves the mode half-off). setup/teardown run for major modes,
@@ -88,6 +93,7 @@ private:
 // `bindings`; the unique_ptr-owned layer itself is never cloned.
 struct Mode_snapshot {
   std::string name;
+  std::string owner;
   ModeDef::Type type = ModeDef::Type::major;
   std::vector<std::string> extensions;
   std::vector<std::string> requires_;
@@ -124,6 +130,10 @@ class ModeManager {
 
 public:
   explicit ModeManager(HookDispatcher &hooks);
+
+  // The owner stack is owned by the engine and stable for the manager's
+  // lifetime; null is legal in registry-only tests.
+  void set_owners(Owner_stack *owners) { owners_ = owners; }
 
   ModeManager(const ModeManager &) = delete;
   ModeManager &operator=(const ModeManager &) = delete;
@@ -278,6 +288,7 @@ private:
   std::unordered_map<std::string, std::string> ext_to_major_;
   std::unordered_map<const document::Document *, DocModeState> doc_states_;
   document::Document *focused_doc_ = nullptr;
+  Owner_stack *owners_ = nullptr;
   HookDispatcher &hooks_;
   Mode_hook_emit hook_emitter_; // null = emit straight on hooks_
 };

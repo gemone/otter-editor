@@ -445,6 +445,11 @@ App::App() {  // The tree classifies each listing through the metadata cache: on
     // Compile failures surface through the status bar's notice lane.
     script_->set_notice_channel(
         [this](const std::string &text) { show_status_notice(text); });
+    // WP5: the loader's workspace pass scans <root>/.otter/plugins when
+    // the root is trusted. The constructor's set_workspace ran before the
+    // engine existed, so seed the root here.
+    if (script_->loader() != nullptr)
+      script_->loader()->set_workspace_root(workspace_root_string());
   }
 
   // The saved session does NOT restore here: restore fires on_open /
@@ -636,6 +641,9 @@ int App::run() {
   // register on_theme_changed, and the re-application is idempotent —
   // this is the first application the hook can actually hear.
   apply_theme();
+  // WP7: the workspace's untrusted plugins get one card per session (the
+  // dashboard may be the surface behind it; the card is modal).
+  maybe_prompt_workspace_trust();
   // The startup state may be modal (NORMAL): settle the IME before the loop.
   sync_text_input();
 
@@ -1874,8 +1882,21 @@ bool App::service_timers() {
   // Script engine per-frame tick: the load queue drains, mergeable
   // hooks fire, and (once a second) a memory verdict lands — the first
   // hard one reloads Lua, a second disables it (ruling 10).
-  if (script_)
+  if (script_) {
+    // Capture the surfaces a reload would sweep: a reload triggered from
+    // Lua (otter.plugin.reload/install/remove/trust_workspace) or the
+    // memory hard verdict cannot arm App-side reopen flags itself.
+    const std::uint64_t generation = script_->reload_generation();
+    const bool manager_open = plugin_view_ != nullptr;
+    const bool dashboard_open = dashboard_active_;
     script_->tick();
+    if (script_->reload_generation() != generation) {
+      reload_reopen_manager_ = reload_reopen_manager_ || manager_open;
+      reload_reopen_dashboard_ =
+          reload_reopen_dashboard_ || dashboard_open;
+    }
+    finish_deferred_reload();
+  }
   if (lsp_ui_dirty_) {
     lsp_ui_dirty_ = false;
     dirty = true;

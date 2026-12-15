@@ -147,16 +147,28 @@ command::Result<void> guarded_call(const sol::protected_function &fn,
   return {};
 }
 
-command::Handler guarded(std::string name, sol::protected_function void_fn) {
-  return [name = std::move(name), void_fn]() -> command::Result<void> {
+command::Handler guarded(std::string name, sol::protected_function void_fn,
+                         Owner_stack *owners) {
+  // Capture the registering owner NOW (the file/handler that called
+  // register is active); re-push it when the command runs.
+  std::string owner = owners == nullptr ? std::string{}
+                                        : std::string(owners->current());
+  return [name = std::move(name), void_fn = std::move(void_fn), owners,
+          owner = std::move(owner)]() -> command::Result<void> {
+    Plugin_scope scope(owners, owner);
     return guarded_call(void_fn, name);
   };
 }
 
 std::function<command::Result<void>(std::string_view)>
-guarded_text(std::string name, sol::protected_function text_fn) {
-  return [name = std::move(name),
-          text_fn](std::string_view text) -> command::Result<void> {
+guarded_text(std::string name, sol::protected_function text_fn,
+             Owner_stack *owners) {
+  std::string owner = owners == nullptr ? std::string{}
+                                        : std::string(owners->current());
+  return [name = std::move(name), text_fn = std::move(text_fn), owners,
+          owner = std::move(owner)](
+             std::string_view text) -> command::Result<void> {
+    Plugin_scope scope(owners, owner);
     return guarded_call(text_fn, name, std::string(text));
   };
 }
@@ -179,14 +191,16 @@ command::CommandId resolve_command(app::App &app, ScriptEngine &engine,
   cmd.name = "lua#" + std::to_string(engine.next_anon_command());
   cmd.description = "user command";
   if (value.is<sol::function>()) {
-    cmd.handler = guarded(where, value.as<sol::protected_function>());
+    cmd.handler = guarded(where, value.as<sol::protected_function>(),
+                          &engine.owners());
   } else if (value.is<sol::table>()) {
     sol::table t = value.as<sol::table>();
     if (!t["fn"].is<sol::function>())
       throw std::invalid_argument(
           where + ": table values must carry fn = function (a table without "
                   "fn is a key prefix)");
-    cmd.handler = guarded(where, t.get<sol::protected_function>("fn"));
+    cmd.handler =
+        guarded(where, t.get<sol::protected_function>("fn"), &engine.owners());
     if (t["description"].is<std::string>())
       cmd.description = t.get<std::string>("description");
     if (t["visible_in_mx"].is<bool>())
@@ -262,13 +276,16 @@ void define_state(app::App &app, ScriptEngine &engine, const std::string &name,
   if (spec["on_text_input"].is<sol::function>())
     st.on_text_input =
         guarded_text(name + ".on_text_input",
-                     spec.get<sol::protected_function>("on_text_input"));
+                     spec.get<sol::protected_function>("on_text_input"),
+                     &engine.owners());
   if (spec["on_enter"].is<sol::function>())
     st.on_enter = guarded(name + ".on_enter",
-                          spec.get<sol::protected_function>("on_enter"));
+                          spec.get<sol::protected_function>("on_enter"),
+                          &engine.owners());
   if (spec["on_exit"].is<sol::function>())
     st.on_exit = guarded(name + ".on_exit",
-                         spec.get<sol::protected_function>("on_exit"));
+                         spec.get<sol::protected_function>("on_exit"),
+                         &engine.owners());
 
   const bool exists = app.states().find(name) != nullptr;
   auto added = app.states().register_state(std::move(st), exists);
@@ -302,6 +319,7 @@ void define_mode(ScriptEngine &engine, const std::string &name,
                  sol::table spec) {
   ModeDef def;
   def.name = name;
+  def.owner = std::string(engine.current_owner());
   if (spec.get_or("type", std::string("major")) == "minor")
     def.type = ModeDef::Type::minor;
 
@@ -407,6 +425,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   k.set_function("alias", [&engine](const std::string &name,
                                     const std::string &expansion,
                                     sol::object opts) {
+    engine.require_permission(Permission::ui_control, "otter.key.alias");
     const bool force = opts.is<sol::table>() &&
                        opts.as<sol::table>().get_or("override", false);
     auto added = engine.aliases().alias(name, expansion, force);
@@ -417,6 +436,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
                    "name:string, expansion:string, {override?}=", "");
 
   k.set_function("unalias", [&engine](const std::string &name) {
+    engine.require_permission(Permission::ui_control, "otter.key.unalias");
     engine.aliases().unalias(name);
   });
   record_api_entry(manifest, "key.unalias", "name:string", "");
@@ -430,7 +450,9 @@ void Legacy_bindings::bind_all(sol::state &lua) {
                  });
   record_api_entry(manifest, "key.aliases", "", "table");
 
-  k.set_function("set_leader", [](const std::string &name) {
+  k.set_function("set_leader", [&engine](const std::string &name) {
+    engine.require_permission(Permission::ui_control,
+                              "otter.key.set_leader");
     key::set_leader(must_parse_key(name));
   });
   record_api_entry(manifest, "key.set_leader", "key:string", "");
@@ -460,6 +482,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   // degrades to script errors.
   sol::table km = otter["keymap"].get_or_create<sol::table>();
   km.set_function("bind", [app, &engine](sol::object a, sol::object b) {
+    engine.require_permission(Permission::ui_control, "otter.keymap.bind");
     if (app == nullptr)
       throw std::invalid_argument("otter.keymap needs an editor session");
     if (a.is<std::string>() && b.is<std::string>()) {
@@ -491,6 +514,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
                    "description?:string,visible_in_mx?:boolean})?",
                    "");
   km.set_function("unbind", [app, &engine](const std::string &s) {
+    engine.require_permission(Permission::ui_control, "otter.keymap.unbind");
     if (app == nullptr)
       return; // nothing to unbind without a session
     try {
@@ -500,7 +524,8 @@ void Legacy_bindings::bind_all(sol::state &lua) {
     }
   });
   record_api_entry(manifest, "keymap.unbind", "seq:string", "");
-  km.set_function("clear", [app]() {
+  km.set_function("clear", [app, &engine]() {
+    engine.require_permission(Permission::ui_control, "otter.keymap.clear");
     if (app == nullptr)
       return;
     app->base_keymap().clear();
@@ -535,7 +560,9 @@ void Legacy_bindings::bind_all(sol::state &lua) {
         return out;
       });
   record_api_entry(manifest, "keymap.bindings", "", "table");
-  km.set_function("set_which_key", [app](bool enabled, sol::object delay) {
+  km.set_function("set_which_key", [app, &engine](bool enabled, sol::object delay) {
+    engine.require_permission(Permission::ui_control,
+                              "otter.keymap.set_which_key");
     if (app == nullptr)
       return;
     app->set_which_key(
@@ -548,12 +575,14 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   sol::table st = otter["state"].get_or_create<sol::table>();
   st.set_function(
       "define", [app, &engine](const std::string &name, sol::table spec) {
+        engine.require_permission(Permission::ui_control, "otter.state.define");
         if (app == nullptr)
           throw std::invalid_argument("otter.state needs an editor session");
         define_state(*app, engine, name, spec);
       });
   record_api_entry(manifest, "state.define", "name:string, spec:table", "");
-  st.set_function("switch", [app](sol::object name) {
+  st.set_function("switch", [app, &engine](sol::object name) {
+    engine.require_permission(Permission::ui_control, "otter.state.switch");
     if (app == nullptr)
       throw std::invalid_argument("otter.state needs an editor session");
     if (name.is<std::string>()) {
@@ -567,7 +596,8 @@ void Legacy_bindings::bind_all(sol::state &lua) {
     }
   });
   record_api_entry(manifest, "state.switch", "name:string|nil", "");
-  st.set_function("remove", [app](const std::string &name) {
+  st.set_function("remove", [app, &engine](const std::string &name) {
+    engine.require_permission(Permission::ui_control, "otter.state.remove");
     if (app == nullptr)
       return;
     app->states().unregister_state(name);
@@ -596,6 +626,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
 
   st.set_function(
       "keys", [app, &engine](const std::string &name, sol::table spec) {
+        engine.require_permission(Permission::ui_control, "otter.state.keys");
         if (app == nullptr)
           throw std::invalid_argument("otter.state needs an editor session");
         bind_state_spec(*app, engine, name, spec);
@@ -603,6 +634,7 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "state.keys", "name:string, spec:table", "");
   st.set_function(
       "unbind", [app, &engine](const std::string &name, const std::string &s) {
+        engine.require_permission(Permission::ui_control, "otter.state.unbind");
         if (app == nullptr)
           throw std::invalid_argument("otter.state needs an editor session");
         auto *state = app->states().find(name);
@@ -617,7 +649,8 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   // name checks the pending table, loads the declaring plugin, and
   // retries the lookup once.
   sol::table c = otter["command"].get_or_create<sol::table>();
-  c.set_function("register", [app](const std::string &name, sol::table t) {
+  c.set_function("register", [app, &engine](const std::string &name,
+                                            sol::table t) {
     if (app == nullptr)
       throw std::invalid_argument("otter.command needs an editor session");
     if (!t["handler"].is<sol::function>())
@@ -625,7 +658,8 @@ void Legacy_bindings::bind_all(sol::state &lua) {
     command::Command cmd;
     cmd.name = name;
     cmd.category = "lua";
-    cmd.handler = guarded(name, t.get<sol::protected_function>("handler"));
+    cmd.handler = guarded(name, t.get<sol::protected_function>("handler"),
+                          &engine.owners());
     if (t["description"].is<std::string>())
       cmd.description = t.get<std::string>("description");
     if (t["category"].is<std::string>())
@@ -732,6 +766,10 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   sol::table mode = otter["mode"].get_or_create<sol::table>();
   mode.set_function("define",
                     [&engine](const std::string &name, sol::table spec) {
+                      if (sol::object keys = spec["keys"];
+                          keys.is<sol::table>())
+                        engine.require_permission(Permission::ui_control,
+                                                  "otter.mode.define");
                       define_mode(engine, name, spec);
                     });
   record_api_entry(manifest, "mode.define", "name:string, spec:table", "");
@@ -753,14 +791,16 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   // otter.mx
   sol::table mx = otter["mx"].get_or_create<sol::table>();
   mx.set_function("set_filter", [view = sol::state_view(lua.lua_state()),
-                                 app](sol::function fn) {
+                                 app, &engine](sol::function fn) {
     if (app == nullptr)
       throw std::invalid_argument("otter.mx needs an editor session");
     sol::protected_function f = fn;
+    const std::string owner = std::string(engine.current_owner());
     app->set_mx_filter(
-        [f, view](const std::string &query,
-                  std::vector<const command::Command *> all) mutable
-            -> std::vector<const command::Command *> {
+        [f, view, &engine, owner](const std::string &query,
+                                  std::vector<const command::Command *> all)
+            mutable -> std::vector<const command::Command *> {
+          Plugin_scope scope(&engine.owners(), owner);
           sol::table in = view.create_table();
           for (const command::Command *cmd : all)
             in.add(cmd);
@@ -790,7 +830,10 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   // otter.lsp: server registration and diagnostics for scripts.
   sol::table lsp_api = otter["lsp"].get_or_create<sol::table>();
   lsp_api.set_function(
-      "register_server", [app](const std::string &name, sol::table spec) {
+      "register_server", [app, &engine](const std::string &name,
+                                        sol::table spec) {
+        engine.require_permission(Permission::process_spawn,
+                                  "otter.lsp.register_server");
         if (app == nullptr)
           throw std::invalid_argument("otter.lsp needs an editor session");
         const std::string language_id = spec.get_or("language_id", name);
@@ -860,19 +903,23 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "lsp.warning_count", "path:string", "integer");
   // Editing features. Fire-and-forget: the response lands through the same
   // latch/landing pipeline a keypress uses, so there is no return value.
-  lsp_api.set_function("rename", [app](const std::string &new_name) {
+  lsp_api.set_function("rename", [app, &engine](const std::string &new_name) {
+    engine.require_permission(Permission::document_write, "otter.lsp.rename");
     if (app == nullptr)
       throw std::invalid_argument("otter.lsp needs an editor session");
     app->lsp_rename_named(new_name);
   });
   record_api_entry(manifest, "lsp.rename", "new_name:string", "");
-  lsp_api.set_function("format", [app] {
+  lsp_api.set_function("format", [app, &engine] {
+    engine.require_permission(Permission::document_write, "otter.lsp.format");
     if (app == nullptr)
       throw std::invalid_argument("otter.lsp needs an editor session");
     app->lsp_format_selection_or_document();
   });
   record_api_entry(manifest, "lsp.format", "", "");
-  lsp_api.set_function("code_action", [app] {
+  lsp_api.set_function("code_action", [app, &engine] {
+    engine.require_permission(Permission::document_write,
+                              "otter.lsp.code_action");
     if (app == nullptr)
       throw std::invalid_argument("otter.lsp needs an editor session");
     app->lsp_code_actions();
@@ -937,8 +984,10 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   sol::table prompt_api = otter["prompt"].get_or_create<sol::table>();
   prompt_api.set_function(
       "ask",
-      [app](sol::object title_obj, sol::object submit_obj,
-            sol::object opts_obj) -> bool {
+      [app, &engine](sol::object title_obj, sol::object submit_obj,
+                     sol::object opts_obj) -> bool {
+        engine.require_permission(Permission::ui_control,
+                                  "otter.prompt.ask");
         if (title_obj.get_type() != sol::type::string)
           throw std::invalid_argument(
               "otter.prompt.ask: title must be a string");
@@ -947,27 +996,30 @@ void Legacy_bindings::bind_all(sol::state &lua) {
               "otter.prompt.ask: on_submit must be a function");
         std::string initial;
         std::function<void()> on_cancel;
-        if (opts_obj.valid() && opts_obj.get_type() != sol::type::nil) {
+        const std::string owner = std::string(engine.current_owner());
+        if (opts_obj.valid() && opts_obj.get_type() != sol::type::lua_nil) {
           if (opts_obj.get_type() != sol::type::table)
             throw std::invalid_argument(
                 "otter.prompt.ask: opts must be a table");
           sol::table opts = opts_obj.as<sol::table>();
           sol::object initial_obj = opts["initial"];
           if (initial_obj.valid() &&
-              initial_obj.get_type() != sol::type::nil) {
+              initial_obj.get_type() != sol::type::lua_nil) {
             if (initial_obj.get_type() != sol::type::string)
               throw std::invalid_argument(
                   "otter.prompt.ask: initial must be a string");
             initial = initial_obj.as<std::string>();
           }
           sol::object cancel_obj = opts["on_cancel"];
-          if (cancel_obj.valid() && cancel_obj.get_type() != sol::type::nil) {
+          if (cancel_obj.valid() && cancel_obj.get_type() != sol::type::lua_nil) {
             if (cancel_obj.get_type() != sol::type::function)
               throw std::invalid_argument(
                   "otter.prompt.ask: on_cancel must be a function");
             sol::protected_function cancel =
                 cancel_obj.as<sol::protected_function>();
-            on_cancel = [cancel = std::move(cancel)]() mutable {
+            on_cancel = [cancel = std::move(cancel), &engine,
+                         owner]() mutable {
+              Plugin_scope scope(&engine.owners(), owner);
               const sol::protected_function_result r = cancel();
               if (!r.valid()) {
                 const sol::error e = r;
@@ -986,7 +1038,9 @@ void Legacy_bindings::bind_all(sol::state &lua) {
             submit_obj.as<sol::protected_function>();
         return app->open_text_prompt(
             std::move(title), std::move(initial),
-            [submit = std::move(on_submit)](const std::string &text) mutable {
+            [submit = std::move(on_submit), &engine,
+             owner](const std::string &text) mutable {
+              Plugin_scope scope(&engine.owners(), owner);
               const sol::protected_function_result r = submit(text);
               if (!r.valid()) {
                 const sol::error e = r;
@@ -1005,7 +1059,8 @@ void Legacy_bindings::bind_all(sol::state &lua) {
   sol::table event = otter["event"].get_or_create<sol::table>();
   event.set_function("on", [&engine](const std::string &name,
                                      sol::protected_function handler) {
-    engine.hooks().add({name, std::string{}}, std::move(handler));
+    engine.hooks().add({name, std::string{}}, std::move(handler),
+                       std::string(engine.current_owner()));
   });
   record_api_entry(manifest, "event.on", "name:string, fn:function", "");
   event.set_function("off", [&engine](const std::string &name) {

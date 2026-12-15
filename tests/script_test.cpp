@@ -4811,7 +4811,7 @@ sol::type lua_type(sol::state_view view, const char *name) {
   const sol::type type = view[name].get_type();
   // An absent global reads as `none` through the proxy; the tests mean
   // "Lua nil" for both spellings.
-  return type == sol::type::none ? sol::type::nil : type;
+  return type == sol::type::none ? sol::type::lua_nil : type;
 }
 
 } // namespace
@@ -4913,7 +4913,7 @@ TEST_CASE("git seam: status returns the documented snapshot") {
     sol::state_view view(app.script()->lua_state()->raw());
     // Cold: nothing is installed before a service pump.
     view.safe_script("COLD = otter.git.status()");
-    CHECK(lua_type(view, "COLD") == sol::type::nil);
+    CHECK(lua_type(view, "COLD") == sol::type::lua_nil);
 
     pump_service_until(
         app, [&] { return app.git_cache()->get().has_value(); });
@@ -4961,7 +4961,7 @@ TEST_CASE("git seam: status returns the documented snapshot") {
     pump_service_until(app, [&] { return app.git_install_count() >= 1; });
     sol::state_view view(app.script()->lua_state()->raw());
     view.safe_script("NONE = otter.git.status()");
-    CHECK(lua_type(view, "NONE") == sol::type::nil);
+    CHECK(lua_type(view, "NONE") == sol::type::lua_nil);
   }
 }
 
@@ -4990,7 +4990,7 @@ TEST_CASE("git seam: run_async completes only on the service pump") {
   const long long first = lua_integer(view, "JOB1");
   CHECK(first > 0);
   // The callback never runs inside the registering call.
-  CHECK(lua_type(view, "R1") == sol::type::nil);
+  CHECK(lua_type(view, "R1") == sol::type::lua_nil);
 
   pump_service_until(app, [&] { return lua_type(view, "R1") == sol::type::table; });
   const sol::table r1 = view["R1"];
@@ -5064,8 +5064,8 @@ TEST_CASE("git bindings: typed stash writes drop through the kernel") {
   // The rejected calls never registered a callback.
   for (int i = 0; i < 20; ++i)
     app.service_frame_for_test();
-  CHECK(lua_type(view, "BAD_RAN") == sol::type::nil);
-  CHECK(lua_type(view, "NEG_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "BAD_RAN") == sol::type::lua_nil);
+  CHECK(lua_type(view, "NEG_RAN") == sol::type::lua_nil);
 }
 
 TEST_CASE("git bindings: typed worktree writes lock, unlock and remove") {
@@ -5285,7 +5285,7 @@ TEST_CASE("git bindings: typed tag and remote writes go through the kernel") {
   // The misuse call never registered a callback, and no write happened.
   for (int i = 0; i < 20; ++i)
     app.service_frame_for_test();
-  CHECK(lua_type(view, "NON_STRING_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "NON_STRING_RAN") == sol::type::lua_nil);
   const auto tags_bad =
       otter::git::run(root, {"tag", "--list"}, otter::git::k_status_timeout);
   REQUIRE(tags_bad.ok());
@@ -5365,7 +5365,7 @@ TEST_CASE("git bindings: branch writes parse force spellings and validate "
   CHECK(lua_integer(view, "BAD_FORCE_ID") == 0);
   for (int i = 0; i < 20; ++i)
     app.service_frame_for_test();
-  CHECK(lua_type(view, "BAD_FORCE_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "BAD_FORCE_RAN") == sol::type::lua_nil);
   CHECK(git_text(root, {"branch", "--list", "unmerged"}) == "  unmerged");
 
   // false refuses the unmerged branch with -d; true retries with -D.
@@ -5426,7 +5426,7 @@ TEST_CASE("git bindings: branch writes parse force spellings and validate "
   CHECK(lua_integer(view, "NON_STRING_ID") == 0);
   for (int i = 0; i < 20; ++i)
     app.service_frame_for_test();
-  CHECK(lua_type(view, "NON_STRING_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "NON_STRING_RAN") == sol::type::lua_nil);
 
   // With no repository bound all three return zero and drop the callback.
   {
@@ -5446,7 +5446,7 @@ TEST_CASE("git bindings: branch writes parse force spellings and validate "
     CHECK(lua_integer(bare_view, "U_RENAME") == 0);
     for (int i = 0; i < 20; ++i)
       bare_app.service_frame_for_test();
-    CHECK(lua_type(bare_view, "U_RAN") == sol::type::nil);
+    CHECK(lua_type(bare_view, "U_RAN") == sol::type::lua_nil);
   }
 }
 
@@ -5480,9 +5480,9 @@ TEST_CASE("git seam: malformed requests return zero and drop the callback") {
 
   for (int i = 0; i < 20; ++i)
     app.service_frame_for_test();
-  CHECK(lua_type(view, "EMPTY_RAN") == sol::type::nil);
-  CHECK(lua_type(view, "LINE_RAN") == sol::type::nil);
-  CHECK(lua_type(view, "NUL_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "EMPTY_RAN") == sol::type::lua_nil);
+  CHECK(lua_type(view, "LINE_RAN") == sol::type::lua_nil);
+  CHECK(lua_type(view, "NUL_RAN") == sol::type::lua_nil);
 }
 
 TEST_CASE("git seam: run_shell_async runs the shell and substitutes tokens") {
@@ -5724,7 +5724,7 @@ TEST_CASE("git seam: OTTER_NO_GIT degrades to nil and 0 but binds") {
     NOGIT_CANCEL = otter.git.cancel(1)
     NOGIT_TABLE = type(otter.git)
   )lua");
-  CHECK(lua_type(view, "NOGIT_STATUS") == sol::type::nil);
+  CHECK(lua_type(view, "NOGIT_STATUS") == sol::type::lua_nil);
   CHECK(lua_integer(view, "NOGIT_ID") == 0);
   CHECK(lua_integer(view, "NOGIT_SHELL") == 0);
   CHECK_FALSE(view["NOGIT_CANCEL"].get<bool>());
@@ -5895,7 +5895,7 @@ TEST_CASE("git bindings: panel_selection reads the selected file row") {
   // No panel yet: nil. No repository is bound at construction, so the
   // refresh has nothing to ask for; the read-only flag is off in tests.
   view.safe_script("SEL_NONE = otter.git.panel_selection()");
-  CHECK(lua_type(view, "SEL_NONE") == sol::type::nil);
+  CHECK(lua_type(view, "SEL_NONE") == sol::type::lua_nil);
   CHECK_FALSE(script_value<bool>(*app.script(),
                                  "return otter.git.refresh_status()"));
   CHECK_FALSE(
@@ -5948,7 +5948,7 @@ TEST_CASE("git bindings: panel_selection reads the selected file row") {
   header.text = "Staged (1)";
   panel->set_rows({header});
   view.safe_script("SEL_HEADER = otter.git.panel_selection()");
-  CHECK(lua_type(view, "SEL_HEADER") == sol::type::nil);
+  CHECK(lua_type(view, "SEL_HEADER") == sol::type::lua_nil);
 
   // The toggle is the terminal-toggle shape: focused+visible hides.
   CHECK(script_value<bool>(*app.script(),
@@ -8957,7 +8957,7 @@ TEST_CASE("git bindings: network writes forward an explicit remote and drop "
   CHECK(lua_integer(view, "PULL_REMOTE") == 0);
   for (int i = 0; i < 20; ++i)
     app.service_frame_for_test();
-  CHECK(lua_type(view, "BAD_RAN") == sol::type::nil);
+  CHECK(lua_type(view, "BAD_RAN") == sol::type::lua_nil);
   CHECK(repo_rev(repo.bare, "refs/heads/main") == local_tip);
 
   // With no repository bound the three return 0 and drop the callback.
@@ -8981,7 +8981,7 @@ TEST_CASE("git bindings: network writes forward an explicit remote and drop "
     CHECK(lua_integer(none_view, "U_PUSH") == 0);
     for (int i = 0; i < 20; ++i)
       none.service_frame_for_test();
-    CHECK(lua_type(none_view, "U_RAN") == sol::type::nil);
+    CHECK(lua_type(none_view, "U_RAN") == sol::type::lua_nil);
   }
 }
 
@@ -9510,8 +9510,8 @@ TEST_CASE("git actions: worktree add and remove reject a bad mode and a "
   // target.
   for (int i = 0; i < 20; ++i)
     fx.app.service_frame_for_test();
-  CHECK(lua_type(view, "BAD") == sol::type::nil);
-  CHECK(lua_type(view, "BF") == sol::type::nil);
+  CHECK(lua_type(view, "BAD") == sol::type::lua_nil);
+  CHECK(lua_type(view, "BF") == sol::type::lua_nil);
   CHECK_FALSE(std::filesystem::exists(target));
 }
 
@@ -9776,10 +9776,10 @@ TEST_CASE("git actions: worktree add rejects an empty path and a non-string "
   // Every misuse answered 0 without registering a callback.
   for (int i = 0; i < 20; ++i)
     fx.app.service_frame_for_test();
-  CHECK(lua_type(view, "EMPTY") == sol::type::nil);
-  CHECK(lua_type(view, "NILP") == sol::type::nil);
-  CHECK(lua_type(view, "NUM") == sol::type::nil);
-  CHECK(lua_type(view, "BB") == sol::type::nil);
+  CHECK(lua_type(view, "EMPTY") == sol::type::lua_nil);
+  CHECK(lua_type(view, "NILP") == sol::type::lua_nil);
+  CHECK(lua_type(view, "NUM") == sol::type::lua_nil);
+  CHECK(lua_type(view, "BB") == sol::type::lua_nil);
   CHECK_FALSE(std::filesystem::exists(target));
 }
 
@@ -10098,7 +10098,7 @@ TEST_CASE("git actions: a '~' worktree path is refused, not expanded") {
   CHECK(lua_integer(view, "TILDE_ID") == 0);
   for (int i = 0; i < 20; ++i)
     fx.app.service_frame_for_test();
-  CHECK(lua_type(view, "TILDE") == sol::type::nil);
+  CHECK(lua_type(view, "TILDE") == sol::type::lua_nil);
   CHECK_FALSE(std::filesystem::exists(literal));
 }
 
@@ -10362,13 +10362,13 @@ TEST_CASE("git actions: worktree move and repair reject misuse at the typed "
   // touching the worktrees.
   for (int i = 0; i < 20; ++i)
     fx.app.service_frame_for_test();
-  CHECK(lua_type(view, "M1") == sol::type::nil);
-  CHECK(lua_type(view, "M2") == sol::type::nil);
-  CHECK(lua_type(view, "M3") == sol::type::nil);
-  CHECK(lua_type(view, "M4") == sol::type::nil);
-  CHECK(lua_type(view, "M5") == sol::type::nil);
-  CHECK(lua_type(view, "R1") == sol::type::nil);
-  CHECK(lua_type(view, "R2") == sol::type::nil);
+  CHECK(lua_type(view, "M1") == sol::type::lua_nil);
+  CHECK(lua_type(view, "M2") == sol::type::lua_nil);
+  CHECK(lua_type(view, "M3") == sol::type::lua_nil);
+  CHECK(lua_type(view, "M4") == sol::type::lua_nil);
+  CHECK(lua_type(view, "M5") == sol::type::lua_nil);
+  CHECK(lua_type(view, "R1") == sol::type::lua_nil);
+  CHECK(lua_type(view, "R2") == sol::type::lua_nil);
   CHECK_FALSE(std::filesystem::exists(moved));
   CHECK(std::filesystem::exists(root / ".git"));
   CHECK(std::filesystem::exists(linked / ".git"));
@@ -10412,8 +10412,8 @@ TEST_CASE("git actions: worktree move and repair reject a relative path "
   CHECK(lua_integer(view, "REP_ID") == 0);
   for (int i = 0; i < 20; ++i)
     app.service_frame_for_test();
-  CHECK(lua_type(view, "REL") == sol::type::nil);
-  CHECK(lua_type(view, "REP") == sol::type::nil);
+  CHECK(lua_type(view, "REL") == sol::type::lua_nil);
+  CHECK(lua_type(view, "REP") == sol::type::lua_nil);
 }
 
 TEST_CASE("git smart: a clean merge merges the selected branch") {

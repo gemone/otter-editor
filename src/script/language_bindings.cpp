@@ -218,6 +218,8 @@ void Language_bindings::bind_all(sol::state &lua) {
   // sol2-surfaced script error.
   language.set_function(
       "register", [&engine](const std::string &name, sol::table spec) {
+        engine.require_permission(Permission::process_spawn,
+                                  "otter.language.register");
         if (name.empty())
           throw std::invalid_argument(
               "register: name must not be empty (it becomes the C symbol "

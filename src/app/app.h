@@ -68,6 +68,7 @@
 #include "ui/scrollbar.h"
 #include "ui/dashboard_view.h"
 #include "ui/git_view.h"
+#include "ui/plugin_view.h"
 #include "ui/tab_bar.h"
 
 namespace otter::log {
@@ -714,6 +715,12 @@ public:
   std::uint64_t git_panel_branch_loads() const {
     return git_panel_branch_loads_;
   }
+  // Test seam: typed list reads still in flight. A failing read settles
+  // asynchronously on the worker; tests wait for it instead of guessing a
+  // wall-clock span (spawn time differs by platform).
+  std::size_t git_panel_pending_loads_for_test() const {
+    return git_panel_loads_.size();
+  }
   std::uint64_t git_panel_tag_loads() const { return git_panel_tag_loads_; }
   std::uint64_t git_panel_remote_loads() const {
     return git_panel_remote_loads_;
@@ -916,6 +923,33 @@ public:
   void load_dashboard_logo();
   void dashboard_activate_row(const ui::Dashboard_view::Row &row);
   void exit_dashboard_to_default();
+  // The plugin manager (phase 20, WP6): a C++-created panel over the
+  // catalog. open_plugin_manager leaves the dashboard, creates/focuses the
+  // singleton panel and rebuilds its rows; close restores the default
+  // layout. reload_plugins() runs the wholesale reload and reopens the
+  // manager when it was open (the reload sweeps App-created panels back to
+  // the baseline). plugin_activate_row toggles a plugin row (persisting
+  // plugins.json) or trusts the workspace on the synthetic trust row.
+  void open_plugin_manager();
+  void close_plugin_manager();
+  void rebuild_plugin_rows();
+  void plugin_activate_row(const ui::Plugin_view::Row &row);
+  void reload_plugins();
+  // The deferred reload's panel hand-off: service_timers runs it after
+  // ScriptEngine::tick() consumed the request, so a reload is never
+  // synchronous under a Lua call stack.
+  void finish_deferred_reload();
+  ui::Plugin_view *plugin_view() { return plugin_view_; }
+  // Workspace plugins (WP7): the startup/switch trust card and its action.
+  // maybe_prompt_workspace_trust() prompts once per canonical root per
+  // session when the root holds untrusted candidates; trust_workspace_plugins
+  // records the decision and reloads when the root is the active workspace.
+  void maybe_prompt_workspace_trust();
+  bool trust_workspace_plugins(const std::string &root);
+  // Called at the end of set_workspace: notice + (when untrusted candidates
+  // exist) the trust card. Never reloads by itself — Plugins: Reload is the
+  // explicit apply path; records from the old root already carry `stale`.
+  void notify_workspace_changed();
   // The discard across EVERY tab (quit_forget's helper, now also the
   // dashboard's "Discard and resume" card choice): dropping unsaved bytes is
   // an explicit decision, never a silent one.
@@ -3181,6 +3215,16 @@ private:
   // enter_dashboard). create_panel is the only construction point, so the
   // pointer survives a rollback destroy/recreate cycle.
   ui::Dashboard_view *dashboard_ = nullptr;
+  // The plugin manager's view (owned by its Panel; null until the panel is
+  // created). create_panel and destroy_panel are the only writers, so the
+  // pointer cannot outlive a rollback/reload sweep.
+  ui::Plugin_view *plugin_view_ = nullptr;
+  // Canonical roots the trust card already showed for, once per session.
+  std::set<std::string> prompted_trust_roots_;
+  // The deferred plugin reload's reopen intent (captured before tick
+  // destroys the panels).
+  bool reload_reopen_manager_ = false;
+  bool reload_reopen_dashboard_ = false;
   ui::File_tree_view *file_tree_view_ = nullptr;
   ui::Output_view *output_view_ = nullptr;
   terminal::Terminal_view *terminal_view_ = nullptr;

@@ -79,10 +79,12 @@ std::string doc_text_in_range(const Doc_handle &self, long long start,
 }
 
 void doc_insert(Doc_handle &self, long long offset, std::string_view text) {
+  self.engine->require_permission(Permission::document_write, "buffer.insert");
   checked_writable(self).insert(offset_arg(offset, "offset"), text);
 }
 
 void doc_erase(Doc_handle &self, long long offset, long long length) {
+  self.engine->require_permission(Permission::document_write, "buffer.erase");
   checked_writable(self).erase(offset_arg(offset, "offset"),
                                offset_arg(length, "length"));
 }

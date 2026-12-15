@@ -3,6 +3,7 @@
 #include "app/app.h"
 #include "git/cache.h"
 #include "git/client.h"
+#include "git/command.h"
 #include "git/overwrite.h"
 #include "git/patch.h"
 #include "platform/path.h"
@@ -73,7 +74,7 @@ std::uint64_t start_git_job(ScriptEngine &engine, app::App &app,
   Git_jobs *jobs = engine.git_jobs();
   if (jobs == nullptr)
     return 0;
-  jobs->add(id, std::move(callback));
+  jobs->add(id, std::move(callback), std::string(engine.current_owner()));
   if (!submit(id)) {
     jobs->drop(id);
     return 0;
@@ -177,8 +178,10 @@ std::uint64_t typed_git_job(ScriptEngine &engine, app::App *app,
                             std::string_view where, sol::object arg,
                             sol::protected_function callback,
                             std::optional<Value> (*validate)(sol::object),
-                            Submit submit) {
+                            Submit submit,
+                            Permission permission = Permission::git_write) {
   return guarded(where, std::uint64_t{0}, [&]() -> std::uint64_t {
+    engine.require_permission(permission, where);
     if (app == nullptr) {
       log_.warning("{}: no editor session", where);
       return 0;
@@ -342,11 +345,13 @@ void Git_bindings::bind_all(sol::state &lua) {
   // otter.git.status(): nil when no session, no kernel (OTTER_NO_GIT), no
   // bound repository, or no snapshot installed yet. ensure_fresh() only
   // queues; the installed snapshot is the answer (D2).
-  git.set_function("status", [app](sol::this_state ts) -> sol::object {
+  git.set_function("status", [app, &engine](sol::this_state ts)
+                                      -> sol::object {
     sol::state_view view(ts);
     return guarded(
         "otter.git.status", sol::make_object(view, sol::lua_nil),
         [&]() -> sol::object {
+          engine.require_permission(Permission::git_read, "otter.git.status");
           if (app == nullptr)
             return sol::make_object(view, sol::lua_nil);
           git::Client *client = app->git_client();
@@ -367,8 +372,9 @@ void Git_bindings::bind_all(sol::state &lua) {
   // every status row's path is relative to (G18-EXT2). A getter: no session,
   // no kernel (OTTER_NO_GIT) and no bound repository all answer the silent
   // "", never a misuse.
-  git.set_function("repo_root", [app]() -> std::string {
+  git.set_function("repo_root", [app, &engine]() -> std::string {
     return guarded("otter.git.repo_root", std::string{}, [&]() -> std::string {
+      engine.require_permission(Permission::git_read, "otter.git.repo_root");
       if (app == nullptr)
         return {};
       git::State_cache *cache = app->git_cache();
@@ -385,11 +391,13 @@ void Git_bindings::bind_all(sol::state &lua) {
   // {tab, name}, History {tab, oid, subject}, Stash {tab, ref, message} and
   // Worktrees the branch/state tuple. A header (and a missing panel)
   // answers nil.
-  git.set_function("panel_selection", [app](sol::this_state ts) -> sol::object {
+  git.set_function("panel_selection", [app, &engine](sol::this_state ts) -> sol::object {
     sol::state_view view(ts);
     return guarded(
         "otter.git.panel_selection", sol::make_object(view, sol::lua_nil),
         [&]() -> sol::object {
+          engine.require_permission(Permission::git_read,
+                                    "otter.git.panel_selection");
           if (app == nullptr)
             return sol::make_object(view, sol::lua_nil);
           const ui::Git_view *panel = app->git_panel_view();
@@ -453,9 +461,14 @@ void Git_bindings::bind_all(sol::state &lua) {
 
   // otter.git.refresh_status(): a non-clearing refetch (true when a
   // repository is bound and a job was submitted).
-  git.set_function("refresh_status", [app]() -> bool {
+  git.set_function("refresh_status", [app, &engine]() -> bool {
     return session_guarded("otter.git.refresh_status", app, false,
-                           [&]() -> bool { return app->git_refresh_status(); });
+                           [&]() -> bool {
+                             engine.require_permission(
+                                 Permission::git_read,
+                                 "otter.git.refresh_status");
+                             return app->git_refresh_status();
+                           });
   });
   record_api_entry(manifest, "git.refresh_status", "", "boolean");
 
@@ -463,8 +476,10 @@ void Git_bindings::bind_all(sol::state &lua) {
   // number 100..60000 (an integral millisecond count); any other type, an
   // out-of-range value or a fractional one is misuse (one warning, false).
   // False when no cache exists (no session or OTTER_NO_GIT: no kernel).
-  git.set_function("set_status_ttl", [app](sol::object value) -> bool {
+  git.set_function("set_status_ttl", [app, &engine](sol::object value) -> bool {
     return guarded("otter.git.set_status_ttl", false, [&]() -> bool {
+      engine.require_permission(Permission::ui_control,
+                                "otter.git.set_status_ttl");
       if (value.get_type() != sol::type::number)
         return warn_false("otter.git.set_status_ttl",
                           "argument must be a number");
@@ -489,8 +504,10 @@ void Git_bindings::bind_all(sol::state &lua) {
   // the status cache dirty, so the next refresh reads the new shape. Any
   // other type/value is misuse (one warning, false); false also when no
   // kernel/cache exists.
-  git.set_function("set_untracked_mode", [app](sol::object value) -> bool {
+  git.set_function("set_untracked_mode", [app, &engine](sol::object value) -> bool {
     return guarded("otter.git.set_untracked_mode", false, [&]() -> bool {
+      engine.require_permission(Permission::ui_control,
+                                "otter.git.set_untracked_mode");
       if (value.get_type() != sol::type::string)
         return warn_false("otter.git.set_untracked_mode",
                           "argument must be a string");
@@ -527,8 +544,10 @@ void Git_bindings::bind_all(sol::state &lua) {
   // policy, invalidates the cached pages and refreshes a visible History tab;
   // an unchanged value is a no-op. A non-boolean is misuse (one warning,
   // false); false also when no git kernel exists.
-  git.set_function("set_history_all", [app](sol::object value) -> bool {
+  git.set_function("set_history_all", [app, &engine](sol::object value) -> bool {
     return guarded("otter.git.set_history_all", false, [&]() -> bool {
+      engine.require_permission(Permission::ui_control,
+                                "otter.git.set_history_all");
       if (value.get_type() != sol::type::boolean)
         return warn_false("otter.git.set_history_all",
                           "argument must be a boolean");
@@ -558,9 +577,14 @@ void Git_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "git.read_only", "", "boolean");
 
   // otter.git.panel_toggle(): the plugin's way to show the Status panel.
-  git.set_function("panel_toggle", [app]() -> bool {
+  git.set_function("panel_toggle", [app, &engine]() -> bool {
     return session_guarded("otter.git.panel_toggle", app, false,
-                           [&]() -> bool { return app->git_panel_toggle(); });
+                           [&]() -> bool {
+                             engine.require_permission(
+                                 Permission::ui_control,
+                                 "otter.git.panel_toggle");
+                             return app->git_panel_toggle();
+                           });
   });
   record_api_entry(manifest, "git.panel_toggle", "", "boolean");
 
@@ -598,6 +622,12 @@ void Git_bindings::bind_all(sol::state &lua) {
                 }
                 argv.push_back(item.as<std::string>());
               }
+              // Read-only git argv needs git_read; anything that can write
+              // the index/worktree/repo needs git_write.
+              engine.require_permission(
+                  git::argv_is_read_only(argv) ? Permission::git_read
+                                               : Permission::git_write,
+                  "otter.git.run_async");
               return start_git_job(
                   engine, *app, std::move(cb), [app, &argv](std::uint64_t id) {
                     return app->git_run_argv(id, std::move(argv));
@@ -616,6 +646,8 @@ void Git_bindings::bind_all(sol::state &lua) {
         return guarded(
             "otter.git.run_shell_async", std::uint64_t{0},
             [&]() -> std::uint64_t {
+              engine.require_permission(Permission::process_spawn,
+                                        "otter.git.run_shell_async");
               if (app == nullptr) {
                 log_.warning("otter.git.run_shell_async: no editor session");
                 return 0;
@@ -643,6 +675,8 @@ void Git_bindings::bind_all(sol::state &lua) {
         return guarded(
             "otter.git.commit_editor", std::uint64_t{0},
             [&]() -> std::uint64_t {
+              engine.require_permission(Permission::git_write,
+                                        "otter.git.commit_editor");
               if (app == nullptr) {
                 log_.warning("otter.git.commit_editor: no editor session");
                 return 0;
@@ -708,6 +742,8 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::variadic_args va) -> std::uint64_t {
         return guarded("otter.git.worktree_remove", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.worktree_remove");
                          if (app == nullptr) {
                            log_.warning(
                                "otter.git.worktree_remove: no editor session");
@@ -728,7 +764,7 @@ void Git_bindings::bind_all(sol::state &lua) {
                          if (va.size() == 2) {
                            if (va[0].get_type() == sol::type::boolean) {
                              force = va[0].as<bool>();
-                           } else if (va[0].get_type() != sol::type::nil) {
+                           } else if (va[0].get_type() != sol::type::lua_nil) {
                              log_.warning("otter.git.worktree_remove: force "
                                           "must be a boolean or nil");
                              return 0;
@@ -794,6 +830,8 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::protected_function cb) -> std::uint64_t {
         return guarded("otter.git.worktree_move", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.worktree_move");
                          auto from = resolve_worktree_write_path(
                              app, "otter.git.worktree_move", from_obj);
                          if (!from)
@@ -835,6 +873,8 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::protected_function cb) -> std::uint64_t {
         return guarded("otter.git.worktree_repair", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.worktree_repair");
                          auto path = resolve_worktree_write_path(
                              app, "otter.git.worktree_repair", path_obj);
                          if (!path)
@@ -862,6 +902,8 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::variadic_args va) -> std::uint64_t {
         return guarded("otter.git.worktree_add", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.worktree_add");
                          sol::protected_function cb;
                          std::string branch;
                          std::optional<std::string> mode_text;
@@ -879,7 +921,7 @@ void Git_bindings::bind_all(sol::state &lua) {
                            const sol::object branch_obj = va[0];
                            if (branch_obj.get_type() == sol::type::string)
                              branch = branch_obj.as<std::string>();
-                           else if (branch_obj.get_type() != sol::type::nil) {
+                           else if (branch_obj.get_type() != sol::type::lua_nil) {
                              log_.warning("otter.git.worktree_add: branch "
                                           "must be a string");
                              return 0;
@@ -889,7 +931,7 @@ void Git_bindings::bind_all(sol::state &lua) {
                            const sol::object mode_obj = va[1];
                            if (mode_obj.get_type() == sol::type::string)
                              mode_text = mode_obj.as<std::string>();
-                           else if (mode_obj.get_type() != sol::type::nil) {
+                           else if (mode_obj.get_type() != sol::type::lua_nil) {
                              log_.warning("otter.git.worktree_add: mode must "
                                           "be a string");
                              return 0;
@@ -937,6 +979,8 @@ void Git_bindings::bind_all(sol::state &lua) {
       [app, &engine](sol::protected_function cb) -> std::uint64_t {
         return guarded("otter.git.worktree_prune", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.worktree_prune");
                          if (app == nullptr) {
                            log_.warning(
                                "otter.git.worktree_prune: no editor session");
@@ -998,6 +1042,8 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::protected_function cb) -> std::uint64_t {
         return guarded("otter.git.remote_add", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_network,
+                                                   "otter.git.remote_add");
                          if (app == nullptr) {
                            log_.warning("otter.git.remote_add: no editor "
                                         "session");
@@ -1027,10 +1073,11 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::protected_function cb) -> std::uint64_t {
         return typed_git_job<std::string>(
             engine, app, "otter.git.remote_remove", name_obj, std::move(cb),
-            &git_name_arg, [](app::App &a, std::uint64_t id,
-                              const std::string &name) {
+            &git_name_arg,
+            [](app::App &a, std::uint64_t id, const std::string &name) {
               return a.git_remote_remove(id, name);
-            });
+            },
+            Permission::git_network);
       });
   record_api_entry(manifest, "git.remote_remove", "name:string, cb:function",
                    "integer");
@@ -1046,6 +1093,8 @@ void Git_bindings::bind_all(sol::state &lua) {
       [app, &engine](sol::variadic_args va) -> std::uint64_t {
         return guarded("otter.git.fetch", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_network,
+                                                   "otter.git.fetch");
                          if (app == nullptr) {
                            log_.warning("otter.git.fetch: no editor session");
                            return 0;
@@ -1061,7 +1110,7 @@ void Git_bindings::bind_all(sol::state &lua) {
                          if (va.size() == 2) {
                            if (va[0].get_type() == sol::type::string)
                              remote = va[0].as<std::string>();
-                           else if (va[0].get_type() != sol::type::nil) {
+                           else if (va[0].get_type() != sol::type::lua_nil) {
                              log_.warning("otter.git.fetch: remote must be a "
                                           "string or nil");
                              return 0;
@@ -1088,6 +1137,10 @@ void Git_bindings::bind_all(sol::state &lua) {
       [app, &engine](sol::variadic_args va) -> std::uint64_t {
         return guarded("otter.git.pull", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_network,
+                                                   "otter.git.pull");
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.pull");
                          if (app == nullptr) {
                            log_.warning("otter.git.pull: no editor session");
                            return 0;
@@ -1113,6 +1166,8 @@ void Git_bindings::bind_all(sol::state &lua) {
       [app, &engine](sol::variadic_args va) -> std::uint64_t {
         return guarded("otter.git.push", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_network,
+                                                   "otter.git.push");
                          if (app == nullptr) {
                            log_.warning("otter.git.push: no editor session");
                            return 0;
@@ -1127,7 +1182,7 @@ void Git_bindings::bind_all(sol::state &lua) {
                          if (va.size() == 2) {
                            if (va[0].get_type() == sol::type::string)
                              remote = va[0].as<std::string>();
-                           else if (va[0].get_type() != sol::type::nil) {
+                           else if (va[0].get_type() != sol::type::lua_nil) {
                              log_.warning("otter.git.push: remote must be a "
                                           "string or nil");
                              return 0;
@@ -1171,6 +1226,8 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::variadic_args va) -> std::uint64_t {
         return guarded("otter.git.branch_delete", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.branch_delete");
                          if (app == nullptr) {
                            log_.warning(
                                "otter.git.branch_delete: no editor session");
@@ -1188,7 +1245,7 @@ void Git_bindings::bind_all(sol::state &lua) {
                          if (va.size() == 2) {
                            if (va[0].get_type() == sol::type::boolean) {
                              force = va[0].as<bool>();
-                           } else if (va[0].get_type() != sol::type::nil) {
+                           } else if (va[0].get_type() != sol::type::lua_nil) {
                              log_.warning("otter.git.branch_delete: force "
                                           "must be a boolean or nil");
                              return 0;
@@ -1218,6 +1275,8 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::protected_function cb) -> std::uint64_t {
         return guarded("otter.git.branch_rename", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.branch_rename");
                          if (app == nullptr) {
                            log_.warning(
                                "otter.git.branch_rename: no editor session");
@@ -1252,6 +1311,9 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::protected_function cb) -> std::uint64_t {
         return guarded("otter.git.would_overwrite", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(
+                             Permission::git_read,
+                             "otter.git.would_overwrite");
                          if (app == nullptr) {
                            log_.warning("otter.git.would_overwrite: no editor "
                                         "session");
@@ -1309,6 +1371,8 @@ void Git_bindings::bind_all(sol::state &lua) {
       [app, &engine](sol::protected_function cb) -> std::uint64_t {
         return guarded("otter.git.save_all_dirty", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.save_all_dirty");
                          if (app == nullptr) {
                            log_.warning(
                                "otter.git.save_all_dirty: no editor session");
@@ -1325,8 +1389,9 @@ void Git_bindings::bind_all(sol::state &lua) {
 
   // otter.git.edit_lock(on): latch every buffer read-only (or restore it).
   // Wrong type: one warning, false.
-  git.set_function("edit_lock", [app](sol::object value) -> bool {
+  git.set_function("edit_lock", [app, &engine](sol::object value) -> bool {
     return guarded("otter.git.edit_lock", false, [&]() -> bool {
+      engine.require_permission(Permission::git_write, "otter.git.edit_lock");
       if (app == nullptr)
         return warn_false("otter.git.edit_lock", "no editor session");
       if (value.get_type() != sol::type::boolean)
@@ -1345,6 +1410,8 @@ void Git_bindings::bind_all(sol::state &lua) {
                      sol::protected_function cb) -> std::uint64_t {
         return guarded("otter.git.reset", std::uint64_t{0},
                        [&]() -> std::uint64_t {
+                         engine.require_permission(Permission::git_write,
+                                                   "otter.git.reset");
                          if (app == nullptr) {
                            log_.warning("otter.git.reset: no editor session");
                            return 0;
@@ -1399,8 +1466,9 @@ void Git_bindings::bind_all(sol::state &lua) {
   // requires both revisions.
   git.set_function(
       "diff",
-      [app](sol::object range_obj, sol::object path_obj, sol::object a_obj,
-            sol::object b_obj) -> bool {
+      [app, &engine](sol::object range_obj, sol::object path_obj,
+                     sol::object a_obj, sol::object b_obj) -> bool {
+        engine.require_permission(Permission::git_read, "otter.git.diff");
         // Validate the scalar arguments BEFORE guarded: a wrong type is a
         // script error (sol surfaces the throw), not the value contract.
         if (range_obj.get_type() != sol::type::string)

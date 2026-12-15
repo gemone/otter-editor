@@ -33,13 +33,16 @@ public:
     std::string for_kind;
     std::string ext;
     sol::protected_function fn;
+    // The registering plugin's id ("" = host). The card build carries it
+    // to the ActionRegistry row so the callback runs under its owner.
+    std::string owner;
   };
 
   // Store one callback under `name`; a duplicate name replaces the row in
   // place (its position in the registration order is kept). The caller has
   // validated every field (the binder owns the value contract).
   void add(std::string name, std::string for_kind, std::string ext,
-           sol::protected_function fn);
+           sol::protected_function fn, std::string owner = {});
 
   // The pure filter the card build applies when it selects rows.
   static bool matches(const Row &row, bool is_dir, std::string_view ext);

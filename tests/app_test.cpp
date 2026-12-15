@@ -66,6 +66,7 @@
 using otter::app::App;
 using otter::sdl::Key;
 using otter::test::Scoped_env_var;
+using otter::test::run_command;
 using otter::test::push_alt;
 using otter::test::push_alt_x;
 using otter::test::push_forget;
@@ -1421,6 +1422,12 @@ panel_right	app	Panel: move the query caret right
 paste	clipboard	Paste the unnamed register at the caret
 paste_after	clipboard	Paste the unnamed register at/after the caret (line-wise below)
 paste_before	clipboard	Paste before the caret / a line above
+plugin_activate	plugins	Plugins: toggle the selected plugin
+plugin_manager	plugins	Plugins: manage installed plugins
+plugin_manager_close	plugins	Plugins: close the manager
+plugin_next	plugins	Plugins: select the next row
+plugin_prev	plugins	Plugins: select the previous row
+plugin_reload	plugins	Plugins: reload every plugin
 popup_accept	app	detail::Popup: choose the default answer
 popup_action_1	app	detail::Popup: choose action 1
 popup_action_2	app	detail::Popup: choose action 2
@@ -3446,6 +3453,7 @@ TEST_CASE(
   {
     std::ofstream out(plugins_dir + "/trigger_plug.lua", std::ios::binary);
     out << R"lua(
+-- @permissions: ui_control
 otter.plugin.define{ keys = {"z"} }
 otter.keymap.bind({ z = "move_doc_end" })
 )lua";
@@ -9642,6 +9650,7 @@ assert(otter.panel.focus("notes"))
     std::ofstream out(std::filesystem::path(dir) / "init.lua",
                       std::ios::binary);
     out << R"lua(
+-- @permissions: ui_control
 assert(otter.panel.create("notes", "placeholder"))
 assert(otter.layout.set{
   split = "row",
@@ -9678,6 +9687,7 @@ assert(otter.panel.hide("files"))
   {
     std::ofstream out(cfg_c, std::ios::binary);
     out << R"lua(
+-- @permissions: ui_control
 assert(otter.panel.create("cfg_c", "placeholder"))
 )lua";
   }
@@ -9689,6 +9699,7 @@ assert(otter.panel.create("cfg_c", "placeholder"))
                       std::ios::binary);
     REQUIRE(static_cast<bool>(out));
     out << R"lua(
+-- @permissions: ui_control
 assert(otter.panel.create("cfg_dir_c", "placeholder"))
 )lua";
   }
@@ -13632,6 +13643,12 @@ TEST_CASE("git panel: a cold list is not retried from the per-tick path") {
   }
 
   // A user activation after the shim is gone retries and loads the list.
+  // Wait for the failed read to settle first: a host where spawning git is
+  // slower (macOS) can still have it in flight here, and an in-flight read
+  // absorbs the activation instead of starting a fresh one.
+  pump_service_until(app, [&] {
+    return app.git_panel_pending_loads_for_test() == 0;
+  });
   const std::uint64_t before = app.git_panel_branch_loads();
   otter::test::run_command(app, "git_panel_next_tab");
   otter::test::run_command(app, "git_panel_prev_tab");
@@ -17257,4 +17274,120 @@ TEST_CASE("git panel: right and bottom docking also collapse and restore") {
     else
       CHECK(restored.h == doctest::Approx(before.h).epsilon(0.02));
   }
+}
+
+// WP6 (phase 20): the plugin manager lists the catalog by root, toggles a
+// user plugin through the registry, survives a reload, and closes back to
+// the default layout.
+TEST_CASE("plugin manager lists the catalog and toggles a plugin") {
+  REQUIRE(g_dummy_env);
+  const std::string dir =
+      otter::test::fresh_temp_dir("otter_plugin_manager_cfg");
+  std::filesystem::create_directories(std::filesystem::path(dir) / "plugins");
+  {
+    std::ofstream out(std::filesystem::path(dir) / "plugins" / "toggle.lua",
+                      std::ios::binary);
+    out << "-- @permissions: ui_control\n"
+           "otter.config.set('toggle_ran', true)\n";
+  }
+  const Scoped_env_var no_plugin("OTTER_NO_PLUGIN", nullptr);
+  const Scoped_env_var no_config("OTTER_NO_CONFIG", nullptr);
+  const Scoped_env_var config_dir("OTTER_CONFIG_DIR", dir.c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  app.script()->loader()->load_all("");
+  REQUIRE(app.script()->loader()->is_loaded("toggle"));
+  run_command(app, "plugin_manager");
+  REQUIRE(app.plugin_view() != nullptr);
+
+  bool saw_header = false;
+  bool saw_plugin = false;
+  for (const auto &row : app.plugin_view()->rows()) {
+    if (row.action < 0 && row.label == "User plugins")
+      saw_header = true;
+    if (row.id == "user-plugin:toggle") {
+      saw_plugin = true;
+      CHECK(row.enabled);
+      CHECK(row.loaded);
+      CHECK(row.detail.find("ui_control") != std::string::npos);
+      CHECK(row.detail.find("directive") != std::string::npos);
+    }
+  }
+  CHECK(saw_header);
+  CHECK(saw_plugin);
+
+  // A reload requested through the Lua API (no App-side reopen flags) also
+  // restores the manager: service_timers observes the reload generation.
+  {
+    sol::state_view view(app.script()->lua_state()->raw());
+    REQUIRE(view.safe_script("assert(otter.plugin.reload())").valid());
+  }
+  app.service_timers_for_test();
+  REQUIRE(app.plugin_view() != nullptr);
+
+  REQUIRE(app.plugin_view()->select_id("user-plugin:toggle"));
+  run_command(app, "plugin_activate");
+  const auto *record = app.script()->plugins().find("user-plugin:toggle");
+  REQUIRE(record != nullptr);
+  CHECK_FALSE(record->enabled);
+  CHECK(std::filesystem::exists(std::filesystem::path(dir) / "plugins.json"));
+  REQUIRE(app.plugin_view()->select_id("user-plugin:toggle"));
+
+  // The reload is deferred to the service tick and keeps the manager open
+  // with rebuilt rows.
+  run_command(app, "plugin_reload");
+  app.service_timers_for_test();
+  REQUIRE(app.plugin_view() != nullptr);
+  CHECK(app.plugin_view()->select_id("user-plugin:toggle"));
+
+  run_command(app, "plugin_manager_close");
+  CHECK(app.plugin_view() == nullptr);
+  CHECK(app.focus_manager().find("plugins") == nullptr);
+}
+
+// WP7 (phase 20): an untrusted workspace with candidates raises one modal
+// card; answering "Trust and load" records the decision, reloads, and the
+// workspace plugin runs.
+TEST_CASE("untrusted workspace plugins prompt and trust on answer") {
+  REQUIRE(g_dummy_env);
+  const Scoped_env_var workspace_on("OTTER_NO_WORKSPACE_PLUGINS", nullptr);
+  const Scoped_env_var no_trust("OTTER_TRUST_WORKSPACE", nullptr);
+  const std::string dir =
+      otter::test::fresh_temp_dir("otter_ws_trust_prompt");
+  const std::filesystem::path plugins = std::filesystem::path(dir) /
+                                        ".otter" / "plugins";
+  std::filesystem::create_directories(plugins);
+  {
+    std::ofstream out(plugins / "p.lua", std::ios::binary);
+    out << "otter.config.set('ws_trust_loaded', true)\n";
+  }
+  const std::string cfg =
+      otter::test::fresh_temp_dir("otter_ws_trust_cfg");
+  std::filesystem::create_directories(cfg);
+  const Scoped_env_var config_dir("OTTER_CONFIG_DIR", cfg.c_str());
+
+  App app;
+  otter::test::hide_files_panel(app);
+  // The loader's scan is what installs the state directory (plugins.json /
+  // trust files); the switch prompt then has somewhere to persist.
+  app.script()->loader()->load_all("");
+  REQUIRE(app.set_workspace(dir));
+  REQUIRE(app.popup_modal_active());
+  CHECK(app.popup_front_title() == "Workspace plugins");
+  CHECK_FALSE(app.script()->loader()->is_loaded("p"));
+
+  app.popup_run_action(0); // "Trust and load"
+  // The trust action requests the reload; the service tick consumes it.
+  app.service_timers_for_test();
+  CHECK(app.script()->loader()->is_loaded("p"));
+  CHECK(app.script()->config().has("ws_trust_loaded"));
+  const std::string canonical = otter::platform::path_to_utf8(
+      otter::platform::canon_or_same(
+          otter::platform::path_from_utf8(dir)));
+  const std::string trust_file = otter::history::hashed_key_path(
+      otter::platform::path_from_utf8(cfg), "workspaces", canonical,
+      ".trust.json");
+  CHECK(std::filesystem::exists(trust_file));
+  app.popup_dismiss(true);
 }

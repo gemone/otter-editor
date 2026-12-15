@@ -1,0 +1,8 @@
+{
+  "name": "wordcount",
+  "version": "1.0.0",
+  "description": "Count words, lines and bytes in the focused buffer",
+  "type": "lua",
+  "permissions": ["ui_control"],
+  "entry": "init.lua"
+}

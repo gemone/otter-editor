@@ -2,6 +2,7 @@
 -- Copy the examples/ directory to your config dir to try it:
 --   mkdir -p ~/.config/otter && cp -r examples/* ~/.config/otter/
 -- Every section is independent; comment out anything you dislike.
+-- @permissions: document_write, ui_control
 
 -- -- keys ------------------------------------------------------------------
 -- Bind into the base layer (state and mode layers outrank it).

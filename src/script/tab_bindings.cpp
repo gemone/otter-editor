@@ -135,8 +135,10 @@ void Tab_bindings::bind_all(sol::state &lua) {
   // report the single-tab case (switch_tab(0) on one tab refuses as
   // already-active) as the binding's false.
 
-  tab.set_function("switch_to", [app](sol::object index_obj) {
+  tab.set_function("switch_to", [app, &engine](sol::object index_obj) {
     return session_guarded("otter.tab.switch_to", app, false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.tab.switch_to");
       const auto index = read_index("otter.tab.switch_to", index_obj);
       if (!index)
         return false;
@@ -145,23 +147,29 @@ void Tab_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "tab.switch_to", "index:integer", "boolean");
 
-  tab.set_function("switch_next", [app]() {
+  tab.set_function("switch_next", [app, &engine]() {
     return session_guarded("otter.tab.switch_next", app, false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.tab.switch_next");
       return app->switch_tab((app->active_tab_index() + 1) % app->tab_count());
     });
   });
   record_api_entry(manifest, "tab.switch_next", "", "boolean");
 
-  tab.set_function("switch_prev", [app]() {
+  tab.set_function("switch_prev", [app, &engine]() {
     return session_guarded("otter.tab.switch_prev", app, false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.tab.switch_prev");
       return app->switch_tab((app->active_tab_index() + app->tab_count() - 1) %
                              app->tab_count());
     });
   });
   record_api_entry(manifest, "tab.switch_prev", "", "boolean");
 
-  tab.set_function("open", [app](sol::object path_obj) {
+  tab.set_function("open", [app, &engine](sol::object path_obj) {
     return guarded("otter.tab.open", false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.tab.open");
       // Open-or-switch, the load_file contract: an already-open file
       // switches to its tab, a new one opens a new tab (replacing a clean
       // untitled placeholder).
@@ -173,8 +181,10 @@ void Tab_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "tab.open", "path:string", "boolean");
 
-  tab.set_function("new_untitled", [app]() {
+  tab.set_function("new_untitled", [app, &engine]() {
     return session_guarded("otter.tab.new_untitled", app, false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.tab.new_untitled");
       // tab_new's bool IS the refusal report (the streaming-edit guard);
       // the old body returned true even when the append refused.
       return app->tab_new();
@@ -182,8 +192,10 @@ void Tab_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "tab.new_untitled", "", "boolean");
 
-  tab.set_function("close", [app](sol::object index_obj) {
+  tab.set_function("close", [app, &engine](sol::object index_obj) {
     return session_guarded("otter.tab.close", app, false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.tab.close");
       // close() / close(nil) target the ACTIVE tab — the tab_close
       // command's seam; a non-nil non-number argument is misuse (one
       // warning). Out-of-range stays the App's false.
@@ -197,8 +209,10 @@ void Tab_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "tab.close", "index:integer?", "boolean");
 
-  tab.set_function("close_all", [app]() {
+  tab.set_function("close_all", [app, &engine]() {
     return session_guarded("otter.tab.close_all", app, false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.tab.close_all");
       // Bounded by the tab list at entry: each round closes the active
       // tab and the loop stops at the FIRST refusal (a dirty tab opens
       // one card, reports false, ends the loop). The last close swaps in
@@ -213,9 +227,12 @@ void Tab_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "tab.close_all", "", "boolean");
 
-  tab.set_function("reopen", [app]() {
-    return session_guarded("otter.tab.reopen", app, false,
-                           [&]() { return app->tab_reopen(); });
+  tab.set_function("reopen", [app, &engine]() {
+    return session_guarded("otter.tab.reopen", app, false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.tab.reopen");
+      return app->tab_reopen();
+    });
   });
   record_api_entry(manifest, "tab.reopen", "", "boolean");
 
@@ -226,14 +243,19 @@ void Tab_bindings::bind_all(sol::state &lua) {
   // the per-tab opened hooks exactly like the startup one.
   sol::table session = otter["session"].get_or_create<sol::table>();
 
-  session.set_function("save", [app]() {
-    return session_guarded("otter.session.save", app, false,
-                           [&]() { return app->save_session(); });
+  session.set_function("save", [app, &engine]() {
+    return session_guarded("otter.session.save", app, false, [&]() {
+      engine.require_permission(Permission::session_write,
+                                "otter.session.save");
+      return app->save_session();
+    });
   });
   record_api_entry(manifest, "session.save", "", "boolean");
 
-  session.set_function("restore", [app]() {
+  session.set_function("restore", [app, &engine]() {
     return session_guarded("otter.session.restore", app, false, [&]() {
+      engine.require_permission(Permission::session_write,
+                                "otter.session.restore");
       // True only when at least one row produced a tab: restore_session
       // early-returns 0 on the gate, a missing/corrupt file and the
       // nothing-restored pass — "true when it ran" would be false on
@@ -243,9 +265,12 @@ void Tab_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "session.restore", "", "boolean");
 
-  session.set_function("clear", [app]() {
-    return session_guarded("otter.session.clear", app, false,
-                           [&]() { return app->clear_session(); });
+  session.set_function("clear", [app, &engine]() {
+    return session_guarded("otter.session.clear", app, false, [&]() {
+      engine.require_permission(Permission::session_write,
+                                "otter.session.clear");
+      return app->clear_session();
+    });
   });
   record_api_entry(manifest, "session.clear", "", "boolean");
 

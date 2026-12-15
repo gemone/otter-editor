@@ -141,6 +141,8 @@ void Editor_bindings::bind_all(sol::state &lua) {
   // result is false when no row survived. Byte-based programmatic block
   // creation — the same geometry alt+shift+drag builds.
   editor.set_function("select_ranges", [&engine](sol::object rows) -> bool {
+    engine.require_permission(Permission::editor_control,
+                              "otter.editor.select_ranges");
     app::App *app = engine.app();
     document::Document *doc = engine.focused_doc();
     if (app == nullptr || doc == nullptr)
@@ -202,6 +204,8 @@ void Editor_bindings::bind_all(sol::state &lua) {
   // around the text (pixels, 0..400); omitted fields keep their value.
   editor.set_function(
       "configure", [&engine](sol::optional<sol::table> options) -> bool {
+        engine.require_permission(Permission::editor_control,
+                                  "otter.editor.configure");
         app::App *app = engine.app();
         if (app == nullptr)
           return warn_false("otter.editor.configure", "no editor session");

@@ -133,6 +133,9 @@ otter_test("output_view", "ui")
 -- The git panel content: row geometry, wheel scrolling, rect-local press
 -- hit-testing and rebuild selection preservation against a recording Backend.
 otter_test("git_view", {"ui_panel", "render"})
+-- The plugin manager content: sectioned rows, header-skipping navigation,
+-- id selection and activation delivery (no window, no backend).
+otter_test("plugin_view", {"ui_panel", "render"})
 -- Terminal core: key/mod/UTF-8 vocabulary plus a gated real-PTY smoke
 -- (OTTER_TERMINAL=1); the default suite never spawns a shell.
 otter_test("terminal", "terminal")

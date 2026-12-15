@@ -262,8 +262,9 @@ void View_bindings::bind_all(sol::state &lua) {
   // -- otter.panel ------------------------------------------------------
   sol::table panel = otter["panel"].get_or_create<sol::table>();
 
-  panel.set_function("focus", [app](sol::object id_obj) {
+  panel.set_function("focus", [app, &engine](sol::object id_obj) {
     return guarded("otter.panel.focus", false, [&]() {
+      engine.require_permission(Permission::ui_control, "otter.panel.focus");
       ui::Panel *target = panel_for(app, "otter.panel.focus", id_obj);
       if (target == nullptr)
         return false;
@@ -300,8 +301,11 @@ void View_bindings::bind_all(sol::state &lua) {
       });
   record_api_entry(manifest, "panel.list", "", "string[]");
 
-  panel.set_function("create", [app](sol::object id_obj, sol::object kind_obj) {
+  panel.set_function("create", [app, &engine](sol::object id_obj,
+                                              sol::object kind_obj) {
     return guarded("otter.panel.create", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.panel.create");
       if (app == nullptr)
         return warn_false("otter.panel.create", "no editor session");
       const auto id = read_string("otter.panel.create", id_obj);
@@ -324,8 +328,10 @@ void View_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "panel.create", "id:string, kind:string",
                    "boolean");
 
-  panel.set_function("destroy", [app](sol::object id_obj) {
+  panel.set_function("destroy", [app, &engine](sol::object id_obj) {
     return guarded("otter.panel.destroy", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.panel.destroy");
       if (app == nullptr)
         return warn_false("otter.panel.destroy", "no editor session");
       const auto id = read_string("otter.panel.destroy", id_obj);
@@ -344,6 +350,8 @@ void View_bindings::bind_all(sol::state &lua) {
   panel.set_function(
       "unbind", [app, &engine](sol::object id_obj, sol::object seq_obj) {
         return guarded("otter.panel.unbind", false, [&]() {
+          engine.require_permission(Permission::ui_control,
+                                    "otter.panel.unbind");
           ui::Panel *target = panel_for(app, "otter.panel.unbind", id_obj);
           if (target == nullptr || target->key_layer() == nullptr)
             return false;
@@ -367,15 +375,17 @@ void View_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "panel.kind", "id:string", "string");
 
-  panel.set_function("show", [app](sol::object id_obj) {
+  panel.set_function("show", [app, &engine](sol::object id_obj) {
     return guarded("otter.panel.show", false, [&]() {
+      engine.require_permission(Permission::ui_control, "otter.panel.show");
       return set_visible(app, "otter.panel.show", id_obj, true);
     });
   });
   record_api_entry(manifest, "panel.show", "id:string", "boolean");
 
-  panel.set_function("hide", [app](sol::object id_obj) {
+  panel.set_function("hide", [app, &engine](sol::object id_obj) {
     return guarded("otter.panel.hide", false, [&]() {
+      engine.require_permission(Permission::ui_control, "otter.panel.hide");
       return set_visible(app, "otter.panel.hide", id_obj, false);
     });
   });
@@ -392,6 +402,8 @@ void View_bindings::bind_all(sol::state &lua) {
   panel.set_function(
       "bind", [app, &engine](sol::object id_obj, sol::object spec) {
         return guarded("otter.panel.bind", false, [&]() {
+          engine.require_permission(Permission::ui_control,
+                                    "otter.panel.bind");
           if (spec.get_type() != sol::type::table)
             return warn_false("otter.panel.bind", "bind needs a binding table");
           ui::Panel *target = panel_for(app, "otter.panel.bind", id_obj);
@@ -411,8 +423,9 @@ void View_bindings::bind_all(sol::state &lua) {
   // -- otter.layout -----------------------------------------------------
   sol::table layout = otter["layout"].get_or_create<sol::table>();
 
-  layout.set_function("set", [app](sol::object spec) {
+  layout.set_function("set", [app, &engine](sol::object spec) {
     return guarded("otter.layout.set", false, [&]() {
+      engine.require_permission(Permission::ui_control, "otter.layout.set");
       if (app == nullptr)
         return warn_false("otter.layout.set", "no editor session");
       if (spec.get_type() != sol::type::table)
@@ -444,8 +457,10 @@ void View_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "layout.set", "spec:table", "boolean");
 
-  layout.set_function("toggle", [app](sol::object id_obj) {
+  layout.set_function("toggle", [app, &engine](sol::object id_obj) {
     return guarded("otter.layout.toggle", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.layout.toggle");
       const ui::Panel *target = panel_for(app, "otter.layout.toggle", id_obj);
       if (target == nullptr)
         return false;
@@ -455,22 +470,27 @@ void View_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "layout.toggle", "id:string", "boolean");
 
-  layout.set_function("show", [app](sol::object id_obj) {
+  layout.set_function("show", [app, &engine](sol::object id_obj) {
     return guarded("otter.layout.show", false, [&]() {
+      engine.require_permission(Permission::ui_control, "otter.layout.show");
       return set_visible(app, "otter.layout.show", id_obj, true);
     });
   });
   record_api_entry(manifest, "layout.show", "id:string", "boolean");
 
-  layout.set_function("hide", [app](sol::object id_obj) {
+  layout.set_function("hide", [app, &engine](sol::object id_obj) {
     return guarded("otter.layout.hide", false, [&]() {
+      engine.require_permission(Permission::ui_control, "otter.layout.hide");
       return set_visible(app, "otter.layout.hide", id_obj, false);
     });
   });
   record_api_entry(manifest, "layout.hide", "id:string", "boolean");
 
-  layout.set_function("resize", [app](sol::object id_obj, sol::object ratio) {
+  layout.set_function("resize", [app, &engine](sol::object id_obj,
+                                               sol::object ratio) {
     return guarded("otter.layout.resize", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.layout.resize");
       if (app == nullptr)
         return warn_false("otter.layout.resize", "no editor session");
       const auto id = read_string("otter.layout.resize", id_obj);
@@ -519,8 +539,10 @@ void View_bindings::bind_all(sol::state &lua) {
   // -- otter.editor wrap knobs -----------------------------------------
   // otter.editor already exists (Editor_bindings): add the soft-wrap pair.
   sol::table editor = otter["editor"].get_or_create<sol::table>();
-  editor.set_function("set_wrap", [app](sol::object enabled) {
+  editor.set_function("set_wrap", [app, &engine](sol::object enabled) {
     return guarded("otter.editor.set_wrap", false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.editor.set_wrap");
       if (app == nullptr)
         return warn_false("otter.editor.set_wrap", "no editor session");
       if (enabled.get_type() != sol::type::boolean)
@@ -543,8 +565,10 @@ void View_bindings::bind_all(sol::state &lua) {
   // -- otter.editor caret shape ----------------------------------------
   // A view setting: modal configs call this from their state hooks instead
   // of the view inspecting the state registry.
-  editor.set_function("set_caret", [app](sol::object style) {
+  editor.set_function("set_caret", [app, &engine](sol::object style) {
     return guarded("otter.editor.set_caret", false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.editor.set_caret");
       if (app == nullptr)
         return warn_false("otter.editor.set_caret", "no editor session");
       if (!style.is<std::string>())
@@ -592,8 +616,9 @@ void View_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "font.list", "", "table");
 
-  font.set_function("set", [app](sol::object name) -> bool {
+  font.set_function("set", [app, &engine](sol::object name) -> bool {
     return guarded("otter.font.set", false, [&]() {
+      engine.require_permission(Permission::ui_control, "otter.font.set");
       if (app == nullptr)
         return warn_false("otter.font.set", "no editor session");
       if (!name.is<std::string>())
@@ -609,8 +634,10 @@ void View_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "font.set", "family:string", "boolean");
 
-  font.set_function("open_picker", [app]() -> bool {
+  font.set_function("open_picker", [app, &engine]() -> bool {
     return guarded("otter.font.open_picker", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.font.open_picker");
       if (app == nullptr)
         return warn_false("otter.font.open_picker", "no editor session");
       app->open_font_picker();
@@ -642,8 +669,10 @@ void View_bindings::bind_all(sol::state &lua) {
   // their tab stops and draw as blanks. A table configures vim-'listchars'
   // style markers; each marker must occupy exactly one display cell so the
   // column model stays exact.
-  editor.set_function("set_tab_width", [app](sol::object width) {
+  editor.set_function("set_tab_width", [app, &engine](sol::object width) {
     return guarded("otter.editor.set_tab_width", false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.editor.set_tab_width");
       if (app == nullptr)
         return warn_false("otter.editor.set_tab_width", "no editor session");
       if (width.get_type() != sol::type::number)
@@ -677,7 +706,7 @@ void View_bindings::bind_all(sol::state &lua) {
   // stop; trail/space/eol replace one cell).
   const auto read_marker = [](std::string_view where, sol::object value,
                               std::string *out) -> bool {
-    if (value.get_type() == sol::type::nil)
+    if (value.get_type() == sol::type::lua_nil)
       return true;
     if (value.get_type() == sol::type::boolean && !value.as<bool>())
       return true; // false disables that category
@@ -696,8 +725,11 @@ void View_bindings::bind_all(sol::state &lua) {
     return true;
   };
 
-  editor.set_function("set_whitespace", [app, read_marker](sol::object spec) {
+  editor.set_function("set_whitespace", [app, read_marker,
+                                         &engine](sol::object spec) {
     return guarded("otter.editor.set_whitespace", false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.editor.set_whitespace");
       if (app == nullptr)
         return warn_false("otter.editor.set_whitespace", "no editor session");
       ui::Editor_view::Whitespace whitespace;

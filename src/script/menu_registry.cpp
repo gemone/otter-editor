@@ -6,7 +6,7 @@
 namespace otter::script {
 
 void MenuRegistry::add(std::string name, std::string for_kind, std::string ext,
-                       sol::protected_function fn) {
+                       sol::protected_function fn, std::string owner) {
   // Duplicate name = replace in place: the registration order stays stable
   // for the card machinery (an override lands where the original did).
   for (Row &row : rows_) {
@@ -14,11 +14,12 @@ void MenuRegistry::add(std::string name, std::string for_kind, std::string ext,
       row.for_kind = std::move(for_kind);
       row.ext = std::move(ext);
       row.fn = std::move(fn);
+      row.owner = std::move(owner);
       return;
     }
   }
-  rows_.push_back(
-      Row{std::move(name), std::move(for_kind), std::move(ext), std::move(fn)});
+  rows_.push_back(Row{std::move(name), std::move(for_kind), std::move(ext),
+                      std::move(fn), std::move(owner)});
 }
 
 bool MenuRegistry::matches(const Row &row, bool is_dir, std::string_view ext) {

@@ -3,6 +3,7 @@
 target("otter")
     set_kind("binary")
     set_languages("c++23")
+    set_version(otter_version())
     otter_asan_policy()
     add_deps("app", "syntax")
     add_files("$(projectdir)/src/main.cpp")

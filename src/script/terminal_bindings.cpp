@@ -23,15 +23,21 @@ void Terminal_bindings::bind_all(sol::state &lua) {
   sol::table otter = lua["otter"].get_or_create<sol::table>();
   sol::table terminal = otter["terminal"].get_or_create<sol::table>();
 
-  terminal.set_function("open", [app]() {
-    return session_guarded("otter.terminal.open", app, false,
-                           [app] { return app->terminal_open(); });
+  terminal.set_function("open", [app, &engine]() {
+    return session_guarded("otter.terminal.open", app, false, [app, &engine] {
+      engine.require_permission(Permission::process_spawn,
+                                "otter.terminal.open");
+      return app->terminal_open();
+    });
   });
   record_api_entry(manifest, "terminal.open", "", "boolean");
 
-  terminal.set_function("close", [app]() {
-    return session_guarded("otter.terminal.close", app, false,
-                           [app] { return app->terminal_close(); });
+  terminal.set_function("close", [app, &engine]() {
+    return session_guarded("otter.terminal.close", app, false, [app, &engine] {
+      engine.require_permission(Permission::process_spawn,
+                                "otter.terminal.close");
+      return app->terminal_close();
+    });
   });
   record_api_entry(manifest, "terminal.close", "", "boolean");
 
@@ -41,8 +47,10 @@ void Terminal_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "terminal.running", "", "boolean");
 
-  terminal.set_function("send", [app](sol::object text_obj) {
+  terminal.set_function("send", [app, &engine](sol::object text_obj) {
     return session_guarded("otter.terminal.send", app, false, [&] {
+      engine.require_permission(Permission::process_spawn,
+                                "otter.terminal.send");
       const auto text = read_string("otter.terminal.send", text_obj);
       if (!text)
         return false;
@@ -51,9 +59,11 @@ void Terminal_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "terminal.send", "text:string", "boolean");
 
-  terminal.set_function("spawn", [app](sol::object shell_obj,
-                                       sol::object dir_obj) {
+  terminal.set_function("spawn", [app, &engine](sol::object shell_obj,
+                                                sol::object dir_obj) {
     return session_guarded("otter.terminal.spawn", app, false, [&] {
+      engine.require_permission(Permission::process_spawn,
+                                "otter.terminal.spawn");
       const auto shell = read_string("otter.terminal.spawn", shell_obj);
       if (!shell)
         return false;

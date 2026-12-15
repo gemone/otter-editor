@@ -4,6 +4,7 @@
 #pragma once
 
 #include "script/mode_key.h"
+#include "script/plugin_scope.h"
 
 #include <sol/sol.hpp>
 
@@ -34,8 +35,14 @@ class HookDispatcher {
 
 public:
   // Register a callback at one registration point. Adding the same key
-  // twice keeps both entries (emitted in registration order).
-  void add(ModeKey key, sol::protected_function fn);
+  // twice keeps both entries (emitted in registration order). `owner` is
+  // the registering plugin's id ("" = host), re-pushed when the callback
+  // runs (phase 20).
+  void add(ModeKey key, sol::protected_function fn, std::string owner = {});
+
+  // The owner stack is owned by the engine and stable for the registry's
+  // lifetime; null is legal in registry-only tests.
+  void set_owners(Owner_stack *owners) { owners_ = owners; }
 
   // Remove the first entry whose key AND function match (sol functions
   // compare by underlying reference); false when nothing matched.
@@ -68,7 +75,10 @@ public:
         if (entry.key != key)
           continue;
         // Args pass as lvalues: the same values reach every callback
-        // (forwarding would move-from on the first one).
+        // (forwarding would move-from on the first one). The registering
+        // owner is active for the call, so a permission check inside the
+        // callback sees its own plugin, not the emitter.
+        Plugin_scope scope(owners_, entry.owner);
         const sol::protected_function_result r = entry.fn(args...);
         if (!r.valid()) {
           const sol::error e = r;
@@ -90,7 +100,11 @@ public:
   // The registrations as plain rows: the rollback copies these (a copied
   // sol function is a registry reference, valid while the state lives —
   // exactly as long as the snapshot itself).
-  using Row = std::pair<ModeKey, sol::protected_function>;
+  struct Row {
+    ModeKey key;
+    sol::protected_function fn;
+    std::string owner;
+  };
   [[nodiscard]] std::vector<Row> snapshot() const;
   // Replace the whole registration set with `rows` (the rollback path).
   void restore(const std::vector<Row> &rows);
@@ -109,11 +123,13 @@ private:
   struct Entry {
     ModeKey key;
     sol::protected_function fn;
+    std::string owner;
   };
 
   // At most one failure line per event name per 60 s.
   void warn_limited(std::string_view name, std::string_view detail);
 
+  Owner_stack *owners_ = nullptr;
   std::vector<Entry> entries_;
   std::unordered_set<std::string> pending_;
   std::unordered_map<std::string, std::chrono::steady_clock::time_point>

@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "script/plugin_scope.h"
+
 #include <sol/sol.hpp>
 
 #include <chrono>
@@ -34,11 +36,14 @@ public:
     std::string label;
     std::string key;
     sol::protected_function run;
+    std::string owner;
   };
 
   // Store one callback; the ref is (generation << 32) | id. Never 0.
+  // `owner` is the registering plugin's id ("" = host), re-pushed when
+  // the action runs (phase 20).
   std::uint64_t add(std::string label, std::string key,
-                    sol::protected_function fn);
+                    sol::protected_function fn, std::string owner = {});
   // Resolve + call. `ran` also covers a Lua error (logged, rate-limited:
   // actions share the command-handler contract and must not throw).
   enum class Outcome { ran, stale_generation, gone };
@@ -67,11 +72,16 @@ public:
   }
   void restore(Rows rows) { rows_ = std::move(rows); }
 
+  // The owner stack is owned by the engine and stable for the registry's
+  // lifetime; null is legal in registry-only tests.
+  void set_owners(Owner_stack *owners) { owners_ = owners; }
+
 private:
   // At most one failure line per second (an action error is not fatal).
   void warn_limited(std::string_view detail);
 
   Rows rows_;
+  Owner_stack *owners_ = nullptr;
   std::uint64_t next_id_ = 1; // monotonic, never reset
   std::uint64_t generation_ = 1;
   std::chrono::steady_clock::time_point last_warn_{};

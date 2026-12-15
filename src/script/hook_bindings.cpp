@@ -41,7 +41,8 @@ void Hook_bindings::bind_all(sol::state &lua) {
       "add",
       [&engine](const std::string &name, sol::protected_function fn,
                 sol::variadic_args va) {
-        engine.hooks().add(ModeKey{name, mode_option(va)}, std::move(fn));
+        engine.hooks().add(ModeKey{name, mode_option(va)}, std::move(fn),
+                           std::string(engine.current_owner()));
       });
   record_api_entry(manifest, "hook.add", "name:string, fn:function, {mode?}=",
                    "");

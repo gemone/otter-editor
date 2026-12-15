@@ -606,6 +606,11 @@ void App::rebuild_dashboard_rows() {
   folder.label = "Open folder... (pick any directory as the workspace)";
   folder.action = 3;
   rows.push_back(std::move(folder));
+  ui::Dashboard_view::Row plugins;
+  plugins.label = "Manage plugins...";
+  plugins.detail = "enable, disable, trust workspace";
+  plugins.action = 4;
+  rows.push_back(std::move(plugins));
   dashboard_->set_rows(std::move(rows));
   dashboard_->set_title("Otter", "enter open, up/down move, j/k");
 }
@@ -638,6 +643,12 @@ void App::dashboard_activate_row(const ui::Dashboard_view::Row &row) {
     exit_dashboard_to_default();
     workspace_switch();
     return;
+  case 4:
+    // The plugin manager replaces the dashboard as the whole window; its
+    // close command restores the default layout.
+    exit_dashboard_to_default();
+    open_plugin_manager();
+    return;
   default:
     return;
   }
@@ -650,6 +661,7 @@ void App::exit_dashboard_to_default() {
   if (!dashboard_active_)
     return;
   dashboard_active_ = false;
+  reload_reopen_dashboard_ = false; // an explicit exit wins over a reopen
   set_panel_layout(make_default_panel_layout());
   static_cast<void>(focus_manager_.set_focus(primary_pane().id));
 }

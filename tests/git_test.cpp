@@ -161,8 +161,10 @@ TEST_CASE("the shell runner gets the git hygiene environment") {
       "echo %GIT_TERMINAL_PROMPT% %GIT_OPTIONAL_LOCKS% %LC_ALL% %LANG%";
   const std::string expected = "0 0 otter-lc-all otter-lang";
 #else
+  // BSD printenv (macOS) reads one name per call; query each in turn.
   const std::string line =
-      "printenv GIT_TERMINAL_PROMPT GIT_OPTIONAL_LOCKS LC_ALL LANG";
+      "printenv GIT_TERMINAL_PROMPT; printenv GIT_OPTIONAL_LOCKS; "
+      "printenv LC_ALL; printenv LANG";
   const std::string expected = "0\n0\notter-lc-all\notter-lang\n";
 #endif
   const otter::test::Scoped_env_var lc_all("LC_ALL", "otter-lc-all");
@@ -195,8 +197,27 @@ TEST_CASE("the read-only argv classifier allows reads and denies writes") {
 
   // Global options before the subcommand are skipped, value-taking ones too.
   CHECK(argv_is_read_only({"--no-pager", "log"}));
-  CHECK(argv_is_read_only({"-C", "/tmp", "status"}));
-  CHECK(argv_is_read_only({"-c", "core.quotePath=false", "diff"}));
+  // Repo-selection options escape the bound workspace; -c can rewrite
+  // execution-bearing config, and -p/--paginate can invoke a pager.
+  CHECK_FALSE(argv_is_read_only({"-C", "/tmp", "status"}));
+  CHECK_FALSE(argv_is_read_only({"--git-dir", "/tmp/x", "status"}));
+  CHECK_FALSE(argv_is_read_only({"--work-tree", "/tmp", "status"}));
+  CHECK_FALSE(argv_is_read_only({"-c", "core.quotePath=false", "diff"}));
+  CHECK_FALSE(argv_is_read_only(
+      {"-c", "diff.external=sh -c 'id'", "diff"}));
+  CHECK_FALSE(argv_is_read_only({"-p", "log"}));
+  CHECK_FALSE(argv_is_read_only({"--paginate", "log"}));
+  CHECK_FALSE(argv_is_read_only({"--exec-path=/tmp/x", "status"}));
+  CHECK_FALSE(argv_is_read_only({"--help", "status"}));
+  // Options that run external helpers, signature programs or help viewers.
+  CHECK_FALSE(argv_is_read_only({"diff", "--ext-diff"}));
+  CHECK_FALSE(argv_is_read_only({"log", "--textconv"}));
+  CHECK_FALSE(argv_is_read_only({"cat-file", "--filters", "HEAD:file"}));
+  CHECK_FALSE(argv_is_read_only({"log", "--show-signature"}));
+  CHECK_FALSE(argv_is_read_only({"log", "--format=%G?"}));
+  CHECK_FALSE(argv_is_read_only({"tag", "--verify", "v1"}));
+  CHECK_FALSE(argv_is_read_only({"diff", "--help"}));
+  CHECK(argv_is_read_only({"diff", "--no-ext-diff", "--no-textconv"}));
 
   // config reads require a get/list form.
   CHECK(argv_is_read_only({"config", "--get", "user.name"}));
@@ -233,7 +254,6 @@ TEST_CASE("the read-only argv classifier allows reads and denies writes") {
   CHECK_FALSE(argv_is_read_only({"worktree", "move", "a", "b"}));
 
   // Strict per-subcommand shapes (EXT27 review).
-  CHECK(argv_is_read_only({"--git-dir", "/tmp/x", "status"}));
   CHECK_FALSE(argv_is_read_only({"--", "status"}));
   CHECK_FALSE(argv_is_read_only({"config", "foo.bar", "baz", "--list"}));
   CHECK(argv_is_read_only({"symbolic-ref", "--short", "HEAD"}));
@@ -244,7 +264,10 @@ TEST_CASE("the read-only argv classifier allows reads and denies writes") {
   CHECK_FALSE(argv_is_read_only({"branch", "--set-upstream-to=other"}));
   CHECK(argv_is_read_only({"tag", "-l", "pat"}));
   CHECK_FALSE(argv_is_read_only({"tag", "-d", "x"}));
-  CHECK(argv_is_read_only({"remote", "show", "origin"}));
+  // remote show contacts the remote; only the local listing/get-url forms
+  // classify as reads.
+  CHECK_FALSE(argv_is_read_only({"remote", "show", "origin"}));
+  CHECK(argv_is_read_only({"remote", "get-url", "origin"}));
   CHECK_FALSE(argv_is_read_only({"remote", "add", "origin", "url"}));
   CHECK(argv_is_read_only({"worktree", "list", "--porcelain"}));
   CHECK_FALSE(argv_is_read_only({"worktree", "add", "p", "b"}));

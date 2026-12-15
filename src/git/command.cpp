@@ -180,7 +180,7 @@ bool tag_query_flag(const std::string &token) {
       "-l",          "--list",      "--contains", "--no-contains",
       "--points-at", "--merged",    "--no-merged", "--columns",
       "--column",    "--no-column", "-n",         "--ignore-case",
-      "--verify",    "--no-color"};
+      "--no-color"};
   for (std::string_view flag : kExact)
     if (token == flag)
       return true;
@@ -214,9 +214,22 @@ bool argv_is_read_only(const std::vector<std::string> &argv) {
       return false;
     if (token.empty() || token.front() != '-')
       break; // the subcommand
-    if (token == "-C" || token == "-c" || token == "--git-dir" ||
-        token == "--work-tree" || token == "--namespace" ||
-        token == "--exec-path" || token == "--super-prefix")
+    // Global options that can execute an external program or rewrite config
+    // are never read-only: -c can set diff.external / core.pager / aliases,
+    // --exec-path can swap git's own binaries, and -p/--paginate can invoke
+    // an arbitrary pager.
+    if (token == "-c" || token.starts_with("-c") || token == "--config-env" ||
+        token.starts_with("--config-env=") || token == "--exec-path" ||
+        token.starts_with("--exec-path=") || token == "-p" ||
+        token == "--paginate" || token == "--help" || token == "-h" ||
+        token.starts_with("-C") || token == "--git-dir" ||
+        token.starts_with("--git-dir=") || token == "--work-tree" ||
+        token.starts_with("--work-tree=") || token == "--ext-diff" ||
+        token == "--textconv" || token == "--filters" ||
+        token == "--show-signature")
+      return false;
+    if (token == "-C" || token == "--git-dir" || token == "--work-tree" ||
+        token == "--namespace" || token == "--super-prefix")
       index += 2;
     else
       ++index;
@@ -235,7 +248,13 @@ bool argv_is_read_only(const std::vector<std::string> &argv) {
     const bool short_o =
         sub == "diff" || sub == "log" || sub == "show" || sub == "diff-tree";
     for (const std::string &arg : rest) {
-      if (is_equals_or_exact(arg, "--output"))
+      if (arg == "--paginate" || is_equals_or_exact(arg, "--output"))
+        return false;
+      // Options that run external helpers / signature programs / help
+      // viewers are not read-only. The --no-* negations remain allowed.
+      if (arg == "--ext-diff" || arg == "--textconv" || arg == "--filters" ||
+          arg == "--show-signature" || arg == "--help" || arg == "-h" ||
+          arg.find("%G") != std::string::npos)
         return false;
       // `-o <file>` (or -o<file>) redirects output for these subcommands.
       if (short_o && arg.size() >= 2 && arg[0] == '-' && arg[1] == 'o' &&
@@ -313,14 +332,16 @@ bool argv_is_read_only(const std::vector<std::string> &argv) {
     return positionals == 0 || has_query;
   }
 
-  // remote: bare list, `-v/--verbose`, or `show NAME` / `get-url NAME`.
+  // remote: bare list, `-v/--verbose`, or `get-url NAME` (local). `remote
+  // show NAME` contacts the remote / runs transport helpers, so it is not a
+  // client-side read.
   if (sub == "remote") {
     if (rest.empty())
       return true;
     if ((rest.front() == "-v" || rest.front() == "--verbose") &&
         rest.size() == 1)
       return true;
-    if (rest.front() == "show" || rest.front() == "get-url") {
+    if (rest.front() == "get-url") {
       if (rest.size() != 2)
         return false;
       const std::string &name = rest[1];
@@ -344,8 +365,13 @@ bool argv_is_read_only(const std::vector<std::string> &argv) {
       if (arg == "--")
         return false;
       // git forwards diff options here: `--output` redirects to a file, which
-      // is a write. Deny both the split and the equals form.
+      // is a write; external-helper/signature/help options run programs.
       if (is_equals_or_exact(arg, "--output"))
+        return false;
+      if (arg == "--paginate" || arg == "--ext-diff" ||
+          arg == "--textconv" || arg == "--filters" ||
+          arg == "--show-signature" || arg == "--help" || arg == "-h" ||
+          arg.find("%G") != std::string::npos)
         return false;
       if (expect_value) {
         expect_value = false; // the value of -n / --max-count

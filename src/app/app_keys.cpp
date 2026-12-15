@@ -615,6 +615,30 @@ void App::setup_keymap() {
               "dashboard", gd(&ui::Dashboard_view::list_prev));
   add_command("dashboard_activate", "Dashboard: run the selected row",
               "dashboard", gd(&ui::Dashboard_view::list_activate));
+  // -- plugin manager (phase 20, WP6) -------------------------------------
+  // The manager is a full-window panel over the catalog; its own key layer
+  // binds j/k/Enter/r/q/esc to these commands.
+  add_command("plugin_manager", "Plugins: manage installed plugins", "plugins",
+              [this] { open_plugin_manager(); });
+  add_command("plugin_manager_close", "Plugins: close the manager", "plugins",
+              [this] { close_plugin_manager(); });
+  add_command("plugin_reload", "Plugins: reload every plugin", "plugins",
+              [this] { reload_plugins(); });
+  add_command("plugin_next", "Plugins: select the next row", "plugins",
+              [this] {
+                if (plugin_view_ != nullptr)
+                  plugin_view_->list_next();
+              });
+  add_command("plugin_prev", "Plugins: select the previous row", "plugins",
+              [this] {
+                if (plugin_view_ != nullptr)
+                  plugin_view_->list_prev();
+              });
+  add_command("plugin_activate", "Plugins: toggle the selected plugin",
+              "plugins", [this] {
+                if (plugin_view_ != nullptr)
+                  plugin_view_->list_activate();
+              });
   // The list vocabulary serves every list panel: a focused git panel owns
   // the keys; otherwise the file tree does (the historical target).
   add_command("list_next", "Select the next row", "list", [this] {

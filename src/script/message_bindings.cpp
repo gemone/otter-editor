@@ -55,6 +55,8 @@ void Message_bindings::bind_all(sol::state &lua) {
       [app, &lua, &engine](const std::string &severity, const std::string &text,
                            sol::optional<sol::table> options) -> sol::object {
         sol::state_view view(lua);
+        engine.require_permission(Permission::ui_control,
+                                  "otter.message.post");
         const auto fail = [&](const std::string &message) -> sol::object {
           return sol::make_object(
               view, warn_false("otter.message.post", message));
@@ -156,8 +158,9 @@ void Message_bindings::bind_all(sol::state &lua) {
         std::vector<app::Script_action> actions;
         actions.reserve(validated.size());
         for (Validated &row : validated) {
-          const std::uint64_t ref =
-              engine.actions().add(row.label, row.key, std::move(row.run));
+          const std::uint64_t ref = engine.actions().add(
+              row.label, row.key, std::move(row.run),
+              std::string(engine.current_owner()));
           actions.push_back(
               app::Script_action{std::move(row.label), std::move(row.key), ref});
         }
@@ -169,7 +172,9 @@ void Message_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "message.post",
                    "severity:string, text:string, options?:table", "integer");
 
-  messages.set_function("dismiss", [app](double id) {
+  messages.set_function("dismiss", [app, &engine](double id) {
+    engine.require_permission(Permission::ui_control,
+                              "otter.message.dismiss");
     if (app == nullptr)
       return warn_false("otter.message.dismiss", "no editor session");
     return app->dismiss_lua_message(static_cast<std::uint64_t>(id));
@@ -179,10 +184,10 @@ void Message_bindings::bind_all(sol::state &lua) {
   messages.set_function("current", [app, &lua]() -> sol::object {
     sol::state_view view(lua);
     if (app == nullptr)
-      return sol::nil;
+      return sol::lua_nil;
     const app::Message *message = app->notifications().current();
     if (message == nullptr)
-      return sol::nil;
+      return sol::lua_nil;
     return sol::make_object(view, message_table(lua, *message));
   });
   record_api_entry(manifest, "message.current", "", "table|nil");
@@ -206,7 +211,9 @@ void Message_bindings::bind_all(sol::state &lua) {
 
   messages.set_function(
       "configure",
-      [app](sol::optional<sol::table> options) {
+      [app, &engine](sol::optional<sol::table> options) {
+        engine.require_permission(Permission::ui_control,
+                                  "otter.message.configure");
         if (app == nullptr)
           return warn_false("otter.message.configure", "no editor session");
         if (!options)

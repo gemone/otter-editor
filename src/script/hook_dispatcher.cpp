@@ -9,8 +9,10 @@ namespace otter::script {
 
 const otter::log::Logger HookDispatcher::log_ = {};
 
-void HookDispatcher::add(ModeKey key, sol::protected_function fn) {
-  entries_.push_back(Entry{std::move(key), std::move(fn)});
+void HookDispatcher::add(ModeKey key, sol::protected_function fn,
+                         std::string owner) {
+  entries_.push_back(
+      Entry{std::move(key), std::move(fn), std::move(owner)});
 }
 
 bool HookDispatcher::remove(const ModeKey &key,
@@ -35,7 +37,7 @@ std::vector<HookDispatcher::Row> HookDispatcher::snapshot() const {
   std::vector<Row> rows;
   rows.reserve(entries_.size());
   for (const Entry &entry : entries_)
-    rows.push_back({entry.key, entry.fn});
+    rows.push_back({entry.key, entry.fn, entry.owner});
   return rows;
 }
 
@@ -43,7 +45,7 @@ void HookDispatcher::restore(const std::vector<Row> &rows) {
   entries_.clear();
   entries_.reserve(rows.size());
   for (const Row &row : rows)
-    entries_.push_back(Entry{row.first, row.second});
+    entries_.push_back(Entry{row.key, row.fn, row.owner});
 }
 
 void HookDispatcher::queue(std::string_view name) {

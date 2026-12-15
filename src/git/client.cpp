@@ -7,6 +7,7 @@
 #include "platform/config.h"
 #include "platform/path.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -1709,10 +1710,16 @@ Stash_patch_request Client::request_stash_patch(
   // Pin the output shape against user config exactly like request_diff: no
   // C-quoted paths, no external/textconv drivers, readable three-line
   // context and the a//b/ prefixes even when diff.noprefix is set. The
-  // patch is display text (it never reaches the patch parser). The ref is
-  // the last positional and cannot start with '-'.
+  // prefix flags are overridden through config: newer git's `stash show`
+  // does not forward --src-prefix/--dst-prefix to its inner diff. The patch
+  // is display text (it never reaches the patch parser). The ref is the last
+  // positional and cannot start with '-'.
   std::vector<std::string> args{"-c",
                                 "core.quotePath=false",
+                                "-c",
+                                "diff.noprefix=false",
+                                "-c",
+                                "diff.mnemonicPrefix=false",
                                 "stash",
                                 "show",
                                 "-p",
@@ -1720,8 +1727,6 @@ Stash_patch_request Client::request_stash_patch(
                                 "--no-ext-diff",
                                 "--no-textconv",
                                 "-U3",
-                                "--src-prefix=a/",
-                                "--dst-prefix=b/",
                                 std::move(ref)};
   const std::uint64_t id = impl_->executor.submit_task(
       Lane::local, [slot, root = std::move(repo_root),
@@ -2415,8 +2420,27 @@ Git_request Client::request_pull(std::filesystem::path repo_root) {
   if (impl_->shutting_down)
     return {};
   // --no-edit keeps a merge from opening an editor; there is no prompt UI.
-  return submit_network_git(std::move(repo_root), {"pull", "--no-edit"},
-                            k_network_timeout);
+  // A divergent branch with no configured integration strategy makes git
+  // refuse outright ("Need to specify how to reconcile divergent
+  // branches"); Otter has no terminal to ask, and its conflict flow is the
+  // merge one, so retry as a merge. An explicit pull.rebase/branch.*.rebase
+  // (or pull.ff) never produces that refusal and is honored untouched.
+  const std::filesystem::path work_root = repo_root;
+  constexpr auto timeout = k_network_timeout;
+  return submit_runner(
+      Lane::network,
+      [work_root, timeout](std::stop_token stop) -> Command_result {
+        Command_result result =
+            run(work_root, {"pull", "--no-edit"}, timeout, stop);
+        if (result.ok() || result.cancelled || result.timed_out ||
+            result.spawn_failed || stop.stop_requested())
+          return result;
+        if (result.err.find("Need to specify how to reconcile divergent "
+                            "branches") == std::string::npos)
+          return result;
+        return run(work_root, {"pull", "--no-rebase", "--no-edit"}, timeout,
+                   stop);
+      });
 }
 
 Git_request Client::request_push(std::filesystem::path repo_root,

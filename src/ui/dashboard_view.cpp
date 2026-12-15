@@ -160,10 +160,12 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
     backend.draw_text(x, top, title_, kLineNoCurFg);
     top += line_h * 2;
   }
-  rows_top_ = top;
+  const float rows_top_screen = top;
+  rows_top_ = rows_top_screen - rect.y; // press hit-test is rect-local
   line_h_ = line_h;
-  viewport_rows_ = footer_y > rows_top_
-                       ? static_cast<std::size_t>((footer_y - rows_top_) / line_h)
+  viewport_rows_ = footer_y > rows_top_screen
+                       ? static_cast<std::size_t>((footer_y - rows_top_screen) /
+                                                  line_h)
                        : 0;
   const std::size_t count = rows_.size();
   first_ = list_view::clamp_first_row(first_, count, viewport_rows_);
@@ -175,7 +177,7 @@ void Dashboard_view::render(render::Backend &backend, const Rect &rect,
   for (std::size_t i = 0; i < viewport_rows_ && first_ + i < count; ++i) {
     const std::size_t index = first_ + i;
     const Row &row = rows_[index];
-    const float y = rows_top_ + static_cast<float>(i) * line_h;
+    const float y = rows_top_screen + static_cast<float>(i) * line_h;
     const bool header = row.action < 0;
     if (index == selected_ && !header)
       backend.draw_rect(rect.x, y, rect.w, line_h, sel);

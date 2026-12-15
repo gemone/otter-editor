@@ -10,6 +10,7 @@
 #pragma once
 
 #include "log/log.h"
+#include "script/permission_denied.h"
 
 #include <sol/sol.hpp>
 
@@ -39,11 +40,15 @@ inline bool warn_false(std::string_view where, std::string_view message) {
 
 // Any unexpected std::exception (sol internals, a container allocation, a
 // filesystem conversion) becomes the documented value contract instead of
-// crossing into the Lua VM.
+// crossing into the Lua VM. Permission_denied is the one exception: it is
+// the phase-20 structured refusal and must reach the caller (sol turns it
+// into a script error), not collapse into false/"".
 template <class T, class F>
 T guarded(std::string_view where, T fallback, F &&fn) {
   try {
     return fn();
+  } catch (const Permission_denied &) {
+    throw;
   } catch (const std::exception &e) {
     log_.warning("{}: {}", where, e.what());
     return fallback;

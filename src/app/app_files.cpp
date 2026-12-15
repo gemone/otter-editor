@@ -1564,6 +1564,14 @@ bool App::set_workspace(const std::filesystem::path &dir) {
   // Git discovery runs last: the workspace root is settled and the previous
   // repository binding (and its .git watches) must not survive the switch.
   git_bind_workspace();
+  // WP5: the loader keeps the workspace root for its trusted-plugin pass;
+  // the switch does not reload automatically (Plugins: Reload is the
+  // explicit apply path), but records from the old root are marked stale.
+  if (script_ != nullptr && script_->loader() != nullptr) {
+    script_->loader()->set_workspace_root(workspace_root_string());
+    script_->plugins().mark_workspace_stale(workspace_root_string());
+    notify_workspace_changed();
+  }
   return true;
 }
 

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "script/mode_key.h"
+#include "script/plugin_scope.h"
 
 #include <sol/sol.hpp>
 
@@ -38,9 +39,16 @@ class SlotRegistry {
 
 public:
   // One function per registration point: re-registering REPLACES.
-  void register_slot(ModeKey key, sol::protected_function fn);
+  // `owner` is the registering plugin's id ("" = host), re-pushed when the
+  // slot runs (phase 20).
+  void register_slot(ModeKey key, sol::protected_function fn,
+                     std::string owner = {});
   void unregister_slot(const ModeKey &key);
   bool has_slot(const ModeKey &key) const;
+
+  // The owner stack is owned by the engine and stable for the registry's
+  // lifetime; null is legal in registry-only tests.
+  void set_owners(Owner_stack *owners) { owners_ = owners; }
   // Whether ANY registration point answers `name` (any mode layer) — the
   // no-slot fast path's one name-only scan per rebuild: the tab bar's
   // per-tab ask is skipped entirely (zero Lua work per frame) when
@@ -51,7 +59,11 @@ public:
 
   // The registrations as plain rows (rollback copies, like the hook
   // dispatcher's).
-  using Row = std::pair<ModeKey, sol::protected_function>;
+  struct Row {
+    ModeKey key;
+    sol::protected_function fn;
+    std::string owner;
+  };
   [[nodiscard]] std::vector<Row> snapshot() const;
   // Replace the whole registration set with `rows` (the rollback path).
   void restore(const std::vector<Row> &rows);
@@ -67,7 +79,10 @@ public:
       const auto it = slots_.find(key);
       if (it == slots_.end())
         continue;
-      sol::protected_function_result r = it->second(args...);
+      // The registering owner is active for the answer, so a permission
+      // check inside the slot sees its own plugin, not the caller.
+      Plugin_scope scope(owners_, it->second.owner);
+      sol::protected_function_result r = it->second.fn(args...);
       if (!r.valid()) {
         const sol::error e = r;
         warn_limited(key, e.what());
@@ -90,10 +105,16 @@ public:
   }
 
 private:
+  struct Entry {
+    sol::protected_function fn;
+    std::string owner;
+  };
+
   // At most one failure line per registration point per 60 s.
   void warn_limited(const ModeKey &key, std::string_view detail);
 
-  std::unordered_map<ModeKey, sol::protected_function, ModeKeyHash> slots_;
+  Owner_stack *owners_ = nullptr;
+  std::unordered_map<ModeKey, Entry, ModeKeyHash> slots_;
   std::unordered_map<ModeKey, std::chrono::steady_clock::time_point,
                      ModeKeyHash>
       last_warn_;

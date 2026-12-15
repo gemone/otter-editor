@@ -8,8 +8,9 @@ namespace otter::script {
 
 const otter::log::Logger SlotRegistry::log_ = {};
 
-void SlotRegistry::register_slot(ModeKey key, sol::protected_function fn) {
-  slots_[std::move(key)] = std::move(fn);
+void SlotRegistry::register_slot(ModeKey key, sol::protected_function fn,
+                                 std::string owner) {
+  slots_[std::move(key)] = Entry{std::move(fn), std::move(owner)};
 }
 
 void SlotRegistry::unregister_slot(const ModeKey &key) { slots_.erase(key); }
@@ -19,24 +20,26 @@ bool SlotRegistry::has_slot(const ModeKey &key) const {
 }
 
 bool SlotRegistry::has_named_slot(std::string_view name) const {
-  for (const auto &[key, fn] : slots_)
+  for (const auto &[key, entry] : slots_) {
+    (void)entry;
     if (key.name == name)
       return true;
+  }
   return false;
 }
 
 std::vector<SlotRegistry::Row> SlotRegistry::snapshot() const {
   std::vector<Row> rows;
   rows.reserve(slots_.size());
-  for (const auto &[key, fn] : slots_)
-    rows.push_back({key, fn});
+  for (const auto &[key, entry] : slots_)
+    rows.push_back({key, entry.fn, entry.owner});
   return rows;
 }
 
 void SlotRegistry::restore(const std::vector<Row> &rows) {
   slots_.clear();
   for (const Row &row : rows)
-    slots_.insert_or_assign(row.first, row.second);
+    slots_.insert_or_assign(row.key, Entry{row.fn, row.owner});
 }
 
 void SlotRegistry::warn_limited(const ModeKey &key, std::string_view detail) {

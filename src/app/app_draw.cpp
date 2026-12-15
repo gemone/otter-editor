@@ -29,6 +29,7 @@
 #include "ui/dashboard_view.h"
 #include "ui/file_tree_view.h"
 #include "ui/git_view.h"
+#include "ui/plugin_view.h"
 #include "ui/list_view.h"
 #include "ui/metrics.h"
 #include "ui/output_view.h"
@@ -1102,6 +1103,19 @@ bool App::create_panel(const std::string &id, const std::string &kind) {
     rebuild_git_panel_rows();
     git_panel_seq_ = git_cache_ != nullptr ? git_cache_->install_seq() : 0;
     content = std::move(view);
+  } else if (kind == "plugins") {
+    // Singleton: the manager is one catalog panel. App-wired like the
+    // dashboard — rows rebuild through App and activation dispatches into
+    // the registry (toggle) or the trust flow.
+    if (focus_manager_.find_by_kind(ui::Widget_kind::plugins) != nullptr)
+      return false;
+    auto view = std::make_unique<ui::Plugin_view>(id);
+    view->set_activate([this](const ui::Plugin_view::Row &row) {
+      plugin_activate_row(row);
+    });
+    view->bind_default_keys(commands_);
+    plugin_view_ = view.get();
+    content = std::move(view);
   } else if (kind == "placeholder") {
     content = std::make_unique<ui::Placeholder_view>(id);
   } else {
@@ -1125,6 +1139,17 @@ bool App::destroy_panel(const std::string &id) {
   if (ui::Panel *panel = focus_manager_.find(id))
     if (pending_keymap() != nullptr && pending_owner_ == panel->key_layer())
       cancel_pending();
+  // The App's view pointer to the panel dies with the panel: dashboard and
+  // plugin manager are singletons whose pointers must not dangle after a
+  // user close, a Lua destroy or a reload/rollback sweep.
+  if (ui::Panel *panel = focus_manager_.find(id); panel != nullptr) {
+    if (panel->content_as<ui::Dashboard_view>() == dashboard_) {
+      dashboard_ = nullptr;
+      dashboard_active_ = false;
+    }
+    if (panel->content_as<ui::Plugin_view>() == plugin_view_)
+      plugin_view_ = nullptr;
+  }
   // The App's view pointer to the git panel dies with the panel (the toggle
   // recreates both on the next call; the dock leaf went with the panel, so
   // the placement latch resets too).

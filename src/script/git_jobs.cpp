@@ -11,8 +11,9 @@ namespace otter::script {
 
 const otter::log::Logger Git_jobs::log_ = {};
 
-void Git_jobs::add(std::uint64_t id, sol::protected_function fn) {
-  fns_[id] = std::move(fn);
+void Git_jobs::add(std::uint64_t id, sol::protected_function fn,
+                   std::string owner) {
+  fns_[id] = {std::move(fn), std::move(owner)};
 }
 
 bool Git_jobs::has(std::uint64_t id) const { return fns_.contains(id); }
@@ -26,9 +27,12 @@ void Git_jobs::complete(std::uint64_t id, sol::table args) {
   if (it == fns_.end())
     return;
   // Erase before the call: the callback may add/cancel jobs of its own.
-  sol::protected_function fn = std::move(it->second);
+  std::pair<sol::protected_function, std::string> entry =
+      std::move(it->second);
   fns_.erase(it);
-  const sol::protected_function_result result = fn(args);
+  // The registering owner is active for the completion (phase 20).
+  Plugin_scope scope(owners_, entry.second);
+  const sol::protected_function_result result = entry.first(args);
   if (result.valid())
     return;
   const sol::error error = result;

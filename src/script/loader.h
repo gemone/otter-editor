@@ -14,6 +14,8 @@
 
 #include "key/key.h"
 #include "script/legacy_bindings.h"
+#include "script/permissions.h"
+#include "script/plugin.h"
 #include "script/result.h"
 
 #include <sol/sol.hpp>
@@ -57,6 +59,17 @@ struct Plugin_manifest {
   std::string description;
   // Relative to the plugin directory; must stay inside it.
   std::string entry = "init.lua";
+
+  // -- manifest v2 (phase 20), all optional ----------------------------
+  // Only "lua" is accepted in this build; "mixed" is rejected with a
+  // clear native-plugins-unsupported error.
+  std::string type = "lua";
+  // A present array (including an explicit empty one) outranks the
+  // define/directive declarations; `permissions_present` keeps "declared
+  // zero" distinct from "field absent".
+  Permission_set permissions;
+  bool permissions_present = false;
+  std::vector<std::string> dependencies;
 };
 
 // One discovered plugin awaiting its trigger.
@@ -72,6 +85,15 @@ struct Pending_plugin {
   std::vector<key::KeySequence> key_sequences;
   std::vector<std::string> requires_;
   sol::environment env; // the file-scoped environment the body runs in
+
+  // Phase 20: the catalog identity and the effective declaration. The
+  // permissions come from the manifest, the define spec, or the file
+  // directive (in that precedence order); the probe fills the define
+  // case after the sentinel.
+  Plugin_root root = Plugin_root::user_plugin;
+  std::string owner_id;
+  Permission_set permissions;
+  std::string permissions_source = "none";
 };
 
 // One queued load request.
@@ -111,6 +133,14 @@ public:
   // (detail = script error, rollback = a restore failure, if any). This
   // is App::load_config / load_plugin's contract.
   [[nodiscard]] script::Result<void> load_file(const std::string &path);
+
+  // Phase 20: load a file that belongs to a catalog unit (a builtin asset
+  // or init.lua). Parses the permission directive before running, records
+  // the unit in the catalog, and runs it under its owner id. Builtin roots
+  // are trusted all; user units default-deny.
+  [[nodiscard]] script::Result<void>
+  load_owned_file(const std::string &path, std::string owner_id,
+                  Plugin_root root, std::string name);
 
   // -- trigger evaluation points (ruling 16) ----------------------------
   // A hook emission: enqueue pending plugins whose `on` list names this
@@ -163,6 +193,20 @@ public:
   // it).
   const std::string &builtin_dir() const { return builtin_dir_; }
 
+  // The workspace root whose <root>/.otter/plugins is scanned when the
+  // root is trusted (WP5). App::set_workspace keeps it current; an empty
+  // root disables the workspace pass.
+  void set_workspace_root(std::string root) {
+    workspace_root_ = std::move(root);
+  }
+  [[nodiscard]] const std::string &workspace_root() const {
+    return workspace_root_;
+  }
+  // True when <root>/.otter/plugins holds at least one Lua unit (the trust
+  // prompt's "there is something to load" predicate). The trust decision
+  // itself lives in Plugin_registry.
+  [[nodiscard]] bool workspace_has_candidates() const;
+
   // For tests: registry sizes.
   std::size_t pending_count() const { return pending_.size(); }
   std::size_t queued_count() const { return queue_.size(); }
@@ -174,6 +218,8 @@ private:
   // -- discovery ---------------------------------------------------------
   // The plugins/ directory (config_dir/plugins).
   std::filesystem::path plugins_dir() const;
+  // <workspace_root>/.otter/plugins; empty when no workspace is set.
+  std::filesystem::path workspace_plugins_dir() const;
   // The built-in phase (OTTER_NO_PLUGIN gates it all): modal_vim.lua,
   // then shared.lua (the helper module the modes import), then every
   // builtin/modes/*.lua (name-sorted), each under per-file rollback with
@@ -217,8 +263,11 @@ private:
   // -- loading -----------------------------------------------------------
   // Probe one plugin file in its fresh environment: records define
   // attributes (sentinel abort) or runs the whole file (no define).
-  // Returns false (logged) when the file errors outside the sentinel.
-  bool probe(const std::string &name, const std::string &path);
+  // `manifest` is the plugin's parsed manifest (null for a bare plugin);
+  // its v2 declarations seed permissions and dependencies. Returns false
+  // (logged) when the file errors outside the sentinel.
+  bool probe(const std::string &name, const std::string &path,
+             Plugin_root root, const Plugin_manifest *manifest);
   // Load one pending plugin for real: force-loads its requires chain
   // first, then the full file run under per-file rollback. Marks the
   // plugin attempted either way (a failure is terminal this session).
@@ -226,7 +275,12 @@ private:
 
   // Run one Lua file: global env when `env` is null (modal_vim,
   // init.lua), the file-scoped environment otherwise. Rolls the
-  // snapshot back on failure and reports the script error.
+  // snapshot back on failure and reports the script error. `owner` tags
+  // the execution for the permission check (phase 20; the scope itself
+  // lands with the owner stack in WP3).
+  [[nodiscard]] script::Result<void>
+  run_source(const std::string &path, const std::string &bytes,
+             const sol::environment *env, std::string_view owner);
   [[nodiscard]] script::Result<void> run_file(const std::string &path,
                                               const sol::environment *env);
 
@@ -249,6 +303,8 @@ private:
   // The builtin directory remembered from the last load_all (reload
   // reuses it).
   std::string builtin_dir_;
+  // The active workspace root (UTF-8); empty disables the workspace pass.
+  std::string workspace_root_;
 };
 
 } // namespace otter::script

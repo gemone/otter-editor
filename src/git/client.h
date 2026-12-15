@@ -464,7 +464,8 @@ public:
   Tag_request request_tags(std::filesystem::path repo_root);
 
   // Queues one stash patch read on the local lane:
-  //   git -c core.quotePath=false stash show -p --no-color --no-ext-diff
+  //   git -c core.quotePath=false -c diff.noprefix=false
+  //       -c diff.mnemonicPrefix=false stash show -p --no-color --no-ext-diff
   //       --no-textconv -U3 <ref>
   // `ref` must be exactly stash@{<digits>} (anything else settles failed with
   // id 0 without spawning git, so a caller value can never become an option).

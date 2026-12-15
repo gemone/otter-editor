@@ -9,6 +9,8 @@
 #include "script/hook_dispatcher.h"
 #include "script/memory_guard.h"
 #include "script/menu_registry.h"
+#include "script/plugin_registry.h"
+#include "script/plugin_scope.h"
 #include "script/result.h"
 #include "script/rule_registry.h"
 #include "script/slot_registry.h"
@@ -234,10 +236,21 @@ public:
 
   // Per-frame entry (App::service_timers): the loader's pending load
   // queue drains, mergeable hooks fire once, and — at most once a
-  // second — a memory verdict lands. The verdict drives ruling 10's
-  // fallback: the first hard verdict reloads Lua wholesale, a second
-  // disables it for the rest of the session.
+  // second — a memory verdict lands. A queued otter.plugin.reload() runs
+  // first, before this frame's work, so the rebuilt state serves it.
   void tick();
+
+  // otter.plugin.reload(): the request is consumed at the next tick()
+  // because reload() destroys the Lua state and must never run inside a
+  // Lua call stack.
+  void request_reload() { reload_requested_ = true; }
+  [[nodiscard]] bool reload_pending() const { return reload_requested_; }
+  // Monotonic count of completed reloads. App compares it across a tick to
+  // notice reloads triggered from Lua APIs (which cannot arm App-side
+  // reopen flags themselves) and restore the swept manager/dashboard.
+  [[nodiscard]] std::uint64_t reload_generation() const {
+    return reload_generation_;
+  }
 
   // Re-evaluate the `for` triggers of every open document. The startup
   // file opens BEFORE App::run's plugin scan (and a reload re-scans with
@@ -394,6 +407,24 @@ public:
   RuleRegistry &rules() { return rules_; }
   MemoryGuard &memory_guard() { return memory_; }
   ConfigStore &config() { return config_; }
+  // The phase-20 catalog: every builtin asset, builtin/user/workspace
+  // plugin and init.lua, plus the permission lookup.
+  Plugin_registry &plugins() { return plugins_; }
+  const Plugin_registry &plugins() const { return plugins_; }
+
+  // The active plugin owner ("" = host). Every stored callback re-pushes
+  // the owner that registered it; the registries hold a stable pointer to
+  // this stack.
+  Owner_stack &owners() { return owners_; }
+  const Owner_stack &owners() const { return owners_; }
+  std::string_view current_owner() const { return owners_.current(); }
+
+  // The phase-20 permission check. Host (empty owner) and builtin owners
+  // pass; a user/workspace plugin needs the declared capability.
+  [[nodiscard]] bool has_permission(Permission permission) const;
+  // Throws Permission_denied naming the active owner and the attempted
+  // action; the message carries the manifest/directive remediation.
+  void require_permission(Permission permission, std::string_view action) const;
 
   // The file-tree context menu's card rows for a pressed tree row (the
   // filetree_menu command's build half): filter menus() by the row's shape
@@ -534,6 +565,9 @@ private:
   std::unique_ptr<LuaState> lua_;
   std::unique_ptr<ApiBindings> bindings_;
   std::unique_ptr<ModeManager> modes_;
+  // Declared before the registries that hold its address; stable across
+  // reload() (which only clears it).
+  Owner_stack owners_;
   HookDispatcher hooks_;
   SlotRegistry slots_;
   ActionRegistry actions_;
@@ -549,6 +583,9 @@ private:
   RuleRegistry rules_;
   MemoryGuard memory_;
   ConfigStore config_;
+  // Declared before loader_ so the loader (which writes records) is
+  // destroyed first; the catalog itself owns no sol handles.
+  Plugin_registry plugins_;
   std::unique_ptr<ScriptLoader> loader_;
   // The runtime grammar loader (spec §2): background compile jobs and
   // their main-thread completions. Holds no sol state, so it survives a
@@ -581,6 +618,9 @@ private:
   // Ruling 10's first/second hard-verdict tracker: false until the
   // first reload fired, then the next hard verdict disables Lua.
   bool hard_reloaded_ = false;
+  // otter.plugin.reload(): set from Lua, consumed at the top of tick().
+  bool reload_requested_ = false;
+  std::uint64_t reload_generation_ = 0;
   // The loader's `on` trigger note, installed when the loader is
   // created (a std::function keeps script.h free of loader.h).
   std::function<void(std::string_view)> on_trigger_note_;

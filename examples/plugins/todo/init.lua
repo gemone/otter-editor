@@ -1,6 +1,7 @@
 -- Otter example lazy plugin: a tiny TODO tracking mode.
 -- Loaded on demand: the plugin header declares `for = { ".todo" }`, so
 -- opening a .todo file is what triggers loading; nothing runs before.
+-- @permissions: document_write, ui_control
 
 otter.plugin.define{
   ["for"] = { ".todo" }, -- "for" is a Lua keyword: bracket spelling required

@@ -88,6 +88,14 @@ function otter_asan_policy()
     end
 end
 
+-- The application version, single-sourced here so the binary, the manifest
+-- min_otter_version gate (src/version.h) and the installer cannot drift.
+-- `xmake/targets/otter.lua` calls the same helper for set_version().
+function otter_version()
+    return "0.20.0"
+end
+add_defines('OTTER_VERSION_STRING="' .. otter_version() .. '"')
+
 -- Project layout: this file only pins the toolchain and pulls in the parts.
 --   xmake/packages.lua   local package definitions + add_requires
 --   xmake/modules/{fonts,grammars}.lua  asset shipping helpers

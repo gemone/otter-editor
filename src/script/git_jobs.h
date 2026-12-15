@@ -10,12 +10,16 @@
 
 #pragma once
 
+#include "script/plugin_scope.h"
+
 #include <sol/sol.hpp>
 
 #include <chrono>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace otter::log {
 class Logger;
@@ -29,8 +33,15 @@ class Git_jobs {
 public:
   // Store the callback for `id` (a re-used id replaces the row; the engine
   // hands out monotonic ids, so that is only a defensive contract).
-  void add(std::uint64_t id, sol::protected_function fn);
+  // `owner` is the registering plugin's id ("" = host), re-pushed when the
+  // completion fires (phase 20).
+  void add(std::uint64_t id, sol::protected_function fn,
+           std::string owner = {});
   bool has(std::uint64_t id) const;
+
+  // The owner stack is owned by the engine and stable for the registry's
+  // lifetime; null is legal in registry-only tests.
+  void set_owners(Owner_stack *owners) { owners_ = owners; }
 
   // Drop the callback without invoking it (explicit cancel, reload).
   void drop(std::uint64_t id);
@@ -47,7 +58,10 @@ private:
   // per-frame job stream must not flood the log.
   void warn_limited(std::string_view detail);
 
-  std::unordered_map<std::uint64_t, sol::protected_function> fns_;
+  std::unordered_map<std::uint64_t,
+                     std::pair<sol::protected_function, std::string>>
+      fns_;
+  Owner_stack *owners_ = nullptr;
   std::chrono::steady_clock::time_point last_warn_{};
 };
 

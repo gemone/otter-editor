@@ -101,6 +101,7 @@ std::vector<Mode_snapshot> ModeManager::snapshot() const {
   for (const auto &[name, def] : modes_) {
     Mode_snapshot row;
     row.name = name;
+    row.owner = def.owner;
     row.type = def.type;
     row.extensions = def.extensions;
     row.requires_ = def.requires_;
@@ -128,6 +129,7 @@ void ModeManager::restore(const std::vector<Mode_snapshot> &rows) {
   for (const Mode_snapshot &row : rows) {
     ModeDef def;
     def.name = row.name;
+    def.owner = row.owner;
     def.type = row.type;
     def.extensions = row.extensions;
     def.requires_ = row.requires_;
@@ -399,6 +401,8 @@ void ModeManager::run_lifecycle(std::string_view what, const ModeDef &def,
                                 const sol::protected_function &fn) {
   if (!fn.valid())
     return;
+  // The registering owner is active for the lifecycle call (phase 20).
+  Plugin_scope scope(owners_, def.owner);
   const sol::protected_function_result r = fn();
   if (!r.valid()) {
     const sol::error e = r;
@@ -410,10 +414,13 @@ void ModeManager::run_auto_enable(document::Document &doc) {
   // Snapshot the minor names first: a hook fired by one enable may
   // register or unregister modes while the pass is running.
   std::vector<std::string> minors;
-  for (const auto &[name, def] : modes_)
-    if (def.type == ModeDef::Type::minor && def.auto_enable &&
-        def.auto_enable(doc))
+  for (const auto &[name, def] : modes_) {
+    if (def.type != ModeDef::Type::minor || !def.auto_enable)
+      continue;
+    Plugin_scope scope(owners_, def.owner);
+    if (def.auto_enable(doc))
       minors.push_back(name);
+  }
   for (const std::string &name : minors)
     static_cast<void>(enable_minor_mode(doc, name));
 }

@@ -2,6 +2,7 @@
 
 #include "log/log.h"
 #include "script/mode_manager.h"
+#include "script/script.h"
 
 #include <chrono>
 #include <memory>
@@ -16,22 +17,60 @@ const otter::log::Logger Rule_bindings::log_ = {};
 
 namespace {
 
+// Wrap a rule callback so it runs under the registering plugin's owner.
+// The Lua driver pcalls `rule.match`/`rule.apply`; a permission error must
+// surface as that pcall's error, so the wrapper re-throws the inner error
+// as a sol::error. Host registrations (empty owner) stay untouched.
+sol::protected_function wrap_rule_callback(ScriptEngine &engine,
+                                           std::string owner,
+                                           sol::protected_function fn) {
+  if (owner.empty())
+    return fn;
+  // sol2 v3.5 has no anonymous-function factory; the same scratch-table
+  // idiom as the menu card build (script.cpp). The returned protected
+  // function keeps the closure alive.
+  sol::state &lua = engine.lua_state()->sol();
+  sol::state_view view(lua.lua_state());
+  sol::table scratch = view.create_table();
+  scratch.set_function(
+      "run",
+      [&engine, owner = std::move(owner), fn = std::move(fn)](
+          sol::variadic_args va) -> sol::object {
+        Plugin_scope scope(&engine.owners(), owner);
+        const sol::protected_function_result r = fn(sol::as_args(va));
+        if (!r.valid()) {
+          const sol::error e = r;
+          throw sol::error(e.what());
+        }
+        // The rule driver only consumes the first return (a bool, an
+        // iterator, or nil); extra returns were never part of the contract.
+        if (r.return_count() == 0)
+          return sol::lua_nil;
+        return r.get<sol::object>(0);
+      });
+  return scratch.get<sol::protected_function>("run");
+}
+
 // Fills a RuleDef from one otter.rules.register spec (spec §1): match and
 // apply are required functions; scope is "line" (default) or "buffer";
 // language is a string or nil; modes is a string array or nil/empty
 // (every element must be a string); order (a number, default 0) sorts the
 // run order. Anything else throws std::invalid_argument, which sol2
 // surfaces as a script error.
-RuleDef rule_def_from_spec(const std::string &name, const sol::table &spec) {
+RuleDef rule_def_from_spec(ScriptEngine &engine, const std::string &name,
+                           const sol::table &spec) {
   if (!spec["match"].is<sol::function>())
     throw std::invalid_argument("register: match = function required");
   if (!spec["apply"].is<sol::function>())
     throw std::invalid_argument("register: apply = function required");
 
+  const std::string owner = std::string(engine.current_owner());
   RuleDef def;
   def.name = name;
-  def.match = spec.get<sol::protected_function>("match");
-  def.apply = spec.get<sol::protected_function>("apply");
+  def.match = wrap_rule_callback(
+      engine, owner, spec.get<sol::protected_function>("match"));
+  def.apply = wrap_rule_callback(
+      engine, owner, spec.get<sol::protected_function>("apply"));
   def.order = spec.get_or("order", 0);
 
   const sol::object scope = spec["scope"];
@@ -209,7 +248,8 @@ void Rule_bindings::bind_all(sol::state &lua) {
   sol::table rules = otter["rules"].get_or_create<sol::table>();
   rules.set_function(
       "register", [&engine](const std::string &name, sol::table spec) {
-        engine.rules().register_rule(rule_def_from_spec(name, std::move(spec)));
+        engine.rules().register_rule(
+            rule_def_from_spec(engine, name, std::move(spec)));
       });
   record_api_entry(manifest, "rules.register", "name:string, spec:table", "");
   rules.set_function("unregister", [&engine](const std::string &name) {

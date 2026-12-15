@@ -54,6 +54,7 @@ otter.mx = {}
 otter.output = {}
 otter.panel = {}
 otter.plugin = {}
+otter.plugins = {}
 otter.properties = {}
 otter.rules = {}
 otter.search = {}
@@ -1473,6 +1474,14 @@ function otter._internal.api_manifest() end
 ---@return otter.doc?
 function otter._internal.focused_doc() end
 
+---The active plugin owner ("" for host code).
+---@return string
+function otter._internal.owner() end
+
+---The active plugin owner, named for management diagnostics (same value).
+---@return string
+function otter._internal.current_plugin() end
+
 ---Reports a rule's failure from the rule driver (the render chain).
 ---@param name string
 ---@param phase string
@@ -1696,6 +1705,71 @@ function otter.plugin.define(spec) end
 ---@param name string
 ---@return boolean
 function otter.plugin.load(name) end
+
+---Every discovered plugin (the same rows as otter.plugins.all).
+---@return table
+function otter.plugin.list() end
+
+---One plugin by owner id or by name; nil when no such row exists.
+---@param id_or_name string
+---@return table?
+function otter.plugin.info(id_or_name) end
+
+---Enable/disable a user/workspace plugin. Host, builtin units and init.lua
+---only; a plugin cannot toggle itself. Persists plugins.json.
+---@param id string
+---@param enabled boolean
+---@return boolean
+function otter.plugin.set_enabled(id, enabled) end
+
+---Request a wholesale Lua reload at the next tick. Host, builtin units and
+---init.lua only (a reload from inside a plugin's own load would loop).
+---@return boolean
+function otter.plugin.reload() end
+
+---Whether the workspace root is trusted for plugin discovery.
+---@param root string?
+---@return boolean
+function otter.plugin.workspace_trusted(root) end
+
+---Trust a workspace root and reload when it is the active workspace.
+---@param root string?
+---@return boolean
+function otter.plugin.trust_workspace(root) end
+
+---Install a plugin from a local path into the user plugin directory.
+---Accepts a plugin directory or a single .lua file. Host, builtin units
+---and init.lua only; reloads on success.
+---@param source string
+---@param overwrite boolean?
+---@return boolean
+function otter.plugin.install(source, overwrite) end
+
+---Remove a user-installed plugin by its `user-plugin:<name>` id.
+---Host, builtin units and init.lua only; reloads on success.
+---@param id string
+---@return boolean
+function otter.plugin.remove(id) end
+
+-- otter.plugins: the read-only plugin catalog (phase 20).
+
+---Every discovered Lua unit with its root, state and declared permissions.
+---@return table
+function otter.plugins.all() end
+
+---The number of pending (not yet loaded) plugins.
+---@return integer
+function otter.plugins.pending_count() end
+
+---Enable a user/workspace plugin (builtin units are not toggleable).
+---@param id string
+---@return boolean
+function otter.plugins.enable(id) end
+
+---Disable a user/workspace plugin (the next load_all skips it).
+---@param id string
+---@return boolean
+function otter.plugins.disable(id) end
 
 -- otter.properties: rule-span admission (ruling 3: render phase only).
 ---@param start integer

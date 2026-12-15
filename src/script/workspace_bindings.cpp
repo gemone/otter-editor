@@ -142,8 +142,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "workspace.root", "", "string");
 
-  workspace.set_function("set_root", [app](sol::object path_obj) {
+  workspace.set_function("set_root", [app, &engine](sol::object path_obj) {
     return guarded("otter.workspace.set_root", false, [&]() {
+      engine.require_permission(Permission::workspace_control,
+                                "otter.workspace.set_root");
       // Resolve relative paths against the process cwd (the same coordinates
       // a launcher/shell uses), not the current workspace.
       const auto path =
@@ -158,8 +160,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "workspace.set_root", "dir:string", "boolean");
 
-  workspace.set_function("switch", [app]() {
+  workspace.set_function("switch", [app, &engine]() {
     return guarded("otter.workspace.switch", false, [&]() {
+      engine.require_permission(Permission::workspace_control,
+                                "otter.workspace.switch");
       if (app == nullptr)
         return warn_false("otter.workspace.switch", "no editor session");
       app->workspace_switch();
@@ -171,8 +175,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   // -- otter.filetree ---------------------------------------------------
   sol::table filetree = otter["filetree"].get_or_create<sol::table>();
 
-  filetree.set_function("set_root", [app](sol::object path_obj) {
+  filetree.set_function("set_root", [app, &engine](sol::object path_obj) {
     return guarded("otter.filetree.set_root", false, [&]() {
+      engine.require_permission(Permission::workspace_control,
+                                "otter.filetree.set_root");
       // Validate before touching the live tree: App::set_file_tree_root
       // replaces the root with an empty tree on a bad path, which would
       // destroy the current root for a call that reports failure.
@@ -193,8 +199,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "filetree.set_root", "path:string", "boolean");
 
-  filetree.set_function("refresh", [app]() {
+  filetree.set_function("refresh", [app, &engine]() {
     return guarded("otter.filetree.refresh", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.filetree.refresh");
       if (app == nullptr)
         return warn_false("otter.filetree.refresh", "no editor session");
       app->file_tree().refresh();
@@ -213,8 +221,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "filetree.selected", "", "string");
 
-  filetree.set_function("reveal", [app](sol::object path_obj) {
+  filetree.set_function("reveal", [app, &engine](sol::object path_obj) {
     return guarded("otter.filetree.reveal", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.filetree.reveal");
       const auto resolved =
           resolve_panel_path(app, "otter.filetree.reveal", path_obj);
       if (!resolved)
@@ -224,8 +234,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "filetree.reveal", "path:string", "boolean");
 
-  filetree.set_function("open", [app](sol::object path_obj) {
+  filetree.set_function("open", [app, &engine](sol::object path_obj) {
     return guarded("otter.filetree.open", false, [&]() {
+      engine.require_permission(Permission::editor_control,
+                                "otter.filetree.open");
       const auto resolved =
           resolve_panel_path(app, "otter.filetree.open", path_obj);
       if (!resolved)
@@ -240,8 +252,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "filetree.open", "path:string", "boolean");
 
-  filetree.set_function("expand", [app](sol::object path_obj) {
+  filetree.set_function("expand", [app, &engine](sol::object path_obj) {
     return guarded("otter.filetree.expand", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.filetree.expand");
       const auto resolved =
           resolve_panel_path(app, "otter.filetree.expand", path_obj);
       if (!resolved)
@@ -251,8 +265,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "filetree.expand", "path:string", "boolean");
 
-  filetree.set_function("collapse", [app](sol::object path_obj) {
+  filetree.set_function("collapse", [app, &engine](sol::object path_obj) {
     return guarded("otter.filetree.collapse", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.filetree.collapse");
       const auto resolved =
           resolve_panel_path(app, "otter.filetree.collapse", path_obj);
       if (!resolved)
@@ -262,8 +278,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "filetree.collapse", "path:string", "boolean");
 
-  filetree.set_function("set_icons", [app](sol::object table_obj) {
+  filetree.set_function("set_icons", [app, &engine](sol::object table_obj) {
     return guarded("otter.filetree.set_icons", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.filetree.set_icons");
       ui::File_tree_view *panel =
           file_tree_panel_for(app, "otter.filetree.set_icons");
       if (panel == nullptr)
@@ -358,7 +376,8 @@ void Workspace_bindings::bind_all(sol::state &lua) {
           }
         }
       }
-      engine.menus().add(*name, for_kind, std::move(ext), std::move(fn));
+      engine.menus().add(*name, for_kind, std::move(ext), std::move(fn),
+                         std::string(engine.current_owner()));
       return true;
     });
   });
@@ -368,8 +387,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   // -- otter.file -------------------------------------------------------
   sol::table file = otter["file"].get_or_create<sol::table>();
 
-  file.set_function("new", [app](sol::object path_obj) {
+  file.set_function("new", [app, &engine](sol::object path_obj) {
     return guarded("otter.file.new", false, [&]() {
+      engine.require_permission(Permission::filesystem_write,
+                                "otter.file.new");
       const auto path = resolve_path(app, "otter.file.new", path_obj);
       if (!path)
         return false;
@@ -378,8 +399,11 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "file.new", "path:string", "boolean");
 
-  file.set_function("rename", [app](sol::object old_obj, sol::object new_obj) {
+  file.set_function("rename", [app, &engine](sol::object old_obj,
+                                             sol::object new_obj) {
     return guarded("otter.file.rename", false, [&]() {
+      engine.require_permission(Permission::filesystem_write,
+                                "otter.file.rename");
       const auto old_path = resolve_path(app, "otter.file.rename", old_obj);
       if (!old_path)
         return false;
@@ -392,8 +416,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "file.rename", "old:string, new:string",
                    "boolean");
 
-  file.set_function("delete", [app](sol::object path_obj) {
+  file.set_function("delete", [app, &engine](sol::object path_obj) {
     return guarded("otter.file.delete", false, [&]() {
+      engine.require_permission(Permission::filesystem_write,
+                                "otter.file.delete");
       const auto path = resolve_path(app, "otter.file.delete", path_obj);
       if (!path)
         return false;
@@ -403,8 +429,11 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "file.delete", "path:string", "boolean");
 
   file.set_function(
-      "copy", [app](sol::object source_obj, sol::object destination_obj) {
+      "copy", [app, &engine](sol::object source_obj,
+                             sol::object destination_obj) {
         return guarded("otter.file.copy", false, [&]() {
+          engine.require_permission(Permission::filesystem_write,
+                                    "otter.file.copy");
           const auto source = resolve_path(app, "otter.file.copy", source_obj);
           if (!source)
             return false;
@@ -418,8 +447,11 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   record_api_entry(manifest, "file.copy", "src:string, dst:string", "boolean");
 
   file.set_function(
-      "move", [app](sol::object source_obj, sol::object destination_obj) {
+      "move", [app, &engine](sol::object source_obj,
+                             sol::object destination_obj) {
         return guarded("otter.file.move", false, [&]() {
+          engine.require_permission(Permission::filesystem_write,
+                                    "otter.file.move");
           const auto source = resolve_path(app, "otter.file.move", source_obj);
           if (!source)
             return false;
@@ -432,9 +464,11 @@ void Workspace_bindings::bind_all(sol::state &lua) {
       });
   record_api_entry(manifest, "file.move", "src:string, dst:string", "boolean");
 
-  file.set_function("current_path", [app]() -> std::string {
+  file.set_function("current_path", [app, &engine]() -> std::string {
     return guarded(
         "otter.file.current_path", std::string{}, [&]() -> std::string {
+          engine.require_permission(Permission::filesystem_read,
+                                    "otter.file.current_path");
           if (app == nullptr)
             return {};
           const std::string narrow = app->session_path();
@@ -458,8 +492,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   // effect, and a relative path resolves against the file tree root like the
   // write siblings. Misuse (empty or non-string) answers false after one
   // warning.
-  file.set_function("exists", [app](sol::object path_obj) {
+  file.set_function("exists", [app, &engine](sol::object path_obj) {
     return guarded("otter.file.exists", false, [&]() -> bool {
+      engine.require_permission(Permission::filesystem_read,
+                                "otter.file.exists");
       const auto path = resolve_path(app, "otter.file.exists", path_obj);
       if (!path)
         return false;
@@ -476,8 +512,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   // otter.clipboard.get stayed out (no consumer; the paste path is C++
   // side and reads through the editor's register, not the clipboard).
   sol::table clipboard = otter["clipboard"].get_or_create<sol::table>();
-  clipboard.set_function("set", [app](sol::object text_obj) {
+  clipboard.set_function("set", [app, &engine](sol::object text_obj) {
     return guarded("otter.clipboard.set", false, [&]() {
+      engine.require_permission(Permission::clipboard_write,
+                                "otter.clipboard.set");
       const auto text = read_string("otter.clipboard.set", text_obj);
       if (!text)
         return false;
@@ -496,8 +534,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   // -- otter.output -----------------------------------------------------
   sol::table output = otter["output"].get_or_create<sol::table>();
 
-  output.set_function("append", [app](sol::object line_obj) {
+  output.set_function("append", [app, &engine](sol::object line_obj) {
     return guarded("otter.output.append", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.output.append");
       // append_output is the public write path (it shows the panel on the
       // first line); the lookup only enforces the session guard.
       if (output_panel_for(app, "otter.output.append") == nullptr)
@@ -511,8 +551,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "output.append", "line:string", "boolean");
 
-  output.set_function("clear", [app]() {
+  output.set_function("clear", [app, &engine]() {
     return guarded("otter.output.clear", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.output.clear");
       ui::Output_view *panel = output_panel_for(app, "otter.output.clear");
       if (panel == nullptr)
         return false;
@@ -522,8 +564,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "output.clear", "", "boolean");
 
-  output.set_function("scroll_to_top", [app]() {
+  output.set_function("scroll_to_top", [app, &engine]() {
     return guarded("otter.output.scroll_to_top", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.output.scroll_to_top");
       ui::Output_view *panel =
           output_panel_for(app, "otter.output.scroll_to_top");
       if (panel == nullptr)
@@ -534,8 +578,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "output.scroll_to_top", "", "boolean");
 
-  output.set_function("scroll_to_bottom", [app]() {
+  output.set_function("scroll_to_bottom", [app, &engine]() {
     return guarded("otter.output.scroll_to_bottom", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.output.scroll_to_bottom");
       ui::Output_view *panel =
           output_panel_for(app, "otter.output.scroll_to_bottom");
       if (panel == nullptr)
@@ -550,9 +596,11 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   sol::table fuzzy = otter["fuzzy"].get_or_create<sol::table>();
 
   fuzzy.set_function("search", [view = sol::state_view(lua.lua_state()),
-                                app](sol::object query_obj,
-                                     sol::object max_obj) mutable {
+                                app, &engine](sol::object query_obj,
+                                              sol::object max_obj) mutable {
     return guarded("otter.fuzzy.search", view.create_table(), [&]() mutable {
+      engine.require_permission(Permission::ui_control,
+                                "otter.fuzzy.search");
       sol::table out = view.create_table();
       if (app == nullptr)
         return out;
@@ -603,8 +651,10 @@ void Workspace_bindings::bind_all(sol::state &lua) {
   });
   record_api_entry(manifest, "fuzzy.ready", "", "boolean");
 
-  fuzzy.set_function("rebuild", [app]() {
+  fuzzy.set_function("rebuild", [app, &engine]() {
     return guarded("otter.fuzzy.rebuild", false, [&]() {
+      engine.require_permission(Permission::ui_control,
+                                "otter.fuzzy.rebuild");
       if (app == nullptr)
         return warn_false("otter.fuzzy.rebuild", "no editor session");
       const auto root = app->file_tree().root();

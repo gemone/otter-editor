@@ -169,6 +169,11 @@ inline bool headless_app_env(const char *data_dir_name) {
   // editor geometry against the default startup tree. The dashboard suite
   // opts out of this opt-out.
   set_env_var("OTTER_NO_DASHBOARD", "1");
+  // Workspace plugins (phase 20) are opt-in: the headless suites must not
+  // scan whatever workspace the test binary happens to run in. The
+  // workspace-plugin cases opt out with Scoped_env_var.
+  set_env_var("OTTER_NO_WORKSPACE_PLUGINS", "1");
+  unset_env_var("OTTER_TRUST_WORKSPACE");
   const std::string data_dir = fresh_temp_dir(data_dir_name);
   set_env_var("OTTER_DATA_DIR", data_dir.c_str());
   return true;
